@@ -34,7 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shaders[] = R"(
 Texture2D image : register(t0);
@@ -70,7 +70,8 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::printf("%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        probe_result(stdout, "D3D11 operation", false);
+        std::exit(probe_finish(stdout, 2));
     }
 }
 
@@ -124,14 +125,23 @@ struct Side {
     ID3D11RasterizerState *raster = nullptr;
 };
 
-static Side open_side(IDXGIAdapter *adapter, bool warp)
+static void drain(const Side &side)
+{
+    if (FAILED(probe_d3d11_drain(side.device, side.context, 5000))) {
+        probe_result(stdout, "context drain", false);
+        std::exit(probe_finish(stdout, 1));
+    }
+}
+
+
+static Side open_side(probe_adapter adapter)
 {
     Side s;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        0, &level, 1, D3D11_SDK_VERSION, &s.device, &selected, &s.context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(s.device, adapter)) std::exit(2);
+    if (FAILED(probe_d3d11_create(adapter, 0, &level, 1, &s.device, &s.context))) {
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     D3D11_TEXTURE2D_DESC desc = {TARGET, TARGET, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     check(s.device->CreateTexture2D(&desc, nullptr, &s.target), "CreateTarget");
@@ -327,7 +337,7 @@ static void put(FILE *file, const void *data, size_t bytes)
 {
     if (std::fwrite(data, 1, bytes, file) != bytes) {
         std::puts("writing the readings failed");
-        std::exit(2);
+        std::exit(probe_finish(stdout, 2));
     }
 }
 
@@ -414,40 +424,61 @@ static int decode(Side &reference, Side &ours, const char *path)
     return bad ? 1 : 0;
 }
 
+struct bc_options {
+    bool warp_only = false;
+    const char *decode_path = nullptr;
+};
+
+static int parse_mode(int argc, char *const argv[], void *data)
+{
+    auto &mode = *static_cast<bc_options *>(data);
+    if (mode.warp_only || mode.decode_path) return 0;
+    if (!std::strcmp(argv[0], "--warp-only")) {
+        mode.warp_only = true;
+        return 1;
+    }
+    if (argc >= 2 && !std::strcmp(argv[0], "--decode") && argv[1][0] && argv[1][0] != '-') {
+        mode.decode_path = argv[1];
+        return 2;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    const bool warp_only = argc == 2 && !std::strcmp(argv[1], "--warp-only");
-    const bool decoding = argc == 3 && !std::strcmp(argv[1], "--decode");
-    if (argc != 1 && !warp_only && !decoding) return 2;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp_only) {
-        IDXGIFactory *factory = nullptr;
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
+    bc_options mode;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        ((mode.warp_only || mode.decode_path) && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    Side reference = open_side(nullptr, true);
+    if (mode.warp_only) options.adapter = PROBE_WARP;
+    const bool reference_only = options.adapter != PROBE_OURS;
+    Side reference = open_side(reference_only ? options.adapter : PROBE_WARP);
     Side ours;
-    if (!warp_only) ours = open_side(adapter, false);
-    if (decoding) return decode(reference, ours, argv[2]);
+    if (!reference_only) ours = open_side(PROBE_OURS);
+    if (mode.decode_path) {
+        const int status = decode(reference, ours, mode.decode_path);
+        drain(reference);
+        drain(ours);
+        probe_result(stdout, "BC mip decode", status == 0);
+        return probe_finish(stdout, status);
+    }
     unsigned drawn = 0, wanted = 0;
     for (const Chain &chain : chains) {
         const Result theirs = run(reference, chain);
         if (!theirs.made || theirs.levels.size() != chain.levels) {
-            std::printf("%s %ux%ux%u: WARP did not draw it (0x%08lx)\n", chain.name, chain.width,
-                chain.height, chain.levels, static_cast<unsigned long>(theirs.status));
-            return 2;
+            std::printf("%s %ux%ux%u: %s did not draw it (0x%08lx)\n", chain.name,
+                chain.width, chain.height, chain.levels,
+                options.adapter == PROBE_BASIC_RENDER ? "Basic Render" : "WARP",
+                static_cast<unsigned long>(theirs.status));
+            probe_result(stdout, "BC mip pictures", false);
+            return probe_finish(stdout, 1);
         }
         wanted += 2 * chain.levels;
-        const Result mine = warp_only ? theirs : run(ours, chain);
+        const Result mine = reference_only ? theirs : run(ours, chain);
         if (!mine.made) {
             std::printf("%s %ux%ux%u: not made, 0x%08lx BAD\n", chain.name, chain.width,
                 chain.height, chain.levels, static_cast<unsigned long>(mine.status));
@@ -463,11 +494,11 @@ int main(int argc, char **argv)
             }
             drawn += 2;
             judge(chain, level, "whole-view", mine, mine.levels[level].whole,
-                warp_only ? nullptr : &theirs.levels[level].whole);
+                reference_only ? nullptr : &theirs.levels[level].whole);
             judge(chain, level, "level-view", mine, mine.levels[level].alone,
-                warp_only ? nullptr : &theirs.levels[level].alone);
+                reference_only ? nullptr : &theirs.levels[level].alone);
         }
-        if (!warp_only) {
+        if (!reference_only) {
             const HRESULT removed = ours.device->GetDeviceRemovedReason();
             if (FAILED(removed)) {
                 std::printf("vGPU device removed: 0x%08lx\n", static_cast<unsigned long>(removed));
@@ -476,8 +507,15 @@ int main(int argc, char **argv)
             }
         }
     }
+    drain(reference);
+    if (!reference_only) {
+        drain(ours);
+    }
     std::printf("%s: pictures=%u of %u failures=%d tolerance=%u%s\n",
         failures || drawn != wanted ? "FAIL" : "PASS", drawn, wanted, failures, TOLERANCE,
-        warp_only ? " (WARP against the decode)" : "");
-    return failures || drawn != wanted ? 1 : 0;
+        options.adapter == PROBE_WARP ? " (WARP against the decode)" :
+        options.adapter == PROBE_BASIC_RENDER ? " (Basic Render against the decode)" : "");
+    const bool passed = failures == 0 && drawn == wanted;
+    probe_result(stdout, "BC mip pictures", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

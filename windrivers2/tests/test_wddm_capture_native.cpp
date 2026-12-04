@@ -12,6 +12,7 @@
 // Usage: test_wddm_capture_native <osvgpu-shader-compiler.dll> [--compile-only]
 // Exit 0: every byte equal at both sizes (or both programs compiled).
 #define WIN32_NO_STATUS
+#include "native_harness/harness.h"
 #include <dxgi1_4.h>
 #undef WIN32_NO_STATUS
 #include <winternl.h>
@@ -46,8 +47,8 @@ static bool find_adapter(LUID &luid)
         IDXGIAdapter1 *adapter = nullptr;
         if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
         DXGI_ADAPTER_DESC1 desc{};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10de &&
-            desc.DeviceId == 0x26b1) {
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && probe_adapter_matches(PROBE_OURS, desc.Description,
+                desc.VendorId, desc.DeviceId, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)) {
             luid = desc.AdapterLuid;
             found = true;
         }
@@ -263,28 +264,56 @@ static bool run_size(LUID luid, const osvgpu_spirv_compute_profile *programs, ui
     return passed && released;
 }
 
+static int finish(const char *label, int status)
+{
+    probe_result(stdout, label, status == 0);
+    return probe_finish(stdout, status);
+}
+
+struct capture_args {
+    const char *compiler = nullptr;
+    bool compile_only = false;
+};
+
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &args = *static_cast<capture_args *>(data);
+    if (!std::strcmp(argv[0], "--compile-only") && !args.compile_only) {
+        args.compile_only = true;
+        return 1;
+    }
+    if (!args.compiler && argv[0][0] && argv[0][0] != '-') {
+        args.compiler = argv[0];
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    probe_options options{};
+    capture_args mode;
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        options.adapter != PROBE_OURS || !mode.compiler)
+        return finish("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool compile_only = argc == 3 && !std::strcmp(argv[2], "--compile-only");
-    if (argc != 2 && !compile_only) return 2;
     char path[MAX_PATH];
-    const DWORD length = GetFullPathNameA(argv[1], MAX_PATH, path, nullptr);
-    if (!length || length >= MAX_PATH) return 2;
+    const DWORD length = GetFullPathNameA(mode.compiler, MAX_PATH, path, nullptr);
+    if (!length || length >= MAX_PATH) return finish("compiler path", 2);
     HMODULE module = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!module) return failed("load-compiler", GetLastError()), 1;
+    if (!module) return failed("load-compiler", GetLastError()), finish("compiler setup", 2);
     const auto compile = reinterpret_cast<compile_fn>(reinterpret_cast<void *>(
         GetProcAddress(module, "osvgpu_compiler_compile_spirv_compute_profile")));
     const auto release = reinterpret_cast<osvgpu_compiler_free_fn>(reinterpret_cast<void *>(
         GetProcAddress(module, "osvgpu_compiler_free")));
-    if (!compile || !release) return failed("compiler-exports"), 1;
+    if (!compile || !release) return failed("compiler-exports"), finish("compiler setup", 2);
     static osvgpu_spirv_compute_profile programs[2];
     for (int plane = 0; plane < 2; ++plane)
-        if (!compile_plane(plane, compile, programs[plane])) return 1;
+        if (!compile_plane(plane, compile, programs[plane])) return finish("compiler checks", 1);
     bool passed = true;
-    if (!compile_only) {
+    if (!mode.compile_only) {
         LUID luid{};
-        if (!find_adapter(luid)) return 1;
+        if (!find_adapter(luid)) return finish("adapter setup", 2);
         const uint32_t sizes[][2] = {{1280, 800}, {1920, 1080}};
         for (const auto &size : sizes)
             if (!run_size(luid, programs, size[0], size[1])) {
@@ -295,6 +324,6 @@ int main(int argc, char **argv)
     for (int plane = 0; plane < 2; ++plane)
         release(&programs[plane].native.program);
     std::printf("%s colour pass %s\n", passed ? "PASS" : "FAIL",
-        compile_only ? "compile" : "on the GPU");
-    return passed ? 0 : 1;
+        mode.compile_only ? "compile" : "on the GPU");
+    return finish("capture native", passed ? 0 : 1);
 }

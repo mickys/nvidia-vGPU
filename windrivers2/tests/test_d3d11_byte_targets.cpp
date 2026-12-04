@@ -60,7 +60,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 #include "../src/um/osvgpu_d3d11_draw_replay.hpp"
 
 namespace {
@@ -104,24 +104,8 @@ void need(HRESULT status, const char *what)
 {
     if (SUCCEEDED(status)) return;
     printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
-    std::exit(2);
-}
-
-IDXGIAdapter *our_adapter()
-{
-    IDXGIFactory *factory = nullptr;
-    need(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-         "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU"))
-            return adapter;
-        adapter->Release();
-    }
-    puts("Open Source vGPU adapter not found");
-    std::exit(2);
+    probe_result(stdout, "D3D11 operation", false);
+    std::exit(probe_finish(stdout, 2));
 }
 
 struct gpu {
@@ -134,24 +118,32 @@ struct gpu {
     ID3D11RasterizerState *scissored = nullptr;
 };
 
+static void drain(const gpu &side)
+{
+    if (FAILED(probe_d3d11_drain(side.device, side.context, 5000))) {
+        probe_result(stdout, "context drain", false);
+        std::exit(probe_finish(stdout, 1));
+    }
+}
+
+
 struct constant_data {
     UINT salt[4];
     float colour[4];
 };
 
-gpu create_gpu(bool warp, UINT flags = 0)
+gpu create_gpu(probe_adapter adapter, UINT flags = 0)
 {
     gpu g;
-    IDXGIAdapter *adapter = warp ? nullptr : our_adapter();
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_10_0;
-    need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, flags, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
-    printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n", warp ? "warp" : "ours",
-        selected);
+    if (FAILED(probe_d3d11_create(adapter, flags, levels, 3, &g.device, &g.context))) {
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
+    printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n",
+        adapter == PROBE_OURS ? "ours" : adapter == PROBE_WARP ? "warp" : "basic-render",
+        g.device->GetFeatureLevel());
     const char *const entries[] = {"vs", "ps_pattern", "ps_constant", "ps_sample"};
     ID3DBlob *code[4] = {};
     for (UINT i = 0; i < 4; ++i)
@@ -481,23 +473,20 @@ void reference_pattern(const char *name, DXGI_FORMAT format, UINT width, UINT he
     }
 }
 
-void feature_levels()
+void feature_levels(probe_adapter adapter)
 {
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     for (D3D_FEATURE_LEVEL level : levels) {
-        IDXGIAdapter *adapter = our_adapter();
         ID3D11Device *device = nullptr;
         ID3D11DeviceContext *context = nullptr;
-        D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_9_1;
-        const HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
-            &level, 1, D3D11_SDK_VERSION, &device, &selected, &context);
+        const HRESULT status = probe_d3d11_create(adapter, 0, &level, 1, &device, &context);
+        const D3D_FEATURE_LEVEL selected = device ? device->GetFeatureLevel() : D3D_FEATURE_LEVEL_9_1;
         char label[96];
         snprintf(label, sizeof(label), "device at feature level 0x%x alone hr=0x%08lx got=0x%x",
             level, static_cast<unsigned long>(status), selected);
         judge(label, SUCCEEDED(status) && selected == level);
         if (context) context->Release();
         if (device) device->Release();
-        adapter->Release();
     }
 }
 
@@ -907,9 +896,11 @@ gpu create_warp_10_1()
 {
     gpu g;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
-    need(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &g.device, nullptr,
-        &g.context), "D3D11CreateDevice WARP 10_1");
+    if (FAILED(probe_d3d11_create(PROBE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &level, 1, &g.device, &g.context))) {
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     return g;
 }
 
@@ -946,12 +937,12 @@ void print_picture(const char *who, const char *scene, const std::vector<BYTE> &
 
 void d2d_replay_cases()
 {
-    gpu ours = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
-    gpu warp = create_gpu(true, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    gpu ours = create_gpu(PROBE_OURS, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    gpu warp = create_gpu(PROBE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
     gpu warp101 = create_warp_10_1();
     // A device of its own for the draws that are watched: made here, hooked
     // before Direct2D has used it.
-    gpu watched = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    gpu watched = create_gpu(PROBE_OURS, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
     printf("feature levels ours=0x%x watched=0x%x warp=0x%x warp101=0x%x\n",
         ours.device->GetFeatureLevel(), watched.device->GetFeatureLevel(),
         warp.device->GetFeatureLevel(), warp101.device->GetFeatureLevel());
@@ -964,7 +955,7 @@ void d2d_replay_cases()
     if (!draw_replay::attach(watched.device, watched.context) ||
         !draw_replay::attach(counted.device, counted.context)) {
         puts("the draw hooks could not be installed");
-        std::exit(2);
+        std::exit(probe_finish(stdout, 2));
     }
     const struct { d2d_scene scene; const char *name; UINT texel; } scenes[] = {
         {D2D_ANTIALIASED, "shapes", 1}, {D2D_MASK, "mask", 4}};
@@ -1051,32 +1042,63 @@ void d2d_replay_cases()
         draw_replay::draw_number == 1);
     // The helper's account of depth: a draw with a depth view cannot be repeated.
     judge("replay: no watched draw had a depth view", draw_replay::report_depth());
+    drain(ours);
+    drain(warp);
+    drain(warp101);
+    drain(watched);
+    drain(counted);
 }
 
 } // namespace
 
+enum class byte_mode { normal, mrt_d2d, d2d_replay };
+
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &mode = *static_cast<byte_mode *>(data);
+    if (mode != byte_mode::normal) return 0;
+    if (!strcmp(argv[0], "--mrt-d2d")) mode = byte_mode::mrt_d2d;
+    else if (!strcmp(argv[0], "--d2d-replay")) mode = byte_mode::d2d_replay;
+    else return 0;
+    return 1;
+}
+
+static int finish_checks()
+{
+    printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
+    const bool passed = failures == 0;
+    probe_result(stdout, "byte targets", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
+}
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc == 2 && !strcmp(argv[1], "--d2d-replay")) {
-        d2d_replay_cases();
-        printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-        return failures ? 1 : 0;
+    byte_mode mode = byte_mode::normal;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        (mode != byte_mode::normal && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    if (argc == 2 && !strcmp(argv[1], "--mrt-d2d")) {
-        gpu ours = create_gpu(false, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
-            warp = create_gpu(true, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    if (mode == byte_mode::d2d_replay) {
+        d2d_replay_cases();
+        return finish_checks();
+    }
+    if (mode == byte_mode::mrt_d2d) {
+        gpu ours = create_gpu(PROBE_OURS, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+            warp = create_gpu(PROBE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
         mrt_cases(ours, warp);
         d2d_cases(ours, warp);
-        printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-        return failures ? 1 : 0;
+        drain(ours);
+        drain(warp);
+        return finish_checks();
     }
-    if (argc != 1) {
-        printf("usage: %s [--mrt-d2d | --d2d-replay]\n", argv[0]);
-        return 2;
-    }
-    feature_levels();
-    gpu ours = create_gpu(false), warp = create_gpu(true);
+    const bool paired = options.adapter == PROBE_OURS;
+    gpu ours = create_gpu(options.adapter);
+    feature_levels(options.adapter);
+    gpu warp;
+    if (paired) warp = create_gpu(PROBE_WARP);
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_R8_UNORM, "R8"}, {DXGI_FORMAT_A8_UNORM, "A8"}};
     // Inside one 64x8 block, not a multiple of it, and a full screen.
@@ -1087,15 +1109,22 @@ int main(int argc, char **argv)
             std::vector<snapshot> a, b;
             printf("=== %s %ux%u\n", f.name, size.width, size.height);
             run_scene(ours, f.format, size.width, size.height, a);
-            run_scene(warp, f.format, size.width, size.height, b);
-            reference_pattern(f.name, f.format, size.width, size.height, b);
-            compare(f.name, size.width, size.height, a, b);
+            if (paired) {
+                run_scene(warp, f.format, size.width, size.height, b);
+                reference_pattern(f.name, f.format, size.width, size.height, b);
+                compare(f.name, size.width, size.height, a, b);
+            } else {
+                reference_pattern(f.name, f.format, size.width, size.height, a);
+            }
             char label[96];
             snprintf(label, sizeof(label), "%s %ux%u device still there", f.name, size.width,
                 size.height);
             judge(label, ours.device->GetDeviceRemovedReason() == S_OK);
         }
     }
-    printf("%s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-    return failures ? 1 : 0;
+    drain(ours);
+    if (paired) {
+        drain(warp);
+    }
+    return finish_checks();
 }

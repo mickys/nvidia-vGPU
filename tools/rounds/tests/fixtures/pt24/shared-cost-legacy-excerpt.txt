@@ -1,0 +1,22 @@
+guest dir W:\G03\goal5-03-m-175918
+done=True
+lines=54
+==== legacy 256 256
+Config kind=legacy size=256x256 opens=20
+CreateUs=278927.5
+ConsumerSampledExact=256x256 opens=20
+Open FirstUs=1406.2 MedianUs=1943.1 MaxUs=3959.2 Samples=20
+FirstUse FirstUs=254398.6 MedianUs=97048.9 MaxUs=283307.2 Samples=20
+ProducerSeesConsumerWrite=exact
+ProducerSeesConsumerWrite=exact
+PASS
+exit=0
+==== nt 800 600
+Config kind=nt size=800x600 opens=20
+CreateUs=105132.0
+ConsumerSampledExact=800x600 opens=20
+Open FirstUs=1155.2 MedianUs=1212.5 MaxUs=1763.8 Samples=20
+FirstUse FirstUs=5705.5 MedianUs=6367.4 MaxUs=8231.4 Samples=20
+ProducerSeesConsumerWrite=exact
+PASS
+exit=0

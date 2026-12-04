@@ -1,0 +1,18 @@
+check device at feature level 0xa100 alone hr=0x00000000 got=0xa100 PASS
+check device at feature level 0xa000 alone hr=0x00000000 got=0xa000 PASS
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e5a MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_29171b3375119dac\osvgpu-wddm-umd.dll
+ours default feature level 0xa100
+warp default feature level 0xb000
+check R8 CheckFormatSupport hr=0x00000000 support=0x00d6f3f3 render_target=1 blendable=1, create SRV+RT hr=0x00000000 PASS
+=== R8 16x4
+check R8 16x4 WARP's pattern is the expected one, wrong=0 PASS
+check A8 1280x800 write mask alpha only: differing bytes=0 of 1024000, largest=0, allowed=0 PASS
+check A8 1280x800 write mask green and blue: differing bytes=0 of 1024000, largest=0, allowed=0 PASS
+check A8 1280x800 rectangle update of a drawn target: differing bytes=0 of 1024000, largest=0, allowed=0 PASS
+check A8 1280x800 add over the update: differing bytes=0 of 1024000, largest=0, allowed=0 PASS
+check A8 1280x800 copy of a drawn target into a sampled texture: differing bytes=0 of 1024000, largest=0, allowed=0 PASS
+check A8 1280x800 target sampled after a draw: differing bytes=0 of 4096000, largest=0, allowed=0 PASS
+check A8 1280x800 copy sampled: differing bytes=0 of 4096000, largest=0, allowed=0 PASS
+check A8 1280x800 device still there PASS
+PASS checks=220 failures=0

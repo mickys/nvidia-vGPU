@@ -42,38 +42,33 @@ test_active_display_paths.exe	offline; test-active-display-paths runs this progr
 test_capture_program_compile.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_compiler_null_multisample.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. shader compiler unit program with local inputs.
 test_d3d10_present_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_aperture_pressure.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_array_sample.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_bc1_srgb_slots.exe	unresolved; PT-21:  trial 6321 is the default WARP match but lacks a session/deadline receipt. The 300 s interactive receipt used trial 1386 from a different branch and profile.
+test_d3d11_aperture_pressure.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_bc_mips.exe	unresolved; PT-21:  #366 decode invocation needs a guest fixture path; qualify an independent mode or declare fixture staging.
 test_d3d11_byte_targets.exe	unresolved; PT-21:  #212 trial 1386 produced a WARP match but predates changes to byte-target update/copy routes. Requalify current cases.
-test_d3d11_device_cycle.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_dynamic_buffers.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_device_cycle.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
+test_d3d11_dynamic_buffers.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_fp16_hdr.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_large_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_mip_upload.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_one_row_pitch.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_opened_surfaces.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_rgba32f_staging.exe	unresolved; PT-21:  retained #257 PASS on trial 6320 or 1386 predates the current creation/copy/update routes. Requalify and record the deadline.
-test_d3d11_shared_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_short_update.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_large_upload.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
+test_d3d11_mip_upload.exe	unresolved; PT-24: capture current default, BGRX8 and paired level-zero modes, including the trace-enabled package for level-zero.
+test_d3d11_one_row_pitch.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
+test_d3d11_opened_surfaces.exe	unresolved; PT-24: display-owned surfaces require a desktop output; capture each mode and the WARP output-availability control on c04.
+test_d3d11_rgba32f_staging.exe	unresolved; PT-24: retained #257 PASS predates the current creation/copy/update routes; requalify paired and standalone reference modes.
+test_d3d11_shared_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
+test_d3d11_short_update.exe	unresolved; PT-24: retained #276 trial failed 6 BC1 runs; requalify current D3D10/D3D11 vGPU and WARP results.
 test_d3d11_srgb_border.exe	unresolved; PT-21:  qualify a verdict for the in-process WARP comparison; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_srgb_precision.exe	unresolved; PT-21:  qualify the current float precision and roundtrip modes; the harness port retains diagnostic measurements and exit behavior.
-test_d3d11_texarray_read.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_unorm_clear.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d11_upload_cost.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
+test_d3d11_upload_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_vertex_formats.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d12_device.exe	unresolved; PT-21:  update rejection assertions for native queues and committed buffers after b256a330f and b81ae3918, then requalify.
+test_d3d12_device.exe	unresolved; PT-21:  qualify native queue and committed upload buffer creation assertions with the current profile, invocation, session and deadline.
 test_d3d12_device_harness.exe	unresolved; PT-21: the PT-23 harness port retains the pre-#29 queue and committed-buffer rejection assertions. Update them and requalify.
 test_d3d9_alpha_test.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_app_calls.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_max_mip_level.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
-test_d3d9_reference.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
+test_d3d9_reference.exe	offline; test-d3d9-reference-format runs this program. CPU-only reference identity and file-format checks.
 test_d3d9_surface_ops.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_textured_draw.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_unbound_stage.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_untransformed.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
-test_d3d9_window_ops.exe	unresolved; PT-21 and PT-26:  #376 flipex-opaque-argb used a patched binary. Record the current interactive invocation and Microsoft comparison.
 test_desktop_adapter_identity.exe	offline; test-desktop-adapter-identity runs this program. asserts joins against synthetic Snapshot and DesktopPrimary data.
 test_gl_attribute_groups.exe	offline; test-gl-attribute-groups runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
 test_gl_client_array_pixels.exe	offline; test-gl-client-array-types runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
@@ -216,7 +211,7 @@ test_wddm_present_pitch.exe	offline; test-wddm-present-pitch runs this program. 
 test_wddm_stop.exe	offline; test-wddm-stop runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual.exe	offline; test-wddm-virtual runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.
-test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path.
+test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path. Microsoft GDI Generic is an RGB control; an equivalent Microsoft RGBA ICD reference is pending.
 wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 
 # Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.

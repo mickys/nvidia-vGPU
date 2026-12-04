@@ -1,0 +1,92 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e1c MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_cdf0e091ce531c2f\osvgpu-wddm-umd.dll
+vgpu CreatePixelShader ps_sample hr=0x00000000
+vgpu CreatePixelShader ps_load hr=0x00000000
+vgpu CreatePixelShader ps_orig_sample hr=0x00000000
+vgpu CreatePixelShader ps_orig_load hr=0x00000000
+vgpu CreatePixelShader ps_oob hr=0x00000000
+warp CreatePixelShader ps_sample hr=0x00000000
+warp CreatePixelShader ps_load hr=0x00000000
+warp CreatePixelShader ps_orig_sample hr=0x00000000
+warp CreatePixelShader ps_orig_load hr=0x00000000
+warp CreatePixelShader ps_oob hr=0x00000000
+vgpu SampleLevel layer=0 mip=0 texel(0,0): 17,20,23,26 matches pattern
+vgpu SampleLevel layer=1 mip=0 texel(0,0): 70,73,76,79 matches pattern
+vgpu SampleLevel layer=2 mip=0 texel(0,0): 123,126,129,132 matches pattern
+vgpu SampleLevel layer=3 mip=0 texel(0,0): 176,179,182,185 matches pattern
+vgpu Load layer=0 mip=0 texel(0,0): 17,20,23,26 matches pattern
+vgpu Load layer=1 mip=0 texel(0,0): 70,73,76,79 matches pattern
+vgpu Load layer=2 mip=0 texel(0,0): 123,126,129,132 matches pattern
+vgpu Load layer=3 mip=0 texel(0,0): 176,179,182,185 matches pattern
+vgpu SampleLevel layer=0 mip=1 texel(0,0): 48,51,54,57 matches pattern
+vgpu SampleLevel layer=1 mip=1 texel(0,0): 101,104,107,110 matches pattern
+vgpu SampleLevel layer=2 mip=1 texel(0,0): 154,157,160,163 matches pattern
+vgpu SampleLevel layer=3 mip=1 texel(0,0): 207,210,213,216 matches pattern
+vgpu Load layer=0 mip=1 texel(0,0): 48,51,54,57 matches pattern
+vgpu Load layer=1 mip=1 texel(0,0): 101,104,107,110 matches pattern
+vgpu Load layer=2 mip=1 texel(0,0): 154,157,160,163 matches pattern
+vgpu Load layer=3 mip=1 texel(0,0): 207,210,213,216 matches pattern
+vgpu SampleLevel layer=0 mip=2 texel(0,0): 79,82,85,88 matches pattern
+vgpu SampleLevel layer=1 mip=2 texel(0,0): 132,135,138,141 matches pattern
+vgpu SampleLevel layer=2 mip=2 texel(0,0): 185,188,191,194 matches pattern
+vgpu SampleLevel layer=3 mip=2 texel(0,0): 238,241,244,247 matches pattern
+vgpu Load layer=0 mip=2 texel(0,0): 79,82,85,88 matches pattern
+vgpu Load layer=1 mip=2 texel(0,0): 132,135,138,141 matches pattern
+vgpu Load layer=2 mip=2 texel(0,0): 185,188,191,194 matches pattern
+vgpu Load layer=3 mip=2 texel(0,0): 238,241,244,247 matches pattern
+vgpu SampleLevel layer=0 mip=3 texel(0,0): 110,113,116,119 matches pattern
+vgpu SampleLevel layer=1 mip=3 texel(0,0): 163,166,169,172 matches pattern
+vgpu SampleLevel layer=2 mip=3 texel(0,0): 216,219,222,225 matches pattern
+vgpu SampleLevel layer=3 mip=3 texel(0,0): 13,16,19,22 matches pattern
+vgpu Load layer=0 mip=3 texel(0,0): 110,113,116,119 matches pattern
+vgpu Load layer=1 mip=3 texel(0,0): 163,166,169,172 matches pattern
+vgpu Load layer=2 mip=3 texel(0,0): 216,219,222,225 matches pattern
+vgpu Load layer=3 mip=3 texel(0,0): 13,16,19,22 matches pattern
+vgpu Load layer=-1 mip=0: 0,0,0,0
+vgpu Load layer=4 mip=0: 0,0,0,0
+vgpu Load layer=0 mip=4: 0,0,0,0
+vgpu control (never drawn, the clear colour): 255,0,255,255
+vgpu orig SampleLevel(t1, layer 0, level 0): 17,20,23,26 (matches)
+vgpu orig Load(t1, layer 0, level 2 from b0): 79,82,85,88 (matches)
+vgpu: device not removed
+warp SampleLevel layer=0 mip=0 texel(0,0): 17,20,23,26 matches pattern
+warp SampleLevel layer=1 mip=0 texel(0,0): 70,73,76,79 matches pattern
+warp SampleLevel layer=2 mip=0 texel(0,0): 123,126,129,132 matches pattern
+warp SampleLevel layer=3 mip=0 texel(0,0): 176,179,182,185 matches pattern
+warp Load layer=0 mip=0 texel(0,0): 17,20,23,26 matches pattern
+warp Load layer=1 mip=0 texel(0,0): 70,73,76,79 matches pattern
+warp Load layer=2 mip=0 texel(0,0): 123,126,129,132 matches pattern
+warp Load layer=3 mip=0 texel(0,0): 176,179,182,185 matches pattern
+warp SampleLevel layer=0 mip=1 texel(0,0): 48,51,54,57 matches pattern
+warp SampleLevel layer=1 mip=1 texel(0,0): 101,104,107,110 matches pattern
+warp SampleLevel layer=2 mip=1 texel(0,0): 154,157,160,163 matches pattern
+warp SampleLevel layer=3 mip=1 texel(0,0): 207,210,213,216 matches pattern
+warp Load layer=0 mip=1 texel(0,0): 48,51,54,57 matches pattern
+warp Load layer=1 mip=1 texel(0,0): 101,104,107,110 matches pattern
+warp Load layer=2 mip=1 texel(0,0): 154,157,160,163 matches pattern
+warp Load layer=3 mip=1 texel(0,0): 207,210,213,216 matches pattern
+warp SampleLevel layer=0 mip=2 texel(0,0): 79,82,85,88 matches pattern
+warp SampleLevel layer=1 mip=2 texel(0,0): 132,135,138,141 matches pattern
+warp SampleLevel layer=2 mip=2 texel(0,0): 185,188,191,194 matches pattern
+warp SampleLevel layer=3 mip=2 texel(0,0): 238,241,244,247 matches pattern
+warp Load layer=0 mip=2 texel(0,0): 79,82,85,88 matches pattern
+warp Load layer=1 mip=2 texel(0,0): 132,135,138,141 matches pattern
+warp Load layer=2 mip=2 texel(0,0): 185,188,191,194 matches pattern
+warp Load layer=3 mip=2 texel(0,0): 238,241,244,247 matches pattern
+warp SampleLevel layer=0 mip=3 texel(0,0): 110,113,116,119 matches pattern
+warp SampleLevel layer=1 mip=3 texel(0,0): 163,166,169,172 matches pattern
+warp SampleLevel layer=2 mip=3 texel(0,0): 216,219,222,225 matches pattern
+warp SampleLevel layer=3 mip=3 texel(0,0): 13,16,19,22 matches pattern
+warp Load layer=0 mip=3 texel(0,0): 110,113,116,119 matches pattern
+warp Load layer=1 mip=3 texel(0,0): 163,166,169,172 matches pattern
+warp Load layer=2 mip=3 texel(0,0): 216,219,222,225 matches pattern
+warp Load layer=3 mip=3 texel(0,0): 13,16,19,22 matches pattern
+warp Load layer=-1 mip=0: 0,0,0,0
+warp Load layer=4 mip=0: 0,0,0,0
+warp Load layer=0 mip=4: 0,0,0,0
+warp control (never drawn, the clear colour): 255,0,255,255
+warp orig SampleLevel(t1, layer 0, level 0): 17,20,23,26 (matches)
+warp orig Load(t1, layer 0, level 2 from b0): 79,82,85,88 (matches)
+warp: device not removed
+PASS: every in-range reading matches
+exit=0

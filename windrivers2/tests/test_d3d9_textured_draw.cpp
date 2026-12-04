@@ -8,6 +8,7 @@
 // Usage: test_d3d9_textured_draw [--dynamic-narrow | --dynamic-dxt]
 // Use --capture-reference FILE or --compare-reference FILE with --dynamic-dxt.
 // Exit 0: pass. 1: a check failed. 2: invalid arguments, device or reference.
+#include "d3d9_probe.hpp"
 #include "d3d9_reference.h"
 
 #include <windows.h>
@@ -1659,34 +1660,40 @@ static void run()
     argb->Release();
 }
 
-static int run_program(int argc, char **argv)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
-    for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--capture-reference") && i + 1 < argc && !reference.capture)
-            reference.capture = argv[++i];
-        else if (!strcmp(argv[i], "--compare-reference") && i + 1 < argc && !reference.compare)
-            reference.compare = argv[++i];
-        else if (!strcmp(argv[i], "--dynamic-narrow"))
-            narrow_only = true;
-        else if (!strcmp(argv[i], "--dynamic-dxt"))
-            dxt_only = true;
-        else {
-            puts("use --dynamic-dxt with --capture-reference FILE or --compare-reference FILE");
-            return 2;
+    D3D9Options options;
+    const auto parse = [](int count, char *const *args, void *) {
+        if (count > 1 && args[1][0] && strncmp(args[1], "--", 2)) {
+            if (!strcmp(args[0], "--capture-reference") && !reference.capture) {
+                reference.capture = args[1];
+                return 2;
+            }
+            if (!strcmp(args[0], "--compare-reference") && !reference.compare) {
+                reference.compare = args[1];
+                return 2;
+            }
         }
-    }
-    if ((reference.capture || reference.compare) && (!dxt_only || narrow_only ||
-            (reference.capture && reference.compare))) return 2;
-    if (!reference.load(dxt_schema, dxt_values)) return 2;
+        if (!strcmp(args[0], "--dynamic-narrow") && !narrow_only) {
+            narrow_only = true;
+            return 1;
+        }
+        if (!strcmp(args[0], "--dynamic-dxt") && !dxt_only) {
+            dxt_only = true;
+            return 1;
+        }
+        return 0;
+    };
+    if (!options.parse(argc, argv, parse, nullptr) || (narrow_only && dxt_only) ||
+        ((reference.capture || reference.compare) && !dxt_only) ||
+        (reference.capture && reference.compare) ||
+        ((reference.capture || reference.compare) && options.common.adapter != PROBE_OURS))
+        return d3d9_setup_failure("arguments");
+    if (reference.capture) options.common.adapter = PROBE_BASIC_RENDER;
+    if (!reference.load(dxt_schema, dxt_values))
+        return d3d9_setup_failure("reference input");
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) { puts("Direct3DCreate9 failed"); return 2; }
-    UINT ordinal;
-    if (!d3d9_reference::select(d3d, reference.capture, ordinal, reference.identity)) {
-        d3d->Release();
-        return 2;
-    }
-    d3d9_reference::print_caps(d3d, ordinal);
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -1695,58 +1702,45 @@ static int run_program(int argc, char **argv)
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
-    const HRESULT created = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
-    if (FAILED(created)) {
-        d3d9_reference::print_identity(reference.identity);
-        printf("D3D9 HAL CreateDevice unavailable: 0x%08lx\n",
-               static_cast<unsigned long>(created));
-        d3d->Release();
-        DestroyWindow(window);
-        return 2;
-    }
-    const bool verified = d3d9_reference::check_device(reference.identity, reference.capture);
-    if (!verified && (reference.capture || reference.compare)) {
-        puts("device identity verification failed");
-        device->Release();
-        d3d->Release();
-        DestroyWindow(window);
-        return 2;
-    }
-    if (!verified) ++failures;
+    if (FAILED(d3d9_create(d3d, options.common.adapter, pp, &device)))
+        return d3d9_setup_failure("device creation");
+    D3DDEVICE_CREATION_PARAMETERS created = {};
+    if (FAILED(device->GetCreationParameters(&created)) ||
+        !d3d9_reference::identify(d3d, created.AdapterOrdinal, reference.identity) ||
+        !d3d9_reference::check_device(reference.identity, options.common.adapter == PROBE_BASIC_RENDER))
+        return d3d9_setup_failure("device identity");
+    d3d9_reference::print_caps(d3d, created.AdapterOrdinal);
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
         printf("TextureOpCaps=0x%08lx MaxTextureBlendStages=%lu MaxSimultaneousTextures=%lu\n",
                caps.TextureOpCaps, caps.MaxTextureBlendStages, caps.MaxSimultaneousTextures);
-    if (CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
-            0, FALSE, &target, nullptr)) &&
-        CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
-            D3DPOOL_SYSTEMMEM, &readback, nullptr)) &&
-        CALL(device->SetRenderTarget(0, target))) {
-        CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
-        CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
-        CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
-        filter(D3DTEXF_POINT);
-        address(D3DTADDRESS_WRAP);
-        run();
-    }
+    if (!CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+            0, FALSE, &target, nullptr)) ||
+        !CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM, &readback, nullptr)) ||
+        !CALL(device->SetRenderTarget(0, target)))
+        return d3d9_setup_failure("render setup");
+    CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
+    CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
+    filter(D3DTEXF_POINT);
+    address(D3DTADDRESS_WRAP);
+    if (failures) return d3d9_setup_failure("render setup");
+    run();
     IDirect3DSurface9 *back = nullptr;
     if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) {
         CALL(device->SetRenderTarget(0, back));
         back->Release();
     }
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
     if (readback) readback->Release();
     if (target) target->Release();
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();
     DestroyWindow(window);
-    if (!failures && !left && !reference.save(dxt_schema, dxt_values)) return 2;
+    if (!failures && !left && !reference.save(dxt_schema, dxt_values))
+        return d3d9_setup_failure("reference output");
     printf("%s failures=%u\n", failures || left ? "FAIL" : "PASS", failures);
-    return failures || left ? 1 : 0;
-}
-
-int main(int argc, char **argv)
-{
-    return d3d9_reference::exit_line(run_program(argc, argv));
+    return d3d9_verdict("textured draw", !failures && !left);
 }

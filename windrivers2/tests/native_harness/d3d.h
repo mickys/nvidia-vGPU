@@ -14,6 +14,10 @@
 extern "C" {
 #endif
 
+// For probes that need the ordinal before creation, or create a D3D9Ex device.
+HRESULT probe_d3d9_select(IDirect3D9 *runtime, enum probe_adapter kind, UINT *ordinal);
+bool probe_d3d9_verify(IDirect3DDevice9 *device, enum probe_adapter kind, UINT ordinal);
+
 // Successful creation transfers the returned COM reference(s) to the caller.
 HRESULT probe_d3d9_create(IDirect3D9 *runtime, enum probe_adapter kind, HWND focus,
                           DWORD behavior, const D3DPRESENT_PARAMETERS *present,

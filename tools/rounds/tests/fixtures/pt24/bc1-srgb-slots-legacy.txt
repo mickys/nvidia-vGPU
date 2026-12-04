@@ -1,0 +1,47 @@
+WARP t0 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+WARP t0 with s0: endpoint 0 pixel 3b390eff
+WARP t0 with s0: endpoint 1 pixel 0e0d90ff
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006df8 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_993c2cdeb45a9ccf\osvgpu-wddm-umd.dll
+vGPU t0 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+vGPU t0 with s0: endpoint 0 pixel 3b390eff
+vGPU t0 with s0: endpoint 1 pixel 0e0d90ff
+vGPU against WARP, t0 with s0: compared, 0 of 64 channels differ, largest 0
+WARP t7 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+WARP t7 with s0: endpoint 0 pixel 3b390eff
+WARP t7 with s0: endpoint 1 pixel 0e0d90ff
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006df8 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_993c2cdeb45a9ccf\osvgpu-wddm-umd.dll
+vGPU t7 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+vGPU t7 with s0: endpoint 0 pixel 3b390eff
+vGPU t7 with s0: endpoint 1 pixel 0e0d90ff
+vGPU against WARP, t7 with s0: compared, 0 of 64 channels differ, largest 0
+WARP t7 with s3: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+WARP t7 with s3: endpoint 0 pixel 3b390eff
+WARP t7 with s3: endpoint 1 pixel 0e0d90ff
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006df8 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_993c2cdeb45a9ccf\osvgpu-wddm-umd.dll
+vGPU t7 with s3: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+vGPU t7 with s3: endpoint 0 pixel 3b390eff
+vGPU t7 with s3: endpoint 1 pixel 0e0d90ff
+vGPU against WARP, t7 with s3: compared, 0 of 64 channels differ, largest 0
+WARP t127 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+WARP t127 with s0: endpoint 0 pixel 3b390eff
+WARP t127 with s0: endpoint 1 pixel 0e0d90ff
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006df8 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_993c2cdeb45a9ccf\osvgpu-wddm-umd.dll
+vGPU t127 with s0: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+vGPU t127 with s0: endpoint 0 pixel 3b390eff
+vGPU t127 with s0: endpoint 1 pixel 0e0d90ff
+vGPU against WARP, t127 with s0: compared, 0 of 64 channels differ, largest 0
+WARP t5 Load, no sampler: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+WARP t5 Load, no sampler: endpoint 0 pixel 3b390eff
+WARP t5 Load, no sampler: endpoint 1 pixel 0e0d90ff
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006df8 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_993c2cdeb45a9ccf\osvgpu-wddm-umd.dll
+vGPU t5 Load, no sampler: drawn, 0 of 64 channels more than 1 from the sRGB decode, largest 0.382, device removed reason 0x00000000
+vGPU t5 Load, no sampler: endpoint 0 pixel 3b390eff
+vGPU t5 Load, no sampler: endpoint 1 pixel 0e0d90ff
+vGPU against WARP, t5 Load, no sampler: compared, 0 of 64 channels differ, largest 0
+PASS: checks=15 failures=0
+exit=0

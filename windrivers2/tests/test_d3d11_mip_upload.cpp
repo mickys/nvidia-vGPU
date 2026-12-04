@@ -48,7 +48,7 @@
 #include <string>
 #include <vector>
 #include "../include/osvgpu/umd_protocol.h"
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 static const UINT WIDTH = 1280, HEIGHT = 800, LOAD_SIZE = 2048;
 // An upload call shorter than this did not wait for the queued load. A judged
@@ -87,7 +87,7 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::exit(resource_result(operation, 2));
     }
 }
 
@@ -147,11 +147,11 @@ struct Gpu {
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *load = nullptr, *witness = nullptr, *draw_level = nullptr;
     ID3D11Buffer *constants = nullptr;
-    ID3D11Query *idle = nullptr;
     ID3D11BlendState *additive = nullptr;
     ID3D11RenderTargetView *load_view = nullptr;
     ID3D11Texture2D *pixel_before = nullptr, *pixel_after = nullptr, *pixel_read = nullptr;
     ID3D11RenderTargetView *before_view = nullptr, *after_view = nullptr;
+    ID3D11Query *idle = nullptr;
     UINT instances = 64;
     bool warp = false;
 };
@@ -169,12 +169,7 @@ static ID3D11Texture2D *texture(Gpu &gpu, UINT width, UINT height, UINT levels, 
 
 static void wait_idle(Gpu &gpu)
 {
-    gpu.context->End(gpu.idle);
-    gpu.context->Flush();
-    BOOL done = FALSE;
-    HRESULT hr;
-    while ((hr = gpu.context->GetData(gpu.idle, &done, sizeof(done), 0)) == S_FALSE) Sleep(0);
-    check(hr, "GetData");
+    resource_check(resource_wait_event(gpu.context, gpu.idle), "device drain");
 }
 
 static void draw(Gpu &gpu, ID3D11RenderTargetView *target, UINT width, UINT height,
@@ -218,15 +213,12 @@ static UINT read_pixel(Gpu &gpu, ID3D11Texture2D *source)
     return read_level(gpu, source, 0, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM)[0];
 }
 
-static bool open_gpu(Gpu &gpu, IDXGIAdapter *adapter, bool warp)
+static void open_gpu(Gpu &gpu, probe_adapter adapter)
 {
-    gpu.warp = warp;
+    gpu.warp = adapter != PROBE_OURS;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &gpu.device,
-        &selected, &gpu.context), "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(gpu.device, adapter)) return false;
+    resource_check(probe_d3d11_create(adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &level, 1, &gpu.device, &gpu.context), "device creation");
     const char *const entries[] = {"vs", "load", "witness", "draw_level"};
     ID3D11PixelShader **pixels[] = {nullptr, &gpu.load, &gpu.witness, &gpu.draw_level};
     ID3DBlob *vs_code = nullptr;
@@ -271,8 +263,6 @@ static bool open_gpu(Gpu &gpu, IDXGIAdapter *adapter, bool warp)
         0, TRUE, FALSE, FALSE, FALSE};
     ID3D11RasterizerState *raster;
     check(gpu.device->CreateRasterizerState(&raster_desc, &raster), "CreateRasterizerState");
-    const D3D11_QUERY_DESC query_desc = {D3D11_QUERY_EVENT, 0};
-    check(gpu.device->CreateQuery(&query_desc, &gpu.idle), "CreateQuery");
     ID3D11Texture2D *load_target = texture(gpu, LOAD_SIZE, LOAD_SIZE, 1, 1,
         DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0);
     gpu.pixel_before = texture(gpu, 1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
@@ -290,7 +280,9 @@ static bool open_gpu(Gpu &gpu, IDXGIAdapter *adapter, bool warp)
     gpu.context->PSSetSamplers(0, 1, &sampler);
     gpu.context->PSSetConstantBuffers(0, 1, &gpu.constants);
     gpu.context->RSSetState(raster);
-    return true;
+
+    const D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+    check(gpu.device->CreateQuery(&query, &gpu.idle), "CreateQuery");
 }
 
 // Sizes the load to about 300 ms from one measurement with `view` sampled, taken
@@ -762,7 +754,7 @@ static LevelZeroReceipt level_zero_receipt()
         receipt.data.version != OSVGPU_LEVEL_ZERO_TRACE_VERSION) {
         std::printf("Invalid level-zero KMD receipt: status=%ld bytes=%lu version=%u\n",
             status, bytes, receipt.data.version);
-        std::exit(2);
+        std::exit(resource_result("mip upload", 2));
     }
     receipt.present = true;
     return receipt;
@@ -1174,57 +1166,83 @@ static std::vector<Pixels> run_bgrx(Gpu &gpu)
 
 int main(int argc, char **argv)
 {
+    enum class Mode { Default, Bgrx, LevelZero, SelfTest, Validate };
+    Mode mode = Mode::Default;
+    bool warp_only = false;
+    char *path_arg = nullptr;
+    unsigned pid = 0;
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int count, char *const *args) {
+        if (mode != Mode::Default) return 0;
+        if (!std::strcmp(args[0], "--bgrx")) {
+            mode = Mode::Bgrx;
+            return 1;
+        }
+        if (!std::strcmp(args[0], "--level-zero-self-test")) {
+            mode = Mode::SelfTest;
+            return 1;
+        }
+        if (count < 3) return 0;
+        path_arg = args[2];
+        if (!std::strcmp(args[0], "--level-zero")) {
+            mode = Mode::LevelZero;
+            warp_only = !std::strcmp(args[1], "warp");
+            return warp_only || !std::strcmp(args[1], "paired") ? 3 : 0;
+        }
+        if (!std::strcmp(args[0], "--validate-level-zero-trace")) {
+            mode = Mode::Validate;
+            path_arg = args[1];
+            return resource_uint(args[2], pid) && pid ? 3 : 0;
+        }
+        return 0;
+    }) || !resource_adapter(options, warp_only) ||
+        ((mode == Mode::SelfTest || mode == Mode::Validate) && options.adapter != PROBE_OURS))
+        return resource_result("arguments", 2);
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc == 2 && !std::strcmp(argv[1], "--level-zero-self-test"))
-        return level_zero_self_test();
-    if (argc == 4 && !std::strcmp(argv[1], "--validate-level-zero-trace")) {
-        char *end = nullptr;
-        const ULONG pid = std::strtoul(argv[3], &end, 10);
-        return pid && !*end ? validate_level_zero_trace(argv[2], pid) : 2;
-    }
-    const bool level_zero = argc == 4 && !std::strcmp(argv[1], "--level-zero");
-    const bool warp_only = level_zero && !std::strcmp(argv[2], "warp");
-    if (level_zero && !warp_only && std::strcmp(argv[2], "paired")) return 2;
+    if (mode == Mode::SelfTest) return resource_result("level-zero self-test", level_zero_self_test());
+    if (mode == Mode::Validate) return resource_result("level-zero trace", validate_level_zero_trace(path_arg, pid));
+    const bool level_zero = mode == Mode::LevelZero;
+    const char *output_path = options.out_dir ? options.out_dir : path_arg;
     if (level_zero) {
-        const DWORD attributes = GetFileAttributesA(argv[3]);
+        const DWORD attributes = GetFileAttributesA(output_path);
         if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            std::puts("The raw-output directory must already exist");
-            return 2;
+            std::fprintf(stderr, "The raw-output directory must already exist\n");
+            return resource_result("output directory", 2);
         }
     }
     const struct { DXGI_FORMAT format; const char *name; } formats[] = {
         {DXGI_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8"}, {DXGI_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8"}};
-    if (warp_only) {
-        Gpu warp;
-        if (!open_gpu(warp, nullptr, true)) return 2;
-        for (const auto &f : formats) {
-            LevelZeroReceipt unused = {};
-            probe_level_zero(warp, f.format, f.name, false, argv[3], unused, nullptr, 0);
+    if (options.adapter != PROBE_OURS) {
+        Gpu reference;
+        open_gpu(reference, options.adapter);
+        if (level_zero) {
+            for (const auto &f : formats) {
+                LevelZeroReceipt unused = {};
+                probe_level_zero(reference, f.format, f.name, false, output_path, unused, nullptr, 0);
+            }
+        } else if (mode == Mode::Bgrx) {
+            run_bgrx(reference);
+        } else {
+            for (const auto &f : formats) {
+                run_format(reference, f.format, f.name);
+                run_power_of_two(reference, f.format, f.name);
+            }
         }
-        std::printf("%s level-zero WARP: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
-        return failures ? 1 : 0;
+        resource_check(probe_d3d11_drain(reference.device, reference.context, 5000), "device drain");
+        if (level_zero && options.adapter == PROBE_WARP)
+            std::printf("%s level-zero WARP: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
+        return resource_result("mip upload", failures ? 1 : 0);
     }
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-        "CreateDXGIFactory");
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
     if (level_zero) {
         Gpu ring, lock;
         // The UMD reads the flag at device creation. Each device retains its own value.
         if (!SetEnvironmentVariableW(L"OSVGPU_DIRECT_UPLOAD", L"1"))
             check(HRESULT_FROM_WIN32(GetLastError()), "Enable direct upload");
-        if (!open_gpu(ring, adapter, false)) return 2;
+        open_gpu(ring, PROBE_OURS);
         if (!SetEnvironmentVariableW(L"OSVGPU_DIRECT_UPLOAD", L"0"))
             check(HRESULT_FROM_WIN32(GetLastError()), "Disable direct upload");
-        if (!open_gpu(lock, adapter, false)) return 2;
+        open_gpu(lock, PROBE_OURS);
         const HMODULE umd = GetModuleHandleW(L"osvgpu-wddm-umd.dll");
         const auto address = umd ? GetProcAddress(umd, "OsvgpuLevelZeroUploadProbe") : nullptr;
         LevelZeroProbe probe = nullptr;
@@ -1232,19 +1250,19 @@ int main(int argc, char **argv)
         std::memcpy(&probe, &address, sizeof(probe));
         if (!probe) {
             std::puts("FAIL level-zero paired: loaded UMD has no probe export");
-            return 2;
+            return resource_result("mip upload", 2);
         }
         WCHAR path[MAX_PATH];
         const DWORD length = GetModuleFileNameW(umd, path, ARRAYSIZE(path));
-        if (!length || length >= ARRAYSIZE(path)) return 2;
+        if (!length || length >= ARRAYSIZE(path)) return resource_result("mip upload", 2);
         std::printf("loaded_umd=%ls\n", path);
         UINT sequence = 0;
         for (const auto &f : formats) {
             LevelZeroReceipt positive = {};
             const auto uploaded = probe_level_zero(ring, f.format, f.name, false,
-                argv[3], positive, probe, ++sequence);
+                output_path, positive, probe, ++sequence);
             const auto locked = probe_level_zero(lock, f.format, f.name, true,
-                argv[3], positive, probe, ++sequence);
+                output_path, positive, probe, ++sequence);
             for (size_t level = 0; level < uploaded.size(); ++level) {
                 const unsigned apart = differing(uploaded[level], locked[level]);
                 std::printf("%s level %zu ring vs lock: differ=%u\n", f.name, level, apart);
@@ -1253,13 +1271,14 @@ int main(int argc, char **argv)
         }
         std::printf("%s level-zero byte and KMD checks: %u failure(s)\n",
             failures ? "FAIL" : "PASS", failures);
-        return failures ? 1 : 0;
+        return resource_result("mip upload", failures ? 1 : 0);
     }
 
     Gpu vgpu, warp;
-    if (!open_gpu(vgpu, adapter, false) || !open_gpu(warp, nullptr, true)) return 2;
+    open_gpu(vgpu, PROBE_OURS);
+    open_gpu(warp, PROBE_WARP);
 
-    if (argc == 2 && !std::strcmp(argv[1], "--bgrx")) {
+    if (mode == Mode::Bgrx) {
         const std::vector<Pixels> ours = run_bgrx(vgpu), theirs = run_bgrx(warp);
         unsigned apart = 0;
         size_t texels = 0;
@@ -1270,14 +1289,11 @@ int main(int argc, char **argv)
         std::printf("BGRX8 vs warp: draw differ=%u of %zu texels in %zu draws\n", apart, texels,
             ours.size());
         failures += apart != 0;
+        resource_check(probe_d3d11_drain(vgpu.device, vgpu.context, 5000), "device drain");
+        resource_check(probe_d3d11_drain(warp.device, warp.context, 5000), "device drain");
         std::printf("%s bgrx upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
-        return failures ? 1 : 0;
+        return resource_result("mip upload", failures ? 1 : 0);
     }
-    if (argc != 1) {
-        std::puts("usage: test_d3d11_mip_upload [--bgrx | --level-zero paired|warp output-directory]");
-        return 2;
-    }
-
     for (const auto &f : formats) {
         const Result ours = run_format(vgpu, f.format, f.name);
         const Result theirs = run_format(warp, f.format, f.name);
@@ -1297,6 +1313,8 @@ int main(int argc, char **argv)
         std::snprintf(name, sizeof(name), "%s 1024x512", f.name);
         compare_generated(name, ours_two, theirs_two);
     }
+    resource_check(probe_d3d11_drain(vgpu.device, vgpu.context, 5000), "device drain");
+    resource_check(probe_d3d11_drain(warp.device, warp.context, 5000), "device drain");
     std::printf("%s mip upload: %u failure(s)\n", failures ? "FAIL" : "PASS", failures);
-    return failures ? 1 : 0;
+    return resource_result("mip upload", failures ? 1 : 0);
 }

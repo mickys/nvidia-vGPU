@@ -26,6 +26,7 @@
 //                   1000-byte buffer, a buffer that also holds the vertices, and
 //                   a range the GPU rewrites earlier in the same command buffer.
 #define VK_NO_PROTOTYPES
+#include "vulkan_native_probe.hpp"
 #include <windows.h>
 #include <vulkan/vulkan.h>
 
@@ -44,7 +45,7 @@ static unsigned checks, failures;
     if (!(expression)) { \
         std::printf("FAIL line %d: %s\n", __LINE__, #expression); \
         std::printf("RESULT FAIL\n"); \
-        std::exit(1); \
+        std::exit(vulkan_probe::finish("vulkan checks", 1)); \
     } \
 } while (0)
 #define OK(call) NEED((call) == VK_SUCCESS)
@@ -910,28 +911,28 @@ static void open_instance(Env &env)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <vulkan-1.dll> [--only=<group>] [--icd=<icd.dll>]\n",
-            argv[0]);
-        return 2;
-    }
-    const char *only = nullptr, *icd_path = nullptr;
-    for (int i = 2; i < argc; ++i) {
-        if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
-        else if (!std::strncmp(argv[i], "--icd=", 6)) icd_path = argv[i] + 6;
-        else NEED(!"unknown argument");
-    }
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv,
+            {1, {"report", "indirect-count", "index-value", "uniform-range", "uniform-offset", "uniform-buffers"}, true}, args))
+        return vulkan_probe::finish("arguments", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
+    const char *only = args.only, *icd_path = args.icd;
     if (icd_path) {
         const HMODULE icd = LoadLibraryA(icd_path);
-        NEED(icd);
+        if (!icd)
+            return vulkan_probe::finish("vulkan setup", 2);
         const FARPROC entry = GetProcAddress(icd, "vk_icdGetInstanceProcAddr");
-        NEED(entry);
+        if (!entry)
+            return vulkan_probe::finish("vulkan setup", 2);
         std::memcpy(&direct_icd, &entry, sizeof(entry));
     }
-    const HMODULE loader = LoadLibraryA(argv[1]);
-    NEED(loader);
+    const HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader)
+        return vulkan_probe::finish("vulkan setup", 2);
     const FARPROC raw = GetProcAddress(loader, "vkGetInstanceProcAddr");
-    NEED(raw);
+    if (!raw)
+        return vulkan_probe::finish("vulkan setup", 2);
     std::memcpy(&get_instance_proc, &raw, sizeof(raw));
 #define LOAD(name) load(name, get_instance_proc(VK_NULL_HANDLE, #name)); NEED(name);
     GLOBAL_FUNCTIONS(LOAD)
@@ -968,5 +969,5 @@ int main(int argc, char **argv)
         std::printf("RESULT FAIL: %u groups, %u checks, %u failures\n", groups, checks, failures);
     else
         std::printf("RESULT PASS: %u groups, %u checks\n", groups, checks);
-    return failures ? 1 : 0;
+    return vulkan_probe::finish("vulkan checks", failures ? 1 : 0);
 }

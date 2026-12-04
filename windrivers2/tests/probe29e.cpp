@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
+#include "native_harness/d3d.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -35,20 +37,13 @@ static bool submit(ID3D12Device *device, ID3D12CommandQueue *queue,
         return false;
     ID3D12CommandList *lists[] = {list};
     queue->ExecuteCommandLists(1, lists);
-    if (!step("ExecuteCommandLists.device_removed_reason", device->GetDeviceRemovedReason()) ||
-        !step("Signal", queue->Signal(fence, value)))
+    if (!step("ExecuteCommandLists.device_removed_reason", device->GetDeviceRemovedReason()))
         return false;
-
-    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!step("CreateEvent", event ? S_OK : HRESULT_FROM_WIN32(GetLastError())))
-        return false;
-    const bool armed = step("SetEventOnCompletion", fence->SetEventOnCompletion(value, event));
-    const DWORD waited = armed ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
-    const UINT64 completed = fence->GetCompletedValue();
-    const HRESULT result = waited == WAIT_OBJECT_0 && completed == value ? S_OK :
-        waited == WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : E_FAIL;
-    CloseHandle(event);
-    return step("WaitForFence", result);
+    if (!step("WaitForFence", probe_d3d12_drain(queue, fence, value, 5000))) {
+        probe_result(stdout, "device drain", false);
+        std::exit(probe_finish(stdout, 2));
+    }
+    return true;
 }
 
 static bool make_queue(ID3D12Device *device, D3D12_COMMAND_LIST_TYPE type,
@@ -236,62 +231,84 @@ static void print_debug_messages()
     }
 }
 
+struct modes {
+    bool warp = false;
+    bool custom = false;
+};
+
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &mode = *static_cast<modes *>(data);
+    if (!std::strcmp(argv[0], "--warp") && !mode.warp) {
+        mode.warp = true;
+        return 1;
+    }
+    if (!std::strcmp(argv[0], "--custom") && !mode.custom) {
+        mode.custom = true;
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
-    bool warp = false, custom = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--warp"))
-            warp = true;
-        else if (!std::strcmp(argv[i], "--custom"))
-            custom = true;
-        else
-            return 2;
+    modes mode;
+    probe_options options{};
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        (mode.warp && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
+    if (mode.warp)
+        options.adapter = PROBE_WARP;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (options.adapter != PROBE_OURS && probe_running_under_wine()) {
+        probe_result(stdout, "device creation", false);
+        return probe_finish(stdout, 2);
+    }
     ComPtr<ID3D12Debug> debug;
     if (step("D3D12GetDebugInterface", D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))
         debug->EnableDebugLayer();
 
+    ComPtr<ID3D12Device> device;
+    const HRESULT created = probe_d3d12_create(options.adapter, D3D_FEATURE_LEVEL_11_0,
+        device.GetAddressOf(), nullptr);
+    if (FAILED(created)) {
+        std::fprintf(stderr, "D3D12CreateDevice failed: 0x%08lx\n",
+            static_cast<unsigned long>(created));
+        probe_result(stdout, "device creation", false);
+        return probe_finish(stdout, 2);
+    }
+    active_device = device.Get();
+    if (debug)
+        step("QueryInterface.ID3D12InfoQueue", device.As(&info_queue));
+    print_device_caps(device.Get());
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter1> adapter;
-    ComPtr<ID3D12Device> device;
-    UINT wrong_bytes = buffer_bytes;  // Bytes unverified until the readback maps.
+    if (step("CreateDXGIFactory1", CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        step("EnumAdapterByLuid", factory->EnumAdapterByLuid(device->GetAdapterLuid(),
+            IID_PPV_ARGS(&adapter))))
+        print_memory_budget(adapter.Get());
+
+    UINT wrong_bytes = buffer_bytes;
     bool passed = false;
-    if (step("CreateDXGIFactory1", CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        if (warp) {
-            step("EnumWarpAdapter", factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
-        } else {
-            for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
-                DXGI_ADAPTER_DESC1 desc = {};
-                if (SUCCEEDED(adapter->GetDesc1(&desc)) && desc.VendorId == 0x10de &&
-                    wcsstr(desc.Description, L"Open Source vGPU"))
-                    break;
-                adapter.Reset();
-            }
-            step("FindOSVGPUAdapter", adapter ? S_OK : DXGI_ERROR_NOT_FOUND);
-        }
-        if (adapter && step("D3D12CreateDevice", D3D12CreateDevice(adapter.Get(),
-                D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
-            active_device = device.Get();
-            if (debug)
-                step("QueryInterface.ID3D12InfoQueue", device.As(&info_queue));
-            print_device_caps(device.Get());
-            print_memory_budget(adapter.Get());
-            if (empty_gate(device.Get())) {
-                const auto desc = buffer_desc();
-                std::puts("GetResourceAllocationInfo.enter width=65536");
-                const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc);
-                std::printf("GetResourceAllocationInfo.exit bytes=%llu alignment=%llu\n",
-                    allocation.SizeInBytes, allocation.Alignment);
-                step("GetResourceAllocationInfo.valid", allocation.SizeInBytes != UINT64_MAX ? S_OK : E_FAIL);
-                std::printf("resource_copy_variant=%s\n", custom ? "custom_write_back" : "standard");
-                passed = resource_copy(device.Get(), custom, wrong_bytes);
-            }
+    if (empty_gate(device.Get())) {
+        const auto desc = buffer_desc();
+        std::puts("GetResourceAllocationInfo.enter width=65536");
+        const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc);
+        std::printf("GetResourceAllocationInfo.exit bytes=%llu alignment=%llu\n",
+            allocation.SizeInBytes, allocation.Alignment);
+        if (step("GetResourceAllocationInfo.valid",
+                allocation.SizeInBytes != UINT64_MAX ? S_OK : E_FAIL)) {
+            std::printf("resource_copy_variant=%s\n", mode.custom ? "custom_write_back" : "standard");
+            passed = resource_copy(device.Get(), mode.custom, wrong_bytes);
         }
     }
     print_debug_messages();
     info_queue.Reset();
     std::printf("case=resource-copy %s wrong_bytes=%u device=%s\n",
-        passed ? "PASS" : "FAIL", wrong_bytes, device ? (warp ? "warp" : "osvgpu") : "none");
-    return passed ? 0 : 1;
+        passed ? "PASS" : "FAIL", wrong_bytes, options.adapter == PROBE_OURS ? "osvgpu" :
+        options.adapter == PROBE_WARP ? "warp" : "basic-render");
+    probe_result(stdout, "resource copy", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

@@ -4,6 +4,7 @@
 // entry points are used. The backend draw has a 4x color auxiliary target.
 #define VK_NO_PROTOTYPES
 #define WIN32_NO_STATUS
+#include "native_harness/harness.h"
 #include <dxgi1_4.h>
 #undef WIN32_NO_STATUS
 #include <winternl.h>
@@ -18,8 +19,25 @@
 #include "osvgpu/mip_layout.h"
 #include "osvgpu_vulkan_wddm.hpp"
 
-#define CHECK(expr) do { if (!(expr)) {     std::printf("FAIL line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
-#define OK(call) do { const auto status = (call); if (status != 0) {     std::printf("FAIL line %d: %s returned 0x%08x\n", __LINE__, #call, unsigned(status));     std::exit(1); } } while (0)
+static int finish(const char *label, int status)
+{
+    probe_result(stdout, label, status == 0);
+    return probe_finish(stdout, status);
+}
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        std::printf("FAIL line %d: %s\n", __LINE__, #expr); \
+        std::exit(finish("depth sample zero", 1)); \
+    } \
+} while (0)
+#define OK(call) do { \
+    const auto status = (call); \
+    if (status != 0) { \
+        std::printf("FAIL line %d: %s returned 0x%08x\n", __LINE__, #call, unsigned(status)); \
+        std::exit(finish("depth sample zero", 1)); \
+    } \
+} while (0)
 
 constexpr UINT side = 32;
 constexpr UINT page = 4096;
@@ -384,19 +402,43 @@ static void backend(HMODULE compiler, bool stencil)
     OK(osvgpu_cleanup_wddm_probe(state, calls));
 }
 
+struct depth_args {
+    const char *paths[3]{};
+    unsigned count = 0;
+    bool stencil = false;
+};
+
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &args = *static_cast<depth_args *>(data);
+    if (args.count < 3 && argv[0][0] && argv[0][0] != '-') {
+        args.paths[args.count++] = argv[0];
+        return 1;
+    }
+    if (args.count == 3 && !args.stencil && !std::strcmp(argv[0], "d24s8")) {
+        args.stencil = true;
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    probe_options options{};
+    depth_args mode;
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        options.adapter != PROBE_OURS || mode.count != 3)
+        return finish("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool stencil = argc == 5 && !std::strcmp(argv[4], "d24s8");
-    CHECK(argc == 4 || stencil);
-    const auto loader = LoadLibraryA(argv[1]);
-    const auto icd = LoadLibraryA(argv[2]);
-    const auto compiler = LoadLibraryExA(argv[3], nullptr,
+    const auto loader = LoadLibraryA(mode.paths[0]);
+    const auto icd = LoadLibraryA(mode.paths[1]);
+    const auto compiler = LoadLibraryExA(mode.paths[2], nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(loader && icd && compiler);
-    std::printf("ICD: %s (direct driver loading)\n", argv[2]);
+    if (!loader || !icd || !compiler)
+        return finish("library setup", 2);
+    std::printf("ICD: %s (direct driver loading)\n", mode.paths[1]);
     assert_vulkan_limits(loader, icd);
-    backend(compiler, stencil);
+    backend(compiler, mode.stencil);
     std::puts("RESULT PASS");
-    return 0;
+    return finish("depth sample zero", 0);
 }

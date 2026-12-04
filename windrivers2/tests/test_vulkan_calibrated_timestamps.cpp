@@ -13,6 +13,10 @@
 // device time has to lie between query timestamps taken just before and just
 // after it. The reported maximum deviation has to bound the disagreement of
 // the two domains between any two samples.
+#ifndef OSVGPU_TEST_FAKE_KMT
+#include "vulkan_native_probe.hpp"
+#endif
+
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #ifdef OSVGPU_TEST_FAKE_KMT
@@ -49,9 +53,22 @@ const char *group = "setup";
 #define CHECK(expression) do { ++checks; if (!(expression)) { \
     if (++failures <= 40) std::printf("FAIL [%s] line %d: %s\n", group, __LINE__, \
         #expression); } } while (0)
+#ifndef OSVGPU_TEST_FAKE_KMT
+void report_fatal()
+{
+    TerminateProcess(GetCurrentProcess(),
+        static_cast<UINT>(vulkan_probe::finish("vulkan checks", 1)));
+}
+#else
+void report_fatal()
+{
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+#endif
 #define REQUIRE(expression) do { ++checks; if (!(expression)) { \
     std::printf("FATAL [%s] line %d: %s\nRESULT fail\n", group, __LINE__, #expression); \
-    std::fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); } } while (0)
+    report_fatal(); } } while (0)
 
 PFN_vkGetInstanceProcAddr gipa;
 PFN_vkGetDeviceProcAddr get_device_proc;
@@ -539,13 +556,20 @@ int main(int argc, char **argv)
     osvgpu_fake_kmt::extra_adapter_bits3 = OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
     std::puts("mode=offline-fixture (controlled GPU clock)");
 #else
-    if (argc == 3 && !std::strncmp(argv[2], "--only=", 7)) only = argv[2] + 7;
-    else if (argc != 2) { std::puts("usage: <vulkan-1.dll> [--only=<group>]"); return 2; }
-    HMODULE loader = LoadLibraryA(argv[1]);
-    REQUIRE(loader);
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv,
+            {1, {"same-clock", "single-domains", "correlation", "concurrent"}}, args))
+        return vulkan_probe::finish("arguments", 2);
+    only = args.only;
+    HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader)
+        return vulkan_probe::finish("vulkan setup", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
     gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
-    REQUIRE(gipa);
+    if (!gipa)
+        return vulkan_probe::finish("vulkan setup", 2);
     std::puts("mode=native (installed driver)");
 #endif
     group = "extensions";
@@ -640,5 +664,9 @@ int main(int argc, char **argv)
     instance_command<PFN_vkDestroyInstance>("vkDestroyInstance")(instance, nullptr);
     std::printf("RESULT %s: checks=%u failures=%u\n", failures ? "fail" : "pass",
         checks.load(), failures.load());
+#ifndef OSVGPU_TEST_FAKE_KMT
+    return vulkan_probe::finish("vulkan checks", failures ? 1 : 0);
+#else
     return failures ? 1 : 0;
+#endif
 }

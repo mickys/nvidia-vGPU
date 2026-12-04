@@ -32,7 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 struct Case {
     const char *name;
@@ -159,21 +159,13 @@ static bool report(const Case &c, Variant variant, HRESULT hr, HRESULT copy_hr, 
     return SUCCEEDED(hr) && SUCCEEDED(read) && compared && !different && removed == S_OK;
 }
 
-static bool run(IDXGIAdapter *adapter, bool warp, const Case &c, Variant variant)
+static bool run(probe_adapter adapter, const Case &c, Variant variant)
 {
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    HRESULT hr = D3D11CreateDevice(adapter,
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
-        D3D11_SDK_VERSION, &device, &selected, &context);
-    if (FAILED(hr)) {
-        std::printf("%s: device 0x%08lx\n", c.name, (unsigned long)hr);
-        return false;
-    }
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return false;
-
+    resource_check(probe_d3d11_create(adapter, 0, &level, 1, &device, &context), "device creation");
+    HRESULT hr;
     const Data d = make_data(c, variant);
     const UINT cpu = c.usage == D3D11_USAGE_STAGING ? D3D11_CPU_ACCESS_READ : 0;
     ID3D11Resource *source = nullptr, *copy = nullptr;
@@ -216,6 +208,8 @@ static bool run(IDXGIAdapter *adapter, bool warp, const Case &c, Variant variant
     }
     const HRESULT removed = device->GetDeviceRemovedReason();
     const bool good = report(c, variant, hr, copy_hr, read, different, compared, removed);
+    if (SUCCEEDED(device->GetDeviceRemovedReason()))
+        resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     if (source) source->Release();
     if (copy) copy->Release();
     context->ClearState();
@@ -225,20 +219,11 @@ static bool run(IDXGIAdapter *adapter, bool warp, const Case &c, Variant variant
 }
 
 // The same through the Direct3D 10 runtime. The 1D case is left to Direct3D 11.
-static bool run10(IDXGIAdapter *adapter, bool warp, const Case &c, Variant variant)
+static bool run10(probe_adapter adapter, const Case &c, Variant variant)
 {
     ID3D10Device *device = nullptr;
-    HRESULT hr = D3D10CreateDevice(warp ? nullptr : adapter,
-        warp ? D3D10_DRIVER_TYPE_WARP : D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        D3D10_SDK_VERSION, &device);
-    if (FAILED(hr)) {
-        std::printf("%s: Direct3D 10 device 0x%08lx\n", c.name, (unsigned long)hr);
-        return false;
-    }
-    if (!warp && !GetModuleHandleW(L"osvgpu-wddm-umd.dll")) {
-        std::puts("the Direct3D 10 device did not load our driver");
-        return false;
-    }
+    resource_check(probe_d3d10_create(adapter, 0, &device), "device creation");
+    HRESULT hr;
     const Data d = make_data(c, variant);
     std::vector<D3D10_SUBRESOURCE_DATA> initial;
     for (const D3D11_SUBRESOURCE_DATA &one : d.initial)
@@ -267,6 +252,8 @@ static bool run10(IDXGIAdapter *adapter, bool warp, const Case &c, Variant varia
     }
     const HRESULT removed = device->GetDeviceRemovedReason();
     const bool good = report(c, variant, hr, copy_hr, read, different, compared, removed);
+    if (SUCCEEDED(device->GetDeviceRemovedReason()))
+        resource_check(probe_d3d10_drain(device, 5000), "device drain");
     if (texture) texture->Release();
     if (staging) staging->Release();
     device->ClearState();
@@ -277,43 +264,26 @@ static bool run10(IDXGIAdapter *adapter, bool warp, const Case &c, Variant varia
 int main(int argc, char **argv)
 {
     bool warp = false, ten = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--warp"))
-            warp = true;
-        else if (!std::strcmp(argv[i], "--d3d10"))
-            ten = true;
-        else
-            return 2;
-    }
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int, char *const *args) {
+        return int(resource_flag(args[0], "--warp", warp) ||
+            resource_flag(args[0], "--d3d10", ten));
+    }) || !resource_adapter(options, warp))
+        return resource_result("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        IDXGIFactory *factory = nullptr;
-        if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory),
-                reinterpret_cast<void **>(&factory))))
-            return 2;
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) {
-            std::puts("Open Source vGPU adapter not found");
-            return 2;
-        }
-    }
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
+    const char *backend = options.adapter == PROBE_WARP ? "WARP" :
+        options.adapter == PROBE_BASIC_RENDER ? "Basic Render" : "vGPU";
     unsigned failed = 0, runs = 0;
-    std::printf("runtime: Direct3D %s, %s\n", ten ? "10" : "11", warp ? "WARP" : "vGPU");
+    std::printf("runtime: Direct3D %s, %s\n", ten ? "10" : "11", backend);
     for (const Case &c : cases) {
         if (ten && !c.height) continue;
         for (const Variant variant : {V_CONTROL, V_ZERO, V_SHORT}) {
             if (variant == V_SHORT && !has_short_variant(c)) continue;
             ++runs;
-            failed += !(ten ? run10(adapter, warp, c, variant) : run(adapter, warp, c, variant));
+            failed += !(ten ? run10(options.adapter, c, variant) : run(options.adapter, c, variant));
         }
     }
     std::printf("%s: %u of %u runs failed\n", failed ? "FAIL" : "PASS", failed, runs);
-    return failed ? 1 : 0;
+    return resource_result("one row pitch", failed ? 1 : 0);
 }

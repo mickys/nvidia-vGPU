@@ -34,13 +34,6 @@ inline bool project_driver(const char *name)
     return !strnicmp(basename(name), "osvgpu-", 7);
 }
 
-inline bool basic_adapter(const D3DADAPTER_IDENTIFIER9 &adapter)
-{
-    return !project_driver(adapter.Driver) &&
-        (!stricmp(adapter.Description, "Microsoft Basic Display Adapter") ||
-         !stricmp(adapter.Description, "Microsoft Basic Render Driver"));
-}
-
 inline bool system_warp(const char *path)
 {
     char system[MAX_PATH] = {};
@@ -100,28 +93,18 @@ inline void print_identity(const Identity &id)
            LOWORD(id.version_ms), HIWORD(id.version_ls), LOWORD(id.version_ls));
 }
 
-inline bool select(IDirect3D9 *d3d, bool capture, UINT &ordinal, Identity &id)
+inline bool identify(IDirect3D9 *d3d, UINT ordinal, Identity &id)
 {
-    for (UINT i = 0; i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 adapter = {};
-        if (FAILED(d3d->GetAdapterIdentifier(i, 0, &adapter))) continue;
-        printf("adapter %u driver=\"%s\" description=\"%s\" PCI=%04lx:%04lx\n",
-               i, adapter.Driver, adapter.Description, adapter.VendorId, adapter.DeviceId);
-        if (capture ? !basic_adapter(adapter) : adapter.VendorId != 0x10de) continue;
-        ordinal = i;
-        memcpy(id.driver, adapter.Driver, sizeof(id.driver));
-        memcpy(id.description, adapter.Description, sizeof(id.description));
-        id.driver[sizeof(id.driver) - 1] = 0;
-        id.description[sizeof(id.description) - 1] = 0;
-        id.vendor = adapter.VendorId;
-        id.device = adapter.DeviceId;
-        runtime_version(id);
-        printf("selected adapter %u device type HAL\n", ordinal);
-        return true;
-    }
-    puts(capture ? "NO REFERENCE: Microsoft Basic Display/Render adapter absent; disable the project device"
-                 : "no NVIDIA Direct3D 9 adapter");
-    return false;
+    D3DADAPTER_IDENTIFIER9 adapter = {};
+    if (FAILED(d3d->GetAdapterIdentifier(ordinal, 0, &adapter))) return false;
+    memcpy(id.driver, adapter.Driver, sizeof(id.driver));
+    memcpy(id.description, adapter.Description, sizeof(id.description));
+    id.driver[sizeof(id.driver) - 1] = 0;
+    id.description[sizeof(id.description) - 1] = 0;
+    id.vendor = adapter.VendorId;
+    id.device = adapter.DeviceId;
+    runtime_version(id);
+    return true;
 }
 
 inline bool check_device(Identity &id, bool capture)
@@ -271,11 +254,5 @@ struct Session {
         return true;
     }
 };
-
-inline int exit_line(int code)
-{
-    printf("EXIT %d\n", code);
-    return code;
-}
 
 } // namespace d3d9_reference

@@ -20,6 +20,7 @@
 // covered by test_vulkan_core_lifetime.cpp.
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
+#include "vulkan_native_probe.hpp"
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
 #include <windows.h>
@@ -89,7 +90,8 @@ bool check(const char *command, bool ok, const char *what, int line)
         total_failures ? "FAIL" : "pass");
     std::fflush(stdout);
     // Skip DLL unload: a failed run can leave driver objects live.
-    TerminateProcess(GetCurrentProcess(), total_failures ? 1u : 0u);
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(
+        vulkan_probe::finish("vulkan checks", total_failures ? 1 : 0)));
     std::abort();
 }
 
@@ -1773,33 +1775,31 @@ void run_native()
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool native = (argc == 4 || (argc == 5 && !std::strcmp(argv[4], "discovery"))) &&
-        !std::strcmp(argv[1], "native");
-    const bool offline = argc == 3 && !std::strcmp(argv[1], "offline");
-    if (!native && !offline) {
-        std::fprintf(stderr, "usage: %s native <vulkan-1.dll> <icd.dll> [discovery]\n"
-            "       %s offline <icd.dll>\n", argv[0], argv[0]);
-        return 2;
-    }
-    use_discovery = argc == 5;
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse_core(argc, argv, args))
+        return vulkan_probe::finish("arguments", 2);
+    const bool native = !std::strcmp(args.positional[0], "native");
+    if (native && probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
+    use_discovery = args.count == 4;
     char trace_path[MAX_PATH];
     const DWORD trace_length = GetEnvironmentVariableA("OSVGPU_TEST_TRACE", trace_path, MAX_PATH);
     if (trace_length && trace_length < MAX_PATH)
         trace_file = CreateFileA(trace_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    HMODULE icd = LoadLibraryA(argv[native ? 3 : 2]);
-    if (!icd) { say("cannot load the ICD: %lu\n", GetLastError()); return 2; }
+    HMODULE icd = LoadLibraryA(args.positional[native ? 2 : 1]);
+    if (!icd) { say("cannot load the ICD: %lu\n", GetLastError()); return vulkan_probe::finish("vulkan setup", 2); }
     icd_gipa = export_of<PFN_vkGetInstanceProcAddr>(icd, "vk_icdGetInstanceProcAddr");
-    if (!icd_gipa) { std::puts("the ICD has no vk_icdGetInstanceProcAddr"); return 2; }
+    if (!icd_gipa) { std::puts("the ICD has no vk_icdGetInstanceProcAddr"); return vulkan_probe::finish("vulkan setup", 2); }
     negotiation_checks(icd);
-    if (offline) {
+    if (!native) {
         direct_global_checks();
         finish();
     }
-    HMODULE loader = LoadLibraryA(argv[2]);
-    if (!loader) { say("cannot load the loader: %lu\n", GetLastError()); return 2; }
+    HMODULE loader = LoadLibraryA(args.positional[1]);
+    if (!loader) { say("cannot load the loader: %lu\n", GetLastError()); return vulkan_probe::finish("vulkan setup", 2); }
     loader_gipa = export_of<PFN_vkGetInstanceProcAddr>(loader, "vkGetInstanceProcAddr");
-    if (!loader_gipa) { std::puts("the loader has no vkGetInstanceProcAddr"); return 2; }
+    if (!loader_gipa) { std::puts("the loader has no vkGetInstanceProcAddr"); return vulkan_probe::finish("vulkan setup", 2); }
     run_native();
     finish();
 }

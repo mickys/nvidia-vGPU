@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-#include <d3d11.h>
+#include "native_harness/d3d.h"
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "array_sample_pattern.h"
 
@@ -12,11 +13,13 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::fprintf(stderr, "%s failed (0x%08lx)\n", operation, (unsigned long)hr);
-        std::exit(1);
+        probe_result(stdout, "D3D11 operation", false);
+        std::exit(probe_finish(stdout, 1));
     }
 }
 
-static ID3DBlob *compile(const char *hlsl, const char *entry, const char *profile, const char *path)
+static ID3DBlob *compile(const char *hlsl, const char *entry, const char *profile,
+    const char *out_dir, const char *name)
 {
     ID3DBlob *code = nullptr, *errors = nullptr;
     HRESULT hr = D3DCompile(hlsl, std::strlen(hlsl),
@@ -26,29 +29,51 @@ static ID3DBlob *compile(const char *hlsl, const char *entry, const char *profil
         errors->Release();
     }
     check(hr, entry);
-    std::FILE *file = std::fopen(path, "wb");
-    if (!file || std::fwrite(code->GetBufferPointer(), 1, code->GetBufferSize(), file)
-        != code->GetBufferSize() || std::fclose(file))
-        std::exit(2);
+    const std::string path = out_dir ? std::string(out_dir) + "/" + name : name;
+    std::FILE *file = std::fopen(path.c_str(), "wb");
+    bool saved = false;
+    if (file) {
+        const size_t written = std::fwrite(code->GetBufferPointer(), 1, code->GetBufferSize(), file);
+        saved = std::fclose(file) == 0 && written == code->GetBufferSize();
+    }
+    if (!saved) {
+        probe_result(stdout, "shader capture", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     return code;
 }
 
-int main(int argc, char **)
+static int parse_deferred(int, char *const argv[], void *data)
 {
-    const bool deferred = argc > 1;
+    auto &deferred = *static_cast<bool *>(data);
+    if (deferred || std::strcmp(argv[0], "--deferred")) return 0;
+    deferred = true;
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    bool deferred = false;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_deferred, &deferred, &options)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
     ID3D11Device *device;
     ID3D11DeviceContext *context;
     const D3D_FEATURE_LEVEL requested = D3D_FEATURE_LEVEL_10_1;
-    D3D_FEATURE_LEVEL actual;
-    check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &requested, 1,
-        D3D11_SDK_VERSION, &device, &actual, &context), "D3D11CreateDevice");
-    std::printf("FeatureLevel=0x%x deferred=%u\n", actual, deferred);
+    if (FAILED(probe_d3d11_create(options.adapter, 0, &requested, 1, &device, &context))) {
+        probe_result(stdout, "device creation", false);
+        return probe_finish(stdout, 2);
+    }
+    std::printf("FeatureLevel=0x%x deferred=%u\n", device->GetFeatureLevel(), deferred);
     ID3D11DeviceContext *record = context;
     if (deferred) {
         const HRESULT hr = device->CreateDeferredContext(0, &record);
         if (hr == E_NOTIMPL || hr == DXGI_ERROR_UNSUPPORTED) {
             std::printf("DeferredContext unsupported (0x%08lx)\n", (unsigned long)hr);
-            return 77;
+            probe_result(stdout, "deferred context", false);
+            return probe_finish(stdout, 1);
         }
         check(hr, "CreateDeferredContext");
     }
@@ -99,8 +124,8 @@ int main(int argc, char **)
     check(device->CreateSamplerState(&sampler_desc, &sampler), "CreateSamplerState");
     record->PSSetSamplers(5, 1, &sampler);
 
-    ID3DBlob *vs_code = compile(array_sample_hlsl, "vs", "vs_4_0", "public-vs.dxbc");
-    ID3DBlob *ps_code = compile(array_sample_hlsl, "ps", "ps_4_0", "public-ps.dxbc");
+    ID3DBlob *vs_code = compile(array_sample_hlsl, "vs", "vs_4_0", options.out_dir, "public-vs.dxbc");
+    ID3DBlob *ps_code = compile(array_sample_hlsl, "ps", "ps_4_0", options.out_dir, "public-ps.dxbc");
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(),
@@ -112,7 +137,7 @@ int main(int argc, char **)
 
     desc.MipLevels = desc.ArraySize = 1;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-    ID3DBlob *flat_code = compile(flat_sample_hlsl, "ps", "ps_4_0", "public-flat-ps.dxbc");
+    ID3DBlob *flat_code = compile(flat_sample_hlsl, "ps", "ps_4_0", options.out_dir, "public-flat-ps.dxbc");
     ID3D11PixelShader *flat_ps;
     check(device->CreatePixelShader(flat_code->GetBufferPointer(), flat_code->GetBufferSize(),
         nullptr, &flat_ps), "CreatePixelShader(flat)");
@@ -182,6 +207,10 @@ int main(int argc, char **)
         staging[i]->Release();
     }
     std::printf("D3D11 sequence mismatches=%u/%u deferred=%u\n", mismatches, compared, deferred);
+    if (FAILED(probe_d3d11_drain(device, context, 5000))) {
+        probe_result(stdout, "context drain", false);
+        std::exit(probe_finish(stdout, 1));
+    }
     flat_ps->Release();
     flat_code->Release();
     rtv->Release();
@@ -193,5 +222,7 @@ int main(int argc, char **)
     sampler->Release();
     context->Release();
     device->Release();
-    return mismatches ? 3 : 0;
+    const bool passed = mismatches == 0;
+    probe_result(stdout, "array sample", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

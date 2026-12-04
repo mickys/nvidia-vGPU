@@ -41,6 +41,10 @@
 // Groups: gating, instance-dependency, boxes, core-mask, static, dynamic-rects,
 // enable-mode, zero-rectangles, rectangle-edges, color-write, color-mask,
 // sample-mask, interplay, viewport, state, rejections.
+#ifndef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
+#include "vulkan_native_probe.hpp"
+#endif
+
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -70,11 +74,20 @@
 #include <string>
 #include <vector>
 
+[[noreturn]] static void probe_fatal()
+{
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
+    std::exit(1);
+#else
+    vulkan_probe::stop("vulkan checks", 1);
+#endif
+}
+
 #define CHECK(expression) do { \
     if (!(expression)) { \
         std::printf("FAIL line %d: %s\n", __LINE__, #expression); \
         std::fflush(stdout); \
-        std::exit(1); \
+        probe_fatal(); \
     } \
 } while (0)
 #define OK(call) CHECK((call) == VK_SUCCESS)
@@ -992,7 +1005,7 @@ static void check_image(Scene &scene, const std::vector<Step> &steps, const char
             a[0], a[1], a[2], a[3], first_expected[0], first_expected[1], first_expected[2],
             first_expected[3]);
         std::fflush(stdout);
-        std::exit(1);
+        probe_fatal();
     }
     ++images_checked;
 
@@ -1033,7 +1046,7 @@ static void check_image(Scene &scene, const std::vector<Step> &steps, const char
                 std::printf("FAIL line %d (%s): draw of layer %d: packet %u does not tile the "
                     "passing pixels\n", line, label, step.layer,
                     static_cast<unsigned>(next));
-                std::exit(1);
+                probe_fatal();
             }
             ++packets_checked;
         }
@@ -1041,7 +1054,7 @@ static void check_image(Scene &scene, const std::vector<Step> &steps, const char
     if (next != fixture::draws.size()) {
         std::printf("FAIL line %d (%s): %u draw packets, %u expected\n", line, label,
             static_cast<unsigned>(fixture::draws.size()), static_cast<unsigned>(next));
-        std::exit(1);
+        probe_fatal();
     }
 #endif
 }
@@ -1054,7 +1067,7 @@ static void check_packet_count(size_t wanted, int line)
     if (fixture::draws.size() != wanted) {
         std::printf("FAIL line %d: %u draw packets, expected %u\n", line,
             static_cast<unsigned>(fixture::draws.size()), static_cast<unsigned>(wanted));
-        std::exit(1);
+        probe_fatal();
     }
 #else
     (void)wanted;
@@ -2147,7 +2160,7 @@ static void rejected(Scene &scene, const char *label, Record record, int line)
     const VkResult result = vkEndCommandBuffer(scene.cmd);
     if (result == VK_SUCCESS) {
         std::printf("FAIL line %d (%s): recording succeeded\n", line, label);
-        std::exit(1);
+        probe_fatal();
     }
 }
 #define REJECTED(label, ...) rejected(scene, (label), __VA_ARGS__, __LINE__)
@@ -2506,7 +2519,7 @@ static void test_gating()
         if (state3.*feature.member != wanted) {
             std::printf("FAIL line %d: extendedDynamicState3%s reported %u\n", __LINE__,
                 feature.name, state3.*feature.member);
-            std::exit(1);
+            probe_fatal();
         }
     }
 
@@ -2533,7 +2546,7 @@ static void test_gating()
                 if (found != (i == enabled)) {
                     std::printf("FAIL line %d: %s %s with extension %d\n", __LINE__, name,
                         found ? "resolved" : "missing", enabled);
-                    std::exit(1);
+                    probe_fatal();
                 }
                 CHECK(gipa(instance, name));
             }
@@ -2573,7 +2586,7 @@ static void test_gating()
         if (result != VK_ERROR_FEATURE_NOT_PRESENT || created) {
             std::printf("FAIL line %d: extendedDynamicState3%s requested, result %d\n",
                 __LINE__, feature.name, result);
-            std::exit(1);
+            probe_fatal();
         }
         ++unsupported;
     }
@@ -2658,7 +2671,7 @@ static void check_driver_instance_lookups(PFN_vkGetInstanceProcAddr driver)
                 std::printf("FAIL line %d: driver instance lookup of %s %s on an instance %s "
                     "VK_KHR_get_physical_device_properties2\n", __LINE__, name,
                     found ? "resolved" : "returned NULL", dependency ? "with" : "without");
-                std::exit(1);
+                probe_fatal();
             }
             ++looked_up;
         }
@@ -2697,7 +2710,7 @@ static void test_instance_dependency()
         if (contains(without, name)) {
             std::printf("FAIL line %d: %s is listed on an instance without "
                 "VK_KHR_get_physical_device_properties2\n", __LINE__, name);
-            std::exit(1);
+            probe_fatal();
         }
     CHECK(without == wanted);
     for (int i = 0; i < 3; ++i) CHECK(contains(with, extension_names[i]));
@@ -2942,7 +2955,7 @@ static void check_bias_packets(const std::vector<BiasDraw> &draws, unsigned call
     if (fixture::depth_packets.size() != draws.size() * per_draw) {
         std::printf("FAIL line %d: %u depth packets, expected %u\n", line,
             unsigned(fixture::depth_packets.size()), unsigned(draws.size() * per_draw));
-        std::exit(1);
+        probe_fatal();
     }
     for (unsigned i = 0; i < fixture::depth_packets.size(); ++i) {
         const auto &seen = fixture::depth_packets[i];
@@ -2960,7 +2973,7 @@ static void check_bias_packets(const std::vector<BiasDraw> &draws, unsigned call
                 "slope %08x clamp %08x, expected operation %u constant %08x slope %08x\n", line,
                 i / per_draw, i % per_draw, seen.first, seen.operation, seen.constant,
                 seen.slope, seen.clamp, operation, constant, slope);
-            std::exit(1);
+            probe_fatal();
         }
     }
 }
@@ -3428,36 +3441,38 @@ static VkInstance make_instance(bool properties2)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     bool require_graphics = false;
     const char *only = nullptr;
     std::vector<const char *> paths;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--require-graphics")) require_graphics = true;
         else if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
-#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
         else if (!std::strncmp(argv[i], "--profile=", 10)) fixture::profile = argv[i] + 10;
         else if (!std::strncmp(argv[i], "--depth-state=", 14)) fixture::depth_state = argv[i] + 14;
         else if (!std::strcmp(argv[i], "--output-state")) fixture::output_state = true;
         else if (!std::strcmp(argv[i], "--no-depth-bias")) fixture::depth_bias_capable = false;
-#endif
         else paths.push_back(argv[i]);
     }
-#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     CHECK(paths.empty());
     gipa = vk_icdGetInstanceProcAddr;
     std::printf("backend: fake WDDM, profile %s%s\n", fixture::profile.c_str(),
         fixture::output_state ? ", raster and output state" : "");
 #else
-    CHECK(paths.size() >= 1 && paths.size() <= 2);
-    HMODULE loader = LoadLibraryA(paths[0]);
-    CHECK(loader);
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse_fragment(argc, argv, args))
+        return vulkan_probe::finish("arguments", 2);
+    const bool require_graphics = args.require_graphics;
+    const char *only = args.only;
+    HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader) return vulkan_probe::finish("vulkan setup", 2);
     auto symbol = GetProcAddress(loader, "vkGetInstanceProcAddr");
-    CHECK(symbol);
+    if (!symbol) return vulkan_probe::finish("vulkan setup", 2);
     std::memcpy(&gipa, &symbol, sizeof(gipa));
-    if (paths.size() == 2) {
-        tested_icd = LoadLibraryA(paths[1]);
-        CHECK(tested_icd);
-        std::printf("ICD: %s (direct driver loading)\n", paths[1]);
+    if (args.count == 2) {
+        tested_icd = LoadLibraryA(args.positional[1]);
+        if (!tested_icd) return vulkan_probe::finish("vulkan setup", 2);
+        std::printf("ICD: %s (direct driver loading)\n", args.positional[1]);
     }
 #endif
     // The boxes group needs no device.
@@ -3494,7 +3509,11 @@ int main(int argc, char **argv)
         vkDestroyInstance(instance, nullptr);
         std::printf("SKIP: the device offers none of the three extensions (queue flags 0x%x); "
             "verified that it refuses them\n", queue_properties.queueFlags);
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
         return require_graphics ? 3 : 0;
+#else
+        return vulkan_probe::finish("vulkan checks", require_graphics ? 3 : 0);
+#endif
     }
     CHECK(mask == 7);
     CHECK(queue_properties.queueFlags & VK_QUEUE_GRAPHICS_BIT);
@@ -3553,10 +3572,16 @@ int main(int argc, char **argv)
     for (int pass = 0; pass < 2; ++pass) {
         OK(try_device(pass ? extensions : 0u, pass ? features : nullptr,
             &device));
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
+#define COMMAND_FAILURE() 1
+#else
+#define COMMAND_FAILURE() vulkan_probe::finish("vulkan checks", 1)
+#endif
 #define LOAD_DEVICE(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name)); \
-    if (!name) { std::printf("FAIL: vkGetDeviceProcAddr(%s) is null\n", #name); return 1; }
+    if (!name) { std::printf("FAIL: vkGetDeviceProcAddr(%s) is null\n", #name); return COMMAND_FAILURE(); }
         DEVICE_FUNCTIONS(LOAD_DEVICE)
         if (pass) { RESTRICTION_FUNCTIONS(LOAD_DEVICE) }
+#undef COMMAND_FAILURE
 #undef LOAD_DEVICE
         vkGetDeviceQueue(device, family, 0, &queue);
         CHECK(queue);
@@ -3605,5 +3630,9 @@ int main(int argc, char **argv)
     std::printf("PASS: %u groups, %u submissions, %u images of %ux%u compared, "
         "%u draw packets tiled\n", groups, submissions, images_checked, unsigned(WIDTH),
         unsigned(HEIGHT), packets_checked);
+#ifdef OSVGPU_FRAGMENT_RESTRICTION_FIXTURE
     return 0;
+#else
+    return vulkan_probe::finish("vulkan checks", 0);
+#endif
 }

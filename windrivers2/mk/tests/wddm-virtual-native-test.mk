@@ -16,11 +16,11 @@ $(BUILD)/wddm_virtual_copy_words.o: tests/wddm_virtual_copy_words.c tests/wddm_v
 	@mkdir -p "$(@D)"
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -O2 -Iinclude -Itests -c -o "$@" tests/wddm_virtual_copy_words.c
 
-$(BUILD)/test_wddm_virtual_native.exe: tests/test_wddm_virtual_native.cpp src/um/osvgpu_vulkan_wddm.hpp \
+$(BUILD)/test_wddm_virtual_native.exe: tests/test_wddm_virtual_native.cpp $(BUILD)/libnative-harness.a src/um/osvgpu_vulkan_wddm.hpp \
     include/osvgpu/wire.h include/osvgpu/escape.h tests/wddm_virtual_copy_words.h $(WDDM_VIRTUAL_NATIVE_C) Makefile mk/tests/wddm-virtual-native-test.mk
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -Wl,--no-insert-timestamp -DOSVGPU_ENABLE_PUBLIC_WDDM_DISCOVERY \
-	  -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" -o "$@" tests/test_wddm_virtual_native.cpp $(WDDM_VIRTUAL_NATIVE_C) -lgdi32 -ldxgi -ldxguid -ladvapi32 -lbcrypt
+	  -Iinclude -Isrc/um -idirafter "$(SDK_SHARED)" -o "$@" tests/test_wddm_virtual_native.cpp $(WDDM_VIRTUAL_NATIVE_C) $(BUILD)/libnative-harness.a -lgdi32 -ldxgi -ldxguid -ladvapi32 -lbcrypt
 
 # The --copy sequence offline, through the method stand-in (card #264).
 .PHONY: test-wddm-virtual-copy-words
@@ -37,6 +37,6 @@ $(BUILD)/test_wddm_virtual_copy_words: tests/test_wddm_virtual_copy_words.c \
 	  tests/test_wddm_virtual_copy_words.c
 
 # Card #29 native D3D12 committed-buffer qualification probe.
-$(BUILD)/probe29e.exe: tests/probe29e.cpp
+$(BUILD)/probe29e.exe: tests/probe29e.cpp $(BUILD)/libnative-harness.a mk/tests/wddm-virtual-native-test.mk
 	mkdir -p $(BUILD)
-	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ld3d12 -ldxgi -luuid
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp -o "$@" "$<" $(BUILD)/libnative-harness.a -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -luuid

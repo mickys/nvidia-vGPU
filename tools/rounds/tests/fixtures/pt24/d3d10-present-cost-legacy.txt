@@ -1,0 +1,28 @@
+==== 320 240 pairs=1 depth mode=0
+Config width=320 height=240 pairs=1 depth=1 copy_mode=0 frames=120
+Output rect=1280,0,2080,600
+Umd=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_3caf2c996202fc7f\osvgpu-wddm-umd.dll
+Occluded=0
+FrameTotal MedianUs=22806.4 P95Us=374926.3 MeanUs=111260.6
+ClearAndDraws MedianUs=17530.3 P95Us=280336.8 MeanUs=80272.6
+PresentCall MedianUs=2169.0 P95Us=101582.0 MeanUs=28114.0
+FramesPerSecond=9.0
+Verify full-less checked=76800 wrong=0
+Verify full-greater checked=76800 wrong=0
+Verify half checked=75605 wrong=0
+PASS
+exit=0
+==== 320 240 pairs=1 depth mode=default
+Config width=320 height=240 pairs=1 depth=1 copy_mode=default frames=120
+Output rect=1280,0,2080,600
+Umd=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_3caf2c996202fc7f\osvgpu-wddm-umd.dll
+Occluded=0
+FrameTotal MedianUs=15297.5 P95Us=108924.1 MeanUs=23588.9
+ClearAndDraws MedianUs=1915.2 P95Us=4496.3 MeanUs=5985.5
+PresentCall MedianUs=10093.5 P95Us=19848.0 MeanUs=15007.6
+FramesPerSecond=42.3
+Verify full-less checked=76800 wrong=0
+Verify full-greater checked=76800 wrong=0
+Verify half checked=75605 wrong=0
+PASS
+exit=0

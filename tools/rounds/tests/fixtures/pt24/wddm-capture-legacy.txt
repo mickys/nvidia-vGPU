@@ -1,0 +1,9 @@
+luma: 1520 code bytes, 24 GPRs, local 4,1,1, slots: 0=binding2 1=binding0 2=binding1
+chroma: 1952 code bytes, 24 GPRs, local 4,1,1, slots: 0=binding2 1=binding0 2=binding1
+1280x800 luma: submitted 80 x 800 x 1 groups
+1280x800 chroma: submitted 80 x 400 x 1 groups
+CAPTURE_NATIVE 1280x800 source_pitch=5140 picture_pitch=1280 bytes=1536000 changed_from_fill=1530190 mismatching=0 (luma 0, chroma 0)
+1920x1080 luma: submitted 120 x 1080 x 1 groups
+1920x1080 chroma: submitted 120 x 540 x 1 groups
+CAPTURE_NATIVE 1920x1080 source_pitch=7700 picture_pitch=1920 bytes=3133440 changed_from_fill=3098665 mismatching=0 (luma 0, chroma 0)
+PASS colour pass on the GPU

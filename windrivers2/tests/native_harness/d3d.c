@@ -8,7 +8,7 @@
 static bool reference_runtime(enum probe_adapter kind)
 {
     return kind == PROBE_OURS ||
-        !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
+        !probe_running_under_wine();
 }
 
 static bool dxgi_identity(IDXGIAdapter1 *adapter, enum probe_adapter kind,
@@ -104,11 +104,8 @@ static bool system_warp_loaded(void)
     return _wcsicmp(system, module) == 0;
 }
 
-HRESULT probe_d3d9_create(IDirect3D9 *runtime, enum probe_adapter kind, HWND focus,
-                          DWORD behavior, const D3DPRESENT_PARAMETERS *present,
-                          IDirect3DDevice9 **device)
+HRESULT probe_d3d9_select(IDirect3D9 *runtime, enum probe_adapter kind, UINT *ordinal)
 {
-    *device = NULL;
     // D3D9 has no explicit WARP adapter API. Its software reference is Basic Render HAL.
     if (kind == PROBE_WARP || !reference_runtime(kind))
         return D3DERR_NOTAVAILABLE;
@@ -122,25 +119,42 @@ HRESULT probe_d3d9_create(IDirect3D9 *runtime, enum probe_adapter kind, HWND foc
             !probe_adapter_matches(kind, description, id.VendorId, id.DeviceId, id.VendorId == 0x1414))
             continue;
 
-        D3DPRESENT_PARAMETERS parameters = *present;
-        HRESULT hr = IDirect3D9_CreateDevice(runtime, i, D3DDEVTYPE_HAL, focus, behavior,
-                                            &parameters, device);
-        if (FAILED(hr))
-            return hr;
-
-        D3DDEVICE_CREATION_PARAMETERS created;
-        bool ours = GetModuleHandleW(L"osvgpu-wddm-umd.dll") ||
-                    GetModuleHandleW(L"osvgpu-wddm-umd32.dll");
-        if (SUCCEEDED(IDirect3DDevice9_GetCreationParameters(*device, &created)) &&
-            created.AdapterOrdinal == i && created.DeviceType == D3DDEVTYPE_HAL &&
-            (kind == PROBE_OURS ? ours : !ours && system_warp_loaded())) {
-            fprintf(stderr, "adapter: %ls %04lx:%04lx\n", description, id.VendorId, id.DeviceId);
-            return S_OK;
-        }
-        IDirect3DDevice9_Release(*device);
-        *device = NULL;
-        return D3DERR_NOTAVAILABLE;
+        *ordinal = i;
+        fprintf(stderr, "adapter: %ls %04lx:%04lx\n", description, id.VendorId, id.DeviceId);
+        return S_OK;
     }
+    return D3DERR_NOTAVAILABLE;
+}
+
+bool probe_d3d9_verify(IDirect3DDevice9 *device, enum probe_adapter kind, UINT ordinal)
+{
+    D3DDEVICE_CREATION_PARAMETERS created;
+    bool ours = GetModuleHandleW(L"osvgpu-wddm-umd.dll") ||
+                GetModuleHandleW(L"osvgpu-wddm-umd32.dll");
+    return SUCCEEDED(IDirect3DDevice9_GetCreationParameters(device, &created)) &&
+        created.AdapterOrdinal == ordinal && created.DeviceType == D3DDEVTYPE_HAL &&
+        (kind == PROBE_OURS ? ours : kind == PROBE_BASIC_RENDER &&
+         reference_runtime(kind) && !ours && system_warp_loaded());
+}
+
+HRESULT probe_d3d9_create(IDirect3D9 *runtime, enum probe_adapter kind, HWND focus,
+                          DWORD behavior, const D3DPRESENT_PARAMETERS *present,
+                          IDirect3DDevice9 **device)
+{
+    *device = NULL;
+    UINT ordinal;
+    HRESULT hr = probe_d3d9_select(runtime, kind, &ordinal);
+    if (FAILED(hr))
+        return hr;
+
+    D3DPRESENT_PARAMETERS parameters = *present;
+    hr = IDirect3D9_CreateDevice(runtime, ordinal, D3DDEVTYPE_HAL, focus, behavior,
+                                &parameters, device);
+    if (FAILED(hr) || probe_d3d9_verify(*device, kind, ordinal))
+        return hr;
+
+    IDirect3DDevice9_Release(*device);
+    *device = NULL;
     return D3DERR_NOTAVAILABLE;
 }
 

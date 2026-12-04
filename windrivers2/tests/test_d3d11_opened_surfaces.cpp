@@ -31,6 +31,7 @@
 // openable. Exit 1: a write read back wrong, or a write or its read-back could
 // not be made. Exit 2: the mode could not start.
 #include <windows.h>
+#include "d3d11_resource_probe.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
@@ -435,7 +436,7 @@ bool draw_viewport(ID3D11Device *device, ID3D11DeviceContext *context,
 // The update, copy, clear and draw checks on an opened surface. Returns the
 // wrong pixels, or -1 if a check could not be made.
 long shared_write_checks(ID3D11Device *device, ID3D11DeviceContext *context,
-    IDXGIAdapter1 *adapter, ID3D11Texture2D *texture, HANDLE handle) {
+    ID3D11Texture2D *texture, HANDLE handle) {
     D3D11_TEXTURE2D_DESC desc;
     texture->GetDesc(&desc);
     if (desc.Width < 4 * kWidth || desc.Height < 3 * kRows || desc.Usage != D3D11_USAGE_DEFAULT) {
@@ -450,9 +451,8 @@ long shared_write_checks(ID3D11Device *device, ID3D11DeviceContext *context,
     ID3D11Texture2D *again = nullptr;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
-    HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-        &other, nullptr, &other_context);
+    HRESULT status = probe_d3d11_create(PROBE_OURS, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, ARRAYSIZE(levels), &other, &other_context);
     if (SUCCEEDED(status))
         status = other->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
             reinterpret_cast<void **>(&again));
@@ -527,7 +527,7 @@ long shared_write_checks(ID3D11Device *device, ID3D11DeviceContext *context,
     return made ? wrong : -1;
 }
 
-int run_shared(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIAdapter1 *adapter,
+int run_shared(ID3D11Device *device, ID3D11DeviceContext *context,
     const LUID &luid) {
     using GetSurface = HRESULT (WINAPI *)(HWND, LUID, HMONITOR, DWORD, DXGI_FORMAT *, HANDLE *,
         UINT64 *);
@@ -563,7 +563,7 @@ int run_shared(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIAdapter1
         printf("OpenSharedResource(window surface): 0x%08lx device=0x%08lx\n", opened,
             device->GetDeviceRemovedReason());
         if (SUCCEEDED(opened) && texture) {
-            wrong = shared_write_checks(device, context, adapter, texture, handle);
+            wrong = shared_write_checks(device, context, texture, handle);
             context->Flush();
             release(texture);
         }
@@ -817,56 +817,66 @@ int run_modeset(ID3D11Device *device, ID3D11DeviceContext *context,
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const char *mode = argc == 2 ? argv[1] : "";
+    const char *mode = nullptr;
     static const char *const modes[] = {"primary", "duplication", "windows", "shared",
         "fullscreen", "modeset", "bltwindow"};
-    bool known = false;
-    for (const char *each : modes) known = known || !strcmp(mode, each);
-    if (!known) {
-        printf("usage: %s primary|duplication|windows|shared|fullscreen|modeset|bltwindow\n", argv[0]);
-        return 2;
-    }
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int, char *const *args) {
+        if (mode) return 0;
+        for (const char *each : modes) {
+            if (!strcmp(args[0], each)) {
+                mode = each;
+                return 1;
+            }
+        }
+        return 0;
+    }) || !mode) return resource_result("arguments", 2);
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
     printf("pid=0x%08lx\n", GetCurrentProcessId());
     SetProcessDPIAware();
-    IDXGIFactory1 *factory = nullptr;
-    IDXGIAdapter1 *adapter = nullptr;
-    IDXGIOutput *output = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) ||
-        FAILED(factory->EnumAdapters1(0, &adapter)) || FAILED(adapter->EnumOutputs(0, &output))) {
-        printf("no adapter or output\n");
-        return 2;
-    }
-    DXGI_ADAPTER_DESC1 adapter_desc;
-    DXGI_OUTPUT_DESC output_desc;
-    adapter->GetDesc1(&adapter_desc);
-    output->GetDesc(&output_desc);
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
-    D3D_FEATURE_LEVEL level;
-    const HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
-        &device, &level, &context);
+    resource_check(probe_d3d11_create(options.adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, ARRAYSIZE(levels), &device, &context), "device creation");
+    IDXGIDevice *dxgi = nullptr;
+    IDXGIAdapter *base = nullptr;
+    IDXGIAdapter1 *adapter = nullptr;
+    IDXGIOutput *output = nullptr;
+    resource_check(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi)),
+        "DXGI device");
+    resource_check(dxgi->GetAdapter(&base), "DXGI adapter");
+    resource_check(base->QueryInterface(__uuidof(IDXGIAdapter1), reinterpret_cast<void **>(&adapter)),
+        "DXGI adapter");
+    release(base);
+    release(dxgi);
+    resource_check(adapter->EnumOutputs(0, &output), "display output");
+    // A reference run records display-output availability. The surface modes
+    // are tied to the vGPU desktop and its allocation handles.
+    if (options.adapter != PROBE_OURS) return resource_result("display reference", 2);
+    DXGI_ADAPTER_DESC1 adapter_desc;
+    DXGI_OUTPUT_DESC output_desc;
+    resource_check(adapter->GetDesc1(&adapter_desc), "adapter description");
+    resource_check(output->GetDesc(&output_desc), "output description");
     printf("mode=%s adapter=%ls output=%ls device=0x%08lx level=0x%x\n", mode,
-        adapter_desc.Description, output_desc.DeviceName, status, SUCCEEDED(status) ? level : 0);
-    if (FAILED(status)) return 2;
+        adapter_desc.Description, output_desc.DeviceName, S_OK, device->GetFeatureLevel());
     const int result = !strcmp(mode, "primary") ? run_primary(device, context, output_desc) :
         !strcmp(mode, "duplication") ? run_duplication(device, context, output) :
         !strcmp(mode, "windows") ? run_windows(device, context, adapter) :
         !strcmp(mode, "shared") ?
-            run_shared(device, context, adapter, adapter_desc.AdapterLuid) :
+            run_shared(device, context, adapter_desc.AdapterLuid) :
         !strcmp(mode, "bltwindow") ? run_bltwindow(device, context, adapter) :
         !strcmp(mode, "fullscreen") ?
             run_fullscreen(device, context, adapter, output, output_desc) :
         run_modeset(device, context, output_desc);
     printf("device removed reason 0x%08lx\nexit=%d\n", device->GetDeviceRemovedReason(), result);
+    if (SUCCEEDED(device->GetDeviceRemovedReason()))
+        resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     context->ClearState();
-    context->Flush();
     release(context);
     release(device);
     release(output);
     release(adapter);
-    release(factory);
-    return result;
+    return resource_result("opened surfaces", result);
 }

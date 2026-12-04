@@ -21,15 +21,14 @@
 // --mip-filter-only adds POINT and LINEAR mip filters with MAXMIPLEVEL, the LOD
 // bias, a level rewritten between draws, and R5G6B5 and DXT1 chains.
 // By default the NVIDIA adapter is used, and our driver must be loaded.
-// --adapter0 uses adapter 0 as a reference: where it loads our driver, as on a
-// guest whose only display is the vGPU, it says so and exits 2.
+// --adapter0 is an alias for the verified Microsoft Basic Render reference.
 // --warp-on12 makes the Direct3D 9 object through Direct3DCreate9On12 over a
 // Direct3D 12 WARP device.
 // Exit 0: every judged case was right. 1: one was not. 2: no device.
+#include "d3d9_probe.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -565,75 +564,85 @@ static void run_cases()
     if (managed.texture) managed.texture->Release();
 }
 
-// A Direct3D 9 object on Direct3D 12 WARP, through D3D9On12 (d3d9on12.h).
-static IDirect3D9 *create_on_warp()
+// The D3D9On12 interface prefix from the Microsoft SDK's d3d9on12.h.
+struct Device9On12 : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetD3D12Device(REFIID iid, void **out) = 0;
+};
+
+static HRESULT create_on_warp(D3DPRESENT_PARAMETERS &pp, IDirect3D9 **runtime)
 {
-    struct arguments {
+    struct Arguments {
         BOOL enable;
         IUnknown *device;
         IUnknown *queues[2];
         UINT queue_count;
         UINT node_mask;
-    } args = {TRUE, nullptr, {nullptr, nullptr}, 0, 0};
-    typedef IDirect3D9 *(WINAPI *create_9on12)(UINT, arguments *, UINT);
-    typedef HRESULT (WINAPI *create_12)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
-    const HMODULE d3d9 = LoadLibraryA("d3d9.dll"), d3d12 = LoadLibraryA("d3d12.dll");
-    if (!d3d9 || !d3d12) return nullptr;
-    create_9on12 make9 = nullptr;
-    create_12 make12 = nullptr;
-    const FARPROC p9 = GetProcAddress(d3d9, "Direct3DCreate9On12");
-    const FARPROC p12 = GetProcAddress(d3d12, "D3D12CreateDevice");
-    memcpy(&make9, &p9, sizeof(make9));
-    memcpy(&make12, &p12, sizeof(make12));
-    IDXGIFactory4 *factory = nullptr;
-    IDXGIAdapter *warp = nullptr;
-    ID3D12Device *twelve = nullptr;
-    HRESULT status = CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void **>(&factory));
-    if (SUCCEEDED(status)) status = factory->EnumWarpAdapter(__uuidof(IDXGIAdapter),
-                                                             reinterpret_cast<void **>(&warp));
-    if (SUCCEEDED(status) && make12)
-        status = make12(warp, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device),
-                        reinterpret_cast<void **>(&twelve));
-    printf("D3D12 WARP device=0x%08lx, Direct3DCreate9On12 %s\n",
-           static_cast<unsigned long>(status), make9 ? "present" : "absent");
-    if (FAILED(status) || !make9 || !twelve) return nullptr;
-    args.device = twelve;
-    return make9(D3D_SDK_VERSION, &args, 1);
+    };
+    using Create9On12 = IDirect3D9 *(WINAPI *)(UINT, Arguments *, UINT);
+    const HMODULE module = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const FARPROC entry = module ? GetProcAddress(module, "Direct3DCreate9On12") : nullptr;
+    Create9On12 create = nullptr;
+    memcpy(&create, &entry, sizeof(create));
+    if (!create || !pp.hDeviceWindow) return D3DERR_NOTAVAILABLE;
+
+    ID3D12Device *warp = nullptr;
+    HRESULT status = probe_d3d12_create(PROBE_WARP, D3D_FEATURE_LEVEL_11_0, &warp, nullptr);
+    if (FAILED(status)) return status;
+
+    Arguments args = {TRUE, warp, {nullptr, nullptr}, 0, 0};
+    *runtime = create(D3D_SDK_VERSION, &args, 1);
+    UINT ordinal;
+    status = *runtime ? probe_d3d9_select(*runtime, PROBE_BASIC_RENDER, &ordinal)
+                      : D3DERR_NOTAVAILABLE;
+    if (SUCCEEDED(status))
+        status = (*runtime)->CreateDevice(ordinal, D3DDEVTYPE_HAL, pp.hDeviceWindow,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
+    if (SUCCEEDED(status)) {
+        static const GUID on12_iid = {
+            0xe7fda234, 0xb589, 0x4049, {0x94, 0x0d, 0x88, 0x78, 0x97, 0x75, 0x31, 0xc8}
+        };
+        Device9On12 *on12 = nullptr;
+        ID3D12Device *underlying = nullptr;
+        status = device->QueryInterface(on12_iid, reinterpret_cast<void **>(&on12));
+        if (SUCCEEDED(status)) {
+            status = on12->GetD3D12Device(__uuidof(ID3D12Device),
+                                         reinterpret_cast<void **>(&underlying));
+            on12->Release();
+        }
+        if (SUCCEEDED(status) &&
+            (underlying != warp || GetModuleHandleW(L"osvgpu-wddm-umd.dll") ||
+             GetModuleHandleW(L"osvgpu-wddm-umd32.dll")))
+            status = D3DERR_NOTAVAILABLE;
+        if (underlying) underlying->Release();
+    }
+    warp->Release();
+    return status;
 }
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool adapter0 = false, on12 = false, setlod_only = false, point_mip_only = false;
-    bool mip_filter_only = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--adapter0") && !adapter0 && !on12) adapter0 = true;
-        else if (!strcmp(argv[i], "--warp-on12") && !adapter0 && !on12) on12 = true;
-        else if (!strcmp(argv[i], "--setlod-only") && !setlod_only && !point_mip_only &&
-                 !mip_filter_only)
-            setlod_only = true;
-        else if (!strcmp(argv[i], "--point-mip-only") && !point_mip_only && !setlod_only &&
-                 !mip_filter_only)
-            point_mip_only = true;
-        else if (!strcmp(argv[i], "--mip-filter-only") && !point_mip_only && !setlod_only &&
-                 !mip_filter_only)
-            mip_filter_only = true;
-        else return 2;
-    }
-    IDirect3D9 *d3d = on12 ? create_on_warp() : Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) { puts("no Direct3D 9 object"); return 2; }
-    UINT ordinal = D3DADAPTER_DEFAULT;
-    if (!adapter0 && !on12) {
-        bool found = false;
-        for (UINT i = 0; i < d3d->GetAdapterCount() && !found; ++i) {
-            D3DADAPTER_IDENTIFIER9 id = {};
-            if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de) {
-                ordinal = i;
-                found = true;
-            }
-        }
-        if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
-    }
+    enum class Mode { all, setlod, point_mip, mip_filter };
+    struct Args {
+        D3D9Options options;
+        Mode mode = Mode::all;
+    } args;
+    const auto parse = [](int, char *const *argv, void *data) {
+        auto &parsed = *static_cast<Args *>(data);
+        if (!strcmp(argv[0], "--adapter0"))
+            return parsed.options.alias(argv[0], "--adapter0", PROBE_BASIC_RENDER);
+        if (!strcmp(argv[0], "--warp-on12"))
+            return parsed.options.alias(argv[0], "--warp-on12", PROBE_WARP);
+        if (parsed.mode != Mode::all) return 0;
+        if (!strcmp(argv[0], "--setlod-only")) parsed.mode = Mode::setlod;
+        else if (!strcmp(argv[0], "--point-mip-only")) parsed.mode = Mode::point_mip;
+        else if (!strcmp(argv[0], "--mip-filter-only")) parsed.mode = Mode::mip_filter;
+        else return 0;
+        return 1;
+    };
+    if (!args.options.parse(argc, argv, parse, &args))
+        return d3d9_setup_failure("arguments");
+    const auto kind = args.options.common.adapter;
     const HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                       nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -642,49 +651,46 @@ int main(int argc, char **argv)
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
-    const HRESULT created = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
-    if (FAILED(created)) {
-        printf("CreateDevice=0x%08lx\n", static_cast<unsigned long>(created));
-        return 2;
+    IDirect3D9 *d3d = nullptr;
+    HRESULT status;
+    if (kind == PROBE_WARP) {
+        status = create_on_warp(pp, &d3d);
+    } else {
+        d3d = Direct3DCreate9(D3D_SDK_VERSION);
+        status = d3d9_create(d3d, kind, pp, &device);
     }
-    D3DADAPTER_IDENTIFIER9 id = {};
-    const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-    if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
-        printf("adapter %u \"%s\" driver %s vendor=0x%04lx, osvgpu-wddm-umd.dll loaded=%u\n",
-               ordinal, id.Description, id.Driver, static_cast<unsigned long>(id.VendorId), ours);
-    if (on12) printf("d3d9on12.dll loaded=%u\n", GetModuleHandleA("d3d9on12.dll") != nullptr);
-    if (adapter0 && ours) {
-        puts("NO REFERENCE: adapter 0 is our own driver");
-        return 2;
+    if (FAILED(status)) {
+        fprintf(stderr, "D3D9 setup failed: 0x%08lx\n", static_cast<unsigned long>(status));
+        return d3d9_setup_failure("device creation");
     }
-    if (on12 && !GetModuleHandleA("d3d9on12.dll")) {
-        puts("NO REFERENCE: the device is not on D3D9On12");
-        return 2;
-    }
-    if (!adapter0 && !on12 && !ours) ++failures;
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
         printf("TextureCaps=0x%08lx TextureFilterCaps=0x%08lx\n",
                static_cast<unsigned long>(caps.TextureCaps),
                static_cast<unsigned long>(caps.TextureFilterCaps));
-    if (CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0,
-            FALSE, &target, nullptr)) &&
-        CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
-            D3DPOOL_SYSTEMMEM, &readback, nullptr)) &&
-        CALL(device->SetRenderTarget(0, target))) {
-        CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
-        CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
-        CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
-        CALL(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
-        CALL(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
-        CALL(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
-        CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE));
-        if (mip_filter_only) run_mip_filter_cases(caps);
-        else if (point_mip_only) run_point_mip_cases(caps);
-        else if (setlod_only) run_setlod_cases();
-        else run_cases();
-    }
+    if (!CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0,
+            FALSE, &target, nullptr)) ||
+        !CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM, &readback, nullptr)) ||
+        !CALL(device->SetRenderTarget(0, target)))
+        return d3d9_setup_failure("render setup");
+    CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
+    CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
+    CALL(device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
+    CALL(device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
+    CALL(device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
+    CALL(device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE));
+    if (args.mode == Mode::mip_filter) run_mip_filter_cases(caps);
+    else if (args.mode == Mode::point_mip) run_point_mip_cases(caps);
+    else if (args.mode == Mode::setlod) run_setlod_cases();
+    else run_cases();
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
+    readback->Release();
+    target->Release();
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
     printf("%s: %u judged cases, %u failure(s)\n", failures ? "FAIL" : "PASS", judged, failures);
-    return failures ? 1 : 0;
+    return d3d9_verdict("max mip level", !failures);
 }

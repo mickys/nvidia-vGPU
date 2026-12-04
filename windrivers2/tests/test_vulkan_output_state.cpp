@@ -2757,6 +2757,11 @@ static void optimal_typed_suite(bool enabled, bool wide, bool packed = false)
 
 int main(int argc, char **argv)
 {
+#ifndef OSVGPU_WDDM_FIXTURE
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv, {2, {}, false, false, true}, args))
+        return vulkan_probe::finish("arguments", 2);
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
     const bool optimal = argc >= 2 && !std::strcmp(argv[1], "optimal-rgba8");
     const bool optimal_absent = argc >= 2 && !std::strcmp(argv[1], "no-optimal-rgba8");
@@ -2775,7 +2780,7 @@ int main(int argc, char **argv)
         fake::optimal_target_packed = packed;
         create_instance(nullptr, nullptr);
 #else
-        if (argc != 4) return 2;
+        if (argc != 4) return vulkan_probe::finish("arguments", 2);
         create_instance(argv[2], argv[3]);
 #endif
         if (packed || packed_absent) optimal_typed_suite(packed, false, true);
@@ -2784,7 +2789,7 @@ int main(int argc, char **argv)
         else optimal_rgba8_suite(optimal);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("RESULT %s checks=%d failures=%d\n", failures ? "fail" : "pass", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #ifdef OSVGPU_WDDM_FIXTURE
     const bool no_raster = argc == 2 && !std::strcmp(argv[1], "no-raster-bit");
@@ -2797,8 +2802,8 @@ int main(int argc, char **argv)
     if (argc < 3 || argc > 4 || (std::strcmp(argv[1], "output") &&
             std::strcmp(argv[1], "absent") && std::strcmp(argv[1], "core") &&
             std::strcmp(argv[1], "points"))) {
-        std::printf("usage: %s output|absent|core|points <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
-        return 2;
+        std::fprintf(stderr, "usage: %s output|absent|core|points <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
+        return vulkan_probe::finish("arguments", 2);
     }
     const bool absent = !std::strcmp(argv[1], "absent");
     const bool points_mode = !std::strcmp(argv[1], "points");
@@ -2821,13 +2826,13 @@ int main(int argc, char **argv)
         point_clipping_suite();
         p_vkDestroyInstance(instance, nullptr);
         std::printf("POINT_CLIPPING failures=%d cases=%d\n", failures, cases_run);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
     if (!std::strcmp(argv[1], "core")) {
         core_dynamic_suite();
         p_vkDestroyInstance(instance, nullptr);
         std::printf("CORE_DYNAMIC failures=%d cases=%d\n", failures, cases_run);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
     if (absent) absent_output_suite();
@@ -2845,5 +2850,5 @@ int main(int argc, char **argv)
     p_vkDestroyInstance(instance, nullptr);
     std::printf("summary checks=%d failures=%d cases=%d mode=%s\n", checks, failures,
         cases_run, absent ? "absent" : "output");
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }

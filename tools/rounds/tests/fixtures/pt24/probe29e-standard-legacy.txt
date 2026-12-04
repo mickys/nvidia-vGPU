@@ -1,0 +1,10 @@
+D3D12GetDebugInterface=0x887a002d
+CreateDXGIFactory1=0x00000000
+FindOSVGPUAdapter=0x00000000
+D3D12CreateDevice=0x00000000
+CheckFeatureSupport.ARCHITECTURE=0x00000000
+architecture node=0 tile_based=0 uma=0 cache_coherent_uma=0
+GetResourceAllocationInfo.exit bytes=65536 alignment=65536
+resource_copy_variant=standard
+case=resource-copy PASS wrong_bytes=0 device=osvgpu
+exit=0

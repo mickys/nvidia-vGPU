@@ -12,6 +12,10 @@
 // Every call of the native forms is valid usage. The fixture adds the enable of
 // the extension without its dependency, counted as robustness.
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#ifndef OSVGPU_WDDM_FIXTURE
+#include "vulkan_native_probe.hpp"
+#endif
+
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -136,11 +140,22 @@ static bool expect_at(bool ok, const char *expression, int line, bool robustness
 #define EXPECT(expression) expect_at((expression), #expression, __LINE__, false)
 #define ROBUST(expression) expect_at((expression), #expression, __LINE__, true)
 // A failed prerequisite ends the run: later checks would crash.
+#ifndef OSVGPU_WDDM_FIXTURE
+static int fail_debug_marker()
+{
+    return vulkan_probe::finish("vulkan checks", 1);
+}
+#else
+static int fail_debug_marker()
+{
+    return 1;
+}
+#endif
 #define NEED(expression) do { \
     if (!expect_at((expression), #expression, __LINE__, false)) { \
         std::puts("RESULT FAIL"); \
         std::fflush(stdout); \
-        std::exit(1); \
+        std::exit(fail_debug_marker()); \
     } \
 } while (0)
 
@@ -1086,15 +1101,21 @@ int main(int argc, char **argv)
         nullptr, nullptr};
     run_path(direct);
 #else
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse_debug_marker(argc, argv, args))
+        return vulkan_probe::finish("arguments", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
     if (argc == 3 && !std::strcmp(argv[1], "installed")) {
         // The loader picks the installed driver.
         const HMODULE loader = LoadLibraryA(argv[2]);
         if (!loader) {
             std::fprintf(stderr, "cannot load the loader\n");
-            return 2;
+            return vulkan_probe::finish("vulkan setup", 2);
         }
         const FARPROC raw = GetProcAddress(loader, "vkGetInstanceProcAddr");
-        NEED(raw != nullptr);
+        if (!raw)
+            return vulkan_probe::finish("vulkan setup", 2);
         PFN_vkGetInstanceProcAddr gipa = nullptr;
         std::memcpy(&gipa, &raw, sizeof(raw));
         const Path installed{"installed", gipa, false, nullptr, nullptr};
@@ -1103,18 +1124,13 @@ int main(int argc, char **argv)
         limit_gates::summary();
         const bool failed = failures || robustness_failures;
         std::puts(failed ? "RESULT FAIL" : "RESULT PASS");
-        return failed ? 1 : 0;
-    }
-    if (argc < 3 || argc > 4 ||
-        (argc == 4 && std::strcmp(argv[3], "loader") && std::strcmp(argv[3], "icd"))) {
-        std::fprintf(stderr, "usage: %s <vulkan-1.dll> <icd.dll> [loader|icd]\n", argv[0]);
-        return 2;
+        return vulkan_probe::finish("vulkan checks", failed ? 1 : 0);
     }
     const HMODULE loader = LoadLibraryA(argv[1]);
     const HMODULE icd = LoadLibraryA(argv[2]);
     if (!loader || !icd) {
         std::fprintf(stderr, "cannot load the loader or the ICD\n");
-        return 2;
+        return vulkan_probe::finish("vulkan setup", 2);
     }
     char text[MAX_PATH]{};
     GetModuleFileNameA(loader, text, sizeof(text));
@@ -1154,5 +1170,9 @@ int main(int argc, char **argv)
     limit_gates::summary();
     const bool failed = failures || robustness_failures;
     std::puts(failed ? "RESULT FAIL" : "RESULT PASS");
+#ifndef OSVGPU_WDDM_FIXTURE
+    return vulkan_probe::finish("vulkan checks", failed ? 1 : 0);
+#else
     return failed ? 1 : 0;
+#endif
 }

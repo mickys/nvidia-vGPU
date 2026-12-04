@@ -7,7 +7,7 @@ reference = "warp"
 reference_args = []
 compare = ["^PASS checks=40 failures=0 removed_reason=0x00000000$"]
 legacy_exit_line = false
-precondition = "driver-code0"
+precondition = "desktop"
 args = []
 expected_exit = 0
 timeout_s = 240

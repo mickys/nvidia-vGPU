@@ -22,6 +22,7 @@
 // The offline fixture of the same command is test_vulkan_clear_depth_stencil.cpp,
 // which cannot show what the GPU writes.
 #define VK_NO_PROTOTYPES
+#include "vulkan_native_probe.hpp"
 #include <windows.h>
 #include <vulkan/vulkan.h>
 
@@ -43,9 +44,14 @@ const char *group = "setup";
 #define CHECK(expression) do { ++checks; if (!(expression)) { ++failures; \
     if (failures <= 40) std::printf("FAIL [%s] line %d: %s\n", group, __LINE__, \
         #expression); } } while (0)
+void report_fatal()
+{
+    TerminateProcess(GetCurrentProcess(),
+        static_cast<UINT>(vulkan_probe::finish("vulkan checks", 1)));
+}
 #define REQUIRE(expression) do { ++checks; if (!(expression)) { \
     std::printf("FATAL [%s] line %d: %s\nRESULT fail\n", group, __LINE__, #expression); \
-    std::fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); } } while (0)
+    report_fatal(); } } while (0)
 
 PFN_vkGetInstanceProcAddr gipa;
 VkInstance instance;
@@ -664,13 +670,20 @@ int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char *only = nullptr;
-    if (argc == 3 && !std::strncmp(argv[2], "--only=", 7)) only = argv[2] + 7;
-    else if (argc != 2) { std::puts("usage: <vulkan-1.dll> [--only=<group>]"); return 2; }
-    HMODULE loader = LoadLibraryA(argv[1]);
-    REQUIRE(loader);
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv,
+            {1, {"values", "extents", "ranges-and-order", "attachment-rects"}}, args))
+        return vulkan_probe::finish("arguments", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
+    only = args.only;
+    HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader)
+        return vulkan_probe::finish("vulkan setup", 2);
     gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
-    REQUIRE(gipa);
+    if (!gipa)
+        return vulkan_probe::finish("vulkan setup", 2);
     VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     application.apiVersion = VK_API_VERSION_1_0;
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -701,7 +714,7 @@ int main(int argc, char **argv)
         format.optimalTilingFeatures, readback_support);
     if (readback_support != VK_SUCCESS) {
         std::puts("RESULT not-run: this adapter offers no D16 readback");
-        return 2;
+        return vulkan_probe::finish("vulkan setup", 2);
     }
     VkPhysicalDeviceMemoryProperties memory{};
     instance_command<PFN_vkGetPhysicalDeviceMemoryProperties>(
@@ -745,7 +758,8 @@ int main(int argc, char **argv)
             failures == before ? "PASS" : "FAIL", item.name);
         ++ran;
     }
-    if (!ran) { std::puts("RESULT fail: unknown group"); return 2; }
+    if (!ran)
+        return vulkan_probe::finish("arguments", 2);
 
     vkDestroyFence(device, fence, nullptr);
     vkDestroyCommandPool(device, pool, nullptr);
@@ -753,5 +767,5 @@ int main(int argc, char **argv)
     instance_command<PFN_vkDestroyInstance>("vkDestroyInstance")(instance, nullptr);
     std::printf("RESULT %s: checks=%u failures=%u submissions=%u texels=%llu\n",
         failures ? "fail" : "pass", checks, failures, submissions, texels_compared);
-    return failures ? 1 : 0;
+    return vulkan_probe::finish("vulkan checks", failures ? 1 : 0);
 }

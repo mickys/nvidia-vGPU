@@ -14,6 +14,7 @@ static void check(HRESULT hr, const char *what)
 {
     if (FAILED(hr)) {
         std::fprintf(stderr, "%s: 0x%08lx\n", what, static_cast<unsigned long>(hr));
+        probe_result(stdout, what, false);
         std::exit(probe_finish(stdout, 2));
     }
 }
@@ -30,8 +31,8 @@ static std::vector<unsigned> render(probe_adapter adapter)
  ID3D11DeviceContext *c = nullptr;
  const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
  const HRESULT created = probe_d3d11_create(adapter, 0, &level, 1, &d, &c);
- probe_result(stdout, "device creation", SUCCEEDED(created));
- check(created, "D3D11CreateDevice");
+ if (SUCCEEDED(created)) probe_result(stdout, "device creation", true);
+ check(created, "device creation");
  // Each 4x4 face is a different exactly representable RGBA half-float colour.
  static const unsigned short colours[6][4]={{0x3c00,0,0,0x3c00},{0,0x3c00,0,0x3c00},{0,0,0x3c00,0x3c00},{0x3c00,0x3c00,0,0x3c00},{0x3c00,0,0x3c00,0x3c00},{0,0x3c00,0x3c00,0x3c00}};
  unsigned short pixels[6][4*4*4]; D3D11_SUBRESOURCE_DATA init[6]={};
@@ -57,7 +58,7 @@ static std::vector<unsigned> render(probe_adapter adapter)
  if (FAILED(drained)) {
      std::fprintf(stderr, "D3D11 drain failed: 0x%08lx\n", static_cast<unsigned long>(drained));
      probe_result(stdout, "cube pixels", false);
-     std::exit(probe_finish(stdout, 1));
+     std::exit(probe_finish(stdout, 2));
  }
  c->ClearState(); rs->Release(); ss->Release(); indices->Release(); vertices->Release(); layout->Release(); ps->Release(); vs->Release(); pbcode->Release(); vbcode->Release(); staging->Release(); rtv->Release(); target->Release(); srv->Release(); cube->Release(); c->Release(); d->Release(); return out;
 }

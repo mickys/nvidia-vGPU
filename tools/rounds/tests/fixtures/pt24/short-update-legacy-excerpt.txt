@@ -1,0 +1,21 @@
+ck 0x00000000, 0 of 256 bytes differ from the rule, 252 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x4, row minus 1 (63): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 255 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x4, pitch 0 (0): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 252 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x4, box 8x2, full pitch (32): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 63 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x4, box 8x2, row minus 1 (31): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 64 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x8, 4 mips, row minus 1 (63): create 0x00000000, read back 0x00000000, 0 of 512 bytes differ from the rule, 510 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, RGBA8 16x8, 4 mips, pitch 0 (0): create 0x00000000, read back 0x00000000, 0 of 512 bytes differ from the rule, 504 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, BC3 32x8, 4 mips, no bind flags, full pitch (128): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 252 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, BC3 32x8, 4 mips, no bind flags, row minus 1 (127): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 254 from the texture as it was, removed 0x00000000: follows the rule
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006ea1 MatchRequested=1 QueryHr=0x00000000
+D3D10 vGPU, BC3 32x8, 4 mips, no bind flags, pitch 0 (0): create 0x00000000, read back 0x00000000, 0 of 256 bytes differ from the rule, 252 from the texture as it was, removed 0x00000000: follows the rule
+FAIL: 66 of 72 runs follow the rule
+exit=1

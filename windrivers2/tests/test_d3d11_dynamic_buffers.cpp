@@ -24,7 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 static const UINT CELL = 4, GRID = 64, EXTENT = CELL * GRID, DRAWS = GRID * GRID;
 static const UINT APPEND_QUADS = 256, LOAD_SIZE = 2048;
@@ -49,7 +49,7 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::exit(resource_result(operation, 2));
     }
 }
 
@@ -141,12 +141,7 @@ static void quad_list(UINT cell, const float color[4], Vertex out[6])
 
 static void wait_idle(ID3D11Query *query)
 {
-    context->End(query);
-    context->Flush();
-    BOOL done = FALSE;
-    HRESULT hr;
-    while ((hr = context->GetData(query, &done, sizeof(done), 0)) == S_FALSE) Sleep(0);
-    check(hr, "GetData");
+    resource_check(resource_wait_event(context, query), "device drain");
 }
 
 int main(int argc, char **argv)
@@ -154,38 +149,24 @@ int main(int argc, char **argv)
     UINT frames = 6, draws = DRAWS;
     bool require_no_wait = false, warp = false;
     UINT latency_rounds = 0, pause_ms = 0;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--require-no-wait")) require_no_wait = true;
-        else if (!std::strcmp(argv[i], "--warp")) warp = true;
-        else if (!std::strcmp(argv[i], "--latency-rounds") && i + 1 < argc) latency_rounds = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--pause-ms") && i + 1 < argc) pause_ms = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) frames = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--draws") && i + 1 < argc) draws = std::atoi(argv[++i]);
-        else return 2;
-    }
-    if (!frames || !draws || draws > DRAWS) return 2;
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int count, char *const *args) {
+        if (resource_flag(args[0], "--warp", warp)) return 1;
+        if (resource_flag(args[0], "--require-no-wait", require_no_wait)) return 1;
+        if (count < 2) return 0;
+        if (!std::strcmp(args[0], "--latency-rounds")) return resource_uint(args[1], latency_rounds) ? 2 : 0;
+        if (!std::strcmp(args[0], "--pause-ms")) return resource_uint(args[1], pause_ms) ? 2 : 0;
+        if (!std::strcmp(args[0], "--frames")) return resource_uint(args[1], frames) ? 2 : 0;
+        if (!std::strcmp(args[0], "--draws")) return resource_uint(args[1], draws) ? 2 : 0;
+        return 0;
+    }) || !resource_adapter(options, warp) || !frames || !draws || draws > DRAWS)
+        return resource_result("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    }
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
+    const HRESULT status = probe_d3d11_create(options.adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &level, 1, &device, &context);
+    resource_check(status, "device creation");
 
     ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
@@ -495,9 +476,10 @@ int main(int argc, char **argv)
         if (!measurable || blocked) ++waited;
     }
     check(device->GetDeviceRemovedReason(), "DeviceRemovedReason");
+    resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     std::printf("summary wrong_pixels=%llu probes_waited=%u\n", wrong_total, waited);
-    if (wrong_total) return 1;
-    if (require_no_wait && waited) return 3;
+    if (wrong_total) return resource_result("dynamic buffers", 1);
+    if (require_no_wait && waited) return resource_result("dynamic buffers", 3);
     std::puts("PASS");
-    return 0;
+    return resource_result("dynamic buffers", 0);
 }

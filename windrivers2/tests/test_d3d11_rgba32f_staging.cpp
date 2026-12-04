@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 using Bytes = std::vector<unsigned char>;
 constexpr UINT TEXEL = 16;
@@ -168,43 +168,30 @@ struct Device {
     }
 };
 
-static bool open(Device &d, IDXGIAdapter *adapter, D3D_DRIVER_TYPE type)
+static void open(Device &d, probe_adapter adapter)
 {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    const HRESULT hr = D3D11CreateDevice(adapter, type, nullptr, 0, &level, 1,
-        D3D11_SDK_VERSION, &d.device, nullptr, &d.context);
-    std::printf("%s device: 0x%08lx\n", d.name, static_cast<unsigned long>(hr));
-    return SUCCEEDED(hr);
+    resource_check(probe_d3d11_create(adapter, 0, &level, 1, &d.device, &d.context),
+        "device creation");
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options))
+        return resource_result("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIAdapter *adapter = nullptr;
-    IDXGIFactory *factory = nullptr;
-    if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory))))
-        return 2;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) {
-        std::puts("Open Source vGPU adapter not found");
-        return 2;
-    }
-    Device vgpu{"vGPU"}, warp{"WARP"};
-    if (!open(vgpu, adapter, D3D_DRIVER_TYPE_UNKNOWN) ||
-        !open(warp, nullptr, D3D_DRIVER_TYPE_WARP) ||
-        !osvgpu_test_adapter_identity(vgpu.device, adapter))
-        return 2;
+    Device vgpu{"vGPU"}, warp{options.adapter == PROBE_BASIC_RENDER ? "Basic Render" : "WARP"};
+    open(warp, options.adapter == PROBE_OURS ? PROBE_WARP : options.adapter);
+    if (options.adapter == PROBE_OURS) open(vgpu, PROBE_OURS);
     const UINT sizes[][2] = {{17, 9}, {256, 64}};
     for (const auto &size : sizes) {
         warp.run(size[0], size[1]);
-        vgpu.run(size[0], size[1]);
+        if (vgpu.device) vgpu.run(size[0], size[1]);
     }
+    resource_check(probe_d3d11_drain(warp.device, warp.context, 5000), "device drain");
+    if (!vgpu.device) return resource_result("rgba32f staging", failures ? 1 : 0);
+    resource_check(probe_d3d11_drain(vgpu.device, vgpu.context, 5000), "device drain");
     size_t same = 0;
     for (size_t i = 0; i < vgpu.reads.size() && i < warp.reads.size(); ++i)
         same += vgpu.reads[i] == warp.reads[i];
@@ -215,5 +202,5 @@ int main()
     std::printf("vGPU and WARP read the same bytes in %zu of %zu reads (WARP made %zu)\n",
         same, vgpu.reads.size(), warp.reads.size());
     std::printf("%s: checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-    return failures ? 1 : 0;
+    return resource_result("rgba32f staging", failures ? 1 : 0);
 }

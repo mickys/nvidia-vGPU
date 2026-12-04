@@ -24,7 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 struct Case {
     const char *name;
@@ -74,18 +74,18 @@ static ID3DBlob *compile(const char *source, const char *entry, const char *targ
 }
 
 // Draws one case; the picture is empty when the draw gave none.
-static std::vector<unsigned char> run(IDXGIAdapter *adapter, bool warp, const Case &c)
+static std::vector<unsigned char> run(probe_adapter adapter, const Case &c)
 {
-    const char *who = warp ? "WARP" : "vGPU";
+    const char *who = adapter == PROBE_OURS ? "vGPU" :
+        adapter == PROBE_WARP ? "WARP" : "Basic Render";
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    HRESULT hr = D3D11CreateDevice(warp ? nullptr : adapter,
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
-        D3D11_SDK_VERSION, &device, nullptr, &context);
-    check(SUCCEEDED(hr), "D3D11CreateDevice", hr);
-    if (!device) return {};
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) ++failures;
+    if (FAILED(probe_d3d11_create(adapter, 0, &level, 1, &device, &context))) {
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
+    HRESULT hr;
 
     unsigned char block[8] = {};
     unsigned int indices = 0;
@@ -226,6 +226,10 @@ static std::vector<unsigned char> run(IDXGIAdapter *adapter, bool warp, const Ca
             std::printf("%s %s: endpoint %d pixel %02x%02x%02x%02x\n", who, c.name, p,
                 picture[4 * at], picture[4 * at + 1], picture[4 * at + 2], picture[4 * at + 3]);
         }
+    if (FAILED(probe_d3d11_drain(device, context, 5000))) {
+        probe_result(stdout, "context drain", false);
+        std::exit(probe_finish(stdout, 1));
+    }
     context->ClearState();
     for (IUnknown *object : {static_cast<IUnknown *>(state), static_cast<IUnknown *>(vertices),
             static_cast<IUnknown *>(layout), static_cast<IUnknown *>(ps),
@@ -238,27 +242,21 @@ static std::vector<unsigned char> run(IDXGIAdapter *adapter, bool warp, const Ca
     return picture;
 }
 
-int main()
+int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIAdapter *adapter = nullptr;
-    IDXGIFactory *factory = nullptr;
-    if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory))))
-        return 2;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) {
-        std::puts("Open Source vGPU adapter not found");
-        return 2;
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
     for (const Case &c : cases) {
-        const std::vector<unsigned char> warp = run(adapter, true, c);
-        const std::vector<unsigned char> vgpu = run(adapter, false, c);
+        if (options.adapter != PROBE_OURS) {
+            run(options.adapter, c);
+            continue;
+        }
+        const std::vector<unsigned char> warp = run(PROBE_WARP, c);
+        const std::vector<unsigned char> vgpu = run(PROBE_OURS, c);
         unsigned differing = 0;
         int worst = 0;
         for (size_t i = 0; i < warp.size() && i < vgpu.size(); ++i) {
@@ -273,5 +271,7 @@ int main()
             compared ? "compared" : "not compared", differing, worst);
     }
     std::printf("%s: checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-    return failures ? 1 : 0;
+    const bool passed = failures == 0;
+    probe_result(stdout, "BC1 sRGB slots", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

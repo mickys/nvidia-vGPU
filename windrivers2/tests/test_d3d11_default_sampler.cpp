@@ -1582,9 +1582,10 @@ static int format_support(probe_adapter adapter, D3D_FEATURE_LEVEL level)
     ID3D11DeviceContext *query_context = nullptr;
     const HRESULT created = probe_d3d11_create(adapter, 0, &level, 1, &query, &query_context);
     const auto selected = query ? query->GetFeatureLevel() : D3D_FEATURE_LEVEL{};
-    std::printf("format-query: requested=%04x selected=%04x warp=%u hr=%08lx\n",
+    std::printf("format-query: requested=%04x selected=%04x warp=%u hr=%08lx adapter=%s\n",
         static_cast<unsigned>(level), static_cast<unsigned>(selected),
-        static_cast<unsigned>(adapter == PROBE_WARP), static_cast<unsigned long>(created));
+        static_cast<unsigned>(adapter == PROBE_WARP), static_cast<unsigned long>(created),
+        adapter == PROBE_WARP ? "warp" : adapter == PROBE_BASIC_RENDER ? "basic-render" : "vgpu");
     if (FAILED(created)) return 3;
     query_context->Release();
     if (selected != level) {

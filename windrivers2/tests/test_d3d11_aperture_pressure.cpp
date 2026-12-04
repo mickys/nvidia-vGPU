@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 // What a GPU-using run may hold without --allow-overcommit.
 static const UINT safe_mb = 96;
@@ -48,18 +48,21 @@ static double now_ms(void)
 int main(int argc, char **argv)
 {
     UINT target_mb = safe_mb, chunk_mb = 16, hold_seconds = 0, slow_ms = 5000;
-    bool warp = false, use_gpu = true, allow_overcommit = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--warp")) warp = true;
-        else if (!std::strcmp(argv[i], "--mb") && i + 1 < argc) target_mb = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--chunk-mb") && i + 1 < argc) chunk_mb = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--no-clear")) use_gpu = false;
-        else if (!std::strcmp(argv[i], "--allow-overcommit")) allow_overcommit = true;
-        else if (!std::strcmp(argv[i], "--hold") && i + 1 < argc) hold_seconds = std::atoi(argv[++i]);
-        else if (!std::strcmp(argv[i], "--slow-ms") && i + 1 < argc) slow_ms = std::atoi(argv[++i]);
-        else return 2;
-    }
-    if (!target_mb || !chunk_mb || chunk_mb > 256) return 2;
+    bool warp = false, no_clear = false, allow_overcommit = false;
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int count, char *const *args) {
+        if (resource_flag(args[0], "--warp", warp)) return 1;
+        if (resource_flag(args[0], "--allow-overcommit", allow_overcommit)) return 1;
+        if (resource_flag(args[0], "--no-clear", no_clear)) return 1;
+        if (count < 2) return 0;
+        if (!std::strcmp(args[0], "--mb")) return resource_uint(args[1], target_mb) ? 2 : 0;
+        if (!std::strcmp(args[0], "--chunk-mb")) return resource_uint(args[1], chunk_mb) ? 2 : 0;
+        if (!std::strcmp(args[0], "--hold")) return resource_uint(args[1], hold_seconds) ? 2 : 0;
+        if (!std::strcmp(args[0], "--slow-ms")) return resource_uint(args[1], slow_ms) ? 2 : 0;
+        return 0;
+    }) || !resource_adapter(options, warp) || !target_mb || !chunk_mb || chunk_mb > 256)
+        return resource_result("arguments", 2);
+    const bool use_gpu = !no_clear;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     /* Side of a square RGBA8 texture holding chunk_mb, rounded up to a
      * multiple of 64 so the size is exact. */
@@ -67,39 +70,20 @@ int main(int argc, char **argv)
     while ((double)side * side * 4 < (double)chunk_mb * 1024 * 1024) side += 64;
     const UINT count = (UINT)((target_mb * 1048576.0) / ((double)side * side * 4) + 0.5);
     const double held_mb = count * ((double)side * side * 4) / 1048576.0;
-    if (use_gpu && !warp && !allow_overcommit && held_mb > safe_mb) {
+    if (use_gpu && options.adapter == PROBE_OURS && !allow_overcommit && held_mb > safe_mb) {
         std::printf("refused: this run would use %.1f MiB on the GPU; the limit is %u MiB. "
             "On this driver over-committing the aperture removed the device and once "
             "faulted the host GPU (notes/aperture-overcommit-20261130.md). "
             "--allow-overcommit runs it anyway.\n", held_mb, safe_mb);
-        return 2;
+        return resource_result("arguments", 2);
     }
 
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        IDXGIFactory *factory = nullptr;
-        HRESULT status = CreateDXGIFactory(__uuidof(IDXGIFactory),
-            reinterpret_cast<void **>(&factory));
-        if (FAILED(status)) { std::printf("CreateDXGIFactory 0x%08lx\n", (unsigned long)status); return 2; }
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    }
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
     double t0 = now_ms();
-    HRESULT status = D3D11CreateDevice(adapter,
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device,
-        &selected, &context);
+    HRESULT status = probe_d3d11_create(options.adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &level, 1, &device, &context);
+    resource_check(status, "device creation");
     std::printf("D3D11CreateDevice %.1f ms hr=0x%08lx\n", now_ms() - t0, (unsigned long)status);
-    if (FAILED(status)) return 2;
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
 
     std::printf("texture %ux%u RGBA8 = %.1f MiB, target %u MiB\n", side, side,
         (double)side * side * 4 / 1048576.0, target_mb);
@@ -126,13 +110,13 @@ int main(int argc, char **argv)
         if (FAILED(status)) {
             std::printf("CreateTexture2D[%u] FAILED hr=0x%08lx after %.1f ms (clear error)\n",
                 i, (unsigned long)status, created - start);
-            return 1;
+            return resource_result("aperture pressure", 1);
         }
         ID3D11RenderTargetView *view = nullptr;
         status = device->CreateRenderTargetView(texture, nullptr, &view);
         if (FAILED(status)) {
             std::printf("CreateRenderTargetView[%u] FAILED hr=0x%08lx\n", i, (unsigned long)status);
-            return 1;
+            return resource_result("aperture pressure", 1);
         }
         const float colour[4] = {0.25f, 0.5f, 0.75f, 1.0f};
         if (use_gpu) {
@@ -151,7 +135,7 @@ int main(int argc, char **argv)
         if (FAILED(device->GetDeviceRemovedReason())) {
             std::printf("device removed during tex[%u]: 0x%08lx\n", i,
                 (unsigned long)device->GetDeviceRemovedReason());
-            return 1;
+            return resource_result("aperture pressure", 1);
         }
     }
     if (hold_seconds) {
@@ -172,13 +156,14 @@ int main(int argc, char **argv)
             if (FAILED(device->GetDeviceRemovedReason())) {
                 std::printf("device removed during hold: 0x%08lx\n",
                     (unsigned long)device->GetDeviceRemovedReason());
-                return 1;
+                return resource_result("aperture pressure", 1);
             }
         }
     }
+    resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     std::printf("summary: %u textures, %.0f MiB held, worst %s %.1f ms, stalls %u\n",
         (UINT)textures.size(), textures.size() * ((double)side * side * 4) / 1048576.0,
         worst_step, worst, stalls);
     std::printf("%s\n", stalls ? "STALLS OBSERVED" : "NO STALL");
-    return stalls ? 4 : 0;
+    return resource_result("aperture pressure", stalls ? 4 : 0);
 }

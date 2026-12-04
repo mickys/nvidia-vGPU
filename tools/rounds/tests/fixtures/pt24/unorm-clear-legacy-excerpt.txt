@@ -1,0 +1,22 @@
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e1a MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_f42cf016bf35a4fd\osvgpu-wddm-umd.dll
+ours feature level 0xa100 from the list 11_0/10_1/10_0
+warp feature level 0xb000 from the list 11_0/10_1/10_0
+card 100x20 channel=0 bits=3e149495 exact=37.000001594 ours=37 warp=37 texels_that_differ=0 ours_error=0.000001594 warp_error=0.000001594
+card 100x20 channel=1 bits=3f666666 exact=229.499993920 ours=229 warp=230 texels_that_differ=2000 ours_error=0.499993920 warp_error=0.500006080
+card 100x20 channel=2 bits=3dcccccd exact=25.500000380 ours=25 warp=26 texels_that_differ=2000 ours_error=0.500000380 warp_error=0.499999620
+card 100x20 channel=3 bits=3f53d3d4 exact=211.000002623 ours=211 warp=211 texels_that_differ=0 ours_error=0.000002623 warp_error=0.000002623
+card 100x20 bytes_that_differ=4000 of 8000
+check card 100x20 one texel everywhere, ours and warp PASS
+switch warp k=248 last_k_bits=3f797979 exact=248.499992788 first_next_bits=3f79797a exact=248.500007987
+switch warp k=249 last_k_bits=3f7a7a79 exact=249.499977529 first_next_bits=3f7a7a7a exact=249.499992728
+switch warp k=250 last_k_bits=3f7b7b7b exact=250.499992669 first_next_bits=3f7b7b7c exact=250.500007868
+switch warp k=251 last_k_bits=3f7c7c7b exact=251.499977410 first_next_bits=3f7c7c7c exact=251.499992609
+switch warp k=252 last_k_bits=3f7d7d7d exact=252.499992549 first_next_bits=3f7d7d7e exact=252.500007749
+switch warp k=253 last_k_bits=3f7e7e7d exact=253.499977291 first_next_bits=3f7e7e7e exact=253.499992490
+switch warp k=254 last_k_bits=3f7f7f80 exact=254.500007629 first_next_bits=3f7f7f81 exact=254.500022829
+switches warp clears=4441 first_next_minus_k least=0.499992490 most=0.500022829 largest_error=0.500007629 values_in_order_check=5422
+check switches: every k steps to k+1, warp PASS
+check switches: both sides of every step within 0.6, warp PASS
+check no larger value stored a smaller byte, warp PASS
+RESULT PASS checks=16 failures=0

@@ -54,6 +54,7 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::fprintf(stderr, "%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
+        probe_result(stdout, operation, false);
         std::exit(probe_finish(stdout, 2));
     }
 }
@@ -110,8 +111,8 @@ static Side open_side(probe_adapter adapter)
     Side s;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
     const HRESULT created = probe_d3d11_create(adapter, 0, &level, 1, &s.device, &s.context);
-    probe_result(stdout, "device creation", SUCCEEDED(created));
-    check(created, "D3D11CreateDevice");
+    if (SUCCEEDED(created)) probe_result(stdout, "device creation", true);
+    check(created, "device creation");
     D3D11_TEXTURE2D_DESC desc = {TARGET, TARGET, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
         D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
     check(s.device->CreateTexture2D(&desc, nullptr, &s.target), "CreateTarget");
@@ -218,7 +219,7 @@ static std::vector<UINT> draw(Side &s, const Format &f, bool interleaved, HRESUL
     if (FAILED(drained)) {
         std::fprintf(stderr, "D3D11 drain failed: 0x%08lx\n", static_cast<unsigned long>(drained));
         probe_result(stdout, "bgra pictures", false);
-        std::exit(probe_finish(stdout, 1));
+        std::exit(probe_finish(stdout, 2));
     }
     s.context->ClearState();
     for (ID3D11Buffer *buffer : buffers)

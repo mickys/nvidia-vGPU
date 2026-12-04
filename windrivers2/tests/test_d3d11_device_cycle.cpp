@@ -14,7 +14,7 @@
 #include <dxgi.h>
 #include <cstdio>
 #include <cstdlib>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 static const char shader[] = R"(
 float4 vs(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
@@ -25,7 +25,7 @@ static void check(HRESULT hr, const char *operation, unsigned cycle)
 {
     if (FAILED(hr)) {
         std::printf("cycle %u: %s failed (0x%08lx)\n", cycle, operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::exit(resource_result(operation, 2));
     }
 }
 
@@ -40,8 +40,16 @@ static int free_tls_slots()
 
 int main(int argc, char **argv)
 {
-    const unsigned cycles = argc == 2 ? std::atoi(argv[1]) : 1500;
-    if (argc > 2 || cycles < 20) return 2;
+    unsigned cycles = 1500;
+    bool specified = false;
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int, char *const *args) {
+        if (specified || !resource_uint(args[0], cycles)) return 0;
+        specified = true;
+        return 1;
+    }) || cycles < 20 || cycles == UINT_MAX)
+        return resource_result("arguments", 2);
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     ID3DBlob *vs_code = nullptr, *ps_code = nullptr;
@@ -49,19 +57,6 @@ int main(int argc, char **argv)
         &vs_code, nullptr), "CompileVS", 0);
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
         &ps_code, nullptr), "CompilePS", 0);
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-        "CreateDXGIFactory", 0);
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-
     std::printf("start: free TLS slots %d\n", free_tls_slots());
     // The first cycles load the runtime and driver; the count is taken after them.
     const unsigned settled = 10;
@@ -69,12 +64,10 @@ int main(int argc, char **argv)
     const ULONGLONG began = GetTickCount64();
     for (unsigned cycle = 1; cycle <= cycles; ++cycle) {
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-        D3D_FEATURE_LEVEL selected;
         ID3D11Device *device = nullptr;
         ID3D11DeviceContext *context = nullptr;
-        check(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
-            D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice", cycle);
-        if (cycle == 1 && !osvgpu_test_adapter_identity(device, adapter)) return 2;
+        resource_check(probe_d3d11_create(options.adapter, 0, &level, 1, &device, &context),
+            "device creation");
         ID3D11VertexShader *vs = nullptr;
         ID3D11PixelShader *ps = nullptr;
         check(device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr,
@@ -88,7 +81,7 @@ int main(int argc, char **argv)
         context->Flush();
         context->Release();
         const ULONG remaining = device->Release();
-        if (remaining) { std::printf("cycle %u: %lu device references left\n", cycle, remaining); return 2; }
+        if (remaining) { std::printf("cycle %u: %lu device references left\n", cycle, remaining); return resource_result("device cycle", 1); }
         const bool report = cycle <= 3 || cycle % 100 == 0 || cycle == cycles;
         if (report || cycle == settled || cycle % 25 == 0) {
             const int slots = free_tls_slots();
@@ -105,5 +98,5 @@ int main(int argc, char **argv)
     const bool held = final_slots >= baseline - 8 && lowest >= baseline - 8;
     std::printf("%s: %u cycles, free TLS slots %d after cycle %u, lowest %d, %d at the end\n",
         held ? "PASS" : "FAIL", cycles, baseline, settled, lowest, final_slots);
-    return held ? 0 : 1;
+    return resource_result("device cycle", held ? 0 : 1);
 }

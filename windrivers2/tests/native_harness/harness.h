@@ -25,6 +25,10 @@ typedef int (*probe_parse_arg)(int argc, char *const argv[], void *data);
 bool probe_parse(int argc, char *const argv[], probe_parse_arg parse_arg,
                  void *data, struct probe_options *options);
 
+#ifdef _WIN32
+bool probe_running_under_wine(void);
+#endif
+
 bool probe_adapter_matches(enum probe_adapter kind, const wchar_t *description,
                            uint32_t vendor, uint32_t device, bool software);
 

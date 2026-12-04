@@ -627,9 +627,9 @@ $(BUILD)/osvgpu-d3d11-format-query.exe: src/um/osvgpu_d3d11_format_query.cpp src
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi
 
-$(BUILD)/test_d3d11_array_sample.exe: tests/test_d3d11_array_sample.cpp tests/array_sample_pattern.h
+$(BUILD)/test_d3d11_array_sample.exe: tests/test_d3d11_array_sample.cpp tests/array_sample_pattern.h tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 	mkdir -p $(BUILD)
-	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ld3d11 -ld3dcompiler_47
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 
 $(BUILD)/osvgpu-d3d11-staging-mip-copy-test.exe: src/um/osvgpu_d3d11_staging_mip_copy_test.cpp src/um/osvgpu_test_adapter.hpp tests/staging_mip_copy_pattern.h
 	mkdir -p $(BUILD)
@@ -678,10 +678,10 @@ $(BUILD)/test_sampler_lod_pixels.exe: tests/test_sampler_lod_pixels.cpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ld3d11 -ld3dcompiler_47
 
-$(BUILD)/test_d3d11_fp16_hdr.exe: tests/test_d3d11_fp16_hdr.cpp src/um/osvgpu_test_adapter.hpp
+$(BUILD)/test_d3d11_fp16_hdr.exe: tests/test_d3d11_fp16_hdr.cpp tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	  -static -o $@ $< -ld3d11 -ldxgi -ld3dcompiler_47
+	  -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 
 $(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
@@ -922,11 +922,6 @@ $(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h 
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
 	  -fno-exceptions -fno-rtti -shared -Wl,--no-insert-timestamp,--image-base,0x2f9940000 -o $@ $< $(BUILD)/wgl-version.obj -ld3d11 -ldxgi -lgdi32
 
-# Focused, opt-in WGL resize probe; build only, with no guest or display changes.
-$(BUILD)/test_wgl_resize_exit.exe: tests/test_wgl_resize_exit.c
-	mkdir -p $(BUILD)
-	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32
-
 $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32
@@ -1120,7 +1115,7 @@ vulkan-core-basics: vulkan-icd $(BUILD)/test_vulkan_core_basics.exe
 $(BUILD)/test_vulkan_core_basics.exe: tests/test_vulkan_core_basics.cpp tests/vulkan_pool_lifetime.hpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 # Command pool lifetimes across threads and idle waits with pending work, on
 # the ICD linked with controlled WDDM callbacks.
@@ -1223,7 +1218,7 @@ vulkan-fragment-restriction-test: $(BUILD)/test_vulkan_fragment_restriction.exe 
 $(BUILD)/test_vulkan_fragment_restriction.exe: tests/test_vulkan_fragment_restriction.cpp src/um/vulkan/fragment_restriction.hpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_fragment_restriction_fixture.exe: tests/test_vulkan_fragment_restriction.cpp src/um/osvgpu_vulkan_icd.cpp src/shader.c src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
@@ -1254,7 +1249,7 @@ vulkan-depth-clear-native-test: $(BUILD)/test_vulkan_depth_clear_native.exe
 $(BUILD)/test_vulkan_depth_clear_native.exe: tests/test_vulkan_depth_clear_native.cpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 # Behaviour of the installed Khronos loader over the installed driver.
 .PHONY: vulkan-loader-runtime-native-test
@@ -1272,7 +1267,7 @@ vulkan-calibrated-timestamps-test: $(BUILD)/test_vulkan_calibrated_timestamps.ex
 $(BUILD)/test_vulkan_calibrated_timestamps.exe: tests/test_vulkan_calibrated_timestamps.cpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_calibrated_timestamps_fixture.exe: tests/test_vulkan_calibrated_timestamps.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
@@ -1287,7 +1282,7 @@ vulkan-timestamp-test: $(BUILD)/test_vulkan_timestamp.exe $(BUILD)/test_vulkan_t
 $(BUILD)/test_vulkan_timestamp.exe: tests/test_vulkan_timestamp.cpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_timestamp_fixture.exe: tests/test_vulkan_timestamp.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile
 	mkdir -p "$(BUILD)"
@@ -1379,7 +1374,7 @@ vulkan-dynamic-state-test: $(BUILD)/test_vulkan_dynamic_state.exe $(VULKAN_DYNAM
 $(BUILD)/test_vulkan_dynamic_state.exe: tests/test_vulkan_dynamic_state.cpp src/um/vulkan/dynamic_state.hpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_dynamic_state_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE
 $(BUILD)/test_vulkan_dynamic_state_core13_fixture.exe: DYNAMIC_STATE_DEFINES := -DOSVGPU_DYNAMIC_STATE_FIXTURE \
@@ -1454,7 +1449,7 @@ $(VULKAN_RASTER_REPLAY)/%.spv: tests/spirv/%.spvasm
 $(BUILD)/test_vulkan_raster_state.exe: tests/test_vulkan_raster_state.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o: $(BUILD)/raster_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
@@ -1487,27 +1482,27 @@ vulkan-output-state-test: $(BUILD)/test_vulkan_output_state.exe $(BUILD)/test_vu
 $(BUILD)/test_vulkan_output_state.exe: tests/test_vulkan_output_state.cpp tests/test_vulkan_raster_state.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_index_type_uint8.exe: tests/test_vulkan_index_type_uint8.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_list_restart.exe: tests/test_vulkan_list_restart.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_depth_clip_enable.exe: tests/test_vulkan_depth_clip_enable.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_depth_clip_control.exe: tests/test_vulkan_depth_clip_control.cpp tests/test_vulkan_raster_state.cpp tests/vulkan_draw_packet_limits.inc Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/output_draw.o $(BUILD)/output_wire.o: $(BUILD)/output_%.o: src/%.c include/osvgpu/draw.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/umd_protocol.h include/osvgpu/wire.h $(DRAW_INTERNAL_HEADERS) Makefile
 	@mkdir -p "$(@D)"
@@ -1531,7 +1526,7 @@ vulkan-native-subpass-test: $(BUILD)/test_vulkan_native_subpass.exe $(BUILD)/tes
 $(BUILD)/test_vulkan_native_subpass.exe: tests/test_vulkan_native_subpass.cpp tests/test_vulkan_raster_state.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_native_subpass_fixture.exe: tests/test_vulkan_native_subpass.cpp tests/test_vulkan_raster_state.cpp $(BUILD)/raster_draw.o $(BUILD)/raster_wire.o src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h $(VULKAN_ICD_PARTS) Makefile src/shader.c
 	@mkdir -p "$(@D)"
@@ -1577,7 +1572,7 @@ $(VULKAN_CATALOG_TABLE): nvos/catalog.json tools/gen_vulkan_catalog_sweep.py too
 
 $(BUILD)/test_vulkan_catalog_sweep.exe: tests/test_vulkan_unsupported.cpp tests/vulkan_catalog_sweep.hpp $(VULKAN_CATALOG_TABLE) $(VULKAN_UNSUPPORTED_TABLE) Makefile
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -idirafter "$(VULKAN_HEADERS)" -I"$(BUILD)" -DOSVGPU_VULKAN_CATALOG_SWEEP \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 vulkan-unsupported-test: $(BUILD)/test_vulkan_unsupported.exe $(BUILD)/test_vulkan_unsupported_fixture.exe
 
@@ -1658,7 +1653,7 @@ vulkan-compute-sync-native-test: $(BUILD)/test_vulkan_compute_sync_native.exe
 $(BUILD)/test_vulkan_compute_sync_native.exe: tests/test_vulkan_compute_sync_native.cpp tests/vulkan_limit_gates.hpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 # Graphics limits checked at the reported values, through the loader; vertex.spv,
 # uniform.spv, uniform-range-fragment.spv and uniform-tail-fragment.spv in its
@@ -1669,7 +1664,7 @@ vulkan-limit-values-native-test: $(BUILD)/test_vulkan_limit_values_native.exe
 $(BUILD)/test_vulkan_limit_values_native.exe: tests/test_vulkan_limit_values_native.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 # maxPushConstantsSize on a graphics adapter: a 128-byte range that the vertex
 # and fragment stages both read, through the loader; push-128-vertex.spv and
@@ -1680,7 +1675,7 @@ vulkan-push-constants-native-test: $(BUILD)/test_vulkan_push_constants_native.ex
 $(BUILD)/test_vulkan_push_constants_native.exe: tests/test_vulkan_push_constants_native.cpp Makefile
 	@mkdir -p "$(@D)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 # VK_EXT_host_query_reset: a loader program for the target (graphics and
 # transfer-only adapters) and a fixture that links the ICD with controlled WDDM

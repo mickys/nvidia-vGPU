@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d9-window-ops-present-stats"
+program = "test_d3d9_window_ops.exe"
+profile = "d3d9-hal-trace"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["present-stats"]
+expected_exit = 0
+timeout_s = 300
+risk = "kernel-submit"
+judged = ["^PASS present-stats failures=0$", "^RESULT window ops PASS$"]
+cards = [376]
+cold = false
+steps = []
+collectors = []

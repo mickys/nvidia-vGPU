@@ -25,7 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 static const UINT LOAD_SIZE = 2048, ROUNDS = 2;
 
@@ -58,7 +58,7 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        std::exit(resource_result(operation, 2));
     }
 }
 
@@ -73,12 +73,7 @@ static double now_ms()
 
 static void wait_idle()
 {
-    context->End(query);
-    context->Flush();
-    BOOL done = FALSE;
-    HRESULT hr;
-    while ((hr = context->GetData(query, &done, sizeof(done), 0)) == S_FALSE) Sleep(0);
-    check(hr, "GetData");
+    resource_check(resource_wait_event(context, query), "device drain");
 }
 
 static ID3D11Texture2D *texture(UINT width, UINT height, DXGI_FORMAT format,
@@ -235,33 +230,19 @@ static void run(const Case &c, UINT index)
 int main(int argc, char **argv)
 {
     bool require_no_wait = false, warp = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--require-no-wait")) require_no_wait = true;
-        else if (!std::strcmp(argv[i], "--warp")) warp = true;
-        else return 2;
-    }
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int, char *const *args) {
+        if (resource_flag(args[0], "--warp", warp)) return 1;
+        if (resource_flag(args[0], "--require-no-wait", require_no_wait)) return 1;
+        return 0;
+    }) || !resource_adapter(options, warp))
+        return resource_result("arguments", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
-    IDXGIAdapter *adapter = nullptr;
-    if (!warp) {
-        IDXGIFactory *factory = nullptr;
-        check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-            "CreateDXGIFactory");
-        for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-            DXGI_ADAPTER_DESC info = {};
-            adapter->GetDesc(&info);
-            if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-            adapter->Release();
-            adapter = nullptr;
-        }
-        if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    }
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, &selected, &context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(device, adapter)) return 2;
+    const HRESULT status = probe_d3d11_create(options.adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &level, 1, &device, &context);
+    resource_check(status, "device creation");
 
     ID3DBlob *code = nullptr;
     check(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
@@ -324,10 +305,11 @@ int main(int argc, char **argv)
     };
     for (UINT i = 0; i < ARRAYSIZE(cases); ++i) run(cases[i], i);
 
+    resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     std::printf("summary wrong=%u uploads_waited=%u of %u\n", wrong_total, waited_total,
         static_cast<unsigned>(ARRAYSIZE(cases)) * ROUNDS);
-    if (wrong_total) return 1;
-    if (require_no_wait && waited_total) return 3;
+    if (wrong_total) return resource_result("large upload", 1);
+    if (require_no_wait && waited_total) return resource_result("large upload", 3);
     std::puts("PASS");
-    return 0;
+    return resource_result("large upload", 0);
 }

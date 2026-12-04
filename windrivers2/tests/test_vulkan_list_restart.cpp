@@ -10,8 +10,10 @@
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2) return 2;
-    create_instance(argv[1], nullptr);
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv, {1}, args))
+        return vulkan_probe::finish("arguments", 2);
+    create_instance(args.positional[0], nullptr);
     check_limits();
 
     const char *extension = VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME;
@@ -106,5 +108,5 @@ int main(int argc, char **argv)
     destroy_resources();
     p_vkDestroyDevice(device, nullptr);
     p_vkDestroyInstance(instance, nullptr);
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }

@@ -6,13 +6,13 @@
 // step compares every pixel.
 //
 // Usage: test_d3d9_surface_ops [--convert] [--warp-reference]
-// --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation.
+// --warp-reference is an alias for --reference basic-render.
 // --convert runs only the StretchRect cases between A8R8G8B8 and X8R8G8B8. With
 // a trace build of the driver and the directory C:\ProgramData\osvgpu\trace,
 // each case also prints the Blt calls the driver saw.
 // Exit 0: every call succeeded with exact pixels. 1: a call failed or a pixel
 // differed. 2: no device.
+#include "d3d9_probe.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
@@ -714,31 +714,22 @@ static void run_convert(IDirect3D9 *d3d, UINT ordinal, IDirect3DDevice9 *device,
 
 int main(int argc, char **argv)
 {
-    bool reference = false, convert = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--warp-reference")) reference = true;
-        else if (!strcmp(argv[i], "--convert")) convert = true;
-        else { printf("unknown argument %s\n", argv[i]); return 2; }
-    }
-    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
-    UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;
-    bool found = reference;
-    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de) {
-            printf("adapter %u \"%s\"\n", i, id.Description);
-            ordinal = i;
-            found = true;
-            break;
+    struct Args {
+        D3D9Options options;
+        bool convert = false;
+    } args;
+    const auto parse = [](int, char *const *argv, void *data) {
+        auto &parsed = *static_cast<Args *>(data);
+        if (!strcmp(argv[0], "--convert") && !parsed.convert) {
+            parsed.convert = true;
+            return 1;
         }
-    }
-    if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
-    if (reference) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(ordinal, 0, &id)))
-            printf("reference adapter %u \"%s\" driver %s\n", ordinal, id.Description, id.Driver);
-    }
+        return parsed.options.alias(argv[0], "--warp-reference", PROBE_BASIC_RENDER);
+    };
+    if (!args.options.parse(argc, argv, parse, &args))
+        return d3d9_setup_failure("arguments");
+    const auto &options = args.options;
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -748,15 +739,13 @@ int main(int argc, char **argv)
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
     IDirect3DDevice9 *device = nullptr;
-    if (!call("CreateDevice(HAL, software VP)", d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL,
-            window, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device)))
-        return 2;
-    if (!reference) {
-        const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-        printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
-        if (!ours) ++failures;
-    }
-    if (convert) {
+    if (FAILED(d3d9_create(d3d, options.common.adapter, pp, &device)))
+        return d3d9_setup_failure("device creation");
+    D3DDEVICE_CREATION_PARAMETERS created = {};
+    if (FAILED(device->GetCreationParameters(&created)))
+        return d3d9_setup_failure("device creation");
+    const UINT ordinal = created.AdapterOrdinal;
+    if (args.convert) {
         run_convert(d3d, ordinal, device, D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, "A8R8G8B8 to X8R8G8B8");
         run_convert(d3d, ordinal, device, D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, "X8R8G8B8 to A8R8G8B8");
     } else {
@@ -771,10 +760,11 @@ int main(int argc, char **argv)
         run_dynamic(device, D3DFMT_A8R8G8B8, "A8R8G8B8");
         run_dynamic(device, D3DFMT_X8R8G8B8, "X8R8G8B8");
     }
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     d3d->Release();
     DestroyWindow(window);
     printf("%s failures=%u\n", failures || left ? "FAIL" : "PASS", failures);
-    return failures || left ? 1 : 0;
+    return d3d9_verdict("surface ops", !failures && !left);
 }

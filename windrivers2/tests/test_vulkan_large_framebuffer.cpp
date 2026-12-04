@@ -30,6 +30,10 @@
 #define VK_NO_PROTOTYPES
 #endif
 #define WIN32_NO_STATUS
+#ifndef OSVGPU_WDDM_FIXTURE
+#include "vulkan_native_probe.hpp"
+#endif
+
 #include <windows.h>
 #undef WIN32_NO_STATUS
 #include <vulkan/vulkan.h>
@@ -56,11 +60,20 @@ extern "C" { // The encoder is C; the header declares it without linkage.
 
 static unsigned checks, failures;
 
+[[noreturn]] static void probe_fatal()
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    std::exit(1);
+#else
+    vulkan_probe::stop("vulkan checks", 1);
+#endif
+}
+
 #define NEED(expression) do { \
     if (!(expression)) { \
         std::printf("FAIL line %d: %s\n", __LINE__, #expression); \
         std::printf("RESULT FAIL\n"); \
-        std::exit(1); \
+        probe_fatal(); \
     } \
 } while (0)
 #define OK(call) NEED((call) == VK_SUCCESS)
@@ -1075,29 +1088,27 @@ int main(int argc, char **argv)
     }
     get_instance_proc = vk_icdGetInstanceProcAddr;
 #else
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <vulkan-1.dll> [--only=<group>] [--icd=<icd.dll>]\n",
-            argv[0]);
-        return 2;
-    }
-    const char *icd_path = nullptr;
-    for (int i = 2; i < argc; ++i) {
-        if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
-        else if (!std::strncmp(argv[i], "--icd=", 6)) icd_path = argv[i] + 6;
-        else NEED(!"unknown argument");
-    }
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse_large_framebuffer(argc, argv, args))
+        return vulkan_probe::finish("arguments", 2);
+    only = args.only;
+    const char *icd_path = args.icd;
+    const auto require_setup = [](bool ready) {
+        if (!ready)
+            vulkan_probe::stop("vulkan setup", 2);
+    };
     if (icd_path) {
         const HMODULE icd = LoadLibraryA(icd_path);
-        NEED(icd);
+        require_setup(icd != nullptr);
         const FARPROC entry = GetProcAddress(icd, "vk_icdGetInstanceProcAddr");
-        NEED(entry);
+        require_setup(entry != nullptr);
         std::memcpy(&direct_icd, &entry, sizeof(entry));
         std::printf("direct driver loading: %s\n", icd_path);
     }
-    const HMODULE loader = LoadLibraryA(argv[1]);
-    NEED(loader);
+    const HMODULE loader = LoadLibraryA(args.positional[0]);
+    require_setup(loader != nullptr);
     const FARPROC raw = GetProcAddress(loader, "vkGetInstanceProcAddr");
-    NEED(raw);
+    require_setup(raw != nullptr);
     std::memcpy(&get_instance_proc, &raw, sizeof(raw));
 #endif
     load(p_vkCreateInstance, get_instance_proc(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -1139,5 +1150,9 @@ int main(int argc, char **argv)
         std::printf("RESULT FAIL: %u groups, %u checks, %u failures\n", groups, checks, failures);
     else
         std::printf("RESULT PASS: %u groups, %u checks\n", groups, checks);
+#ifdef OSVGPU_WDDM_FIXTURE
     return failures ? 1 : 0;
+#else
+    return vulkan_probe::finish("vulkan checks", failures ? 1 : 0);
+#endif
 }

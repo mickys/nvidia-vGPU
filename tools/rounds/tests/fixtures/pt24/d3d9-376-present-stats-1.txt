@@ -1,0 +1,77 @@
+Direct3DCreate9Ex=0x00000000
+GetAdapterDisplayMode=0x00000000
+display 1280x800 refresh=60 Hz
+create PresentEx immediate: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace PresentEx immediate: 240 presents in 5.472 s, 43.9 per second, failed calls 0
+stats PresentEx immediate at once: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+stats PresentEx immediate after 10 more: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+stats PresentEx immediate 500ms later: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+Clear=0x00000000
+Present=0x00000000
+check PresentEx immediate want=503070 first=503070 wrong=0 of 76800
+device references left=0
+create PresentEx interval one: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace PresentEx interval one: 240 presents in 3.852 s, 62.3 per second, failed calls 0
+stats PresentEx interval one at once: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+stats PresentEx interval one after 10 more: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+stats PresentEx interval one 500ms later: GetLastPresentCount=0x8876086c 0 GetPresentStats=0x8876086c PresentCount=0xa5a5a5a5 PresentRefreshCount=0xa5a5a5a5 SyncRefreshCount=0xa5a5a5a5 SyncQPCTime=0xa5a5a5a5a5a5a5a5 SyncGPUTime=0xa5a5a5a5a5a5a5a5
+Clear=0x00000000
+Present=0x00000000
+check PresentEx interval one want=507030 first=507030 wrong=0 of 76800
+device references left=0
+create PresentEx interval two: CreateDeviceEx=0x8876086c
+create PresentEx interval three: CreateDeviceEx=0x8876086c
+create PresentEx interval four: CreateDeviceEx=0x8876086c
+create FLIPEX immediate: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace FLIPEX immediate: 240 presents in 2.869 s, 83.7 per second, failed calls 0
+stats FLIPEX immediate at once: GetLastPresentCount=0x00000000 250 GetPresentStats=0x88760884 PresentCount=0x000000f0 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats FLIPEX immediate after 10 more: GetLastPresentCount=0x00000000 260 GetPresentStats=0x00000000 PresentCount=0x000000f4 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats FLIPEX immediate 500ms later: GetLastPresentCount=0x00000000 260 GetPresentStats=0x00000000 PresentCount=0x000000f8 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+Clear=0x00000000
+Present=0x00000000
+check FLIPEX immediate want=705030 first=705030 wrong=0 of 76800
+device references left=0
+create FLIPEX interval one: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace FLIPEX interval one: 240 presents in 4.033 s, 59.5 per second, failed calls 0
+stats FLIPEX interval one at once: GetLastPresentCount=0x00000000 250 GetPresentStats=0x88760884 PresentCount=0x000000f4 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats FLIPEX interval one after 10 more: GetLastPresentCount=0x00000000 260 GetPresentStats=0x00000000 PresentCount=0x000000fe PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats FLIPEX interval one 500ms later: GetLastPresentCount=0x00000000 260 GetPresentStats=0x00000000 PresentCount=0x00000102 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+Clear=0x00000000
+Present=0x00000000
+check FLIPEX interval one want=305070 first=305070 wrong=0 of 76800
+device references left=0
+create FLIPEX interval two: CreateDeviceEx=0x8876086c
+create FLIPEX interval three: CreateDeviceEx=0x8876086c
+create FLIPEX interval four: CreateDeviceEx=0x8876086c
+create PresentEx+flag immediate: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace PresentEx+flag immediate: 240 presents in 0.919 s, 261.1 per second, failed calls 0
+stats PresentEx+flag immediate at once: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats PresentEx+flag immediate after 10 more: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats PresentEx+flag immediate 500ms later: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+Clear=0x00000000
+Present=0x00000000
+check PresentEx+flag immediate want=503070 first=503070 wrong=0 of 76800
+device references left=0
+create PresentEx+flag interval one: CreateDeviceEx=0x00000000
+GetSwapChain=0x00000000
+QueryInterface IDirect3DSwapChain9Ex=0x00000000
+pace PresentEx+flag interval one: 240 presents in 4.088 s, 58.7 per second, failed calls 0
+stats PresentEx+flag interval one at once: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats PresentEx+flag interval one after 10 more: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+stats PresentEx+flag interval one 500ms later: GetLastPresentCount=0x00000000 0 GetPresentStats=0x8876086a PresentCount=0x00000000 PresentRefreshCount=0x00000000 SyncRefreshCount=0x00000000 SyncQPCTime=0x0000000000000000 SyncGPUTime=0x0000000000000000
+Clear=0x00000000
+Present=0x00000000
+check PresentEx+flag interval one want=507030 first=507030 wrong=0 of 76800
+device references left=0
+osvgpu-wddm-umd.dll loaded=1
+PASS present-stats failures=0

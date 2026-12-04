@@ -1,0 +1,8 @@
+test_d3d12_device.exe --unknown
+exit=2
+--stdout--
+--end stdout--
+test_wgl_resize_exit.exe --unknown
+exit=2
+--stdout--
+--end stdout--

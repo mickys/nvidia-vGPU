@@ -14,12 +14,14 @@
 // the program reads the whole back buffer back and checks every pixel:
 // two full-screen frames (one per depth parity) and one half-screen draw,
 // which must keep the clear colour outside the triangle.
+#include "native_harness/d3d.h"
 #include <windows.h>
 #include <d3d10.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstring>
 #include <wchar.h>
 
 namespace {
@@ -235,18 +237,9 @@ struct scene {
     }
 };
 
-bool run(IDXGIFactory *factory, IDXGIAdapter *adapter, HWND window, UINT pairs,
+int run(IDXGIFactory *factory, HWND window, UINT pairs,
     UINT frames, scene &s)
 {
-    if (!check("D3D10CreateDevice", D3D10CreateDevice(adapter, D3D10_DRIVER_TYPE_HARDWARE,
-            nullptr, D3D10_CREATE_DEVICE_SINGLETHREADED | D3D10_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D10_SDK_VERSION, &s.device)))
-        return false;
-    HMODULE umd = GetModuleHandleW(L"osvgpu-wddm-umd.dll");
-    wchar_t umd_path[MAX_PATH] = L"";
-    if (umd) GetModuleFileNameW(umd, umd_path, MAX_PATH);
-    wprintf(L"Umd=%ls\n", umd ? umd_path : L"(not loaded)");
-    if (!umd) return false;
     DXGI_SWAP_CHAIN_DESC desc = {};
     desc.BufferDesc.Width = s.width;
     desc.BufferDesc.Height = s.height;
@@ -259,7 +252,7 @@ bool run(IDXGIFactory *factory, IDXGIAdapter *adapter, HWND window, UINT pairs,
     desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     if (!check("CreateSwapChain", factory->CreateSwapChain(s.device, &desc, &s.swap)) ||
         !s.initialize())
-        return false;
+        return 2;
     LARGE_INTEGER frequency = {};
     QueryPerformanceFrequency(&frequency);
     static LONGLONG frame_ticks[kMaxFrames], draw_ticks[kMaxFrames], present_ticks[kMaxFrames];
@@ -284,7 +277,7 @@ bool run(IDXGIFactory *factory, IDXGIAdapter *adapter, HWND window, UINT pairs,
         QueryPerformanceCounter(&presented);
         if (!check("Present", status) ||
             !check("DeviceStatus", s.device->GetDeviceRemovedReason()) || !s.wait_idle())
-            return false;
+            return 1;
         QueryPerformanceCounter(&idle);
         if (status == DXGI_STATUS_OCCLUDED) ++occluded;
         if (frame >= kWarmup) {
@@ -311,59 +304,86 @@ bool run(IDXGIFactory *factory, IDXGIAdapter *adapter, HWND window, UINT pairs,
     s.begin(0);
     s.device->Draw(3, 6);
     ok = s.verify("half", kRed, kBlue, true) && ok;
-    return check("FinalDeviceStatus", s.device->GetDeviceRemovedReason()) && ok;
+    return check("FinalDeviceStatus", s.device->GetDeviceRemovedReason()) && ok ? 0 : 1;
+}
+
+struct present_args {
+    UINT width, height, pairs, frames;
+    bool use_depth;
+    const char *copy_mode;
+};
+
+bool number(const char *arg, UINT min, UINT max, UINT &value)
+{
+    if (!*arg || std::strspn(arg, "0123456789") != std::strlen(arg))
+        return false;
+    const unsigned long parsed = std::strtoul(arg, nullptr, 10);
+    if (parsed < min || parsed > max)
+        return false;
+    value = static_cast<UINT>(parsed);
+    return true;
+}
+
+int parse_present(int argc, char *const argv[], void *data)
+{
+    auto &args = *static_cast<present_args *>(data);
+    if (args.copy_mode || argc < 6 ||
+        !number(argv[0], 64, 4096, args.width) || !number(argv[1], 64, 4096, args.height) ||
+        !number(argv[2], 1, 64, args.pairs) || !number(argv[5], 1, kMaxFrames, args.frames))
+        return 0;
+    args.use_depth = !std::strcmp(argv[3], "depth");
+    if (!args.use_depth && std::strcmp(argv[3], "nodepth"))
+        return 0;
+    if (std::strcmp(argv[4], "default") && std::strcmp(argv[4], "0") &&
+        std::strcmp(argv[4], "1") && std::strcmp(argv[4], "2"))
+        return 0;
+    args.copy_mode = argv[4];
+    return 6;
+}
+
+int finish(const char *label, int status)
+{
+    probe_result(stdout, label, status == 0);
+    return probe_finish(stdout, status);
 }
 
 } // namespace
 
-int wmain(int argc, wchar_t **argv)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 7) {
-        printf("Usage: test_d3d10_present_cost WIDTH HEIGHT PAIRS depth|nodepth default|0|1|2 FRAMES\n");
-        return 2;
-    }
-    const UINT width = wcstoul(argv[1], nullptr, 10), height = wcstoul(argv[2], nullptr, 10);
-    const UINT pairs = wcstoul(argv[3], nullptr, 10), frames = wcstoul(argv[6], nullptr, 10);
-    const bool use_depth = !wcscmp(argv[4], L"depth");
-    const wchar_t *mode = argv[5];
-    const bool default_mode = !wcscmp(mode, L"default");
-    if (width < 64 || width > 4096 || height < 64 || height > 4096 || !pairs || pairs > 64 ||
-        !frames || frames > kMaxFrames || (!use_depth && wcscmp(argv[4], L"nodepth")) ||
-        (!default_mode && wcscmp(mode, L"0") && wcscmp(mode, L"1") && wcscmp(mode, L"2"))) {
-        printf("Invalid argument\n");
-        return 2;
-    }
-    /* The user-mode driver reads the variable when the device is created. */
-    if (!SetEnvironmentVariableW(L"OSVGPU_GPU_COLOR_COPY", default_mode ? nullptr : mode) &&
-        GetLastError() != ERROR_ENVVAR_NOT_FOUND)
-        return 1;
-    wprintf(L"Config width=%u height=%u pairs=%u depth=%u copy_mode=%ls frames=%u\n",
-        width, height, pairs, use_depth, mode, frames);
+    present_args args{};
+    probe_options options{};
+    if (!probe_parse(argc, argv, parse_present, &args, &options) || !args.copy_mode ||
+        options.adapter != PROBE_OURS)
+        return finish("arguments", 2);
 
-    IDXGIFactory *factory = nullptr;
+    const bool default_mode = !std::strcmp(args.copy_mode, "default");
+    if (!SetEnvironmentVariableA("OSVGPU_GPU_COLOR_COPY", default_mode ? nullptr : args.copy_mode) &&
+        GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+        return finish("environment", 2);
+
+    scene s;
+    if (FAILED(probe_d3d10_create(PROBE_OURS,
+            D3D10_CREATE_DEVICE_SINGLETHREADED | D3D10_CREATE_DEVICE_BGRA_SUPPORT, &s.device)) ||
+        !GetModuleHandleW(L"osvgpu-wddm-umd.dll"))
+        return finish("device creation", 2);
+
+    IDXGIDevice *dxgi = nullptr;
     IDXGIAdapter *adapter = nullptr;
-    HWND window = nullptr;
-    int result = 1;
-    if (!check("CreateDXGIFactory", CreateDXGIFactory(__uuidof(IDXGIFactory),
-            reinterpret_cast<void **>(&factory))))
-        return 1;
-    for (UINT index = 0;; ++index) {
-        IDXGIAdapter *candidate = nullptr;
-        if (factory->EnumAdapters(index, &candidate) != S_OK) break;
-        DXGI_ADAPTER_DESC info = {};
-        if (SUCCEEDED(candidate->GetDesc(&info)) && info.VendorId == 0x10de &&
-            info.DeviceId == 0x26b1) {
-            adapter = candidate;
-            break;
-        }
-        candidate->Release();
+    IDXGIFactory *factory = nullptr;
+    HRESULT hr = s.device->QueryInterface(IID_PPV_ARGS(&dxgi));
+    if (SUCCEEDED(hr)) {
+        hr = dxgi->GetAdapter(&adapter);
+        dxgi->Release();
     }
-    if (!adapter) {
-        printf("OSVGPU adapter not found\n");
-        factory->Release();
-        return 1;
+    if (SUCCEEDED(hr))
+        hr = adapter->GetParent(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        if (adapter) adapter->Release();
+        return finish("display setup", 2);
     }
+
     int x = 0, y = 0;
     bool attached = false;
     for (UINT index = 0; !attached; ++index) {
@@ -380,27 +400,42 @@ int wmain(int argc, wchar_t **argv)
         }
         output->Release();
     }
+    adapter->Release();
+
     WNDCLASSW window_class = {};
     window_class.lpfnWndProc = DefWindowProcW;
     window_class.hInstance = GetModuleHandleW(nullptr);
     window_class.lpszClassName = L"OSVGPU-Present-Cost";
-    if (RegisterClassW(&window_class))
+    HWND window = nullptr;
+    if (attached && RegisterClassW(&window_class))
         window = CreateWindowExW(WS_EX_TOPMOST, window_class.lpszClassName,
-            L"OSVGPU present cost", WS_POPUP, x, y, width, height,
+            L"OSVGPU present cost", WS_POPUP, x, y, args.width, args.height,
             nullptr, nullptr, window_class.hInstance, nullptr);
-    if (window) {
-        ShowWindow(window, SW_SHOW);
-        UpdateWindow(window);
-        scene s;
-        s.width = width;
-        s.height = height;
-        s.use_depth = use_depth;
-        if (run(factory, adapter, window, pairs, frames, s))
-            result = 0;
+    if (!window) {
+        factory->Release();
+        return finish("display setup", 2);
     }
-    if (window) DestroyWindow(window);
-    adapter->Release();
+
+    printf("Config width=%u height=%u pairs=%u depth=%u copy_mode=%s frames=%u\n",
+        args.width, args.height, args.pairs, args.use_depth, args.copy_mode, args.frames);
+    wchar_t umd_path[MAX_PATH] = L"";
+    GetModuleFileNameW(GetModuleHandleW(L"osvgpu-wddm-umd.dll"), umd_path, MAX_PATH);
+    printf("Umd=%ls\n", umd_path);
+    ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
+    s.width = args.width;
+    s.height = args.height;
+    s.use_depth = args.use_depth;
+    const int result = run(factory, window, args.pairs, args.frames, s);
+    if (result != 2 && SUCCEEDED(s.device->GetDeviceRemovedReason()) &&
+        FAILED(probe_d3d10_drain(s.device, 5000)))
+        std::exit(finish("device drain", 2));
     factory->Release();
+    if (s.swap) {
+        s.swap->Release();
+        s.swap = nullptr;
+    }
+    DestroyWindow(window);
     printf(result ? "FAIL\n" : "PASS\n");
-    return result;
+    return finish("present cost", result);
 }

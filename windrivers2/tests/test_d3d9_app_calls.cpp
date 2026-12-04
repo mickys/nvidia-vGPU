@@ -7,9 +7,10 @@
 // The group "indexed-up" draws with DrawIndexedPrimitiveUP and compares every
 // pixel. The other groups only report each call's result and then draw once,
 // since a driver's refusal can surface on a later call.
-// --warp-reference uses adapter 0 instead of the NVIDIA one.
+// --warp-reference is an alias for --reference basic-render.
 // Exit 0: no call failed unexpectedly and no pixel differed. 1: a pixel
 // differed or the final draw failed. 2: no device. A crash gives its own code.
+#include "d3d9_probe.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
@@ -306,22 +307,45 @@ static void automatic_mips()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
-    if (argc < 2) return 2;
-    const std::string group = argv[1];
-    const bool reference = argc == 3 && !strcmp(argv[2], "--warp-reference");
-    d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
-    UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;
-    bool found = reference;
-    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de) {
-            ordinal = i;
-            found = true;
-            break;
+    struct Group {
+        const char *name;
+        void (*run)();
+    };
+    static const Group groups[] = {
+        {"indexed-up", indexed_up},
+        {"validate", validate},
+        {"transforms", transforms},
+        {"lighting", lighting},
+        {"untransformed", untransformed},
+        {"clip-plane", clip_plane},
+        {"state-blocks", state_blocks},
+        {"queries", queries},
+        {"palettes", palettes},
+        {"shaders-off", shaders_off},
+        {"miscellaneous", miscellaneous},
+        {"automatic-mips", automatic_mips},
+    };
+    struct Args {
+        D3D9Options options;
+        const Group *group = nullptr;
+    } args;
+    const auto parse = [](int, char *const *argv, void *data) {
+        auto &parsed = *static_cast<Args *>(data);
+        if (!parsed.group) {
+            for (const auto &group : groups) {
+                if (!strcmp(argv[0], group.name)) {
+                    parsed.group = &group;
+                    return 1;
+                }
+            }
         }
-    }
-    if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
+        return parsed.options.alias(argv[0], "--warp-reference", PROBE_BASIC_RENDER);
+    };
+    if (!args.options.parse(argc, argv, parse, &args) || !args.group)
+        return d3d9_setup_failure("arguments");
+    const auto &options = args.options;
+    const char *group = args.group->name;
+    d3d = Direct3DCreate9(D3D_SDK_VERSION);
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -330,17 +354,9 @@ int main(int argc, char **argv)
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
-    const HRESULT created = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
-    if (FAILED(created)) {
-        printf("CreateDevice=0x%08lx\n", static_cast<unsigned long>(created));
-        return 2;
-    }
-    if (!reference && !GetModuleHandleA("osvgpu-wddm-umd.dll")) {
-        puts("osvgpu-wddm-umd.dll is not loaded");
-        return 2;
-    }
-    printf("group %s\n", group.c_str());
+    if (FAILED(d3d9_create(d3d, options.common.adapter, pp, &device)))
+        return d3d9_setup_failure("device creation");
+    printf("group %s\n", group);
     MUST(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0,
                                     FALSE, &target, nullptr));
     MUST(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
@@ -350,19 +366,9 @@ int main(int argc, char **argv)
     MUST(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
     MUST(device->SetRenderState(D3DRS_LIGHTING, FALSE));
 
-    if (group == "indexed-up") indexed_up();
-    else if (group == "validate") validate();
-    else if (group == "transforms") transforms();
-    else if (group == "lighting") lighting();
-    else if (group == "untransformed") untransformed();
-    else if (group == "clip-plane") clip_plane();
-    else if (group == "state-blocks") state_blocks();
-    else if (group == "queries") queries();
-    else if (group == "palettes") palettes();
-    else if (group == "shaders-off") shaders_off();
-    else if (group == "miscellaneous") miscellaneous();
-    else if (group == "automatic-mips") automatic_mips();
-    else { puts("unknown group"); return 2; }
+    if (failures) return d3d9_setup_failure("render setup");
+
+    args.group->run();
 
     final_draw("draw afterwards");
     IDirect3DSurface9 *back = nullptr;
@@ -370,12 +376,13 @@ int main(int argc, char **argv)
         device->SetRenderTarget(0, back);
         back->Release();
     }
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
     if (readback) readback->Release();
     if (target) target->Release();
     const ULONG left = device->Release();
     d3d->Release();
     DestroyWindow(window);
     printf("%s %s failures=%u references=%lu\n", failures || left ? "FAIL" : "PASS",
-           group.c_str(), failures, left);
-    return failures || left ? 1 : 0;
+           group, failures, left);
+    return d3d9_verdict("app calls", !failures && !left);
 }

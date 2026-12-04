@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-array-sample"
+program = "test_d3d11_array_sample.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 150
+risk = "user-mode"
+judged = ["^D3D11 sequence mismatches=0/855 deferred=0$", "^RESULT array sample PASS$"]
+cards = [222]
+cold = false
+steps = []
+collectors = []

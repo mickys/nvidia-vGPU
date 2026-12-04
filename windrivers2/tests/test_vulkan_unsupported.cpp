@@ -47,6 +47,10 @@
 // vkGetInstanceProcAddr hands out its own trampolines, so its answers are
 // printed and not judged.
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+#include "vulkan_native_probe.hpp"
+#endif
+
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -95,11 +99,22 @@ static constexpr size_t extension_total =
 static constexpr size_t command_total =
     sizeof(unsupported_commands) / sizeof(unsupported_commands[0]);
 
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+static int unsupported_fatal()
+{
+    return vulkan_probe::finish("vulkan checks", 2);
+}
+#else
+static int unsupported_fatal()
+{
+    return 2;
+}
+#endif
 #define CHECK(expression) do { \
     if (!(expression)) { \
         std::printf("FATAL line %d: %s\n", __LINE__, #expression); \
         std::fflush(stdout); \
-        std::exit(2); \
+        std::exit(unsupported_fatal()); \
     } \
 } while (0)
 
@@ -696,10 +711,23 @@ static void run_selected_path(const Path &path)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv, {2, {}, false, true}, args))
+        return vulkan_probe::finish("arguments", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
+    const HMODULE loader = LoadLibraryA(args.positional[0]);
+    const HMODULE icd = LoadLibraryA(args.positional[1]);
+    if (!loader || !icd)
+        return vulkan_probe::finish("vulkan setup", 2);
+    attachment_work = args.attachment_work;
+#else
     if (argc > 1 && !std::strcmp(argv[argc - 1], "--attachment-work")) {
         attachment_work = true;
         --argc;
     }
+#endif
     std::printf("profile=%s\n", attachment_work ? "attachment-work" : "release-357");
     unsigned core_commands = 0, providers = 0;
     for (const auto &command : unsupported_commands) core_commands += command.core_minor != 0;
@@ -717,6 +745,7 @@ int main(int argc, char **argv)
         nullptr, nullptr};
     run_selected_path(direct);
 #else
+#ifndef OSVGPU_VULKAN_CATALOG_SWEEP
     if (argc != 3) {
         std::fprintf(stderr, "usage: %s <vulkan-1.dll> <icd.dll>\n", argv[0]);
         return 2;
@@ -724,6 +753,7 @@ int main(int argc, char **argv)
     const HMODULE loader = LoadLibraryA(argv[1]);
     const HMODULE icd = LoadLibraryA(argv[2]);
     CHECK(loader && icd);
+#endif
     char path_text[MAX_PATH]{};
     GetModuleFileNameA(loader, path_text, sizeof(path_text));
     std::printf("loader=%s\n", path_text);
@@ -760,5 +790,9 @@ int main(int argc, char **argv)
         robustness_checks, robustness_failures);
     const bool failed = failures || robustness_failures;
     std::puts(failed ? "RESULT FAIL" : "RESULT PASS");
+#ifdef OSVGPU_VULKAN_CATALOG_SWEEP
+    return vulkan_probe::finish("vulkan checks", failed ? 1 : 0);
+#else
     return failed ? 1 : 0;
+#endif
 }

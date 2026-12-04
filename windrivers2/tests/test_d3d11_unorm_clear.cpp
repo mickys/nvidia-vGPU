@@ -50,7 +50,7 @@
 #include <limits>
 #include <map>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "d3d11_resource_probe.hpp"
 
 namespace {
 
@@ -68,7 +68,7 @@ void need(HRESULT status, const char *what)
 {
     if (SUCCEEDED(status)) return;
     printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
-    std::exit(2);
+    std::exit(resource_result(what, 2));
 }
 
 // The value times 255 after the rule's NaN and clamp steps, exact: a float has
@@ -274,41 +274,20 @@ int self_test()
     return failures ? 1 : 0;
 }
 
-IDXGIAdapter *our_adapter()
-{
-    IDXGIFactory *factory = nullptr;
-    need(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-         "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU"))
-            return adapter;
-        adapter->Release();
-    }
-    puts("Open Source vGPU adapter not found");
-    std::exit(2);
-}
-
 struct gpu {
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
 };
 
-gpu create_gpu(bool warp)
+gpu create_gpu(probe_adapter adapter)
 {
     gpu g;
-    IDXGIAdapter *adapter = warp ? nullptr : our_adapter();
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0};
-    D3D_FEATURE_LEVEL selected = D3D_FEATURE_LEVEL_10_0;
-    need(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, levels, 3, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
-    printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n", warp ? "warp" : "ours",
-        selected);
+    resource_check(probe_d3d11_create(adapter, 0, levels, ARRAYSIZE(levels), &g.device, &g.context),
+        "device creation");
+    printf("%s feature level 0x%x from the list 11_0/10_1/10_0\n",
+        adapter == PROBE_OURS ? "ours" : "warp", g.device->GetFeatureLevel());
     return g;
 }
 
@@ -512,19 +491,24 @@ void card_colour(const gpu &ours, const gpu &warp)
 
 int main(int argc, char **argv)
 {
+    bool self = false;
+    probe_options options;
+    if (!resource_parse(argc, argv, options, [&](int, char *const *args) {
+        return int(resource_flag(args[0], "--self-test", self));
+    }) || (self && options.adapter != PROBE_OURS))
+        return resource_result("arguments", 2);
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc == 2 && !strcmp(argv[1], "--self-test"))
-        return self_test();
-    if (argc != 1) {
-        puts("usage: test_d3d11_unorm_clear [--self-test]");
-        return 2;
-    }
-    const gpu ours = create_gpu(false);
-    const gpu warp = create_gpu(true);
+    if (self) return resource_result("unorm clear self-test", self_test());
+    // The sweep judges both sides together. A reference run uses the selected
+    // software device as the subject and keeps Microsoft WARP as the control.
+    const gpu warp = create_gpu(PROBE_WARP);
+    const gpu ours = create_gpu(options.adapter);
     card_colour(ours, warp);
     stored_bytes seen[2];
     sweep(ours, warp, seen);
     switch_points(ours, warp, seen);
+    resource_check(probe_d3d11_drain(ours.device, ours.context, 5000), "device drain");
+    resource_check(probe_d3d11_drain(warp.device, warp.context, 5000), "device drain");
     printf("RESULT %s checks=%u failures=%u\n", failures ? "FAIL" : "PASS", checks, failures);
-    return failures ? 1 : 0;
+    return resource_result("unorm clear", failures ? 1 : 0);
 }

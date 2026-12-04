@@ -1,0 +1,22 @@
+== vgpu exit 0
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:000070ba MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_ac87b78e4c7e2e39\osvgpu-wddm-umd.dll
+load instances=64 sample_64_ms=465.01
+probe name=map-write-staging-idle kind=write call_ms=96.313 call_max_ms=96.459 gpu_work_ms=96.9 still_drawing=0/5 wrong=0 result=waited
+probe name=map-write-staging-donotwait kind=write call_ms=0.012 call_max_ms=0.021 gpu_work_ms=96.1 still_drawing=5/5 wrong=0 result=false-busy
+probe name=copy-upload-idle kind=write call_ms=81.151 call_max_ms=82.290 gpu_work_ms=82.0 still_drawing=0/5 wrong=0 result=waited
+probe name=copy-upload-sampled kind=write call_ms=97.202 call_max_ms=98.784 gpu_work_ms=101.5 still_drawing=0/5 wrong=0 result=waited
+probe name=update-texture-idle kind=write call_ms=81.611 call_max_ms=82.084 gpu_work_ms=82.6 still_drawing=0/5 wrong=0 result=waited
+probe name=update-texture-sampled kind=write call_ms=83.162 call_max_ms=84.284 gpu_work_ms=87.5 still_drawing=0/5 wrong=0 result=waited
+probe name=map-write-staging-idle kind=write call_ms=0.010 call_max_ms=0.078 gpu_work_ms=343.5 still_drawing=0/3 wrong=0 result=no-wait
+probe name=map-write-staging-donotwait kind=write call_ms=0.009 call_max_ms=0.009 gpu_work_ms=247.3 still_drawing=0/3 wrong=0 result=no-wait
+probe name=copy-upload-idle kind=write call_ms=0.014 call_max_ms=0.014 gpu_work_ms=247.5 still_drawing=0/3 wrong=0 result=no-wait
+probe name=copy-upload-sampled kind=write call_ms=0.012 call_max_ms=0.018 gpu_work_ms=295.0 still_drawing=0/3 wrong=0 result=no-wait
+probe name=update-texture-idle kind=write call_ms=0.019 call_max_ms=0.021 gpu_work_ms=232.9 still_drawing=0/3 wrong=0 result=no-wait
+probe name=update-texture-sampled kind=write call_ms=298.297 call_max_ms=310.163 gpu_work_ms=298.6 still_drawing=0/3 wrong=0 result=waited
+probe name=map-write-staging-in-flight kind=gpu-order call_ms=229.508 call_max_ms=259.495 gpu_work_ms=231.8 still_drawing=0/3 wrong=0 result=waited
+probe name=map-read-gpu-written kind=readback call_ms=216.978 call_max_ms=235.022 gpu_work_ms=237.1 still_drawing=0/3 wrong=0 result=waited
+probe name=map-read-donotwait kind=readback call_ms=0.009 call_max_ms=0.010 gpu_work_ms=294.5 still_drawing=3/3 wrong=0 result=no-wait
+summary wrong=0 write_probes_waited=1
+PASS
+driver 2026.11.29.5202

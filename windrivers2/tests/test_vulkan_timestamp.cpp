@@ -16,6 +16,10 @@
 // Every command buffer whose results the host reads ends with a transfer-write
 // to host-read dependency. Accesses to the same buffer by two transfer
 // commands are ordered by a transfer barrier.
+#ifndef OSVGPU_TEST_FAKE_KMT
+#include "vulkan_native_probe.hpp"
+#endif
+
 #define VK_NO_PROTOTYPES
 #ifdef OSVGPU_TEST_FAKE_KMT
 #include "vulkan_image_fake_kmt.hpp"
@@ -47,9 +51,22 @@ const char *group = "setup";
 #define CHECK(expression) do { ++checks; if (!(expression)) { ++failures; \
     if (failures <= 40) std::printf("FAIL [%s] line %d: %s\n", group, __LINE__, \
         #expression); } } while (0)
+#ifndef OSVGPU_TEST_FAKE_KMT
+void report_fatal()
+{
+    TerminateProcess(GetCurrentProcess(),
+        static_cast<UINT>(vulkan_probe::finish("vulkan checks", 1)));
+}
+#else
+void report_fatal()
+{
+    std::fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 1);
+}
+#endif
 #define REQUIRE(expression) do { ++checks; if (!(expression)) { \
     std::printf("FATAL [%s] line %d: %s\nRESULT fail\n", group, __LINE__, #expression); \
-    std::fflush(stdout); TerminateProcess(GetCurrentProcess(), 1); } } while (0)
+    report_fatal(); } } while (0)
 
 PFN_vkGetInstanceProcAddr gipa;
 VkInstance instance;
@@ -722,13 +739,20 @@ int main(int argc, char **argv)
         OSVGPU_UMD_FEATURE2_SPIRV_EXTENDED;
     std::puts("mode=offline-fixture (controlled GPU clock)");
 #else
-    if (argc == 3 && !std::strncmp(argv[2], "--only=", 7)) only = argv[2] + 7;
-    else if (argc != 2) { std::puts("usage: <vulkan-1.dll> [--only=<group>]"); return 2; }
-    HMODULE loader = LoadLibraryA(argv[1]);
-    REQUIRE(loader);
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv,
+            {1, {"availability", "order", "result-forms", "secondary-and-render-pass", "period", "work"}}, args))
+        return vulkan_probe::finish("arguments", 2);
+    if (probe_running_under_wine())
+        return vulkan_probe::finish("native Vulkan on Wine", 2);
+    only = args.only;
+    HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader)
+        return vulkan_probe::finish("vulkan setup", 2);
     gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(loader, "vkGetInstanceProcAddr")));
-    REQUIRE(gipa);
+    if (!gipa)
+        return vulkan_probe::finish("vulkan setup", 2);
     std::puts("mode=native (installed driver)");
 #endif
     auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(
@@ -819,7 +843,12 @@ int main(int argc, char **argv)
             failures == before ? "PASS" : "FAIL", item.name);
         ++ran;
     }
+#ifdef OSVGPU_TEST_FAKE_KMT
     if (!ran) { std::puts("RESULT fail: unknown group"); return 2; }
+#else
+    if (!ran)
+        return vulkan_probe::finish("arguments", 2);
+#endif
 
 #ifdef OSVGPU_TEST_FAKE_KMT
     // Offline only: a report the GPU did not write must not become a result.
@@ -852,5 +881,9 @@ int main(int argc, char **argv)
     instance_command<PFN_vkDestroyInstance>("vkDestroyInstance")(instance, nullptr);
     std::printf("RESULT %s: checks=%u failures=%u submissions=%u\n",
         failures ? "fail" : "pass", checks, failures, submissions);
+#ifndef OSVGPU_TEST_FAKE_KMT
+    return vulkan_probe::finish("vulkan checks", failures ? 1 : 0);
+#else
     return failures ? 1 : 0;
+#endif
 }

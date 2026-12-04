@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
+#include "native_harness/harness.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -31,19 +32,38 @@ static LRESULT CALLBACK proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return DefWindowProcW(wnd,msg,wp,lp);
 }
-int main(int argc,char **argv) {
-    /* Exit code is authoritative. The optional receipt is written once after teardown. */
-    const int generic = argc==5 && !strcmp(argv[1],"--generic");
-    const int offset = generic ? 2 : 1;
-    if (argc != offset+3 || strncmp(argv[offset],"--display=",10) ||
-        strncmp(argv[offset+1],"--adapter=",10) ||
-        strncmp(argv[offset+2],"--receipt=",10)) return 2;
-    WCHAR receipt[MAX_PATH];
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,argv[offset+2]+10,-1,receipt,MAX_PATH) ||
-        wcslen(receipt)<4 || receipt[1]!=L':' || receipt[2]!=L'\\') return 3;
-    WCHAR display[32], adapter[128];
-    if (!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,argv[offset]+10,-1,display,32) ||
-        !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,argv[offset+1]+10,-1,adapter,128)) return 3;
+struct resize_args {
+    bool generic;
+    const char *display;
+    const char *adapter;
+    const char *receipt;
+};
+
+static int parse_resize(int argc, char *const argv[], void *data)
+{
+    (void)argc;
+    struct resize_args *args = data;
+    const char *arg = argv[0];
+    if (!args->generic && !strcmp(arg, "--generic")) args->generic = true;
+    else if (!args->display && !strncmp(arg, "--display=", 10) && arg[10])
+        args->display = arg + 10;
+    else if (!args->adapter && !strncmp(arg, "--adapter=", 10) && arg[10])
+        args->adapter = arg + 10;
+    else if (!args->receipt && !strncmp(arg, "--receipt=", 10) && arg[10])
+        args->receipt = arg + 10;
+    else return 0;
+    return 1;
+}
+
+static int finish(const char *label, int status)
+{
+    probe_result(stdout, label, status == 0);
+    return probe_finish(stdout, status);
+}
+
+static int resize_probe(int generic, const WCHAR *display, const WCHAR *adapter,
+                        const WCHAR *receipt)
+{
     DISPLAY_DEVICEW dd={0}; dd.cb=sizeof(dd); DEVMODEW mode={0}; mode.dmSize=sizeof(mode);
     int matched=0;
     for (DWORD i=0; EnumDisplayDevicesW(NULL,i,&dd,0);i++) {
@@ -135,4 +155,36 @@ int main(int argc,char **argv) {
     DWORD written=0; BOOL ok=WriteFile(file,record,(DWORD)len,&written,NULL);
     if (!CloseHandle(file) || !ok || written!=(DWORD)len) return 33;
     return code;
+}
+
+int main(int argc, char **argv)
+{
+    struct resize_args args = {0};
+    struct probe_options options;
+    WCHAR display[32], adapter[128], receipt[MAX_PATH];
+    char default_receipt[MAX_PATH];
+    if (!probe_parse(argc, argv, parse_resize, &args, &options) ||
+        options.adapter != PROBE_OURS || !args.display || !args.adapter)
+        return finish("arguments", 2);
+    if (!args.receipt && options.out_dir) {
+        const int length = snprintf(default_receipt, sizeof(default_receipt),
+            "%s\\wgl-resize.txt", options.out_dir);
+        if (length > 0 && (size_t)length < sizeof(default_receipt))
+            args.receipt = default_receipt;
+    }
+    if (!args.receipt ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, args.receipt, -1, receipt, MAX_PATH) ||
+        wcslen(receipt) < 4 || receipt[1] != L':' || receipt[2] != L'\\' ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, args.display, -1, display, 32) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, args.adapter, -1, adapter, 128))
+        return finish("arguments", 2);
+    if (args.generic && probe_running_under_wine())
+        return finish("reference setup", 2);
+
+    const int detail = resize_probe(args.generic, display, adapter, receipt);
+    if (detail)
+        fprintf(stderr, "WGL resize detail=%d\n", detail);
+    if ((detail > 0 && detail <= 20) || detail == 27 || detail >= 31)
+        return finish("resize setup", 2);
+    return finish("wgl resize", detail ? 1 : 0);
 }

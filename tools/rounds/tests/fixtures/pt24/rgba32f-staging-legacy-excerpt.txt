@@ -1,0 +1,22 @@
+vGPU device: 0x00000000
+WARP device: 0x00000000
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00006e49 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_d4b1d7b8cf73a0ce\osvgpu-wddm-umd.dll
+WARP 17x9 create staging without data: 0x00000000
+WARP 17x9 create staging with data: 0x00000000
+WARP 17x9 create staging read and write: 0x00000000
+WARP 17x9 create sampled with data: 0x00000000
+WARP 17x9 read creation data of the staging texture: map 0x00000000, row pitch 272, 0 of 2448 bytes differ
+WARP 17x9 read copy of the sampled texture: map 0x00000000, row pitch 272, 0 of 2448 bytes differ
+vGPU 256x64 create sampled with data: 0x00000000
+vGPU 256x64 read creation data of the staging texture: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 read copy of the sampled texture: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 read boxed copy: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 map for write: 0x00000000
+vGPU 256x64 read mapped write through the sampled texture: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 read boxed UpdateSubresource: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 read whole UpdateSubresource: map 0x00000000, row pitch 4096, 0 of 262144 bytes differ
+vGPU 256x64 device removed reason: 0x00000000
+vGPU and WARP read the same bytes in 12 of 12 reads (WARP made 12)
+PASS: checks=49 failures=0
+exit=0

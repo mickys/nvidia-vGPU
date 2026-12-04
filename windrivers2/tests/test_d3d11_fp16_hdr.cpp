@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -99,44 +99,23 @@ static HRESULT compile(const char *entry, const char *profile, ID3DBlob **output
     return hr;
 }
 
-static int run(const char *mode)
+static int run(probe_adapter adapter)
 {
-    const bool hardware = !strcmp(mode, "hardware");
-    const bool warp = !strcmp(mode, "warp");
-    if (!hardware && !warp &&
-        !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
-        fprintf(stderr, "wine-software requires Wine with a software renderer\n");
-        return 2;
-    }
-    ComPtr<IDXGIAdapter> adapter;
-    if (hardware) {
-        ComPtr<IDXGIFactory1> factory;
-        CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-        for (UINT index = 0; factory->EnumAdapters(index, &adapter) == S_OK; ++index) {
-            DXGI_ADAPTER_DESC desc = {};
-            if (SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10de &&
-                desc.DeviceId == 0x26b1) break;
-            adapter.Reset();
-        }
-        if (!adapter) {
-            fprintf(stderr, "Requested NVIDIA adapter missing\n");
-            return 1;
-        }
-    }
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
-    CHECK(D3D11CreateDevice(adapter.Get(), hardware ? D3D_DRIVER_TYPE_UNKNOWN :
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1,
-        D3D11_SDK_VERSION, &device, nullptr, &ctx));
-    if (hardware) {
-        if (!osvgpu_test_adapter_identity(device.Get(), adapter.Get())) return 1;
-        if (!GetModuleHandleW(L"osvgpu-wddm-umd.dll")) {
-            fprintf(stderr, "OSVGPU UMD is missing from the hardware process\n");
-            return 1;
-        }
+    if (FAILED(probe_d3d11_create(adapter, 0, &level, 1, device.GetAddressOf(), ctx.GetAddressOf()))) {
+        probe_result(stdout, "device creation", false);
+        return 2;
+    }
+    if (adapter == PROBE_OURS && !GetModuleHandleW(L"osvgpu-wddm-umd.dll")) {
+        fprintf(stderr, "OSVGPU UMD is missing from the hardware process\n");
+        probe_result(stdout, "device creation", false);
+        return 2;
     }
 
+    printf("Backend=%s\n", adapter == PROBE_OURS ? "hardware" :
+        adapter == PROBE_WARP ? "warp" : "basic-render");
     UINT support = 0;
     CHECK(device->CheckFormatSupport(hdr_format, &support));
     constexpr UINT required = D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER |
@@ -247,17 +226,37 @@ static int run(const char *mode)
     const BgraPixel output_expected[] = {{204, 85, 0, 255}, {0, 191, 170, 255}};
     if (!readback(device.Get(), ctx.Get(), output.Get(), output_expected, "Tone-mapped BGRA8")) return 1;
     CHECK(device->GetDeviceRemovedReason());
+    if (FAILED(probe_d3d11_drain(device.Get(), ctx.Get(), 5000))) {
+        probe_result(stdout, "context drain", false);
+        std::exit(probe_finish(stdout, 1));
+    }
     return 0;
+}
+
+enum class legacy_backend { none, hardware, warp };
+
+static int parse_backend(int, char *const argv[], void *data)
+{
+    auto &backend = *static_cast<legacy_backend *>(data);
+    if (backend != legacy_backend::none) return 0;
+    if (!strcmp(argv[0], "hardware")) backend = legacy_backend::hardware;
+    else if (!strcmp(argv[0], "warp")) backend = legacy_backend::warp;
+    else return 0;
+    return 1;
 }
 
 int main(int argc, char **argv)
 {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2 || (strcmp(argv[1], "hardware") && strcmp(argv[1], "warp") &&
-        strcmp(argv[1], "wine-software"))) {
-        fprintf(stderr, "Usage: test_d3d11_fp16_hdr <hardware|warp|wine-software>\n");
-        return 2;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    legacy_backend legacy = legacy_backend::none;
+    probe_options options;
+    if (!probe_parse(argc, argv, parse_backend, &legacy, &options) ||
+        (legacy != legacy_backend::none && options.adapter != PROBE_OURS)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    printf("Backend=%s\n", argv[1]);
-    return run(argv[1]);
+    if (legacy == legacy_backend::warp) options.adapter = PROBE_WARP;
+    const int status = run(options.adapter);
+    if (status != 2) probe_result(stdout, "FP16 HDR", status == 0);
+    return probe_finish(stdout, status);
 }

@@ -16,6 +16,9 @@
 // resource. Neither process copies the surface to the other, so B can only
 // reach the producer through one shared backing.
 #include <windows.h>
+#include "d3d11_resource_probe.hpp"
+#include <string>
+#include <vector>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
@@ -64,39 +67,11 @@ struct gpu {
     ID3D11DeviceContext *context = nullptr;
     ID3D11Query *event = nullptr;
 
-    bool create()
+    bool create(probe_adapter adapter)
     {
-        IDXGIFactory1 *factory = nullptr;
-        if (!check("CreateDXGIFactory1", CreateDXGIFactory1(__uuidof(IDXGIFactory1),
-                reinterpret_cast<void **>(&factory))))
-            return false;
-        IDXGIAdapter *adapter = nullptr;
-        for (UINT index = 0;; ++index) {
-            if (factory->EnumAdapters(index, &adapter) != S_OK) {
-                adapter = nullptr;
-                break;
-            }
-            DXGI_ADAPTER_DESC desc = {};
-            if (SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10de &&
-                desc.DeviceId == 0x26b1)
-                break;
-            adapter->Release();
-        }
-        factory->Release();
-        if (!adapter) {
-            printf("OSVGPU adapter not found\n");
-            return false;
-        }
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_1;
-        const HRESULT status = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, nullptr,
-            &context);
-        adapter->Release();
-        if (!check("D3D11CreateDevice", status)) return false;
-        if (!GetModuleHandleW(L"osvgpu-wddm-umd.dll")) {
-            printf("OSVGPU user-mode driver not loaded\n");
-            return false;
-        }
+        resource_check(probe_d3d11_create(adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1,
+            &device, &context), "device creation");
         const D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
         return check("CreateQuery", device->CreateQuery(&query, &event));
     }
@@ -246,11 +221,11 @@ bool release(IDXGIKeyedMutex *mutex, UINT64 key)
 }
 
 int consume(const kind &k, const wchar_t *handle_text, const wchar_t *ready_name,
-    const wchar_t *done_name, UINT width, UINT height, UINT opens)
+    const wchar_t *done_name, UINT width, UINT height, UINT opens, probe_adapter adapter)
 {
     gpu g;
     sampler_pass pass;
-    if (!g.create() || !pass.create(g, width, height)) return 1;
+    if (!g.create(adapter) || !pass.create(g, width, height)) return 1;
     HANDLE ready = OpenEventW(SYNCHRONIZE, FALSE, ready_name);
     HANDLE done = OpenEventW(EVENT_MODIFY_STATE, FALSE, done_name);
     if (!ready || !done || WaitForSingleObject(ready, kTimeout) != WAIT_OBJECT_0) {
@@ -306,10 +281,10 @@ int consume(const kind &k, const wchar_t *handle_text, const wchar_t *ready_name
     return 0;
 }
 
-int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UINT opens)
+int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UINT opens, probe_adapter adapter)
 {
     gpu g;
-    if (!g.create()) return 1;
+    if (!g.create(adapter)) return 1;
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = width;
     desc.Height = height;
@@ -363,8 +338,10 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
     if (!ready || !done) return 1;
     wchar_t self[MAX_PATH], command[1024];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    swprintf(command, 1024, L"\"%ls\" consume %ls %u %u %u %ls %ls %ls", self, kind_text,
-        width, height, opens, handle_text, ready_name, done_name);
+    swprintf(command, 1024, L"\"%ls\" consume %ls %u %u %u %ls %ls %ls%ls", self, kind_text,
+        width, height, opens, handle_text, ready_name, done_name,
+        adapter == PROBE_WARP ? L" --reference warp" :
+        adapter == PROBE_BASIC_RENDER ? L" --reference basic-render" : L"");
     STARTUPINFOW startup = {};
     startup.cb = sizeof(startup);
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -409,23 +386,48 @@ bool parse_kind(const wchar_t *text, kind &k)
 int wmain(int argc, wchar_t **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    kind k = {};
-    const bool consumer = argc == 9 && !wcscmp(argv[1], L"consume");
-    if (!consumer && argc != 5) {
-        printf("Usage: test_d3d11_shared_cost legacy|keyed|nt WIDTH HEIGHT OPENS\n");
-        return 2;
+    std::vector<std::string> utf8(argc);
+    std::vector<char *> narrow(argc);
+    std::vector<const wchar_t *> positional;
+    for (int i = 0; i < argc; ++i) {
+        const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1,
+            nullptr, 0, nullptr, nullptr);
+        if (!size) return resource_result("arguments", 2);
+        utf8[i].resize(size);
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[i], -1,
+            utf8[i].data(), size, nullptr, nullptr))
+            return resource_result("arguments", 2);
+        narrow[i] = utf8[i].data();
     }
-    const int base = consumer ? 2 : 1;
-    if (!parse_kind(argv[base], k)) return 2;
-    const UINT width = wcstoul(argv[base + 1], nullptr, 10);
-    const UINT height = wcstoul(argv[base + 2], nullptr, 10);
-    const UINT opens = wcstoul(argv[base + 3], nullptr, 10);
-    if (width < 1 || width > 4096 || height < 1 || height > 4096 || !opens || opens > kMaxOpens)
-        return 2;
+    probe_options options;
+    if (!resource_parse(argc, narrow.data(), options, [&](int, char *const *args) {
+        if (args[0][0] == '-') return 0;
+        positional.push_back(argv[args - narrow.data()]);
+        return 1;
+    })) return resource_result("arguments", 2);
+    kind k = {};
+    const bool consumer = positional.size() == 8 && !wcscmp(positional[0], L"consume");
+    if (!consumer && positional.size() != 4) return resource_result("arguments", 2);
+    const int base = consumer ? 1 : 0;
+    if (!parse_kind(positional[base], k)) return resource_result("arguments", 2);
+    UINT values[3];
+    for (int i = 0; i < 3; ++i) {
+        const wchar_t *arg = positional[base + 1 + i];
+        wchar_t *end;
+        errno = 0;
+        values[i] = wcstoul(arg, &end, 10);
+        if (*arg < L'0' || *arg > L'9' || *end || errno == ERANGE)
+            return resource_result("arguments", 2);
+    }
+    const UINT width = values[0], height = values[1], opens = values[2];
+    if (!width || width > 4096 || !height || height > 4096 || !opens || opens > kMaxOpens)
+        return resource_result("arguments", 2);
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
     if (consumer)
-        return consume(k, argv[6], argv[7], argv[8], width, height, opens);
-    wprintf(L"Config kind=%ls size=%ux%u opens=%u\n", argv[1], width, height, opens);
-    const int result = produce(k, argv[1], width, height, opens);
+        return resource_result("shared cost consumer", consume(k, positional[5], positional[6],
+            positional[7], width, height, opens, options.adapter));
+    printf("Config kind=%ls size=%ux%u opens=%u\n", positional[0], width, height, opens);
+    const int result = produce(k, positional[0], width, height, opens, options.adapter);
     printf(result ? "FAIL\n" : "PASS\n");
-    return result;
+    return resource_result("shared cost", result);
 }

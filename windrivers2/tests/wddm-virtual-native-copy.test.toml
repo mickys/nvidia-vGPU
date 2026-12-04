@@ -6,13 +6,13 @@ session = "system"
 reference = "none"
 reference_args = []
 compare = []
-legacy_exit_line = true
+legacy_exit_line = false
 precondition = "driver-code0"
 args = ["--copy"]
 expected_exit = 0
 timeout_s = 600
 risk = "kernel-submit"
-judged = ["^case=copy at_release=PASS after_fence=PASS PASS$", "^VIRTUAL_NATIVE=PASS exit=0$"]
+judged = ["^case=copy at_release=PASS after_fence=PASS PASS$", "^VIRTUAL_NATIVE=PASS exit=0$", "^RESULT virtual native PASS$"]
 cards = [264]
 cold = true
 steps = ["run:wddm-virtual-native-context-only"]

@@ -18,6 +18,10 @@
 // From windrivers2, run make vulkan-raster-state-replay BUILD=<output-dir>
 // VULKAN_FIXTURE_COMPILER_DIR=<staged-x64-compiler-dir>. It assembles the
 // shaders and stages the compiler and its runtime DLLs beside the executable.
+#ifndef OSVGPU_WDDM_FIXTURE
+#include "vulkan_native_probe.hpp"
+#endif
+
 #include <vulkan/vulkan.h>
 #include <algorithm>
 
@@ -49,10 +53,19 @@ static int checks, failures;
 static const char *current_case = "setup";
 #define CHECK(condition) do { ++checks; if (!(condition)) { ++failures; \
     std::printf("FAIL %s line %d: %s\n", current_case, __LINE__, #condition); } } while (0)
+[[noreturn]] static void probe_fatal()
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    std::exit(1);
+#else
+    vulkan_probe::stop("vulkan checks", 1);
+#endif
+}
+
 #define NEED(condition) do { ++checks; if (!(condition)) { \
     std::printf("FATAL %s line %d: %s\n", current_case, __LINE__, #condition); \
     std::printf("summary checks=%d failures=%d\n", checks, failures + 1); \
-    std::exit(1); } } while (0)
+    probe_fatal(); } } while (0)
 
 #ifdef OSVGPU_WDDM_FIXTURE
 // ---------------------------------------------------------------- fake KMT --
@@ -342,6 +355,24 @@ static VkPhysicalDevice physical;
 static VkDevice device;
 static VkQueue queue;
 
+static int raster_finish(int status)
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    return status;
+#else
+    return vulkan_probe::finish("vulkan checks", status);
+#endif
+}
+
+#ifndef OSVGPU_WDDM_FIXTURE
+static void require_setup(bool ready)
+{
+    ++checks;
+    if (!ready)
+        vulkan_probe::stop("vulkan setup", 2);
+}
+#endif
+
 static void create_instance(const char *loader, const char *icd, bool properties2 = true,
     uint32_t api_version = VK_API_VERSION_1_0)
 {
@@ -351,13 +382,17 @@ static void create_instance(const char *loader, const char *icd, bool properties
     gipa = vk_icdGetInstanceProcAddr;
 #else
     HMODULE module = LoadLibraryA(loader);
-    NEED(module);
+    require_setup(module != nullptr);
     gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
         reinterpret_cast<void *>(GetProcAddress(module, "vkGetInstanceProcAddr")));
-    NEED(gipa);
+    require_setup(gipa != nullptr);
 #endif
     auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+#ifdef OSVGPU_WDDM_FIXTURE
     NEED(create);
+#else
+    require_setup(create != nullptr);
+#endif
     const char *names[2] = {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
         VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME};
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -371,7 +406,7 @@ static void create_instance(const char *loader, const char *icd, bool properties
     VkDirectDriverLoadingListLUNARG list{VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG};
     if (icd) {
         HMODULE module_icd = LoadLibraryA(icd);
-        NEED(module_icd);
+        require_setup(module_icd != nullptr);
 #ifdef OSVGPU_OUTPUT_STATE_TEST
         char path[MAX_PATH]{};
         NEED(GetModuleFileNameA(module_icd, path, MAX_PATH));
@@ -379,7 +414,7 @@ static void create_instance(const char *loader, const char *icd, bool properties
 #endif
         driver.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddrLUNARG>(
             reinterpret_cast<void *>(GetProcAddress(module_icd, "vk_icdGetInstanceProcAddr")));
-        NEED(driver.pfnGetInstanceProcAddr);
+        require_setup(driver.pfnGetInstanceProcAddr != nullptr);
         list.mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG;
         list.driverCount = 1;
         list.pDrivers = &driver;
@@ -387,7 +422,11 @@ static void create_instance(const char *loader, const char *icd, bool properties
         info.enabledExtensionCount = properties2 ? 2 : 1;
     }
 #endif
+#ifdef OSVGPU_WDDM_FIXTURE
     NEED(create(&info, nullptr, &instance) == VK_SUCCESS);
+#else
+    require_setup(create(&info, nullptr, &instance) == VK_SUCCESS);
+#endif
 #ifdef OSVGPU_WDDM_FIXTURE
     static const osvgpu_vulkan_discovery_backend backend{nullptr, fixture_adapter,
         fixture_probe, nullptr};
@@ -3950,7 +3989,7 @@ static int test_public_depth_resolve(const char *loader, bool stencil, [[maybe_u
     destroy_resources();
     p_vkDestroyDevice(device, nullptr);
     p_vkDestroyInstance(instance, nullptr);
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }
 #endif
 
@@ -4058,12 +4097,17 @@ static int test_live_dynamic_rendering(const char *loader)
     p_vkDestroyDevice(device, nullptr);
     p_vkDestroyInstance(instance, nullptr);
     std::printf("dynamic rendering checks=%d failures=%d\n", checks, failures);
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }
 #endif
 
 int main(int argc, char **argv)
 {
+#ifndef OSVGPU_WDDM_FIXTURE
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv, {2, {}, false, false, true}, args))
+        return vulkan_probe::finish("arguments", 2);
+#endif
 #if defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW) && defined(OSVGPU_INTERNAL_VULKAN_DEPTH_STENCIL_RESOLVE) && !defined(OSVGPU_WDDM_FIXTURE)
     if (argc == 3 && !std::strcmp(argv[1], "depth-stencil-resolve"))
         return test_public_depth_resolve(argv[2], false);
@@ -4085,7 +4129,7 @@ int main(int argc, char **argv)
         p_vkDestroyDevice(device, nullptr);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("ordinary-layers checks=%d failures=%d\n", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -4130,7 +4174,7 @@ int main(int argc, char **argv)
         p_vkDestroyDevice(device, nullptr);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("layered-storage checks=%d failures=%d\n", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -4159,8 +4203,8 @@ int main(int argc, char **argv)
     push_cases = argc > 1 && !std::strcmp(argv[1], "raster-push");
     if (argc < 3 || argc > 4 || (!d24s8 && !push_cases && std::strcmp(argv[1], "raster") &&
             std::strcmp(argv[1], "absent"))) {
-        std::printf("usage: %s raster|raster-push|absent <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
-        return 2;
+        std::fprintf(stderr, "usage: %s raster|raster-push|absent <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
+        return vulkan_probe::finish("arguments", 2);
     }
     const bool absent = !std::strcmp(argv[1], "absent");
     create_instance(argv[2], argc == 4 ? argv[3] : nullptr);
@@ -4175,7 +4219,7 @@ int main(int argc, char **argv)
         d24s8_native(d24s8_msaa);
         p_vkDestroyInstance(instance, nullptr);
         std::printf("summary checks=%d failures=%d mode=d24s8\n", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
 #ifdef OSVGPU_WDDM_FIXTURE
@@ -4184,13 +4228,13 @@ int main(int argc, char **argv)
         p_vkDestroyInstance(instance, nullptr);
         std::printf("summary checks=%d failures=%d cases=%d mode=d24s8-refusal\n", checks, failures,
             cases_run);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
     if (occlusion) {
         occlusion_fixture();
         p_vkDestroyInstance(instance, nullptr);
         std::printf("summary checks=%d failures=%d mode=occlusion\n", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
     if (absent) absent_suite();
@@ -4203,6 +4247,6 @@ int main(int argc, char **argv)
     p_vkDestroyInstance(instance, nullptr);
     std::printf("summary checks=%d failures=%d cases=%d mode=%s\n", checks, failures,
         cases_run, absent ? "absent" : "raster");
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }
 #endif

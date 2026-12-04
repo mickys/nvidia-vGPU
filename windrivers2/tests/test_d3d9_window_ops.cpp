@@ -12,6 +12,7 @@
 // present-stats accepts --capture-reference FILE or --compare-reference FILE.
 // Exit 0: every call and screen check succeeded. 1: something failed. 2: no
 // adapter or device.
+#include "d3d9_probe.hpp"
 #include "d3d9_reference.h"
 
 #include <windows.h>
@@ -21,6 +22,7 @@
 
 static unsigned failures;
 static UINT ordinal;
+static enum probe_adapter adapter_kind;
 static POINT desktop; // the adapter's monitor origin
 static d3d9_reference::Session reference;
 static constexpr DWORD stats_schema = 2;
@@ -124,9 +126,26 @@ static D3DPRESENT_PARAMETERS windowed(HWND window, UINT width, UINT height)
 static IDirect3DDevice9 *make_device(IDirect3D9 *d3d, D3DPRESENT_PARAMETERS &pp)
 {
     IDirect3DDevice9 *device = nullptr;
-    call("CreateDevice", d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, pp.hDeviceWindow,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device));
+    if (!pp.hDeviceWindow ||
+        !call("CreateDevice", d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, pp.hDeviceWindow,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device)) ||
+        !probe_d3d9_verify(device, adapter_kind, ordinal))
+        ExitProcess(d3d9_setup_failure("device creation"));
     return device;
+}
+
+static HRESULT make_device_ex(IDirect3D9Ex *d3d, D3DPRESENT_PARAMETERS &pp, DWORD behavior,
+                              IDirect3DDevice9Ex **device)
+{
+    UINT selected;
+    if (!pp.hDeviceWindow || FAILED(probe_d3d9_select(d3d, adapter_kind, &selected)) ||
+        selected != ordinal)
+        ExitProcess(d3d9_setup_failure("device creation"));
+    const HRESULT status = d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, pp.hDeviceWindow,
+        behavior, &pp, nullptr, device);
+    if (SUCCEEDED(status) && !probe_d3d9_verify(*device, adapter_kind, ordinal))
+        ExitProcess(d3d9_setup_failure("device identity"));
+    return status;
 }
 
 // Three frames: a discard chain may be composed one frame late.
@@ -147,6 +166,7 @@ static void clear_and_present(IDirect3DDevice9 *device, DWORD rgb)
 
 static void release_device(IDirect3DDevice9 *device)
 {
+    if (!d3d9_drain(device)) ExitProcess(d3d9_setup_failure("device drain"));
     const ULONG left = device->Release();
     printf("device references left=%lu\n", left);
     if (left) ++failures;
@@ -824,7 +844,8 @@ static void step_occlusion(IDirect3D9 *d3d)
 static void step_ex(bool flip, D3DFORMAT format = D3DFMT_X8R8G8B8)
 {
     IDirect3D9Ex *d3d = nullptr;
-    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d)))
+        ExitProcess(d3d9_setup_failure("device creation"));
     HWND window = make_window(40, 40, 320, 240);
     D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
     pp.BackBufferFormat = format;
@@ -833,29 +854,28 @@ static void step_ex(bool flip, D3DFORMAT format = D3DFMT_X8R8G8B8)
         pp.BackBufferCount = 2;
     }
     IDirect3DDevice9Ex *device = nullptr;
-    if (call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, nullptr, &device))) {
-        const DWORD colours[] = {0x7030a0, 0x30a070};
-        for (DWORD colour : colours) {
-            for (int frame = 0; frame < 3; ++frame) {
-                const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
-                    0xff000000u | colour, 1.0f, 0);
-                const HRESULT presented =
-                    device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
-                if (!frame || FAILED(cleared) || FAILED(presented)) {
-                    call("Clear", cleared);
-                    call("PresentEx", presented);
-                }
-                pump(60);
+    if (!call("CreateDeviceEx", make_device_ex(d3d, pp, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &device)))
+        ExitProcess(d3d9_setup_failure("device creation"));
+    const DWORD colours[] = {0x7030a0, 0x30a070};
+    for (DWORD colour : colours) {
+        for (int frame = 0; frame < 3; ++frame) {
+            const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
+                0xff000000u | colour, 1.0f, 0);
+            const HRESULT presented =
+                device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
+            if (!frame || FAILED(cleared) || FAILED(presented)) {
+                call("Clear", cleared);
+                call("PresentEx", presented);
             }
-            pump(700);
-            shows_all(flip ? "FLIPEX" : "PresentEx", window, colour);
+            pump(60);
         }
-        call("CheckDeviceState", device->CheckDeviceState(window));
-        pp.BackBufferWidth = 320;
-        call("ResetEx", device->ResetEx(&pp, nullptr));
-        release_device(device);
+        pump(700);
+        shows_all(flip ? "FLIPEX" : "PresentEx", window, colour);
     }
+    call("CheckDeviceState", device->CheckDeviceState(window));
+    pp.BackBufferWidth = 320;
+    call("ResetEx", device->ResetEx(&pp, nullptr));
+    release_device(device);
     d3d->Release();
 }
 
@@ -913,7 +933,8 @@ static void step_alpha(bool flip)
     shows("backdrop before the window", backdrop, behind, 0xffffff);
 
     IDirect3D9Ex *d3d = nullptr;
-    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d))) return;
+    if (!call("Direct3DCreate9Ex", Direct3DCreate9Ex(D3D_SDK_VERSION, &d3d)))
+        ExitProcess(d3d9_setup_failure("device creation"));
     HWND window = make_window(40, 40, 320, 240);
     D3DPRESENT_PARAMETERS pp = windowed(window, 320, 240);
     pp.BackBufferFormat = D3DFMT_A8R8G8B8;
@@ -922,33 +943,32 @@ static void step_alpha(bool flip)
         pp.BackBufferCount = 2;
     }
     IDirect3DDevice9Ex *device = nullptr;
-    if (call("CreateDeviceEx", d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, nullptr, &device))) {
-        // A colour for each alpha, so that a picture left from the step before
-        // cannot pass.
-        const struct { DWORD alpha, colour; } cases[] = {
-            {0xff, 0x7030a0}, {0x80, 0x30a070}, {0x00, 0xa07030}, {0x80, 0x204060}};
-        for (const auto &c : cases) {
-            char what[64];
-            snprintf(what, sizeof(what), "%s alpha=%02lx", flip ? "FLIPEX" : "PresentEx",
-                     static_cast<unsigned long>(c.alpha));
-            for (int frame = 0; frame < 3; ++frame) {
-                const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
-                    c.alpha << 24 | c.colour, 1.0f, 0);
-                if (frame == 2) holds(what, device, c.alpha << 24 | c.colour);
-                const HRESULT presented =
-                    device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
-                if (!frame || FAILED(cleared) || FAILED(presented)) {
-                    call("Clear", cleared);
-                    call("PresentEx", presented);
-                }
-                pump(60);
+    if (!call("CreateDeviceEx", make_device_ex(d3d, pp, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &device)))
+        ExitProcess(d3d9_setup_failure("device creation"));
+    // A colour for each alpha, so that a picture left from the step before
+    // cannot pass.
+    const struct { DWORD alpha, colour; } cases[] = {
+        {0xff, 0x7030a0}, {0x80, 0x30a070}, {0x00, 0xa07030}, {0x80, 0x204060}};
+    for (const auto &c : cases) {
+        char what[64];
+        snprintf(what, sizeof(what), "%s alpha=%02lx", flip ? "FLIPEX" : "PresentEx",
+                 static_cast<unsigned long>(c.alpha));
+        for (int frame = 0; frame < 3; ++frame) {
+            const HRESULT cleared = device->Clear(0, nullptr, D3DCLEAR_TARGET,
+                c.alpha << 24 | c.colour, 1.0f, 0);
+            if (frame == 2) holds(what, device, c.alpha << 24 | c.colour);
+            const HRESULT presented =
+                device->PresentEx(nullptr, nullptr, nullptr, nullptr, 0);
+            if (!frame || FAILED(cleared) || FAILED(presented)) {
+                call("Clear", cleared);
+                call("PresentEx", presented);
             }
-            pump(700);
-            shows_all(what, window, c.colour);
+            pump(60);
         }
-        release_device(device);
+        pump(700);
+        shows_all(what, window, c.colour);
     }
+    release_device(device);
     d3d->Release();
     DestroyWindow(window);
     DestroyWindow(backdrop);
@@ -993,7 +1013,8 @@ static void step_present_stats()
     }
     bool printed_identity = false;
     D3DDISPLAYMODE mode = {};
-    call("GetAdapterDisplayMode", d3d->GetAdapterDisplayMode(ordinal, &mode));
+    if (!call("GetAdapterDisplayMode", d3d->GetAdapterDisplayMode(ordinal, &mode)))
+        ExitProcess(d3d9_setup_failure("display mode"));
     printf("display %ux%u refresh=%u Hz\n", mode.Width, mode.Height, mode.RefreshRate);
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
@@ -1026,8 +1047,7 @@ static void step_present_stats()
             IDirect3DDevice9Ex *device = nullptr;
             const DWORD behaviour = D3DCREATE_SOFTWARE_VERTEXPROCESSING |
                 (kind ? D3DCREATE_ENABLE_PRESENTSTATS : 0);
-            const HRESULT made = d3d->CreateDeviceEx(ordinal, D3DDEVTYPE_HAL, window,
-                behaviour, &pp, nullptr, &device);
+            const HRESULT made = make_device_ex(d3d, pp, behaviour, &device);
             printf("create %s: CreateDeviceEx=0x%08lx\n", name,
                    static_cast<unsigned long>(made));
             const size_t record = reference.observed.size();
@@ -1043,9 +1063,9 @@ static void step_present_stats()
                 continue;
             }
             if (!printed_identity || reference.capture || reference.compare) {
-                const bool verified = d3d9_reference::check_device(reference.identity, reference.capture);
+                const bool verified = d3d9_reference::check_device(reference.identity, adapter_kind == PROBE_BASIC_RENDER);
                 printed_identity = true;
-                if (!verified && (reference.capture || reference.compare)) {
+                if (!verified) {
                     puts("device identity verification failed");
                     reference_unavailable = true;
                     release_device(device);
@@ -1128,35 +1148,57 @@ static void step_present_stats()
     d3d->Release();
 }
 
-static int run_program(int argc, char **argv)
+int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc != 2 && argc != 4) {
-        puts("use present-stats with --capture-reference FILE or --compare-reference FILE");
-        return 2;
-    }
-    const char *step = argv[1];
-    if (argc == 4) {
-        if (strcmp(step, "present-stats")) return 2;
-        if (!strcmp(argv[2], "--capture-reference")) reference.capture = argv[3];
-        else if (!strcmp(argv[2], "--compare-reference")) reference.compare = argv[3];
-        else return 2;
-    }
-    if (!reference.load(stats_schema, stats_values)) return 2;
+    static const char *const steps[] = {
+        "draw", "reset", "swapchain", "backbuffers", "interval", "stretch", "stretchmap",
+        "query", "event", "timestamp", "occlusion", "ex", "flipex", "flipex-argb",
+        "ex-alpha", "flipex-alpha", "present-stats"
+    };
+    D3D9Options options;
+    const char *step = nullptr;
+    const auto parse = [](int count, char *const *args, void *data) {
+        auto &selected = *static_cast<const char **>(data);
+        if (!selected) {
+            for (const char *candidate : steps) {
+                if (!strcmp(args[0], candidate)) {
+                    selected = candidate;
+                    return 1;
+                }
+            }
+        }
+        if (count > 1 && args[1][0] && strncmp(args[1], "--", 2)) {
+            if (!strcmp(args[0], "--capture-reference") && !reference.capture) {
+                reference.capture = args[1];
+                return 2;
+            }
+            if (!strcmp(args[0], "--compare-reference") && !reference.compare) {
+                reference.compare = args[1];
+                return 2;
+            }
+        }
+        return 0;
+    };
+    if (!options.parse(argc, argv, parse, &step) || !step ||
+        ((reference.capture || reference.compare) && strcmp(step, "present-stats")) ||
+        (reference.capture && reference.compare) ||
+        ((reference.capture || reference.compare) && options.common.adapter != PROBE_OURS))
+        return d3d9_setup_failure("arguments");
+    adapter_kind = reference.capture ? PROBE_BASIC_RENDER : options.common.adapter;
+    if (!reference.load(stats_schema, stats_values)) return d3d9_setup_failure("reference input");
     SetProcessDPIAware();
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) { puts("Direct3DCreate9 failed"); return 2; }
-    if (!d3d9_reference::select(d3d, reference.capture, ordinal, reference.identity)) {
-        d3d->Release();
-        return 2;
-    }
+    if (!d3d || FAILED(probe_d3d9_select(d3d, adapter_kind, &ordinal)) ||
+        !d3d9_reference::identify(d3d, ordinal, reference.identity))
+        return d3d9_setup_failure("device creation");
     d3d9_reference::print_caps(d3d, ordinal);
     MONITORINFO monitor = {};
     monitor.cbSize = sizeof(monitor);
     if (ordinal == UINT_MAX || !GetMonitorInfoW(d3d->GetAdapterMonitor(ordinal), &monitor)) {
         puts("selected adapter has no usable display monitor");
         d3d->Release();
-        return 2;
+        return d3d9_setup_failure("display monitor");
     }
     desktop = {monitor.rcMonitor.left, monitor.rcMonitor.top};
     if (!strcmp(step, "draw")) step_draw(d3d);
@@ -1175,15 +1217,11 @@ static int run_program(int argc, char **argv)
     else if (!strcmp(step, "flipex-argb")) step_ex(true, D3DFMT_A8R8G8B8);
     else if (!strcmp(step, "ex-alpha")) step_alpha(false);
     else if (!strcmp(step, "flipex-alpha")) step_alpha(true);
-    else if (!strcmp(step, "present-stats")) step_present_stats();
-    else {
-        d3d->Release();
-        return 2;
-    }
+    else step_present_stats();
     if (strcmp(step, "present-stats"))
-        d3d9_reference::check_device(reference.identity, false);
+        d3d9_reference::check_device(reference.identity, adapter_kind == PROBE_BASIC_RENDER);
     d3d->Release();
-    if (reference_unavailable && (reference.capture || reference.compare)) return 2;
+    if (reference_unavailable) return d3d9_setup_failure("device creation");
     if (reference.compare) {
         for (size_t i = 0; i < reference.expected.size(); ++i) {
             if (reference.observed[i] == reference.expected[i]) continue;
@@ -1192,12 +1230,8 @@ static int run_program(int argc, char **argv)
             ++failures;
         }
     }
-    if (!failures && !reference.save(stats_schema, stats_values)) return 2;
+    if (!failures && !reference.save(stats_schema, stats_values))
+        return d3d9_setup_failure("reference output");
     printf("%s %s failures=%u\n", failures ? "FAIL" : "PASS", step, failures);
-    return failures ? 1 : 0;
-}
-
-int main(int argc, char **argv)
-{
-    return d3d9_reference::exit_line(run_program(argc, argv));
+    return d3d9_verdict("window ops", !failures);
 }

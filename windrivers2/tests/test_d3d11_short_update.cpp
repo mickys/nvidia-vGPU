@@ -15,13 +15,13 @@
 // Exit 0 when on every run of both adapters the bytes follow the rule and the
 // device is left usable; 1 otherwise; 2 without the adapters.
 #include <windows.h>
+#include "d3d11_resource_probe.hpp"
 #include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
 
 struct Shape {
     const char *name;
@@ -121,20 +121,15 @@ static void copy_level(std::vector<unsigned char> &to, const void *from, UINT pi
             static_cast<const unsigned char *>(from) + size_t(y) * pitch, e.row_bytes);
 }
 
-static void run11(IDXGIAdapter *adapter, bool warp, const Shape &s, Pitch kind)
+static void run11(probe_adapter adapter, const Shape &s, Pitch kind)
 {
-    const char *who = warp ? "WARP" : "vGPU";
+    const char *who = adapter == PROBE_WARP ? "WARP" :
+        adapter == PROBE_BASIC_RENDER ? "Basic Render" : "vGPU";
     const Plan p = make_plan(s, kind);
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *context = nullptr;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    HRESULT hr = D3D11CreateDevice(warp ? nullptr : adapter,
-        warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
-        D3D11_SDK_VERSION, &device, nullptr, &context);
-    if (FAILED(hr) || (!warp && !osvgpu_test_adapter_identity(device, adapter, false))) {
-        report("D3D11", who, s, kind, hr, E_FAIL, {}, p, E_FAIL);
-        return;
-    }
+    resource_check(probe_d3d11_create(adapter, 0, &level, 1, &device, &context), "device creation");
     D3D11_TEXTURE2D_DESC desc = {s.width, s.height, s.mips, 1, s.format, {1, 0},
         D3D11_USAGE_DEFAULT, s.bind, 0, 0};
     std::vector<D3D11_SUBRESOURCE_DATA> data(s.mips);
@@ -161,6 +156,8 @@ static void run11(IDXGIAdapter *adapter, bool warp, const Shape &s, Pitch kind)
         }
     }
     report("D3D11", who, s, kind, created, mapped, got, p, device->GetDeviceRemovedReason());
+    if (SUCCEEDED(device->GetDeviceRemovedReason()))
+        resource_check(probe_d3d11_drain(device, context, 5000), "device drain");
     if (staging) staging->Release();
     if (texture) texture->Release();
     context->ClearState();
@@ -168,18 +165,13 @@ static void run11(IDXGIAdapter *adapter, bool warp, const Shape &s, Pitch kind)
     device->Release();
 }
 
-static void run10(IDXGIAdapter *adapter, bool warp, const Shape &s, Pitch kind)
+static void run10(probe_adapter adapter, const Shape &s, Pitch kind)
 {
-    const char *who = warp ? "WARP" : "vGPU";
+    const char *who = adapter == PROBE_WARP ? "WARP" :
+        adapter == PROBE_BASIC_RENDER ? "Basic Render" : "vGPU";
     const Plan p = make_plan(s, kind);
     ID3D10Device *device = nullptr;
-    HRESULT hr = D3D10CreateDevice(warp ? nullptr : adapter,
-        warp ? D3D10_DRIVER_TYPE_WARP : D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        D3D10_SDK_VERSION, &device);
-    if (FAILED(hr) || (!warp && !osvgpu_test_adapter_identity(device, adapter, false))) {
-        report("D3D10", who, s, kind, hr, E_FAIL, {}, p, E_FAIL);
-        return;
-    }
+    resource_check(probe_d3d10_create(adapter, 0, &device), "device creation");
     D3D10_TEXTURE2D_DESC desc = {s.width, s.height, s.mips, 1, s.format, {1, 0},
         D3D10_USAGE_DEFAULT, s.bind, 0, 0};
     std::vector<D3D10_SUBRESOURCE_DATA> data(s.mips);
@@ -206,36 +198,31 @@ static void run10(IDXGIAdapter *adapter, bool warp, const Shape &s, Pitch kind)
         }
     }
     report("D3D10", who, s, kind, created, mapped, got, p, device->GetDeviceRemovedReason());
+    if (SUCCEEDED(device->GetDeviceRemovedReason()))
+        resource_check(probe_d3d10_drain(device, 5000), "device drain");
     if (staging) staging->Release();
     if (texture) texture->Release();
     device->ClearState();
     device->Release();
 }
 
-int main()
+int main(int argc, char **argv)
 {
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options))
+        return resource_result("arguments", 2);
+    if (resource_wine_reference(options.adapter)) return resource_result("device creation", 2);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIAdapter *adapter = nullptr;
-    IDXGIFactory *factory = nullptr;
-    if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory))))
-        return 2;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) {
-        std::puts("Open Source vGPU adapter not found");
-        return 2;
-    }
+    const probe_adapter backends[] = {
+        options.adapter == PROBE_OURS ? PROBE_WARP : options.adapter, PROBE_OURS
+    };
+    const unsigned backend_count = options.adapter == PROBE_OURS ? 2 : 1;
     for (int runtime = 11; runtime >= 10; --runtime)
-        for (const bool warp : {true, false})
+        for (unsigned i = 0; i < backend_count; ++i)
             for (const Shape &s : shapes)
                 for (const Pitch kind : {FULL, SHORT_BY_ONE, ZERO})
-                    (runtime == 11 ? run11 : run10)(adapter, warp, s, kind);
+                    (runtime == 11 ? run11 : run10)(backends[i], s, kind);
     std::printf("%s: %u of %u runs follow the rule\n", followed == runs ? "PASS" : "FAIL",
         followed, runs);
-    return followed == runs ? 0 : 1;
+    return resource_result("short update", followed == runs ? 0 : 1);
 }

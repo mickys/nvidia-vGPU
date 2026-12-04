@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char source[] = R"(
 cbuffer Expected : register(b0) { float4 expected_float; uint4 expected_bits; };
@@ -67,7 +67,8 @@ static void check(HRESULT hr, const char *operation)
 {
     if (FAILED(hr)) {
         std::printf("%s failed (0x%08lx)\n", operation, static_cast<unsigned long>(hr));
-        std::exit(2);
+        probe_result(stdout, "D3D11 operation", false);
+        std::exit(probe_finish(stdout, 2));
     }
 }
 
@@ -78,12 +79,13 @@ struct Device {
     ID3D11RenderTargetView *view = nullptr;
     ID3D11RasterizerState *raster = nullptr;
 
-    explicit Device(IDXGIAdapter *adapter)
+    explicit Device(probe_adapter adapter)
     {
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-        D3D_FEATURE_LEVEL selected;
-        check(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
-            D3D11_SDK_VERSION, &device, &selected, &context), "D3D11CreateDevice");
+        if (FAILED(probe_d3d11_create(adapter, 0, &level, 1, &device, &context))) {
+            probe_result(stdout, "device creation", false);
+            std::exit(probe_finish(stdout, 2));
+        }
         D3D11_TEXTURE2D_DESC d = {};
         d.Width = width; d.Height = height; d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
         d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -147,6 +149,14 @@ struct Device {
         return SUCCEEDED(*removed);
     }
 
+    void drain()
+    {
+        if (FAILED(probe_d3d11_drain(device, context, 5000))) {
+            probe_result(stdout, "context drain", false);
+            std::exit(probe_finish(stdout, 1));
+        }
+    }
+
     ~Device()
     {
         context->ClearState();
@@ -165,7 +175,7 @@ static ID3DBlob *compile(const char *entry, const char *profile)
     return code;
 }
 
-static bool format_case(IDXGIAdapter *adapter, const Case &c, ID3DBlob *const *vs, ID3DBlob *ps_code)
+static bool format_case(probe_adapter adapter, const Case &c, ID3DBlob *const *vs, ID3DBlob *ps_code)
 {
     Device d(adapter);
     const D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -193,11 +203,12 @@ static bool format_case(IDXGIAdapter *adapter, const Case &c, ID3DBlob *const *v
     for (unsigned i = 0; i < 6; ++i) match = match && pixels[i] == 0xff00ff00u;
     std::printf("%s %-20s (%2d) pixel %08x device 0x%08lx\n", match ? "PASS" : "FAIL", c.name,
         static_cast<int>(c.format), pixels[0], static_cast<unsigned long>(removed));
+    d.drain();
     cb->Release(); streams[0]->Release(); streams[1]->Release();
     return match;
 }
 
-static bool logon_case(IDXGIAdapter *adapter, ID3DBlob *vs_code, ID3DBlob *ps_code)
+static bool logon_case(probe_adapter adapter, ID3DBlob *vs_code, ID3DBlob *ps_code)
 {
     Device d(adapter);
     const D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -244,14 +255,20 @@ static bool logon_case(IDXGIAdapter *adapter, ID3DBlob *vs_code, ID3DBlob *ps_co
     std::printf("%s LogonUI indexed layout  columns %08x %08x %08x %08x %08x %08x device 0x%08lx\n",
         match ? "PASS" : "FAIL", pixels[0], pixels[1], pixels[2], pixels[3], pixels[4], pixels[5],
         static_cast<unsigned long>(removed));
+    d.drain();
     index->Release();
     for (ID3D11Buffer *s : streams) s->Release();
     return match;
 }
 
-int main()
+int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
+    }
     // Values are exact in the format where they can be; the bytes are little endian.
 #define F(a, b, c, d) {a, b, c, d}, {0, 0, 0, 0}
 #define U(a, b, c, d) {0, 0, 0, 0}, {a, b, c, d}
@@ -311,25 +328,11 @@ int main()
     ID3DBlob *vs[3] = {compile("vs_float", "vs_4_0"), compile("vs_uint", "vs_4_0"),
         compile("vs_sint", "vs_4_0")};
     ID3DBlob *logon_vs = compile("vs_logon", "vs_4_0"), *ps = compile("ps", "ps_4_0");
-    IDXGIFactory *factory = nullptr;
-    IDXGIAdapter *adapter = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)), "CreateDXGIFactory");
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
-    }
-    if (!adapter) { std::puts("Open Source vGPU adapter not found"); return 2; }
-    {
-        Device first(adapter);
-        if (!osvgpu_test_adapter_identity(first.device, adapter)) return 2;
-    }
     unsigned passed = 0, total = 0;
-    for (const Case &c : cases) { ++total; passed += format_case(adapter, c, vs, ps); }
+    for (const Case &c : cases) { ++total; passed += format_case(options.adapter, c, vs, ps); }
     ++total;
-    passed += logon_case(adapter, logon_vs, ps);
+    passed += logon_case(options.adapter, logon_vs, ps);
     std::printf("%s: %u of %u cases matched\n", passed == total ? "PASS" : "FAIL", passed, total);
-    return passed == total ? 0 : 1;
+    probe_result(stdout, "vertex formats", passed == total);
+    return probe_finish(stdout, passed == total ? 0 : 1);
 }

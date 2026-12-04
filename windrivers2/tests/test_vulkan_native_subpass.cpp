@@ -1586,10 +1586,17 @@ int main(int argc, char **argv)
     if (argc != 1) return 2;
     create_instance(nullptr, nullptr);
 #else
-    if (argc < 2 || argc > 3) {
-        std::printf("usage: %s <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
-        return 2;
-    }
+    vulkan_probe::Arguments args;
+    const vulkan_probe::Syntax syntax{1, {}, false, false, true, false, {
+#if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
+        "--maintenance2-input",
+#endif
+#ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
+        "--input-attachment", "--layered-input-attachment", "--four-input-attachments",
+#endif
+    }};
+    if (!vulkan_probe::parse(argc, argv, syntax, args))
+        return vulkan_probe::finish("arguments", 2);
     bool input_case = false;
 #if defined(OSVGPU_INTERNAL_VULKAN_MAINTENANCE2) && defined(OSVGPU_INTERNAL_VULKAN_MULTIVIEW)
     const bool maintenance2 = argc == 3 && !std::strcmp(argv[2], "--maintenance2-input");
@@ -1655,7 +1662,7 @@ int main(int argc, char **argv)
         p_vkDestroyInstance(instance, nullptr);
         std::printf("GROUP input-attachment %s checks=%d failures=%d\n",
             failures ? "FAIL" : "PASS", checks, failures);
-        return failures ? 1 : 0;
+        return raster_finish(failures ? 1 : 0);
     }
 #endif
     create_targets();
@@ -1681,5 +1688,5 @@ int main(int argc, char **argv)
     p_vkDestroyDevice(device, nullptr);
     p_vkDestroyInstance(instance, nullptr);
     std::printf("summary checks=%d failures=%d cases=%d\n", checks, failures, cases_run);
-    return failures ? 1 : 0;
+    return raster_finish(failures ? 1 : 0);
 }

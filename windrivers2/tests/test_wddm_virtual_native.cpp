@@ -54,6 +54,7 @@
 // 5 (--copy): no overlap-probe verdict 1 in the registry; nothing was made.
 // 6: the host refused a VidMm map with 0x51 (see above).
 #define WIN32_NO_STATUS
+#include "native_harness/harness.h"
 #include <dxgi1_4.h>
 #undef WIN32_NO_STATUS
 #include <winternl.h>
@@ -518,20 +519,44 @@ int run(session &s, bool unmapped_case, bool context_only, bool copy)
 
 } // namespace
 
+static int finish(const char *label, int status)
+{
+    probe_result(stdout, label, status == 0);
+    return probe_finish(stdout, status);
+}
+
+enum class virtual_mode { full, map, context, copy, skip_unmapped };
+
+static int parse_mode(int, char *const argv[], void *data)
+{
+    auto &mode = *static_cast<virtual_mode *>(data);
+    if (mode != virtual_mode::full)
+        return 0;
+    if (!std::strcmp(argv[0], "--map-only")) mode = virtual_mode::map;
+    else if (!std::strcmp(argv[0], "--context-only")) mode = virtual_mode::context;
+    else if (!std::strcmp(argv[0], "--copy")) mode = virtual_mode::copy;
+    else if (!std::strcmp(argv[0], "--no-unmapped")) mode = virtual_mode::skip_unmapped;
+    else return 0;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
-    const bool map_only = argc == 2 && !std::strcmp(argv[1], "--map-only");
-    const bool context_only = argc == 2 && !std::strcmp(argv[1], "--context-only");
-    const bool copy = argc == 2 && !std::strcmp(argv[1], "--copy");
-    const bool unmapped_case = !copy && !(argc == 2 && !std::strcmp(argv[1], "--no-unmapped"));
-    if (argc > 2 || (argc == 2 && unmapped_case && !map_only && !context_only))
-        return 2;
+    probe_options options{};
+    auto mode = virtual_mode::full;
+    if (!probe_parse(argc, argv, parse_mode, &mode, &options) ||
+        options.adapter != PROBE_OURS)
+        return finish("arguments", 2);
+    const bool map_only = mode == virtual_mode::map;
+    const bool context_only = mode == virtual_mode::context;
+    const bool copy = mode == virtual_mode::copy;
+    const bool unmapped_case = mode == virtual_mode::full;
     print_own_hash();
     unsigned long long submits_before = 0, submits_after = 0;
     const bool had_submits = read_trace(L"GpuVaVirtualSubmitTrace", submits_before);
     IDXGIFactory1 *factory = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))))
-        return 2;
+        return finish("adapter setup", 2);
     LUID luid{};
     bool found = false;
     IDXGIAdapter1 *adapter = nullptr;
@@ -546,7 +571,7 @@ int main(int argc, char **argv)
     factory->Release();
     if (!found) {
         std::puts("VIRTUAL_NATIVE=NO_ADAPTER");
-        return 2;
+        return finish("adapter setup", 2);
     }
     session s;
     // --copy is the card #175 gate's client: no context without verdict 1.
@@ -557,7 +582,7 @@ int main(int argc, char **argv)
             verdict);
         if (!has_verdict || verdict != 1) {
             std::puts("VIRTUAL_NATIVE=NO_VERDICT exit=5");
-            return 5;
+            return finish("overlap verdict", 5);
         }
     }
     const int run_code = open_session(s, luid, context_only) ?
@@ -590,5 +615,5 @@ int main(int argc, char **argv)
         context_only ? "CONTEXT_ONLY" : "PASS" :
         code == 3 ? "NO_CONTEXT" : code == 4 ? "COPY_REFUSED" : code == 6 ? "STOP_MAP_REFUSED" :
         code == 1 ? "FAIL" : "SETUP_FAILED", code);
-    return code;
+    return finish("virtual native", code);
 }

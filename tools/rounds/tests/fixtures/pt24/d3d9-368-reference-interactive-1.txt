@@ -1,0 +1,348 @@
+d3d9.dll=C:\WINDOWS\SYSTEM32\d3d9.dll system_d3d9=C:\WINDOWS\system32\d3d9.dll wine=0
+d3d9.dll version=6.2.26100.9818
+role=reference adapters=1 selected_ordinal=0 device_type=HAL vertex_processing=software
+  d3d->GetAdapterIdentifier(i, 0, &id) hr=0x00000000
+adapter ordinal=0 selected description="Microsoft Basic Render Driver" driver=d3d10warp.dll display=\\.\DISPLAY2 pci=1414:008c subsys=00000000 rev=00 driver_version=00060002:65f4265a device_guid=d7b71af4-43cc-11cf-ea45-f445adc2cb35
+  d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device) hr=0x00000000
+osvgpu-wddm-umd.dll=(not observed)
+  device->CreateRenderTarget(16, 16, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target, 0) hr=0x00000000
+  device->CreateOffscreenPlainSurface(16, 16, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &readback, 0) hr=0x00000000
+  device->SetRenderTarget(0, target) hr=0x00000000
+  device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE) hr=0x00000000
+  device->SetRenderState(D3DRS_ZENABLE, FALSE) hr=0x00000000
+  device->SetRenderState(D3DRS_LIGHTING, FALSE) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE) hr=0x00000000
+  device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT) hr=0x00000000
+  device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT) hr=0x00000000
+  device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE) hr=0x00000000
+case=specular-off alpha=4 specular_add=0 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ff804020 expected=80804020 differs
+  readback->UnlockRect() hr=0x00000000
+case=specular-on alpha=4 specular_add=1 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  readback->UnlockRect() hr=0x00000000
+case=tfactor-off alpha=3 specular_add=0 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ff804020 expected=40804020 differs
+  readback->UnlockRect() hr=0x00000000
+case=tfactor-on alpha=3 specular_add=1 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=40a0a0c0 differs
+  readback->UnlockRect() hr=0x00000000
+case=current-off alpha=1 specular_add=0 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ff804020 expected=ff804020 match
+  readback->UnlockRect() hr=0x00000000
+case=current-on alpha=1 specular_add=1 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=ffa0a0c0 match
+  readback->UnlockRect() hr=0x00000000
+case=missing-texture-alpha-off alpha=2 specular_add=0 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ff804020 expected=ff804020 match
+  readback->UnlockRect() hr=0x00000000
+case=missing-texture-alpha-on alpha=2 specular_add=1 bound=0 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=ffa0a0c0 match
+  readback->UnlockRect() hr=0x00000000
+case=alpha-pass alpha=4 specular_add=1 bound=0 alpha_ref=127 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  readback->UnlockRect() hr=0x00000000
+case=alpha-discard alpha=4 specular_add=1 bound=0 alpha_ref=129 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=ffa0a0c0 expected=ff336699 differs
+  readback->UnlockRect() hr=0x00000000
+case=split-specular alpha=4 specular_add=1 bound=0 alpha_ref=-1 vertices=822 first_part=819
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(2,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  sample=(10,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  readback->UnlockRect() hr=0x00000000
+case=split-alpha-pass alpha=4 specular_add=1 bound=0 alpha_ref=127 vertices=684 first_part=681
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(2,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  sample=(10,8) argb=ffa0a0c0 expected=80a0a0c0 differs
+  readback->UnlockRect() hr=0x00000000
+case=split-alpha-discard alpha=4 specular_add=1 bound=0 alpha_ref=129 vertices=684 first_part=681
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(2,8) argb=ffa0a0c0 expected=ff336699 differs
+  sample=(10,8) argb=ffa0a0c0 expected=ff336699 differs
+  readback->UnlockRect() hr=0x00000000
+  device->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &upload, nullptr) hr=0x00000000
+  device->CreateTexture(4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &texture, nullptr) hr=0x00000000
+  upload->LockRect(0, &lock, nullptr, 0) hr=0x00000000
+  upload->UnlockRect(0) hr=0x00000000
+  device->UpdateTexture(upload, texture) hr=0x00000000
+case=bound-texture-control alpha=4 specular_add=1 bound=1 alpha_ref=-1 vertices=4 first_part=0
+  device->SetTexture(0, c.bound ? texture : nullptr) hr=0x00000000
+  device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (c.bound ? D3DFVF_TEX1 : 0)) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_SPECULAR) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1) hr=0x00000000
+  device->SetTextureStageState(0, D3DTSS_ALPHAARG1, c.alpha) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE) hr=0x00000000
+  device->SetRenderState(D3DRS_TEXTUREFACTOR, factor) hr=0x00000000
+  device->SetRenderState(D3DRS_SPECULARENABLE, c.add) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHATESTENABLE, c.alpha_ref >= 0) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER) hr=0x00000000
+  device->SetRenderState(D3DRS_ALPHAREF, c.alpha_ref < 0 ? 0 : c.alpha_ref) hr=0x00000000
+  device->Clear(0, nullptr, D3DCLEAR_TARGET, clear_color, 1.0f, 0) hr=0x00000000
+  device->BeginScene() hr=0x00000000
+  DrawPrimitiveUP hr=0x00000000
+  EndScene hr=0x00000000
+  device->GetRenderTargetData(target, readback) hr=0x00000000
+  readback->LockRect(&lock, nullptr, D3DLOCK_READONLY) hr=0x00000000
+  sample=(8,8) argb=802a9cff expected=802a9cff match
+  readback->UnlockRect() hr=0x00000000
+result=see-case-results

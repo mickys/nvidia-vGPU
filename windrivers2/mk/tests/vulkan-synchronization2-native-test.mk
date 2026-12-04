@@ -6,4 +6,4 @@ vulkan-synchronization2-native-test: $(BUILD)/test_vulkan_synchronization2.exe
 $(BUILD)/test_vulkan_synchronization2.exe: tests/test_vulkan_synchronization2.cpp tests/test_vulkan_compute_sync_native.cpp tests/vulkan_limit_gates.hpp Makefile mk/tests/vulkan-synchronization2-native-test.mk
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"

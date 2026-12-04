@@ -1,0 +1,74 @@
+start=2026-12-03T08:14:13+0200
+cmd=C:\osvgpu-test\test_wddm_virtual_native.exe --copy
+exit=0
+--stdout--
+exe=C:\osvgpu-test\test_wddm_virtual_native.exe exe_sha256=8a92dc0ed86a9f293afbc59cae480efdb7a57e2722122cf5d5660f0291469ad4
+trace GpuVaOverlapVerdictTrace=0x1
+kmt=OpenAdapterFromLuid status=0x00000000
+kmt=CreateDevice status=0x00000000
+kmt=CreatePagingQueue status=0x00000000
+kmt=CreateAllocation status=0x00000000
+kmt=MapGpuVirtualAddress status=0x00000103
+kmt=WaitPaging status=0x00000000
+kmt=MakeResident status=0x00000103
+kmt=WaitPaging status=0x00000000
+buffer=commands gpu_va=0x10000
+kmt=CreateAllocation status=0x00000000
+kmt=MapGpuVirtualAddress status=0x00000103
+kmt=WaitPaging status=0x00000000
+kmt=MakeResident status=0x00000103
+kmt=WaitPaging status=0x00000000
+buffer=target gpu_va=0x11000
+kmt=CreateContextVirtual status=0x00000000
+trace GpuVaOverlapLaterGpfifoVaTrace=0x100000000
+trace GpuVaOverlapLaterPushVaTrace=0x100040000
+trace GpuVaVirtualChannelStageTrace=0xa
+kmt=CreateSynchronizationObject2 status=0x00000000
+submit gpu_va=0x10000 bytes=20
+kmt=SubmitCommand status=0x00000000
+kmt=SignalSynchronizationObjectFromGpu status=0x00000000
+kmt=WaitFence status=0x00000000
+fence=1 case=write wanted=1 seen=1 wait=0x00000000 COMPLETED
+case=write result=0x167c0de1 expected=0x167c0de1 PASS
+submit gpu_va=0x10000 bytes=0
+kmt=SubmitCommand status=0x00000000
+kmt=SignalSynchronizationObjectFromGpu status=0x00000000
+kmt=WaitFence status=0x00000000
+fence=2 case=empty wanted=2 seen=2 wait=0x00000000 COMPLETED
+kmt=GetDeviceState status=0x00000000
+device execution_state=1
+case=empty PASS
+fences fence1_write=COMPLETED fence2_empty=COMPLETED
+kmt=Escape(BIND_PROCESS_COPY) status=0x00000000
+copy_bind status=0x00000000 packet_status=0x00000000 class=0x902d
+trace GpuVaVirtualCopyStatusTrace=0x0
+trace GpuVaVirtualCopyStateTrace=0xa00000001
+submit gpu_va=0x10000 bytes=216
+kmt=SubmitCommand status=0x00000000
+kmt=SignalSynchronizationObjectFromGpu status=0x00000000
+kmt=WaitFence status=0x00000000
+fence=3 case=copy wanted=3 seen=3 wait=0x00000000 COMPLETED
+kmt=GetDeviceState status=0x00000000
+device execution_state=1
+copy at_release submitted=1 release_seen=1 after_ms=0 release=0x264c0de1 wrong_bytes=0 first_wrong=300 guards=1
+copy after_fence fence=1 release=0x264c0de1 expected=0x264c0de1 wrong_bytes=0 first_wrong=300 guards=1 device_active=1
+case=copy at_release=PASS after_fence=PASS PASS
+kmt=DestroyContext status=0x00000000
+kmt=DestroySynchronizationObject status=0x00000000
+kmt=DestroyAllocation2 status=0x00000000
+kmt=DestroyAllocation2 status=0x00000000
+kmt=DestroyPagingQueue status=0x00000000
+kmt=DestroyDevice status=0x00000000
+kmt=CloseAdapter status=0x00000000
+driver_virtual_submits before=0x0 after=0x2 delta=2
+trace GpuVaVirtualRefusedTrace=0x0
+trace GpuVaVirtualRefusalTrace=0x0
+trace GpuVaOverlapLaterGpfifoVaTrace=0x100000000
+trace GpuVaOverlapLaterPushVaTrace=0x100040000
+trace GpuVaOverlapGpfifoVaTrace=0x100040000
+trace GpuVaOverlapPushVaTrace=0x100080000
+trace GpuVaRefusedFunctionTrace=0x0
+trace GpuVaHostResultTrace=0x0
+VIRTUAL_NATIVE=PASS exit=0
+
+--stderr--

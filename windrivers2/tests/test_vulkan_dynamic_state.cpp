@@ -28,6 +28,10 @@
 // alone, which resolves the ten of its commands that need no further extension.
 // Note: recording graphics state on a transfer queue family is not valid
 // application usage, so on 357 the recording cases show driver behaviour only.
+#ifndef OSVGPU_WDDM_FIXTURE
+#include "vulkan_native_probe.hpp"
+#endif
+
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -69,11 +73,20 @@ static const char *current_command = "";
 // The profile under test.
 static bool attachment_work;
 
+[[noreturn]] static void probe_fatal()
+{
+#ifdef OSVGPU_WDDM_FIXTURE
+    std::exit(1);
+#else
+    vulkan_probe::stop("vulkan checks", 1);
+#endif
+}
+
 #define CHECK(expression) do { \
     if (!(expression)) { \
         std::printf("FAIL line %d (%s): %s\n", __LINE__, current_command, #expression); \
         std::fflush(stdout); \
-        std::exit(1); \
+        probe_fatal(); \
     } \
 } while (0)
 
@@ -319,7 +332,7 @@ static void run_case(const Api &api, Device &device, const char *name, const Cas
 {
     current_command = name;
     const auto command = reinterpret_cast<Pfn>(api.gdpa(device.handle, name));
-    if (!command) { std::printf("missing device command %s\n", name); std::exit(1); }
+    if (!command) { std::printf("missing device command %s\n", name); probe_fatal(); }
     const VkCommandBuffer buffer = device.primary;
 
     // The driver receives the command: first use takes state from the pool.
@@ -1208,11 +1221,18 @@ static void test_production_extensions(const Api &api)
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef OSVGPU_WDDM_FIXTURE
     if (argc > 1 && !std::strcmp(argv[argc - 1], "--attachment-work")) {
         attachment_work = true;
         --argc;
     }
     std::printf("profile=%s\n", attachment_work ? "attachment-work" : "release-357");
+#else
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse(argc, argv, {1, {}, false, true, true}, args))
+        return vulkan_probe::finish("arguments", 2);
+    attachment_work = args.attachment_work;
+#endif
     Api api;
     std::vector<const char *> instance_extensions;
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -1232,12 +1252,8 @@ int main(int argc, char **argv)
     std::puts("mode=offline-fixture extensions=as-shipped");
 #endif
 #else
-    if (argc != 2 && argc != 3) {
-        std::fprintf(stderr, "usage: %s <vulkan-1.dll> [<icd.dll>]\n", argv[0]);
-        return 2;
-    }
-    const HMODULE loader = LoadLibraryA(argv[1]);
-    CHECK(loader);
+    const HMODULE loader = LoadLibraryA(args.positional[0]);
+    if (!loader) return vulkan_probe::finish("vulkan setup", 2);
     {
         const FARPROC raw = GetProcAddress(loader, "vkGetInstanceProcAddr");
         std::memcpy(&api.gipa, &raw, sizeof(raw));
@@ -1246,11 +1262,12 @@ int main(int argc, char **argv)
         VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG};
     VkDirectDriverLoadingListLUNARG list{
         VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG};
-    if (argc == 3) {
-        const HMODULE icd = LoadLibraryA(argv[2]);
-        CHECK(icd);
+    char path[MAX_PATH]{};
+    if (args.count == 2) {
+        const HMODULE icd = LoadLibraryA(args.positional[1]);
+        if (!icd) return vulkan_probe::finish("vulkan setup", 2);
         const FARPROC raw = GetProcAddress(icd, "vk_icdGetInstanceProcAddr");
-        CHECK(raw);
+        if (!raw) return vulkan_probe::finish("vulkan setup", 2);
         std::memcpy(&driver.pfnGetInstanceProcAddr, &raw, sizeof(raw));
         std::memcpy(&driver_gipa, &raw, sizeof(raw));
         list.mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG;
@@ -1258,14 +1275,19 @@ int main(int argc, char **argv)
         list.pDrivers = &driver;
         instance_extensions.push_back(VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME);
         instance_info.pNext = &list;
-        char path[MAX_PATH]{};
         GetModuleFileNameA(icd, path, sizeof(path));
-        std::printf("mode=loader-direct icd=%s\n", path);
-    } else {
-        std::puts("mode=loader-discovery");
     }
 #endif
+#ifdef OSVGPU_WDDM_FIXTURE
     CHECK(api.gipa);
+#else
+    if (!api.gipa) return vulkan_probe::finish("vulkan setup", 2);
+    std::printf("profile=%s\n", attachment_work ? "attachment-work" : "release-357");
+    if (args.count == 2)
+        std::printf("mode=loader-direct icd=%s\n", path);
+    else
+        std::puts("mode=loader-discovery");
+#endif
     instance_info.enabledExtensionCount = static_cast<uint32_t>(instance_extensions.size());
     instance_info.ppEnabledExtensionNames = instance_extensions.data();
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -1378,5 +1400,9 @@ int main(int argc, char **argv)
         api.instance, nullptr);
     std::printf("commands=%u rejected_inputs=%u\n", commands_checked, rejections_checked);
     std::puts("RESULT PASS");
+#ifdef OSVGPU_WDDM_FIXTURE
     return 0;
+#else
+    return vulkan_probe::finish("vulkan checks", 0);
+#endif
 }

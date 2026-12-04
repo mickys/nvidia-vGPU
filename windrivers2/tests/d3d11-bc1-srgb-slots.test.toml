@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-bc1-srgb-slots"
+program = "test_d3d11_bc1_srgb_slots.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 300
+risk = "user-mode"
+judged = ["^PASS: checks=15 failures=0$", "^RESULT BC1 sRGB slots PASS$"]
+cards = [260]
+cold = false
+steps = []
+collectors = []

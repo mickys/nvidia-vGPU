@@ -1,0 +1,6 @@
+CompilerPath=C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_2ea75e3fd0bf628a\osvgpu-shader-compiler.dll
+ICD: C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_2ea75e3fd0bf628a\osvgpu-vulkan-icd.dll (direct driver loading)
+D16_LIMIT samples=0x1 extent=1024x1024x1 mips=1 layers=6 framebufferMask=0x5
+D16_LIMIT samples=0x5 extent=1024x1024x1 mips=1 layers=6 framebufferMask=0x5
+D16_SAMPLE_ZERO texels=2048 different_from_samples_1_2_3=32,32,64 mismatches=0
+RESULT PASS

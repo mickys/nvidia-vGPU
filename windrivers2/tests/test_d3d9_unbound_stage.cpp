@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: MIT
-// What Wine's own Direct3D 9 (wined3d) draws when a texture stage names
-// D3DTA_TEXTURE but no texture is bound: the pixel of one quad per case,
-// printed, not judged. Card #242 asks whether the driver's answer (the diffuse
-// colour, the specular colour added when D3DRS_SPECULARENABLE is on, stage 1
-// ignored) is correct; this probe records what wined3d does. wined3d is not
-// Microsoft's Direct3D 9, so what Microsoft's implementation does stays open.
-// Run it on Wine's own d3d9 (wined3d) over a software OpenGL; adapter 0 is
-// used, and the run refuses when it is our own driver.
-// Exit 0: every call succeeded. 1: a call failed. 2: no device, or adapter 0
-// is our driver (there is nothing to compare it with).
+// Records the center pixel of one quad per case for #242. Compare the
+// default vGPU run with --reference basic-render on a Windows desktop.
+// The exit status judges call success; establish pixel expectations from the
+// Microsoft capture before adding a pixel verdict.
+#include "d3d9_probe.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
@@ -134,11 +129,13 @@ static void probe(const char *name, DWORD specular)
     CALL(readback->UnlockRect());
 }
 
-int main()
+int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
+    D3D9Options options;
+    if (!options.parse(argc, argv, nullptr, nullptr))
+        return d3d9_setup_failure("arguments");
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -147,32 +144,21 @@ int main()
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
-    if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, window,
-            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device))) {
-        puts("no device");
-        return 2;
-    }
-    const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-    D3DADAPTER_IDENTIFIER9 id = {};
-    if (SUCCEEDED(d3d->GetAdapterIdentifier(0, 0, &id)))
-        printf("adapter 0 \"%s\" driver %s, osvgpu-wddm-umd.dll loaded=%u\n",
-               id.Description, id.Driver, ours);
-    if (ours) {
-        puts("NO REFERENCE: adapter 0 is our own driver, so there is nothing to compare it with");
-        return 2;
-    }
+    if (FAILED(d3d9_create(d3d, options.common.adapter, pp, &device)))
+        return d3d9_setup_failure("device creation");
     if (!CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8,
             D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr)) ||
         !CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
             D3DPOOL_SYSTEMMEM, &readback, nullptr)) ||
         !CALL(device->SetRenderTarget(0, target)))
-        return 1;
+        return d3d9_setup_failure("render setup");
     CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
     CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
     CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
     CALL(device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
     CALL(device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
 
+    if (failures) return d3d9_setup_failure("render setup");
     /* The diffuse colour alone, so every other case has something to differ
      * from. */
     reset_stages();
@@ -240,10 +226,10 @@ int main()
     IDirect3DTexture9 *texture = nullptr;
     if (!CALL(device->CreateTexture(extent, extent, 1, 0, D3DFMT_A8R8G8B8,
             D3DPOOL_MANAGED, &texture, nullptr)))
-        return 1;
+        return d3d9_setup_failure("render setup");
     D3DLOCKED_RECT fill = {};
     if (!CALL(texture->LockRect(0, &fill, nullptr, 0)))
-        return 1;
+        return d3d9_setup_failure("render setup");
     for (UINT y = 0; y < extent; ++y) {
         DWORD *row = reinterpret_cast<DWORD *>(static_cast<BYTE *>(fill.pBits) +
                                                y * fill.Pitch);
@@ -255,7 +241,14 @@ int main()
            D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTA_CURRENT);
     CALL(device->SetTexture(0, texture));
     probe("bound-selectarg1", specular_colour);
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
+    device->SetTexture(0, nullptr);
     texture->Release();
+    readback->Release();
+    target->Release();
+    device->Release();
+    d3d->Release();
+    DestroyWindow(window);
 
     printf("constants diffuse=0x%08lx specular=0x%08lx tfactor=0x%08lx overflow=0x%08lx texel=0x%08lx\n",
            static_cast<unsigned long>(diffuse_colour),
@@ -264,5 +257,5 @@ int main()
            static_cast<unsigned long>(overflow_factor),
            static_cast<unsigned long>(bound_texel));
     puts(failures ? "unbound-stage probe: calls failed" : "unbound-stage probe: done");
-    return failures ? 1 : 0;
+    return d3d9_verdict("unbound stage calls", !failures);
 }

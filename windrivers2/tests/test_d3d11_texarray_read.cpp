@@ -29,7 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../src/um/osvgpu_test_adapter.hpp"
+#include "native_harness/d3d.h"
 
 static const char shader[] = R"(
 Texture2DArray array0 : register(t0);
@@ -84,7 +84,8 @@ static void check(HRESULT status, const char *what)
 {
     if (SUCCEEDED(status)) return;
     printf("%s failed hr=0x%08lx\n", what, static_cast<unsigned long>(status));
-    std::exit(2);
+    probe_result(stdout, "D3D11 operation", false);
+    std::exit(probe_finish(stdout, 2));
 }
 
 static BYTE pattern(UINT layer, UINT mip, UINT x, UINT y, UINT ch)
@@ -103,15 +104,14 @@ struct gpu {
     ID3D11RenderTargetView *view = nullptr;
 };
 
-static gpu open_gpu(IDXGIAdapter *adapter, bool warp, const char *name)
+static gpu open_gpu(probe_adapter adapter, const char *name)
 {
     gpu g;
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_10_0;
-    D3D_FEATURE_LEVEL selected;
-    check(D3D11CreateDevice(adapter, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr, 0, &level, 1, D3D11_SDK_VERSION, &g.device, &selected, &g.context),
-        "D3D11CreateDevice");
-    if (!warp && !osvgpu_test_adapter_identity(g.device, adapter)) std::exit(2);
+    if (FAILED(probe_d3d11_create(adapter, 0, &level, 1, &g.device, &g.context))) {
+        probe_result(stdout, "device creation", false);
+        std::exit(probe_finish(stdout, 2));
+    }
     const char *const entries[] = {"vs", "ps_sample", "ps_load", "ps_orig_sample",
         "ps_orig_load", "ps_oob"};
     ID3D11PixelShader **target_ps[] = {nullptr, &g.sample, &g.load, &g.orig_sample,
@@ -174,24 +174,20 @@ static void draw(gpu &g, ID3D11PixelShader *pixel, UINT x, UINT y, UINT w, UINT 
     g.context->PSSetShaderResources(0, 2, none);
 }
 
-int main()
+int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    IDXGIFactory *factory = nullptr;
-    check(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory)),
-        "CreateDXGIFactory");
-    IDXGIAdapter *adapter = nullptr;
-    for (UINT i = 0; factory->EnumAdapters(i, &adapter) == S_OK; ++i) {
-        DXGI_ADAPTER_DESC info = {};
-        adapter->GetDesc(&info);
-        if (info.VendorId == 0x10de && wcsstr(info.Description, L"Open Source vGPU")) break;
-        adapter->Release();
-        adapter = nullptr;
+    probe_options options;
+    if (!probe_parse(argc, argv, nullptr, nullptr, &options)) {
+        probe_result(stdout, "arguments", false);
+        return probe_finish(stdout, 2);
     }
-    if (!adapter) { puts("Open Source vGPU adapter not found"); return 2; }
-
-    gpu ours = open_gpu(adapter, false, "vgpu");
-    gpu warp = open_gpu(nullptr, true, "warp");
+    const bool paired = options.adapter == PROBE_OURS;
+    const char *name = paired ? "vgpu" : options.adapter == PROBE_WARP ? "warp" : "basic-render";
+    gpu ours = open_gpu(options.adapter, name);
+    gpu warp;
+    if (paired) warp = open_gpu(PROBE_WARP, "warp");
+    const UINT device_count = paired ? 2 : 1;
 
     // The array: pattern texels at every layer and level.
     std::vector<BYTE> texels(LAYERS * MIPS * 8 * 4 * 4);
@@ -214,7 +210,7 @@ int main()
     view_desc.Texture2DArray = {0, MIPS, 0, LAYERS};
     ID3D11Texture2D *arrays[2] = {};
     ID3D11ShaderResourceView *views[2][2] = {};
-    for (UINT i = 0; i < 2; ++i) {
+    for (UINT i = 0; i < device_count; ++i) {
         gpu &g = i ? warp : ours;
         check(g.device->CreateTexture2D(&array_desc, data.data(), &arrays[i]), "CreateArray");
         check(g.device->CreateShaderResourceView(arrays[i], &view_desc, &views[i][0]),
@@ -227,11 +223,11 @@ int main()
         D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0, 0, 0, 0},
         0, D3D11_FLOAT32_MAX};
     ID3D11SamplerState *samplers[2] = {};
-    for (UINT i = 0; i < 2; ++i)
+    for (UINT i = 0; i < device_count; ++i)
         check((i ? warp : ours).device->CreateSamplerState(&sampling, &samplers[i]),
             "CreateSampler");
 
-    for (UINT i = 0; i < 2; ++i) {
+    for (UINT i = 0; i < device_count; ++i) {
         gpu &g = i ? warp : ours;
         g.context->ClearRenderTargetView(g.view, CLEAR);
         draw(g, g.sample, 0, 0, 4, 4, samplers[i], views[i][0], views[i][1]);
@@ -242,9 +238,9 @@ int main()
     }
 
     unsigned failures = 0;
-    for (UINT i = 0; i < 2; ++i) {
+    for (UINT i = 0; i < device_count; ++i) {
         gpu &g = i ? warp : ours;
-        const char *name = i ? "warp" : "vgpu";
+        const char *backend = i ? "warp" : name;
         g.context->CopyResource(g.staging, g.target);
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         check(g.context->Map(g.staging, 0, D3D11_MAP_READ, 0, &mapped), "Map");
@@ -258,20 +254,20 @@ int main()
                 for (UINT ch = 0; ch < 4; ++ch)
                     wrong += px[ch] != pattern(layer, mip, 0, 0, ch);
                 if (wrong) ++failures;
-                printf("%s %s layer=%u mip=%u texel(0,0): %u,%u,%u,%u %s\n", name, how,
+                printf("%s %s layer=%u mip=%u texel(0,0): %u,%u,%u,%u %s\n", backend, how,
                     layer, mip, px[0], px[1], px[2], px[3],
                     wrong ? "WRONG" : "matches pattern");
             }
         const BYTE *last = static_cast<const BYTE *>(mapped.pData) + 4 * mapped.RowPitch;
         // Row 4: cols 0-2 out of range (recorded), col 3 the never-drawn
         // control (the clear colour), cols 4-5 the original shaders.
-        printf("%s Load layer=-1 mip=0: %u,%u,%u,%u\n", name,
+        printf("%s Load layer=-1 mip=0: %u,%u,%u,%u\n", backend,
             last[0], last[1], last[2], last[3]);
-        printf("%s Load layer=4 mip=0: %u,%u,%u,%u\n", name,
+        printf("%s Load layer=4 mip=0: %u,%u,%u,%u\n", backend,
             last[4], last[5], last[6], last[7]);
-        printf("%s Load layer=0 mip=4: %u,%u,%u,%u\n", name,
+        printf("%s Load layer=0 mip=4: %u,%u,%u,%u\n", backend,
             last[8], last[9], last[10], last[11]);
-        printf("%s control (never drawn, the clear colour): %u,%u,%u,%u\n", name,
+        printf("%s control (never drawn, the clear colour): %u,%u,%u,%u\n", backend,
             last[12], last[13], last[14], last[15]);
         unsigned orig_wrong = 0;
         for (UINT ch = 0; ch < 4; ++ch) {
@@ -279,15 +275,20 @@ int main()
             orig_wrong += last[20 + ch] != pattern(0, 2, 0, 0, ch);
         }
         if (orig_wrong) failures += orig_wrong;
-        printf("%s orig SampleLevel(t1, layer 0, level 0): %u,%u,%u,%u %s\n", name,
+        printf("%s orig SampleLevel(t1, layer 0, level 0): %u,%u,%u,%u %s\n", backend,
             last[16], last[17], last[18], last[19], orig_wrong ? "" : "(matches)");
-        printf("%s orig Load(t1, layer 0, level 2 from b0): %u,%u,%u,%u %s\n", name,
+        printf("%s orig Load(t1, layer 0, level 2 from b0): %u,%u,%u,%u %s\n", backend,
             last[20], last[21], last[22], last[23], orig_wrong ? "" : "(matches)");
         g.context->Unmap(g.staging, 0);
-        check(g.device->GetDeviceRemovedReason(), "DeviceRemovedReason");
-        printf("%s: device not removed\n", name);
+        if (FAILED(probe_d3d11_drain(g.device, g.context, 5000))) {
+            probe_result(stdout, "context drain", false);
+            std::exit(probe_finish(stdout, 1));
+        }
+        printf("%s: device not removed\n", backend);
     }
     printf(failures ? "FAIL: %u readings differ\n" : "PASS: every in-range reading matches\n",
         failures);
-    return failures ? 1 : 0;
+    const bool passed = failures == 0;
+    probe_result(stdout, "texture array readback", passed);
+    return probe_finish(stdout, passed ? 0 : 1);
 }

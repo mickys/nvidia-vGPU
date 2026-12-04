@@ -6,10 +6,10 @@
 // and compares every pixel.
 //
 // Usage: test_d3d9_alpha_test [--warp-reference]
-// --warp-reference uses adapter 0 instead of the NVIDIA one, to check the test
-// itself against another implementation.
+// --warp-reference is an alias for --reference basic-render.
 // Exit 0: every call succeeded with exact pixels. 1: a call failed or a pixel
 // differed. 2: no device.
+#include "d3d9_probe.hpp"
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
@@ -259,21 +259,14 @@ static void run()
 int main(int argc, char **argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0); /* keep what came before a crash */
-    const bool reference = argc == 2 && !strcmp(argv[1], "--warp-reference");
+    D3D9Options options;
+    const auto parse = [](int, char *const *args, void *data) {
+        auto &opts = *static_cast<D3D9Options *>(data);
+        return opts.alias(args[0], "--warp-reference", PROBE_BASIC_RENDER);
+    };
+    if (!options.parse(argc, argv, parse, &options))
+        return d3d9_setup_failure("arguments");
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    if (!d3d) return 2;
-    UINT ordinal = reference ? 0 : D3DADAPTER_DEFAULT;
-    bool found = reference;
-    for (UINT i = 0; !reference && i < d3d->GetAdapterCount(); ++i) {
-        D3DADAPTER_IDENTIFIER9 id = {};
-        if (SUCCEEDED(d3d->GetAdapterIdentifier(i, 0, &id)) && id.VendorId == 0x10de) {
-            printf("adapter %u \"%s\"\n", i, id.Description);
-            ordinal = i;
-            found = true;
-            break;
-        }
-    }
-    if (!found) { puts("no NVIDIA Direct3D 9 adapter"); return 2; }
     HWND window = CreateWindowA("STATIC", "osvgpu", WS_OVERLAPPEDWINDOW, 0, 0, 128, 128,
                                 nullptr, nullptr, nullptr, nullptr);
     D3DPRESENT_PARAMETERS pp = {};
@@ -282,35 +275,28 @@ int main(int argc, char **argv)
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
     pp.BackBufferWidth = pp.BackBufferHeight = extent;
     pp.hDeviceWindow = window;
-    const HRESULT created = d3d->CreateDevice(ordinal, D3DDEVTYPE_HAL, window,
-        D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &device);
-    if (FAILED(created)) {
-        printf("CreateDevice=0x%08lx\n", static_cast<unsigned long>(created));
-        return 2;
-    }
-    if (!reference) {
-        const bool ours = GetModuleHandleA("osvgpu-wddm-umd.dll") != nullptr;
-        printf("osvgpu-wddm-umd.dll loaded=%u\n", ours);
-        if (!ours) ++failures;
-    }
+    if (FAILED(d3d9_create(d3d, options.common.adapter, pp, &device)))
+        return d3d9_setup_failure("device creation");
     D3DCAPS9 caps = {};
     if (CALL(device->GetDeviceCaps(&caps)))
         printf("AlphaCmpCaps=0x%08lx\n", caps.AlphaCmpCaps);
-    if (CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
-            0, FALSE, &target, nullptr)) &&
-        CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
-            D3DPOOL_SYSTEMMEM, &readback, nullptr)) &&
-        CALL(device->SetRenderTarget(0, target))) {
-        CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
-        CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
-        CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
-        run();
-    }
+    if (!CALL(device->CreateRenderTarget(extent, extent, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+            0, FALSE, &target, nullptr)) ||
+        !CALL(device->CreateOffscreenPlainSurface(extent, extent, D3DFMT_A8R8G8B8,
+            D3DPOOL_SYSTEMMEM, &readback, nullptr)) ||
+        !CALL(device->SetRenderTarget(0, target)))
+        return d3d9_setup_failure("render setup");
+    CALL(device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
+    CALL(device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
+    CALL(device->SetRenderState(D3DRS_LIGHTING, FALSE));
+    if (failures) return d3d9_setup_failure("render setup");
+    run();
     IDirect3DSurface9 *back = nullptr;
     if (SUCCEEDED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back))) {
         CALL(device->SetRenderTarget(0, back));
         back->Release();
     }
+    if (!d3d9_drain(device)) return d3d9_setup_failure("device drain");
     if (readback) readback->Release();
     if (target) target->Release();
     const ULONG left = device->Release();
@@ -318,5 +304,5 @@ int main(int argc, char **argv)
     d3d->Release();
     DestroyWindow(window);
     printf("%s failures=%u\n", failures || left ? "FAIL" : "PASS", failures);
-    return failures || left ? 1 : 0;
+    return d3d9_verdict("alpha test", !failures && !left);
 }

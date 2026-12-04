@@ -1,0 +1,12 @@
+PASS adapter selection
+reference driver="BasicDisplay.sys" description="Microsoft Basic Display Adapter" PCI=1414:008c module="C:\windows\system32\d3d10warp.dll" d3d9.dll=10.0.0.0
+PASS none
+invalid reference identity
+PASS wrong identity
+invalid reference payload length
+PASS truncated
+reference SHA-256 mismatch
+PASS corrupt
+invalid reference payload length
+PASS trailing
+EXIT 0
