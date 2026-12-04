@@ -67,10 +67,11 @@ c = [
     "c-tests::test_wddm_lifecycle::test_stop_graphics_completion",
     "c-tests::test_wddm_lifecycle::check_stopped_queued_fault",
     "c-tests::test_wddm_lifecycle::check_one_stale_descriptor",
-    # The three StopDevice backing cases are C-only; Python stubs backing teardown.
+    # The four StopDevice backing cases are C-only; Python stubs backing teardown.
     "c-tests::test_wddm_lifecycle::test_stop_retains_private_backing",
     "c-tests::test_wddm_lifecycle::test_stop_releases_private_backing",
     "c-tests::test_wddm_lifecycle::test_stop_refused_free_retains",
+    "c-tests::test_wddm_lifecycle::test_stop_timed_out_free_retains",
     "c-tests::test_wddm_lifecycle::check_bootstrap",
     "c-tests::test_wddm_lifecycle::check_failure_before_message_publication",
 ]

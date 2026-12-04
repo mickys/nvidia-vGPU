@@ -31,6 +31,8 @@ static inline int package_test_main(const char *suite, const ctest_case *cases,
     }
 
     int result = ctest_main(suite, cases, count, argc, argv);
+    if (result == 2 && scratch_root[0] && rmdir(scratch_root) == 0)
+        return result;
     if (result != 0 && scratch_root[0]) {
         fprintf(stderr, "%s: kept scratch directory %s\n", suite, scratch_root);
         return result;

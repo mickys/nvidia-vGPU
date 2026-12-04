@@ -261,7 +261,7 @@ rejects redundant slot assignments that leave the registered pointer unchanged.
 
 ### Lifecycle, release and delivery
 
-The lifecycle script maps to ten C cases in `case-map.toml`. The three
+The lifecycle script maps to eleven C cases in `case-map.toml`. The four
 StopDevice private-backing cases are C-only because the Python fixture stubs
 backing teardown. The C fixture
 uses the miniport's actual Add/Start/Stop/Remove callbacks, fake WDK allocation
@@ -283,7 +283,8 @@ available until the replacement tools are wired in during cutover.
 Set `TMPDIR` to an absolute, private workspace directory. Each package suite
 creates a `<suite>.XXXXXX` directory there for case fixtures and captured
 child output. After all selected cases pass, the suite removes the directory.
-On failure, it keeps the directory and prints its path to stderr. Each command
+On a usage error, it removes an empty directory. If a failure leaves captured
+data, the suite keeps the directory and prints its path to stderr. Each command
 runs inside the existing C case deadline. Fixture builds use explicit local
 output paths.
 
