@@ -1,0 +1,7 @@
+{
+  "gpu_floor": 4096,
+  "disk_floor_gib": 110,
+  "capacity": [[4096, 110, true], [4095, 110, false], [4096, 109, false]],
+  "approved_caps": [100000, 100000, 536870912, 1073741824],
+  "mismatched_quota": 200000
+}

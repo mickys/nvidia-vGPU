@@ -734,6 +734,156 @@ mod tests {
     }
 
     #[test]
+    fn test_child_stop_hard_powers_off_at_once_and_keeps_the_disks() {
+        struct Running {
+            state: &'static str,
+            mutations: Vec<Vec<String>>,
+        }
+
+        impl Commands for Running {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let stdout = match argv {
+                    ["virsh", "domstate", "vgpu-round-c01"] => self.state,
+                    ["virsh", "destroy", "vgpu-round-c01"] => {
+                        self.state = "shut off";
+                        self.mutations
+                            .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
+                        ""
+                    }
+                    ["systemctl", "stop" | "reset-failed", "vgpu-round-c01-tpm"] => {
+                        assert_eq!(self.state, "shut off");
+                        self.mutations
+                            .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
+                        ""
+                    }
+                    _ => panic!("unexpected command {argv:?}"),
+                };
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("pt39-hard-stop-{}", std::process::id()));
+        let slot = root.join("slots/c01");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
+        fs::write(slot.join("disk.qcow2"), b"retained disk").unwrap();
+        fs::write(
+            root.join("ledger.jsonl"),
+            r#"{"id":"custody/rounds","kind":"custody","op":"created","seq":1}"#,
+        )
+        .unwrap();
+        let mut commands = Running {
+            state: "running",
+            mutations: Vec::new(),
+        };
+        let observed: [Vec<Vec<String>>; 3] =
+            serde_json::from_str(include_str!("../../../tests/fixtures/host/pt39-hard-stop.json")).unwrap();
+        let conflict = dispatch(
+            &root,
+            &["child", "stop", "c01", "--hard", "--require-clean"],
+            &mut commands,
+            &|| false,
+        );
+        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::mem::take(&mut commands.mutations), observed[0]);
+        for expected in &observed[1..] {
+            let (exit, _) = dispatch(&root, &["child", "stop", "c01", "--hard"], &mut commands, &|| false).unwrap();
+            assert_eq!(exit, 0);
+            assert_eq!(commands.state, "shut off");
+            assert_eq!(&std::mem::take(&mut commands.mutations), expected);
+            assert_eq!(fs::read(slot.join("disk.qcow2")).unwrap(), b"retained disk");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_unledgered_slot_domain_is_reported() {
+        struct Unledgered;
+
+        impl Commands for Unledgered {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let stdout = match argv {
+                    ["virsh", "list", "--all", "--name"] => "vgpu-round-c07",
+                    ["virsh", "domstate", "vgpu-round-c07"] => "shut off",
+                    _ => panic!("unexpected command {argv:?}"),
+                };
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("pt39-audit-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("config.json"), r#"{"budget_gib":1}"#).unwrap();
+        fs::write(root.join("ledger.jsonl"), "").unwrap();
+        let (exit, report) = dispatch(&root, &["audit"], &mut Unledgered, &|| false).unwrap();
+        let expected = include_str!("../../../tests/fixtures/host/pt39-audit.txt")
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(exit, 1);
+        assert_eq!(report["findings"], json!([expected]));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_orphans_are_reported_not_removed() {
+        let root = std::env::temp_dir().join(format!("pt39-orphans-{}", std::process::id()));
+        let slot = root.join("slots/c01");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(root.join("config.json"), r#"{"budget_gib":1}"#).unwrap();
+        fs::write(root.join("ledger.lock"), "").unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
+        fs::write(
+            root.join("ledger.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"id":"custody/rounds","kind":"custody","op":"created","seq":1}),
+                json!({"id":"slot/c01","kind":"slot","op":"created","seq":2,"path":slot.join("slot.json")}),
+            ),
+        )
+        .unwrap();
+        let paths: Vec<_> = include_str!("../../../tests/fixtures/host/pt39-audit.txt")
+            .lines()
+            .filter_map(|line| line.strip_prefix("orphan: "))
+            .map(|path| root.join(path))
+            .collect();
+        for path in &paths {
+            fs::write(path, b"orphan").unwrap();
+        }
+
+        struct NoDomains;
+        impl Commands for NoDomains {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                assert_eq!(argv, ["virsh", "list", "--all", "--name"]);
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some(String::new()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let (exit, report) = dispatch(&root, &["audit"], &mut NoDomains, &|| false).unwrap();
+        let (gc, _) = dispatch(&root, &["gc", "--apply"], &mut NoDomains, &|| false).unwrap();
+        assert_eq!(exit, 1);
+        assert_eq!(gc, 0);
+        let expected: Vec<_> = paths.iter().map(|path| format!("orphan: {}", path.display())).collect();
+        assert_eq!(report["findings"], json!(expected));
+        for path in paths {
+            assert_eq!(fs::read(path).unwrap(), b"orphan");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn host_cli_status_and_mutation_refusal() {
         let root = std::env::temp_dir().join(format!("pt18-host-cli-{}", std::process::id()));
         fs::create_dir_all(root.join("slots/c04")).unwrap();
