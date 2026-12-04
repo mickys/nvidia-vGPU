@@ -1142,6 +1142,28 @@ mod tests {
 
     #[test]
     fn custody_take_checks_exclusivity_and_keeps_the_first_holder() {
+        const ISOLATED: &str = "ROUNDS_TEST_CUSTODY_TAKE_ISOLATED";
+        if std::env::var_os(ISOLATED).is_none() {
+            // A concurrent fork can inherit a locked file description before exec
+            // and keep the lock alive after custody_take_with drops its File.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "host::tests::custody_take_checks_exclusivity_and_keeps_the_first_holder",
+                ])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated custody test exited {}:\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let (sandbox, _) = clean_custody_sandbox();
         let root = sandbox.0.join("vgpu");
         let ledger_path = root.join("ledger.jsonl");

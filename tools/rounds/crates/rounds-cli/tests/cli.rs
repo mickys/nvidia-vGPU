@@ -182,6 +182,38 @@ switches = {}
             assert_eq!(result["admission"].get(field), Some(&Value::Null), "{field}");
         }
 
+        // Time the published-hit request in process, after fixture and CLI setup.
+        let state = rounds_core::state::State::open(&fixture.0).unwrap();
+        let caller = rounds_core::result::Caller {
+            role: rounds_core::result::Role::Worker,
+            agent: "tester".into(),
+            card: None,
+        };
+        let rounds = installed.join("rounds");
+        let config = build::Config {
+            rounds: &rounds,
+            digest: &toolchain,
+            jobs: 4,
+            tool: decoded.tool,
+        };
+        let request = build::Request {
+            tree: &tree,
+            profile: "default",
+            compare: None,
+            verify_repro: false,
+            no_wait: false,
+        };
+        let start = std::time::Instant::now();
+        let hit = build::execute(&state, &caller, &config, &request);
+        let elapsed = start.elapsed();
+        let hit = hit.unwrap();
+        assert_eq!(hit.status, rounds_core::result::Status::Pass);
+        assert_eq!(hit.block["build"]["artifact"]["reused"], true);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "build cache hit took {elapsed:?}"
+        );
+
         let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
         assert_eq!(code, Some(2), "{result}");
         assert_eq!(result["reason"], "no scheduler (rounds serve is not running)");
