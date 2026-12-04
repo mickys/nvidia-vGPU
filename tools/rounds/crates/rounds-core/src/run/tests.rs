@@ -28,6 +28,7 @@ enum Case {
     XidAtRestart,
     XidOnRestartDrop,
     XidOnFinalDrop,
+    XidOnFinalDropWithEventlogTimeout,
     XidAfterFinalStop,
     Timeout,
 }
@@ -159,7 +160,10 @@ impl<'a> Backend for &'a Fake<'a> {
     fn journal(&self, _: &str) -> io::Result<Option<Box<dyn xid::Feed>>> {
         if !matches!(
             self.case,
-            Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidAfterFinalStop
+            Case::XidOnRestartDrop
+                | Case::XidOnFinalDrop
+                | Case::XidOnFinalDropWithEventlogTimeout
+                | Case::XidAfterFinalStop
         ) {
             return Ok(None);
         }
@@ -281,15 +285,16 @@ impl<'a> Backend for &'a Fake<'a> {
         );
         if reconnect {
             let mut id = 1;
-            if self.case == Case::XidOnRestartDrop {
-                refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-                let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+            refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+            id += 1;
+            if self.case != Case::XidOnFinalDrop {
+                let capture = send_stream(&mut wire, id, 0, b"recorded event data".as_slice())?;
                 reply(
                     &mut wire,
-                    id + 1,
+                    id,
                     json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
                 );
-                id += 2;
+                id += 1;
             }
             reply(
                 &mut wire,
@@ -357,12 +362,16 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-            let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
-            reply(
-                &mut wire,
-                id + 1,
-                json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
-            );
+            if self.case == Case::XidOnFinalDropWithEventlogTimeout {
+                refusal(id + 1, ErrorCode::Timeout, "eventlog timed out", Value::Null).write(&mut wire)?;
+            } else {
+                let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+                reply(
+                    &mut wire,
+                    id + 1,
+                    json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+                );
+            }
         }
         assert!(
             !self.connected.swap(true, Ordering::Relaxed),
@@ -378,7 +387,8 @@ impl<'a> Backend for &'a Fake<'a> {
                 fault_on_drop: (!reconnect
                     && matches!(
                         (self.case, boot),
-                        (Case::XidOnRestartDrop, 0) | (Case::XidOnFinalDrop, 1)
+                        (Case::XidOnRestartDrop, 0)
+                            | (Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout, 1)
                     ))
                 .then(|| self.published.clone()),
             },
@@ -478,7 +488,10 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     if matches!(
         case,
-        Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidAfterFinalStop
+        Case::XidOnRestartDrop
+            | Case::XidOnFinalDrop
+            | Case::XidOnFinalDropWithEventlogTimeout
+            | Case::XidAfterFinalStop
     ) {
         assert_eq!(result.block["run"]["quarantine"]["reason"], "xid");
         assert!(
@@ -495,10 +508,16 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         });
         assert_eq!(host_only, case == Case::XidAfterFinalStop);
     }
-    if matches!(case, Case::XidOnRestartDrop | Case::XidOnFinalDrop) {
+    if matches!(
+        case,
+        Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+    ) {
         assert_eq!(fs::read(path.join("evidence/guest/dump-0.dmp")).unwrap(), b"fake dump");
     }
-    if matches!(case, Case::XidAtRestart | Case::XidOnRestartDrop | Case::XidOnFinalDrop) {
+    if matches!(
+        case,
+        Case::XidAtRestart | Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+    ) {
         assert_eq!(
             fs::read(path.join("evidence/guest/eventlog/System.evtx")).unwrap(),
             b"recorded event data"
@@ -655,10 +674,34 @@ fn xid_on_restart_runner_drop_captures_before_stop() {
 fn xid_on_final_runner_drop_captures_before_stop() {
     let calls = [
         &NORMAL[..NORMAL.len() - 2],
-        &["incident-reconnect", "hello", "dumps", "get", "PullEvidence"],
+        &["incident-reconnect", "hello", "ringlog", "dumps", "get", "PullEvidence"],
     ]
     .concat();
     check(Case::XidOnFinalDrop, Status::Quarantined, TestStatus::Pass, &[], &calls);
+}
+
+#[test]
+fn xid_on_final_runner_drop_retries_failed_eventlog() {
+    let calls = [
+        &NORMAL[..NORMAL.len() - 2],
+        &[
+            "incident-reconnect",
+            "hello",
+            "ringlog",
+            "eventlog",
+            "dumps",
+            "get",
+            "PullEvidence",
+        ],
+    ]
+    .concat();
+    check(
+        Case::XidOnFinalDropWithEventlogTimeout,
+        Status::Quarantined,
+        TestStatus::Pass,
+        &["timeout"],
+        &calls,
+    );
 }
 
 #[test]

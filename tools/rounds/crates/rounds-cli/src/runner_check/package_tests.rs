@@ -144,6 +144,7 @@ impl<const EOF: bool> Fixture<EOF> {
                 result
             }
             "ringlog" => return Err(ErrorCode::ToolFailed),
+            "power" => json!({"accepted":true}),
             "cleanup" => json!({"removed":[]}),
             op => panic!("unexpected operation {op}"),
         })
@@ -185,19 +186,39 @@ impl<const EOF: bool> Write for Fixture<EOF> {
     }
 }
 
-fn package_check<const EOF: bool>(interrupt: bool) -> (Status, Value, Vec<InfraEvent>) {
-    let root = std::env::temp_dir().join(format!("rounds-package-check-{}-{EOF}-{interrupt}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
+fn fixture_document() -> Document {
+    serde_json::from_value(json!({
+        "schema":"rounds.result/1", "kind":"child", "job_id":JOB, "created_utc":"",
+        "status":"infra", "exit_code":4, "summary":"", "started_utc":"", "finished_utc":"",
+        "timings":{"total_ms":0,"steps":[]}, "infra_events":[], "evidence":[], "binding":null, "child":{},
+        "tool":{"tool_id":"fixture","commit":"","binary_sha256":"","rust_toolchain":""},
+        "caller":{"role":"coordinator","agent":"fixture","card":null}, "request":{},
+        "inputs":{"tree":"","commit":null,"base_tree":null,"profile":null,"toolchain":"none"},
+        "admission":{"checked_utc":"","cpu_percent":0,"mem_percent":0,"mem_available_gib":0,
+            "free_gib":0,"job_dir_gib_max":0,"waited_ms":0,"planned":{"cpus":0,"mem_gib":0},
+            "recent_admitted":[],"edi":null}
+    }))
+    .unwrap()
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
     }
-    let _temp = Temp(root.clone());
+}
+
+fn fixture_state(name: &str) -> (State, Temp) {
+    let root = std::env::temp_dir().join(format!("rounds-{name}-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let temp = Temp(root.clone());
     fs::create_dir_all(root.join("src/.git")).unwrap();
     fs::create_dir(root.join("tmp")).unwrap();
-    let state = State::open(&root).unwrap();
+    (State::open(&root).unwrap(), temp)
+}
+
+fn package_check<const EOF: bool>(interrupt: bool) -> (Status, Value, Vec<InfraEvent>) {
+    let (state, _temp) = fixture_state(&format!("package-{EOF}-{interrupt}"));
     let key = "a".repeat(64);
     let artifact = PathBuf::from("artifacts").join(&key);
     let files: Vec<_> = [
@@ -216,18 +237,7 @@ fn package_check<const EOF: bool>(interrupt: bool) -> (Status, Value, Vec<InfraE
     state
         .json(artifact.join("manifest.json"), &json!({"key":key,"files":files}))
         .unwrap();
-    let document: Document = serde_json::from_value(json!({
-        "schema":"rounds.result/1", "kind":"child", "job_id":JOB, "created_utc":"",
-        "status":"infra", "exit_code":4, "summary":"", "started_utc":"", "finished_utc":"",
-        "timings":{"total_ms":0,"steps":[]}, "infra_events":[], "evidence":[], "binding":null, "child":{},
-        "tool":{"tool_id":"fixture","commit":"","binary_sha256":"","rust_toolchain":""},
-        "caller":{"role":"coordinator","agent":"fixture","card":null}, "request":{},
-        "inputs":{"tree":"","commit":null,"base_tree":null,"profile":null,"toolchain":"none"},
-        "admission":{"checked_utc":"","cpu_percent":0,"mem_percent":0,"mem_available_gib":0,
-            "free_gib":0,"job_dir_gib_max":0,"waited_ms":0,"planned":{"cpus":0,"mem_gib":0},
-            "recent_admitted":[],"edi":null}
-    }))
-    .unwrap();
+    let document = fixture_document();
     let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
     let mut session = Session {
         slot: "c04",
@@ -318,4 +328,128 @@ fn interrupted_runner_check_reopens_and_captures_guest_evidence() {
         events.iter().any(|event| event.step == "ringlog"),
         "ring log was not attempted"
     );
+}
+
+#[test]
+fn cold_cycle_checks_pending_xid_before_power() {
+    let (state, _temp) = fixture_state("cold-cycle-xid");
+    use rounds_core::host::xid;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Feed {
+        slots: BTreeMap<String, String>,
+        boundary: usize,
+        pending: bool,
+    }
+    impl xid::Feed for Feed {
+        fn begin_boundary(&mut self) -> io::Result<()> {
+            self.boundary += 1;
+            self.pending = self.boundary <= 2;
+            Ok(())
+        }
+        fn boundary_reached(&self) -> bool {
+            !self.pending
+        }
+        fn slots(&self) -> &BTreeMap<String, String> {
+            &self.slots
+        }
+        fn next(&mut self) -> io::Result<Option<xid::Row>> {
+            Ok(std::mem::take(&mut self.pending).then(|| xid::Row {
+                historical: self.boundary == 1,
+                message: if self.boundary == 1 {
+                    include_str!("../../../../tests/fixtures/xid/first-manager.txt")
+                } else {
+                    include_str!("../../../../tests/fixtures/xid/fault.txt")
+                }
+                .into(),
+                timestamp_us: None,
+            }))
+        }
+    }
+    struct Local<'a>(&'a State, AtomicBool);
+    impl SlotBackend for Local<'_> {
+        fn slots(&self) -> &[&str] {
+            &["c04"]
+        }
+        fn supports(&self, kind: &str) -> bool {
+            kind == "child"
+        }
+        fn journal(&self, _: &str) -> io::Result<Option<Box<dyn xid::Feed>>> {
+            Ok(Some(Box::new(Feed {
+                slots: [("c04".into(), "d09191a1-9f2a-4b1e-aa85-1eb870637d73".into())].into(),
+                boundary: 0,
+                pending: false,
+            })))
+        }
+        fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+            let mut session = Session {
+                slot,
+                job,
+                tool: "fixture".into(),
+                id: JOB.into(),
+                state: self.0,
+                client: None,
+                connect: Fixture::<false>::connect,
+                package: None,
+                deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
+            };
+            session.open()?;
+            // This is the Runner::call path used by suite::cold_cycle.
+            let reply = session.call_ok("power", json!({"action":"shutdown"}), 30_000, None);
+            if let Ok(reply) = reply {
+                self.1.store(reply.result["accepted"] == true, Ordering::Release);
+            }
+            session.job.catch_up_host_journal()?;
+            if session.job.host_interruption_requested()? {
+                session.capture_interruption();
+            }
+            session.index_log("evidence/guest/runner-events.jsonl")?;
+            session.index_log("evidence/guest/runner.jsonl")?;
+            session.job.result_mut().block.insert(
+                "child".into(),
+                json!({
+                    "slot":slot, "action":"runner-check", "domain_state_before":"running",
+                    "domain_state_after":"running", "attempts":0, "host_exit":0,
+                    "runner_check":{"cases":[],"hello":{}}
+                }),
+            );
+            Ok((Status::Infra, "cold-cycle replay".into()))
+        }
+    }
+    state.json("state/custody.json", &json!({})).unwrap();
+    let mut spec = Pending::from(&fixture_document());
+    spec.request = json!({"slot":"c04","action":"runner-check"});
+    let backend = Local(&state, AtomicBool::new(false));
+    let result = queue::run_local_with(
+        &state,
+        &backend,
+        spec,
+        None,
+        || {
+            Ok((
+                state.scheduler()?,
+                Some(rounds_core::job::Measurement {
+                    cpu_percent: 5.0,
+                    cpus: 22,
+                    total_memory: 117 << 30,
+                    available_memory: 90 << 30,
+                    free_bytes: 500 << 30,
+                }),
+            ))
+        },
+        || panic!("unexpected admission wait"),
+    )
+    .unwrap();
+    assert!(
+        !backend.1.load(Ordering::Acquire),
+        "shutdown reached guest before the pending Xid was drained"
+    );
+    assert_eq!(result.status, Status::Quarantined);
+    for path in ["eventlog/System.evtx", "dump-0.dmp"] {
+        assert!(
+            result
+                .evidence
+                .iter()
+                .any(|entry| entry.path == format!("evidence/guest/{path}"))
+        );
+    }
 }

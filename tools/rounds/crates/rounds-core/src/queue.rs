@@ -870,7 +870,8 @@ pub fn run_local(
     )
 }
 
-pub(crate) fn run_local_with<'a>(
+/// Run a local job with caller-supplied admission sampling and retry timing.
+pub fn run_local_with<'a>(
     state: &'a State,
     backend: &impl SlotBackend,
     spec: Pending,

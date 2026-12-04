@@ -422,9 +422,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             if interrupted {
                 self.reconnect_for_incident();
             }
-            let had_runner = self.runner.is_some();
             self.collect_available_logs();
-            let stop = self.final_stop(had_runner, interrupted);
+            let stop = self.final_stop(interrupted);
             self.runner = None;
             let pull = self.pull_evidence();
             if let Err(error) = stop.and(pull) {
@@ -476,14 +475,12 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
     }
 
-    fn final_stop(&mut self, had_runner: bool, interrupted: bool) -> StepResult<()> {
+    fn final_stop(&mut self, interrupted: bool) -> StepResult<()> {
         let caught_up = self.stop_boundary();
         if self.job.host_interruption_requested()? {
             if !interrupted {
                 self.reconnect_for_incident();
-                if !had_runner {
-                    self.collect_available_logs();
-                }
+                self.collect_available_logs();
             }
             if let Some(client) = &mut self.runner
                 && let Err(error) = collect_guest_dumps(self.dispatch.state, self.job, client)
@@ -1052,7 +1049,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     fn collect_logs(&mut self) -> io::Result<()> {
         let job_dir = self.run_dir();
         self.save_block()?;
-        if let (Some(client), Some(package)) = (&mut self.runner, &self.package_dir) {
+        if self.block.ring_log.is_none()
+            && let (Some(client), Some(package)) = (&mut self.runner, &self.package_dir)
+        {
             let captured = crate::ringlog::collect(
                 client,
                 self.dispatch.state,
@@ -1066,8 +1065,11 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
             self.block.ring_log = self.job.result_mut().run_block()?.ring_log;
         }
-        let since = self.job.result_mut().started_utc.clone();
-        if let Some(client) = &mut self.runner {
+        let eventlog = "evidence/guest/eventlog/System.evtx";
+        let result = self.job.result_mut();
+        let eventlog_collected = result.evidence.iter().any(|entry| entry.path == eventlog);
+        let since = result.started_utc.clone();
+        if !eventlog_collected && let Some(client) = &mut self.runner {
             let mut payload = Vec::new();
             let reply = call(
                 client,
@@ -1079,8 +1081,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                     ..Transfers::default()
                 },
             );
-            let collected =
-                reply.and_then(|_| self.evidence("evidence/guest/eventlog/System.evtx".into(), &payload, "eventlog"));
+            let collected = reply.and_then(|_| self.evidence(eventlog.into(), &payload, "eventlog"));
             if let Err(error) = collected {
                 self.event(
                     if error.kind() == io::ErrorKind::TimedOut {

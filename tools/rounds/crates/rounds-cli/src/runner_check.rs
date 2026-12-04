@@ -547,6 +547,9 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
     }
 
     fn call(&mut self, call: Call, upload: Option<&[u8]>) -> Response {
+        if call.op == "power" && call.args["action"] == "shutdown" {
+            self.job.catch_up_host_journal()?;
+        }
         self.check_interruption()?;
         self.runner_call(call, upload)
     }
@@ -609,7 +612,6 @@ impl<T: Read + Write> Session<'_, '_, T> {
             .ok_or_else(|| io::Error::other("runner not connected"))?
             .hello
             .clone();
-        self.job.catch_up_host_journal()?;
         let shutdown = self.call_ok("power", json!({"action":"shutdown"}), 30_000, None)?;
         if shutdown.result["accepted"] != true {
             return Err(io::Error::other("shutdown was not accepted after install"));
