@@ -69,6 +69,8 @@ struct Fake {
     uuid: String,
     live_xml: String,
     running: bool,
+    running_slot: Option<&'static str>,
+    virsh_calls: Vec<Vec<String>>,
     shutdown_requested: bool,
     boots: usize,
     drift: bool,
@@ -105,6 +107,8 @@ impl Fake {
             uuid,
             live_xml: String::new(),
             running: false,
+            running_slot: None,
+            virsh_calls: Vec::new(),
             shutdown_requested: false,
             boots: 0,
             drift: false,
@@ -272,6 +276,9 @@ fn base64(bytes: &[u8]) -> String {
 
 impl Commands for Fake {
     fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+        if argv.first() == Some(&"virsh") {
+            self.virsh_calls.push(argv.iter().map(|arg| (*arg).into()).collect());
+        }
         match argv {
             ["virsh", "qemu-agent-command", "vgpu-round-c00", "--timeout", _, request] => {
                 assert!(self.running);
@@ -286,7 +293,7 @@ impl Commands for Fake {
             }
             ["virsh", "domstate", domain] => reply(
                 0,
-                if *domain == "vgpu-round-c00" && self.running {
+                if Some(*domain) == self.running_slot || (*domain == "vgpu-round-c00" && self.running) {
                     "running\n"
                 } else {
                     "shut off\n"
@@ -752,6 +759,22 @@ fn assert_publish_refused(root: &Path, fake: &mut Fake) {
     assert_eq!(exit, 2, "{result}");
     assert_eq!(result["refused_reason"], "b0004 did not complete builder cleanup");
     assert_eq!(lifecycle::read_state(root).unwrap()["base/b0004"]["op"], "created");
+}
+
+#[test]
+fn test_refuses_running_domain_round_tpm_and_autostart() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.running_slot = Some("vgpu-round-c04");
+    let before = fake.xml.clone();
+    let mut journal = lifecycle::Journal::open(&root.0).unwrap();
+    let error = host::define_slot(&root.0, &mut fake, &mut journal, "c04", JOB).unwrap_err();
+
+    assert_eq!(error.to_string(), "slot must be shut off and child-free");
+    assert_eq!(fake.virsh_calls, [vec!["virsh", "domstate", "vgpu-round-c04"]]);
+    assert_eq!(fake.xml, before);
+    assert!(!root.0.join(format!("evidence/jobs/{JOB}/c04/define")).exists());
 }
 
 #[test]

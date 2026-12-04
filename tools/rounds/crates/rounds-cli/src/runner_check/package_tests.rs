@@ -16,11 +16,23 @@ struct Fixture<const EOF: bool> {
     upload: Vec<u8>,
     reply: Cursor<Vec<u8>>,
     files: BTreeMap<String, Vec<u8>>,
+    bad_put_receipt: bool,
 }
 
 impl<const EOF: bool> Fixture<EOF> {
     fn connect(_: &str, tool: &str, _: Rc<Cell<Instant>>, _: &Path) -> io::Result<Client<Self>> {
         Client::connect(Self::default(), tool, |_| Ok(()))
+    }
+
+    fn connect_bad_receipt(_: &str, tool: &str, _: Rc<Cell<Instant>>, _: &Path) -> io::Result<Client<Self>> {
+        Client::connect(
+            Self {
+                bad_put_receipt: true,
+                ..Self::default()
+            },
+            tool,
+            |_| Ok(()),
+        )
     }
 
     fn send(&mut self, stream: u8, data: &[u8]) -> Value {
@@ -89,6 +101,7 @@ impl<const EOF: bool> Fixture<EOF> {
                 let bytes = std::mem::take(&mut self.upload);
                 let length = bytes.len();
                 self.files.insert(args["guest_path"].as_str().unwrap().into(), bytes);
+                let digest = if self.bad_put_receipt { "0".repeat(64) } else { digest };
                 json!({"bytes":length, "sha256":digest})
             }
             "get" => {
@@ -137,7 +150,10 @@ impl<const EOF: bool> Fixture<EOF> {
                 result["format"] = json!("etl");
                 result
             }
-            "ringlog" => return Err(ErrorCode::ToolFailed),
+            "ringlog" if self.files.keys().any(|path| path.ends_with("osvgpu-ringlog.exe")) => {
+                return Err(ErrorCode::ToolFailed);
+            }
+            "ringlog" => return Err(ErrorCode::NoProvider),
             "cleanup" => json!({"removed":[]}),
             op => panic!("unexpected operation {op}"),
         })
@@ -179,8 +195,18 @@ impl<const EOF: bool> Write for Fixture<EOF> {
     }
 }
 
-fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
-    let root = std::env::temp_dir().join(format!("rounds-package-check-{}-{EOF}", std::process::id()));
+fn with_package<const EOF: bool, R>(
+    layout: &str,
+    edit: impl FnOnce(&Path, &mut Vec<Value>),
+    check: impl FnOnce(&mut Session<'_, '_, Fixture<EOF>>) -> R,
+) -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "rounds-package-check-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::create_dir(&root).unwrap();
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -194,19 +220,28 @@ fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
     let state = State::open(&root).unwrap();
     let key = "a".repeat(64);
     let artifact = PathBuf::from("artifacts").join(&key);
-    let files: Vec<_> = [
+    let mut files = Vec::new();
+    let media = media_recording();
+    for (name, value) in media[layout]["files"].as_object().unwrap() {
+        // The artifact manifest takes the place of the legacy SHA256SUMS receipt.
+        if name != "SHA256SUMS" {
+            files.push(artifact_file(
+                &state,
+                &artifact,
+                name,
+                "other",
+                value.as_str().unwrap().as_bytes(),
+            ));
+        }
+    }
+    for (name, role, bytes) in [
         ("DRIVER-VER", "metadata", b"fixture".as_slice()),
         ("fixture.sys", "sys", b"sys"),
         ("fixture.dll", "umd", b"umd"),
-        ("osvgpu-ringlog.exe", "tool", b"provider"),
-    ]
-    .into_iter()
-    .map(|(name, role, bytes)| {
-        let path = format!("package/{name}");
-        state.write(artifact.join(&path), bytes).unwrap();
-        json!({"path":path,"role":role,"bytes":bytes.len(),"sha256":rounds_core::sha256(bytes).unwrap()})
-    })
-    .collect();
+    ] {
+        files.push(artifact_file(&state, &artifact, name, role, bytes));
+    }
+    edit(&state.path(&artifact).unwrap(), &mut files);
     state
         .json(artifact.join("manifest.json"), &json!({"key":key,"files":files}))
         .unwrap();
@@ -234,12 +269,270 @@ fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
         package: Some(&key),
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
     };
-    let (status, report) = suite::run(&mut session, JOB, &"a".repeat(64), BUILD, false, true);
-    (
-        status,
-        json!(report),
-        std::mem::take(&mut job.result_mut().infra_events),
+    check(&mut session)
+}
+
+fn media_recording() -> Value {
+    serde_json::from_str(include_str!("../../../../tests/fixtures/pt39-delivery/media.json")).unwrap()
+}
+
+fn artifact_file(state: &State, artifact: &Path, name: &str, role: &str, bytes: &[u8]) -> Value {
+    let path = format!("package/{name}");
+    state.write(artifact.join(&path), bytes).unwrap();
+    json!({"path":path,"role":role,"bytes":bytes.len(),"sha256":rounds_core::sha256(bytes).unwrap()})
+}
+
+fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
+    with_package::<EOF, _>(
+        "flat",
+        |root, files| {
+            let bytes = b"provider".as_slice();
+            let path = "package/osvgpu-ringlog.exe";
+            fs::write(root.join(path), bytes).unwrap();
+            files.push(
+                json!({"path":path,"role":"tool","bytes":bytes.len(),"sha256":rounds_core::sha256(bytes).unwrap()}),
+            );
+        },
+        |session| {
+            let (status, report) = suite::run(session, JOB, &"a".repeat(64), BUILD, false, true);
+            (
+                status,
+                json!(report),
+                std::mem::take(&mut session.job.result_mut().infra_events),
+            )
+        },
     )
+}
+
+fn requests(session: &Session<'_, '_, Fixture<false>>) -> Vec<Value> {
+    let path = session
+        .state
+        .path(session.run_dir().join("evidence/guest/runner.jsonl"))
+        .unwrap();
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).unwrap().get("request").cloned())
+        .collect()
+}
+
+fn check_delivery(layout: &str, edit: impl FnOnce(&Path, &mut Vec<Value>), bad_receipt: bool) -> (String, Vec<Value>) {
+    with_package::<false, _>(layout, edit, |session| {
+        if bad_receipt {
+            session.connect = Fixture::connect_bad_receipt;
+        }
+        session.open().unwrap();
+        let error = session
+            .install_package()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        (error, requests(session))
+    })
+}
+
+fn assert_no_install(error: &str, expected: &str, calls: &[Value]) {
+    assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+    assert!(calls.iter().all(|call| call["op"] == "put"), "{calls:?}");
+}
+
+#[test]
+fn test_nested_paths_and_received_hashes() {
+    let (error, calls) = check_delivery("nested", |_, _| {}, false);
+    assert!(error.is_empty(), "{error}");
+    let recorded = media_recording();
+    for pair in recorded["nested"]["push"].as_array().unwrap() {
+        let relative = pair[0].as_str().unwrap();
+        let path = format!(r"W:\rounds\media\{JOB}\{}", relative.replace('/', "\\"));
+        let put = calls.iter().find(|call| call["args"]["guest_path"] == path).unwrap();
+        let bytes = recorded["nested"]["files"][relative].as_str().unwrap().as_bytes();
+        assert_eq!(put["op"], "put");
+        assert_eq!(put["args"]["sha256"], rounds_core::sha256(bytes).unwrap());
+        assert_eq!(put["args"]["bytes"], bytes.len());
+    }
+}
+
+#[test]
+fn test_flat_media_without_manifest() {
+    let (error, calls) = check_delivery("flat", |_, _| {}, false);
+    assert!(error.is_empty(), "{error}");
+    let root = format!(r"W:\rounds\media\{JOB}\");
+    let puts: Vec<_> = calls.iter().filter(|call| call["op"] == "put").collect();
+    // Four legacy payloads plus three fixture metadata/binding files.
+    assert_eq!(puts.len(), 7);
+    assert!(puts.iter().all(|call| {
+        let relative = call["args"]["guest_path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix(&root)
+            .unwrap();
+        !relative.contains('\\') && relative != "SHA256SUMS"
+    }));
+}
+
+#[test]
+fn test_received_hash_failure_prevents_install() {
+    let (error, calls) = check_delivery("nested", |_, _| {}, true);
+    assert_no_install(&error, "runner put length or digest mismatch", &calls);
+    // The bad put reply fails protocol validation before the request can be logged.
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn test_install_checks_hashes_first() {
+    let (_, calls) = check_delivery("nested", |_, _| {}, false);
+    let install = calls.iter().position(|call| call["op"] == "install").unwrap();
+    assert_eq!(install, 8);
+    assert!(calls[..install].iter().all(|call| call["op"] == "put"));
+    assert_eq!(
+        calls[install]["args"]["package_guest_dir"],
+        format!(r"W:\rounds\media\{JOB}")
+    );
+}
+
+#[test]
+fn test_matched_markers_require_inf_before_transfer() {
+    for name in ["osvgpu-wddm.inf", "osvgpu-install-wddm.exe"] {
+        let (error, calls) = check_delivery(
+            "nested",
+            |_, files| {
+                files.retain(|entry| entry["path"] != format!("package/{name}"));
+            },
+            false,
+        );
+        assert_no_install(&error, &format!("artifact package is missing {name}"), &calls);
+        assert!(calls.is_empty());
+    }
+}
+
+#[test]
+fn test_nested_requires_manifest() {
+    with_package::<false, _>(
+        "nested",
+        |_, _| {},
+        |session| {
+            let key = session.package.unwrap();
+            fs::remove_file(session.state.path(format!("artifacts/{key}/manifest.json")).unwrap()).unwrap();
+            session.open().unwrap();
+            let error = session.install_package().unwrap_err().to_string();
+            assert!(error.contains("published artifact has no manifest"), "{error}");
+            assert!(requests(session).is_empty());
+        },
+    );
+}
+
+#[test]
+fn test_nested_hash_mismatch() {
+    let (error, calls) = check_delivery(
+        "nested",
+        |root, _| {
+            fs::write(root.join("package/wow64/umd32.dll"), b"bad").unwrap();
+        },
+        false,
+    );
+    assert_no_install(&error, "artifact digest mismatch: wow64/umd32.dll", &calls);
+}
+
+#[test]
+fn test_flattened_nested_file() {
+    let (error, calls) = check_delivery(
+        "nested",
+        |root, _| {
+            fs::rename(root.join("package/wow64/umd32.dll"), root.join("package/umd32.dll")).unwrap();
+        },
+        false,
+    );
+    assert_no_install(&error, "No such file or directory", &calls);
+}
+
+#[test]
+fn test_unlisted_top_level_file() {
+    let (_, calls) = check_delivery(
+        "nested",
+        |root, _| {
+            fs::write(root.join("package/extra.dll"), b"extra").unwrap();
+        },
+        false,
+    );
+    assert!(calls.iter().any(|call| call["op"] == "install"));
+    assert!(!calls.iter().any(|call| {
+        call["args"]["guest_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("extra.dll"))
+    }));
+}
+
+#[test]
+fn test_disk_case_collision() {
+    let (_, calls) = check_delivery(
+        "nested",
+        |root, _| {
+            fs::write(root.join("package/wow64/UMD32.DLL"), b"extra").unwrap();
+        },
+        false,
+    );
+    let paths = calls.iter().filter_map(|call| call["args"]["guest_path"].as_str());
+    assert_eq!(
+        paths
+            .filter(|path| path.to_ascii_lowercase().ends_with(r"wow64\umd32.dll"))
+            .count(),
+        1
+    );
+    assert!(calls.iter().any(|call| call["op"] == "install"));
+}
+
+#[test]
+fn test_manifest_case_collision() {
+    let (error, calls) = check_delivery(
+        "nested",
+        |root, files| {
+            fs::write(root.join("package/wow64/UMD32.DLL"), b"x86").unwrap();
+            files.push(
+                json!({"path":"package/wow64/UMD32.DLL","bytes":3,"sha256":rounds_core::sha256(b"x86".as_slice()).unwrap()}),
+            );
+        },
+        false,
+    );
+    assert_no_install(&error, "case-insensitive artifact package collision", &calls);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn test_path_aliases_and_traversal() {
+    for name in [
+        "../bad",
+        "wow64/../bad",
+        "/bad",
+        r"wow64\bad",
+        "bad:ads",
+        "bad.",
+        "bad ",
+        "bad\0",
+    ] {
+        let (error, calls) = check_delivery(
+            "nested",
+            |_, files| {
+                files.push(json!({"path":format!("package/{name}")}));
+            },
+            false,
+        );
+        assert_no_install(&error, "invalid artifact package path", &calls);
+        assert!(calls.is_empty(), "{name:?}: {calls:?}");
+    }
+}
+
+#[test]
+fn test_symlink_payload() {
+    let (error, calls) = check_delivery(
+        "nested",
+        |root, _| {
+            let path = root.join("package/wow64/umd32.dll");
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("../osvgpu-wddm.sys", path).unwrap();
+        },
+        false,
+    );
+    assert_no_install(&error, "symlink in output path", &calls);
 }
 
 #[test]
@@ -267,4 +560,46 @@ fn ringlog_refusal_fails_install_and_runs_cleanup() {
     assert_eq!(install["status"], "fail");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].detail["code"], "tool-failed");
+}
+
+#[test]
+fn test_trial_receipt_uses_selected_package() {
+    let receipt: Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/pt39-delivery/receipt.json")).unwrap();
+    let version = receipt["DRIVER-VER"].as_str().unwrap();
+    let argv = receipt["osvgpu-wddm/VULKAN-ICD-ARGV"].as_str().unwrap();
+    let (error, calls) = check_delivery(
+        "flat",
+        |root, files| {
+            let stale = root.with_file_name("b".repeat(64));
+            fs::create_dir_all(stale.join("package")).unwrap();
+            fs::write(
+                stale.join("package/DRIVER-VER"),
+                receipt["wddm/osvgpu-wddm.inf"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("DriverVer="),
+            )
+            .unwrap();
+            fs::write(stale.join("manifest.json"), b"{}").unwrap();
+            files.retain(|file| file["path"] != "package/DRIVER-VER");
+            for (name, data) in [("DRIVER-VER", version), ("VULKAN-ICD-ARGV", argv)] {
+                let path = format!("package/{name}");
+                fs::write(root.join(&path), data).unwrap();
+                files.push(
+                    json!({"path":path,"bytes":data.len(),"sha256":rounds_core::sha256(data.as_bytes()).unwrap()}),
+                );
+            }
+        },
+        false,
+    );
+    assert!(error.is_empty(), "{error}");
+    let install = calls.iter().find(|call| call["op"] == "install").unwrap();
+    assert_eq!(install["args"]["driver_ver"], version.trim());
+    for (name, data) in [("DRIVER-VER", version), ("VULKAN-ICD-ARGV", argv)] {
+        let path = format!(r"W:\rounds\media\{JOB}\{name}");
+        let put = calls.iter().find(|call| call["args"]["guest_path"] == path).unwrap();
+        assert_eq!(put["args"]["sha256"], rounds_core::sha256(data.as_bytes()).unwrap());
+        assert_eq!(put["args"]["bytes"], data.len());
+    }
 }

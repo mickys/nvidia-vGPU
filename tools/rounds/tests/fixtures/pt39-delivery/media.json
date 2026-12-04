@@ -1,0 +1,82 @@
+{
+  "flat": {
+    "files": {
+      "osvgpu-install-wddm.exe": "osvgpu-install-wddm.exe",
+      "osvgpu-wddm.cat": "osvgpu-wddm.cat",
+      "osvgpu-wddm.inf": "[Version]\nCatalogFile=osvgpu-wddm.cat\n[SourceDisksFiles]\nosvgpu-wddm.sys=1\n",
+      "osvgpu-wddm.sys": "osvgpu-wddm.sys"
+    },
+    "guest": [
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\osvgpu' | Out-Null"
+      ]
+    ],
+    "push": [
+      [
+        "osvgpu-install-wddm.exe",
+        "C:\\ProgramData\\osvgpu\\osvgpu-install-wddm.exe"
+      ],
+      [
+        "osvgpu-wddm.cat",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.cat"
+      ],
+      [
+        "osvgpu-wddm.inf",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.inf"
+      ],
+      [
+        "osvgpu-wddm.sys",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.sys"
+      ]
+    ]
+  },
+  "nested": {
+    "files": {
+      "SHA256SUMS": "9d95df0e1b150cd4d67dbfe864190865223b40fb9296727e1d79e369f91c333f  osvgpu-install-wddm.exe\n2556d5c42ba40a1787cff843b2b9a398101a27ffb374b97b6c8a7d10e61366a0  osvgpu-wddm.cat\n576ea0f6b25f0e302108806373eef8fc800d0c38a8189fcd490db46ce05fc5b8  osvgpu-wddm.inf\n58c1e79a9f5e9a09ca898cd03d7effa245a42bcb5813f917d446ffb7b1171061  osvgpu-wddm.sys\n13d6a668eb0789a68e20ff5b93a5fd42981d81c14f9fb6a0756a9368b8e2037e  wow64/umd32.dll\n",
+      "osvgpu-install-wddm.exe": "osvgpu-install-wddm.exe",
+      "osvgpu-wddm.cat": "osvgpu-wddm.cat",
+      "osvgpu-wddm.inf": "[Version]\nCatalogFile=osvgpu-wddm.cat\n[SourceDisksFiles]\nosvgpu-wddm.sys=1\numd32.dll=1,wow64\n",
+      "osvgpu-wddm.sys": "osvgpu-wddm.sys",
+      "wow64/umd32.dll": "x86"
+    },
+    "guest": [
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\osvgpu', 'C:\\ProgramData\\osvgpu\\wow64' | Out-Null"
+      ],
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $expected = '{\"osvgpu-install-wddm.exe\": \"9d95df0e1b150cd4d67dbfe864190865223b40fb9296727e1d79e369f91c333f\", \"osvgpu-wddm.cat\": \"2556d5c42ba40a1787cff843b2b9a398101a27ffb374b97b6c8a7d10e61366a0\", \"osvgpu-wddm.inf\": \"576ea0f6b25f0e302108806373eef8fc800d0c38a8189fcd490db46ce05fc5b8\", \"osvgpu-wddm.sys\": \"58c1e79a9f5e9a09ca898cd03d7effa245a42bcb5813f917d446ffb7b1171061\", \"wow64/umd32.dll\": \"13d6a668eb0789a68e20ff5b93a5fd42981d81c14f9fb6a0756a9368b8e2037e\"}' | ConvertFrom-Json; foreach ($member in $expected.PSObject.Properties) { $path = Join-Path 'C:\\ProgramData\\osvgpu' ($member.Name.Replace('/', '\\')); if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $member.Value) { throw \"SHA-256 mismatch: $path\" } }"
+      ]
+    ],
+    "push": [
+      [
+        "osvgpu-install-wddm.exe",
+        "C:\\ProgramData\\osvgpu\\osvgpu-install-wddm.exe"
+      ],
+      [
+        "osvgpu-wddm.cat",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.cat"
+      ],
+      [
+        "osvgpu-wddm.inf",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.inf"
+      ],
+      [
+        "osvgpu-wddm.sys",
+        "C:\\ProgramData\\osvgpu\\osvgpu-wddm.sys"
+      ],
+      [
+        "wow64/umd32.dll",
+        "C:\\ProgramData\\osvgpu\\wow64\\umd32.dll"
+      ]
+    ]
+  }
+}
