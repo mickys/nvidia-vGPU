@@ -168,14 +168,20 @@ fn parse_pid(pid: &str, auto_radix: bool) -> Result<u32, Error> {
     Ok(pid)
 }
 
+// Python str.strip() and str.split() include the information separators
+// U+001C through U+001F in addition to Unicode White_Space.
+fn python_whitespace(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\x1c'..='\x1f')
+}
+
 pub fn parse_collect(text: &str) -> Result<Collection<'_>, Error> {
     let mut output = Collection::default();
     for line in super::split_lines(text) {
-        let line = line.trim();
+        let line = line.trim_matches(python_whitespace);
         let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
         match kind {
             "fault" => {
-                let mut fields = rest.split_whitespace();
+                let mut fields = rest.split(python_whitespace).filter(|field| !field.is_empty());
                 let [
                     Some(app),
                     Some(module),
