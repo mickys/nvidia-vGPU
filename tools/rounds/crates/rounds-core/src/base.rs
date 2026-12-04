@@ -37,7 +37,7 @@ pub struct RegistryObservation {
     pub hive: String,
     pub key: String,
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "crate::result::nullable")]
     pub kind: Option<String>,
     pub value: Value,
 }

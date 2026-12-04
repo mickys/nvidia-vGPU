@@ -1087,7 +1087,7 @@ fn before_start_recovery_killed_after_publish() {
         let paths = JobPaths::new(&state, id).unwrap();
         let first = fs::read(paths.run.join("result.json")).unwrap();
         assert_eq!(paths.job.is_dir(), stage == "result-published", "{stage}");
-        let result: Document = serde_json::from_slice(&first).unwrap();
+        let result = Document::decode(&first).unwrap();
         assert_eq!(result.status, Status::Infra);
         assert!(
             result
@@ -1797,7 +1797,7 @@ fn status_lists_kept_and_internal_jobs_read_only() {
         matches!(show_result(&state, &fixture.1), Err(err) if err.code == 2 && err.reason.contains("rounds recover --retry"))
     );
     recover_retry(&state, &coordinator(), &fixture.1).unwrap();
-    assert!(matches!(show_result(&state, &fixture.1), Ok(ShownResult::Complete(_))));
+    assert!(matches!(show_result(&state, &fixture.1), Ok(ShownResult::Complete)));
 }
 
 #[test]
@@ -1890,7 +1890,7 @@ fn show_result_leaves_unfinished_job_to_recovery() {
     assert_eq!(job_ops(&state, id), [Op::Intent, Op::Created]);
     drop(scheduler);
     state.scheduler().unwrap();
-    assert!(matches!(show_result(&state, id), Ok(ShownResult::Complete(_))));
+    assert!(matches!(show_result(&state, id), Ok(ShownResult::Complete)));
 }
 
 /// PT-15-8 review: a step HOME outside the job's scratch is refused before any spawn.

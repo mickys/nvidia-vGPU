@@ -91,8 +91,21 @@
         },
         "name": "c-tests",
         "needs": [],
+        "skip_reason": null,
         "status": "pass"
       }
-    ]
+    ],
+    "toolchain_check": {
+      "driver": {
+        "digest": null,
+        "failures": [],
+        "status": "not-needed"
+      },
+      "rust": {
+        "digest": "rust-1.100.0",
+        "failures": [],
+        "status": "verified"
+      }
+    }
   }
 }

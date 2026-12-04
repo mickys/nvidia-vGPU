@@ -152,7 +152,7 @@ fn read_request(socket: &mut UnixStream, timeout: Duration) -> io::Result<Reques
 fn request(state: &State, mut socket: UnixStream, timeout: Duration) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    let mut usage = crate::local::USAGE;
+    let mut usage = crate::local::USAGE.into();
     let outcome = match read_request(&mut socket, timeout) {
         Ok(request) => {
             usage = crate::local::command_usage(request.argv.first().map(String::as_str));
@@ -176,8 +176,8 @@ fn request(state: &State, mut socket: UnixStream, timeout: Duration) -> io::Resu
         Ok(output) if output.is_empty() => (0, None, String::new()),
         Ok(output) => (0, Some(serde_json::from_str(&output)?), String::new()),
         Err(err) => {
-            let document = serde_json::to_value(crate::local::error_document(&err, usage))?;
-            let mut stderr = crate::local::human_error(&err, usage);
+            let document = serde_json::to_value(crate::local::error_document(&err, &usage))?;
+            let mut stderr = crate::local::human_error(&err, &usage);
             stderr.truncate(stderr.floor_char_boundary(STDERR_LIMIT));
             (err.code, Some(document), stderr)
         }
@@ -507,7 +507,10 @@ mod tests {
         let (root, state) = review2_state("usage");
         for (argv, usage) in [
             (["result", "invalid"], crate::result::USAGE),
-            (["queue", "invalid"], crate::local::USAGE),
+            (
+                ["queue", "invalid"],
+                "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
+            ),
         ] {
             let (mut client, server) = UnixStream::pair().unwrap();
             let frame = serde_json::json!({

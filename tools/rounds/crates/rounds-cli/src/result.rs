@@ -1,8 +1,8 @@
 use crate::local::{error, json_output};
 use rounds_core::exchange::{process, stdin_digest};
 use rounds_core::job::ShownResult;
-use rounds_core::result::{Document, ReferenceKind, Role, job_id_kind};
-use rounds_core::state::{Op, State, utc_now};
+use rounds_core::result::{Document, MissingRunBinding, ReferenceKind, Role, job_id_kind};
+use rounds_core::state::{State, StateLock, utc_now};
 use rounds_core::work::{Error, ErrorDetail, parse_card};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const USAGE: &str = "rounds result show <job>\nrounds result diff <job-a> <job-b>\nrounds result post <job> [--card <card>]\nrounds result verify <job>";
+pub const USAGE: &str = "rounds result show <job> [--candidate <commit>]\nrounds result diff <job-a> <job-b> [--candidate <commit>]\nrounds result post <job> [--card <card>]\nrounds result verify <job>";
 
 pub enum Action<'a> {
-    Show(&'a str),
-    Diff(&'a str, &'a str),
+    Show(&'a str, &'a str),
+    Diff(&'a str, &'a str, &'a str),
     Post(&'a str, Option<u32>),
     Verify(&'a str),
 }
@@ -35,10 +35,11 @@ pub fn parse(args: &[OsString]) -> Result<Action<'_>, Error> {
     };
     let id = parse_id(id).ok_or_else(|| error(64, "invalid job ID"))?;
     match (sub.to_str(), rest) {
-        (Some("show"), []) => Ok(Action::Show(id)),
-        (Some("diff"), [other]) => Ok(Action::Diff(
+        (Some("show"), rest) => Ok(Action::Show(id, parse_candidate(rest)?)),
+        (Some("diff"), [other, rest @ ..]) => Ok(Action::Diff(
             id,
             parse_id(other).ok_or_else(|| error(64, "invalid job ID"))?,
+            parse_candidate(rest)?,
         )),
         (Some("post"), []) => Ok(Action::Post(id, None)),
         (Some("post"), [flag, card]) if flag == "--card" => {
@@ -53,16 +54,50 @@ pub fn parse(args: &[OsString]) -> Result<Action<'_>, Error> {
     }
 }
 
+fn parse_candidate(args: &[OsString]) -> Result<&str, Error> {
+    match args {
+        [] => Ok("refs/heads/main"),
+        [flag, candidate] if flag == "--candidate" => match candidate.to_str() {
+            Some("main") => Ok("refs/heads/main"),
+            Some(candidate) if oid(candidate) || rounds_core::work::valid_queue_ref(candidate) => Ok(candidate),
+            _ => Err(error(64, "invalid ancestry candidate")),
+        },
+        _ => Err(error(64, USAGE)),
+    }
+}
+
+fn oid(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn invalid_result(path: &Path, problem: impl ToString) -> Error {
+    let problem = problem.to_string();
+    Error {
+        detail: Some(ErrorDetail::InvalidResult {
+            path: path.into(),
+            problem: problem.clone(),
+        }),
+        ..error(3, problem)
+    }
+}
+
 fn read(state: &State, id: &str) -> Result<(PathBuf, Vec<u8>), Error> {
     let path = state.path(format!("runs/{id}/result.json"))?;
-    let bytes = fs::read(&path)?;
+    let bytes = fs::read(&path).map_err(|err| invalid_result(&path, err))?;
     Ok((path, bytes))
 }
 
-fn decode(id: &str, bytes: &[u8]) -> Result<Document, Error> {
-    let document = Document::decode(bytes).map_err(|err| error(3, err.to_string()))?;
+fn decode(id: &str, path: &Path, bytes: &[u8]) -> Result<Document, Error> {
+    check_id(
+        id,
+        path,
+        Document::decode(bytes).map_err(|err| invalid_result(path, err))?,
+    )
+}
+
+fn check_id(id: &str, path: &Path, document: Document) -> Result<Document, Error> {
     if document.job_id != id {
-        return Err(error(3, "result job ID disagrees with its directory"));
+        return Err(invalid_result(path, "result job ID disagrees with its directory"));
     }
     Ok(document)
 }
@@ -83,94 +118,116 @@ fn pending(id: &str, status: &'static str, json: bool) -> Result<(String, u8), E
 }
 
 fn job_state(state: &State, id: &str) -> Result<Option<&'static str>, Error> {
-    match rounds_core::job::show_result(state, id) {
-        Ok(ShownResult::Pending { state: status, .. }) => Ok(Some(status)),
-        Ok(ShownResult::Complete(_)) => Ok(None),
-        Err(err)
-            if err.code == 2
-                && state
-                    .ledger()?
-                    .latest()
-                    .get(&("run".into(), id.into()))
-                    .is_some_and(|event| event.op == Op::Removed) =>
-        {
-            Err(error(2, "removed by gc; see the card comment"))
-        }
-        Err(err) => Err(err),
+    match rounds_core::job::show_result(state, id)? {
+        ShownResult::Pending { state: status, .. } => Ok(Some(status)),
+        ShownResult::Complete => Ok(None),
     }
 }
 
-fn show(state: &State, id: &str, json: bool) -> Result<(String, u8), Error> {
+fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String, u8), Error> {
     if let Some(status) = job_state(state, id)? {
         return pending(id, status, json);
     }
-    let (_, bytes) = read(state, id)?;
-    let mut doc = decode(id, &bytes)?;
+    let (path, bytes) = read(state, id)?;
+    let mut doc = decode(id, &path, &bytes)?;
+    annotate_ancestor(state, &mut doc, candidate);
     let output = if json {
-        annotate_ancestor(state, &mut doc, "HEAD");
         json_output(&doc)?
     } else {
         format!("{}: {}\n", doc.job_id, doc.summary)
     };
-    Ok((output, doc.exit_code))
+    Ok((output, 0))
 }
 
 fn annotate_ancestor(state: &State, doc: &mut Document, candidate: &str) {
-    let (Some(binding), Some(commit)) = (&mut doc.binding, &doc.inputs.commit) else {
-        return;
+    let binding = doc.binding.as_mut().and_then(Value::as_object_mut);
+    let value = match (doc.inputs.commit.as_deref(), binding.is_some()) {
+        (None, _) => Err("result has no commit".into()),
+        (Some(commit), true) => ancestry(state, commit, candidate),
+        (Some(_), false) => return,
     };
-    let Some(binding) = binding.as_object_mut() else {
-        return;
+    let value = match value {
+        Ok(ancestor) => Some(ancestor),
+        Err(reason) => {
+            eprintln!("warning: ancestry unavailable: {reason}");
+            None
+        }
     };
-    let oid = |text: &str| text.len() == 40 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !oid(commit) || (candidate != "HEAD" && !oid(candidate)) {
-        return;
+    if let Some(binding) = binding {
+        binding.insert("tree_is_ancestor_of_candidate".into(), json!(value));
     }
-    let repo = state.tmp().with_file_name("src");
-    let argv = ["git", "merge-base", "--is-ancestor", commit, candidate];
+}
+
+fn ancestry(state: &State, commit: &str, candidate: &str) -> Result<bool, String> {
+    if !oid(commit) {
+        return Err("result inputs.commit is not a commit ID".into());
+    }
+    let mirror = state.path(rounds_core::work::MIRROR).map_err(|err| err.to_string())?;
+    if oid(candidate) {
+        let object = ancestry_git(&mirror, &["git", "cat-file", "-t", candidate])?;
+        if object.exit != Some(0) || object.stdout.as_deref().map(str::trim) != Some("commit") {
+            return Err(format!("candidate {candidate} is not a commit in the mirror"));
+        }
+    }
+    let exchange = ancestry_git(&mirror, &["git", "merge-base", "--is-ancestor", commit, candidate])?;
+    match exchange.exit {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        exit => Err(format!(
+            "git merge-base exited {exit:?}: {}",
+            exchange.stderr.as_deref().unwrap_or_default().trim()
+        )),
+    }
+}
+
+fn ancestry_git(mirror: &Path, argv: &[&str]) -> Result<rounds_core::exchange::Exchange, String> {
     let mut command = Command::new(argv[0]);
-    command.current_dir(repo).args(&argv[1..]);
-    let exchange = process::run(
+    command
+        .env_clear()
+        .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("--git-dir")
+        .arg(mirror)
+        .args(&argv[1..]);
+    process::run(
         command,
         argv.iter().map(ToString::to_string).collect(),
         b"",
         Duration::from_secs(30),
-    );
-    let value = match exchange.ok().and_then(|exchange| exchange.exit) {
-        Some(0) => Some(true),
-        Some(1) => Some(false),
-        // A retained result may outlive its commit or be read in a rehearsal.
-        _ => None,
-    };
-    binding.insert("tree_is_ancestor_of_candidate".into(), json!(value));
+    )
+    .map_err(|err| err.to_string())
 }
 
 pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json: bool) -> Result<(String, u8), Error> {
     match action {
-        Action::Show(id) => show(state, id, json),
-        Action::Diff(a, b) => {
-            let mut left = read_diff_result(state, a)?;
-            let right = read_diff_result(state, b)?;
+        Action::Show(id, candidate) => show(state, id, candidate, json),
+        Action::Diff(a, b, candidate) => {
+            let mut docs = Vec::new();
+            for id in [a, b] {
+                if let Some(status) = job_state(state, id)? {
+                    return pending(id, status, json);
+                }
+                let (path, bytes) = read(state, id)?;
+                docs.push(decode(id, &path, &bytes)?);
+            }
+            let right = docs.pop().unwrap();
+            let mut left = docs.pop().unwrap();
             if left.kind != right.kind {
                 return Err(error(2, "cannot diff results of different kinds"));
             }
-            if left.binding != right.binding
-                && let Some(candidate) = &right.inputs.commit
-            {
+            if left.binding != right.binding {
                 annotate_ancestor(state, &mut left, candidate);
             }
             Ok((json_output(&diff(&left, &right))?, 0))
         }
         Action::Verify(id) => {
-            let found = read(state, id);
-            if found.as_ref().is_err_and(|err| err.code == 2)
-                && let Some(status) = job_state(state, id)?
-            {
+            if let Some(status) = job_state(state, id)? {
                 return pending(id, status, json);
             }
             let verified = (|| {
-                let (path, bytes) = found?;
-                let doc = decode(id, &bytes)?;
+                let (path, bytes) = read(state, id)?;
+                let doc = decode(id, &path, &bytes)?;
                 Ok::<_, Error>(doc.verify_evidence(path.parent().expect("result has a parent")))
             })();
             let bad = verified.unwrap_or_else(|err| {
@@ -204,30 +261,21 @@ pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json:
             authorize_post(role)?;
             let executable = std::env::current_exe()?.canonicalize()?;
             let config = post_config(root, &executable)?;
-            let (_, bytes) = read(state, id)?;
-            let doc = decode(id, &bytes).map_err(|err| {
-                if serde_json::from_slice::<Document>(&bytes)
-                    .is_ok_and(|doc| doc.kind == "run" && doc.binding.is_none())
-                {
-                    error(2, "run result is missing binding")
+            if job_state(state, id)?.is_some() {
+                return Err(error(2, format!("{id} has no result yet")));
+            }
+            let (path, bytes) = read(state, id)?;
+            let doc = Document::decode(&bytes).map_err(|err| {
+                if err.get_ref().is_some_and(|cause| cause.is::<MissingRunBinding>()) {
+                    error(2, err.to_string())
                 } else {
-                    err
+                    invalid_result(&path, err)
                 }
             })?;
-            let board = T3Board::load(&config)?;
+            let doc = check_id(id, &path, doc)?;
+            let board = T3Board::load(&config, state, id)?;
             Ok((json_output(&post(state, &board, &doc, card, &bytes)?)?, 0))
         }
-    }
-}
-
-fn read_diff_result(state: &State, id: &str) -> Result<Document, Error> {
-    match read(state, id) {
-        Ok((_, bytes)) => decode(id, &bytes),
-        Err(err) if err.code == 2 => match job_state(state, id)? {
-            Some(status) => Err(error(2, format!("job {id} is {status}"))),
-            None => decode(id, &read(state, id)?.1),
-        },
-        Err(err) => Err(err),
     }
 }
 
@@ -325,13 +373,14 @@ fn authorize_post(role: Role) -> Result<(), Error> {
 fn post_config(root: &Path, executable: &Path) -> Result<PathBuf, Error> {
     let own_root =
         crate::local::installed_root(executable).ok_or_else(|| error(2, "result post requires an installed binary"))?;
-    if own_root != root {
-        return Err(error(2, "result posting is disabled in rehearsal"));
+    if !crate::local::same_root(own_root, root)? {
+        return Err(error(2, "rehearsal root: result post is off"));
     }
     Ok(executable.with_file_name("config").join("rounds.toml"))
 }
 
 trait Board {
+    fn prove(&self, card: u32, step: PostStep) -> Result<(), Error>;
     fn contains(&self, card: u32, step: PostStep, expected: &str) -> Result<bool, Error>;
     fn comment(&self, card: u32, body: &str) -> Result<(), Error>;
     fn attach(&self, card: u32, name: &str, bytes: &[u8]) -> Result<(), Error>;
@@ -380,6 +429,7 @@ struct PostRecord {
     comment: PostState,
     attachment: PostState,
     attempts: u64,
+    #[serde(deserialize_with = "rounds_core::result::nullable")]
     last_error: Option<String>,
     updated_utc: String,
 }
@@ -412,6 +462,24 @@ struct Posted<'a> {
     exit_code: u8,
 }
 
+const POST_LOCK_WAIT: Duration = Duration::from_secs(240);
+
+fn post_lock(state: &State, id: &str, wait: Duration) -> Result<StateLock, Error> {
+    state.lock(&format!("post-{id}"), wait).map_err(|err| {
+        if err.kind() == io::ErrorKind::TimedOut {
+            Error {
+                detail: Some(ErrorDetail::External {
+                    step: "post-lock".into(),
+                    timeout_s: Some(POST_LOCK_WAIT.as_secs()),
+                }),
+                ..error(4, err.to_string())
+            }
+        } else {
+            err.into()
+        }
+    })
+}
+
 fn post<'a>(
     state: &State,
     board: &impl Board,
@@ -419,8 +487,19 @@ fn post<'a>(
     card: Option<u32>,
     bytes: &[u8],
 ) -> Result<Posted<'a>, Error> {
+    post_with_wait(state, board, doc, card, bytes, POST_LOCK_WAIT)
+}
+
+fn post_with_wait<'a>(
+    state: &State,
+    board: &impl Board,
+    doc: &'a Document,
+    card: Option<u32>,
+    bytes: &[u8],
+    wait: Duration,
+) -> Result<Posted<'a>, Error> {
     let path = state.path(format!("state/posts/{}.json", doc.job_id))?;
-    let _lock = state.lock(&format!("post-{}", doc.job_id), Duration::from_secs(240))?;
+    let _lock = post_lock(state, &doc.job_id, wait)?;
     let hash = stdin_digest(bytes);
     let mut record = match fs::read(&path) {
         Ok(data) => {
@@ -452,6 +531,7 @@ fn post<'a>(
     if record.comment != PostState::Done || record.attachment != PostState::Done {
         record.attempts += 1;
     }
+    let mut proved = false;
     for (index, step) in [PostStep::Comment, PostStep::Attachment].into_iter().enumerate() {
         let previous = *record.step(step);
         if previous == PostState::Done {
@@ -464,8 +544,16 @@ fn post<'a>(
                 PostStep::Comment => body.lines().next().expect("comment has a header"),
                 PostStep::Attachment => &name,
             };
-            if previous == PostState::Started && board.contains(record.card, step, expected)? {
-                return Ok("already-present");
+            if previous == PostState::Started {
+                let present = board.contains(record.card, step, expected)?;
+                proved = true;
+                if present {
+                    return Ok("already-present");
+                }
+            }
+            if !proved {
+                board.prove(record.card, step)?;
+                proved = true;
             }
             match step {
                 PostStep::Comment => board.comment(record.card, &body)?,
@@ -516,20 +604,22 @@ fn comment(doc: &Document, bytes: &[u8]) -> Result<String, Error> {
     let status = status_text(doc.status).to_ascii_uppercase();
     let mut body = format!("rounds {} {}: {status}\n", doc.kind, doc.job_id);
     if doc.kind == "run" {
-        let binding = doc.binding_block().map_err(|err| error(2, err.to_string()))?;
         let run = doc.run_block()?;
-        writeln!(
-            body,
-            "tree {} profile {} artifact {} base {} slot {} windows {} host {}",
-            short(&binding.tree),
-            binding.profile,
-            short(&binding.artifact_key),
-            binding.base_id,
-            run.slot,
-            binding.windows_build,
-            binding.host.nvidia_driver_version
-        )
-        .unwrap();
+        if doc.binding.is_some() {
+            let binding = doc.binding_block()?;
+            writeln!(
+                body,
+                "tree {} profile {} artifact {} base {} slot {} windows {} host {}",
+                short(&binding.tree),
+                binding.profile,
+                short(&binding.artifact_key),
+                binding.base_id,
+                run.slot,
+                binding.windows_build,
+                binding.host.nvidia_driver_version
+            )
+            .unwrap();
+        }
         for test in run.tests {
             let exit = test
                 .exit_code
@@ -577,20 +667,35 @@ fn comment(doc: &Document, bytes: &[u8]) -> Result<String, Error> {
 
 #[derive(Deserialize)]
 struct Site {
-    board: T3Board,
+    board: BoardConfig,
 }
 
 #[derive(Deserialize)]
-struct T3Board {
+struct BoardConfig {
     t3kb: PathBuf,
     board: String,
+    board_id: String,
     thread_id: String,
     cwd: PathBuf,
     agent: String,
 }
 
-impl T3Board {
-    fn load(config: &Path) -> Result<Self, Error> {
+struct T3Board<'a> {
+    config: BoardConfig,
+    state: &'a State,
+    job_id: &'a str,
+}
+
+fn is_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+impl<'a> T3Board<'a> {
+    fn load(config: &Path, state: &'a State, job_id: &'a str) -> Result<Self, Error> {
         let actual = config
             .canonicalize()
             .map_err(|err| error(2, format!("{}: {err}", config.display())))?;
@@ -599,27 +704,35 @@ impl T3Board {
         }
         let source = fs::read_to_string(config).map_err(|err| error(2, format!("{}: {err}", config.display())))?;
         let site: Site = toml::from_str(&source).map_err(|err| error(2, err.to_string()))?;
-        if site.board.board != "thread" || site.board.thread_id.trim().is_empty() {
-            return Err(error(2, "result post requires a thread board with a thread ID"));
+        if site.board.board != "thread" || site.board.thread_id.trim().is_empty() || !is_uuid(&site.board.board_id) {
+            return Err(error(
+                2,
+                "result post requires a thread board with a board UUID and thread ID",
+            ));
         }
-        Ok(site.board)
+        Ok(Self {
+            config: site.board,
+            state,
+            job_id,
+        })
     }
 
-    fn call(&self, step: PostStep, tool: &str, card: u32, args: &[String], stdin: &[u8]) -> Result<Value, Error> {
-        let mut command = Command::new(&self.t3kb);
+    fn call(&self, step: PostStep, tool: &str, card: u32, args: &[String]) -> Result<Value, Error> {
+        let mut command = Command::new(&self.config.t3kb);
         command
             .env_clear()
             .envs(std::env::var_os("HOME").map(|home| ("HOME", home)))
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("T3_KB_THREAD", &self.thread_id)
+            .env("T3_KB_THREAD", &self.config.thread_id)
             .arg(tool)
             .arg(format!("card={card}"))
-            .arg(format!("board={}", self.board))
-            .arg(format!("thread_id={}", self.thread_id))
-            .arg(format!("cwd={}", self.cwd.display()))
-            .arg(format!("agent={}", self.agent))
-            .args(args);
-        let response = process::run(command, vec![tool.into()], stdin, Duration::from_secs(60))
+            .arg(format!("thread_id={}", self.config.thread_id))
+            .arg(format!("cwd={}", self.config.cwd.display()));
+        if tool != "kb_get_card" {
+            command.arg(format!("agent={}", self.config.agent));
+        }
+        command.args(args);
+        let response = process::run(command, vec![tool.into()], b"", Duration::from_secs(60))
             .map_err(|err| step.failure(err.to_string(), (err.kind() == io::ErrorKind::TimedOut).then_some(60)))?;
         let value = serde_json::from_str::<Value>(response.stdout.as_deref().unwrap_or_default());
         if let Ok(value) = value
@@ -628,6 +741,13 @@ impl T3Board {
             && value["isError"] != Value::Bool(true)
             && value.get("error").is_none()
         {
+            if tool == "kb_get_card" || value.get("board").is_some() {
+                let kind = value.pointer("/board/kind").and_then(Value::as_str).unwrap_or("null");
+                let id = value.pointer("/board/id").and_then(Value::as_str).unwrap_or("null");
+                if kind != "thread" || id != self.config.board_id {
+                    return Err(step.failure(format!("wrong board {kind} {id}"), None));
+                }
+            }
             return Ok(value);
         }
         Err(step.failure(
@@ -639,11 +759,38 @@ impl T3Board {
             None,
         ))
     }
+
+    fn payload_path(&self, step: PostStep) -> Result<PathBuf, Error> {
+        Ok(self
+            .state
+            .path(format!("state/posts/{}.{}.payload", self.job_id, step.name()))?)
+    }
+
+    fn write_payload(&self, card: u32, step: PostStep, mut args: Vec<String>, payload: &[u8]) -> Result<(), Error> {
+        // Reuse the same path under the job's post lock if a previous attempt was killed.
+        let path = self.payload_path(step)?;
+        self.state.write(&path, payload)?;
+        let (tool, key) = match step {
+            PostStep::Comment => ("kb_comment", "body"),
+            PostStep::Attachment => ("kb_attach", "content"),
+        };
+        args.push(format!("{key}=@{}", path.display()));
+        let result = self.call(step, tool, card, &args);
+        let cleanup = self.state.remove(&path);
+        result?;
+        cleanup?;
+        Ok(())
+    }
 }
 
-impl Board for T3Board {
+impl Board for T3Board<'_> {
+    fn prove(&self, card: u32, step: PostStep) -> Result<(), Error> {
+        self.call(step, "kb_get_card", card, &[])?;
+        Ok(())
+    }
+
     fn contains(&self, card: u32, step: PostStep, expected: &str) -> Result<bool, Error> {
-        let response = self.call(step, "kb_get_card", card, &[], b"")?;
+        let response = self.call(step, "kb_get_card", card, &[])?;
         let (collection, field) = match step {
             PostStep::Comment => ("comments", "body"),
             PostStep::Attachment => ("assets", "name"),
@@ -658,23 +805,23 @@ impl Board for T3Board {
                 PostStep::Attachment => value == expected,
             };
         }
+        if found {
+            self.state.remove(self.payload_path(step)?)?;
+        }
         Ok(found)
     }
 
     fn comment(&self, card: u32, body: &str) -> Result<(), Error> {
-        self.call(PostStep::Comment, "kb_comment", card, &[format!("body={body}")], b"")?;
-        Ok(())
+        self.write_payload(card, PostStep::Comment, Vec::new(), body.as_bytes())
     }
 
     fn attach(&self, card: u32, name: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.call(
-            PostStep::Attachment,
-            "kb_attach",
+        self.write_payload(
             card,
-            &["kind=text".into(), format!("name={name}"), "content=@/dev/stdin".into()],
+            PostStep::Attachment,
+            vec!["kind=text".into(), format!("name={name}")],
             bytes,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -784,43 +931,61 @@ mod tests {
 
     struct FakeBoard(PathBuf);
 
+    fn slow_board_delay() {
+        if std::env::var_os("PT34_POST_SLOW").is_some() {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
     impl FakeBoard {
-        fn append(&self, path: &str, bytes: &[u8]) {
-            use std::io::Write;
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.0.join(path))
-                .unwrap()
-                .write_all(bytes)
-                .unwrap();
+        fn entry(&self, name: &str) -> PathBuf {
+            self.0.join("tmp/fake-board").join(name)
+        }
+
+        fn append(&self, name: &str, bytes: &[u8]) {
+            let path = self.entry(name);
+            let mut contents = match fs::read(&path) {
+                Ok(contents) => contents,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => panic!("read fake board entry: {err}"),
+            };
+            // Publish the fake board entry only when the full write has landed.
+            // Retain duplicate bytes so the recovery test can detect repeated calls.
+            contents.extend_from_slice(bytes);
+            State::open(&self.0).unwrap().write(path, &contents).unwrap();
         }
 
         fn check(&self, doc: &Document) {
-            assert_eq!(fs::read_to_string(self.0.join("comment")).unwrap(), COMMENT);
+            assert_eq!(fs::read_to_string(self.entry("comment")).unwrap(), COMMENT);
             assert_eq!(
-                fs::read(self.0.join(format!("result-{}.json", doc.job_id))).unwrap(),
+                fs::read(self.entry(&format!("result-{}.json", doc.job_id))).unwrap(),
                 RUN
             );
         }
     }
 
     impl Board for FakeBoard {
+        fn prove(&self, _: u32, _: PostStep) -> Result<(), Error> {
+            Ok(())
+        }
+
         fn contains(&self, card: u32, step: PostStep, expected: &str) -> Result<bool, Error> {
             assert_eq!(card, 476);
             match step {
-                PostStep::Comment => match fs::read_to_string(self.0.join("comment")) {
+                PostStep::Comment => match fs::read_to_string(self.entry("comment")) {
                     Ok(body) => Ok(body.lines().next() == Some(expected)),
                     Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
                     Err(err) => Err(err.into()),
                 },
-                PostStep::Attachment => Ok(self.0.join(expected).exists()),
+                PostStep::Attachment => Ok(self.entry(expected).exists()),
             }
         }
 
         fn comment(&self, card: u32, body: &str) -> Result<(), Error> {
             assert_eq!(card, 476);
+            slow_board_delay();
             self.append("comment", body.as_bytes());
+            slow_board_delay();
             checkpoint("comment-landed");
             Ok(())
         }
@@ -830,7 +995,9 @@ mod tests {
             if self.0.join("fail-attachment").exists() {
                 return Err(PostStep::Attachment.failure("fake attachment failure", None));
             }
+            slow_board_delay();
             self.append(name, bytes);
+            slow_board_delay();
             checkpoint("attachment-landed");
             Ok(())
         }
@@ -962,8 +1129,201 @@ mod tests {
         }
     }
 
+    #[test]
+    fn post_recovers_after_random_kills_with_slow_board() {
+        let mut seed = 0x1345_2657_u32;
+        let doc = Document::decode(RUN).unwrap();
+        for index in 0..120 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let scratch = Scratch::new(&format!("random-kill-{index}"));
+            let state = State::open(&scratch.0).unwrap();
+            let board = FakeBoard(scratch.0.clone());
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "result::tests::post_child"])
+                .env("PT34_POST_ROOT", &scratch.0)
+                .env("PT34_POST_SLOW", "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(u64::from(seed % 48)));
+            if child.try_wait().unwrap().is_none() {
+                child.kill().unwrap();
+            }
+            child.wait().unwrap();
+            post(&state, &board, &doc, None, RUN).unwrap();
+            board.check(&doc);
+        }
+    }
+
+    #[test]
+    fn post_lock_is_per_job_and_reports_the_design_timeout() {
+        let scratch = Scratch::new("post-lock");
+        let state = State::open(&scratch.0).unwrap();
+        let doc = Document::decode(RUN).unwrap();
+        let lock = state.lock(&format!("post-{}", doc.job_id), Duration::ZERO).unwrap();
+        let err = post_lock(&state, &doc.job_id, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(err.code, 4);
+        assert_eq!(POST_LOCK_WAIT.as_secs(), 240);
+        assert!(
+            matches!(err.detail, Some(ErrorDetail::External { step, timeout_s: Some(240) }) if step == "post-lock")
+        );
+        assert!(post_lock(&state, "run-20261203T233000Z-00000002", Duration::ZERO).is_ok());
+        drop(lock);
+        assert!(post_lock(&state, &doc.job_id, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn gate_reader_accepts_not_run_and_infra_with_null_logs() {
+        let mut raw: Value = serde_json::from_slice(GATE).unwrap();
+        raw["status"] = json!("infra");
+        raw["exit_code"] = json!(4);
+        let mut suite = raw["gate"]["suites"][0].clone();
+        suite["status"] = json!("infra");
+        suite["log"] = Value::Null;
+        raw["gate"]["suites"][0] = suite.clone();
+        suite["name"] = json!("later");
+        suite["status"] = json!("not-run");
+        suite["duration_ms"] = json!(0);
+        suite["cases"] = Value::Null;
+        raw["gate"]["suites"].as_array_mut().unwrap().push(suite);
+        decode_value(&raw).unwrap();
+        raw["gate"]["suites"][1]["log"] = json!({"path": "log.txt", "sha256": "fixture"});
+        assert!(decode_value(&raw).is_err());
+    }
+
+    #[test]
+    fn base_reader_requires_v74_fields_and_types() {
+        let mut raw: Value = serde_json::from_slice(GATE).unwrap();
+        raw["kind"] = json!("base");
+        raw["job_id"] = json!("base-20261203T233000Z-00000001");
+        raw["status"] = json!("fail");
+        raw["exit_code"] = json!(1);
+        raw.as_object_mut().unwrap().remove("gate");
+        raw["base"] = json!({
+            "base_id": null, "recipe": "fixture", "recipe_sha256": "fixture",
+            "components": null,
+            "gate": {"result": "fail", "ts": "fixture", "detail": {"pins": []}, "mismatches": []}
+        });
+        decode_value(&raw).unwrap();
+        raw["base"]["gate"]["result"] = json!("unknown");
+        assert!(decode_value(&raw).is_err());
+        raw["base"]["gate"] = Value::Null;
+        raw["base"]["recipe"] = json!({});
+        assert!(decode_value(&raw).is_err());
+        raw["base"]["recipe"] = json!("fixture");
+        raw["base"].as_object_mut().unwrap().remove("components");
+        assert!(decode_value(&raw).is_err());
+    }
+
+    #[test]
+    fn base_registry_type_is_required_and_nullable() {
+        let mut raw = json!({"hive": "HKLM", "key": "fixture", "name": "pin", "type": null, "value": null});
+        serde_json::from_value::<rounds_core::base::RegistryObservation>(raw.clone()).unwrap();
+        raw.as_object_mut().unwrap().remove("type");
+        let err = serde_json::from_value::<rounds_core::base::RegistryObservation>(raw).unwrap_err();
+        assert!(err.to_string().contains("missing field `type`"));
+    }
+
+    #[test]
+    fn passing_run_refuses_a_matching_binary_without_path_or_digest() {
+        for field in ["guest_path", "sha256"] {
+            let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+            assert_eq!(raw["binding"]["binaries"][0]["match"], true);
+            raw["binding"]["binaries"][0][field] = Value::Null;
+            let err = decode_value(&raw).unwrap_err();
+            assert_eq!(err.to_string(), "run status disagrees with verdicts or binding");
+        }
+    }
+
+    #[test]
+    fn binding_reader_accepts_nullable_paths_and_digests() {
+        let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+        raw["status"] = json!("invalid");
+        raw["exit_code"] = json!(3);
+        raw["binding"]["driver_store_path"] = Value::Null;
+        raw["binding"]["binaries"][0]["guest_path"] = Value::Null;
+        raw["binding"]["binaries"][0]["sha256"] = Value::Null;
+        raw["binding"]["binaries"][0]["match"] = json!(false);
+        decode_value(&raw).unwrap();
+        raw["binding"]["binaries"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("guest_path");
+        assert!(decode_value(&raw).is_err());
+    }
+
+    #[test]
+    fn post_record_reader_accepts_unknown_fields_and_refuses_invalid_fields() {
+        let mut raw = json!({
+            "schema": "rounds.post/1", "job_id": "job", "card": 476, "result_sha256": "digest",
+            "comment": "pending", "attachment": "started", "attempts": 1, "last_error": null,
+            "updated_utc": "now", "future": {"field": true}
+        });
+        assert!(serde_json::from_value::<PostRecord>(raw.clone()).is_ok());
+        raw.as_object_mut().unwrap().remove("last_error");
+        assert!(serde_json::from_value::<PostRecord>(raw.clone()).is_err());
+        raw["last_error"] = Value::Null;
+        raw["comment"] = json!("unknown");
+        assert!(serde_json::from_value::<PostRecord>(raw).is_err());
+    }
+
     fn decode_value(raw: &Value) -> std::io::Result<Document> {
         Document::decode(&serde_json::to_vec(raw).unwrap())
+    }
+
+    #[test]
+    fn post_config_compares_root_identity() {
+        let scratch = Scratch::new("root-identity");
+        let binary = scratch.0.join("tmp/tool/test/rounds");
+        let alias = scratch.0.join("alias");
+        std::os::unix::fs::symlink(&scratch.0, &alias).unwrap();
+        assert_eq!(
+            post_config(&alias, &binary).unwrap(),
+            binary.with_file_name("config/rounds.toml")
+        );
+        let rehearsal = scratch.0.join("tmp/rehearsal/child");
+        fs::create_dir_all(&rehearsal).unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(rehearsal, &alias).unwrap();
+        assert_eq!(
+            post_config(&alias, &binary).unwrap_err().reason,
+            "rehearsal root: result post is off"
+        );
+    }
+
+    #[test]
+    fn post_honours_the_job_lock() {
+        let scratch = Scratch::new("held-post");
+        let state = State::open(&scratch.0).unwrap();
+        let board = FakeBoard(scratch.0.clone());
+        let doc = Document::decode(RUN).unwrap();
+        let _held = post_lock(&state, &doc.job_id, Duration::ZERO).unwrap();
+        let refused = post_with_wait(&state, &board, &doc, None, RUN, Duration::from_millis(20))
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, 4);
+        assert!(
+            matches!(refused.detail, Some(ErrorDetail::External { step, timeout_s: Some(240) }) if step == "post-lock")
+        );
+        assert!(!state.tmp().join("state/posts").exists());
+    }
+
+    #[test]
+    fn build_reader_accepts_null_artifact_and_reserves_empty_block_for_infra() {
+        let mut raw: Value = serde_json::from_slice(BUILD).unwrap();
+        raw["status"] = json!("fail");
+        raw["exit_code"] = json!(1);
+        raw["build"] = json!({"artifact": null, "repro": null, "compare": null, "compare_unmatched": null});
+        decode_value(&raw).unwrap();
+        raw["build"]["compare"] = json!([]);
+        raw["status"] = json!("pass");
+        raw["exit_code"] = json!(0);
+        decode_value(&raw).unwrap();
+        raw["build"] = json!({});
+        assert!(decode_value(&raw).is_err());
+        raw["status"] = json!("infra");
+        raw["exit_code"] = json!(4);
+        decode_value(&raw).unwrap();
     }
 
     #[test]

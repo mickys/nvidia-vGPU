@@ -50,6 +50,7 @@ names!(InfraKind {
     ClockBehindRegistry,
     ToolchainUnverified,
     RinglogFailed,
+    TreeRemoved,
 });
 names!(EvidenceKind {
     Log,
@@ -66,22 +67,41 @@ names!(EvidenceKind {
 });
 
 object!(GateBlock {
-    cache: GateCache, toolchain_check: Option<ToolchainCheck>, suites: Vec<SuiteVerdict>, fails_on_base: Option<Vec<BaseVerdict>>,
-    mutants: Option<Vec<GateMutant>>, default_unchanged: Option<DefaultUnchanged>,
+    cache: GateCache,
+    toolchain_check: ToolchainCheck,
+    suites: Vec<SuiteVerdict>,
+    #[serde(deserialize_with = "nullable")]
+    fails_on_base: Option<Vec<BaseVerdict>>,
+    #[serde(deserialize_with = "nullable")]
+    mutants: Option<Vec<GateMutant>>,
+    #[serde(deserialize_with = "nullable")]
+    default_unchanged: Option<DefaultUnchanged>,
+    #[serde(deserialize_with = "nullable")]
     case_compare: Option<CaseCompare>,
 });
 object!(ToolchainCheck {
     driver: ToolchainStatus,
     rust: ToolchainStatus
 });
-object!(ToolchainStatus { digest: Option<String>, status: CheckStatus, failures: Vec<CheckFailure> });
+object!(ToolchainStatus {
+    #[serde(deserialize_with = "nullable")]
+    digest: Option<String>,
+    status: CheckStatus,
+    failures: Vec<CheckFailure>,
+});
 names!(CheckStatus {
     Verified,
     Absent,
     Failed,
     NotNeeded
 });
-object!(CheckFailure { path: String, expected: Option<String>, actual: Option<String> });
+object!(CheckFailure {
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    expected: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    actual: Option<String>,
+});
 names!(SkipReason {
     NoDriverToolchain,
     NoRustToolchain,
@@ -95,16 +115,33 @@ names!(CaseDetail {
     Timeout
 });
 
-object!(GateCache { key: String, key_text: String, hit: bool, source_job: Option<String> });
+object!(GateCache {
+    key: String,
+    key_text: String,
+    hit: bool,
+    #[serde(deserialize_with = "nullable")]
+    source_job: Option<String>,
+});
 object!(SuiteVerdict {
-    name: String, needs: Vec<String>, status: SuiteStatus, duration_ms: u64,
-    skip_reason: Option<SkipReason>, log: FileDigest, cases: Option<CaseCounts>, failed_cases: Vec<String>,
+    name: String,
+    needs: Vec<String>,
+    status: SuiteStatus,
+    duration_ms: u64,
+    #[serde(deserialize_with = "nullable")]
+    skip_reason: Option<SkipReason>,
+    #[serde(deserialize_with = "nullable")]
+    log: Option<FileDigest>,
+    #[serde(deserialize_with = "nullable")]
+    cases: Option<CaseCounts>,
+    failed_cases: Vec<String>,
 });
 names!(SuiteStatus {
     Pass,
     Fail,
     SkippedMissing,
-    Timeout
+    Timeout,
+    Infra,
+    NotRun
 });
 object!(FileDigest {
     path: String,
@@ -119,6 +156,7 @@ object!(BaseVerdict {
     case: String,
     status_on_base: BaseStatus,
     accepted: bool,
+    #[serde(deserialize_with = "nullable")]
     detail: Option<CaseDetail>,
 });
 names!(BaseStatus {
@@ -132,11 +170,20 @@ object!(GateMutant {
     test: String,
     applied: bool,
     caught: bool,
+    #[serde(deserialize_with = "nullable")]
     test_status: Option<BaseStatus>,
+    #[serde(deserialize_with = "nullable")]
     detail: Option<CaseDetail>,
 });
-object!(DefaultUnchanged { declared_gated: bool, differs: Vec<FileDifference>, #[serde(default)] candidate_only_profiles: Vec<String>, accepted: bool });
-object!(FileDifference { path: String, base_sha256: Option<String>, candidate_sha256: Option<String>, gated: bool });
+object!(DefaultUnchanged { declared_gated: bool, differs: Vec<FileDifference>, candidate_only_profiles: Vec<String>, accepted: bool });
+object!(FileDifference {
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    base_sha256: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    candidate_sha256: Option<String>,
+    gated: bool,
+});
 object!(CaseCompare { python_only: Vec<String>, c_only: Vec<String>, disagree: Vec<String>, mutants: Vec<CaseMutant> });
 object!(CaseMutant { mutant: String, python_case: String, c_cases: Vec<String>, outcome: CaseOutcome });
 names!(CaseOutcome {
@@ -146,7 +193,16 @@ names!(CaseOutcome {
     SurvivedBoth
 });
 
-object!(BuildBlock { artifact: Artifact, repro: Option<Repro>, compare: Option<Vec<Compare>>, compare_unmatched: Option<CompareUnmatched> });
+object!(BuildBlock {
+    #[serde(deserialize_with = "nullable")]
+    artifact: Option<Artifact>,
+    #[serde(deserialize_with = "nullable")]
+    repro: Option<Repro>,
+    #[serde(deserialize_with = "nullable")]
+    compare: Option<Vec<Compare>>,
+    #[serde(deserialize_with = "nullable")]
+    compare_unmatched: Option<CompareUnmatched>,
+});
 object!(CompareUnmatched { candidate_only: Vec<String>, base_only: Vec<String> });
 object!(Artifact {
     key: String,
@@ -161,19 +217,52 @@ object!(ArtifactVersions {
     file_version: String,
     iso_label: String
 });
-object!(Repro { checked: bool, identical: bool, outcome: Option<ReproOutcome>, reason: Option<ReproReason>, reason_detail: Option<String>, differences: Vec<ReproDifference> });
+object!(Repro {
+    checked: bool,
+    identical: bool,
+    outcome: ReproOutcome,
+    #[serde(deserialize_with = "nullable")]
+    reason: Option<ReproReason>,
+    #[serde(deserialize_with = "nullable")]
+    reason_detail: Option<String>,
+    differences: Vec<ReproDifference>,
+});
 object!(ReproDifference {
-    path: String, sha256_a: Option<String>, sha256_b: Option<String>,
-    unsigned_sha256_a: Option<String>, unsigned_sha256_b: Option<String>,
-    #[serde(default)] masked: bool, masked_sha256_a: Option<String>, masked_sha256_b: Option<String>,
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    sha256_a: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    sha256_b: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    unsigned_sha256_a: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    unsigned_sha256_b: Option<String>,
+    masked: bool,
+    #[serde(deserialize_with = "nullable")]
+    masked_sha256_a: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    masked_sha256_b: Option<String>,
 });
 object!(Compare {
-    profile: String, base_key: String, base_identity: BaseIdentity, candidate_tree: String,
-    files: Vec<CompareFile>, differs: Vec<CompareDifference>, reason: Option<ReproReason>, reason_detail: Option<String>,
+    profile: String,
+    base_key: String,
+    base_identity: BaseIdentity,
+    candidate_tree: String,
+    files: Vec<CompareFile>,
+    differs: Vec<CompareDifference>,
+    #[serde(deserialize_with = "nullable")]
+    reason: Option<ReproReason>,
+    #[serde(deserialize_with = "nullable")]
+    reason_detail: Option<String>,
 });
 object!(CompareDifference {
-    path: String, base_sha256: Option<String>, candidate_sha256: Option<String>, gated: bool,
-    #[serde(default)] masked: bool,
+    path: String,
+    #[serde(deserialize_with = "nullable")]
+    base_sha256: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    candidate_sha256: Option<String>,
+    gated: bool,
+    masked: bool,
 });
 object!(BaseIdentity {
     seq: u64,
@@ -200,15 +289,28 @@ names!(CompareRole {
 });
 
 object!(Binding {
-    artifact_key: String, tree: String, profile: String, binaries: Vec<BoundBinary>,
-    driver_store_path: String, runner: BoundRunner, base_id: String, base_recorded: bool,
-    windows_build: String, host: BoundHost, reference_capture_keys: Vec<String>,
-    tree_is_ancestor_of_candidate: Option<bool>, checked_utc: String,
+    artifact_key: String,
+    tree: String,
+    profile: String,
+    binaries: Vec<BoundBinary>,
+    #[serde(deserialize_with = "nullable")]
+    driver_store_path: Option<String>,
+    runner: BoundRunner,
+    base_id: String,
+    base_recorded: bool,
+    windows_build: String,
+    host: BoundHost,
+    reference_capture_keys: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
+    tree_is_ancestor_of_candidate: Option<bool>,
+    checked_utc: String,
 });
 object!(BoundBinary {
     role: BinaryRole,
-    guest_path: String,
-    sha256: String,
+    #[serde(deserialize_with = "nullable")]
+    guest_path: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    sha256: Option<String>,
     expected_sha256: String,
     r#match: bool
 });
@@ -224,17 +326,40 @@ object!(BoundHost {
 });
 
 object!(RunBlock {
-    slot: String, base_id: String, snapshot: Option<Snapshot>, cold: bool, tests: Vec<TestVerdict>,
-    collectors: Vec<Collector>, ring_log: Option<RingLog>, batch: Option<Batch>, quarantine: Option<Quarantine>,
+    slot: String,
+    base_id: String,
+    #[serde(deserialize_with = "nullable")]
+    snapshot: Option<Snapshot>,
+    cold: bool,
+    tests: Vec<TestVerdict>,
+    collectors: Vec<Collector>,
+    #[serde(deserialize_with = "nullable")]
+    ring_log: Option<RingLog>,
+    #[serde(deserialize_with = "nullable")]
+    batch: Option<Batch>,
+    #[serde(deserialize_with = "nullable")]
+    quarantine: Option<Quarantine>,
 });
 object!(Snapshot {
     key: String,
     used: bool
 });
 object!(TestVerdict {
-    name: String, manifest_sha256: String, session: String, profile: String, reference: Reference,
-    status: TestStatus, exit_code: Option<i32>, expected_exit: i32, exit_line_ok: bool, attempt: u32,
-    judged_lines: Vec<JudgedLine>, unmatched_patterns: Vec<String>, duration_ms: u64, evidence: Vec<String>,
+    name: String,
+    manifest_sha256: String,
+    session: String,
+    profile: String,
+    reference: Reference,
+    status: TestStatus,
+    #[serde(deserialize_with = "nullable")]
+    exit_code: Option<i32>,
+    expected_exit: i32,
+    exit_line_ok: bool,
+    attempt: u32,
+    judged_lines: Vec<JudgedLine>,
+    unmatched_patterns: Vec<String>,
+    duration_ms: u64,
+    evidence: Vec<String>,
 });
 names!(TestStatus {
     Pass,
@@ -244,13 +369,24 @@ names!(TestStatus {
     Quarantined,
     NotRun
 });
-object!(Reference { kind: ReferenceKind, capture_key: Option<String>, reused: bool });
+object!(Reference {
+    kind: ReferenceKind,
+    #[serde(deserialize_with = "nullable")]
+    capture_key: Option<String>,
+    reused: bool,
+});
 names!(ReferenceKind {
     Warp,
     BasicRender,
     None
 });
-object!(JudgedLine { pattern: String, line: String, reference_line: Option<String>, ok: bool });
+object!(JudgedLine {
+    pattern: String,
+    line: String,
+    #[serde(deserialize_with = "nullable")]
+    reference_line: Option<String>,
+    ok: bool,
+});
 object!(Collector { name: String, version: String, status: String, outputs: Vec<String> });
 object!(RingLog {
     path: String,
@@ -262,7 +398,17 @@ object!(Attribution {
     test: String,
     r#ref: String
 });
-object!(Quarantine { reason: QuarantineReason, xid: Option<u32>, pid: Option<u32>, mdev: Option<String>, journal: Option<String> });
+object!(Quarantine {
+    reason: QuarantineReason,
+    #[serde(deserialize_with = "nullable")]
+    xid: Option<u32>,
+    #[serde(deserialize_with = "nullable")]
+    pid: Option<u32>,
+    #[serde(deserialize_with = "nullable")]
+    mdev: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    journal: Option<String>,
+});
 names!(QuarantineReason {
     Xid,
     XidUnattributed,
@@ -304,7 +450,16 @@ object!(BasePin {
     expected: Value,
     actual: Value
 });
-object!(ChildBlock { slot: String, action: ChildAction, domain_state_before: String, domain_state_after: String, attempts: u32, host_exit: i32, runner_check: Option<RunnerCheck> });
+object!(ChildBlock {
+    slot: String,
+    action: ChildAction,
+    domain_state_before: String,
+    domain_state_after: String,
+    attempts: u32,
+    host_exit: i32,
+    #[serde(deserialize_with = "nullable")]
+    runner_check: Option<RunnerCheck>,
+});
 names!(ChildAction {
     Reset,
     Start,
@@ -314,7 +469,13 @@ names!(ChildAction {
     Define
 });
 object!(RunnerCheck { cases: Vec<RunnerCase>, hello: BTreeMap<String, Value> });
-object!(RunnerCase { name: String, status: RunnerStatus, detail: Option<String>, duration_ms: u64 });
+object!(RunnerCase {
+    name: String,
+    status: RunnerStatus,
+    #[serde(deserialize_with = "nullable")]
+    detail: Option<String>,
+    duration_ms: u64,
+});
 names!(RunnerStatus { Pass, Fail, Skipped });
 object!(SelfBlock { commit: String, tool_id: String, binaries: Vec<SelfBinary>, config: Vec<SelfConfig>, switched_current: bool });
 object!(SelfBinary {
@@ -345,6 +506,17 @@ fn evidence_path(path: &str) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[derive(Debug)]
+pub struct MissingRunBinding;
+
+impl std::fmt::Display for MissingRunBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("run result is missing binding")
+    }
+}
+
+impl std::error::Error for MissingRunBinding {}
 
 impl Document {
     /// Decode finished results; check on-disk evidence separately with `verify_evidence`.
@@ -415,7 +587,11 @@ impl Document {
             "gate" => {
                 let gate: GateBlock = typed(block)?;
                 for suite in &gate.suites {
-                    evidence_path(&suite.log.path)?;
+                    match (&suite.log, suite.status) {
+                        (None, SuiteStatus::Infra | SuiteStatus::NotRun) => {}
+                        (Some(log), status) if status != SuiteStatus::NotRun => evidence_path(&log.path)?,
+                        _ => return Err(invalid("suite log disagrees with suite status")),
+                    }
                 }
                 if self.status == Status::Pass && gate.suites.iter().any(|suite| suite.status != SuiteStatus::Pass) {
                     return Err(invalid("passing gate contains a non-passing suite"));
@@ -446,7 +622,20 @@ impl Document {
 
     fn validate_run(&self) -> io::Result<()> {
         let run = self.run_block()?;
-        let binding = self.binding_block()?;
+        let external_status = matches!(self.status, Status::Infra | Status::Quarantined);
+        let invalid_binding = if self.binding.is_some() {
+            let binding = self.binding_block()?;
+            !binding.base_recorded
+                || binding.tree != self.inputs.tree
+                || binding
+                    .binaries
+                    .iter()
+                    .any(|binary| !binary.r#match || binary.guest_path.is_none() || binary.sha256.is_none())
+        } else if external_status && run.tests.iter().all(|test| test.status == TestStatus::NotRun) {
+            false
+        } else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, MissingRunBinding));
+        };
         let worst = run
             .tests
             .iter()
@@ -466,9 +655,6 @@ impl Document {
             Status::Invalid,
             Status::Quarantined,
         ][worst];
-        let invalid_binding = !binding.base_recorded
-            || binding.tree != self.inputs.tree
-            || binding.binaries.iter().any(|binary| !binary.r#match);
         let expected = if invalid_binding && status != Status::Quarantined {
             Status::Invalid
         } else {
@@ -572,7 +758,12 @@ fn is_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-object!(BadEvidence { path: String, expected: String, actual: Option<String> });
+object!(BadEvidence {
+    path: String,
+    expected: String,
+    #[serde(deserialize_with = "nullable")]
+    actual: Option<String>,
+});
 
 fn verify_file(job_dir: &Path, path: &str) -> io::Result<(String, u64)> {
     use sha2::{Digest, Sha256};
@@ -593,4 +784,33 @@ fn verify_file(job_dir: &Path, path: &str) -> io::Result<(String, u64)> {
     let mut sha = Sha256::new();
     let bytes = io::copy(&mut std::fs::File::open(resolved)?, &mut sha)?;
     Ok((format!("{:x}", sha.finalize()), bytes))
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    object!(FutureObject { count: u64 });
+    object!(AdditiveFields {
+        #[serde(default)]
+        future_count: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        future_object: Option<FutureObject>,
+    });
+
+    #[test]
+    fn absent_additive_fields_use_scalar_default_and_leave_object_absent() {
+        let fields: AdditiveFields = typed(&serde_json::json!({"unknown": true})).unwrap();
+        assert_eq!(fields.future_count, 0);
+        assert!(fields.future_object.is_none());
+        assert_eq!(
+            serde_json::to_value(fields).unwrap(),
+            serde_json::json!({"future_count": 0})
+        );
+        let fields: AdditiveFields =
+            typed(&serde_json::json!({"future_object": {"count": 1, "unknown": true}})).unwrap();
+        assert_eq!(fields.future_object.unwrap().count, 1);
+        assert!(typed::<AdditiveFields>(&serde_json::json!({"future_count": null})).is_err());
+        assert!(typed::<AdditiveFields>(&serde_json::json!({"future_object": {}})).is_err());
+    }
 }

@@ -22,6 +22,7 @@ pub struct WineStopDetail {
     pub digest: String,
     pub processes: Vec<WineProcess>,
     pub message: String,
+    #[serde(default)]
     pub retries: u64,
 }
 

@@ -5,10 +5,11 @@ use rounds_core::state::State;
 use rounds_core::versions;
 use rounds_core::work::{self, Error};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds result show <job>\nrounds result diff <job-a> <job-b>\nrounds result post <job> [--card <card>]\nrounds result verify <job>\nrounds gen list | <name> [--check] [--path <work-clone>]\nrounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\nrounds serve";
+pub const USAGE: &str = "See rounds --help";
 
 #[derive(Serialize)]
 pub(super) struct ErrorDocument<'a> {
@@ -16,7 +17,7 @@ pub(super) struct ErrorDocument<'a> {
     exit_code: u8,
     name: &'static str,
     reason: &'a str,
-    usage: Option<&'static str>,
+    usage: Option<&'a str>,
     job_id: Option<&'static str>,
     detail: Option<&'a work::ErrorDetail>,
 }
@@ -93,7 +94,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             rust_toolchain: None,
         }) {
             Ok(()) => 0,
-            Err(error) => report(json, &error, usage),
+            Err(error) => report(json, &error, &usage),
         };
     }
     let result = (|| {
@@ -173,19 +174,27 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             print!("{output}");
             code
         }
-        Err(error) => report(json, &error, usage),
+        Err(error) => report(json, &error, &usage),
     }
 }
 
-pub(super) fn command_usage(command: Option<&str>) -> &'static str {
+pub(super) fn command_usage(command: Option<&str>) -> Cow<'static, str> {
     if command == Some("result") {
-        super::result::USAGE
-    } else {
-        USAGE
+        return super::result::USAGE.into();
+    }
+    let lines: Vec<_> = crate::COMMAND_HELP
+        .iter()
+        .copied()
+        .filter(|line| line.split_ascii_whitespace().nth(1) == command)
+        .collect();
+    match lines.as_slice() {
+        [] => USAGE.into(),
+        [line] => (*line).into(),
+        _ => lines.join("\n").into(),
     }
 }
 
-pub(super) fn error_document<'a>(error: &'a Error, usage: &'static str) -> ErrorDocument<'a> {
+pub(super) fn error_document<'a>(error: &'a Error, usage: &'a str) -> ErrorDocument<'a> {
     let name = match error.code {
         2 => "refused",
         3 => "invalid",
@@ -205,7 +214,7 @@ pub(super) fn error_document<'a>(error: &'a Error, usage: &'static str) -> Error
     }
 }
 
-pub(super) fn human_error(error: &Error, usage: &'static str) -> String {
+pub(super) fn human_error(error: &Error, usage: &str) -> String {
     if error.code == 64 {
         format!("usage: {usage}\n")
     } else {
@@ -215,7 +224,7 @@ pub(super) fn human_error(error: &Error, usage: &'static str) -> String {
     }
 }
 
-fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
+fn report(json: bool, error: &Error, usage: &str) -> u8 {
     if json {
         match emit(&error_document(error, usage)) {
             Ok(()) => error.code,
@@ -304,6 +313,13 @@ pub(super) fn installed_root(executable: &Path) -> Option<&Path> {
         .flatten()
 }
 
+pub(super) fn same_root(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let a = a.metadata()?;
+    let b = b.metadata()?;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     let here = std::env::current_exe()?.canonicalize()?;
     let installed = installed_root(&here);
@@ -314,7 +330,7 @@ fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
         .ok_or_else(|| error(2, "workspace root is required"))?;
     let root = requested.canonicalize()?;
     if let Some(installed) = installed
-        && root != installed
+        && !same_root(&root, installed)?
     {
         let rehearsals = installed.join("tmp/rehearsal");
         if !root.starts_with(&rehearsals) || root == rehearsals {

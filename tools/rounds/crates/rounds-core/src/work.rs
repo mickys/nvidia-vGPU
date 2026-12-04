@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const GIT_WAIT: Duration = Duration::from_secs(300);
-const MIRROR: &str = "mirror/vgpu-drivers.git";
+pub const MIRROR: &str = "mirror/vgpu-drivers.git";
 
 #[derive(Debug)]
 pub struct Error {
@@ -26,6 +26,10 @@ pub struct Error {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ErrorDetail {
+    InvalidResult {
+        path: PathBuf,
+        problem: String,
+    },
     External {
         step: String,
         timeout_s: Option<u64>,

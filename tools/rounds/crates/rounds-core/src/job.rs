@@ -797,7 +797,7 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ShownResult {
-    Complete(Box<Document>),
+    Complete,
     Pending {
         schema: &'static str,
         job_id: String,
@@ -810,34 +810,41 @@ pub enum ShownResult {
 pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::Error> {
     let paths = JobPaths::new(state, id)?;
     let path = paths.run.join("result.json");
-    if let Some(result) = read_json(&path)? {
-        return Ok(ShownResult::Complete(result));
-    }
     let refuse = |reason| crate::work::Error {
         code: 2,
         reason,
         detail: None,
     };
-    let event = state
-        .ledger_snapshot()?
-        .into_iter()
+    let events = state.ledger_snapshot()?;
+    if events
+        .iter()
         .rev()
-        .find(|event| event.kind == "job" && event.id == id);
-    if event.as_ref().is_some_and(|event| {
-        event.op == Op::Failed
-            && event.keep == Some(true)
-            && event.detail.as_ref().is_some_and(|detail| detail.reason == "wine-stop")
-    }) {
-        if let Some(result) = read_json(&path)? {
-            return Ok(ShownResult::Complete(result));
+        .find(|event| event.kind == "run" && event.id == id)
+        .is_some_and(|event| event.op == Op::Removed)
+    {
+        return Err(refuse("removed by gc; see the card comment".into()));
+    }
+    if path.try_exists()? {
+        return Ok(ShownResult::Complete);
+    }
+    let event = events.iter().rev().find(|event| event.kind == "job" && event.id == id);
+    if event.is_some_and(|event| event.op == Op::Failed && event.keep == Some(true)) {
+        match state.lock_existing_path(&paths.job.join("job.lock")) {
+            Ok(_lock) => {
+                if path.try_exists()? {
+                    return Ok(ShownResult::Complete);
+                }
+                return Err(refuse(format!(
+                    "{id} is kept after a failed Wine stop (rounds recover --retry)"
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
-        return Err(refuse(format!(
-            "{id} is kept after a failed Wine stop (rounds recover --retry)"
-        )));
     }
     let record = read_json::<JobRecord>(&paths.job.join("job.json"))?;
-    if let Some(result) = read_json(&path)? {
-        return Ok(ShownResult::Complete(result));
+    if path.try_exists()? {
+        return Ok(ShownResult::Complete);
     }
     let pending = if let Some(record) = record {
         if record.state == "admitted" {
@@ -849,8 +856,8 @@ pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::
         "queued"
     } else if event.is_some_and(|event| matches!(event.op, Op::Intent | Op::Created)) {
         "admitted"
-    } else if let Some(result) = read_json(&path)? {
-        return Ok(ShownResult::Complete(result));
+    } else if path.try_exists()? {
+        return Ok(ShownResult::Complete);
     } else {
         return Err(refuse(format!("unknown job {id}")));
     };

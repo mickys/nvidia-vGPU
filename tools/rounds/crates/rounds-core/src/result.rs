@@ -25,10 +25,20 @@ impl Status {
     }
 }
 
+/// Deserialize a required field whose value may be JSON null.
+pub fn nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Caller {
     pub role: Role,
     pub agent: String,
+    #[serde(deserialize_with = "nullable")]
     pub card: Option<u32>,
 }
 
@@ -54,8 +64,11 @@ pub struct Tool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Inputs {
     pub tree: String,
+    #[serde(deserialize_with = "nullable")]
     pub commit: Option<String>,
+    #[serde(deserialize_with = "nullable")]
     pub base_tree: Option<String>,
+    #[serde(deserialize_with = "nullable")]
     pub profile: Option<String>,
     pub toolchain: String,
 }
@@ -69,14 +82,19 @@ pub struct Bounds {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Admission {
     pub checked_utc: String,
+    #[serde(deserialize_with = "nullable")]
     pub cpu_percent: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
     pub mem_percent: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
     pub mem_available_gib: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
     pub free_gib: Option<f64>,
     pub job_dir_gib_max: f64,
     pub waited_ms: u64,
     pub planned: Bounds,
     pub recent_admitted: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
     pub edi: Option<Value>,
 }
 
@@ -100,6 +118,7 @@ pub struct InfraEvent {
     pub at_utc: String,
     pub step: String,
     pub detail: serde_json::Value,
+    #[serde(deserialize_with = "nullable")]
     pub evidence: Option<String>,
 }
 
@@ -130,6 +149,7 @@ pub struct Document {
     pub timings: Timings,
     pub infra_events: Vec<InfraEvent>,
     pub evidence: Vec<Evidence>,
+    #[serde(deserialize_with = "nullable")]
     pub binding: Option<Value>,
     #[serde(flatten)]
     pub block: std::collections::BTreeMap<String, Value>,

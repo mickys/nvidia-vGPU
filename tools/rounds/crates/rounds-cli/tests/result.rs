@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -90,6 +90,33 @@ fn verify_run_with_job_level_status_and_passed_tests() {
 }
 
 #[test]
+fn recovered_and_timed_out_results_with_string_detail_show_verify_and_diff() {
+    let workspace = Workspace::new();
+    let mut result: Value =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
+    let mut ids = Vec::new();
+    for (id, kind, detail) in [
+        (GATE, "tool-recovered", "before-start"),
+        ("gate-20261203T233000Z-00000002", "timeout", "gate deadline exceeded"),
+    ] {
+        result["job_id"] = json!(id);
+        result["status"] = json!("infra");
+        result["exit_code"] = json!(4);
+        result["infra_events"] = json!([{
+            "kind": kind, "detail": detail, "at_utc": "2026-12-03T23:30:00Z",
+            "step": "gate", "evidence": null
+        }]);
+        workspace.install(id, &serde_json::to_vec(&result).unwrap());
+        assert_eq!(workspace.result(&["show", id], 0)["infra_events"][0]["detail"], detail);
+        assert_eq!(workspace.result(&["verify", id], 0)["bad"], json!([]));
+        ids.push(id);
+    }
+    let diff = workspace.result(&["diff", ids[0], ids[1]], 0);
+    assert_eq!(diff["a"]["job_id"], ids[0]);
+    assert_eq!(diff["b"]["job_id"], ids[1]);
+}
+
+#[test]
 fn verify_refuses_passing_run_with_failed_test() {
     let workspace = Workspace::new();
     let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
@@ -121,6 +148,7 @@ fn cli_show_pending_diff_and_verify() {
     fail["exit_code"] = serde_json::json!(1);
     fail["gate"]["suites"][0]["status"] = serde_json::json!("fail");
     workspace.install(other, &serde_json::to_vec(&fail).unwrap());
+    assert_eq!(workspace.result(&["show", other], 0)["exit_code"], 1);
     let diff = workspace.result(&["diff", GATE, other], 0);
     assert_eq!(diff["schema"], "rounds.result-diff/1");
     assert_eq!(diff["tests"][0]["a"], "pass");
@@ -139,12 +167,11 @@ fn cli_show_pending_diff_and_verify() {
     }
     let unknown = "run-20261203T233000Z-00000003";
     workspace.result(&["verify", unknown], 2);
-    for (a, b, reason) in [
-        (GATE, QUEUED, format!("job {QUEUED} is queued")),
-        (unknown, GATE, format!("unknown job {unknown}")),
-    ] {
-        assert_eq!(workspace.result(&["diff", a, b], 2)["reason"], reason);
-    }
+    assert_eq!(workspace.result(&["diff", GATE, QUEUED], 7)["state"], "queued");
+    assert_eq!(
+        workspace.result(&["diff", unknown, GATE], 2)["reason"],
+        format!("unknown job {unknown}")
+    );
     assert_eq!(workspace.result(&["verify", GATE], 0)["bad"], serde_json::json!([]));
     let uncatalogued = evidence.with_file_name("orphan.log");
     fs::write(&uncatalogued, b"orphan").unwrap();
@@ -186,9 +213,9 @@ fn post_checks_role_and_uses_only_installed_thread_board_config() {
     let config = tool.join("config/rounds.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     let binary = tool.join("rounds");
-    fs::copy(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
+    fs::hard_link(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
     let site = concat!(
-        "[board]\nt3kb = '/usr/bin/false'\nboard = 'thread'\n",
+        "[board]\nt3kb = '/usr/bin/false'\nboard = 'thread'\nboard_id = '2be1385d-e88c-4b31-a894-b20561201f3b'\n",
         "thread_id = 'fake-thread'\ncwd = '/'\nagent = 'fake'\n"
     );
     fs::write(&config, site).unwrap();
@@ -199,6 +226,35 @@ fn post_checks_role_and_uses_only_installed_thread_board_config() {
             .unwrap()
             .contains("role reviewer may not call result post")
     );
+    fs::write(
+        &config,
+        site.replace("2be1385d-e88c-4b31-a894-b20561201f3b", "not-a-uuid"),
+    )
+    .unwrap();
+    let invalid_uuid = workspace.run(&binary, "coordinator", &["post", GATE], 2);
+    assert!(invalid_uuid["reason"].as_str().unwrap().contains("board UUID"));
+    fs::write(&config, site).unwrap();
+
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    let id = run["job_id"].as_str().unwrap().to_owned();
+    run["binding"] = Value::Null;
+    run["run"]["tests"][0]["status"] = json!("not-run");
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    assert_eq!(
+        workspace.run(&binary, "coordinator", &["post", &id], 2)["reason"],
+        "run result is missing binding"
+    );
+    run["status"] = json!("infra");
+    run["exit_code"] = json!(4);
+    run["evidence"][0]["path"] = json!("../bad");
+    fs::write(
+        workspace.0.join("tmp/runs").join(&id).join("result.json"),
+        serde_json::to_vec(&run).unwrap(),
+    )
+    .unwrap();
+    let invalid = workspace.run(&binary, "coordinator", &["post", &id], 3);
+    assert_eq!(invalid["reason"], "invalid evidence path \"../bad\"");
+
     let failed = workspace.run(&binary, "coordinator", &["post", GATE], 4);
     assert_eq!(failed["detail"]["step"], "post-comment");
 
@@ -216,8 +272,18 @@ fn post_checks_role_and_uses_only_installed_thread_board_config() {
     fs::create_dir_all(rehearsal.join("src/.git")).unwrap();
     fs::create_dir_all(rehearsal.join("tmp")).unwrap();
     let rehearsal = Workspace(rehearsal);
-    let refusal = rehearsal.run(&binary, "coordinator", &["post", GATE], 2);
-    assert!(refusal["reason"].as_str().unwrap().contains("disabled in rehearsal"));
+    let alias = workspace.0.join("alternate");
+    std::os::unix::fs::symlink(&rehearsal.0, &alias).unwrap();
+    let alias = std::mem::ManuallyDrop::new(Workspace(alias));
+    let refusal = alias.run(&binary, "coordinator", &["post", GATE], 2);
+    assert_eq!(refusal["reason"], "rehearsal root: result post is off");
+    fs::remove_file(&alias.0).unwrap();
+    std::os::unix::fs::symlink(&workspace.0, &alias.0).unwrap();
+    fs::write(&config, site).unwrap();
+    assert_eq!(
+        alias.run(&binary, "coordinator", &["post", GATE], 4)["detail"]["step"],
+        "post-comment"
+    );
     let dev = workspace.run(env!("CARGO_BIN_EXE_rounds").as_ref(), "coordinator", &["post", GATE], 2);
     assert!(dev["reason"].as_str().unwrap().contains("requires an installed binary"));
 }
@@ -237,9 +303,302 @@ fn show_reports_null_ancestry_when_git_cannot_spawn() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("warning: ancestry unavailable:"));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         result["binding"].get("tree_is_ancestor_of_candidate"),
         Some(&Value::Null)
+    );
+}
+
+#[test]
+fn diff_refuses_admitted_and_running_jobs_with_the_pending_document() {
+    use rounds_core::result::Document;
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    let fixture = include_bytes!("../../../tests/fixtures/results/gate.json");
+    workspace.install(GATE, fixture);
+    let doc = Document::decode(fixture).unwrap();
+    let directory = workspace.0.join("tmp/jobs").join(QUEUED);
+    fs::create_dir_all(&directory).unwrap();
+    for state in ["admitted", "running"] {
+        let mut spec = serde_json::to_value(&doc).unwrap();
+        spec["job_id"] = json!(QUEUED);
+        spec["kind"] = json!("run");
+        fs::write(
+            directory.join("job.json"),
+            json!({"state": state, "spec": spec, "resources": []}).to_string(),
+        )
+        .unwrap();
+        for args in [["diff", QUEUED, GATE], ["diff", GATE, QUEUED]] {
+            let pending = workspace.result(&args, 7);
+            assert_eq!(pending["schema"], "rounds.pending/1");
+            assert_eq!(pending["job_id"], QUEUED);
+            assert_eq!(pending["state"], state);
+        }
+    }
+}
+
+#[test]
+fn kept_without_result_is_refused_by_all_commands() {
+    use rounds_core::state::{Event, State};
+
+    let workspace = Workspace::new();
+    let fixture = include_bytes!("../../../tests/fixtures/results/gate.json");
+    workspace.install(GATE, fixture);
+    let state = State::open(&workspace.0).unwrap();
+    let job = state.path(format!("jobs/{QUEUED}")).unwrap();
+    fs::create_dir_all(&job).unwrap();
+    drop(
+        state
+            .lock_path(&job.join("job.lock"), std::time::Duration::ZERO)
+            .unwrap(),
+    );
+    let mut event = Event::path("job", QUEUED, &job);
+    event.keep = Some(true);
+    event.detail = Some(rounds_core::job::WineStopDetail {
+        reason: "wine-stop".into(),
+        cause: "timeout".into(),
+        digest: String::new(),
+        processes: Vec::new(),
+        message: "fixture Wine stop failed".into(),
+        retries: 0,
+    });
+    fs::write(state.path(format!("state/queue/{QUEUED}.json")).unwrap(), "{}").unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut event, rounds_core::state::Op::Failed)
+        .unwrap();
+
+    let tool = workspace.0.join("tmp/tool/fixture");
+    fs::create_dir_all(&tool).unwrap();
+    let binary = tool.join("rounds");
+    fs::hard_link(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
+    {
+        let _held = state
+            .lock_path(&job.join("job.lock"), std::time::Duration::ZERO)
+            .unwrap();
+        let pending = workspace.run(&binary, "coordinator", &["show", QUEUED], 7);
+        assert_eq!(pending["schema"], "rounds.pending/1");
+        assert_eq!(pending["job_id"], QUEUED);
+    }
+    let reason = format!("{QUEUED} is kept after a failed Wine stop (rounds recover --retry)");
+    for args in [
+        vec!["show", QUEUED],
+        vec!["verify", QUEUED],
+        vec!["diff", GATE, QUEUED],
+        vec!["post", QUEUED],
+    ] {
+        assert_eq!(workspace.run(&binary, "coordinator", &args, 2)["reason"], reason);
+    }
+    let removed = "run-20261203T233000Z-00000003";
+    let mut event = Event::path("run", removed, &state.tmp().join("runs").join(removed));
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut event, rounds_core::state::Op::Removed)
+        .unwrap();
+    for args in [
+        vec!["show", removed],
+        vec!["verify", removed],
+        vec!["diff", GATE, removed],
+        vec!["post", removed],
+    ] {
+        assert_eq!(
+            workspace.run(&binary, "coordinator", &args, 2)["reason"],
+            "removed by gc; see the card comment"
+        );
+    }
+}
+
+#[test]
+fn show_uses_mirror_main_and_explicit_candidate() {
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    let git = |dir: &str, args: &[&str]| {
+        let output = Command::new("/usr/bin/git")
+            .current_dir(workspace.0.join(dir))
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "init.templateDir=",
+                "-c",
+                "user.name=Result Test",
+                "-c",
+                "user.email=result@example.test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git("src", &["init", "-b", "main"]);
+    git("src", &["commit", "--allow-empty", "-m", "root"]);
+    let root = git("src", &["rev-parse", "HEAD"]);
+    git("src", &["commit", "--allow-empty", "-m", "candidate"]);
+    let candidate = git("src", &["rev-parse", "HEAD"]);
+    fs::create_dir_all(workspace.0.join("tmp/mirror")).unwrap();
+    git("tmp/mirror", &["clone", "--bare", "../../src", "vgpu-drivers.git"]);
+    git("tmp/mirror/vgpu-drivers.git", &["update-ref", "refs/heads/main", &root]);
+
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    run["inputs"]["commit"] = json!(candidate);
+    let id = run["job_id"].as_str().unwrap();
+    workspace.install(id, &serde_json::to_vec(&run).unwrap());
+    let ancestry = |args: &[&str]| workspace.result(args, 0)["binding"]["tree_is_ancestor_of_candidate"].clone();
+    assert_eq!(ancestry(&["show", id]), false);
+    assert_eq!(ancestry(&["show", id, "--candidate", &candidate]), true);
+    let queue_ref = "refs/queue/476/1";
+    git("tmp/mirror/vgpu-drivers.git", &["update-ref", queue_ref, &candidate]);
+    assert_eq!(ancestry(&["show", id, "--candidate", queue_ref]), true);
+    let mirror = "tmp/mirror/vgpu-drivers.git";
+    let wip = || git(mirror, &["for-each-ref", "refs/wip/"]);
+    let refs_before = wip();
+    for invalid in [".", "src/work", "HEAD"] {
+        workspace.result(&["show", id, "--candidate", invalid], 64);
+        workspace.result(&["diff", id, id, "--candidate", invalid], 64);
+    }
+    assert_eq!(wip(), refs_before);
+    let tree = git(mirror, &["rev-parse", &format!("{candidate}^{{tree}}")]);
+    git(mirror, &["tag", "-a", "candidate-tag", "-m", "candidate", &candidate]);
+    let tag = git(mirror, &["rev-parse", "refs/tags/candidate-tag"]);
+    let assert_warning = |args: &[&str], warning: &str| {
+        let output = workspace
+            .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(warning), "{output:?}");
+        let show: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(show["binding"].get("tree_is_ancestor_of_candidate"), Some(&Value::Null));
+    };
+    for non_commit in [&tree, &tag, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        assert_warning(
+            &["show", id, "--candidate", non_commit],
+            "warning: ancestry unavailable:",
+        );
+    }
+    let id = id.to_owned();
+    run["inputs"]["commit"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    assert_warning(&["show", &id], "warning: ancestry unavailable:");
+    run["inputs"]["commit"] = Value::Null;
+    workspace.install(&id, &serde_json::to_vec(&run).unwrap());
+    assert_warning(&["show", &id], "warning: ancestry unavailable: result has no commit");
+}
+
+#[test]
+fn result_reader_accepts_additions_and_refuses_invalid_baseline_fields() {
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    let mut gate: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
+    gate["additive"] = json!(true);
+    gate["gate"]["suites"][0]["future_object"] = json!({"present": true});
+    workspace.install(GATE, &serde_json::to_vec(&gate).unwrap());
+    workspace.result(&["show", GATE], 0);
+    for (pointer, key, value) in [
+        ("", "summary", None),
+        ("/admission", "cpu_percent", None),
+        ("/gate/suites/0", "skip_reason", None),
+        ("/gate/suites/0", "duration_ms", Some(json!("one"))),
+        ("/gate/suites/0", "status", Some(json!("other"))),
+        ("", "schema", Some(json!("rounds.result/2"))),
+    ] {
+        let mut invalid = gate.clone();
+        let target = invalid.pointer_mut(pointer).unwrap().as_object_mut().unwrap();
+        if let Some(value) = value {
+            target.insert(key.into(), value);
+        } else {
+            target.remove(key).unwrap();
+        }
+        workspace.install(GATE, &serde_json::to_vec(&invalid).unwrap());
+        let shown = workspace.result(&["show", GATE], 3);
+        assert_eq!(shown["name"], "invalid");
+        assert!(shown["detail"]["path"].as_str().unwrap().ends_with("/result.json"));
+        let verify = workspace.result(&["verify", GATE], 3);
+        assert_eq!(verify["bad"][0]["path"], "result.json");
+    }
+    workspace.install(GATE, &serde_json::to_vec(&gate).unwrap());
+    let bad_right = "gate-20261203T233000Z-00000004";
+    gate["job_id"] = json!(bad_right);
+    gate["gate"]["suites"][0]["status"] = json!("fail");
+    workspace.install(bad_right, &serde_json::to_vec(&gate).unwrap());
+    assert_eq!(workspace.result(&["diff", GATE, bad_right], 3)["name"], "invalid");
+}
+
+#[test]
+fn show_checks_run_verdicts_and_accepts_external_statuses() {
+    use serde_json::json;
+
+    let workspace = Workspace::new();
+    let pass: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    let id = pass["job_id"].as_str().unwrap();
+    for (event, mismatch) in [("cancelled", false), ("tool-recovered", false), ("cancelled", true)] {
+        let mut run = pass.clone();
+        run["status"] = json!("infra");
+        run["exit_code"] = json!(4);
+        run["infra_events"][0]["kind"] = json!(event);
+        run["binding"]["binaries"][0]["match"] = json!(!mismatch);
+        workspace.install(id, &serde_json::to_vec(&run).unwrap());
+        assert_eq!(workspace.result(&["show", id], 0)["run"]["tests"][0]["status"], "pass");
+
+        run["binding"] = Value::Null;
+        workspace.install(id, &serde_json::to_vec(&run).unwrap());
+        workspace.result(&["show", id], 3);
+    }
+    let mut no_binding = pass.clone();
+    no_binding["binding"] = Value::Null;
+    no_binding["run"]["tests"][0]["status"] = json!("not-run");
+    no_binding["run"]["tests"][0]["exit_code"] = Value::Null;
+    workspace.install(id, &serde_json::to_vec(&no_binding).unwrap());
+    workspace.result(&["show", id], 3);
+    no_binding["status"] = json!("quarantined");
+    no_binding["exit_code"] = json!(5);
+    workspace.install(id, &serde_json::to_vec(&no_binding).unwrap());
+    assert_eq!(workspace.result(&["show", id], 0)["binding"], Value::Null);
+
+    let mut fail = pass.clone();
+    fail["run"]["tests"][0]["status"] = json!("fail");
+    workspace.install(id, &serde_json::to_vec(&fail).unwrap());
+    workspace.result(&["show", id], 3);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn help_lists_commands_in_design_order() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "Usage: rounds [--help | --version]\n",
+            "rounds work start <card> [--ref <queue-ref>]\n",
+            "rounds work status [<path>]\n",
+            "rounds work list\n",
+            "rounds work drop <path> [--discard]\n",
+            "rounds build --which <version>\n",
+            "rounds toolchain <import|verify|list>\n",
+            "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\n",
+            "rounds result show <job> [--candidate <commit>]\n",
+            "rounds result diff <job-a> <job-b> [--candidate <commit>]\n",
+            "rounds result post <job> [--card <card>]\n",
+            "rounds result verify <job>\n",
+            "rounds --version\n",
+            "rounds status\n",
+            "rounds serve\n",
+            "rounds recover --retry <job-id>\n",
+            "rounds host <status|custody check|child status <slot>>\n",
+            "rounds gen list | <name> [--check] [--path <work-clone>]\n",
+        )
     );
 }

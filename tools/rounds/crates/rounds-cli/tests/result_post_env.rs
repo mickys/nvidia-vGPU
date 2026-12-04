@@ -1,17 +1,67 @@
 #[cfg(unix)]
 fn main() {
     use serde_json::json;
-    use std::{env, fs, io, path::PathBuf, process::Command};
+    use std::{env, fs, io::Write as _, path::PathBuf, process::Command};
+    const BOARD_ID: &str = "2be1385d-e88c-4b31-a894-b20561201f3b";
 
     // The installed CLI invokes this same executable as its fake board client.
-    if matches!(env::args().nth(1).as_deref(), Some("kb_comment" | "kb_attach")) {
-        io::copy(&mut io::stdin().lock(), &mut io::sink()).unwrap();
+    let mut argv = env::args().skip(1);
+    if let Some(tool) = argv.next().filter(|tool| tool.starts_with("kb_")) {
+        assert_eq!(env::var("T3_KB_THREAD").as_deref(), Ok("fake-thread"));
+        let args: Vec<_> = argv.collect();
+        assert_eq!(&args[..3], ["card=476", "thread_id=fake-thread", "cwd=/"]);
         let home = PathBuf::from(env::var_os("HOME").unwrap());
+        match tool.as_str() {
+            "kb_get_card" => assert_eq!(args.len(), 3),
+            "kb_comment" | "kb_attach" => {
+                assert_eq!(args[3], "agent=fake");
+                let (name, payload) = if tool == "kb_comment" {
+                    assert_eq!(args.len(), 5);
+                    ("comment", args[4].strip_prefix("body=@").unwrap())
+                } else {
+                    assert_eq!(args.len(), 7);
+                    assert_eq!(
+                        &args[4..6],
+                        ["kind=text", "name=result-run-20261203T233000Z-00000001.json"]
+                    );
+                    ("attachment", args[6].strip_prefix("content=@").unwrap())
+                };
+                assert!(PathBuf::from(payload).is_absolute());
+                fs::write(home.join(name), fs::read(payload).unwrap()).unwrap();
+            }
+            _ => panic!("unknown fake board tool: {tool}"),
+        }
         let vars = env::vars().collect::<std::collections::BTreeMap<_, _>>();
         fs::write(home.join("env.json"), serde_json::to_vec(&vars).unwrap()).unwrap();
-        println!("{{}}");
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(home.join("calls"))
+                .unwrap(),
+            "{tool}"
+        )
+        .unwrap();
+        let reply = if tool == "kb_get_card" {
+            let (kind, id) = if home.join("wrong-board").exists() {
+                ("thread", "00000000-0000-0000-0000-000000000000")
+            } else {
+                ("thread", BOARD_ID)
+            };
+            json!({"board":{"kind":kind,"id":id},"comments":[],"assets":[]})
+        } else {
+            json!({})
+        };
+        println!("{reply}");
         return;
     }
+    let unknown = Command::new(env::current_exe().unwrap())
+        .env("T3_KB_THREAD", "fake-thread")
+        .args(["kb_unknown", "card=476", "thread_id=fake-thread", "cwd=/"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown fake board tool: kb_unknown"));
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
@@ -27,29 +77,35 @@ fn main() {
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
     fs::create_dir_all(root.join("src/.git")).unwrap();
-    let id = "gate-20261203T233000Z-00000001";
+    let id = "run-20261203T233000Z-00000001";
     let run = root.join("tmp/runs").join(id);
     fs::create_dir_all(&run).unwrap();
-    fs::write(
-        run.join("result.json"),
-        include_bytes!("../../../tests/fixtures/results/gate.json"),
-    )
-    .unwrap();
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    doc["status"] = json!("infra");
+    doc["exit_code"] = json!(4);
+    doc["binding"] = serde_json::Value::Null;
+    doc["infra_events"][0]["kind"] = json!("tool-recovered");
+    doc["run"]["tests"][0]["status"] = json!("not-run");
+    doc["run"]["tests"][0]["exit_code"] = serde_json::Value::Null;
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    fs::write(run.join("result.json"), &bytes).unwrap();
 
     let tool = root.join("tmp/tool/fixture");
     fs::create_dir_all(tool.join("config")).unwrap();
     let binary = tool.join("rounds");
-    fs::copy(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
+    fs::hard_link(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
     fs::write(
         tool.join("config/rounds.toml"),
         format!(
-            "[board]\nt3kb = {:?}\nboard = 'thread'\nthread_id = 'fake-thread'\ncwd = '/'\nagent = 'fake'\n",
+            "[board]\nt3kb = {:?}\nboard = 'thread'\nboard_id = '{BOARD_ID}'\nthread_id = 'fake-thread'\ncwd = '/'\nagent = 'fake'\n",
             env::current_exe().unwrap().to_str().unwrap()
         ),
     )
     .unwrap();
 
-    let output = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .env_clear()
         .arg("--root")
         .arg(root)
@@ -59,10 +115,27 @@ fn main() {
         .env("ROUNDS_AGENT", "PT-34 test")
         .env("T3_KB_URL", "unused-test-sentinel")
         .env("CLAUDE_CODE_SESSION_ID", "fake-session")
-        .env("CODEX_THREAD_ID", "fake-codex-thread")
-        .output()
-        .unwrap();
+        .env("CODEX_THREAD_ID", "fake-codex-thread");
+    fs::write(home.join("wrong-board"), []).unwrap();
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        error["reason"],
+        "wrong board thread 00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(fs::read_to_string(home.join("calls")).unwrap(), "kb_get_card\n");
+    fs::remove_file(home.join("wrong-board")).unwrap();
+    let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(home.join("calls")).unwrap(),
+        "kb_get_card\nkb_get_card\nkb_comment\nkb_attach\n"
+    );
+    assert_eq!(fs::read(home.join("attachment")).unwrap(), bytes);
+    let comment = fs::read_to_string(home.join("comment")).unwrap();
+    assert!(comment.starts_with(&format!("rounds run {id}: INFRA\n")));
+    assert!(comment.contains("infra: 1 events (tool-recovered)"));
     let vars: serde_json::Value = serde_json::from_slice(&fs::read(home.join("env.json")).unwrap()).unwrap();
     assert_eq!(
         vars,

@@ -258,10 +258,10 @@ mod tests {
                 "schema":"rounds.result/1", "kind":"run", "job_id":case, "created_utc":"",
                 "tool":{"tool_id":"","commit":"","binary_sha256":"","rust_toolchain":""},
                 "caller":{"role":"worker","agent":"","card":473}, "request":{},
-                "inputs":{"tree":"","toolchain":""},
+                "inputs":{"tree":"","commit":null,"base_tree":null,"profile":null,"toolchain":""},
                 "admission":{"checked_utc":"","cpu_percent":0,"mem_percent":0,
                     "mem_available_gib":0,"free_gib":0,"job_dir_gib_max":0,
-                    "waited_ms":0,"planned":{"cpus":0,"mem_gib":0},"recent_admitted":[]}
+                    "waited_ms":0,"planned":{"cpus":0,"mem_gib":0},"recent_admitted":[],"edi":null}
             }))
             .unwrap();
             let admission = pending.admission.clone().unwrap();

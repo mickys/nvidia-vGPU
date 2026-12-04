@@ -79,10 +79,14 @@
       }
     },
     "compare": null,
+    "compare_unmatched": null,
     "repro": {
       "checked": true,
       "differences": [],
-      "identical": true
+      "identical": true,
+      "outcome": "identical",
+      "reason": null,
+      "reason_detail": null
     }
   }
 }

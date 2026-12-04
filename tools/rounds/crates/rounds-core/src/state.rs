@@ -378,6 +378,12 @@ pub struct Event {
     pub card: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub boundary: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Event {
@@ -399,6 +405,7 @@ impl Event {
             bytes: None,
             card: None,
             owner: None,
+            boundary: 0,
         }
     }
 }
@@ -482,4 +489,21 @@ impl Ledger<'_> {
         self.events.push(event.clone());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ledger_reader_defaults_absent_boundary_and_retries() {
+    let line = serde_json::json!({
+        "seq": 1, "ts": "now", "op": "card-done", "kind": "card", "id": "476", "added": {}
+    });
+    let event: Event = serde_json::from_value(line).unwrap();
+    assert_eq!(event.boundary, 0);
+    assert!(event.detail.is_none());
+    let line = serde_json::json!({
+        "seq": 2, "ts": "now", "op": "failed", "kind": "job", "id": "fixture", "keep": true,
+        "detail": {"reason": "wine-stop", "cause": "timeout", "digest": "fixture", "processes": [], "message": "fixture"}
+    });
+    let event: Event = serde_json::from_value(line).unwrap();
+    assert_eq!(event.detail.unwrap().retries, 0);
 }

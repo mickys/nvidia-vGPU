@@ -5,6 +5,28 @@ const VERSION: &str = concat!("rounds ", env!("CARGO_PKG_VERSION"), " (dev)");
 const USAGE: &str = "Usage: rounds [--help | --version]";
 
 #[cfg(unix)]
+const COMMAND_HELP: &[&str] = &[
+    "rounds work start <card> [--ref <queue-ref>]",
+    "rounds work status [<path>]",
+    "rounds work list",
+    "rounds work drop <path> [--discard]",
+    "rounds build --which <version>",
+    #[cfg(target_os = "linux")]
+    "rounds toolchain <import|verify|list>",
+    "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
+    "rounds result show <job> [--candidate <commit>]",
+    "rounds result diff <job-a> <job-b> [--candidate <commit>]",
+    "rounds result post <job> [--card <card>]",
+    "rounds result verify <job>",
+    "rounds --version",
+    "rounds status",
+    "rounds serve",
+    "rounds recover --retry <job-id>",
+    "rounds host <status|custody check|child status <slot>>",
+    "rounds gen list | <name> [--check] [--path <work-clone>]",
+];
+
+#[cfg(unix)]
 mod r#gen;
 #[cfg(unix)]
 mod host;
@@ -64,9 +86,9 @@ fn main() -> ExitCode {
         [arg] if arg == OsStr::new("--help") => {
             println!("{USAGE}");
             #[cfg(unix)]
-            println!("{}", local::USAGE);
-            #[cfg(unix)]
-            println!("{}", result::USAGE);
+            for line in COMMAND_HELP {
+                println!("{line}");
+            }
         }
         #[cfg(target_os = "linux")]
         [arg, make, tail @ ..] if arg == rounds_core::toolchain::MAKE_STDIN_STEP => {
