@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::{fs::MetadataExt, net::SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -2113,7 +2113,15 @@ fn runner_socket_path(xml: &str) -> io::Result<PathBuf> {
         .filter_map(|node| node.attribute("path"))
         .map(PathBuf::from);
     match (sockets.next(), sockets.next()) {
-        (Some(path), None) if path.is_absolute() => Ok(path),
+        (Some(path), None) if path.is_absolute() => {
+            SocketAddr::from_pathname(&path).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid runner socket path: {error}"),
+                )
+            })?;
+            Ok(path)
+        }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected one absolute runner socket path",
@@ -2185,6 +2193,18 @@ mod runner_relay_tests {
         </devices></domain>"#;
         assert_eq!(runner_socket_path(xml).unwrap(), Path::new("/run/runner&1"));
         assert!(runner_socket_path(&xml.replace("org.qemu.guest_agent.0", "org.osvgpu.runner.0")).is_err());
+    }
+
+    #[test]
+    fn active_xml_rejects_runner_socket_path_over_limit() {
+        let path = format!("/{}", "s".repeat(106));
+        let xml = format!(
+            "<domain><devices><channel type='unix'><source path='{path}' mode='bind'/><target type='virtio' name='org.osvgpu.runner.0'/></channel></devices></domain>"
+        );
+        assert_eq!(runner_socket_path(&xml).unwrap(), Path::new(&path));
+        let error = runner_socket_path(&xml.replace(&path, &format!("{path}s"))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("invalid runner socket path:"));
     }
 
     #[test]
