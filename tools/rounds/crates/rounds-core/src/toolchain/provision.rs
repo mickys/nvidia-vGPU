@@ -58,12 +58,14 @@ fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf
 
 fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<String> {
     let staging = request.staging.canonicalize()?;
-    let mut system = System::read(request.system_list)?;
+    let system_list = fs::read_to_string(request.system_list)?;
     check_staging(&staging)?;
     fs::create_dir_all(scratch.join("tmp"))?;
     fs::create_dir_all(scratch.join("home"))?;
     fs::create_dir(root)?;
     fs::create_dir(root.join("bin"))?;
+    stage_d3dcompiler(&staging, root, inputs::D3DCOMPILER, request.shader_compiler_note)?;
+    let mut system = System::parse(&system_list)?;
     copy_tree(&staging.join("sdk"), &root.join("sdk"), false)?;
     checkpoint("during-copy");
     copy_tree(&staging.join("wdk"), &root.join("wdk"), false)?;
@@ -81,9 +83,6 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
                 path.display()
             )));
         }
-    }
-    if let Some(note) = request.shader_compiler_note {
-        fs::write(root.join("SHADER-COMPILER-NOTE"), note)?;
     }
     for path in inputs::CATALOG_TOOLS.iter().skip(1) {
         let path = Path::new(path);
@@ -107,17 +106,7 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
     // The digest covers the final permissions. The manifest files themselves
     // are written after sealing the children.
     seal(root, false)?;
-    walk(root, &mut |path, metadata| {
-        let relative = path.strip_prefix(root).expect("walk stays within root");
-        if metadata.is_file() {
-            system.entries.insert(("file", relative.into()), hash_mode(path)?);
-        } else if metadata.is_symlink() {
-            system
-                .entries
-                .insert(("link", relative.into()), path_field(&fs::read_link(path)?)?.to_owned());
-        }
-        Ok(())
-    })?;
+    record_staged_entries(root, &mut system.entries)?;
     check_manifest_requirements(root, &system.entries, import_program_error)?;
     let manifest = manifest_text(&system.entries)?;
     let digest = sha256(manifest.as_bytes())?;
@@ -125,6 +114,36 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
     write_read_only(&root.join(DIGEST), format!("{digest}\n").as_bytes())?;
 
     Ok(digest)
+}
+
+fn stage_d3dcompiler(
+    staging: &Path,
+    root: &Path,
+    (path, expected_digest): (&str, &str),
+    shader_compiler_note: Option<&str>,
+) -> io::Result<()> {
+    copy_file(&staging.join(path), &root.join(path), false)?;
+    if sha256_file(root.join(path))? != expected_digest
+        && shader_compiler_note.is_none_or(|note| note.trim().is_empty())
+    {
+        return Err(invalid(format!("d3dcompiler input has unexpected digest: {path}")));
+    }
+    if let Some(note) = shader_compiler_note {
+        fs::write(root.join("SHADER-COMPILER-NOTE"), note)?;
+    }
+    Ok(())
+}
+
+fn record_staged_entries(root: &Path, entries: &mut Entries) -> io::Result<()> {
+    walk(root, &mut |path, metadata| {
+        let relative = path.strip_prefix(root).expect("walk stays within root");
+        if metadata.is_file() {
+            entries.insert(("file", relative.into()), hash_mode(path)?);
+        } else if metadata.is_symlink() {
+            entries.insert(("link", relative.into()), path_field(&fs::read_link(path)?)?.to_owned());
+        }
+        Ok(())
+    })
 }
 
 fn publish(
@@ -269,8 +288,7 @@ struct System {
 }
 
 impl System {
-    fn read(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+    fn parse(text: &str) -> io::Result<Self> {
         let paths: BTreeSet<_> = text
             .lines()
             .map(str::trim)
@@ -374,6 +392,16 @@ impl System {
                     STEP,
                     scratch,
                 )?,
+                // Xvfb has no version switch; xkbcomp's is -version.
+                "Xvfb" | "xkbcomp" => capture(
+                    clean_command("/usr/bin/dpkg-query", scratch).args([
+                        "-W",
+                        "-f=${Package} ${Version}\n",
+                        if program == "Xvfb" { "xvfb" } else { "x11-xkb-utils" },
+                    ]),
+                    STEP,
+                    scratch,
+                )?,
                 _ => capture(clean_command(binary, scratch).arg(arg), STEP, scratch)?,
             };
             let output = String::from_utf8_lossy(&output);
@@ -420,11 +448,15 @@ impl System {
 }
 
 fn required_staging_files() -> impl Iterator<Item = PathBuf> {
-    inputs::CATALOG_TOOLS.iter().map(PathBuf::from).chain(
-        inputs::SHADER_FILES
-            .iter()
-            .map(|(path, _)| Path::new("shader-compiler").join(path)),
-    )
+    inputs::CATALOG_TOOLS
+        .iter()
+        .chain([&inputs::D3DCOMPILER.0])
+        .map(PathBuf::from)
+        .chain(
+            inputs::SHADER_FILES
+                .iter()
+                .map(|(path, _)| Path::new("shader-compiler").join(path)),
+        )
 }
 
 fn check_staging(staging: &Path) -> io::Result<()> {
@@ -825,6 +857,96 @@ mod requirements {
             assert!(error.to_string().ends_with(path.to_str().unwrap()), "{error}");
             fs::rename(&omitted, &original).unwrap();
         }
+    }
+
+    #[test]
+    fn stages_pinned_d3dcompiler_without_note() {
+        let temp = super::super::tests::Temporary::new();
+        let staging = temp.0.join("staging");
+        let root = temp.0.join("toolchain");
+        let (path, _) = inputs::D3DCOMPILER;
+        let dll = b"pinned DLL fixture";
+        let expected_digest = sha256(dll.as_slice()).unwrap();
+        fs::create_dir_all(staging.join(path).parent().unwrap()).unwrap();
+        fs::write(staging.join(path), dll).unwrap();
+
+        stage_d3dcompiler(&staging, &root, (path, &expected_digest), None).unwrap();
+
+        assert_eq!(fs::read(root.join(path)).unwrap(), dll);
+        assert!(!root.join("SHADER-COMPILER-NOTE").exists());
+    }
+
+    #[test]
+    fn stages_alternate_d3dcompiler_with_note_and_records_both() {
+        let temp = super::super::tests::Temporary::new();
+        let staging = temp.0.join("staging");
+        let root = temp.0.join("toolchain");
+        let (path, pinned_digest) = inputs::D3DCOMPILER;
+        let dll = b"alternate DLL fixture";
+        let note = "Use the redistributable from the alternate kit.";
+        let actual_digest = sha256(dll.as_slice()).unwrap();
+        assert_ne!(actual_digest, pinned_digest);
+        fs::create_dir_all(staging.join(path).parent().unwrap()).unwrap();
+        fs::write(staging.join(path), dll).unwrap();
+
+        stage_d3dcompiler(&staging, &root, inputs::D3DCOMPILER, Some(note)).unwrap();
+
+        let note_path = "SHADER-COMPILER-NOTE";
+        assert_eq!(fs::read_to_string(root.join(note_path)).unwrap(), note);
+        let mut entries = Entries::new();
+        record_staged_entries(&root, &mut entries).unwrap();
+        let manifest = manifest_text(&entries).unwrap();
+        let note_digest = sha256(note.as_bytes()).unwrap();
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with(&format!("file  {actual_digest}  "))
+                    && line.ends_with(&format!("  {path}")))
+        );
+        assert!(manifest.lines().any(
+            |line| line.starts_with(&format!("file  {note_digest}  ")) && line.ends_with(&format!("  {note_path}"))
+        ));
+    }
+
+    #[test]
+    fn import_refuses_missing_or_modified_d3dcompiler() {
+        let temp = super::super::tests::Temporary::new();
+        let root = &temp.0;
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(root).unwrap();
+        let staging = root.join("staging");
+        for directory in inputs::DIRECTORIES {
+            fs::create_dir_all(staging.join(directory)).unwrap();
+        }
+        let compiler = staging.join("d3dcompiler/d3dcompiler_47.dll");
+        for path in required_staging_files() {
+            let file = staging.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if file != compiler {
+                fs::write(file, "fixture").unwrap();
+            }
+        }
+        let system_list = root.join("system-list");
+        fs::write(&system_list, "").unwrap();
+        let request = |shader_compiler_note| Import {
+            state: &state,
+            staging: &staging,
+            system_list: &system_list,
+            shader_compiler_note,
+        };
+        let missing = import(request(Some("Alternate kit"))).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "missing staging file: d3dcompiler/d3dcompiler_47.dll"
+        );
+        fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        fs::write(compiler, "modified DLL").unwrap();
+        let modified = import(request(None)).unwrap_err();
+        assert_eq!(
+            modified.to_string(),
+            "d3dcompiler input has unexpected digest: d3dcompiler/d3dcompiler_47.dll"
+        );
     }
 
     #[test]

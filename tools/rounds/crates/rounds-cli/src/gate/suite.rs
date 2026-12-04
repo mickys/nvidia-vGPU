@@ -755,19 +755,7 @@ fn offline_goals(
                     return Err(io::Error::other("verified toolchain lacks d3dcompiler_47.dll"));
                 }
                 let stage = work.suite_dir.join("umd-sweep-compiler");
-                fs::create_dir_all(&stage)?;
-                for source in [
-                    "build/mesa-nak-windows/src/nouveau/compiler/osvgpu-shader-compiler.dll",
-                    "libvkd3d-shader-1.dll",
-                    "libgcc_s_seh-1.dll",
-                    "libwinpthread-1.dll",
-                ] {
-                    let source = Path::new(source);
-                    fs::copy(
-                        driver.root().join("shader-compiler").join(source),
-                        stage.join(source.file_name().unwrap()),
-                    )?;
-                }
+                stage_compiler_dlls(driver.root(), &stage)?;
                 args.extend([
                     format!("UMD_SWEEP_COMPILER={}", stage.display()).into(),
                     format!(
@@ -776,11 +764,23 @@ fn offline_goals(
                     )
                     .into(),
                     format!("UMD_SWEEP_D3DCOMPILER={}", compiler.display()).into(),
-                    "WINCC=x86_64-w64-mingw32-gcc-posix".into(),
-                    "WINCXX=x86_64-w64-mingw32-g++-posix".into(),
                 ]);
+                args.extend(sweep_compilers(driver.root()));
             }
-            let mut make = offline_goal_command(work, &driver, &args, &exe)?;
+            if goal == "vulkan-raster-state-replay" {
+                let stage = work.suite_dir.join("vulkan-fixture-compiler");
+                stage_compiler_dlls(driver.root(), &stage)?;
+                args.push(format!("VULKAN_FIXTURE_COMPILER_DIR={}", stage.display()).into());
+            }
+            let mut make = if goal.starts_with("test-gl-") {
+                driver_build(work, &driver, &exe).gate_xrun_command(
+                    &driver,
+                    &args,
+                    Some(work.job_scratch.join("wine").as_path()),
+                )?
+            } else {
+                offline_goal_command(work, &driver, &args, &exe)?
+            };
             process.deadline(
                 make.stdout(log.try_clone()?).stderr(log.try_clone()?),
                 goal_timeout(remaining),
@@ -788,6 +788,36 @@ fn offline_goals(
         },
         || process.stop(work, &driver),
     )
+}
+
+fn sweep_compilers(toolchain: &Path) -> [OsString; 2] {
+    // The scratch bin shadows WINCC with the pthread-query multicall.
+    [
+        format!("WINCC={}", toolchain.join("bin/x86_64-w64-mingw32-gcc-posix").display()).into(),
+        format!(
+            "WINCXX={}",
+            toolchain.join("bin/x86_64-w64-mingw32-g++-posix").display()
+        )
+        .into(),
+    ]
+}
+
+fn stage_compiler_dlls(toolchain: &Path, stage: &Path) -> io::Result<()> {
+    fs::create_dir_all(stage)?;
+    for source in [
+        "build/mesa-nak-windows/src/nouveau/compiler/osvgpu-shader-compiler.dll",
+        "libvkd3d-shader-1.dll",
+        "libgcc_s_seh-1.dll",
+        "libwinpthread-1.dll",
+    ] {
+        let source = Path::new(source);
+        let from = toolchain.join("shader-compiler").join(source);
+        if !from.is_file() {
+            return Err(io::Error::other(format!("missing compiler DLL {}", from.display())));
+        }
+        fs::copy(from, stage.join(source.file_name().unwrap()))?;
+    }
+    Ok(())
 }
 
 fn offline_goal_command(work: &Work, driver: &Verified, args: &[OsString], exe: &Path) -> io::Result<Command> {
@@ -819,6 +849,11 @@ fn run_offline_goals(
             Ok(Some(exit)) if sweep => {
                 let verdict = fs::read_to_string(&verdict).unwrap_or_default();
                 (sweep_status(&verdict, exit.success()), exit.code())
+            }
+            Ok(Some(exit))
+                if goal.starts_with("test-gl-") && exit.code() == Some(i32::from(crate::xrun::DISPLAY_UNAVAILABLE)) =>
+            {
+                ("cannot-run", exit.code())
             }
             Ok(Some(exit)) if exit.success() => ("pass", exit.code()),
             Ok(Some(exit)) => ("fail", exit.code()),
@@ -1115,6 +1150,70 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn sweep_compilers_use_absolute_toolchain_paths() {
+        let root = Path::new("/pinned/toolchain");
+        for (arg, name) in sweep_compilers(root)
+            .iter()
+            .zip(["x86_64-w64-mingw32-gcc-posix", "x86_64-w64-mingw32-g++-posix"])
+        {
+            let (_, path) = arg.to_str().unwrap().split_once('=').unwrap();
+            assert!(Path::new(path).is_absolute(), "{arg:?}");
+            assert_eq!(Path::new(path), root.join("bin").join(name));
+        }
+    }
+
+    #[test]
+    fn vulkan_missing_compiler_dll_is_cannot_run() {
+        let fixture = SuiteFixture::new("offline-goals");
+        let suite = &fixture.work.suite_dir;
+        let inventory = suite.join("inventory");
+        fs::write(&inventory, "fixture").unwrap();
+        let log = File::create(suite.join("log")).unwrap();
+        let stage = suite.join("vulkan-fixture-compiler");
+        let goals = BTreeMap::from([("vulkan-raster-state-replay".into(), vec![])]);
+        let passed = run_offline_goals(
+            &fixture.work,
+            goals,
+            &log,
+            &log,
+            &inventory,
+            |_, _, _, _| {
+                stage_compiler_dlls(fixture.driver.root(), &stage)?;
+                Ok(Some(ExitStatus::from_raw(0)))
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(suite.join("offline-goals.json")).unwrap()).unwrap();
+        assert_eq!(report["goals"][0]["status"], "cannot-run");
+        assert!(!passed);
+    }
+
+    #[test]
+    fn unavailable_gl_display_is_cannot_run() {
+        let fixture = SuiteFixture::new("offline-goals");
+        let suite = &fixture.work.suite_dir;
+        let inventory = suite.join("inventory");
+        fs::write(&inventory, "fixture").unwrap();
+        let log = File::create(suite.join("log")).unwrap();
+        let passed = run_offline_goals(
+            &fixture.work,
+            BTreeMap::from([("test-gl-pixels".into(), vec![])]),
+            &log,
+            &log,
+            &inventory,
+            |_, _, _, _| Ok(Some(ExitStatus::from_raw(125 << 8))),
+            || Ok(()),
+        )
+        .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(suite.join("offline-goals.json")).unwrap()).unwrap();
+        assert_eq!(report["goals"][0]["status"], "cannot-run");
+        assert!(!passed);
     }
 
     fn assert_job_wine(work: &Work, command: &Command) {

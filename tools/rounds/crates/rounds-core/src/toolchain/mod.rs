@@ -533,6 +533,8 @@ pub fn view_args(
     if let Some(cache) = cache {
         mount(&mut args, "--bind", cache);
     }
+    // DESIGN 16.4 (a): a private 1 GiB /tmp (glibc tmpfile(), xkbcomp output).
+    args.extend(["--size", "1073741824", "--tmpfs", "/tmp"].map(OsString::from));
     args.extend(["--chdir".into(), cwd.into(), "--".into()]);
     check_view_limit(&args)?;
     Ok(args)
@@ -1678,6 +1680,10 @@ mod tests {
                 "--bind",
                 "/cache",
                 "/cache",
+                "--size",
+                "1073741824",
+                "--tmpfs",
+                "/tmp",
                 "--chdir",
                 "/job/src/windrivers2",
                 "--",

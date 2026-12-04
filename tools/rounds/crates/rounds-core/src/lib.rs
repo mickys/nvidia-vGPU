@@ -66,6 +66,8 @@ pub mod state;
 #[cfg(unix)]
 mod sys_unix;
 #[cfg(unix)]
+pub use sys_unix::stop_child_with_grace;
+#[cfg(unix)]
 pub mod work;
 
 #[cfg(unix)]
