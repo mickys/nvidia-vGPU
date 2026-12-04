@@ -2,6 +2,7 @@ use super::*;
 use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
 
+const XRUN: &str = "osvgpu-xrun";
 pub const MAKE_STDIN_STEP: &str = "__rounds-make-stdin";
 
 const MAKE_BUILD: &str = "../../build";
@@ -81,18 +82,29 @@ impl Build<'_> {
             Some(&wine),
             None,
             None,
+            None,
         )?;
         run(&mut command, timeout)
     }
 
     /// Build a gate make command to be supervised by the job runtime.
     pub fn gate_command(&self, toolchain: &Verified, goals: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
-        self.make_command(toolchain, goals, View::Verified, false, wine, None, None)
+        self.make_command(toolchain, goals, View::Verified, false, wine, None, None, None)
+    }
+
+    /// DESIGN 16.4 (b): a gate make goal run as `osvgpu-xrun -- make ...` in the view.
+    pub fn gate_xrun_command(
+        &self,
+        toolchain: &Verified,
+        goals: &[OsString],
+        wine: Option<&Path>,
+    ) -> io::Result<Command> {
+        self.make_command(toolchain, goals, View::Verified, false, wine, None, None, Some(XRUN))
     }
 
     /// Run a gate test program in the same build view as gate Make targets.
     pub fn gate_program(&self, toolchain: &Verified, command: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
-        self.make_command(toolchain, &[], View::Verified, false, wine, Some(command), None)
+        self.make_command(toolchain, &[], View::Verified, false, wine, Some(command), None, None)
     }
 
     pub(crate) fn build_command(
@@ -111,6 +123,7 @@ impl Build<'_> {
             Some(&wine),
             None,
             Some((input, job_scratch)),
+            None,
         )
     }
 
@@ -124,6 +137,7 @@ impl Build<'_> {
         wine: Option<&Path>,
         gate_program: Option<&[OsString]>,
         input: Option<(&Path, &Path)>,
+        xrun: Option<&str>,
     ) -> io::Result<Command> {
         let scratch = self.scratch.canonicalize()?;
         let job_scratch = input.map_or(self.scratch, |(_, root)| root).canonicalize()?;
@@ -136,6 +150,7 @@ impl Build<'_> {
             "osvgpu-catgen",
             "osvgpu-sign",
             "osvgpu-gen",
+            "osvgpu-xrun",
             "x86_64-w64-mingw32-gcc-posix",
         ] {
             let link = helpers.join(name);
@@ -184,6 +199,9 @@ impl Build<'_> {
             if let Some(program) = gate_program {
                 args.extend_from_slice(program);
             } else {
+                if let Some(xrun) = xrun {
+                    args.extend([helpers.join(xrun).into_os_string(), "--".into()]);
+                }
                 args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
                 args.extend(make_args);
             }

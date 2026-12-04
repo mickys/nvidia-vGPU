@@ -9,6 +9,7 @@ i686-w64-mingw32-gcc-posix i686-w64-mingw32-g++-posix i686-w64-mingw32-as
 i686-w64-mingw32-ld i686-w64-mingw32-ld.bfd i686-w64-mingw32-objdump
 i686-w64-mingw32-strip i686-w64-mingw32-windres openssl osslsigncode genisoimage
 isoinfo isovfy python3 ccache wine wineserver wineboot wine-stable wine64-stable wineserver-stable bwrap
+git flock df du nice find head ls chmod stat uniq awk Xvfb xkbcomp
 ";
 
 pub const SYSTEM_ROOTS: &[&str] = &[
@@ -19,8 +20,12 @@ pub const SYSTEM_ROOTS: &[&str] = &[
     "/usr/share/mingw-w64",
     "/usr/lib/llvm-21/lib/clang",
     "/usr/lib/python3.14",
-    "/usr/include/vulkan",
-    "/usr/include/vk_video",
+    "/usr/include",
+    "/usr/libexec/gcc/x86_64-linux-gnu/16",
+    "/usr/lib/gcc/x86_64-linux-gnu/16",
+    "/usr/lib/linux",
+    "/usr/lib/git-core",
+    "/usr/share/xkeyboard-config-2",
     "/usr/lib/x86_64-linux-gnu/gconv",
     "/usr/lib/x86_64-linux-gnu/ossl-modules",
     "/usr/lib/x86_64-linux-gnu/wine",
@@ -40,6 +45,18 @@ pub const SYSTEM_FILES: &[&str] = &[
     "/usr/lib/locale/locale-archive",
     "/usr/share/zoneinfo/Etc/UTC",
     "/usr/lib/python3/dist-packages/distutils-precedence.pth",
+    "/usr/lib/x86_64-linux-gnu/crt1.o",
+    "/usr/lib/x86_64-linux-gnu/crti.o",
+    "/usr/lib/x86_64-linux-gnu/crtn.o",
+    "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+    "/usr/lib/x86_64-linux-gnu/libc_nonshared.a",
+    "/usr/lib/x86_64-linux-gnu/libc.so",
+    "/usr/lib/x86_64-linux-gnu/libm.so",
+    "/usr/lib/x86_64-linux-gnu/libmvec.so",
+    "/usr/lib/x86_64-linux-gnu/libpthread.a",
+    "/usr/lib/x86_64-linux-gnu/liblsan.so.0",
+    "/usr/lib/x86_64-linux-gnu/libasan.so.8",
+    "/usr/lib/x86_64-linux-gnu/libubsan.so.1",
 ];
 
 pub const HOST: &[&str] = &["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf"];
@@ -53,6 +70,11 @@ pub const DIRECTORIES: &[&str] = &[
     "wdk/km-lib-x64",
     "shader-compiler/build/mesa-source/licenses",
 ];
+
+pub const D3DCOMPILER: (&str, &str) = (
+    "d3dcompiler/d3dcompiler_47.dll",
+    "9489124759292316d11eae5ffb67b74bfaf0e1853b968137b047567f31c76232",
+);
 
 pub const CATALOG_TOOLS: &[&str] = &[
     "generate-cat-file/gencat.sh",

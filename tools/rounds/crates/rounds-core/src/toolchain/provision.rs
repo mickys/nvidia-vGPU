@@ -58,12 +58,20 @@ fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf
 
 fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<String> {
     let staging = request.staging.canonicalize()?;
-    let mut system = System::read(request.system_list)?;
+    let system_list = fs::read_to_string(request.system_list)?;
     check_staging(&staging)?;
     fs::create_dir_all(scratch.join("tmp"))?;
     fs::create_dir_all(scratch.join("home"))?;
     fs::create_dir(root)?;
     fs::create_dir(root.join("bin"))?;
+    {
+        let (path, hash) = inputs::D3DCOMPILER;
+        copy_file(&staging.join(path), &root.join(path), false)?;
+        if sha256_file(root.join(path))? != hash {
+            return Err(invalid(format!("d3dcompiler input has unexpected digest: {path}")));
+        }
+    }
+    let mut system = System::parse(&system_list)?;
     copy_tree(&staging.join("sdk"), &root.join("sdk"), false)?;
     checkpoint("during-copy");
     copy_tree(&staging.join("wdk"), &root.join("wdk"), false)?;
@@ -269,8 +277,7 @@ struct System {
 }
 
 impl System {
-    fn read(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+    fn parse(text: &str) -> io::Result<Self> {
         let paths: BTreeSet<_> = text
             .lines()
             .map(str::trim)
@@ -374,6 +381,16 @@ impl System {
                     STEP,
                     scratch,
                 )?,
+                // Xvfb has no version switch; xkbcomp's is -version.
+                "Xvfb" | "xkbcomp" => capture(
+                    clean_command("/usr/bin/dpkg-query", scratch).args([
+                        "-W",
+                        "-f=${Package} ${Version}\n",
+                        if program == "Xvfb" { "xvfb" } else { "x11-xkb-utils" },
+                    ]),
+                    STEP,
+                    scratch,
+                )?,
                 _ => capture(clean_command(binary, scratch).arg(arg), STEP, scratch)?,
             };
             let output = String::from_utf8_lossy(&output);
@@ -420,11 +437,15 @@ impl System {
 }
 
 fn required_staging_files() -> impl Iterator<Item = PathBuf> {
-    inputs::CATALOG_TOOLS.iter().map(PathBuf::from).chain(
-        inputs::SHADER_FILES
-            .iter()
-            .map(|(path, _)| Path::new("shader-compiler").join(path)),
-    )
+    inputs::CATALOG_TOOLS
+        .iter()
+        .chain([&inputs::D3DCOMPILER.0])
+        .map(PathBuf::from)
+        .chain(
+            inputs::SHADER_FILES
+                .iter()
+                .map(|(path, _)| Path::new("shader-compiler").join(path)),
+        )
 }
 
 fn check_staging(staging: &Path) -> io::Result<()> {
@@ -825,6 +846,47 @@ mod requirements {
             assert!(error.to_string().ends_with(path.to_str().unwrap()), "{error}");
             fs::rename(&omitted, &original).unwrap();
         }
+    }
+
+    #[test]
+    fn import_refuses_missing_or_modified_d3dcompiler() {
+        let temp = super::super::tests::Temporary::new();
+        let root = &temp.0;
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(root).unwrap();
+        let staging = root.join("staging");
+        for directory in inputs::DIRECTORIES {
+            fs::create_dir_all(staging.join(directory)).unwrap();
+        }
+        let compiler = staging.join("d3dcompiler/d3dcompiler_47.dll");
+        for path in required_staging_files() {
+            let file = staging.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if file != compiler {
+                fs::write(file, "fixture").unwrap();
+            }
+        }
+        let system_list = root.join("system-list");
+        fs::write(&system_list, "").unwrap();
+        let request = || Import {
+            state: &state,
+            staging: &staging,
+            system_list: &system_list,
+            shader_compiler_note: None,
+        };
+        let missing = import(request()).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "missing staging file: d3dcompiler/d3dcompiler_47.dll"
+        );
+        fs::create_dir_all(compiler.parent().unwrap()).unwrap();
+        fs::write(compiler, "modified DLL").unwrap();
+        let modified = import(request()).unwrap_err();
+        assert_eq!(
+            modified.to_string(),
+            "d3dcompiler input has unexpected digest: d3dcompiler/d3dcompiler_47.dll"
+        );
     }
 
     #[test]

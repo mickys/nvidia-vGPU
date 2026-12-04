@@ -53,6 +53,8 @@ mod result;
 mod serve;
 #[cfg(target_os = "linux")]
 mod toolchain;
+#[cfg(target_os = "linux")]
+mod xrun;
 
 fn main() -> ExitCode {
     let mut argv = std::env::args_os();
@@ -66,6 +68,10 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if name == Some("osvgpu-gen") {
         return ExitCode::from(r#gen::multicall(&args));
+    }
+    #[cfg(target_os = "linux")]
+    if name == Some("osvgpu-xrun") {
+        return ExitCode::from(xrun::multicall(&args));
     }
     #[cfg(target_os = "linux")]
     if let Some(code) = name.and_then(|name| {

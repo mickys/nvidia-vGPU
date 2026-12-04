@@ -40,6 +40,18 @@ def fixture(source):
     )
     workers_end = source.index("static void osvgpu_wddm_record_qai", workers_start)
     workers = source[workers_start:workers_end]
+    # The VA history export and the ring log are covered by their own tests;
+    # this fixture models only the timeout snapshot path.
+    va_start = workers.index("static VOID osvgpu_wddm_export_va_history(")
+    va_end = workers.index("static VOID osvgpu_wddm_graphics_timeout_worker(", va_start)
+    workers = (workers[:va_start]
+               + "static VOID osvgpu_wddm_export_va_history(osvgpu_wddm_adapter *adapter)\n"
+               + "{\n    (void)adapter;\n}\n\n" + workers[va_end:])
+    workers = workers.replace(
+        '#include "osvgpu_wddm_ringlog.inc"\n',
+        "#define OSVGPU_RINGLOG_FAULT 0\n#define STATUS_IO_TIMEOUT ((LONG)0xC00000B5)\n"
+        "static void osvgpu_ringlog_append(ULONG kind, ULONG a, ULONG b)\n"
+        "{\n    (void)kind; (void)a; (void)b;\n}\n")
     markers = source.split("typedef struct osvgpu_wddm_completion_markers", 1)[1].split(
         "/* Caller holds graphics_submit_lock", 1
     )[0]

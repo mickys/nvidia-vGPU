@@ -201,23 +201,32 @@ pub fn execute(state: &State, repo: &Path, tree: &str, cutover: bool, json: bool
                 let preserved = text("preserved");
                 let digest = text("sha256");
                 let basename = Path::new(path).file_name();
-                let expected = basename.map(|name| state.tmp().join("migration-helpers").join(digest).join(name));
+                // The ledger records W/tmp/migration-helpers/<sha256>/<basename> with the
+                // owner's absolute W. The copy is read below the gated root's tmp/, so a
+                // private gate site or a rehearsal root (4.0) checks its own copy.
+                let tail = basename.map(|name| Path::new("migration-helpers").join(digest).join(name));
+                let expected = tail.as_ref().map(|tail| state.tmp().join(tail));
+                let recorded = tail.as_ref().is_some_and(|tail| {
+                    Path::new(preserved).is_absolute() && Path::new(preserved).ends_with(Path::new("tmp").join(tail))
+                });
                 if (!path.starts_with('/') && !path.starts_with("tmp/"))
                     || Path::new(path)
                         .components()
                         .any(|part| matches!(part, std::path::Component::ParentDir))
                     || !hex(digest, 64)
-                    || expected.as_deref() != Some(Path::new(preserved))
-                    || !sha256_file(preserved).is_ok_and(|actual| actual == digest)
+                    || !recorded
+                    || !expected
+                        .as_deref()
+                        .is_some_and(|copy| sha256_file(copy).is_ok_and(|actual| actual == digest))
                 {
                     fail("preserved", "invalid helper path or missing or modified preserved copy");
                 }
                 let expected_kind = if extension(path).is_empty()
                     && Path::new(preserved).file_name() == basename
-                    && expected.as_deref() == Some(Path::new(preserved))
+                    && recorded
                     && hex(digest, 64)
                 {
-                    std::fs::read_to_string(preserved)
+                    std::fs::read_to_string(expected.as_deref().unwrap())
                         .ok()
                         .and_then(|text| {
                             let (_, interpreter) = text.lines().next()?.split_once("#!")?;
@@ -336,6 +345,65 @@ fn make_targets(text: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_reads_preserved_helper_under_rehearsal_root() {
+        let root = std::env::temp_dir().join(format!("rounds-migration-rehearsal-{}", std::process::id()));
+        let repo = root.join("src");
+        std::fs::create_dir_all(repo.join("tools/rounds")).unwrap();
+        git(&repo, ["init", "-q"]).unwrap();
+        git(
+            &repo,
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "origin",
+                "--allow-empty",
+            ],
+        )
+        .unwrap();
+        let origin = String::from_utf8(git(&repo, ["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let helper: &[u8] = b"#!/bin/bash\n";
+        let digest = rounds_core::sha256(helper).unwrap();
+        let copy = root.join(format!("tmp/migration-helpers/{digest}/windres"));
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::write(&copy, helper).unwrap();
+        std::fs::write(
+            repo.join(LEDGER),
+            format!(
+                r#"
+[ledger]
+schema = 1
+generated_from = "{}"
+
+[[untracked_helper]]
+path = "tmp/host/windres"
+kind = "sh"
+lines = 1
+purpose = "rehearsal fixture"
+callers = []
+dest_kind = "tool-command"
+dest_detail = "windres"
+owner_card = "PT-07"
+status = "open"
+sha256 = "{digest}"
+preserved = "/original-workspace/tmp/migration-helpers/{digest}/windres"
+"#,
+                origin.trim()
+            ),
+        )
+        .unwrap();
+        git(&repo, ["add", LEDGER]).unwrap();
+        let tree = String::from_utf8(git(&repo, ["write-tree"]).unwrap()).unwrap();
+        let state = State::open(&root).unwrap();
+        let result = execute(&state, &repo, tree.trim(), false, false).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result.1, 0, "{}", result.0);
+    }
 
     #[test]
     fn ledger_keys_must_follow_written_order() {

@@ -7734,3 +7734,17 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   the hooks on that path resume. **N4:** the r10 PT-34 `result_post_env.rs` per-test assertion is a line-prefix match
   (7.3 appends the reference part). No new field, enum, command, exit code or file names. Q1 stays pending owner
   confirmation.
+
+
+## Errata 2026-12-04 (GATE-1)
+
+- §6.4 step 4 uses absolute toolchain paths for `WINCC` and `WINCXX`, under `<toolchain>/bin/`.
+- §12.3 item 10 requires the absolute `preserved` value to end in
+  `tmp/migration-helpers/<sha256>/<basename>`. Read and hash the copy at that suffix under the gate root.
+- §16.4(a) also pins `awk`, `git` and the `/usr/lib/git-core` directory.
+- §16.4(b) includes these GL runtime paths under `/usr/lib/x86_64-linux-gnu/`:
+  `libGL.so.1`, `libGLX.so.0`, `libGLX_mesa.so.0`, `libGLdispatch.so.0`, `libEGL.so.1`,
+  `libEGL_mesa.so.0`, `libgbm.so.1`, `gbm/dri_gbm.so`, `dri/swrast_dri.so`,
+  `libgallium-26.1.6-1.so`, `libvulkan.so.1`, `libXcomposite.so.1`, `libXi.so.6`,
+  `libXrandr.so.2`, `libXxf86vm.so.1`, `libXrender.so.1` and `libXext.so.6`.
+  Include `/usr/share/glvnd/egl_vendor.d` and `/usr/share/drirc.d`.

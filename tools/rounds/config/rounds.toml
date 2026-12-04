@@ -1,5 +1,9 @@
 schema = 1
 
+[toolchain]
+driver = "628ca1dba69883292247beffc1c1dd7eb965df544a0d0a001d8a1b70274fcaf5"
+rust = "rust-1.100.0"
+
 [[schedule]]
 name = "repro-main-default"
 at_utc = "03:00"
