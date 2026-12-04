@@ -84,7 +84,7 @@ pub mod host;
 
 pub mod collectors;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod gate;
 #[cfg(unix)]
 pub mod gc;

@@ -18,6 +18,8 @@ const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
     Pass,
+    BoardUnavailable,
+    NoPost,
     Fail,
     Boot,
     Binding,
@@ -77,6 +79,7 @@ struct Fake<'a> {
     case: Case,
     id: String,
     caller: result::Caller,
+    posts: AtomicUsize,
     starts: AtomicUsize,
     connections: AtomicUsize,
     calls: Mutex<Vec<String>>,
@@ -90,6 +93,24 @@ fn reply(wire: &mut Vec<u8>, id: u64, result: Value) {
 
 impl<'a> Backend for &'a Fake<'a> {
     type Transport = Replay<'a>;
+
+    fn post_result(&self, result: &Document) -> io::Result<()> {
+        self.posts.fetch_add(1, Ordering::Relaxed);
+        let path = self.state.path(format!("runs/{}/result.json", result.job_id))?;
+        assert_eq!(fs::read(path)?, result.encode()?);
+        let _scheduler = self.state.lock("scheduler", Duration::ZERO)?;
+        let slot: Value = serde_json::from_slice(&fs::read(self.state.path("state/slots/c01.json")?)?)?;
+        assert_eq!(slot["state"], "leased");
+        assert_eq!(slot["lease_job"], result.job_id);
+        assert!(matches!(
+            self.state.lock("slot-c01", Duration::ZERO),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut
+        ));
+        if self.case == Case::BoardUnavailable {
+            return Err(io::Error::other("fake board unavailable"));
+        }
+        Ok(())
+    }
 
     fn binding_now(&self) -> Instant {
         self.binding_clock + Duration::from_secs(self.binding_elapsed.load(Ordering::Relaxed) as u64)
@@ -282,6 +303,7 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         case,
         caller: fixture.caller.clone(),
         id: fixture.job_id.clone(),
+        posts: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),
@@ -294,7 +316,10 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         backend: &backend,
         plan: &plan,
     };
-    let spec = Pending::from(&fixture);
+    let mut spec = Pending::from(&fixture);
+    if case == Case::NoPost {
+        spec.request["no_post"] = json!(true);
+    }
     let result = queue::run_local_with(
         &state,
         &dispatcher,
@@ -315,6 +340,7 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         || panic!("unexpected admission wait"),
     )
     .unwrap();
+    assert_eq!(fake.posts.load(Ordering::Relaxed), usize::from(case != Case::NoPost));
     assert_eq!(result.status, status);
     assert_eq!(result.exit_code, status.exit_code());
     assert_eq!(result.run_block().unwrap().tests[0].status, test);
@@ -376,6 +402,16 @@ fn pass() {
 #[test]
 fn fail() {
     check(Case::Fail, Status::Fail, TestStatus::Fail, &[], NORMAL);
+}
+
+#[test]
+fn unavailable_board_preserves_pass_and_releases_slot() {
+    check(Case::BoardUnavailable, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
+
+#[test]
+fn no_post_skips_board_and_releases_slot() {
+    check(Case::NoPost, Status::Pass, TestStatus::Pass, &[], NORMAL);
 }
 
 #[test]
@@ -543,6 +579,7 @@ fn check_refusal(risky: bool) {
         case: Case::Pass,
         caller: fixture.caller.clone(),
         id: fixture.job_id.clone(),
+        posts: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),

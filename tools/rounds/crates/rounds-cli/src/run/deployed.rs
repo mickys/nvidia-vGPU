@@ -248,6 +248,10 @@ impl SlotBackend for DaemonBackend<'_> {
         &rounds_core::host::SLOTS[1..]
     }
 
+    fn post_run_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
+        super::super::result::post_run(self.0, result)
+    }
+
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
         let deployment = Deployment::load(self.0).map_err(|err| io::Error::other(err.reason))?;
         let spec = job.result_mut();
@@ -265,6 +269,10 @@ impl SlotBackend for DaemonBackend<'_> {
 impl SlotBackend for Deployment<'_> {
     fn slots(&self) -> &[&str] {
         Backend::slots(self)
+    }
+
+    fn post_run_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
+        super::super::result::post_run(self.state, result)
     }
 
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
@@ -309,6 +317,10 @@ impl SlotBackend for Deployment<'_> {
 
 impl Backend for Deployment<'_> {
     type Transport = host::Relay;
+
+    fn post_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
+        self.post_run_result(result)
+    }
 
     fn slots(&self) -> &[&str] {
         &rounds_core::host::SLOTS[1..]
@@ -364,9 +376,9 @@ impl Backend for Deployment<'_> {
                         tool: spec.tool,
                     },
                     &build::Request {
+                        compare: None,
                         tree: &spec.inputs.tree,
                         profile: plan.profile.name(),
-                        compare: None,
                         verify_repro: false,
                         no_wait: false,
                     },
