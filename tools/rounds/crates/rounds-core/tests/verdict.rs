@@ -50,6 +50,7 @@ fn recorded_usage_requires_agreement_with_process_exit() {
     assert!(wrong.exit_line_ok);
     assert_eq!(judge(&manifest, USAGE, None, None).status, Status::Fail);
     assert!(judge(&manifest, USAGE, None, None).exit_line_ok);
+    assert!(!judge(&manifest, USAGE_ERR, None, None).exit_line_ok);
     assert_eq!(judge(&manifest, USAGE_ERR, Some(2), None).status, Status::Fail);
 }
 
@@ -108,6 +109,7 @@ fn legacy_lines_do_not_require_harness_exit() {
     assert_eq!(judge(&manifest, b"PASS", None, None).status, Status::Fail);
     assert_eq!(judge(&manifest, b"PASS", Some(1), None).status, Status::Fail);
     assert!(judge(&manifest, b"PASS", Some(1), None).exit_line_ok);
+    assert!(judge(&manifest, b"PASS", None, None).exit_line_ok);
 }
 
 #[test]
