@@ -1,0 +1,20 @@
+[
+  1,
+  {
+    "flip_packet_retired_before_completion": 0,
+    "flip_packets": 1,
+    "flip_paired": 1,
+    "flip_presents": 0,
+    "flip_tests_premise": 1,
+    "flips_unprogrammed_at_capture_end": 0,
+    "programmed_events": 1,
+    "programming_events_left_over": 0
+  },
+  [
+    [
+      2,
+      "programmed before completion",
+      5.0
+    ]
+  ]
+]

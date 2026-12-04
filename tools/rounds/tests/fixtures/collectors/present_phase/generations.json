@@ -1,0 +1,169 @@
+[
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 202,
+        "qpc": 20
+      },
+      {
+        "context": 7,
+        "device": 303,
+        "qpc": 40
+      }
+    ],
+    [
+      {
+        "context": 7,
+        "qpc": 30
+      }
+    ],
+    15,
+    "context",
+    7,
+    {
+      "context": 7,
+      "device": 101,
+      "qpc": 10
+    }
+  ],
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 202,
+        "qpc": 20
+      },
+      {
+        "context": 7,
+        "device": 303,
+        "qpc": 40
+      }
+    ],
+    [
+      {
+        "context": 7,
+        "qpc": 30
+      }
+    ],
+    25,
+    "context",
+    7,
+    null
+  ],
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 202,
+        "qpc": 20
+      },
+      {
+        "context": 7,
+        "device": 303,
+        "qpc": 40
+      }
+    ],
+    [
+      {
+        "context": 7,
+        "qpc": 30
+      }
+    ],
+    35,
+    "context",
+    7,
+    null
+  ],
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 202,
+        "qpc": 20
+      },
+      {
+        "context": 7,
+        "device": 303,
+        "qpc": 40
+      }
+    ],
+    [
+      {
+        "context": 7,
+        "qpc": 30
+      }
+    ],
+    45,
+    "context",
+    7,
+    null
+  ],
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 303,
+        "qpc": 40
+      }
+    ],
+    [
+      {
+        "context": 7,
+        "qpc": 30
+      }
+    ],
+    45,
+    "context",
+    7,
+    {
+      "context": 7,
+      "device": 303,
+      "qpc": 40
+    }
+  ],
+  [
+    [
+      {
+        "context": 7,
+        "device": 101,
+        "qpc": 10
+      },
+      {
+        "context": 7,
+        "device": 202,
+        "qpc": 10
+      }
+    ],
+    [],
+    15,
+    "context",
+    7,
+    null
+  ]
+]

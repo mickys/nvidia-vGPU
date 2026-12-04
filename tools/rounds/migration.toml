@@ -181,7 +181,7 @@ lines = 95
 purpose = "Check flip-order verdicts on ordered, early, retired, untrusted and empty captures."
 callers = ["make:flip-order-check-test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of flip_order. Pending PT-35 flip_order collector."
+dest_detail = "Rust flip_order fixture tests (PT-35-8), pending merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -192,7 +192,7 @@ lines = 31
 purpose = "Reject ambiguous Present correlation across overlapping context lifetimes."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of present_phase. Pending PT-35 present_phase collector."
+dest_detail = "Rust present_phase fixture tests (PT-35-8), pending merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -236,7 +236,7 @@ lines = 66
 purpose = "Check preemption decoding against native recorder layout and malformed inputs."
 callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of preempt_telemetry using native layout fixtures. Pending PT-35 preempt_telemetry collector."
+dest_detail = "Rust preempt_telemetry native-layout fixture tests (PT-35-8), pending merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -390,7 +390,7 @@ lines = 66
 purpose = "Check VA history decoding and filtering against records in the miniport's layout."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of va_history. Pending PT-35 va_history collector."
+dest_detail = "Rust va_history fixture tests (PT-35-8), pending merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -910,7 +910,7 @@ lines = 311
 purpose = "Correlate probe CPU phase windows with DxgKrnl scheduler records."
 callers = ["script:windrivers2/tests/test_correlate_present_phase.py"]
 dest_kind = "collector"
-dest_detail = "present_phase uses raw_etl for QPC records. Phase correlation remains open."
+dest_detail = "present_phase uses raw_etl for QPC records and correlates journal or DXGI phase windows (PT-35-8), pending merge."
 owner_card = "PT-35"
 status = "open"
 

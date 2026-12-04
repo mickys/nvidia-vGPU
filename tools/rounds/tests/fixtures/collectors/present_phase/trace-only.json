@@ -1,0 +1,182 @@
+{
+  "blits": [
+    {
+      "dma": 601,
+      "hwnd": 701,
+      "pid": 7,
+      "qpc": 5094359350,
+      "record": 6,
+      "tid": 8
+    }
+  ],
+  "cpu_window": {
+    "begin_qpc": 5094359348,
+    "end_qpc": 5094359353,
+    "pid": 7,
+    "tid": 8
+  },
+  "dxgi_begin": [
+    {
+      "pid": 7,
+      "qpc": 5094359348,
+      "record": 4,
+      "swapchain": 501,
+      "tid": 8
+    }
+  ],
+  "dxgi_end": [
+    {
+      "pid": 7,
+      "qpc": 5094359353,
+      "record": 9,
+      "status": 0,
+      "tid": 8
+    }
+  ],
+  "kernel_present": [
+    {
+      "dst_alloc": 0,
+      "flags": 0,
+      "hwnd": 701,
+      "interval": 0,
+      "pid": 7,
+      "qpc": 5094359349,
+      "record": 5,
+      "source": 0,
+      "src_alloc": 0,
+      "status": 0,
+      "thunk": 401,
+      "tid": 8
+    }
+  ],
+  "last_observed_phase_packet_completions": [
+    {
+      "completion_id": 901,
+      "context": 301,
+      "fault_flags": 0,
+      "fault_process": 0,
+      "fault_va": 0,
+      "interrupt": 1,
+      "packet_type": 0,
+      "pid": 0,
+      "qpc": 5094359358,
+      "quantum": 0,
+      "record": 10,
+      "sequence": 9,
+      "tid": 0
+    }
+  ],
+  "last_observed_phase_packet_completions_by_cpu_end": [],
+  "packets": [
+    {
+      "blit_dma_links": [
+        {
+          "dma": 601,
+          "hwnd": 701,
+          "pid": 7,
+          "qpc": 5094359350,
+          "record": 6,
+          "tid": 8
+        }
+      ],
+      "completion": {
+        "completion_id": 901,
+        "context": 301,
+        "fault_flags": 0,
+        "fault_process": 0,
+        "fault_va": 0,
+        "interrupt": 1,
+        "packet_type": 0,
+        "pid": 0,
+        "qpc": 5094359358,
+        "quantum": 0,
+        "record": 10,
+        "sequence": 9,
+        "tid": 0
+      },
+      "context_start": {
+        "context": 301,
+        "device": 201,
+        "node": 0,
+        "pid": 7,
+        "qpc": 5094359340,
+        "record": 3,
+        "thunk": 401,
+        "tid": 8
+      },
+      "device_start": {
+        "adapter": 101,
+        "client": 0,
+        "device": 201,
+        "owner": 7,
+        "pid": 7,
+        "qpc": 5094359339,
+        "record": 2,
+        "tid": 8
+      },
+      "dma_interrupts": [
+        {
+          "completion_id": 901,
+          "context": 301,
+          "fault_flags": 0,
+          "fault_process": 0,
+          "fault_va": 0,
+          "interrupt": 1,
+          "packet_type": 0,
+          "pid": 0,
+          "qpc": 5094359358,
+          "quantum": 0,
+          "record": 10,
+          "sequence": 9,
+          "tid": 0
+        }
+      ],
+      "dma_submits": [
+        {
+          "context": 301,
+          "dma": 601,
+          "packet_type": 0,
+          "pid": 0,
+          "qpc": 5094359352,
+          "quantum": 0,
+          "queue_context": 0,
+          "record": 8,
+          "sequence": 9,
+          "submission_id": 901,
+          "tid": 0
+        }
+      ],
+      "present_thunk_link": true,
+      "queue": {
+        "allocations": 0,
+        "bytes": 512,
+        "context": 301,
+        "dma": 601,
+        "packet_type": 0,
+        "patches": 0,
+        "pid": 7,
+        "present": 1,
+        "progress_fence": 0,
+        "qpc": 5094359351,
+        "queue_packet": 801,
+        "record": 7,
+        "sequence": 9,
+        "tid": 8
+      }
+    }
+  ],
+  "present_packet_record": 7,
+  "status": "observed",
+  "trace": {
+    "boot_filetime": 134407610015000000,
+    "buffers_lost": 0,
+    "events_lost": 0,
+    "first_qpc": 5094359338,
+    "gaps": [],
+    "last_qpc": 5094359358,
+    "qpc_hz": 100000000,
+    "trace_sha256": "c1856e98a3107f9e5b4659a3cdcd2efa46ffd8ec477fe268063e4b2f62912932",
+    "unsupported": []
+  },
+  "trace_only": true
+}
