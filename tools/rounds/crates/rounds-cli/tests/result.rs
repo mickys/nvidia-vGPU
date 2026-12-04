@@ -769,6 +769,7 @@ fn help_lists_commands_in_design_order() {
             "rounds submit --title <text> [--card <card>] [--path <work-clone>]\n",
             "rounds review <ref> --verdict accepted|changes --findings <file>\n",
             "rounds review show <ref|tree>\n",
+            "rounds review override <tree> --reason <text>\n",
             "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\n",
             "rounds queue refs [--card <card>] [--all]\n",
             "rounds result show <job> [--candidate <commit>]\n",

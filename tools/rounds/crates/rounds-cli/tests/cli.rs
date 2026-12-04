@@ -323,6 +323,35 @@ switches = {}
         }
     }
 
+    #[test]
+    fn review_override_requires_owner_and_records_the_exact_tree() {
+        let fixture = Fixture::new("risk-override");
+        let src = fixture.0.join("src");
+        let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        let mirror = fixture.0.join("tmp/mirror/vgpu-drivers.git");
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        git(&src, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+        let path = fixture.0.join(format!("tmp/state/overrides/{tree}.json"));
+        for role in ["worker", "reviewer", "coordinator", "owner"] {
+            let output = fixture
+                .command("test-owner")
+                .env("ROUNDS_ROLE", role)
+                .args(["review", "override", &tree, "--reason", "examine a restart"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if role == "owner" { 0 } else { 2 }),
+                "{output:?}"
+            );
+            assert_eq!(path.exists(), role == "owner");
+        }
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["tree"], tree);
+        assert_eq!(record["owner"], "test-owner");
+        assert_eq!(record["reason"], "examine a restart");
+    }
+
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
             .current_dir(cwd)

@@ -22,6 +22,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds submit --title <text> [--card <card>] [--path <work-clone>]",
     "rounds review <ref> --verdict accepted|changes --findings <file>",
     "rounds review show <ref|tree>",
+    "rounds review override <tree> --reason <text>",
     "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
     "rounds queue refs [--card <card>] [--all]",
     "rounds result show <job> [--candidate <commit>]",

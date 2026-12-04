@@ -91,3 +91,6 @@ pub mod queue;
 pub mod board;
 #[cfg(unix)]
 pub mod handoff;
+
+#[cfg(unix)]
+pub mod risk;
