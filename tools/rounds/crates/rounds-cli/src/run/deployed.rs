@@ -352,6 +352,10 @@ impl SlotBackend for DaemonBackend<'_> {
 }
 
 impl SlotBackend for Deployment<'_> {
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
+        Backend::journal(self, since)
+    }
+
     fn slots(&self) -> &[&str] {
         Backend::slots(self)
     }

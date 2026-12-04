@@ -2,7 +2,7 @@ use super::Deployment;
 use rounds_core::base::build::HostReply;
 use rounds_core::host::StartFailureKind;
 use rounds_core::job::Job;
-use rounds_core::queue::LeasedSlot;
+use rounds_core::queue::{JobRetirement, LeasedSlot};
 use rounds_core::result::{Evidence, InfraEvent, Status, StepTiming};
 use rounds_core::state::{State, invalid, utc_now};
 use serde::{Deserialize, Serialize};
@@ -220,6 +220,7 @@ fn start(
     slot: &str,
     deadline: Instant,
     mut proceed: impl FnMut(Duration) -> io::Result<bool>,
+    mut retry_allowed: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<(Class, Outcome)> {
     let path = format!("jobs/{job}/boot.json");
     let mut boot = Boot {
@@ -341,6 +342,9 @@ fn start(
         if n == ATTEMPTS || !matches!(terminal, Class::Ended | Class::Running) {
             return Ok((terminal, outcome));
         }
+        if !retry_allowed()? {
+            return Ok((terminal, outcome));
+        }
     }
 }
 
@@ -419,16 +423,45 @@ fn start_leased(
     };
     let (class, outcome) = if reset_exit == 0 {
         let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
-        start(state, request, &id, slot, deadline, |delay| {
-            let until = Instant::now() + delay;
-            while Instant::now() < until {
-                if job.cancellation_requested()? {
-                    return Ok(false);
+        let mut retirement = None;
+        start(
+            state,
+            request,
+            &id,
+            slot,
+            deadline,
+            |delay| {
+                if delay.is_zero() {
+                    // Subscribe before child start so a retirement during the refusal is visible.
+                    drop(retirement.take());
+                    retirement = JobRetirement::watch(state, &id).ok();
                 }
-                std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
-            }
-            Ok(!job.cancellation_requested()?)
-        })?
+                let until = Instant::now() + delay;
+                while Instant::now() < until {
+                    if job.cancellation_requested()? || job.host_interruption_requested()? {
+                        return Ok(false);
+                    }
+                    let interval = Duration::from_secs(1).min(until.saturating_duration_since(Instant::now()));
+                    if interval.is_zero() {
+                        break;
+                    }
+                    if let Some(watch) = &retirement {
+                        match watch.wait(interval) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(_) => retirement = None,
+                        }
+                    } else {
+                        std::thread::sleep(interval);
+                    }
+                }
+                Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
+            },
+            || {
+                job.catch_up_host_journal()?;
+                Ok(!job.host_interruption_requested()?)
+            },
+        )?
     } else {
         (
             Class::Failed,
@@ -620,6 +653,7 @@ mod tests {
                 "c04",
                 Instant::now() + START_LIMIT * ATTEMPTS,
                 |_| Ok(true),
+                || Ok(true),
             )
             .unwrap();
             assert_eq!(completion_status(class), Status::Infra);
@@ -706,6 +740,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(class.name(), expected.name());
@@ -738,6 +773,7 @@ mod tests {
                 "c04",
                 Instant::now() + START_LIMIT * ATTEMPTS,
                 |_| Ok(true),
+                || Ok(true),
             )
             .unwrap();
             assert_eq!(completion_status(class), Status::Infra);
@@ -774,6 +810,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(completion_status(class), Status::Pass);
@@ -856,6 +893,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(class.name(), "ready");
@@ -911,6 +949,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(class.name(), "ready");
@@ -947,6 +986,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(completion_status(class), Status::Infra);
@@ -984,6 +1024,151 @@ mod tests {
     }
 
     #[test]
+    fn retired_job_wakes_all_capacity_waiters_before_timer() {
+        let fixture = Fixture::new("capacity-retirement");
+        let mut draft: rounds_core::result::Document =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/results/build.json")).unwrap();
+        draft.evidence.clear();
+        let other_job = fixture.1.scheduler().unwrap().create_admitted(draft).unwrap();
+        for name in ["first", "second"] {
+            fs::create_dir(fixture.1.path(format!("jobs/{name}")).unwrap()).unwrap();
+        }
+        let first = JobRetirement::watch(&fixture.1, "first").unwrap();
+        let second = JobRetirement::watch(&fixture.1, "second").unwrap();
+        let timeout = Duration::from_millis(1);
+        assert!(!first.wait(timeout).unwrap());
+        assert!(!second.wait(timeout).unwrap());
+        other_job.finish(Status::Infra, "fake job ended").unwrap();
+        assert!(
+            first.wait(timeout).unwrap(),
+            "first waiting start missed job retirement"
+        );
+        assert!(
+            second.wait(timeout).unwrap(),
+            "second waiting start missed job retirement"
+        );
+    }
+
+    #[test]
+    fn xid_at_failed_boot_boundary_quarantines_before_retry() {
+        use rounds_core::host::xid::{Feed, Row};
+        use rounds_core::job::Measurement;
+        use rounds_core::queue::{SlotBackend, run_local_with};
+        use rounds_core::result::{Document, Pending};
+        use std::collections::{BTreeMap, VecDeque};
+
+        const MDEV: &str = "d09191a1-9f2a-4b1e-aa85-1eb870637d73";
+        const XID: &str = "NVRM: Xid (PCI:0000:01:00): 43, pid=123";
+        struct Journal {
+            slots: BTreeMap<String, String>,
+            boundary: u32,
+            rows: VecDeque<Row>,
+        }
+        impl Feed for Journal {
+            fn begin_boundary(&mut self) -> io::Result<()> {
+                self.boundary += 1;
+                let (message, historical) = match self.boundary {
+                    1 => (format!("nvidia-vgpu-mgr[123]: started {MDEV}"), true),
+                    2 => (XID.into(), false),
+                    _ => return Ok(()),
+                };
+                self.rows.push_back(Row {
+                    message,
+                    historical,
+                    timestamp_us: None,
+                });
+                Ok(())
+            }
+            fn boundary_reached(&self) -> bool {
+                self.rows.is_empty()
+            }
+            fn slots(&self) -> &BTreeMap<String, String> {
+                &self.slots
+            }
+            fn next(&mut self) -> io::Result<Option<Row>> {
+                Ok(self.rows.pop_front())
+            }
+        }
+
+        struct Backend<'a>(&'a State);
+        impl SlotBackend for Backend<'_> {
+            fn slots(&self) -> &[&str] {
+                &["c04"]
+            }
+            fn supports(&self, kind: &str) -> bool {
+                kind == "child"
+            }
+            fn journal(&self, _: &str) -> io::Result<Option<Box<dyn Feed>>> {
+                Ok(Some(Box::new(Journal {
+                    slots: [("c04".into(), MDEV.into())].into(),
+                    boundary: 0,
+                    rows: VecDeque::new(),
+                })))
+            }
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                unreachable!()
+            }
+            fn execute(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                start_leased(
+                    self.0,
+                    &mut |args, _| {
+                        Ok(match args {
+                            ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
+                                failed(3, "tpm-stopped", "shut off", "shut off (shutdown)")
+                            }
+                            ["get", path] if path.contains("/start-1/") => evidence(path),
+                            _ => panic!("unexpected host call before Xid quarantine: {args:?}"),
+                        })
+                    },
+                    &slots[0],
+                    job,
+                )
+            }
+        }
+
+        let fixture = Fixture::new("retry-xid");
+        let state = &fixture.1;
+        state.json("state/custody.json", &json!({})).unwrap();
+        let mut draft: Document =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/results/build.json")).unwrap();
+        draft.kind = "child".into();
+        draft.job_id = JOB.into();
+        draft.request = json!({"action":"start","slot":"c04"});
+        let result = run_local_with(
+            state,
+            &Backend(state),
+            Pending::from(&draft),
+            None,
+            || {
+                Ok((
+                    state.scheduler()?,
+                    Some(Measurement {
+                        cpu_percent: 5.0,
+                        cpus: 32,
+                        total_memory: 128 << 30,
+                        available_memory: 100 << 30,
+                        free_bytes: 500 << 30,
+                    }),
+                ))
+            },
+            || panic!("fixture unexpectedly refused local admission"),
+        )
+        .unwrap();
+        assert_eq!(result.status, Status::Quarantined);
+        assert_eq!(result.summary, "xid");
+        assert_eq!(result.block["child"]["attempts"], 1);
+        let journal = result.evidence.iter().find(|row| row.kind == "journal").unwrap();
+        assert_eq!(
+            fs::read_to_string(state.path(format!("runs/{JOB}/{}", journal.path)).unwrap()).unwrap(),
+            XID,
+        );
+        let slot: Value =
+            serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
+        assert_eq!(slot["state"], "quarantined");
+        assert_eq!(slot["quarantine"]["xid"], 43);
+    }
+
+    #[test]
     fn admission_refusal_reuses_attempt_one() {
         let fixture = Fixture::new("admission");
         let mut starts = 0;
@@ -1002,6 +1187,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(class.name(), "ready");
@@ -1045,6 +1231,7 @@ mod tests {
                     std::thread::sleep(delay);
                     Ok(true)
                 },
+                || Ok(true),
             )
             .unwrap();
             assert_eq!(completion_status(class), Status::Infra);
@@ -1115,6 +1302,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(completion_status(class), Status::Infra);
@@ -1162,6 +1350,7 @@ mod tests {
             "c04",
             Instant::now() + START_LIMIT * ATTEMPTS,
             |_| Ok(true),
+            || Ok(true),
         )
         .unwrap();
         assert_eq!(stops, 1);
