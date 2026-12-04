@@ -2,6 +2,7 @@
 #include <ntifs.h>
 #include <dispmprt.h>
 #include "osvgpu/escape.h"
+#include "osvgpu/ringlog.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/rpc_poll.h"
@@ -1628,6 +1629,8 @@ static VOID osvgpu_wddm_graphics_timeout_worker(
     InterlockedExchange(&adapter->graphics_timeout_work_pending, 0);
 }
 
+#include "osvgpu_wddm_ringlog.inc"
+
 /* Called under graphics_submit_lock. There is one terminal poll per
  * timer lifetime: timeout leaves the head active and does not rearm.
  * Stop drains this write before the adapter can start again. */
@@ -1637,6 +1640,8 @@ static VOID osvgpu_wddm_queue_graphics_timeout_snapshot(
 {
     ULONGLONG qpc_time;
 
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_FAULT,
+        (ULONG)adapter->graphics_pending_fence_id, (ULONG)STATUS_IO_TIMEOUT);
     adapter->graphics_timeout_snapshot = (osvgpu_wddm_timeout_snapshot) {
         .version = 1,
         .timeout_count = timeout_count,
@@ -1757,6 +1762,7 @@ static void osvgpu_wddm_record_start_trace(ULONG stage, NTSTATUS status)
  * polled while a device start is in progress. */
 static void osvgpu_wddm_record_start_phase(ULONG phase, NTSTATUS status)
 {
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_START_PHASE, phase, (ULONG)status);
     osvgpu_wddm_record_qword(L"StartPhaseTrace",
                              ((ULONGLONG)phase << 32) | (ULONG)status);
 }
@@ -6390,6 +6396,14 @@ static NTSTATUS NTAPI osvgpu_wddm_stop_device(PVOID miniport_context)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS NTAPI osvgpu_wddm_stop_device_logged(PVOID miniport_context)
+{
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_STOP_ENTER, 0, 0);
+    const NTSTATUS status = osvgpu_wddm_stop_device(miniport_context);
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_STOP_RETURN, 0, (ULONG)status);
+    return status;
+}
+
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 static void osvgpu_wddm_release_adopt_session_pages(osvgpu_wddm_adapter *adapter)
 {
@@ -9655,6 +9669,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         packet16->version != OSVGPU_ESCAPE_VERSION)
         return STATUS_INVALID_PARAMETER;
     operation = packet16->operation;
+    if (operation == OSVGPU_ESCAPE_RINGLOG)
+        return osvgpu_ringlog_export(escape);
     if (operation == OSVGPU_ESCAPE_CAPTURE_SETUP_PROBE) {
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE && OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE
         return osvgpu_wddm_capture_setup_escape(adapter, escape);
@@ -16790,11 +16806,55 @@ static NTSTATUS APIENTRY osvgpu_wddm_present_tracked(
     return status;
 }
 
+static NTSTATUS APIENTRY osvgpu_wddm_stop_and_release_post_display_logged(
+    PVOID adapter, D3DDDI_VIDEO_PRESENT_TARGET_ID target_id,
+    PDXGK_DISPLAY_INFORMATION display_info)
+{
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_STOP_ENTER, 1, 0);
+    const NTSTATUS status =
+        osvgpu_wddm_stop_and_release_post_display(adapter, target_id, display_info);
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_STOP_RETURN, 1, (ULONG)status);
+    return status;
+}
+
+static NTSTATUS APIENTRY osvgpu_wddm_submit_command_logged(
+    HANDLE adapter, IN_CONST_PDXGKARG_SUBMITCOMMAND args)
+{
+    if (adapter != NULL && args != NULL && args->hContext != NULL)
+        osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, args->SubmissionFenceId, 0);
+    return osvgpu_wddm_submit_command(adapter, args);
+}
+
+#if OSVGPU_INTERNAL_GPUMMU
+static NTSTATUS APIENTRY osvgpu_wddm_submit_virtual_logged(
+    HANDLE adapter, IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL args)
+{
+    if (adapter != NULL && args != NULL)
+        osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, args->SubmissionFenceId, 1);
+    return osvgpu_wddm_submit_command_virtual(adapter, args);
+}
+#endif
+
+static NTSTATUS APIENTRY osvgpu_wddm_reset_from_timeout_logged(HANDLE adapter)
+{
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_RESET, 0, 0);
+    return osvgpu_wddm_reset_from_timeout(adapter);
+}
+
+static NTSTATUS APIENTRY osvgpu_wddm_reset_engine_logged(
+    HANDLE adapter, INOUT_PDXGKARG_RESETENGINE args)
+{
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_RESET, 1, 0);
+    return osvgpu_wddm_reset_engine(adapter, args);
+}
+
 NTSTATUS NTAPI DriverEntry(
     PDRIVER_OBJECT driver_object,
     PUNICODE_STRING registry_path)
 {
     DRIVER_INITIALIZATION_DATA initialization = {0};
+
+    KeInitializeSpinLock(&osvgpu_ringlog_lock);
 
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
     KeInitializeMutex(&osvgpu_wddm_unload_mutex, 0);
@@ -16802,7 +16862,7 @@ NTSTATUS NTAPI DriverEntry(
     initialization.Version = DXGKDDI_INTERFACE_VERSION;
     initialization.DxgkDdiAddDevice = osvgpu_wddm_add_device;
     initialization.DxgkDdiStartDevice = osvgpu_wddm_start_device;
-    initialization.DxgkDdiStopDevice = osvgpu_wddm_stop_device;
+    initialization.DxgkDdiStopDevice = osvgpu_wddm_stop_device_logged;
     initialization.DxgkDdiRemoveDevice = osvgpu_wddm_remove_device;
     initialization.DxgkDdiDispatchIoRequest = osvgpu_wddm_dispatch_io_request;
     initialization.DxgkDdiInterruptRoutine = osvgpu_wddm_interrupt;
@@ -16823,10 +16883,10 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiGetStandardAllocationDriverData =
         osvgpu_wddm_get_standard_allocation_driver_data;
     initialization.DxgkDdiPatch = osvgpu_wddm_patch_dma_buffer;
-    initialization.DxgkDdiSubmitCommand = osvgpu_wddm_submit_command;
+    initialization.DxgkDdiSubmitCommand = osvgpu_wddm_submit_command_logged;
 #if OSVGPU_INTERNAL_GPUMMU
     initialization.DxgkDdiSubmitCommandVirtual =
-        osvgpu_wddm_submit_command_virtual;
+        osvgpu_wddm_submit_virtual_logged;
 #else
     initialization.DxgkDdiSubmitCommandVirtual =
         osvgpu_wddm_submit_virtual_unavailable;
@@ -16834,7 +16894,7 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiPreemptCommand = osvgpu_wddm_preempt_command;
     initialization.DxgkDdiBuildPagingBuffer = osvgpu_wddm_build_paging_buffer;
     initialization.DxgkDdiResetFromTimeout =
-        osvgpu_wddm_reset_from_timeout;
+        osvgpu_wddm_reset_from_timeout_logged;
     initialization.DxgkDdiRestartFromTimeout =
         osvgpu_wddm_restart_from_timeout;
     initialization.DxgkDdiCollectDbgInfo =
@@ -16845,7 +16905,7 @@ NTSTATUS NTAPI DriverEntry(
         osvgpu_wddm_query_dependent_engine_group;
     initialization.DxgkDdiQueryEngineStatus =
         osvgpu_wddm_query_engine_status;
-    initialization.DxgkDdiResetEngine = osvgpu_wddm_reset_engine;
+    initialization.DxgkDdiResetEngine = osvgpu_wddm_reset_engine_logged;
     initialization.DxgkDdiGetNodeMetadata = osvgpu_wddm_get_node_metadata;
 #if OSVGPU_INTERNAL_GPUMMU
     initialization.DxgkDdiGetRootPageTableSize =
@@ -16910,7 +16970,7 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiQueryVidPnHWCapability =
         osvgpu_wddm_query_vidpn_hw_capability;
     initialization.DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
-        osvgpu_wddm_stop_and_release_post_display;
+        osvgpu_wddm_stop_and_release_post_display_logged;
     initialization.DxgkDdiSystemDisplayEnable =
         osvgpu_wddm_system_display_enable;
     initialization.DxgkDdiSystemDisplayWrite =

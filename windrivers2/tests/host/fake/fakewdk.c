@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* The fake kernel behind tests/host/fake/include (card PT-37): the services the
- * miniport imports, implemented for one host thread. See fakewdk.h for what a
+ * miniport imports. IRQL is thread-local and spinlocks can contend across
+ * host threads. Other services still assume single-threaded tests. See fakewdk.h for what a
  * test controls and tests/host/README.md for the model and its limits. */
 #include "fakewdk.h"
 
@@ -89,8 +90,8 @@ static int fault_hit(fake_fault fault)
 }
 
 /* ---- IRQL, processors -------------------------------------------------- */
-static KIRQL irql;
-static unsigned locks_held, critical_regions;
+static _Thread_local KIRQL irql;
+static _Thread_local unsigned locks_held, critical_regions;
 KIRQL fake_irql(void) { return irql; }
 unsigned fake_locks_held(void) { return locks_held; }
 KIRQL KeGetCurrentIrql(void) { return irql; }
@@ -401,10 +402,15 @@ BOOLEAN RtlEqualSid(PSID a, PSID b)
         !memcmp(a->Authority, b->Authority, sizeof(a->Authority)) &&
         !memcmp(a->SubAuthority, b->SubAuthority, a->SubAuthorityCount * sizeof(ULONG));
 }
+static BOOLEAN privilege_granted = TRUE;
+void fake_set_privilege_granted(BOOLEAN granted) { privilege_granted = granted; }
+
 BOOLEAN SeSinglePrivilegeCheck(LUID privilege, KPROCESSOR_MODE mode)
 {
     (void)privilege; (void)mode;
-    return TRUE;
+    if (irql != PASSIVE_LEVEL)
+        fake_fatal("SeSinglePrivilegeCheck above PASSIVE_LEVEL");
+    return privilege_granted;
 }
 NTSTATUS ZwQuerySecurityObject(HANDLE handle, SECURITY_INFORMATION information,
                                PSECURITY_DESCRIPTOR descriptor, ULONG length, PULONG needed)
@@ -422,20 +428,25 @@ NTSTATUS ZwQuerySecurityObject(HANDLE handle, SECURITY_INFORMATION information,
 void KeInitializeSpinLock(PKSPIN_LOCK lock) { *lock = 0; }
 void KeAcquireSpinLock(PKSPIN_LOCK lock, PKIRQL old)
 {
-    if (*lock)
-        fake_fatal("spin lock %p acquired twice (deadlock)", (void *)lock);
     if (irql > DISPATCH_LEVEL)
         fake_fatal("KeAcquireSpinLock above DISPATCH_LEVEL");
-    *lock = 1;
     *old = irql;
     irql = DISPATCH_LEVEL;
+    const ULONG_PTR owner = (ULONG_PTR)&irql;
+    ULONG_PTR expected = 0;
+    while (!__atomic_compare_exchange_n(lock, &expected, owner, FALSE,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (expected == owner)
+            fake_fatal("spin lock %p acquired twice (deadlock)", (void *)lock);
+        expected = 0;
+    }
     ++locks_held;
 }
 void KeReleaseSpinLock(PKSPIN_LOCK lock, KIRQL old)
 {
-    if (!*lock)
+    if (__atomic_load_n(lock, __ATOMIC_RELAXED) != (ULONG_PTR)&irql)
         fake_fatal("spin lock %p released but not held", (void *)lock);
-    *lock = 0;
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
     irql = old;
     --locks_held;
 }
@@ -1266,6 +1277,7 @@ void fake_reset(void)
     rm_requests = rm_doorbells = 0;
     irql = PASSIVE_LEVEL;
     locks_held = critical_regions = 0;
+    privilege_granted = TRUE;
     clock_100ns = 0;
     delay_hook = NULL;
     physical_override_address = NULL;

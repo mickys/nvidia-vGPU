@@ -59,6 +59,7 @@ void fake_override_physical_address(PVOID address, LONGLONG value);
 
 /* ---- Locks and IRQL -------------------------------------------------------- */
 KIRQL fake_irql(void);
+void fake_set_privilege_granted(BOOLEAN granted);
 /* Spin locks, fast mutexes and kernel mutexes currently held. */
 unsigned fake_locks_held(void);
 
