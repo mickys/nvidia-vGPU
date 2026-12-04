@@ -589,6 +589,18 @@ mod cancellation {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains(error), "{output:?}");
         assert!(!marker.exists(), "virsh ran despite invalid push payload");
+        // A refused push starts no reaper either: no `record-reaper` names this fixture's log.
+        let log = fixture.log.to_str().unwrap().as_bytes().to_vec();
+        let reapers = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read(entry.path().join("cmdline")).ok())
+            .filter(|cmdline| {
+                let args = cmdline.split(|byte| *byte == 0).collect::<Vec<_>>();
+                args.contains(&&b"record-reaper"[..]) && args.contains(&log.as_slice())
+            })
+            .count();
+        assert_eq!(reapers, 0, "reaper started for a refused push");
         assert_eq!(fs::read_to_string(&fixture.log).unwrap(), HEADER);
     }
 

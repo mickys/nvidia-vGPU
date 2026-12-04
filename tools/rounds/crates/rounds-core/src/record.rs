@@ -268,10 +268,26 @@ fn save_payload(log: &Path, token: &str, digest: &str, bytes: &[u8]) -> io::Resu
             Err(error) => return Err(io::Error::other(error)),
         }
     }
+    // A saver holds this directory lock from creation through rename. Any
+    // recorder temporary file visible under the lock is from an aborted save.
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let parts = name.as_encoded_bytes().split(|byte| *byte == b'.').collect::<Vec<_>>();
+        let is_hex =
+            |part: &[u8], len| part.len() == len && part.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if let [b"", digest, token, b"tmp"] = parts.as_slice()
+            && is_hex(digest, 64)
+            && is_hex(token, 16)
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
     let path = dir.join(digest);
     if path.try_exists()? {
         if crate::sha256_file(&path)? == digest {
-            return Ok(());
+            return lock.sync_all();
         }
         return Err(io::Error::other("existing payload digest mismatch"));
     }
@@ -283,6 +299,7 @@ fn save_payload(log: &Path, token: &str, digest: &str, bytes: &[u8]) -> io::Resu
         .open(&temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    crate::job::checkpoint("recorder-before-payload-rename");
     fs::rename(&temp, path)?;
     lock.sync_all()
 }
@@ -332,13 +349,20 @@ pub fn reaper_entry(args: &[OsString]) -> u8 {
     {
         return 64;
     }
-    match reap(io::stdin().lock(), token, path, depth, argv) {
+    match reap(io::stdin().lock(), token, path, depth, argv, || token_groups(token)) {
         Ok(()) => 0,
         Err(_) => 70,
     }
 }
 
-fn reap(input: impl BufRead, token: &str, log: &Path, depth: u32, argv: Vec<String>) -> io::Result<()> {
+fn reap(
+    input: impl BufRead,
+    token: &str,
+    log: &Path,
+    depth: u32,
+    argv: Vec<String>,
+    scan: impl FnMut() -> io::Result<BTreeMap<i32, Vec<i32>>>,
+) -> io::Result<()> {
     let start = Instant::now();
     let mut pgid = None;
     for line in input.lines() {
@@ -350,7 +374,7 @@ fn reap(input: impl BufRead, token: &str, log: &Path, depth: u32, argv: Vec<Stri
             pgid = group.parse::<i32>().ok().filter(|group| *group > 1);
         }
     }
-    let mut cancelled = cancel(pgid, || token_groups(token))?;
+    let mut cancelled = cancel(pgid, scan)?;
     cancelled.units = units(&argv);
     for line in io::BufReader::new(File::open(log)?).lines() {
         let line = line?;
@@ -444,6 +468,7 @@ fn cancel(
         units: Vec::new(),
     };
     let mut termed = BTreeSet::new();
+    let mut last_known = BTreeMap::new();
     let deadline = Instant::now() + GRACE;
     while Instant::now() < deadline {
         if let Ok(groups) = scan() {
@@ -452,29 +477,30 @@ fn cancel(
                     cancelled.term_sent |= signal_group(group, libc::SIGTERM)?;
                 }
             }
+            last_known = groups;
         }
         thread::sleep(SCAN_INTERVAL);
     }
     let deadline = Instant::now() + GRACE;
     loop {
-        let groups = match scan() {
-            Ok(groups) => groups,
-            Err(_) if Instant::now() < deadline => {
-                thread::sleep(SCAN_INTERVAL);
-                continue;
+        if let Ok(groups) = scan() {
+            last_known = groups;
+            if last_known.is_empty() || Instant::now() >= deadline {
+                break;
             }
-            Err(error) => return Err(error),
-        };
-        if groups.is_empty() || Instant::now() >= deadline {
-            cancelled.survivors = groups.into_values().flatten().collect();
-            cancelled.survivors.sort_unstable();
-            return Ok(cancelled);
-        }
-        for group in groups.keys().copied() {
-            cancelled.kill_sent |= signal_group(group, libc::SIGKILL)?;
+            for group in last_known.keys().copied() {
+                cancelled.kill_sent |= signal_group(group, libc::SIGKILL)?;
+            }
+        } else if Instant::now() >= deadline {
+            // Preserve the last observation for the cancellation line. A failed
+            // scan cannot authorize a signal to any of those groups.
+            break;
         }
         thread::sleep(SCAN_INTERVAL);
     }
+    cancelled.survivors = last_known.into_values().flatten().collect();
+    cancelled.survivors.sort_unstable();
+    Ok(cancelled)
 }
 
 #[cfg(test)]
@@ -500,6 +526,11 @@ mod tests {
         let Ok(mode) = std::env::var("ROUNDS_TEST_RECORDER_WRAPPER") else {
             return;
         };
+        if mode == "recorder-before-payload-rename" {
+            let log = PathBuf::from(required(LOG).unwrap());
+            save_payload(&log, "0123456789abcdef", &stdin_digest(b"abc"), b"abc").unwrap();
+            panic!("payload save passed checkpoint");
+        }
         let (name, args, timeout) = match mode.as_str() {
             "recorder-before-p" | "ionice" => {
                 let (name, next) = if mode == "recorder-before-p" {
@@ -665,6 +696,108 @@ mod tests {
         assert!(kill_scans >= 2);
         assert!(!cancelled.term_sent && !cancelled.kill_sent);
         assert!(cancelled.survivors.is_empty());
+    }
+
+    #[test]
+    fn next_payload_save_removes_temporary_file_left_by_killed_recorder() {
+        let stage = "recorder-before-payload-rename";
+        let mut fixture = Fixture::start(stage);
+        fixture.kill_at_checkpoint(stage);
+        let dir = fixture.root.join("payloads");
+        let digest = stdin_digest(b"abc");
+        let abandoned = dir.join(format!(".{digest}.0123456789abcdef.tmp"));
+        assert_eq!(fs::read(&abandoned).unwrap(), b"abc");
+        assert!(!dir.join(&digest).exists());
+        let published = dir.join(stdin_digest(b"existing"));
+        fs::write(&published, b"existing").unwrap();
+        let unrelated = dir.join(".unrelated.tmp");
+        fs::write(&unrelated, b"keep").unwrap();
+
+        save_payload(&fixture.log, "fedcba9876543210", &digest, b"abc").unwrap();
+
+        assert!(!abandoned.exists(), "stale payload temp survived the next save");
+        assert_eq!(fs::read(dir.join(digest)).unwrap(), b"abc");
+        assert_eq!(fs::read(published).unwrap(), b"existing");
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn reaper_terms_a_carrier_first_seen_after_two_seconds() {
+        // v7.3 r8, 9.8 step 4 test 1: a carrier whose environ reads empty at first is signalled once it shows.
+        let spawn = || Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let (mut early, mut late) = (spawn(), spawn());
+        let group = |child: &Child| i32::try_from(child.id()).unwrap();
+        let (early_group, late_group) = (group(&early), group(&late));
+        let live = |pgid: i32| proc_stat(pgid).unwrap().is_some_and(|stat| !stat.zombie);
+        let start = Instant::now();
+        let cancelled = cancel(None, || {
+            let mut groups = BTreeMap::new();
+            if live(early_group) {
+                groups.insert(early_group, vec![early_group]);
+            }
+            if start.elapsed() >= Duration::from_secs(2) && live(late_group) {
+                groups.insert(late_group, vec![late_group]);
+            }
+            Ok(groups)
+        })
+        .unwrap();
+        assert!(start.elapsed() >= GRACE);
+        assert_eq!(early.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(late.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(cancelled.term_sent && !cancelled.kill_sent && cancelled.survivors.is_empty());
+    }
+
+    fn cancellation_line_after_persistent_scan_failure(carrier: bool) {
+        let token = if carrier {
+            "0000000000000001"
+        } else {
+            "0000000000000000"
+        };
+        let log = std::env::temp_dir().join(format!("pt18-scan-failure-{}-{token}.jsonl", std::process::id()));
+        fs::write(&log, "{}\n").unwrap();
+        let mut child = carrier.then(|| Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap());
+        let pid = child.as_ref().map(|child| i32::try_from(child.id()).unwrap());
+        let mut last_known = BTreeMap::new();
+        if let Some(pid) = pid {
+            last_known.insert(pid, vec![pid]);
+        }
+        let start = Instant::now();
+        let result = reap(&b""[..], token, &log, 0, vec!["qemu-img".into()], || {
+            if !last_known.is_empty() {
+                return Ok(std::mem::take(&mut last_known));
+            }
+            Err(io::Error::other("scan failed"))
+        });
+        let lines = fs::read_to_string(&log).unwrap();
+        fs::remove_file(&log).unwrap();
+        if let Some(child) = &mut child {
+            let status = child.try_wait().unwrap().unwrap_or_else(|| {
+                child.kill().unwrap();
+                child.wait().unwrap()
+            });
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+        }
+        result.unwrap();
+        assert!(start.elapsed() >= 2 * GRACE);
+        let mut lines = lines.lines().skip(1);
+        let line: Exchange = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(line.call.as_deref(), Some(token));
+        let cancelled = line.cancelled.unwrap();
+        assert_eq!(cancelled.cause, "wrapper-ended");
+        assert_eq!(cancelled.survivors, pid.into_iter().collect::<Vec<_>>());
+        assert_eq!(cancelled.term_sent, carrier);
+        assert!(!cancelled.kill_sent);
+    }
+
+    #[test]
+    fn persistent_scan_failure_records_last_known_carrier() {
+        cancellation_line_after_persistent_scan_failure(true);
+    }
+
+    #[test]
+    fn persistent_scan_failure_records_cancellation_without_known_carriers() {
+        cancellation_line_after_persistent_scan_failure(false);
     }
 
     #[test]
