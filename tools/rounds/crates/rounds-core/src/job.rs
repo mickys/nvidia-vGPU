@@ -2763,6 +2763,8 @@ fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<
     }
     checkpoint("removing");
     state.remove(&paths.job)?;
+    #[cfg(target_os = "linux")]
+    let _ = crate::queue::retirement::notify(state);
     checkpoint("job-removed");
     event.bytes = Some(bytes);
     state.ledger()?.record_removed(event)

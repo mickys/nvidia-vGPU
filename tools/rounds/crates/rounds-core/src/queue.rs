@@ -1,4 +1,8 @@
 //! Durable queue and slot dispatch. The guest implementation is supplied by the caller.
+#[cfg(target_os = "linux")]
+pub(crate) mod retirement;
+#[cfg(target_os = "linux")]
+pub use retirement::JobRetirement;
 
 use crate::admission::{AdmissionWait, Recent};
 use crate::host::xid;
