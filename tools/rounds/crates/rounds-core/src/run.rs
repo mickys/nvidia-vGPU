@@ -182,6 +182,11 @@ fn group_plans(
         .collect()
 }
 
+/// DESIGN §2. The artifact commits to the tree, profile, and build toolchain.
+pub fn snapshot_key(artifact: &str, base: &str) -> io::Result<String> {
+    crate::sha256(format!("rounds-snapshot v1\nartifact {artifact}\nbase {base}\n").as_bytes())
+}
+
 /// Inputs resolved by the offline or native adapter after obtaining the lease.
 pub struct Package {
     pub artifact: Artifact,
@@ -237,7 +242,8 @@ pub trait Backend: Sync {
     }
     fn gate_passed(&self, spec: &Pending) -> io::Result<bool>;
     fn artifact(&self, job: &mut Job<'_>, plan: &Plan, timeout: Duration) -> io::Result<Package>;
-    fn prepare(&self, slot: &str, reset: bool, cold: bool, timeout: Duration) -> io::Result<Child>;
+    fn prepare(&self, slot: &str, snapshot_artifact: Option<&str>, timeout: Duration) -> io::Result<Child>;
+    fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
     fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
@@ -462,6 +468,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn work(&mut self, reset: bool) -> StepResult<()> {
+        let run_started = Instant::now();
         self.boundary("artifact")?;
         let start = Instant::now();
         let artifact = self
@@ -477,34 +484,41 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
         self.boundary("child-prepare")?;
         let start = Instant::now();
+        let snapshot_artifact = (!reset && !self.block.cold).then_some(package.artifact.key.as_str());
         let child = self.dispatch.backend.prepare(
             self.slot,
-            reset,
-            self.block.cold,
-            Duration::from_secs(if reset || self.block.cold { 300 } else { 900 }),
+            snapshot_artifact,
+            Duration::from_secs(if snapshot_artifact.is_some() { 900 } else { 300 }),
         );
         self.child_touched = !child
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported);
         let child = self.io_step("child-prepare", start, child, "host-command-failed")?;
-        if (reset || self.block.cold) && child.snapshot.as_ref().is_some_and(|snapshot| snapshot.used) {
+        let key = snapshot_key(&package.artifact.key, &child.base_id)?;
+        let restored = child.snapshot.as_ref().is_some_and(|snapshot| snapshot.used);
+        if restored && (reset || self.block.cold || child.snapshot.as_ref().unwrap().key != key) {
             return Err(StepError::infra("unexpected snapshot restore"));
         }
         self.block.base_id = child.base_id.clone();
         self.block.snapshot = child.snapshot.clone();
-        if self.block.snapshot.as_ref().is_none_or(|snapshot| !snapshot.used) {
+        if !restored {
             self.job.record_slot_reset(self.slot);
-            self.lifecycle("child-start", Lifecycle::Start, true)?;
         }
-        self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
-        self.connect("install-hello")?;
-        self.package_dir = Some(package.guest_directory.clone());
-        self.install(&package)?;
-        let boot_id = self.runner()?.hello.boot_id.clone();
-        self.restart()?;
-        if self.runner()?.hello.boot_id == boot_id {
-            self.event("runner-lost", "runner-hello", "cold restart retained the old boot ID");
-            return Err(StepError::infra("cold restart retained the old boot ID"));
+        self.lifecycle("child-start", Lifecycle::Start, true)?;
+        if restored {
+            self.connect("runner-hello")?;
+            self.package_dir = Some(package.guest_directory.clone());
+        } else {
+            self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
+            self.connect("install-hello")?;
+            self.package_dir = Some(package.guest_directory.clone());
+            self.install(&package)?;
+            let boot_id = self.runner()?.hello.boot_id.clone();
+            self.restart()?;
+            if self.runner()?.hello.boot_id == boot_id {
+                self.event("runner-lost", "runner-hello", "cold restart retained the old boot ID");
+                return Err(StepError::infra("cold restart retained the old boot ID"));
+            }
         }
         self.boundary("binding")?;
         let start = Instant::now();
@@ -517,8 +531,25 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if binding_invalid {
             return Ok(());
         }
+        if !self.block.cold && !restored {
+            self.runner = None;
+            self.lifecycle("snapshot-stop", Lifecycle::Stop, true)?;
+            self.boundary("snapshot-create")?;
+            let start = Instant::now();
+            let saved = self
+                .dispatch
+                .backend
+                .create_snapshot(self.slot, &key, Duration::from_secs(900));
+            self.io_step("snapshot-create", start, saved, "host-command-failed")?;
+            self.block.snapshot = Some(result::Snapshot { key, used: false });
+            self.lifecycle("snapshot-start", Lifecycle::Start, true)?;
+            self.connect("snapshot-hello")?;
+        }
         for index in 0..self.block.tests.len() {
             self.boundary("test")?;
+            if index == 0 {
+                self.timing("first-test", run_started, Status::Pass);
+            }
             self.test(index, &package, &child)?;
         }
         Ok(())

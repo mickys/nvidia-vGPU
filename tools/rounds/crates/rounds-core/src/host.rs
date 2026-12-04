@@ -13,6 +13,7 @@ use std::time::Duration;
 pub mod admission;
 pub mod guest;
 pub mod lifecycle;
+pub mod snapshot;
 mod start;
 pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_child};
 mod stop;

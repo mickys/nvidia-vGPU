@@ -451,10 +451,26 @@ impl Backend for Deployment<'_> {
         })
     }
 
-    fn prepare(&self, _: &str, _: bool, _: bool, _: Duration) -> io::Result<Child> {
+    fn prepare(&self, _: &str, _: Option<&str>, _: Duration) -> io::Result<Child> {
         // PT-18's public host CLI does not yet expose a reset and the binding
         // metadata required to start a managed child safely.
         Err(host::unsupported("PT-18 host child preparation is unavailable"))
+    }
+
+    fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()> {
+        let reply = self
+            .settings
+            .edi
+            .request(&["snapshot", "create", slot, key], &[], timeout)?;
+        if reply.exit != 0 || reply.data["found"] != true {
+            return Err(io::Error::other(
+                reply
+                    .refused_reason
+                    .or(reply.error)
+                    .unwrap_or_else(|| reply.data.to_string()),
+            ));
+        }
+        Ok(())
     }
 
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {

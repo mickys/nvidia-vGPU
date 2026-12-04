@@ -92,6 +92,9 @@ struct Fake<'a> {
     starts: AtomicUsize,
     connections: AtomicUsize,
     calls: Mutex<Vec<String>>,
+    snapshots: Option<&'a Mutex<BTreeSet<String>>>,
+    base: &'a str,
+    restored: std::sync::atomic::AtomicBool,
     binding_clock: Instant,
     binding_elapsed: AtomicUsize,
 }
@@ -162,15 +165,22 @@ impl<'a> Backend for &'a Fake<'a> {
         })
     }
 
-    fn prepare(&self, slot: &str, _: bool, cold: bool, timeout: Duration) -> io::Result<Child> {
+    fn prepare(&self, slot: &str, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         assert_eq!(slot, "c01");
-        assert!(cold);
-        assert_eq!(timeout, Duration::from_secs(300));
-        self.calls.lock().unwrap().push("prepare".into());
+        assert_eq!(timeout, Duration::from_secs(if artifact.is_some() { 900 } else { 300 }));
+        let key = artifact.map(|artifact| snapshot_key(artifact, self.base)).transpose()?;
+        let snapshot = key.filter(|key| self.snapshots.is_some_and(|cache| cache.lock().unwrap().contains(key)));
+        let used = snapshot.is_some();
+        self.restored.store(used, Ordering::Relaxed);
+        let mut calls = self.calls.lock().unwrap();
+        calls.push("prepare".into());
+        if self.snapshots.is_some() {
+            calls.push(if used { "restore" } else { "reset" }.into());
+        }
         Ok(Child {
-            base_id: "b0003".into(),
+            base_id: self.base.into(),
             base_recorded: true,
-            snapshot: None,
+            snapshot: snapshot.map(|key| result::Snapshot { key, used }),
             instance_id: "PCI".into(),
             runner_path: r"C:\Windows\RoundsRunner.exe".into(),
             expected_runner_sha256: DIGEST.into(),
@@ -180,6 +190,17 @@ impl<'a> Backend for &'a Fake<'a> {
                 mdev_type: "nvidia-1".into(),
             },
         })
+    }
+
+    fn create_snapshot(&self, _: &str, key: &str, timeout: Duration) -> io::Result<()> {
+        assert_eq!(timeout, Duration::from_secs(900));
+        self.calls.lock().unwrap().push("snapshot-create".into());
+        self.snapshots
+            .expect("unexpected snapshot creation")
+            .lock()
+            .unwrap()
+            .insert(key.into());
+        Ok(())
     }
 
     fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
@@ -222,7 +243,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 "boot_id":format!("{boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
             }),
         );
-        if boot == 0 {
+        if boot == 0 && !self.restored.load(Ordering::Relaxed) {
             reply(
                 &mut wire,
                 1,
@@ -238,18 +259,21 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
             }
         } else {
-            reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
-            let sys_digest = if self.case == Case::Binding {
-                "b".repeat(64)
-            } else {
-                DIGEST.into()
-            };
-            reply(
-                &mut wire,
-                2,
-                json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST}]}),
-            );
-            let mut id = 3;
+            let mut id = 1;
+            if boot != 2 {
+                reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
+                let sys_digest = if self.case == Case::Binding {
+                    "b".repeat(64)
+                } else {
+                    DIGEST.into()
+                };
+                reply(
+                    &mut wire,
+                    2,
+                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST}]}),
+                );
+                id = 3;
+            }
             if !matches!(self.case, Case::Binding | Case::BindingTimeout) {
                 reply(&mut wire, id, json!({"problem_code":0}));
                 id += 1;
@@ -298,6 +322,17 @@ impl<'a> Backend for &'a Fake<'a> {
 }
 
 fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected: &[&str]) {
+    check_run(case, status, test, events, expected, ("b0003", true, None));
+}
+
+fn check_run(
+    case: Case,
+    status: Status,
+    test: TestStatus,
+    events: &[&str],
+    expected: &[&str],
+    (base, cold, snapshots): (&str, bool, Option<&Mutex<BTreeSet<String>>>),
+) -> Document {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
         "rounds-run-{}-{}",
@@ -317,7 +352,7 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
-    let plan = plans(source, Selection::Tests(TEST), None, true)
+    let plan = plans(source, Selection::Tests(TEST), None, cold)
         .unwrap()
         .remove("default")
         .unwrap();
@@ -331,6 +366,9 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),
+        base,
+        snapshots,
+        restored: Default::default(),
         binding_clock: Instant::now(),
         binding_elapsed: AtomicUsize::new(0),
     };
@@ -365,7 +403,13 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     )
     .unwrap();
     assert_eq!(fake.posts.load(Ordering::Relaxed), usize::from(case != Case::NoPost));
-    assert_eq!(result.status, status);
+    assert_eq!(
+        result.status,
+        status,
+        "{}: {:?}",
+        result.summary,
+        fake.calls.lock().unwrap()
+    );
     assert_eq!(result.exit_code, status.exit_code());
     assert_eq!(result.run_block().unwrap().tests[0].status, test);
     if case == Case::BindingTimeout {
@@ -404,6 +448,7 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
             "needs-reset"
         }
     );
+    written
 }
 
 const NORMAL: &[&str] = &[
@@ -425,6 +470,64 @@ const NORMAL: &[&str] = &[
     "Stop",
     "PullEvidence",
 ];
+
+#[test]
+fn snapshot_reuse_skips_install_and_preserves_verdict() {
+    let cache = Mutex::new(BTreeSet::new());
+    let mut first_calls = NORMAL.to_vec();
+    first_calls.splice(2..2, ["reset"]);
+    first_calls.splice(12..12, ["Stop", "snapshot-create", "Start", "hello"]);
+    let run = |base, cold, calls: &[&str]| {
+        check_run(
+            Case::Pass,
+            Status::Pass,
+            TestStatus::Pass,
+            &[],
+            calls,
+            (base, cold, Some(&cache)),
+        )
+    };
+    let first = run("b0003", false, &first_calls);
+    let warm = run(
+        "b0003",
+        false,
+        &[
+            "artifact",
+            "prepare",
+            "restore",
+            "Start",
+            "hello",
+            "driver_files",
+            "hash",
+            "device",
+            "exec",
+            "ringlog",
+            "eventlog",
+            "Stop",
+            "PullEvidence",
+        ],
+    );
+    let mut cold_calls = NORMAL.to_vec();
+    cold_calls.insert(2, "reset");
+    let cold = run("b0003", true, &cold_calls);
+    let other = run("b0004", false, &first_calls);
+
+    let first_snapshot = first.run_block().unwrap().snapshot.unwrap();
+    let warm_snapshot = warm.run_block().unwrap().snapshot.unwrap();
+    assert!(!first_snapshot.used && warm_snapshot.used);
+    assert_eq!(first_snapshot.key, warm_snapshot.key);
+    assert!(cold.run_block().unwrap().snapshot.is_none());
+    assert_ne!(other.run_block().unwrap().snapshot.unwrap().key, first_snapshot.key);
+    assert!(first.timings.steps.iter().any(|step| step.name == "snapshot-create"));
+    assert!(!warm.timings.steps.iter().any(|step| matches!(
+        step.name.as_str(),
+        "snapshot-create" | "install" | "install-hello" | "restart-stop" | "restart-start"
+    )));
+    assert_eq!(
+        first.block["run"]["tests"][0]["judged_lines"],
+        warm.block["run"]["tests"][0]["judged_lines"]
+    );
+}
 
 #[test]
 fn pass() {
@@ -637,6 +740,9 @@ fn check_refusal(risky: bool) {
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),
+        base: "b0003",
+        snapshots: None,
+        restored: Default::default(),
         binding_clock: Instant::now(),
         binding_elapsed: AtomicUsize::new(0),
     };
