@@ -287,8 +287,8 @@ impl SlotBackend for DaemonBackend<'_> {
         super::super::result::post_run(self.0, result)
     }
 
-    fn after_background_run(&self, result: &Document) {
-        if let Err(error) = batch::resume(self.0, result) {
+    fn after_background_run(&self, result: &Document, shutdown: &dyn Fn() -> bool) {
+        if let Err(error) = batch::resume(self.0, result, shutdown) {
             eprintln!("{}: batch continuation: {}", result.job_id, error.reason);
         }
     }

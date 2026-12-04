@@ -14,12 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const SLOT_LEASE: &str = "slot-lease";
 const SLOTS: [&str; 4] = ["c01", "c02", "c03", "c04"];
+const CONTROL_POLL: Duration = Duration::from_millis(50);
 const RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize, Serialize)]
@@ -421,7 +423,7 @@ pub(crate) fn recover_cancellations(state: &State, errors: &mut BTreeMap<String,
 }
 
 pub trait SlotBackend: Sync {
-    fn after_background_run(&self, _: &Document) {}
+    fn after_background_run(&self, _: &Document, _: &dyn Fn() -> bool) {}
 
     fn slots(&self) -> &[&str];
 
@@ -828,16 +830,48 @@ pub fn run_local(
     spec: Pending,
     priority: Option<u8>,
 ) -> io::Result<Document> {
-    run_local_with(
+    run_local_until(state, backend, spec, priority, &|| false)
+}
+
+/// Stop waiting for admission when the daemon shuts down. Admitted jobs finish normally.
+pub fn run_local_until(
+    state: &State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+    shutdown: &dyn Fn() -> bool,
+) -> io::Result<Document> {
+    run_local_admission(
         state,
         backend,
         spec,
         priority,
         || measure_admission(state, Measurement::sample_cpu, |cpu| read_measurement(state, &cpu)),
-        || thread::sleep(RETRY),
+        || wait_until_retry(RETRY, shutdown),
+        shutdown,
     )
 }
 
+pub fn check_shutdown(shutdown: &dyn Fn() -> bool) -> io::Result<()> {
+    if shutdown() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown"));
+    }
+    Ok(())
+}
+
+pub fn wait_until_retry(delay: Duration, shutdown: &dyn Fn() -> bool) -> io::Result<()> {
+    let deadline = Instant::now() + delay;
+    loop {
+        check_shutdown(shutdown)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(CONTROL_POLL));
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn run_local_with<'a>(
     state: &'a State,
     backend: &impl SlotBackend,
@@ -845,6 +879,29 @@ pub(crate) fn run_local_with<'a>(
     priority: Option<u8>,
     measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     mut wait_retry: impl FnMut(),
+) -> io::Result<Document> {
+    run_local_admission(
+        state,
+        backend,
+        spec,
+        priority,
+        measure,
+        || {
+            wait_retry();
+            Ok(())
+        },
+        &|| false,
+    )
+}
+
+fn run_local_admission<'a>(
+    state: &'a State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+    measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
+    mut wait_retry: impl FnMut() -> io::Result<()>,
+    shutdown: &dyn Fn() -> bool,
 ) -> io::Result<Document> {
     let priority = priority.unwrap_or(5);
     if priority > 9 || job_id_kind(&spec.job_id) != Some(spec.kind.as_str()) || spec.schema != "rounds.result/1" {
@@ -858,6 +915,7 @@ pub(crate) fn run_local_with<'a>(
     let mut seq = None;
     let mut wait: Option<AdmissionWait> = None;
     loop {
+        check_shutdown(shutdown)?;
         let ordered = !(spec.kind == "child" && spec.request["action"] == "stop") && serve_running(state)?;
         let (scheduler, measured) = measure()?;
         let recent = Recent::read(state)?.bounds();
@@ -958,6 +1016,7 @@ pub(crate) fn run_local_with<'a>(
                     if let Some(wait) = &wait {
                         result.infra_events.push(wait.event("admission")?);
                     }
+                    check_shutdown(shutdown)?;
                     let job = admit(&scheduler, result, &mut slots)?;
                     drop(scheduler);
                     return run_leased(state, backend, job, slots, reset);
@@ -1000,7 +1059,7 @@ pub(crate) fn run_local_with<'a>(
         }
         AdmissionWait::record(&mut wait, reason);
         drop(scheduler);
-        wait_retry();
+        wait_retry()?;
     }
 }
 
@@ -1083,7 +1142,17 @@ fn dispatch<'a>(
     measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     poll: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
+    let stopping = AtomicBool::new(false);
     thread::scope(|scope| {
+        // Signal workers on errors too, before the scope joins them.
+        struct StopOnExit<'a>(&'a AtomicBool);
+        impl Drop for StopOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let stop_on_exit = StopOnExit(&stopping);
+        let shutdown = || stopping.load(Ordering::Acquire);
         let (send, receive) = mpsc::channel();
         let mut retry_at = Instant::now();
         let mut workers = Vec::new();
@@ -1159,15 +1228,16 @@ fn dispatch<'a>(
                     let send = send.clone();
                     workers.push(scope.spawn(move || {
                         let outcome = run_leased(state, backend, job, slots, reset)
-                            .map(|result| backend.after_background_run(&result));
+                            .map(|result| backend.after_background_run(&result, &shutdown));
                         let _ = send.send(outcome);
                     }));
                 }
                 queue_modified = fs::metadata(&queue_path).and_then(|metadata| metadata.modified()).ok();
                 retry_at = Instant::now() + RETRY;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(CONTROL_POLL);
         }
+        drop(stop_on_exit);
         for worker in workers {
             worker.join().map_err(|_| io::Error::other("slot worker panicked"))?;
         }
@@ -1291,6 +1361,59 @@ fn run_leased(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn shutdown_interrupts_local_admission_wait() {
+        struct NoAdmission;
+        impl SlotBackend for NoAdmission {
+            fn slots(&self) -> &[&str] {
+                &[]
+            }
+
+            fn supports(&self, kind: &str) -> bool {
+                kind == "build"
+            }
+
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                panic!("unadmitted job reached the backend");
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("rounds-admission-shutdown-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let draft = Document::decode(include_bytes!("../../../tests/fixtures/results/build.json")).unwrap();
+        let stopping = AtomicBool::new(false);
+        let shutdown = || stopping.load(Ordering::Acquire);
+        let started = Instant::now();
+        let result = thread::scope(|scope| {
+            let (waiting, ready) = mpsc::channel();
+            let stopping = &stopping;
+            scope.spawn(move || {
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                stopping.store(true, Ordering::Release);
+            });
+            run_local_admission(
+                &state,
+                &NoAdmission,
+                Pending::from(&draft),
+                None,
+                || Ok((state.scheduler()?, None)),
+                || {
+                    waiting.send(()).unwrap();
+                    wait_until_retry(Duration::from_secs(3), &shutdown)
+                },
+                &shutdown,
+            )
+        });
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown did not wake the admission wait"
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn cancel_before_backend_starts_publishes_and_releases_slot() {

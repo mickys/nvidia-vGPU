@@ -24,6 +24,7 @@ struct BatchRun<'a> {
     base: String,
     repo: PathBuf,
     priority: Option<u8>,
+    shutdown: &'a dyn Fn() -> bool,
 }
 
 pub(in super::super) fn execute(
@@ -38,11 +39,12 @@ pub(in super::super) fn execute(
         state,
         caller,
         values.get("--priority").and_then(|value| value.parse().ok()),
+        &|| false,
     )?;
     let candidates = batch.candidates(refs)?;
     if flags.contains("--no-wait") {
         let mut first = batch
-            .prepare(&candidates, 0)?
+            .prepare(&candidates, 0, &BTreeSet::new())?
             .into_iter()
             .next()
             .ok_or_else(|| error(70, "batch prepared no runs"))?;
@@ -52,8 +54,8 @@ pub(in super::super) fn execute(
         return output(vec![result], json_mode);
     }
     let mut results = Vec::new();
-    bisect(&candidates, |group, step| {
-        let documents = batch.probe(group, step)?;
+    bisect(&candidates, |group, step, retry| {
+        let documents = batch.probe(group, step, retry)?;
         let verdict = verdict(&documents)?;
         for doc in documents {
             results.push(serde_json::to_value(doc).map_err(io::Error::other)?);
@@ -63,97 +65,137 @@ pub(in super::super) fn execute(
     output(results, json_mode)
 }
 
-pub(super) fn resume(state: &State, first: &Document) -> Result<(), Error> {
+pub(super) fn resume(state: &State, first: &Document, shutdown: &dyn Fn() -> bool) -> Result<(), Error> {
     if first.kind != "run" || first.request["no_wait"] != true || !matches!(first.status, Status::Pass | Status::Fail) {
         return Ok(());
     }
     let Some(run) = first.run_block()?.batch else {
         return Ok(());
     };
-    let refs = run.refs.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut batch = BatchRun::load(
-        state,
-        &first.caller,
-        first.request["priority"].as_u64().map(|value| value as u8),
-    )?;
-    let commit = first
-        .inputs
-        .commit
-        .as_deref()
-        .ok_or_else(|| error(70, "missing combined commit"))?;
-    // The full probe adds exactly one commit per ref atop its pinned base.
-    let bytes = rounds_core::work::git(&batch.repo, ["rev-parse", &format!("{commit}~{}", refs.len())])?;
-    batch.main = String::from_utf8(bytes).map_err(io::Error::other)?.trim_end().into();
-    batch.base = first
-        .inputs
-        .base_tree
-        .clone()
-        .ok_or_else(|| error(70, "missing batch base tree"))?;
-    let candidates = batch.candidates(&refs)?;
-    bisect(&candidates, |group, step| {
-        if step == 0 {
-            let jobs = batch.prepare_tree(group, step, &first.inputs.tree, commit)?;
-            let remaining = jobs
-                .into_iter()
-                .filter(|spec| spec.inputs.profile != first.inputs.profile);
-            let mut documents = vec![first.clone()];
-            documents.extend(batch.run_jobs(remaining)?);
-            verdict(&documents)
-        } else {
-            verdict(&batch.probe(group, step)?)
-        }
-    })
+    let mut reached = run.refs.clone();
+    let mut step_reached = 0;
+    let outcome = (|| {
+        queue::check_shutdown(shutdown)?;
+        let refs = run.refs.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut batch = BatchRun::load(
+            state,
+            &first.caller,
+            first.request["priority"].as_u64().map(|value| value as u8),
+            shutdown,
+        )?;
+        let commit = first
+            .inputs
+            .commit
+            .as_deref()
+            .ok_or_else(|| error(70, "missing combined commit"))?;
+        // The full probe adds exactly one commit per ref atop its pinned base.
+        let bytes = rounds_core::work::git(&batch.repo, ["rev-parse", &format!("{commit}~{}", refs.len())])?;
+        batch.main = String::from_utf8(bytes).map_err(io::Error::other)?.trim_end().into();
+        batch.base = first
+            .inputs
+            .base_tree
+            .clone()
+            .ok_or_else(|| error(70, "missing batch base tree"))?;
+        let candidates = batch.candidates(&refs)?;
+        bisect(&candidates, |group, step, retry| {
+            reached = group.iter().map(|candidate| candidate.reference().to_owned()).collect();
+            step_reached = step;
+            queue::check_shutdown(shutdown)?;
+            if step == 0 {
+                let jobs = batch.prepare_tree(group, step, &first.inputs.tree, commit, retry)?;
+                let remaining = jobs
+                    .into_iter()
+                    .filter(|spec| spec.inputs.profile != first.inputs.profile);
+                let mut documents = vec![first.clone()];
+                documents.extend(batch.run_jobs(remaining)?);
+                verdict(&documents)
+            } else {
+                verdict(&batch.probe(group, step, retry)?)
+            }
+        })
+    })();
+    if let Err(failure) = &outcome
+        && shutdown()
+    {
+        state.json(
+            format!("runs/{}/logs/batch-interrupted.json", first.job_id),
+            &json!({
+                "status": "interrupted",
+                "reason": failure.reason,
+                "refs": reached,
+                "bisect_steps": step_reached,
+            }),
+        )?;
+        return Ok(());
+    }
+    outcome
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Verdict {
     Pass,
-    Fail,
+    Fail(BTreeSet<String>),
     Stop,
 }
 
 fn verdict(documents: &[Document]) -> Result<Verdict, Error> {
-    let mut verdict = Verdict::Pass;
+    let mut failures = BTreeSet::new();
     for doc in documents {
         if !matches!(doc.status, Status::Pass | Status::Fail) {
             return Ok(Verdict::Stop);
         }
-        if doc
-            .run_block()?
-            .tests
-            .iter()
-            .any(|test| test.status == TestStatus::Fail)
-        {
-            verdict = Verdict::Fail;
-        }
+        failures.extend(
+            doc.run_block()?
+                .tests
+                .into_iter()
+                .filter(|test| test.status == TestStatus::Fail)
+                .map(|test| test.name),
+        );
     }
-    Ok(verdict)
+    Ok(if failures.is_empty() {
+        Verdict::Pass
+    } else {
+        Verdict::Fail(failures)
+    })
 }
 
-fn bisect<T>(candidates: &[T], mut probe: impl FnMut(&[T], u32) -> Result<Verdict, Error>) -> Result<(), Error> {
+fn bisect<T>(
+    candidates: &[T],
+    mut probe: impl FnMut(&[T], u32, &BTreeSet<String>) -> Result<Verdict, Error>,
+) -> Result<(), Error> {
     fn visit<T>(
         candidates: &[T],
         step: &mut u32,
-        probe: &mut impl FnMut(&[T], u32) -> Result<Verdict, Error>,
+        retry: &mut BTreeSet<String>,
+        probe: &mut impl FnMut(&[T], u32, &BTreeSet<String>) -> Result<Verdict, Error>,
     ) -> Result<Verdict, Error> {
-        let verdict = probe(candidates, *step)?;
-        if verdict == Verdict::Fail && candidates.len() > 1 {
-            let (left, right) = candidates.split_at(candidates.len() / 2);
-            *step += 1;
-            if visit(left, step, probe)? == Verdict::Stop {
-                return Ok(Verdict::Stop);
+        let verdict = probe(candidates, *step, retry)?;
+        if let Verdict::Fail(tests) = &verdict {
+            // Keep observed failures available to later probes, including the sibling branch.
+            retry.extend(tests.iter().cloned());
+            if candidates.len() > 1 {
+                let (left, right) = candidates.split_at(candidates.len() / 2);
+                *step += 1;
+                if visit(left, step, retry, probe)? == Verdict::Stop {
+                    return Ok(Verdict::Stop);
+                }
+                *step += 1;
+                return visit(right, step, retry, probe);
             }
-            *step += 1;
-            return visit(right, step, probe);
         }
         Ok(verdict)
     }
 
-    visit(candidates, &mut 0, &mut probe).map(|_| ())
+    visit(candidates, &mut 0, &mut BTreeSet::new(), &mut probe).map(|_| ())
 }
 
 impl<'a> BatchRun<'a> {
-    fn load(state: &'a State, caller: &'a Caller, priority: Option<u8>) -> Result<Self, Error> {
+    fn load(
+        state: &'a State,
+        caller: &'a Caller,
+        priority: Option<u8>,
+        shutdown: &'a dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         let deployment = Deployment::load(state)?;
         let (repo, base, main) = build::resolve_source(state, "refs/heads/main")?;
         Ok(Self {
@@ -163,6 +205,7 @@ impl<'a> BatchRun<'a> {
             base,
             repo,
             priority,
+            shutdown,
         })
     }
 
@@ -183,6 +226,7 @@ impl<'a> BatchRun<'a> {
         reviewed
             .into_iter()
             .map(|reviewed| {
+                queue::check_shutdown(self.shutdown)?;
                 let entry = &reviewed.0;
                 let base = crate::migration::resolve(&self.repo, &entry.base_commit)?;
                 refuse_high(
@@ -200,14 +244,15 @@ impl<'a> BatchRun<'a> {
             .collect()
     }
 
-    fn prepare(&self, candidates: &[Candidate], step: u32) -> Result<Vec<Pending>, Error> {
+    fn prepare(&self, candidates: &[Candidate], step: u32, retry: &BTreeSet<String>) -> Result<Vec<Pending>, Error> {
+        queue::check_shutdown(self.shutdown)?;
         let state = self.deployment.state;
         let scratch = state.path(format!("batch-{}", job_id("run")?))?;
         fs::create_dir(&scratch)?;
         let combined = self.combine(&scratch, candidates);
-        fs::remove_dir(&scratch)?;
+        state.remove(&scratch)?;
         let (tree, commit) = combined?;
-        self.prepare_tree(candidates, step, &tree, &commit)
+        self.prepare_tree(candidates, step, &tree, &commit, retry)
     }
 
     fn prepare_tree(
@@ -216,20 +261,21 @@ impl<'a> BatchRun<'a> {
         step: u32,
         tree: &str,
         commit: &str,
+        retry: &BTreeSet<String>,
     ) -> Result<Vec<Pending>, Error> {
+        queue::check_shutdown(self.shutdown)?;
         let state = self.deployment.state;
         let refs: Vec<_> = candidates
             .iter()
             .map(|candidate| candidate.reference().to_owned())
             .collect();
-        let tests = candidates
-            .iter()
-            .flat_map(|candidate| candidate.tests.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(",");
-        let plans = run::plans_from_tree(state, &self.repo, tree, Selection::Tests(&tests), None, false)?;
+        let plans = plans_for_probe(
+            state,
+            &self.repo,
+            tree,
+            candidates.iter().map(|candidate| &candidate.tests),
+            retry,
+        )?;
         for plan in plans.values() {
             refuse_high(
                 &refs.join(", "),
@@ -266,16 +312,18 @@ impl<'a> BatchRun<'a> {
             jobs.push((plan, spec));
         }
         if !self.deployment.gate_passed(&jobs[0].1)? {
-            let gate = super::super::super::gate::run(
+            let gate = super::super::super::gate::run_until(
                 state,
                 self.caller,
                 &[tree.into(), "--base".into(), self.base.clone().into()],
+                self.shutdown,
             )?;
             if gate.status != Status::Pass {
                 return Err(error(2, format!("batch tree {tree} failed gate {}", gate.job_id)));
             }
         }
         for (plan, spec) in &jobs {
+            queue::check_shutdown(self.shutdown)?;
             Dispatcher {
                 state,
                 backend: &self.deployment,
@@ -286,15 +334,21 @@ impl<'a> BatchRun<'a> {
         Ok(jobs.into_iter().map(|(_, spec)| spec).collect())
     }
 
-    fn probe(&self, candidates: &[Candidate], step: u32) -> Result<Vec<Document>, Error> {
-        self.run_jobs(self.prepare(candidates, step)?)
+    fn probe(&self, candidates: &[Candidate], step: u32, retry: &BTreeSet<String>) -> Result<Vec<Document>, Error> {
+        self.run_jobs(self.prepare(candidates, step, retry)?)
     }
 
     fn run_jobs(&self, jobs: impl IntoIterator<Item = Pending>) -> Result<Vec<Document>, Error> {
         let mut documents = Vec::new();
         for spec in jobs {
-            let doc = queue::run_local(self.deployment.state, &self.deployment, spec, self.priority)
-                .map_err(super::super::super::serve::queue_error)?;
+            let doc = queue::run_local_until(
+                self.deployment.state,
+                &self.deployment,
+                spec,
+                self.priority,
+                self.shutdown,
+            )
+            .map_err(super::super::super::serve::queue_error)?;
             let stop = !matches!(doc.status, Status::Pass | Status::Fail);
             documents.push(doc);
             if stop {
@@ -311,6 +365,27 @@ impl<'a> BatchRun<'a> {
             .collect::<Vec<_>>();
         merge::combine(self.deployment.state, scratch, &self.main, &reviewed)
     }
+}
+
+fn plans_for_probe<'a>(
+    state: &State,
+    repo: &Path,
+    tree: &str,
+    selections: impl IntoIterator<Item = &'a BTreeSet<String>>,
+    retry: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Plan>, Error> {
+    let selected = selections.into_iter().flatten().cloned().collect();
+    run::plans_from_tree(
+        state,
+        repo,
+        tree,
+        Selection::Batch {
+            selected: &selected,
+            retry,
+        },
+        None,
+        false,
+    )
 }
 
 fn refuse_high(reference: &str, risk: RiskClass) -> Result<(), Error> {
@@ -349,7 +424,7 @@ mod tests {
     fn fake_runs(bad: &[&str]) -> (Vec<Vec<&'static str>>, Vec<&'static str>) {
         let mut runs = Vec::new();
         let mut isolated = Vec::new();
-        bisect(&["a", "b", "c"], |group, step| {
+        bisect(&["a", "b", "c"], |group, step, _| {
             assert_eq!(step as usize, runs.len());
             runs.push(group.to_vec());
             let failed = group.iter().any(|reference| bad.contains(reference));
@@ -358,7 +433,11 @@ mod tests {
             {
                 isolated.push(*reference);
             }
-            Ok(if failed { Verdict::Fail } else { Verdict::Pass })
+            Ok(if failed {
+                Verdict::Fail(BTreeSet::from(["test".into()]))
+            } else {
+                Verdict::Pass
+            })
         })
         .unwrap();
         (runs, isolated)
@@ -382,6 +461,129 @@ mod tests {
     }
 
     #[test]
+    fn batch_carries_a_failed_test_after_its_selector_leaves() {
+        let root = std::env::temp_dir().join(format!("rounds-batch-tests-{}", std::process::id()));
+        let repo = root.join("src");
+        let manifests = repo.join("windrivers2/tests");
+        fs::create_dir_all(&manifests).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let git = |args: &[&str]| {
+            String::from_utf8(rounds_core::work::git(&repo, args.iter().copied()).unwrap())
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        git(&["init", "-q"]);
+        fs::write(
+            repo.join("windrivers2/profiles.toml"),
+            r#"
+schema = 1
+[profile.default]
+description = "Fixture"
+risk = "user-mode"
+switches = {}
+"#,
+        )
+        .unwrap();
+        for name in ["alpha", "beta", "gamma", "batch-only"] {
+            fs::write(
+                manifests.join(format!("{name}.test.toml")),
+                format!(
+                    r#"
+schema = 1
+name = "{name}"
+program = "{name}.exe"
+profile = "default"
+session = "interactive"
+reference = "warp"
+reference_args = []
+compare = ["^RESULT"]
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 180
+risk = "user-mode"
+judged = ["^RESULT"]
+cards = [470]
+cold = false
+steps = []
+collectors = []
+"#
+                ),
+            )
+            .unwrap();
+        }
+        git(&["add", "windrivers2"]);
+        let full = git(&["write-tree"]);
+        git(&["rm", "-f", "windrivers2/tests/batch-only.test.toml"]);
+        let subset = git(&["write-tree"]);
+        let state = State::open(&root).unwrap();
+
+        let a = BTreeSet::from(["alpha".into(), "batch-only".into()]);
+        let b = BTreeSet::from(["beta".into()]);
+        let c = BTreeSet::from(["gamma".into()]);
+        let mut isolated = Vec::new();
+        bisect(&[("a", &a), ("b", &b), ("c", &c)], |group, step, retry| {
+            let tree = if group.iter().any(|(reference, _)| *reference == "a") {
+                &full
+            } else {
+                &subset
+            };
+            let plans = plans_for_probe(&state, &repo, tree, group.iter().map(|(_, tests)| *tests), retry)?;
+            let tests = plans["default"].tests();
+
+            // B breaks alpha even when A is absent. A's second test only exists when A is present.
+            let has_b = group.iter().any(|(reference, _)| *reference == "b");
+            let failed = tests
+                .iter()
+                .filter(|name| has_b && matches!(name.as_str(), "alpha" | "batch-only"))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if step > 0 && !group.iter().any(|(reference, _)| *reference == "a") {
+                assert!(!tests.iter().any(|name| name == "batch-only"));
+            }
+            if failed.is_empty() {
+                return Ok(Verdict::Pass);
+            }
+            if let [(reference, _)] = group {
+                isolated.push(*reference);
+            }
+            Ok(Verdict::Fail(failed))
+        })
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(isolated, ["b"]);
+    }
+
+    #[test]
+    fn background_shutdown_records_the_subset() {
+        let root = std::env::temp_dir().join(format!("rounds-batch-shutdown-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let mut first = Document::decode(include_bytes!("../../../../../tests/fixtures/results/run.json")).unwrap();
+        let refs = ["refs/queue/470/1", "refs/queue/471/1"];
+        first.request["no_wait"] = json!(true);
+        first.block.get_mut("run").unwrap()["batch"] = json!({
+            "refs": refs,
+            "attribution": [],
+            "bisect_steps": 0,
+        });
+
+        resume(&state, &first, &|| true).unwrap();
+
+        let marker = state
+            .path(format!("runs/{}/logs/batch-interrupted.json", first.job_id))
+            .unwrap();
+        let recorded: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(recorded["status"], "interrupted");
+        assert_eq!(recorded["refs"], json!(refs));
+        assert_eq!(recorded["bisect_steps"], 0);
+    }
+
+    #[test]
     fn batch_isolates_two_bad_candidates() {
         let (runs, isolated) = fake_runs(&["a", "c"]);
         assert_eq!(runs.len(), 5);
@@ -391,9 +593,13 @@ mod tests {
     #[test]
     fn batch_infra_does_not_blame_candidates() {
         let mut count = 0;
-        bisect(&["a", "b", "c"], |_, _| {
+        bisect(&["a", "b", "c"], |_, _, _| {
             count += 1;
-            Ok(if count == 1 { Verdict::Fail } else { Verdict::Stop })
+            Ok(if count == 1 {
+                Verdict::Fail(BTreeSet::from(["test".into()]))
+            } else {
+                Verdict::Stop
+            })
         })
         .unwrap();
         assert_eq!(count, 2);
