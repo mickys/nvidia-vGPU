@@ -1769,3 +1769,151 @@ mod base_tests {
         assert!(slot_define_argv("c00", id).is_err());
     }
 }
+
+/// Resolve the runner socket from the active domain, while holding the same
+/// slot lock used by lifecycle operations.
+pub fn runner_socket(root: &Path, commands: &mut impl Commands, slot: &str) -> io::Result<(File, PathBuf)> {
+    if !SLOTS[1..].contains(&slot) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown runner slot"));
+    }
+    let lock = File::open(root.join("slots").join(slot).join("slot.json"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let state = ledger(&fs::read_to_string(root.join("ledger.jsonl"))?)?;
+    if !custody_taken(&state) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "custody not taken (10.2)",
+        ));
+    }
+    let xml = output(commands, &["virsh", "dumpxml", &format!("vgpu-round-{slot}")])?;
+    Ok((lock, runner_socket_path(&xml)?))
+}
+
+fn runner_socket_path(xml: &str) -> io::Result<PathBuf> {
+    let document = roxmltree::Document::parse(xml).map_err(io::Error::other)?;
+    let mut sockets = document
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("devices"))
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("channel") && node.attribute("type") == Some("unix"))
+        .filter(|node| {
+            node.children().any(|target| {
+                target.has_tag_name("target")
+                    && target.attribute("type") == Some("virtio")
+                    && target.attribute("name") == Some("org.osvgpu.runner.0")
+            })
+        })
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("source") && node.attribute("mode") == Some("bind"))
+        .filter_map(|node| node.attribute("path"))
+        .map(PathBuf::from);
+    match (sockets.next(), sockets.next()) {
+        (Some(path), None) if path.is_absolute() => Ok(path),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected one absolute runner socket path",
+        )),
+    }
+}
+
+/// A split byte transport lets the relay forward both directions concurrently.
+pub trait RunnerRelay {
+    type Input: io::Read;
+    type Output: io::Write + Send + 'static;
+    fn close(output: Self::Output);
+    fn split(self) -> io::Result<(Self::Input, Self::Output)>;
+}
+
+impl RunnerRelay for std::os::unix::net::UnixStream {
+    type Input = Self;
+    type Output = Self;
+
+    fn close(output: Self) {
+        let _ = output.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn split(self) -> io::Result<(Self, Self)> {
+        Ok((self.try_clone()?, self))
+    }
+}
+
+/// The upload thread is owned by the one-session host subprocess. If the
+/// socket closes first, process exit ends the outstanding stdin read.
+pub fn relay_runner<T: RunnerRelay>(
+    transport: T,
+    mut input: impl io::Read + Send + 'static,
+    mut output: impl io::Write,
+) -> io::Result<()> {
+    let (mut from_runner, mut to_runner) = transport.split()?;
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut input, &mut to_runner);
+        // Keep the host lock only until either direction terminates.
+        // The socket implementation closes both halves below on stdin EOF.
+        T::close(to_runner);
+    });
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        match std::io::Read::read(&mut from_runner, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                output.write_all(&buffer[..count])?;
+                output.flush()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    output.flush()
+}
+
+#[cfg(test)]
+mod runner_relay_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn active_xml_selects_only_runner_channel() {
+        let xml = r#"<domain><devices>
+          <channel type='unix'><source path='/wrong' mode='bind'/><target type='virtio' name='org.qemu.guest_agent.0'/></channel>
+          <channel type='unix'><source path='/run/runner&amp;1' mode='bind'/><target type='virtio' name='org.osvgpu.runner.0'/></channel>
+        </devices></domain>"#;
+        assert_eq!(runner_socket_path(xml).unwrap(), Path::new("/run/runner&1"));
+        assert!(runner_socket_path(&xml.replace("org.qemu.guest_agent.0", "org.osvgpu.runner.0")).is_err());
+    }
+
+    #[test]
+    fn runner_relay_copies_opaque_bytes_in_both_directions() {
+        let (mut client, stdio) = UnixStream::pair().unwrap();
+        let (transport, mut runner) = UnixStream::pair().unwrap();
+        for stream in [&client, &stdio, &transport, &runner] {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        let relay = std::thread::spawn(move || {
+            relay_runner(transport, stdio.try_clone().unwrap(), stdio).unwrap();
+        });
+        let input = b"\0\xffrequest\n";
+        client.write_all(input).unwrap();
+        let mut bytes = vec![0; input.len()];
+        runner.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, input);
+        let output = b"\x80reply\0";
+        runner.write_all(output).unwrap();
+        let mut bytes = vec![0; output.len()];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, output);
+        drop(client);
+        relay.join().unwrap();
+    }
+}

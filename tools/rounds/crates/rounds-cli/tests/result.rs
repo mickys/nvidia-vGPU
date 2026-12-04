@@ -777,9 +777,29 @@ fn help_lists_commands_in_design_order() {
             "rounds gc [--apply | --report]\n",
             "rounds serve\n",
             "rounds recover --retry <job-id>\n",
+            "rounds child runner-check <slot> [--package <artifact-key>] [--cycle]\n",
+            "rounds host runner <slot>\n",
             "rounds host <status|custody check|child status <slot>>\n",
             "rounds nvos catalog generate [--check] [--path <work-clone>]\n",
             "rounds gen list | <name> [--check] [--path <work-clone>]\n",
         )
     );
+}
+
+#[test]
+fn runner_check_custody_refusal_exits_two_before_host_io() {
+    let workspace = Workspace::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+        .arg("--root")
+        .arg(&workspace.0)
+        .args(["--json", "child", "runner-check", "c04", "--cycle"])
+        .env("ROUNDS_ROLE", "coordinator")
+        .env("ROUNDS_AGENT", "PT-19 test")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(result["reason"].as_str().unwrap().contains("custody"));
+    assert!(!workspace.0.join("tmp/runs").exists());
 }

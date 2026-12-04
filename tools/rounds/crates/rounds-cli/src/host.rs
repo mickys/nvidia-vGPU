@@ -7,6 +7,22 @@ use std::{fs, io};
 pub fn run(args: &[OsString], json_mode: bool) -> u8 {
     let root = Path::new("/mnt/vgpu");
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or_default()).collect();
+    if let ["runner", slot] = args.as_slice() {
+        if json_mode || !host::SLOTS[1..].contains(slot) {
+            return 64;
+        }
+        return match run_relay(root, slot) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("runner: {error}");
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+    }
     let result = dispatch(root, &args, &mut Live);
     let (exit, data, error) = match result {
         Ok((exit, data)) => (exit, data, None),
@@ -30,6 +46,12 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         println!("{data}");
     }
     exit
+}
+
+fn run_relay(root: &Path, slot: &str) -> io::Result<()> {
+    let (_lock, socket) = host::runner_socket(root, &mut Live, slot)?;
+    let stream = std::os::unix::net::UnixStream::connect(socket)?;
+    host::relay_runner(stream, io::stdin(), io::stdout().lock())
 }
 
 fn dispatch(root: &Path, args: &[&str], commands: &mut impl host::Commands) -> io::Result<(u8, Value)> {
