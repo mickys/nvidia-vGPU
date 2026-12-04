@@ -1089,7 +1089,9 @@ pub fn collect_guest_dumps<T: Read + Write>(
         }
         let relative = format!("evidence/guest/dump-{index}.dmp");
         let path = state.path(run_dir.join(&relative))?;
-        let partial = job.scratch().join(format!("dump-{index}.partial"));
+        let scratch = state.path(job.scratch())?;
+        fs::create_dir_all(&scratch)?;
+        let partial = scratch.join(format!("dump-{index}.partial"));
         let mut file = fs::File::create(&partial)?;
         call(
             client,

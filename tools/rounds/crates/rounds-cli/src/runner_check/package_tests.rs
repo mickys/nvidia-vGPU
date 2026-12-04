@@ -263,7 +263,14 @@ fn package_check<const EOF: bool>(interrupt: bool) -> (Status, Value, Vec<InfraE
             let path = format!("evidence/guest/{path}");
             assert!(
                 session.job.result_mut().evidence.iter().any(|entry| entry.path == path),
-                "{path}"
+                "{path}: {:?}",
+                session
+                    .job
+                    .result_mut()
+                    .infra_events
+                    .iter()
+                    .map(|event| &event.detail)
+                    .collect::<Vec<_>>()
             );
         }
         let log = fs::read_to_string(state.path(format!("runs/{JOB}/evidence/guest/runner.jsonl")).unwrap()).unwrap();
