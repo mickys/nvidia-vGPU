@@ -307,7 +307,9 @@ impl State {
                 Err(error) => return Err(error),
             }
         };
-        let publish = file.write_all(data).and_then(|()| file.sync_all()).and_then(|()| {
+        let publish = file.write_all(data).and_then(|()| {
+            crate::job::checkpoint("atomic-before-sync");
+            file.sync_all()?;
             crate::job::checkpoint("atomic-before-rename");
             fs::rename(&temp, &path)
         });
