@@ -1021,6 +1021,45 @@ fn blocks_slots(state: &State, spec: &Pending) -> io::Result<bool> {
     }
 }
 
+/// Recover the highest occurrence committed before its marker could be written.
+fn recover_schedule_watermark(
+    scheduler: &Scheduler<'_>,
+    marker: &std::path::Path,
+    suffix: &str,
+) -> io::Result<Option<u64>> {
+    let state = scheduler.state();
+    let queued = entries(state, "state/queue")?;
+    let ledger = state.ledger_snapshot()?;
+    let cancellations = cancellation_ids(state, |_, _| {})?;
+    let committed = queued
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| path.file_stem()?.to_str())
+        .chain(
+            ledger
+                .iter()
+                .filter(|event| event.kind == "job")
+                .map(|event| event.id.as_str()),
+        )
+        .chain(cancellations.iter().map(String::as_str))
+        .filter_map(|id| {
+            let stamp = id.strip_prefix("build-")?.strip_suffix(suffix)?;
+            let [y1, y2, y3, y4, m1, m2, d1, d2, b'T', h1, h2, n1, n2, s1, s2, b'Z'] = *stamp.as_bytes() else {
+                return None;
+            };
+            let utc = [
+                y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, b'T', h1, h2, b':', n1, n2, b':', s1, s2, b'Z',
+            ];
+            Some(parse_utc_seconds(std::str::from_utf8(&utc).ok()?)?.as_secs())
+        })
+        .max();
+    let saved = read_json::<u64>(marker)?;
+    if let Some(seconds) = committed.filter(|_| committed > saved) {
+        state.json(marker, &seconds)?;
+    }
+    Ok(saved.max(committed))
+}
+
 /// Submit at most one build for the latest occurrence of a daily schedule.
 pub fn submit_scheduled_build(
     state: &State,
@@ -1054,14 +1093,11 @@ pub fn submit_scheduled_build(
     // The stable ID bridges a kill between the queue commit and the marker
     // write. Queue entries, the ledger and cancellations all reserve it.
     let stamp = crate::state::utc_at(occurrence).replace(['-', ':'], "");
-    let id = format!("build-{stamp}-{}", &digest[..8]);
+    let suffix = format!("-{}", &digest[..8]);
+    let id = format!("build-{stamp}{suffix}");
     {
         let scheduler = state.scheduler()?;
-        if already_current()? {
-            return Ok(None);
-        }
-        if scheduler.used_job_id(&id)? {
-            state.json(&marker, &seconds)?;
+        if recover_schedule_watermark(&scheduler, &marker, &suffix)?.is_some_and(|last| last >= seconds) {
             return Ok(None);
         }
     }
@@ -1071,7 +1107,9 @@ pub fn submit_scheduled_build(
         return Err(invalid("invalid scheduled build envelope"));
     }
     let scheduler = state.scheduler()?;
-    if already_current()? {
+    if already_current()?
+        || recover_schedule_watermark(&scheduler, &marker, &suffix)?.is_some_and(|last| last >= seconds)
+    {
         return Ok(None);
     }
     let submitted = !scheduler.used_job_id(&id)?;

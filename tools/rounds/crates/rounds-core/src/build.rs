@@ -1603,10 +1603,20 @@ mod tests {
         let digest = crate::sha256(name.as_bytes()).unwrap();
         fs::remove_file(state.path(format!("state/schedule/{digest}.json")).unwrap()).unwrap();
         submit(&restarted, time("2026-12-02T02:59:59Z"));
+        let marker = state.path(format!("state/schedule/{digest}.json")).unwrap();
+        let prior = fs::read(&marker).unwrap();
         submit(&restarted, time("2026-12-04T03:00:00Z"));
-        submit(&restarted, time("2026-12-04T04:00:00Z"));
-        submit(&restarted, time("2026-12-03T03:00:00Z")); // Wall clock moved back.
+        // Model termination after writing the Dec 4 queue entry but before
+        // replacing the Dec 1 watermark, then restart with a rolled-back clock.
+        fs::write(&marker, prior).unwrap();
+        let rolled_back = State::open(&workspace.0).unwrap();
+        submit(&rolled_back, time("2026-12-03T03:00:00Z"));
+        let latest = crate::state::parse_utc_seconds("2026-12-04T03:00:00Z")
+            .unwrap()
+            .as_secs();
+        let watermark = || serde_json::from_slice::<u64>(&fs::read(&marker).unwrap()).unwrap();
         assert_eq!(ids.len(), 2);
+        assert_eq!(watermark(), latest);
         assert!(ids[0].starts_with("build-20261201T030000Z-"));
         assert!(ids[1].starts_with("build-20261204T030000Z-"));
 
