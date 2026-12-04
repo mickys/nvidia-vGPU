@@ -703,6 +703,10 @@ fn journal_path(job: &str) -> String {
     format!("state/merge/{job}.json")
 }
 
+fn proof_path(job: &str, commit: &str) -> String {
+    format!("state/merge/{job}.{commit}.json")
+}
+
 fn push(src: &Path, settings: &Settings, journal: &Journal, lock: &StateLock) -> Result<bool> {
     let remote = &settings.publication.push_remote;
     if remote.is_empty() {
@@ -767,7 +771,9 @@ fn finish_publication(
     entry.merge_job = Some(job.into());
     super::save(state, &entry)?;
     journal.step = JournalStep::Done;
-    state.json(journal_path(job), &journal)?;
+    // Retain each completed proof before clearing the job's recovery record.
+    state.json(proof_path(job, &journal.new_commit), &journal)?;
+    state.remove(journal_path(job))?;
     pushed
 }
 

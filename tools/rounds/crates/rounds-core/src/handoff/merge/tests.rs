@@ -362,6 +362,39 @@ fn rejected_push_keeps_merge_and_retry_pushes_current_main() {
 }
 
 #[test]
+fn push_retry_publishes_all_gated_commits_from_a_train_merged_without_push() {
+    let mut f = Fixture::new();
+    let refs = [f.queue(1, "first", "one"), f.queue(2, "second", "two")];
+    let remote = std::mem::take(&mut f.settings.publication.push_remote);
+    let mut gated_trees = BTreeSet::new();
+    let (result, code) = f.run(&refs, |tree, base, card| {
+        gated_trees.insert(tree.to_owned());
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 0, "{}", result.summary);
+    assert_eq!(result.block["merge"]["pushed"], false);
+    let tip = command(&f.src, &["rev-parse", MAIN]);
+    let first = command(&f.src, &["rev-parse", "main^"]);
+    assert_eq!(command(&f.src, &["rev-parse", "main^^"]), f.base);
+    assert_eq!(command(&f.mirror, &["rev-parse", MAIN]), tip);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+    assert_eq!(
+        gated_trees,
+        BTreeSet::from([tree_of(&f.src, &first).unwrap(), tree_of(&f.src, &tip).unwrap()])
+    );
+    for reference in &refs {
+        assert_eq!(f.entry(reference).state, Lifecycle::Merged);
+    }
+
+    f.settings.publication.push_remote = remote;
+    let (retry, code) = f.run(&[], |_, _, _| panic!("push retry ran a gate"));
+    assert_eq!(code, 0, "{}", retry.summary);
+    assert_eq!(retry.block["merge"]["pushed"], true);
+    f.mains(&tip);
+    assert_eq!(command(&f.remote, &["rev-parse", "main^"]), first);
+}
+
+#[test]
 fn nonempty_changed_diff_returns_to_author() {
     let mut f = Fixture::new();
     let middle = "context\n".repeat(12);
@@ -414,6 +447,9 @@ fn recovery_before_and_after_mirror_update() {
     recover_locked(&f.state, &f.mirror, Some(&f.settings)).unwrap();
     f.mains(&entry.commit);
     assert_eq!(f.entry(&reference).state, Lifecycle::Merged);
+    assert!(!f.state.path(journal_path(MERGE_JOB)).unwrap().exists());
+    let proof: Journal = super::super::read(&f.state.path(proof_path(MERGE_JOB, &entry.commit)).unwrap()).unwrap();
+    assert!(proof.step == JournalStep::Done);
 }
 
 #[test]
