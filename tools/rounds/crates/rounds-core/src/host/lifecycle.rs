@@ -272,13 +272,19 @@ pub fn reset(commands: &mut impl Commands, root: &Path, journal: &mut Journal, s
         .unwrap_or_default()
         .checked_add(1)
         .ok_or_else(|| io::Error::other("reset counter overflow"))?;
+    let replace_work = record["restoring_snapshot"] == true;
     discard_boot(commands, slot)?;
     journal.append("child", &id, "created", json!({"resets":count,"resetting":true}))?;
-    for name in &LEFTOVERS[..3] {
+    for name in &LEFTOVERS[..if replace_work { 4 } else { 3 }] {
         remove(&dir.join(name))?;
     }
-    make_child(commands, &template, &dir, false)?;
-    journal.append("child", &id, "created", json!({"resetting":false}))?;
+    make_child(commands, &template, &dir, replace_work)?;
+    journal.append(
+        "child",
+        &id,
+        "created",
+        json!({"resetting":false,"restoring_snapshot":false}),
+    )?;
     Ok(id)
 }
 

@@ -49,6 +49,7 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
                 | ["custody", "take", ..]
                 | ["base", "build", ..]
                 | ["slot", "define", ..]
+                | ["snapshot", "create" | "restore" | "remove", ..]
         ) {
             let cancelled = Arc::clone(&cancelled);
             std::thread::spawn(move || {
@@ -217,22 +218,41 @@ fn dispatch(
                 cancelled,
                 start_lock: None,
             };
-            let (actions, removed, removals) = if apply {
-                let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
-                let mut journal = lifecycle::Journal::open(root)?;
-                let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, true)?;
-                drop(ledger_lock);
-                lifecycle::check_cancel(cancelled)?;
-                (actions, host::gc_runner_inputs(root)?, Vec::new())
-            } else {
-                // Both plans are advisory. Apply recomputes eligibility under its locks.
-                let actions = lifecycle::plan_gc_builds(&mut commands, root)?;
-                let removals: Vec<_> = host::plan_runner_inputs(root)?
-                    .into_iter()
-                    .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
-                    .collect();
-                (actions, Vec::new(), removals)
-            };
+            let (actions, removed, removals) =
+                if apply {
+                    let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
+                    let mut journal = lifecycle::Journal::open(root)?;
+                    let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, true)?;
+                    let mut removed = Vec::new();
+                    for key in host::snapshot::gc_keys(&journal.state) {
+                        lifecycle::check_cancel(cancelled)?;
+                        if host::snapshot::apply(
+                            &mut commands,
+                            root,
+                            &mut journal,
+                            host::snapshot::Action::Remove,
+                            "c01",
+                            &key,
+                        )? {
+                            removed.push(format!("snapshot/{key}"));
+                        }
+                    }
+                    drop(ledger_lock);
+                    lifecycle::check_cancel(cancelled)?;
+                    removed.extend(host::gc_runner_inputs(root)?);
+                    (actions, removed, Vec::new())
+                } else {
+                    // Both plans are advisory. Apply recomputes eligibility under its locks.
+                    let actions = lifecycle::plan_gc_builds(&mut commands, root)?;
+                    let mut removals: Vec<_> = host::plan_runner_inputs(root)?
+                        .into_iter()
+                        .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
+                        .collect();
+                    removals.extend(host::snapshot::gc_keys(&lifecycle::read_state(root)?).into_iter().map(
+                        |key| json!({"id":format!("snapshot/{key}"),"reason":"unfinished snapshot or retired base"}),
+                    ));
+                    (actions, Vec::new(), removals)
+                };
             let orphans: Vec<_> = lifecycle::audit(root, &mut commands)?
                 .into_iter()
                 .filter(|finding| finding.starts_with("orphan:"))
@@ -256,6 +276,29 @@ fn dispatch(
             };
             host::custody_take(root, &mut commands, reason, agent, cancelled)
                 .map(|data| (if data["findings"].is_array() { 2 } else { 0 }, data))
+        }
+        ["snapshot", action @ ("create" | "restore" | "remove"), slot, key] if host::SLOTS[1..].contains(slot) => {
+            use host::snapshot::Action;
+            if let Some(refusal) = mutation_preflight(root)? {
+                return Ok(refusal);
+            }
+            let (action, timeout) = match *action {
+                "create" => (Action::Create, 900),
+                "restore" => (Action::Restore, 900),
+                _ => (Action::Remove, 300),
+            };
+            let timeout = Duration::from_secs(timeout);
+            let dir = lifecycle::slot_dir(root, slot)?;
+            let _slot = lifecycle::lock(&dir.join("slot.json"), timeout, cancelled)?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
+            let mut journal = lifecycle::Journal::open(root)?;
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            let found = host::snapshot::apply(&mut commands, root, &mut journal, action, slot, key)?;
+            Ok((0, json!({"found":found})))
         }
         ["child", "status", slot] if host::SLOTS.contains(slot) => {
             let lock_slot = if *slot == "c00" { "c01" } else { slot };
