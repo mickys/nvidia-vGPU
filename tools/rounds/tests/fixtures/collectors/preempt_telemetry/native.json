@@ -1,0 +1,32 @@
+{
+  "complete": true,
+  "completeness": "complete",
+  "enabled": 0,
+  "events": [
+    {
+      "call_id": 0,
+      "completed_fence": 0,
+      "event": "ACCEPT",
+      "irql": 0,
+      "request_fence": 9,
+      "request_generation": 7,
+      "scope": "request",
+      "sequence": 1,
+      "slot": 0,
+      "state": 2,
+      "status": 0,
+      "time_ticks": 0
+    }
+  ],
+  "incomplete_reasons": [],
+  "inflight": 0,
+  "instance_id": 42,
+  "interpretation": "Driver observations only; no scheduler settlement inferred.",
+  "lost": 0,
+  "next_index": 1,
+  "overflow": 0,
+  "record_count": 256,
+  "stopped": 0,
+  "unavailable_reserved_slots": [],
+  "version": 1
+}

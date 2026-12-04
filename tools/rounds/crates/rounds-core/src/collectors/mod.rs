@@ -4,10 +4,14 @@ pub mod browser_module_identity;
 pub mod desktop_baseline;
 pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
+pub mod flip_order;
+pub mod preempt_telemetry;
 pub mod present_operands;
+pub mod present_phase;
 pub mod present_ratio;
 pub mod raw_etl;
 mod replay_json;
+pub mod va_history;
 pub mod wddm_debug_snapshot;
 
 /// Split decoded text using Python's str.splitlines() boundaries.
