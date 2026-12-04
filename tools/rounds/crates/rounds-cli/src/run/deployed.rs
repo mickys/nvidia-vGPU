@@ -242,7 +242,10 @@ fn output(mut results: Vec<Value>, json: bool) -> Result<(String, u8), Error> {
 
 /// Load the installed configuration when dispatching a run, so serve can
 /// continue handling queue inspection and recovery before custody is taken.
-pub(crate) struct DaemonBackend<'a>(pub &'a State);
+pub(crate) struct DaemonBackend<'a> {
+    pub state: &'a State,
+    pub build: Option<&'a crate::local::BuildSettings>,
+}
 
 impl SlotBackend for DaemonBackend<'_> {
     fn slots(&self) -> &[&str] {
@@ -250,15 +253,29 @@ impl SlotBackend for DaemonBackend<'_> {
     }
 
     fn post_run_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
-        super::super::result::post_run(self.0, result)
+        super::super::result::post_run(self.state, result)
     }
 
     fn supports(&self, kind: &str) -> bool {
-        matches!(kind, "run" | "base" | "child")
+        matches!(kind, "run" | "base" | "child") || (kind == "build" && self.build.is_some())
+    }
+
+    fn planned(&self, kind: &str) -> rounds_core::result::Bounds {
+        match kind {
+            "build" => rounds_core::result::Bounds {
+                cpus: self.build.expect("configured build backend").jobs(),
+                mem_gib: 8,
+            },
+            _ => rounds_core::result::Bounds { cpus: 0, mem_gib: 0 },
+        }
     }
 
     fn execute(&self, slots: &[queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
-        let deployment = Deployment::load(self.0).map_err(|err| io::Error::other(err.reason))?;
+        if job.result_mut().kind == "build" {
+            let settings = self.build.ok_or_else(|| invalid("missing build configuration"))?;
+            return build::execute_scheduled(self.state, &settings.config(), job);
+        }
+        let deployment = Deployment::load(self.state).map_err(|err| io::Error::other(err.reason))?;
         let spec = job.result_mut();
         if spec.tool.tool_id != deployment.tool.tool_id
             || spec.tool.binary_sha256 != deployment.tool.binary_sha256
@@ -271,7 +288,7 @@ impl SlotBackend for DaemonBackend<'_> {
     }
 
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
-        let deployment = Deployment::load(self.0).map_err(|err| io::Error::other(err.reason))?;
+        let deployment = Deployment::load(self.state).map_err(|err| io::Error::other(err.reason))?;
         let spec = job.result_mut();
         if spec.tool.tool_id != deployment.tool.tool_id
             || spec.tool.binary_sha256 != deployment.tool.binary_sha256

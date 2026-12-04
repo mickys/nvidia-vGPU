@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod daily;
+
 use crate::local::{error, json_output};
 #[cfg(not(target_os = "linux"))]
 use rounds_core::job::Job;
@@ -223,13 +226,28 @@ pub(super) fn serve(state: &State) -> Result<String, Error> {
 
 fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Error> {
     #[cfg(target_os = "linux")]
-    let backend = super::run::DaemonBackend(state);
+    let daily = daily::Daily::installed()?;
+    #[cfg(target_os = "linux")]
+    let backend = super::run::DaemonBackend {
+        state,
+        build: daily.as_ref().map(|daily| &daily.build),
+    };
     #[cfg(not(target_os = "linux"))]
     let backend = Offline;
-    serve_with_backend(state, &backend, shutdown)
+    serve_with_backend(state, &backend, shutdown, || {
+        #[cfg(target_os = "linux")]
+        if let Some(daily) = &daily {
+            daily.tick(state, std::time::SystemTime::now());
+        }
+    })
 }
 
-fn serve_with_backend(state: &State, backend: &impl SlotBackend, shutdown: impl Fn() -> bool) -> Result<String, Error> {
+fn serve_with_backend(
+    state: &State,
+    backend: &impl SlotBackend,
+    shutdown: impl Fn() -> bool,
+    tick: impl Fn() + Sync,
+) -> Result<String, Error> {
     let _lock = state.lock("serve", Duration::ZERO).map_err(|err| {
         if err.kind() == io::ErrorKind::TimedOut {
             error(2, "serve lock held")
@@ -257,9 +275,15 @@ fn serve_with_backend(state: &State, backend: &impl SlotBackend, shutdown: impl 
         let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut retry = None::<std::thread::ScopedJoinHandle<'_, ()>>;
         let mut next_retry_scan = Instant::now();
+        let mut next_daily_scan = Instant::now();
+        let mut daily = None::<std::thread::ScopedJoinHandle<'_, ()>>;
         let scheduled = queue::schedule(state, backend, || {
             if shutdown() {
                 return Ok(false);
+            }
+            if Instant::now() >= next_daily_scan && daily.as_ref().is_none_or(|worker| worker.is_finished()) {
+                next_daily_scan = Instant::now() + Duration::from_secs(10);
+                daily = Some(scope.spawn(&tick));
             }
             if Instant::now() >= next_retry_scan && retry.as_ref().is_none_or(|worker| worker.is_finished()) {
                 next_retry_scan = Instant::now() + Duration::from_secs(10);

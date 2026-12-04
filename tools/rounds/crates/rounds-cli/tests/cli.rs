@@ -234,6 +234,94 @@ results = "exit"
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn installed_serve_queues_checked_in_repro_schedule() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let fixture = Fixture::new("scheduled");
+        let src = fixture.0.join("src");
+        let driver = src.join("windrivers2");
+        fs::create_dir(&driver).unwrap();
+        fs::write(
+            driver.join("profiles.toml"),
+            "schema = 1\n[profile.default]\ndescription = \"Fixture\"\nrisk = \"user-mode\"\nswitches = {}\n",
+        )
+        .unwrap();
+        git(&src, &["add", "windrivers2"]);
+        git(&src, &["commit", "-m", "Build fixture"]);
+        let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        fs::create_dir(fixture.0.join("tmp/mirror")).unwrap();
+        git(&src, &["clone", "--bare", ".", "../tmp/mirror/vgpu-drivers.git"]);
+
+        let state = rounds_core::state::State::open(&fixture.0).unwrap();
+        state
+            .json("state/host.json", &serde_json::json!({"admission": "stopped"}))
+            .unwrap();
+        let installed = fixture.0.join("tmp/tool/smoke");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        let rounds = installed.join("rounds");
+        fs::copy(env!("CARGO_BIN_EXE_rounds"), &rounds).unwrap();
+        fs::write(
+            installed.join("config/rounds.toml"),
+            include_bytes!("../../../config/rounds.toml"),
+        )
+        .unwrap();
+
+        let due = || {
+            let since_cutoff = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 3 * 3600;
+            since_cutoff / 86_400 * 86_400 + 3 * 3600
+        };
+        let earliest = due();
+        let mut daemon = Command::new(rounds)
+            .args(["--json", "serve"])
+            .env("ROUNDS_ROLE", "coordinator")
+            .env("ROUNDS_AGENT", "rounds")
+            .env_remove("ROUNDS_CARD")
+            .env_remove("ROUNDS_ROOT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let schedule = rounds_core::sha256(&b"repro-main-default"[..]).unwrap();
+        let marker = state.path(format!("state/schedule/{schedule}.json")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() && Instant::now() < deadline && daemon.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let socket_exists = state.path("state/rounds.sock").unwrap().exists();
+        if daemon.try_wait().unwrap().is_none() {
+            daemon.kill().unwrap();
+        }
+        let output = daemon.wait_with_output().unwrap();
+        assert!(
+            socket_exists && marker.exists(),
+            "serve exited {}: {}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let occurrence: u64 = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        assert!((earliest..=due()).contains(&occurrence));
+        assert_eq!(occurrence % 86_400, 3 * 3600);
+
+        let queued: Vec<_> = fs::read_dir(state.path("state/queue").unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap())
+            .collect();
+        let [job] = queued.as_slice() else {
+            panic!("expected one queued build, got {queued:?}");
+        };
+        assert_eq!(job["kind"], "build");
+        assert_eq!(job["inputs"]["tree"], tree);
+        assert_eq!(job["caller"]["role"], "coordinator");
+        assert_eq!(job["request"]["profile"], "default");
+        assert_eq!(job["request"]["verify_repro"], true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn build_cache_hit_and_refusals() {
         use rounds_core::{build, profile::Profiles};
 

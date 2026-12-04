@@ -144,7 +144,7 @@ pub fn check_request(state: &State, caller: &Caller, request: &Request<'_>) -> R
     if caller.role == Role::Publisher {
         return Err(refused("role publisher may not call build"));
     }
-    // PT-22 dispatches queued run jobs only.
+    // Scheduled builds submit directly through the daemon queue.
     if request.no_wait {
         let socket = state.path("state/rounds.sock")?;
         let running = File::open(socket.parent().unwrap()).and_then(|directory| {
@@ -166,33 +166,9 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
     if let Some(compare) = &request.compare {
         return compare::execute(state, caller, config, request.tree, compare);
     }
-    let tree = resolve_tree(state, request.tree)?;
-    let profiles = tree.profiles(state, false)?;
-    let profile = profiles
-        .get(request.profile)
-        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
-    let Tree { repo, tree, commit } = tree;
-    let (key, key_text) = key(&tree, profile, config.digest);
-    let inputs = Inputs {
-        tree,
-        commit,
-        base_tree: None,
-        profile: Some(profile.name().into()),
-        toolchain: config.digest.into(),
-    };
-    let id = job_id()?;
-    let now = crate::state::utc_now();
-    let pending = Pending {
-        schema: "rounds.result/1".into(),
-        kind: "build".into(),
-        job_id: id.clone(),
-        created_utc: now,
-        tool: config.tool.clone(),
-        caller: caller.clone(),
-        request: json!({"tree": request.tree, "profile": request.profile, "verify_repro": request.verify_repro}),
-        inputs,
-        admission: None,
-    };
+    let (pending, source, profiles) = prepare(state, caller, config, request, job_id()?)?;
+    let profile = profiles.get(request.profile).expect("prepared profile");
+    let (key, key_text) = key(&source.tree, profile, config.digest);
     if request.verify_repro || published(state, &key)?.is_none() {
         crate::toolchain::Verified::open(&state.path("toolchain")?, config.digest).map_err(|error| {
             let reason = error.to_string();
@@ -216,29 +192,151 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
         (|| Measurement::sample_cpu(state), Measurement::read),
         std::thread::sleep,
     )?;
+    let (status, summary) = execute_admitted(
+        state,
+        config,
+        &mut job,
+        RunInputs {
+            repo: &source.repo,
+            profile,
+            key: &key,
+            key_text: &key_text,
+            verify: request.verify_repro,
+        },
+        run_job,
+    );
+    Ok(job.finish(status, &summary)?)
+}
+
+fn prepare(
+    state: &State,
+    caller: &Caller,
+    config: &Config<'_>,
+    request: &Request<'_>,
+    id: String,
+) -> Result<(Pending, Tree, Profiles), Error> {
+    let source = resolve_tree(state, request.tree)?;
+    let profiles = source.profiles(state, false)?;
+    let profile = profiles
+        .get(request.profile)
+        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
+    let pending = Pending {
+        schema: "rounds.result/1".into(),
+        kind: "build".into(),
+        job_id: id,
+        created_utc: crate::state::utc_now(),
+        tool: config.tool.clone(),
+        caller: caller.clone(),
+        request: json!({"tree": request.tree, "profile": request.profile, "verify_repro": request.verify_repro}),
+        inputs: Inputs {
+            tree: source.tree.clone(),
+            commit: source.commit.clone(),
+            base_tree: None,
+            profile: Some(profile.name().into()),
+            toolchain: config.digest.into(),
+        },
+        admission: None,
+    };
+    Ok((pending, source, profiles))
+}
+
+/// Prepare a scheduled build against the current mirror. Its resolved inputs
+/// stay pinned if admission is delayed or serve restarts.
+pub fn prepare_scheduled(
+    state: &State,
+    caller: &Caller,
+    config: &Config<'_>,
+    request: &Request<'_>,
+    id: String,
+) -> Result<Pending, Error> {
+    check_request(state, caller, request)?;
+    artifact_lock(config.digest)?;
+    if request.compare.is_some()
+        || !request.verify_repro
+        || request.tree.starts_with("./")
+        || request.tree == "."
+        || Path::new(request.tree).is_absolute()
+    {
+        return Err(refused(
+            "scheduled builds require a mirrored revision and --verify-repro",
+        ));
+    }
+    prepare(state, caller, config, request, id).map(|(pending, _, _)| pending)
+}
+
+/// Run the same build and evidence pipeline as the foreground command, after
+/// the daemon has admitted the queued job.
+pub fn execute_scheduled(state: &State, config: &Config<'_>, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+    execute_scheduled_with(state, config, job, run_job)
+}
+
+fn execute_scheduled_with(
+    state: &State,
+    config: &Config<'_>,
+    job: &mut Job<'_>,
+    run: impl FnOnce(&State, &Config<'_>, &mut Job<'_>, RunInputs<'_>) -> io::Result<Status>,
+) -> io::Result<(Status, String)> {
+    let result = job.result_mut();
+    let inputs = result.inputs.clone();
+    if result.tool.tool_id != config.tool.tool_id
+        || result.tool.binary_sha256 != config.tool.binary_sha256
+        || inputs.toolchain != config.digest
+        || result.request["verify_repro"] != true
+        || result.caller.role != Role::Coordinator
+    {
+        return Err(invalid(
+            "queued build requires the submitting tool, toolchain and coordinator",
+        ));
+    }
+    let repo = state.path(work::MIRROR)?;
+    let profiles = {
+        let _mirror = state.lock("mirror", Duration::from_secs(300))?;
+        source_profiles(&repo, &inputs.tree).map_err(|error| io::Error::other(error.reason))?
+    };
+    let profile = inputs
+        .profile
+        .as_deref()
+        .and_then(|name| profiles.get(name))
+        .ok_or_else(|| invalid("queued build has no matching profile"))?;
+    let (key, key_text) = key(&inputs.tree, profile, config.digest);
+    let admission = job.result_mut().admission.clone();
+    job.record_build_admission("build", &admission)?;
+    Ok(execute_admitted(
+        state,
+        config,
+        job,
+        RunInputs {
+            repo: &repo,
+            profile,
+            key: &key,
+            key_text: &key_text,
+            verify: true,
+        },
+        run,
+    ))
+}
+
+fn execute_admitted(
+    state: &State,
+    config: &Config<'_>,
+    job: &mut Job<'_>,
+    args: RunInputs<'_>,
+    run: impl FnOnce(&State, &Config<'_>, &mut Job<'_>, RunInputs<'_>) -> io::Result<Status>,
+) -> (Status, String) {
+    let profile = args.profile;
+    let key = args.key;
     let outcome = job.check_tree().and_then(|present| {
         if !present {
             return Err(io::Error::other("resolved build tree was removed"));
         }
-        run_job(
-            state,
-            config,
-            &mut job,
-            RunInputs {
-                repo: &repo,
-                profile,
-                key: &key,
-                key_text: &key_text,
-                verify: request.verify_repro,
-            },
-        )
+        run(state, config, job, args)
     });
     let scratch = job.scratch().to_path_buf();
-    let outcome = archive_log(state, &mut job, &scratch.join("build.log"), "evidence/build/build.log")
+    let outcome = archive_log(state, job, &scratch.join("build.log"), "evidence/build/build.log")
         .and_then(|()| {
             archive_log(
                 state,
-                &mut job,
+                job,
                 &scratch.join("verify/build.log"),
                 &format!("evidence/build/verify-{}-b.log", profile.name()),
             )
@@ -267,15 +365,7 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
             )
         }
     };
-    complete_build_block(job.result_mut());
-    Ok(job.finish(status, &summary)?)
-}
-
-fn complete_build_block(result: &mut Document) {
-    let build = result.block.get_mut("build").unwrap();
-    if build.as_object().is_some_and(|block| block.is_empty()) {
-        *build = json!({"artifact": null, "compare": null, "compare_unmatched": null, "repro": null});
-    }
+    (status, summary)
 }
 
 fn build_error_status(error: &io::Error) -> Status {
@@ -363,7 +453,7 @@ fn resolve_tree(state: &State, reference: &str) -> Result<Tree, Error> {
         (repo, tree, Some(commit))
     } else {
         let _mirror = state.lock("mirror", Duration::from_secs(300))?;
-        let mirror = state.path("mirror/vgpu-drivers.git")?;
+        let mirror = state.path(work::MIRROR)?;
         let repo = mirror;
         let tree = work::git_text(
             &repo,
@@ -453,6 +543,28 @@ struct RunInputs<'a> {
 }
 
 fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInputs<'_>) -> io::Result<Status> {
+    run_job_with(state, config, job, args, compile, |state, job| {
+        let start = Instant::now();
+        admit_build_side(
+            state,
+            job,
+            config.jobs,
+            "build-verify",
+            (|| Measurement::sample_cpu(state), Measurement::read),
+            || start.elapsed(),
+            std::thread::sleep,
+        )
+    })
+}
+
+fn run_job_with(
+    state: &State,
+    config: &Config<'_>,
+    job: &mut Job<'_>,
+    args: RunInputs<'_>,
+    mut compile: impl FnMut(&State, &Config<'_>, &mut Job<'_>, &Path, &Profile, &Allocation) -> io::Result<Compiled>,
+    admit_second: impl FnOnce(&State, &mut Job<'_>) -> io::Result<()>,
+) -> io::Result<Status> {
     let RunInputs {
         repo,
         profile,
@@ -526,16 +638,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
             let files = inventory(&first.output)?;
             (first, files)
         };
-        let start = Instant::now();
-        admit_build_side(
-            state,
-            job,
-            config.jobs,
-            "build-verify",
-            (|| Measurement::sample_cpu(state), Measurement::read),
-            || start.elapsed(),
-            std::thread::sleep,
-        )?;
+        admit_second(state, job)?;
         let second = compile(state, config, job, &scratch.join("verify"), profile, &allocation);
         job.stop_build_wine()?;
         let second = side_b_result(second, profile.name())?;
@@ -1348,6 +1451,211 @@ mod tests {
         serde_json::from_slice::<crate::job::JobRecord>(&fs::read(path).unwrap())
             .unwrap()
             .artifact_keys
+    }
+
+    #[test]
+    fn scheduled_repro_uses_utc_queue_and_runs_both_sides_of_published_key() {
+        use crate::queue::{self, LeasedSlot, SlotBackend};
+        use std::sync::Mutex;
+        use std::time::SystemTime;
+
+        struct FakeBuild<'a> {
+            state: &'a State,
+            config: Config<'a>,
+            builds: Mutex<Vec<String>>,
+        }
+
+        impl SlotBackend for FakeBuild<'_> {
+            fn slots(&self) -> &[&str] {
+                &[]
+            }
+
+            fn supports(&self, kind: &str) -> bool {
+                kind == "build"
+            }
+
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                panic!("scheduled build requested a slot")
+            }
+
+            fn execute(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                assert!(slots.is_empty());
+                execute_scheduled_with(self.state, &self.config, job, |state, config, job, args| {
+                    run_job_with(
+                        state,
+                        config,
+                        job,
+                        args,
+                        |_, _, _, scratch, _, _| {
+                            let side = scratch.file_name().unwrap().to_str().unwrap();
+                            self.builds.lock().unwrap().push(side.into());
+                            if side == "verify" {
+                                return Err(io::Error::other("fake second build completed"));
+                            }
+                            let output = scratch.join("fake-artifact");
+                            for dir in ["package", "tests", "symbols", "iso"] {
+                                fs::create_dir_all(output.join(dir))?;
+                            }
+                            Ok(Compiled {
+                                output,
+                                scratch: scratch.into(),
+                                programs: Vec::new(),
+                                duration_ms: 0,
+                            })
+                        },
+                        |_, _| Ok(()),
+                    )
+                })
+            }
+        }
+
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let src = workspace.0.join("src");
+        let driver = src.join("windrivers2");
+        fs::create_dir_all(driver.join("mk")).unwrap();
+        fs::write(driver.join("profiles.toml"), PROFILE).unwrap();
+        fs::write(driver.join("Makefile"), "all:\n").unwrap();
+        fs::write(driver.join("mk/fixture.mk"), "").unwrap();
+        work::git(&src, ["init", "-b", "main"]).unwrap();
+        work::git(&src, ["add", "windrivers2"]).unwrap();
+        work::git(
+            &src,
+            [
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        )
+        .unwrap();
+        fs::create_dir(state.path("mirror").unwrap()).unwrap();
+        work::git(&src, ["clone", "--bare", ".", "../tmp/mirror/vgpu-drivers.git"]).unwrap();
+        let source = resolve_tree(&state, "main").unwrap();
+        let profiles = source.profiles(&state, false).unwrap();
+        let (key, key_text) = key(&source.tree, profiles.get("default").unwrap(), TOOLCHAIN);
+        let artifact = state.path(format!("artifacts/{key}/manifest.json")).unwrap();
+        state
+            .json(
+                artifact,
+                &Artifact {
+                    schema: "rounds.artifact/1".into(),
+                    key: key.clone(),
+                    key_text,
+                    tree: source.tree.clone(),
+                    commit: source.commit.clone(),
+                    profile: json!({}),
+                    toolchain: TOOLCHAIN.into(),
+                    recipe: BUILD_RECIPE,
+                    source_date_epoch: 0,
+                    versions: json!({"driver_ver":"12/01/2026,2026.12.1.1","file_version":"2026.12.1.1","iso_label":"OSVGPU_20261201_1"}),
+                    files: Vec::new(),
+                    build_log: json!({}),
+                    built_utc: crate::state::utc_now(),
+                    duration_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let backend = FakeBuild {
+            state: &state,
+            config: Config {
+                rounds: &src,
+                digest: TOOLCHAIN,
+                jobs: 4,
+                tool: pending(TREE).tool,
+            },
+            builds: Mutex::new(Vec::new()),
+        };
+        let request = Request {
+            tree: "main",
+            profile: "default",
+            compare: None,
+            verify_repro: true,
+            no_wait: false,
+        };
+        let caller = Caller {
+            role: Role::Coordinator,
+            agent: "rounds".into(),
+            card: None,
+        };
+        let name = "repro-main-default";
+        let time = |value| SystemTime::UNIX_EPOCH + crate::state::parse_utc_seconds(value).unwrap();
+        let at = Duration::from_secs(3 * 3600);
+        let mut ids = Vec::new();
+        let mut submit = |state: &State, now| {
+            queue::submit_scheduled_build(state, name, now, at, |id| {
+                ids.push(id.clone());
+                prepare_scheduled(state, &caller, &backend.config, &request, id)
+                    .map_err(|error| io::Error::other(error.reason))
+            })
+            .unwrap();
+        };
+        submit(&state, time("2026-12-01T03:00:00Z"));
+        submit(&state, time("2026-12-01T03:01:00Z"));
+        let restarted = State::open(&workspace.0).unwrap();
+        submit(&restarted, time("2026-12-02T02:59:59Z"));
+
+        // A restart after a queue commit but before the watermark commit.
+        let digest = crate::sha256(name.as_bytes()).unwrap();
+        fs::remove_file(state.path(format!("state/schedule/{digest}.json")).unwrap()).unwrap();
+        submit(&restarted, time("2026-12-02T02:59:59Z"));
+        let marker = state.path(format!("state/schedule/{digest}.json")).unwrap();
+        let prior = fs::read(&marker).unwrap();
+        submit(&restarted, time("2026-12-04T03:00:00Z"));
+        // Model termination after writing the Dec 4 queue entry but before
+        // replacing the Dec 1 watermark, then restart with a rolled-back clock.
+        fs::write(&marker, prior).unwrap();
+        let rolled_back = State::open(&workspace.0).unwrap();
+        submit(&rolled_back, time("2026-12-03T03:00:00Z"));
+        let latest = crate::state::parse_utc_seconds("2026-12-04T03:00:00Z")
+            .unwrap()
+            .as_secs();
+        let watermark = || serde_json::from_slice::<u64>(&fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(watermark(), latest);
+        assert!(ids[0].starts_with("build-20261201T030000Z-"));
+        assert!(ids[1].starts_with("build-20261204T030000Z-"));
+
+        let paths: Vec<_> = ids
+            .iter()
+            .map(|id| state.path(format!("runs/{id}/result.json")).unwrap())
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        queue::schedule_with(&restarted, &backend, || Ok(measurement(22)), &mut || {
+            assert!(Instant::now() < deadline, "scheduled results did not arrive");
+            Ok(!paths.iter().all(|path| path.exists()))
+        })
+        .unwrap();
+        let mut builds = backend.builds.into_inner().unwrap();
+        builds.sort();
+        assert_eq!(builds, ["scratch", "scratch", "verify", "verify"]);
+        for (id, path) in ids.iter().zip(paths) {
+            assert!(matches!(
+                crate::job::show_result(&state, id).unwrap(),
+                crate::job::ShownResult::Complete
+            ));
+            let result: Document = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(result.caller.role, caller.role);
+            assert_eq!(result.caller.agent, caller.agent);
+            assert_eq!(result.caller.card, caller.card);
+            assert_eq!(result.inputs.tree, source.tree);
+            assert_eq!(result.inputs.commit, source.commit);
+            assert_eq!(result.request["tree"], "main");
+            assert_eq!(result.request["verify_repro"], true);
+            assert_eq!(result.admission.planned.mem_gib, 8);
+            assert_eq!(result.block["build"]["artifact"]["key"], key);
+            assert_eq!(result.block["build"]["artifact"]["reused"], true);
+            assert_eq!(result.status, Status::Infra);
+            assert!(
+                result.summary.contains("fake second build completed"),
+                "{}",
+                result.summary
+            );
+        }
     }
 
     #[test]
