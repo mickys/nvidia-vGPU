@@ -1008,11 +1008,16 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
                 {
                     "run interrupted before binding was recorded".into()
                 }
-                Ok(DeadJob::Published(_) | DeadJob::Archived(_)) => match state.check_removal(&paths.job) {
-                    Err(err) if err.kind() == io::ErrorKind::CrossesDevices => err.to_string(),
-                    Err(err) => return Err(err),
-                    Ok(()) => continue,
-                },
+                Ok(evidence)
+                    if matches!(evidence, DeadJob::Published(_) | DeadJob::Archived(_))
+                        || matches!(&evidence, DeadJob::Live(record) if record.completed.is_some()) =>
+                {
+                    match state.check_removal(&paths.job) {
+                        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => err.to_string(),
+                        Err(err) => return Err(err),
+                        Ok(()) => continue,
+                    }
+                }
                 Ok(_) => continue,
             };
             ("internal", Some(serde_json::json!({"message": message})))
@@ -1673,7 +1678,8 @@ impl<'a> Job<'a> {
         let mut event = Event::path("job", &self.record.spec.job_id, &self.paths.job);
         let prepared = (|| {
             self.commit_completion(status, summary, &mut scheduler)?;
-            let published = publish_finished(self.state, &mut event, &self.paths, &self.result, false)?;
+            let published = publish_finished(self.state, &mut event, &self.paths, &self.result, false)
+                .map_err(finish_mount_error)?;
             checkpoint("end-5-wait");
             scheduler = Some(end_scheduler(self.state, || Ok(()))?);
             if let Some(release) = &mut release {
@@ -1695,14 +1701,7 @@ impl<'a> Job<'a> {
             return Err(error);
         }
         checkpoint("end-5-locked");
-        remove_job(self.state, &mut event, &self.paths).map_err(|error| {
-            if error.kind() == io::ErrorKind::CrossesDevices {
-                // A live job that cannot finish step 5 requires operator attention.
-                io::Error::other(error)
-            } else {
-                error
-            }
-        })?;
+        remove_job(self.state, &mut event, &self.paths).map_err(finish_mount_error)?;
         Ok(self.result)
     }
 
@@ -2316,6 +2315,15 @@ fn write_result(state: &State, paths: &JobPaths, document: &Document) -> io::Res
     }
     checkpoint("result-published");
     record_published_run(state, paths, document)
+}
+
+fn finish_mount_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::CrossesDevices {
+        // A mount that prevents archival or removal needs operator attention.
+        io::Error::other(error)
+    } else {
+        error
+    }
 }
 
 fn finish_recovered(state: &State, event: &mut Event, paths: &JobPaths, document: &Document) -> io::Result<()> {
