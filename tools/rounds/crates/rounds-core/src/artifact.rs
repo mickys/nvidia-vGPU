@@ -29,3 +29,18 @@ pub struct Artifact {
     pub built_utc: String,
     pub duration_ms: u64,
 }
+
+/// Original inputs and manifest digest, sealed with the artifact at publication.
+#[derive(Deserialize, Serialize)]
+pub struct BuildProvenance {
+    pub schema: String,
+    pub key: String,
+    pub tree: String,
+    pub commit: Option<String>,
+    pub manifest_sha256: String,
+}
+
+impl BuildProvenance {
+    pub const FILE: &str = "build-provenance.json";
+    pub const SCHEMA: &str = "rounds.build-provenance/1";
+}

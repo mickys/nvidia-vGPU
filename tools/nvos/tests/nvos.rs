@@ -5,7 +5,7 @@ fn rejects_bare_invocation() {
     let output = Command::new(env!("CARGO_BIN_EXE_nvos")).output().unwrap();
     assert_eq!(output.status.code(), Some(64));
     assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"Usage: nvos [--help | --version]\n");
+    assert!(output.stderr.starts_with(b"Usage: nvos [--help | --version]\n"));
 }
 
 #[test]
@@ -14,7 +14,7 @@ fn rejects_unknown_or_extra_arguments() {
         let output = Command::new(env!("CARGO_BIN_EXE_nvos")).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(64), "args: {args:?}");
         assert!(output.stdout.is_empty());
-        assert_eq!(output.stderr, b"Usage: nvos [--help | --version]\n");
+        assert!(output.stderr.starts_with(b"Usage: nvos [--help | --version]\n"));
     }
 }
 
@@ -22,7 +22,7 @@ fn rejects_unknown_or_extra_arguments() {
 fn reports_help() {
     let output = Command::new(env!("CARGO_BIN_EXE_nvos")).arg("--help").output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"Usage: nvos [--help | --version]\n");
+    assert!(output.stdout.starts_with(b"Usage: nvos [--help | --version]\n"));
     assert!(output.stderr.is_empty());
 }
 

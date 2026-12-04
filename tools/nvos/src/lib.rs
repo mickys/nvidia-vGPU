@@ -2,3 +2,6 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod catalog;
+
+#[cfg(unix)]
+pub mod release;
