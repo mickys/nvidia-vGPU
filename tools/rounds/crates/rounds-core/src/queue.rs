@@ -167,7 +167,11 @@ pub(crate) fn state_attention(state: &State) -> io::Result<Vec<crate::job::Atten
         let problem = match SlotRecord::read(state, slot) {
             Err(error) => Some(error),
             Ok(record) if record.state == SlotState::Leased && orphaned_lease(state, &record)? => {
-                Some(io::Error::other("orphaned slot lease awaiting recovery"))
+                let result_error = record
+                    .lease_job
+                    .as_deref()
+                    .and_then(|id| released_slot_result(state, id).err());
+                Some(result_error.unwrap_or_else(|| io::Error::other("orphaned slot lease awaiting recovery")))
             }
             Ok(_) => None,
         };
@@ -775,23 +779,14 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error),
         };
-        let result_path = state.path(format!("runs/{id}/result.json"))?;
-        let bytes = match fs::read(&result_path) {
-            Ok(bytes) => bytes,
+        let result = match released_slot_result(state, &id) {
+            Ok(Some(result)) => result,
             // DESIGN 3.3/D8: a failed recovery must leave the lease intact.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let result = match Document::decode(&bytes) {
-            Ok(result) => result,
-            Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
-                errors.insert(
-                    slot.into(),
-                    io::Error::new(error.kind(), format!("runs/{id}/result.json: {error}")),
-                );
+            Ok(None) => continue,
+            Err(error) => {
+                errors.insert(slot.into(), error);
                 continue;
             }
-            Err(error) => return Err(error),
         };
         if result.status == Status::Quarantined {
             record.quarantine(&result.summary, Some(&id));
@@ -808,6 +803,18 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
         eprintln!("internal: released orphaned lease for slot {slot}");
     }
     Ok(())
+}
+
+fn released_slot_result(state: &State, id: &str) -> io::Result<Option<Document>> {
+    let path = format!("runs/{id}/result.json");
+    let bytes = match fs::read(state.path(&path)?) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io::Error::new(error.kind(), format!("{path}: {error}"))),
+    };
+    Document::decode(&bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(error.kind(), format!("{path}: {error}")))
 }
 
 fn orphaned_lease(state: &State, record: &SlotRecord) -> io::Result<bool> {
@@ -1312,6 +1319,7 @@ fn dispatch<'a>(
         let queue_path = state.path("state/queue")?;
         let mut queue_modified = None;
         let mut reported_unsupported = BTreeSet::new();
+        let mut reported_slots = BTreeMap::new();
         while poll()? {
             while let Ok(outcome) = receive.try_recv() {
                 outcome?;
@@ -1325,14 +1333,26 @@ fn dispatch<'a>(
             };
             if modified != queue_modified || Instant::now() >= retry_at {
                 let (scheduler, measured) = measure()?;
+                reported_slots.retain(|slot, _| scheduler.recovery_errors.contains_key(slot));
                 for (id, err) in &scheduler.recovery_errors {
+                    if SLOTS.contains(&id.as_str()) {
+                        let message = err.to_string();
+                        if reported_slots.get(id.as_str()) == Some(&message) {
+                            continue;
+                        }
+                        // Slot attention is also available on demand through status.
+                        reported_slots.insert(id.clone(), message);
+                    }
                     eprintln!("internal: recovery of {id}: {err}");
                 }
                 let host: Option<Value> = read_json(&state.path("state/host.json")?)?;
                 let stopped = host.is_some_and(|host| host["admission"] == "stopped");
                 let mut recent = Recent::read(state)?.bounds();
                 let mut slot_blocked = false;
-                for mut entry in waiting(state)? {
+                let entries = waiting(state)?;
+                let waiting_ids: BTreeSet<_> = entries.iter().map(|entry| entry.spec.job_id.as_str()).collect();
+                reported_unsupported.retain(|id: &String| waiting_ids.contains(id.as_str()));
+                for mut entry in entries {
                     if slot_blocked && needs_slots(&entry.spec) {
                         continue;
                     }
