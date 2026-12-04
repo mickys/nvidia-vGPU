@@ -151,6 +151,12 @@ pub fn record_override(state: &State, caller: &Caller, id: &str, reason: &str) -
 /// Classifies the exact candidate and base trees for the selected profile, then checks
 /// authorization for guest use. The caller supplies the risk of the resolved profile.
 pub fn check_run_allowed(state: &State, candidate: &str, base: &str, profile: RiskClass) -> Result<RiskClass> {
+    let risk = classify_for_run(state, candidate, base, profile)?;
+    authorize(state, candidate, risk)?;
+    Ok(risk)
+}
+
+pub fn classify_for_run(state: &State, candidate: &str, base: &str, profile: RiskClass) -> Result<RiskClass> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let installed = exe.parent().ok_or_else(invalid)?;
     let tool = installed.parent().ok_or_else(invalid)?;
@@ -160,13 +166,11 @@ pub fn check_run_allowed(state: &State, candidate: &str, base: &str, profile: Ri
         return Err(Error::new(2, "guest risk check requires the installed tool"));
     }
     let rules = Map::parse(&fs::read_to_string(installed.join("config/risk.toml"))?)?;
-    let risk = classify(&state.path(MIRROR)?, candidate, base, profile, &rules)?;
-    authorize(state, candidate, risk)?;
-    Ok(risk)
+    classify(&state.path(MIRROR)?, candidate, base, profile, &rules)
 }
 
 fn authorize(state: &State, id: &str, risk: RiskClass) -> Result<()> {
-    if risk < MemoryManagement {
+    if !risk.is_high() {
         return Ok(());
     }
     if handoff::reviews(state, id)?

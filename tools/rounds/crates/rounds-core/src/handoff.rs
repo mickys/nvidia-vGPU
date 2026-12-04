@@ -3,7 +3,7 @@ pub mod merge;
 
 use crate::result::{Caller, Document, Role, Status, job_id_kind};
 use crate::state::{Event, Op, State, utc_now};
-use crate::work::{Error, git, git_text, git_with_input, parse_card};
+use crate::work::{Error, git_text, git_with_input, parse_card};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -34,7 +34,7 @@ pub struct Entry {
     schema: String,
     #[serde(rename = "ref")]
     pub reference: String,
-    card: u32,
+    pub card: u32,
     n: u32,
     pub commit: String,
     pub tree: String,
@@ -506,8 +506,17 @@ pub fn show(state: &State, reference_or_tree: &str) -> Result<Vec<Review>> {
 }
 
 fn patch_id(repo: &Path, parent: &str, commit: &str) -> Result<Option<String>> {
-    let diff = git(repo, ["diff", "--binary", parent, commit, "--"])?;
-    let output = git_with_input(repo, ["patch-id", "--verbatim"], Stdio::piped(), Some(diff))?;
+    patch_id_before(repo, parent, commit, crate::work::GitDeadline::default())
+}
+
+fn patch_id_before(
+    repo: &Path,
+    parent: &str,
+    commit: &str,
+    deadline: crate::work::GitDeadline,
+) -> Result<Option<String>> {
+    let diff = deadline.git(repo, ["diff", "--binary", parent, commit, "--"])?;
+    let output = deadline.with_input(repo, ["patch-id", "--verbatim"], Some(diff))?;
     match String::from_utf8_lossy(&output).split_whitespace().next() {
         Some(id) if oid(id) => Ok(Some(id.into())),
         None => Ok(None),
@@ -756,6 +765,7 @@ fn publish_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::git;
     use std::process::Command;
     use std::time::Instant;
 

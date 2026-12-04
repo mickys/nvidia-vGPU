@@ -17,6 +17,10 @@ pub enum RiskClass {
 }
 
 impl RiskClass {
+    pub fn is_high(self) -> bool {
+        self >= Self::MemoryManagement
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TestOnly => "test-only",

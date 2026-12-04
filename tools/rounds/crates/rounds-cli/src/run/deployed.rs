@@ -17,6 +17,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub(super) mod batch;
 mod host;
 pub(crate) mod managed;
 
@@ -151,37 +152,23 @@ pub(super) fn execute(
         values.get("--profile").copied(),
         flags.contains("--cold"),
     )?;
-    let mut jobs = Vec::new();
-    for (profile, plan) in &plans {
-        let mut spec = Pending {
-            schema: "rounds.result/1".into(),
-            kind: "run".into(),
-            job_id: job_id("run")?,
-            created_utc: utc_now(),
-            caller: caller.clone(),
-            tool: deployment.tool.clone(),
-            request: json!({"tree": reference, "tests":plan.tests(), "card":card,
-                "profile":profile, "cold":plan.cold, "slot":values.get("--slot"),
-                "no_post":flags.contains("--no-post"), "no_wait":no_wait, "priority":priority}),
-            inputs: Inputs {
-                tree: tree.clone(),
-                commit: commit.clone(),
-                base_tree: Some(base.clone()),
-                profile: Some(profile.clone()),
-                toolchain: deployment.settings.toolchain.driver.clone(),
-            },
-            admission: None,
-        };
-        let request = spec.request.as_object_mut().unwrap();
-        if request["slot"].is_null() {
-            request.remove("slot");
-        }
-        let (key, _) = build::key(&tree, &plan.profile, &spec.inputs.toolchain);
-        if build::published(state, &key)?.is_some() {
-            request.insert("artifact_key".into(), json!(key));
-        }
-        jobs.push((plan, spec));
-    }
+    let request = RunRequest {
+        deployment: &deployment,
+        caller,
+        reference,
+        tree: &tree,
+        commit: commit.as_deref(),
+        base: &base,
+        card,
+        no_wait,
+        priority,
+        values,
+        flags,
+    };
+    let jobs = plans
+        .iter()
+        .map(|(profile, plan)| Ok((plan, request.pending(profile, plan)?)))
+        .collect::<Result<Vec<_>, Error>>()?;
     for (plan, spec) in &jobs {
         Dispatcher {
             state,
@@ -208,6 +195,53 @@ pub(super) fn execute(
         results.push(result);
     }
     output(results, json)
+}
+
+struct RunRequest<'a> {
+    deployment: &'a Deployment<'a>,
+    caller: &'a Caller,
+    reference: &'a str,
+    tree: &'a str,
+    commit: Option<&'a str>,
+    base: &'a str,
+    card: Option<u32>,
+    no_wait: bool,
+    priority: Option<u8>,
+    values: &'a BTreeMap<&'a str, &'a str>,
+    flags: &'a BTreeSet<&'a str>,
+}
+
+impl RunRequest<'_> {
+    fn pending(&self, profile: &str, plan: &Plan) -> Result<Pending, Error> {
+        let mut spec = Pending {
+            schema: "rounds.result/1".into(),
+            kind: "run".into(),
+            job_id: job_id("run")?,
+            created_utc: utc_now(),
+            caller: self.caller.clone(),
+            tool: self.deployment.tool.clone(),
+            request: json!({"tree": self.reference, "tests":plan.tests(), "card":self.card,
+                "profile":profile, "cold":plan.cold, "slot":self.values.get("--slot"),
+                "no_post":self.flags.contains("--no-post"), "no_wait":self.no_wait, "priority":self.priority}),
+            inputs: Inputs {
+                tree: self.tree.into(),
+                commit: self.commit.map(str::to_owned),
+                base_tree: Some(self.base.into()),
+                profile: Some(profile.into()),
+                toolchain: self.deployment.settings.toolchain.driver.clone(),
+            },
+            admission: None,
+        };
+        let request = spec.request.as_object_mut().unwrap();
+        if request["slot"].is_null() {
+            request.remove("slot");
+        }
+        let (key, _) = build::key(self.tree, &plan.profile, &spec.inputs.toolchain);
+        if build::published(self.deployment.state, &key)?.is_some() {
+            request.insert("artifact_key".into(), json!(key));
+        }
+        Ok(spec)
+    }
 }
 
 fn output(mut results: Vec<Value>, json: bool) -> Result<(String, u8), Error> {
@@ -254,6 +288,12 @@ impl SlotBackend for DaemonBackend<'_> {
 
     fn post_run_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
         super::super::result::post_run(self.state, result)
+    }
+
+    fn after_background_run(&self, result: &Document, shutdown: &dyn Fn() -> bool) {
+        if let Err(error) = batch::resume(self.state, result, shutdown) {
+            eprintln!("{}: batch continuation: {}", result.job_id, error.reason);
+        }
     }
 
     fn supports(&self, kind: &str) -> bool {

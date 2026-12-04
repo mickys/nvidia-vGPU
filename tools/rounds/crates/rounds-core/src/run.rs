@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 pub enum Selection<'a> {
     Tests(&'a str),
+    Batch {
+        selected: &'a BTreeSet<String>,
+        retry: &'a BTreeSet<String>,
+    },
     Card(u32),
 }
 
@@ -123,6 +127,11 @@ fn group_plans(
     let mut seen = BTreeSet::new();
     let selected: Vec<_> = match selection {
         Selection::Tests(names) => names.split(',').collect(),
+        Selection::Batch { selected, retry } => selected
+            .union(retry)
+            .filter(|name| selected.contains(*name) || manifests.iter().any(|test| test.name == **name))
+            .map(String::as_str)
+            .collect(),
         Selection::Card(card) => manifests
             .iter()
             .filter(|test| test.cards.contains(&card))
@@ -406,7 +415,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             tests,
             collectors: vec![],
             ring_log: None,
-            batch: None,
+            batch: result::batch_from_request(&job.result_mut().request)?,
             quarantine: None,
         };
         Ok(Self {

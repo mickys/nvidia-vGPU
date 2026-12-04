@@ -4,7 +4,7 @@ use super::{Entry, Lifecycle, MIRROR, Result, Review, Verdict, WAIT};
 use crate::job::{Job, Measurement};
 use crate::result::{Bounds, Caller, Document, InfraEvent, Inputs, Pending, Role, Status, Tool};
 use crate::state::{State, StateLock, utc_now};
-use crate::work::{Error, git, git_identity, git_ls_remote, git_push, git_text, git_with_input};
+use crate::work::{Error, GitDeadline, git, git_identity, git_ls_remote, git_push, git_text, git_with_input};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -273,15 +273,7 @@ fn retry_push(state: &State, mirror: &Path, settings: &Settings, report: &mut Re
 }
 
 fn accepted_ref(state: &State, mirror: &Path, reference: &str, settings: &Settings) -> Result<Accepted> {
-    let entry = super::lookup(state, reference)?;
-    let review = latest_review(state, &entry)?;
-    if super::ref_commit(mirror, reference)?.as_ref() != Some(&entry.commit)
-        || tree_of(mirror, &entry.commit)? != entry.tree
-        || git_text(mirror, ["rev-parse", &format!("{}^", entry.commit)])? != entry.base_commit
-        || super::patch_id(mirror, &entry.base_commit, &entry.commit)?.as_ref() != Some(&review.patch_id)
-    {
-        return Err(Error::new(2, format!("{reference} differs from its reviewed commit")));
-    }
+    let (entry, review) = reviewed_ref(state, mirror, reference)?;
     let title = git_text(mirror, ["show", "-s", "--format=%s", &entry.commit])?;
     if !title.contains(": ") || !title.ends_with(&format!(" (#{})", entry.card)) {
         return Err(Error::new(2, format!("{reference} has an invalid submit title")));
@@ -293,6 +285,19 @@ fn accepted_ref(state: &State, mirror: &Path, reference: &str, settings: &Settin
         title,
         attribution,
     })
+}
+
+pub fn reviewed_ref(state: &State, mirror: &Path, reference: &str) -> Result<(Entry, Review)> {
+    let entry = super::lookup(state, reference)?;
+    let review = latest_review(state, &entry)?;
+    if super::ref_commit(mirror, reference)?.as_ref() != Some(&entry.commit)
+        || tree_of(mirror, &entry.commit)? != entry.tree
+        || git_text(mirror, ["rev-parse", &format!("{}^", entry.commit)])? != entry.base_commit
+        || super::patch_id(mirror, &entry.base_commit, &entry.commit)?.as_ref() != Some(&review.patch_id)
+    {
+        return Err(Error::new(2, format!("{reference} differs from its reviewed commit")));
+    }
+    Ok((entry, review))
 }
 
 fn latest_review(state: &State, entry: &Entry) -> Result<Review> {
@@ -356,8 +361,19 @@ fn tree_of(repo: &Path, commit: &str) -> Result<String> {
 }
 
 fn commit_tree(repo: &Path, identity: &(String, String), tree: &str, parent: &str, message: &str) -> Result<String> {
+    commit_tree_before(repo, identity, tree, parent, message, GitDeadline::default())
+}
+
+fn commit_tree_before(
+    repo: &Path,
+    identity: &(String, String),
+    tree: &str,
+    parent: &str,
+    message: &str,
+    deadline: GitDeadline,
+) -> Result<String> {
     let (name, email) = identity;
-    let bytes = git_with_input(
+    let bytes = deadline.with_input(
         repo,
         [
             "-c",
@@ -373,14 +389,17 @@ fn commit_tree(repo: &Path, identity: &(String, String), tree: &str, parent: &st
             "-F",
             "-",
         ],
-        Stdio::piped(),
         Some(message.as_bytes().to_vec()),
     )?;
     Ok(String::from_utf8(bytes).map_err(io::Error::other)?.trim_end().into())
 }
 
 fn import(mirror: &Path, repo: &Path, commit: &str) -> Result<()> {
-    git(
+    import_before(mirror, repo, commit, GitDeadline::default())
+}
+
+fn import_before(mirror: &Path, repo: &Path, commit: &str, deadline: GitDeadline) -> Result<()> {
+    deadline.git(
         mirror,
         [
             "fetch".as_ref(),
@@ -394,21 +413,105 @@ fn import(mirror: &Path, repo: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-fn rebase(repo: &Path, parent: &str, accepted: &Accepted, identity: &(String, String)) -> Result<(Candidate, String)> {
-    git(repo, ["checkout", "--detach", "--force", parent])?;
-    if let Err(error) = git(repo, ["cherry-pick", "--no-commit", &accepted.entry.commit]) {
-        if !git(repo, ["ls-files", "-u"])?.is_empty() {
+fn rebase(
+    repo: &Path,
+    parent: &str,
+    entry: &Entry,
+    review: &Review,
+    identity: &(String, String),
+    deadline: GitDeadline,
+) -> Result<(Candidate, String)> {
+    deadline.git(repo, ["checkout", "--detach", "--force", parent])?;
+    if let Err(error) = deadline.git(repo, ["cherry-pick", "--no-commit", &entry.commit]) {
+        if !deadline.git(repo, ["ls-files", "-u"])?.is_empty() {
             return Err(Error::new(6, "conflict"));
         }
         return Err(error);
     }
-    let tree = git_text(repo, ["write-tree"])?;
-    let base_tree = tree_of(repo, parent)?;
-    let commit = commit_tree(repo, identity, &tree, parent, "rounds merge candidate")?;
-    if super::patch_id(repo, parent, &commit)?.as_ref() != Some(&accepted.review.patch_id) {
+    let tree = deadline.text(repo, ["write-tree"])?;
+    let base_tree = deadline.text(repo, ["rev-parse", &format!("{parent}^{{tree}}")])?;
+    let commit = commit_tree_before(repo, identity, &tree, parent, "rounds merge candidate", deadline)?;
+    if super::patch_id_before(repo, parent, &commit, deadline)?.as_ref() != Some(&review.patch_id) {
         return Err(Error::new(6, "changed diff"));
     }
     Ok((Candidate { tree, base_tree }, commit))
+}
+
+/// Combine exact reviewed commits on a pinned main in a private clone.
+pub fn combine(state: &State, scratch: &Path, main: &str, candidates: &[&(Entry, Review)]) -> Result<(String, String)> {
+    let mirror = state.path(MIRROR)?;
+    let identity = git_identity(state)?;
+    let deadline = GitDeadline::after(WAIT);
+    let _mirror = state.lock("mirror", deadline.remaining())?;
+    let repo = scratch.join("combine");
+    let operation = || {
+        deadline.git(
+            scratch,
+            [
+                "clone".as_ref(),
+                "--shared".as_ref(),
+                "--no-checkout".as_ref(),
+                "--".as_ref(),
+                mirror.as_os_str(),
+                repo.as_os_str(),
+            ],
+        )?;
+        let mut parent = main.to_owned();
+        for (index, (entry, review)) in candidates.iter().copied().enumerate() {
+            match rebase(&repo, &parent, entry, review, &identity, deadline) {
+                Ok((_, commit)) => parent = commit,
+                Err(error) if error.code == 6 => {
+                    // Replay pairs against the pinned base before naming a peer.
+                    // A conflict against main or a multi-way interaction has no known pair.
+                    match rebase(&repo, main, entry, review, &identity, deadline) {
+                        Ok(_) => {}
+                        Err(failure) if failure.code == 6 => {
+                            return Err(Error::new(
+                                2,
+                                format!(
+                                    "{} cannot be rebased onto mirror main: {}",
+                                    entry.reference, failure.reason
+                                ),
+                            ));
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                    for (peer, peer_review) in candidates[..index].iter().copied() {
+                        let (_, peer_commit) = rebase(&repo, main, peer, peer_review, &identity, deadline)?;
+                        match rebase(&repo, &peer_commit, entry, review, &identity, deadline) {
+                            Ok(_) => {}
+                            Err(pair) if pair.code == 6 => {
+                                return Err(Error::new(
+                                    2,
+                                    format!(
+                                        "{} and {} cannot be combined: {}",
+                                        peer.reference, entry.reference, pair.reason
+                                    ),
+                                ));
+                            }
+                            Err(failure) => return Err(failure),
+                        }
+                    }
+                    return Err(Error::new(
+                        2,
+                        format!(
+                            "{} cannot be rebased onto the batch prefix: {}",
+                            entry.reference, error.reason
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let tree = deadline.text(&repo, ["rev-parse", &format!("{parent}^{{tree}}")])?;
+        import_before(&mirror, &repo, &parent, deadline)?;
+        Ok((tree, parent))
+    };
+    let result = operation();
+    if repo.try_exists()? {
+        fs::remove_dir_all(&repo)?;
+    }
+    result
 }
 
 type Gate<'a> = dyn FnMut(&str, &str, u32) -> Result<Document> + 'a;
@@ -519,7 +622,14 @@ fn train(
         let mut candidates = Vec::new();
         let mut rejected = None;
         for item in accepted {
-            let (candidate, commit) = match rebase(&repo, &parent, item, &identity) {
+            let (candidate, commit) = match rebase(
+                &repo,
+                &parent,
+                &item.entry,
+                &item.review,
+                &identity,
+                GitDeadline::default(),
+            ) {
                 Ok(candidate) => candidate,
                 Err(error) if error.code == 6 => {
                     rejected = Some((item, error));

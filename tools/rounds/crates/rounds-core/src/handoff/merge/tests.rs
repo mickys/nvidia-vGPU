@@ -617,3 +617,25 @@ fn retry_lease_refuses_remote_rollback_after_validation() {
     assert_eq!(code, 4, "{}", retry.summary);
     assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
 }
+
+#[test]
+fn batch_combines_independent_refs_and_names_the_conflicting_pair() {
+    let f = Fixture::new();
+    let independent = f.queue(470, "independent", "one\n");
+    let left = f.queue(471, "shared", "left\n");
+    let right = f.queue(472, "shared", "right\n");
+    let a = reviewed_ref(&f.state, &f.mirror, &independent).unwrap();
+    let b = reviewed_ref(&f.state, &f.mirror, &left).unwrap();
+    let c = reviewed_ref(&f.state, &f.mirror, &right).unwrap();
+    let (tree, _) = combine(&f.state, &f.root, &f.base, &[&a, &b]).unwrap();
+    assert_eq!(command(&f.mirror, &["show", &format!("{tree}:independent")]), "one");
+    assert_eq!(command(&f.mirror, &["show", &format!("{tree}:shared")]), "left");
+
+    let failure = combine(&f.state, &f.root, &f.base, &[&a, &b, &c]).unwrap_err();
+    assert_eq!(failure.code, 2);
+    assert!(failure.reason.contains(&left));
+    assert!(failure.reason.contains(&right));
+    assert!(!failure.reason.contains(&independent));
+    assert!(!f.root.join("combine").exists());
+    f.mains(&f.base);
+}

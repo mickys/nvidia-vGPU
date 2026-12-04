@@ -436,7 +436,9 @@ object!(RingLog {
 object!(Batch { refs: Vec<String>, attribution: Vec<Attribution>, bisect_steps: u32 });
 object!(Attribution {
     test: String,
-    r#ref: String
+    r#ref: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    carried: bool,
 });
 object!(Quarantine {
     reason: QuarantineReason,

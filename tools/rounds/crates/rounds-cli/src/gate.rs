@@ -279,6 +279,16 @@ pub(super) fn installed_tool(exe: &Path) -> Result<Tool, Error> {
 }
 
 pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<Document, Error> {
+    run_until(state, caller, args, &|| false)
+}
+
+pub(super) fn run_until(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    shutdown: &dyn Fn() -> bool,
+) -> Result<Document, Error> {
+    rounds_core::queue::check_shutdown(shutdown).map_err(infra)?;
     let request = Request::parse(args)?;
     if caller.role == Role::Publisher {
         return Err(error(2, "role publisher may not call gate"));
@@ -398,6 +408,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
             block: BTreeMap::from([("gate".into(), json!({}))]),
         },
         || {
+            rounds_core::queue::check_shutdown(shutdown)?;
             #[cfg(test)]
             if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
                 return Ok(rounds_core::job::CpuSample::fixture(5.0));
@@ -405,13 +416,14 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
             Measurement::sample_cpu(state)
         },
         |scheduler, sample, waited_ms| {
+            rounds_core::queue::check_shutdown(shutdown)?;
             #[cfg(test)]
             if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
                 return Ok((None, tests::sample_document().admission));
             }
             scheduler.measure_admission(bounds, &sample, waited_ms)
         },
-        std::thread::sleep,
+        |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
     )?;
     let run = format!("runs/{job_id}");
     let verification_request = job.scratch().join("toolchain-verify.json");
@@ -984,7 +996,7 @@ fn admit_gate<'a, S>(
     document: impl Fn(Admission) -> Document,
     mut sample: impl FnMut() -> io::Result<S>,
     mut measure: impl FnMut(&rounds_core::job::Scheduler<'_>, S, u64) -> io::Result<(Option<&'static str>, Admission)>,
-    mut wait: impl FnMut(Duration),
+    mut wait: impl FnMut(Duration) -> io::Result<()>,
 ) -> Result<rounds_core::job::Job<'a>, Error> {
     let started = Instant::now();
     let mut waits: Option<AdmissionWait> = None;
@@ -1002,7 +1014,7 @@ fn admit_gate<'a, S>(
         AdmissionWait::record(&mut waits, reason);
         // DESIGN 16.11 D2: wait in this process. PT-22 owns queue ordering and queue_seq.
         drop(scheduler);
-        wait(Duration::from_secs(30));
+        wait(Duration::from_secs(30)).map_err(infra)?;
     }
 }
 
@@ -1123,6 +1135,7 @@ mod tests {
                 assert!(!queue.exists() || fs::read_dir(&queue).unwrap().next().is_none());
                 sleeps += 1;
                 assert!(sleeps <= 2, "gate did not admit after the two refusals");
+                Ok(())
             },
         );
         let job = job.unwrap_or_else(|error| panic!("{}", error.reason));
