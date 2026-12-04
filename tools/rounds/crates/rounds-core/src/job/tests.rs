@@ -177,14 +177,16 @@ fn recovery_cleans_exact_intents_and_queue_mismatches() {
     let id = fixture.1.as_str();
     let state = State::open(&fixture.0).unwrap();
     let work = state.path("work/457-1").unwrap();
-    let partial = state.path(format!("artifacts/key.partial.{id}")).unwrap();
+    let key = "a".repeat(64);
+    let partial = state.path(format!("artifacts/{key}.partial.{id}")).unwrap();
+    let partial_id = format!("{key}.{id}");
     let removing = state.path("work/457-2").unwrap();
     {
         let mut ledger = state.ledger().unwrap();
         for (kind, id, path, op) in [
             ("work", "457-1", &work, Op::Intent),
             ("work", "457-2", &removing, Op::Removing),
-            ("artifact-partial", "partial", &partial, Op::Intent),
+            ("artifact-partial", &partial_id, &partial, Op::Intent),
         ] {
             ledger.record(&mut Event::path(kind, id, path), op).unwrap();
             fs::create_dir_all(path).unwrap();
@@ -220,6 +222,69 @@ fn recovery_cleans_exact_intents_and_queue_mismatches() {
     state.write(format!("state/queue/{id}.json"), b"{}").unwrap();
     drop(state.scheduler().unwrap());
     assert!(!state.path(format!("state/queue/{id}.json")).unwrap().exists());
+}
+
+const PUBLISH_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[test]
+fn artifact_publish_child() {
+    let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+        return;
+    };
+    let state = State::open(Path::new(&root)).unwrap();
+    crate::build::reuse_or_build(&state, PUBLISH_KEY, "job", || {
+        let scratch = state.path("fixture-artifact")?;
+        fs::create_dir_all(scratch.join("package"))?;
+        fs::write(scratch.join("manifest.json"), b"{}")?;
+        fs::write(scratch.join("package/payload"), b"complete")?;
+        Ok(scratch)
+    })
+    .unwrap();
+}
+
+#[test]
+fn killed_publications_recover_at_each_rename_and_intent() {
+    for stage in ["artifact-staged", "artifact-intent", "artifact-published"] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("checkpoint").unwrap();
+        let mut child = checkpoint_child(&fixture, "artifact_publish_child", stage, &marker);
+        wait_marker(&mut child, &marker, stage);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+
+        let destination = state.path(format!("artifacts/{PUBLISH_KEY}")).unwrap();
+        let partial = state.path(format!("artifacts/{PUBLISH_KEY}.partial.job")).unwrap();
+        let artifact_event = Event::path("artifact", PUBLISH_KEY, &destination);
+        let partial_event = Event::path("artifact-partial", &format!("{PUBLISH_KEY}.job"), &partial);
+        for _ in 0..2 {
+            assert!(state.scheduler().unwrap().recovery_errors.is_empty(), "{stage}");
+        }
+        let ledger = state.ledger().unwrap();
+        assert_eq!(ledger.current(&partial_event).unwrap().op, Op::Failed, "{stage}");
+        assert!(!partial.exists(), "{stage}");
+        let expected = match stage {
+            "artifact-staged" => None,
+            "artifact-intent" => Some(Op::Failed),
+            _ => Some(Op::Created),
+        };
+        assert_eq!(
+            ledger.current(&artifact_event).map(|event| event.op),
+            expected,
+            "{stage}"
+        );
+        if expected == Some(Op::Created) {
+            assert_eq!(fs::read(destination.join("package/payload")).unwrap(), b"complete");
+            for path in ["", "package", "package/payload", "manifest.json"] {
+                let path = destination.join(path);
+                let metadata = fs::metadata(&path).unwrap();
+                assert_eq!(metadata.permissions().mode() & 0o222, 0, "unsealed {}", path.display());
+            }
+            crate::toolchain::remove_import_partial(&state, &destination).unwrap();
+        } else {
+            assert!(!destination.exists(), "{stage}");
+        }
+    }
 }
 
 #[test]
@@ -491,6 +556,7 @@ fn disk_limit_stops_running_group() {
     let scheduler = state.scheduler().unwrap();
     let mut request = spec(id);
     request.job_id = "test-20261203T125900Z-12345679".into();
+    request.admission.job_dir_gib_max = 1.0 / 1024.0;
     let mut job = scheduler.create_admitted(request).unwrap();
     drop(scheduler);
     let limit = 1 << 20;
@@ -1291,7 +1357,17 @@ fn published_result_recovery_stops_orphaned_wine_retry() {
     let journal = read_lines::<Step>(&paths.job.join("steps.jsonl")).unwrap();
     let step_marker = journal.last().unwrap().marker.as_ref().unwrap();
     let _cleanup = MarkerCleanup(step_marker.clone());
-    let groups = marked_groups(step_marker).unwrap();
+    // The parent checkpoint can be reached before the child exec exposes its
+    // environment in /proc.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let groups = loop {
+        let groups = marked_groups(step_marker).unwrap();
+        if !groups.is_empty() {
+            break groups;
+        }
+        assert!(Instant::now() < deadline, "wine retry did not expose its marker");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(groups.len(), 1);
     drop(recovery);
     drop(process);
@@ -4719,4 +4795,141 @@ fn heavy_step_admission_refuses_incompatible_lock_before_sampling() {
         .unwrap();
         assert!(error.to_string().contains("job operation while holding"));
     }
+}
+
+#[test]
+fn allocated_size_counts_sparse_files_and_hard_links_by_blocks() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("sparse");
+    let alias = fixture.0.join("alias");
+    let mut file = File::create(&path).unwrap();
+    file.set_len(GIB).unwrap();
+    file.write_all(&[1; 4096]).unwrap();
+    file.sync_all().unwrap();
+    fs::hard_link(&path, &alias).unwrap();
+    let first = allocated_size([&path, &alias]).unwrap();
+    assert_eq!(first, fs::metadata(&path).unwrap().blocks() * 512);
+    assert!(first < (1 << 20));
+    file.write_all(&vec![1; 2 << 20]).unwrap();
+    file.sync_all().unwrap();
+    assert!(allocated_size([&path]).unwrap() > (1 << 20));
+}
+
+#[test]
+fn build_wine_stop_skips_an_idle_prefix_without_a_toolchain() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = fixture.1.replacen("test-", "build-", 1);
+    let mut document = spec(&id);
+    document.kind = "build".into();
+    let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    let prefix = job.scratch().join("wine");
+    fs::create_dir_all(&prefix).unwrap();
+    job.stop_build_wine().unwrap();
+    assert!(prefix.is_dir());
+    assert!(steps_for(&job.paths).unwrap().is_empty());
+}
+
+#[test]
+fn build_wine_stop_waits_for_live_prefix_without_a_toolchain() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = fixture.1.replacen("test-", "build-", 1);
+    let mut document = spec(&id);
+    document.kind = "build".into();
+    let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    fs::create_dir_all(job.scratch().join("wine")).unwrap();
+    let mut client = prefix_client(&job.paths, "1");
+    job.stop_build_wine().unwrap();
+    assert!(
+        client.0.try_wait().unwrap().is_some(),
+        "Wine prefix process still running"
+    );
+    assert!(steps_for(&job.paths).unwrap().is_empty());
+}
+
+#[test]
+fn logged_build_deadline_records_infra_timing() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = fixture.1.replacen("test-", "build-", 1);
+    let mut document = spec(&id);
+    document.kind = "build".into();
+    document.block = std::collections::BTreeMap::from([("build".into(), serde_json::json!({}))]);
+    let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    fs::create_dir_all(job.scratch()).unwrap();
+    // This fixture isolates timeout handling after the resolved-tree check.
+    job.tree_checked = true;
+    let log = File::create(job.scratch().join("build.log")).unwrap();
+    let input = job.scratch().join("bwrap.args");
+    fs::write(&input, b"").unwrap();
+    let step = LocalStep {
+        wine: true,
+        name: "build".into(),
+        program: "/usr/bin/sleep".into(),
+        args: vec!["30".into()],
+        env: vec![],
+        timeout: Duration::from_secs(1),
+        failure: Status::Fail,
+    };
+    let outcome = job.run_logged_step(&step, Path::new("/bin/bash"), &log, &input);
+    assert!(matches!(outcome, Ok(StepOutcome::Timeout)), "{outcome:?}");
+    let result = job.finish(Status::Infra, "make timed out").unwrap();
+    assert_eq!(result.timings.steps.last().unwrap().status, "infra");
+    assert_eq!(result.exit_code, 4);
+}
+
+#[test]
+fn admission_journal_allows_another_step_and_finish() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let document = spec(&fixture.1);
+    let admission = document.admission.clone();
+    let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    let mut step = LocalStep {
+        wine: true,
+        name: "first".into(),
+        program: "/usr/bin/true".into(),
+        args: vec![],
+        env: vec![],
+        timeout: Duration::from_secs(10),
+        failure: Status::Infra,
+    };
+    assert!(matches!(job.run_step(&step, Path::new("/bin/bash")).unwrap(),
+        StepOutcome::Exited(status) if status.success()));
+    job.record_build_admission("second", &admission).unwrap();
+    step.name = "second".into();
+    assert!(matches!(job.run_step(&step, Path::new("/bin/bash")).unwrap(),
+        StepOutcome::Exited(status) if status.success()));
+    job.record_build_admission("third", &admission).unwrap();
+    assert_eq!(job.finish(Status::Pass, "passed").unwrap().exit_code, 0);
+}
+
+#[test]
+fn recent_admissions_only_counts_fresh_live_jobs() {
+    let fixture = Fixture::new();
+    let old = Fixture::new();
+    let dead = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let document = spec(&fixture.1);
+    let planned = document.admission.planned;
+    let live_job = scheduler.create_admitted(document).unwrap();
+    let old_job = scheduler.create_admitted(spec(&old.1)).unwrap();
+    drop(scheduler.create_admitted(spec(&dead.1)).unwrap());
+
+    let path = state.path(crate::admission::RECENT_PATH).unwrap();
+    let mut recent: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    recent["entries"][1]["at_utc"] = serde_json::json!("2000-01-01T00:00:00Z");
+    state.json(crate::admission::RECENT_PATH, &recent).unwrap();
+    let recent = crate::admission::Recent::read(&state).unwrap().bounds();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].0, fixture.1);
+    assert_eq!(recent[0].1.cpus, planned.cpus);
+    assert_eq!(recent[0].1.mem_gib, planned.mem_gib);
+    let sample = Measurement::sample_cpu().unwrap();
+    let measured = Measurement::read(state.tmp(), &sample).unwrap();
+    let (_, side_a) = crate::build::measure_build(&scheduler, &measured, planned, 0).unwrap();
+    assert_eq!(side_a.recent_admitted, std::slice::from_ref(&fixture.1));
+    drop((live_job, old_job));
 }

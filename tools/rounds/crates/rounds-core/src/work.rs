@@ -340,6 +340,51 @@ pub fn status(state: &State, caller: &Caller, path: &Path) -> Result<WorkStatus>
     inspect(&path)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn build_tree(state: &State, input: &str) -> Result<(PathBuf, String, String)> {
+    let path = absolute(OsStr::new(input))?;
+    let event = work_event(state, &state.ledger()?, &path)?;
+    let _reservation = state.lock_path(&reservation_path(state, &event.id)?, Duration::ZERO)?;
+    checkout(state, &path)?;
+    let status = inspect(&path)?;
+    if !status.unstaged.is_empty() || !status.untracked.is_empty() {
+        return Err(Error::conflict(status, "work clone has unstaged or untracked changes"));
+    }
+    let tree = git_text(&path, ["write-tree"])?;
+    let mirror = state.path(MIRROR)?;
+    let reference = format!("refs/wip/{}/{tree}", event.id);
+    let _mirror = state.lock("mirror", GIT_WAIT)?;
+    if let Ok(commit) = git_text(&mirror, ["rev-parse", "--verify", &reference]) {
+        return Ok((mirror, tree, commit));
+    }
+    let commit = git_text(
+        &path,
+        [
+            "commit-tree",
+            &tree,
+            "-p",
+            &status.base_commit,
+            "-m",
+            "Build index tree",
+        ],
+    )?;
+    let mut event = Event::path("wip-ref", &reference, &mirror);
+    event.path = None;
+    event.git_ref = Some(reference.clone());
+    state.ledger()?.record(&mut event, Op::Intent)?;
+    git(
+        &path,
+        [
+            OsStr::new("push"),
+            mirror.as_os_str(),
+            OsStr::new(&format!("{commit}:{reference}")),
+        ],
+    )?;
+    event.bytes = Some(0);
+    state.ledger()?.record(&mut event, Op::Created)?;
+    Ok((mirror, tree, commit))
+}
+
 fn inspect(path: &Path) -> Result<WorkStatus> {
     let mut status = WorkStatus {
         schema: "rounds.work-status/1",
@@ -524,7 +569,7 @@ fn tree_exists(path: &Path, tree: &str) -> io::Result<bool> {
     }
 }
 
-fn git_text<I, S>(cwd: &Path, args: I) -> Result<String>
+pub(crate) fn git_text<I, S>(cwd: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

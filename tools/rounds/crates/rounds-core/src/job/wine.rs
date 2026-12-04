@@ -313,6 +313,10 @@ pub(super) fn attempt(
             }
         }
     }
+    // A build stop is complete only once its prefix has drained.
+    if job_id_kind(job_id) == Some("build") && report.cause.is_some() {
+        return Ok(report);
+    }
     entry.op = StepOp::End;
     entry.ts = utc_now();
     entry.marker = None;

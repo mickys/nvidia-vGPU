@@ -103,6 +103,133 @@ mod work {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_cache_hit_and_refusals() {
+        use rounds_core::{build, profile::Profiles};
+
+        let fixture = Fixture::new("build-cache");
+        let src = fixture.0.join("src");
+        let driver = src.join("windrivers2");
+        fs::create_dir(&driver).unwrap();
+        let profile_text = r#"schema = 1
+[profile.default]
+description = "Fixture"
+risk = "user-mode"
+switches = {}
+"#;
+        fs::write(driver.join("profiles.toml"), profile_text).unwrap();
+        fs::write(driver.join("Makefile"), "all:\n").unwrap();
+        git(&src, &["add", "windrivers2"]);
+        git(&src, &["commit", "-m", "Build fixture"]);
+        let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        fs::create_dir(fixture.0.join("tmp/mirror")).unwrap();
+        git(&src, &["clone", "--bare", ".", "../tmp/mirror/vgpu-drivers.git"]);
+
+        let toolchain = "b".repeat(64);
+        let installed = fixture.0.join("tmp/installed");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_rounds"), installed.join("rounds")).unwrap();
+        fs::write(
+            installed.join("config/rounds.toml"),
+            format!("[toolchain]\ndriver = \"{toolchain}\"\n[budget]\nbuild_jobs = 4\n"),
+        )
+        .unwrap();
+        let profiles = Profiles::parse(profile_text, &Default::default()).unwrap();
+        let (key, key_text) = build::key(&tree, profiles.get("default").unwrap(), &toolchain);
+        let artifact = fixture.0.join("tmp/artifacts").join(&key);
+        fs::create_dir_all(&artifact).unwrap();
+        let manifest = serde_json::json!({
+            "schema": "rounds.artifact/1", "key": key, "key_text": key_text, "tree": tree,
+            "commit": null, "profile": {}, "toolchain": toolchain, "recipe": 1,
+            "source_date_epoch": 0,
+            "versions": {"driver_ver": "12/04/2026,2026.12.4.20000", "file_version": "2026.12.4.20000",
+                         "iso_label": "OSVGPU_20261204_20000"}, "files": [], "build_log": {},
+            "built_utc": "", "duration_ms": 0,
+        });
+        fs::write(artifact.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let run = |role: &str, args: &[&str]| {
+            let output = Command::new(installed.join("rounds"))
+                .args(["--json", "--root"])
+                .arg(&fixture.0)
+                .args(["build", &tree])
+                .args(args)
+                .env("ROUNDS_ROLE", role)
+                .env("ROUNDS_AGENT", "tester")
+                .env_remove("ROUNDS_CARD")
+                .output()
+                .unwrap();
+            let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+            (output.status.code(), document)
+        };
+        let (code, result) = run("worker", &["--profile", "default"]);
+        assert_eq!(code, Some(0), "{result}");
+        assert!(result["timings"]["total_ms"].as_u64().unwrap() < 1000);
+        assert_eq!(result["build"]["artifact"]["reused"], true);
+        let id = result["job_id"].as_str().unwrap();
+        let persisted = fs::read(fixture.0.join("tmp/runs").join(id).join("result.json")).unwrap();
+        let decoded = rounds_core::result::Document::decode(&persisted).unwrap();
+        assert_eq!(decoded.status, rounds_core::result::Status::Pass);
+        assert_eq!(decoded.block["build"].get("compare_unmatched"), Some(&Value::Null));
+        let steps = result["timings"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["name"], "tree-check");
+        for field in ["cpu_percent", "mem_percent", "mem_available_gib", "free_gib"] {
+            assert_eq!(result["admission"].get(field), Some(&Value::Null), "{field}");
+        }
+
+        let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["reason"], "no scheduler (rounds serve is not running)");
+        let state = fixture.0.join("tmp/state");
+        let directory = fs::File::open(&state).unwrap();
+        use std::os::fd::AsRawFd;
+        let address = format!("/proc/self/fd/{}/rounds.sock", directory.as_raw_fd());
+        let listener = std::os::unix::net::UnixListener::bind(address).unwrap();
+        let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["reason"], "rounds serve does not dispatch queued build jobs");
+        drop(listener);
+        let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["reason"], "no scheduler (rounds serve is not running)");
+        let output = Command::new(installed.join("rounds"))
+            .arg("--root")
+            .arg(&fixture.0)
+            .args(["build", &tree, "--no-wait", "--profile", "default"])
+            .env("ROUNDS_ROLE", "worker")
+            .env("ROUNDS_AGENT", "tester")
+            .env_remove("ROUNDS_CARD")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stderr, b"refused: no scheduler (rounds serve is not running)\n");
+        let queue = fixture.0.join("tmp/state/queue");
+        assert!(!queue.exists() || fs::read_dir(queue).unwrap().next().is_none());
+        let jobs = fixture.0.join("tmp/jobs");
+        assert!(!jobs.exists() || fs::read_dir(jobs).unwrap().next().is_none());
+
+        let (code, result) = run("worker", &["--profile", "missing"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["reason"], "unknown profile missing");
+
+        let (code, result) = run("publisher", &["--profile", "default"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["reason"], "role publisher may not call build");
+
+        let import = fixture.0.join("tmp/toolchain").join(&toolchain);
+        fs::create_dir_all(&import).unwrap();
+        fs::write(import.join("MANIFEST"), "modified").unwrap();
+        let runs = fixture.0.join("tmp/runs");
+        let before = fs::read_dir(&runs).unwrap().count();
+        let (code, result) = run("worker", &["--verify-repro", "--profile", "default"]);
+        assert_eq!(code, Some(2), "{result}");
+        assert_eq!(result["name"], "refused");
+        assert_eq!(result["reason"], format!("toolchain {toolchain} modified: MANIFEST"));
+        assert_eq!(fs::read_dir(runs).unwrap().count(), before);
+    }
+
     #[test]
     fn queue_cancel_with_global_options_appends_one_audit_entry() {
         use rounds_core::result::{Document, Pending};

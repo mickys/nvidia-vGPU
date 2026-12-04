@@ -524,7 +524,7 @@ pub fn make_iso(build: &ScratchBuild<'_>, package: &Path, output: &Path) -> io::
     make_iso_with_program(build, package, output, &genisoimage)
 }
 
-fn make_iso_with_program(
+pub(crate) fn make_iso_with_program(
     build: &ScratchBuild<'_>,
     package: &Path,
     output: &Path,
@@ -562,12 +562,21 @@ fn make_iso_with_program(
     let mut command = build.command(genisoimage);
     command
         .current_dir(&output)
-        .args(["-quiet", "-J", "-joliet-long", "-V", build.iso_label, "-creation-date"])
-        .arg(build.epoch.to_string())
-        .arg("-o")
-        .arg(output.join(ISO))
-        .arg("iso-root");
+        .args(iso_arguments(build.iso_label, build.epoch, &output));
     toolchain::run(&mut command, TIMEOUT)
+}
+
+pub(crate) fn iso_arguments(label: &str, epoch: u64, output: &Path) -> Vec<OsString> {
+    let mut args = ["-quiet", "-J", "-joliet-long", "-V", label, "-creation-date"]
+        .map(OsString::from)
+        .to_vec();
+    args.extend([
+        epoch.to_string().into(),
+        "-o".into(),
+        output.join(ISO).into_os_string(),
+        "iso-root".into(),
+    ]);
+    args
 }
 
 #[cfg(test)]

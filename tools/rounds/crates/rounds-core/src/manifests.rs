@@ -66,6 +66,7 @@ pub struct TestManifest {
 pub struct Error {
     path: PathBuf,
     message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl Error {
@@ -73,7 +74,32 @@ impl Error {
         Self {
             path: path.into(),
             message: message.to_string(),
+            source: None,
         }
+    }
+
+    fn with_read_source(path: &Path, error: impl std::error::Error + Send + Sync + 'static, operational: bool) -> Self {
+        let mut result = Self::new(path, &error);
+        if operational {
+            result.source = Some(Box::new(error));
+        }
+        result
+    }
+
+    fn read(path: &Path, error: std::io::Error) -> Self {
+        let operational = profile::operational_read_error(path, &error);
+        Self::with_read_source(path, error, operational)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relative_message(&self, tree: &Path) -> String {
+        let path = self.path.strip_prefix(tree).unwrap_or(&self.path);
+        format!("{}: {}", path.display(), self.message)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_read_failure(&self) -> bool {
+        self.source.is_some()
     }
 }
 
@@ -83,7 +109,11 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|source| source as _)
+    }
+}
 
 fn identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
@@ -212,13 +242,21 @@ impl TestManifest {
 
 /// Validate all declarations using the tree's profiles and return planner inputs.
 /// The gate also dry-runs each returned declaration's make target.
+pub(crate) fn profile_error(windrivers: &Path, error: profile::Error) -> Error {
+    let operational = error.is_read_failure();
+    match error {
+        profile::Error::Read { path, source } => Error::with_read_source(&path, source, operational),
+        error => Error::new(&windrivers.join("profiles.toml"), error),
+    }
+}
+
 pub fn load_plan_inputs(windrivers: &Path) -> Result<Vec<TestManifest>, Error> {
-    let profiles = Profiles::load(windrivers).map_err(|error| Error::new(&windrivers.join("profiles.toml"), error))?;
+    let profiles = Profiles::load(windrivers).map_err(|error| profile_error(windrivers, error))?;
     let tests = windrivers.join("tests");
-    let entries = fs::read_dir(&tests).map_err(|error| Error::new(&tests, error))?;
+    let entries = fs::read_dir(&tests).map_err(|error| Error::read(&tests, error))?;
     let mut paths = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| Error::new(&tests, error))?;
+        let entry = entry.map_err(|error| Error::read(&tests, error))?;
         if entry.file_name().to_string_lossy().ends_with(SUFFIX) {
             paths.push(entry.path());
         }
@@ -227,7 +265,7 @@ pub fn load_plan_inputs(windrivers: &Path) -> Result<Vec<TestManifest>, Error> {
     let mut manifests = paths
         .iter()
         .map(|path| {
-            let text = fs::read_to_string(path).map_err(|error| Error::new(path, error))?;
+            let text = profile::read_regular_text(path).map_err(|error| Error::read(path, error))?;
             TestManifest::parse(path, &text, &profiles)
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -73,20 +73,48 @@ impl Build<'_> {
     ) -> io::Result<()> {
         let toolchain = Verified::open(self.toolchains, self.digest)?;
         let wine = self.scratch.canonicalize()?.join("wine");
-        let mut command = self.make_command(&toolchain, goals_and_switches, view, use_ccache, Some(&wine), None)?;
+        let mut command = self.make_command(
+            &toolchain,
+            goals_and_switches,
+            view,
+            use_ccache,
+            Some(&wine),
+            None,
+            None,
+        )?;
         run(&mut command, timeout)
     }
 
     /// Build a gate make command to be supervised by the job runtime.
     pub fn gate_command(&self, toolchain: &Verified, goals: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
-        self.make_command(toolchain, goals, View::Verified, false, wine, None)
+        self.make_command(toolchain, goals, View::Verified, false, wine, None, None)
     }
 
     /// Run a gate test program in the same build view as gate Make targets.
     pub fn gate_program(&self, toolchain: &Verified, command: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
-        self.make_command(toolchain, &[], View::Verified, false, wine, Some(command))
+        self.make_command(toolchain, &[], View::Verified, false, wine, Some(command), None)
     }
 
+    pub(crate) fn build_command(
+        &self,
+        toolchain: &Verified,
+        arguments: &[OsString],
+        input: &Path,
+        job_scratch: &Path,
+    ) -> io::Result<Command> {
+        let wine = job_scratch.canonicalize()?.join("wine");
+        self.make_command(
+            toolchain,
+            arguments,
+            View::Verified,
+            true,
+            Some(&wine),
+            None,
+            Some((input, job_scratch)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn make_command(
         &self,
         toolchain: &Verified,
@@ -95,8 +123,10 @@ impl Build<'_> {
         use_ccache: bool,
         wine: Option<&Path>,
         gate_program: Option<&[OsString]>,
+        input: Option<(&Path, &Path)>,
     ) -> io::Result<Command> {
         let scratch = self.scratch.canonicalize()?;
+        let job_scratch = input.map_or(self.scratch, |(_, root)| root).canonicalize()?;
         let cache = self.cache.canonicalize()?.join(toolchain.digest());
         let cwd = scratch.join("src/windrivers2");
         let binary = self.rounds.canonicalize()?;
@@ -115,20 +145,13 @@ impl Build<'_> {
                 _ => return Err(invalid(format!("unexpected multicall link: {}", link.display()))),
             }
         }
-        for directory in [
-            "home",
-            "tmp",
-            "cargo-home",
-            "cargo-target",
-            "build",
-            "stage/wddm",
-            "logs",
-        ] {
+        for directory in ["home", "cargo-home", "cargo-target", "build", "stage/wddm", "logs"] {
             fs::create_dir_all(scratch.join(directory))?;
         }
         if use_ccache {
             fs::create_dir_all(&cache)?;
         }
+        fs::create_dir_all(job_scratch.join("tmp"))?;
         if let Some(wine) = wine
             && !wine.is_dir()
         {
@@ -137,9 +160,77 @@ impl Build<'_> {
             provision::copy_tree(&toolchain.root.join("wine-base"), &partial, true)?;
             fs::rename(partial, wine)?;
         }
-        let bin = toolchain.root.join("bin");
-        let compiler = toolchain.root.join("shader-compiler");
-        let mut make_args = vec![bin.join("make").into_os_string()];
+        let make_args = self.make_argv(&scratch, &toolchain.root, goals_and_switches, use_ccache);
+        let manifest = match view {
+            View::Verified => Some(&toolchain.manifest),
+            View::Proof(manifest) => Some(manifest),
+            View::Unrestricted => None,
+        };
+        let mut command = if let Some(manifest) = manifest {
+            let mount_cache = use_ccache.then_some(cache.as_path());
+            let mut args = view_args(manifest, &toolchain.root, &binary, &job_scratch, mount_cache, &cwd)?;
+            if let Some(wine) = wine
+                && !wine.starts_with(&job_scratch)
+            {
+                let mut bind = Vec::new();
+                mount(&mut bind, "--bind", wine);
+                mount(&mut bind, "--bind", &wine.with_file_name("tmp"));
+                args.splice(..0, bind);
+                check_view_limit(&args)?;
+            }
+            if !use_ccache {
+                args.insert(0, "--unshare-pid".into());
+            }
+            if let Some(program) = gate_program {
+                args.extend_from_slice(program);
+            } else {
+                args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
+                args.extend(make_args);
+            }
+            if let Some((input, _)) = input {
+                super::sandbox_input(input, &args)?.0
+            } else {
+                sandbox(&scratch, args)?
+            }
+        } else {
+            let mut command = Command::new(&make_args[0]);
+            command.args(&make_args[1..]).current_dir(cwd).stdin(Stdio::null());
+            command
+        };
+        eprintln!("build outputs: {}", scratch.display());
+        if use_ccache {
+            eprintln!("compiler cache: {}", cache.display());
+        }
+        self.make_environment(
+            &mut command,
+            &scratch,
+            &job_scratch,
+            &toolchain.root,
+            &cache,
+            use_ccache,
+        )?;
+        if let Some(wine) = wine {
+            wine_environment(&mut command, wine);
+        } else {
+            command.env_remove("WINEPREFIX");
+        }
+        Ok(command)
+    }
+    pub(crate) fn make_argv(
+        &self,
+        scratch: &Path,
+        toolchain: &Path,
+        goals_and_switches: &[OsString],
+        use_ccache: bool,
+    ) -> Vec<OsString> {
+        let bin = toolchain.join("bin");
+        let cwd = scratch.join("src/windrivers2");
+        let compiler = toolchain.join("shader-compiler");
+        let mut make_args = vec![
+            bin.join("make").into_os_string(),
+            "-C".into(),
+            cwd.clone().into_os_string(),
+        ];
         let path_arg = |name, path: PathBuf| format!("{name}={}", path.display());
         for (name, path) in [
             ("SDK_SHARED", "sdk/shared"),
@@ -150,7 +241,7 @@ impl Build<'_> {
             ("WDK_KM_LIB", "wdk/km-lib-x64"),
             ("WINDOWS_TEST_RUNNER", "bin/wine"),
         ] {
-            make_args.push(path_arg(name, toolchain.root.join(path)).into());
+            make_args.push(path_arg(name, toolchain.join(path)).into());
         }
         for (name, path) in [
             ("OSVGPU_KEY", "keys/osvgpu-key.pem"),
@@ -198,62 +289,41 @@ impl Build<'_> {
                 .iter()
                 .map(|argument| make_goal(argument, &build_directory)),
         );
-        let manifest = match view {
-            View::Verified => Some(&toolchain.manifest),
-            View::Proof(manifest) => Some(manifest),
-            View::Unrestricted => None,
-        };
-        let mut command = if let Some(manifest) = manifest {
-            let mount_cache = use_ccache.then_some(cache.as_path());
-            let mut args = view_args(manifest, &toolchain.root, &binary, &scratch, mount_cache, &cwd)?;
-            if let Some(wine) = wine
-                && !wine.starts_with(&scratch)
-            {
-                let mut bind = Vec::new();
-                mount(&mut bind, "--bind", wine);
-                mount(&mut bind, "--bind", &wine.with_file_name("tmp"));
-                args.splice(..0, bind);
-                check_view_limit(&args)?;
-            }
-            if !use_ccache {
-                args.insert(0, "--unshare-pid".into());
-            }
-            if let Some(program) = gate_program {
-                args.extend_from_slice(program);
-            } else {
-                args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
-                args.extend(make_args);
-            }
-            sandbox(&scratch, args)?
-        } else {
-            let mut command = Command::new(&make_args[0]);
-            command.args(&make_args[1..]).current_dir(cwd).stdin(Stdio::null());
-            command
-        };
+        make_args
+    }
+
+    pub(crate) fn make_environment(
+        &self,
+        command: &mut Command,
+        scratch: &Path,
+        job_scratch: &Path,
+        toolchain: &Path,
+        cache: &Path,
+        use_ccache: bool,
+    ) -> io::Result<()> {
+        let bin = toolchain.join("bin");
         let path = std::env::join_paths([scratch.join("bin"), bin]).map_err(io::Error::other)?;
-        eprintln!("build outputs: {}", scratch.display());
         command.env_clear();
-        if use_ccache {
-            eprintln!("compiler cache: {}", cache.display());
-        } else {
+        if !use_ccache {
             command.env("CCACHE_DISABLE", "1");
         }
         command
             .env("PATH", path)
             .env("HOME", scratch.join("home"))
-            .env("TMPDIR", scratch.join("tmp"))
-            .env("TMP", scratch.join("tmp"))
-            .env("TEMP", scratch.join("tmp"))
+            .env("TMPDIR", job_scratch.join("tmp"))
+            .env("TMP", job_scratch.join("tmp"))
+            .env("TEMP", job_scratch.join("tmp"))
+            .env("WINEPREFIX", job_scratch.join("wine"))
             .env("WINEDEBUG", "-all")
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=d")
-            .env("ROUNDS_DRIVER_TOOLCHAIN", &toolchain.root)
-            .env("ROUNDS_BUILD_SCRATCH", &scratch)
+            .env("ROUNDS_DRIVER_TOOLCHAIN", toolchain)
+            .env("ROUNDS_BUILD_SCRATCH", scratch)
             .env("CARGO_HOME", scratch.join("cargo-home"))
             .env("CARGO_TARGET_DIR", scratch.join("cargo-target"))
             .env("CCACHE_CONFIGPATH", "/dev/null")
             .env("CCACHE_DIR", cache)
-            .env("CCACHE_BASEDIR", &scratch)
-            .env("CCACHE_TEMPDIR", scratch.join("tmp"))
+            .env("CCACHE_BASEDIR", scratch)
+            .env("CCACHE_TEMPDIR", job_scratch.join("tmp"))
             .env("CCACHE_NOHASHDIR", "1")
             .env("CCACHE_COMPILERCHECK", "content")
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -265,10 +335,7 @@ impl Build<'_> {
                 if use_ccache { self.source_date_epoch } else { 0 }.to_string(),
             )
             .env("MAKEFLAGS", format!("-j{}", self.jobs));
-        if let Some(wine) = wine {
-            wine_environment(&mut command, wine);
-        }
-        Ok(command)
+        Ok(())
     }
 }
 

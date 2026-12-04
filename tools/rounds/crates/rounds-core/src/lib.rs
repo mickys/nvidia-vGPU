@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+pub mod build;
 #[cfg(any(target_os = "linux", test))]
 pub mod catgen;
 pub mod r#gen;

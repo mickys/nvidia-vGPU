@@ -28,7 +28,7 @@ impl RiskClass {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Profile {
     name: String,
     description: String,
@@ -84,6 +84,26 @@ pub enum Error {
     Invalid(String),
 }
 
+impl Error {
+    pub(crate) fn is_read_failure(&self) -> bool {
+        matches!(self, Self::Read { path, source } if operational_read_error(path, source))
+    }
+}
+
+pub(crate) fn operational_read_error(path: &Path, error: &io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData
+    ) && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() || metadata.is_dir())
+}
+
+pub(crate) fn read_regular_text(path: &Path) -> io::Result<String> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a regular file"));
+    }
+    std::fs::read_to_string(path)
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -132,6 +152,16 @@ impl Profiles {
 
     /// Parse and validate a document using names declared with make's `?=`.
     pub fn parse(text: &str, declarations: &BTreeSet<String>) -> Result<Self, Error> {
+        Self::parse_inner(text, Some(declarations))
+    }
+
+    /// Resolve a profile's identity when the extracted tree will fail its mk directory check.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn parse_without_declarations(text: &str) -> Result<Self, Error> {
+        Self::parse_inner(text, None)
+    }
+
+    fn parse_inner(text: &str, declarations: Option<&BTreeSet<String>>) -> Result<Self, Error> {
         let document: Document = toml::from_str(text).map_err(Error::Toml)?;
         if document.schema != 1 {
             return Err(Error::Invalid(format!(
@@ -165,7 +195,7 @@ impl Profiles {
                 if !allowed_switch(&switch) {
                     return Err(invalid("name is outside the profile switch allowlist"));
                 }
-                if !declarations.contains(&switch) {
+                if declarations.is_some_and(|declarations| !declarations.contains(&switch)) {
                     return Err(invalid("missing ?= declaration in Makefile or mk fragments"));
                 }
                 let value = i32::try_from(value)
@@ -259,7 +289,7 @@ fn allowed_switch(name: &str) -> bool {
 }
 
 fn read_text(path: &Path) -> Result<String, Error> {
-    std::fs::read_to_string(path).map_err(|source| Error::Read {
+    read_regular_text(path).map_err(|source| Error::Read {
         path: path.into(),
         source,
     })
@@ -283,7 +313,7 @@ fn collect_fragments(path: &Path, declarations: &mut BTreeSet<String>) -> Result
     Ok(())
 }
 
-fn collect_assignments(text: &str, declarations: &mut BTreeSet<String>) {
+pub(crate) fn collect_assignments(text: &str, declarations: &mut BTreeSet<String>) {
     // Join make continuations so a continued recipe, comment, or variable value
     // cannot look like a separate declaration.
     let text = text.replace("\\\r\n", " ").replace("\\\n", " ");

@@ -655,12 +655,16 @@ fn system_view(entries: &Entries) -> io::Result<Vec<OsString>> {
 // bwrap consumes NUL-terminated arguments from fd 0 and closes it before exec.
 fn sandbox(scratch: &Path, args: Vec<OsString>) -> io::Result<Command> {
     let temporary = scratch.join("bwrap.args");
-    let mut file = File::options()
-        .write(true)
-        .read(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let (mut command, mut file) = sandbox_input(&temporary, &args)?;
     fs::remove_file(temporary)?;
+    use std::io::Seek as _;
+    file.rewind()?;
+    command.stdin(file);
+    Ok(command)
+}
+
+fn sandbox_input(path: &Path, args: &[OsString]) -> io::Result<(Command, File)> {
+    let mut file = File::options().write(true).read(true).create_new(true).open(path)?;
     let separator = args
         .iter()
         .position(|arg| arg == "--")
@@ -669,11 +673,9 @@ fn sandbox(scratch: &Path, args: Vec<OsString>) -> io::Result<Command> {
         file.write_all(arg.as_bytes())?;
         file.write_all(&[0])?;
     }
-    use std::io::Seek as _;
-    file.rewind()?;
     let mut command = Command::new("/usr/bin/bwrap");
-    command.args(["--args", "0"]).args(&args[separator..]).stdin(file);
-    Ok(command)
+    command.args(["--args", "0"]).args(&args[separator..]);
+    Ok((command, file))
 }
 
 pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -957,6 +959,76 @@ mod tests {
         symlink("compiler", root.join("compiler-link")).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
         (digest, root)
+    }
+
+    #[test]
+    fn verify_build_command_shares_job_environment_and_view() -> io::Result<()> {
+        let temp = Temporary::new();
+        let root = temp.0.canonicalize()?;
+        // Use the verified Rust inventory format to exercise command construction
+        // without installing the driver toolchain or launching the sandbox.
+        let digest = "rust-1.0.0";
+        let toolchain = root.join(digest);
+        let wine_base = toolchain.join("wine-base");
+        fs::create_dir_all(&wine_base)?;
+        let contents = b"private Wine fixture";
+        fs::write(wine_base.join("fixture"), contents)?;
+        fs::set_permissions(wine_base.join("fixture"), fs::Permissions::from_mode(0o444))?;
+        let manifest = format!("{}  444  wine-base/fixture\n", sha256(&contents[..])?);
+        for (name, value) in [(MANIFEST, manifest.clone()), (DIGEST, sha256(manifest.as_bytes())?)] {
+            let path = toolchain.join(name);
+            fs::write(&path, value)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444))?;
+        }
+
+        let job = root.join("scratch");
+        let verify = job.join("verify");
+        let cache = root.join("cache");
+        fs::create_dir_all(&verify)?;
+        fs::create_dir(&cache)?;
+        let binary = std::env::current_exe()?;
+        for scratch in [&job, &verify] {
+            let build = Build {
+                toolchains: &root,
+                digest,
+                scratch,
+                cache: &cache,
+                rounds: &binary,
+                driver_ver: "01/01/2026,1.0.0.0",
+                source_date_epoch: 0,
+                jobs: 1,
+            };
+            let input = scratch.join("bwrap.args");
+            let verified = Verified::open(&root, digest)?;
+            let command = build.build_command(&verified, &["wddm-trial-package".into()], &input, &job)?;
+            let env: BTreeMap<_, _> = command.get_envs().collect();
+            for (name, directory) in [
+                ("WINEPREFIX", "wine"),
+                ("TMPDIR", "tmp"),
+                ("TMP", "tmp"),
+                ("TEMP", "tmp"),
+                ("CCACHE_TEMPDIR", "tmp"),
+            ] {
+                assert_eq!(
+                    env.get(std::ffi::OsStr::new(name)).copied().flatten(),
+                    Some(job.join(directory).as_os_str()),
+                    "{name} for {}",
+                    scratch.display()
+                );
+            }
+            let bytes = fs::read(input)?;
+            let args: Vec<_> = bytes.split(|byte| *byte == 0).collect();
+            let job_bytes = job.as_os_str().as_bytes();
+            assert!(args.windows(3).any(|args| args == [b"--bind", job_bytes, job_bytes]));
+            let cwd = scratch.join("src/windrivers2");
+            assert!(
+                args.windows(2)
+                    .any(|args| args == [b"--chdir", cwd.as_os_str().as_bytes()])
+            );
+        }
+        assert!(!verify.join("wine").exists());
+        assert!(!verify.join("tmp").exists());
+        Ok(())
     }
 
     #[test]

@@ -39,7 +39,12 @@ enum Command<'a> {
     Which(&'a str),
     Retry(&'a str),
     Overview,
-    Migration { tree: &'a str, cutover: bool },
+    Migration {
+        tree: &'a str,
+        cutover: bool,
+    },
+    #[cfg(target_os = "linux")]
+    Build(rounds_core::build::Request<'a>),
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -150,6 +155,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         {
             return Err(error(64, "expected toolchain import"));
         }
+        let mut job_id = None;
         let result = match command {
             Some(Command::Retry(id)) => rounds_core::job::recover_retry(&state, &caller, id).and_then(|result| {
                 let output = if json {
@@ -165,6 +171,8 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
                 let tree = super::migration::resolve(&mirror, tree)?;
                 super::migration::execute(&state, &mirror, &tree, cutover, json)
             }
+            #[cfg(target_os = "linux")]
+            Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => match gate {
@@ -183,7 +191,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             .collect::<Vec<_>>();
         let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
         if code != 0 || !super::serve::is_cancel(args_left) {
-            state.audit(&caller, None, &argv, code)?;
+            state.audit(&caller, job_id.as_deref(), &argv, code)?;
         }
         result
     })();
@@ -314,6 +322,35 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if command == "build" && is_path(sub) {
+        let tree = sub.to_str().ok_or_else(|| error(64, "tree must be UTF-8"))?;
+        let (mut verify_repro, mut no_wait, mut profile) = (false, false, None);
+        let mut options = tail.iter();
+        while let Some(option) = options.next() {
+            match option.to_str() {
+                Some("--verify-repro") if !verify_repro => verify_repro = true,
+                Some("--no-wait") if !no_wait => no_wait = true,
+                Some("--profile") if profile.is_none() => {
+                    profile = options
+                        .next()
+                        .filter(|name| is_path(name))
+                        .and_then(|name| name.to_str());
+                    if profile.is_none() {
+                        return Err(error(64, "expected --profile <name>"));
+                    }
+                }
+                _ => return Err(error(64, "invalid build option")),
+            }
+        }
+        let profile = profile.ok_or_else(|| error(64, "expected --profile <name>"))?;
+        return Ok(Command::Build(rounds_core::build::Request {
+            tree,
+            profile,
+            verify_repro,
+            no_wait,
+        }));
+    }
     if command != "work" {
         return Err(error(64, "invalid command"));
     }
@@ -432,6 +469,8 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
         Command::Serve => super::serve::serve(state),
         Command::Migration { .. } => unreachable!("migration has its own verdict exit code"),
+        #[cfg(target_os = "linux")]
+        Command::Build(_) => unreachable!("build jobs use their own result envelope"),
         Command::Which(version) => {
             if caller.role == Role::Publisher {
                 return Err(error(2, "role publisher may not call build --which"));
@@ -485,4 +524,63 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn execute_build(
+    state: &State,
+    caller: &Caller,
+    request: rounds_core::build::Request<'_>,
+    json: bool,
+    job_id: &mut Option<String>,
+) -> Result<(String, u8), Error> {
+    use rounds_core::build::{self, Config};
+    use rounds_core::result::Tool;
+
+    build::check_request(state, caller, &request)?;
+    let rounds = std::env::current_exe()?.canonicalize()?;
+    let installed = rounds.parent().ok_or_else(|| error(70, "binary has no parent"))?;
+    let path = installed.join("config/rounds.toml");
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(path)?).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
+    let digest = config
+        .get("toolchain")
+        .and_then(|table| table.get("driver"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| error(2, "missing [toolchain].driver"))?;
+    let jobs = config
+        .get("budget")
+        .and_then(|table| table.get("build_jobs"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| error(2, "invalid [budget].build_jobs"))?;
+    let tool = Tool {
+        tool_id: installed.file_name().unwrap_or_default().to_string_lossy().into(),
+        commit: option_env!("ROUNDS_COMMIT").unwrap_or_default().into(),
+        binary_sha256: rounds_core::sha256_file(&rounds)?,
+        rust_toolchain: toml::from_str::<toml::Value>(include_str!("../../../../rust-toolchain.toml"))
+            .map_err(|err| error(70, err.to_string()))?["toolchain"]["channel"]
+            .as_str()
+            .ok_or_else(|| error(70, "missing Rust toolchain channel"))?
+            .into(),
+    };
+    let document = build::execute(
+        state,
+        caller,
+        &Config {
+            rounds: &rounds,
+            digest,
+            jobs,
+            tool,
+        },
+        &request,
+    )?;
+    *job_id = Some(document.job_id.clone());
+    let output = if json {
+        json_output(&document)?
+    } else {
+        format!("{}\n", document.summary)
+    };
+    Ok((output, document.exit_code))
 }

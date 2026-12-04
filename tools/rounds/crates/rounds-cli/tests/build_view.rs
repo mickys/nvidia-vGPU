@@ -554,3 +554,693 @@ fn copy_at(source: &Path, output: &Path, epoch: std::time::SystemTime) -> std::i
     }
     fs::File::open(output)?.set_times(fs::FileTimes::new().set_modified(epoch).set_accessed(epoch))
 }
+
+struct KillOnDrop(std::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn artifact_created(state: &rounds_core::state::State, tree: &str) -> io::Result<Option<rounds_core::state::Event>> {
+    use rounds_core::state::Op;
+
+    let ledger = state.ledger()?;
+    let events = ledger.events();
+    for created in events
+        .iter()
+        .filter(|event| event.kind == "artifact" && event.op == Op::Created)
+    {
+        let path = created.path.as_ref().unwrap();
+        let manifest: serde_json::Value = serde_json::from_reader(File::open(path.join("manifest.json"))?)?;
+        if manifest["tree"] == tree {
+            assert_eq!(manifest["key"], created.id);
+            assert_eq!(*path, state.path(format!("artifacts/{}", created.id))?);
+            assert!(events.iter().any(|intent| {
+                intent.kind == created.kind
+                    && intent.id == created.id
+                    && intent.op == Op::Intent
+                    && intent.seq < created.seq
+            }));
+            return Ok(Some(created.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn live_steps(path: &Path) -> io::Result<Vec<serde_json::Value>> {
+    let log = match fs::read_to_string(path) {
+        Ok(log) => log,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    log.split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str(line).map_err(io::Error::from))
+        .collect()
+}
+
+fn replay_inputs<const N: usize>(names: [&str; N]) -> io::Result<Option<[std::ffi::OsString; N]>> {
+    let mut inputs = std::array::from_fn(|_| std::ffi::OsString::new());
+    for (name, input) in names.into_iter().zip(&mut inputs) {
+        let Some(value) = std::env::var_os(name) else {
+            eprintln!("skipped build replay: {name} is unset");
+            return Ok(None);
+        };
+        if value.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name} is empty")));
+        }
+        *input = value;
+    }
+    Ok(Some(inputs))
+}
+
+fn build_replay_inputs(tree_var: &str) -> io::Result<Option<(PathBuf, PathBuf, String)>> {
+    let Some([site, binary, tree]) =
+        replay_inputs(["ROUNDS_REPLAY_BUILD_ROOT", "ROUNDS_REPLAY_BUILD_BINARY", tree_var])?
+    else {
+        return Ok(None);
+    };
+    let tree = tree
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{tree_var} is not UTF-8")))?;
+    Ok(Some((
+        PathBuf::from(site).canonicalize()?,
+        PathBuf::from(binary).canonicalize()?,
+        tree,
+    )))
+}
+
+fn verify_build_result(site: &Path, binary: &Path, result: &serde_json::Value) -> io::Result<()> {
+    let id = result["job_id"].as_str().unwrap();
+    let bytes = fs::read(site.join("tmp/runs").join(id).join("result.json"))?;
+    let document = rounds_core::result::Document::decode(&bytes)?;
+    assert_eq!(document.exit_code, result["exit_code"].as_u64().unwrap() as u8);
+    let output = Command::new(binary)
+        .arg("--root")
+        .arg(site)
+        .args(["--json", "result", "verify", id])
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "replay")
+        .env_remove("ROUNDS_CARD")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a private build site with a mirror and a local imported driver toolchain"]
+fn verify_repro_builds_both_sides_with_one_wine_prefix() -> io::Result<()> {
+    let Some((site, binary, tree)) = build_replay_inputs("ROUNDS_REPLAY_BUILD_TREE")? else {
+        return Ok(());
+    };
+
+    for reused in [false, true] {
+        let jobs = site.join("tmp/jobs");
+        fs::create_dir_all(&jobs)?;
+        assert!(fs::read_dir(&jobs)?.next().is_none());
+        let state = rounds_core::state::State::open(&site)?;
+        if !reused {
+            assert!(
+                artifact_created(&state, &tree)?.is_none(),
+                "expected an unpublished build tree"
+            );
+        }
+        let nonce = std::process::id().wrapping_mul(2) | u32::from(reused);
+        let recent_id = format!("build-20000101T000000Z-{nonce:08x}");
+        let recent_job = jobs.join(&recent_id);
+        {
+            let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+            fs::create_dir(&recent_job)?;
+        }
+        let recent_lock = state.lock_path(&recent_job.join("job.lock"), Duration::ZERO)?;
+        {
+            let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+            rounds_core::admission::Recent::read(&state)?.record(
+                &state,
+                &recent_id,
+                "admission",
+                rounds_core::result::Bounds { cpus: 1, mem_gib: 1 },
+            )?;
+        }
+        let stdout = site.join("tmp/repro-test.json");
+        let stderr = site.join("tmp/repro-test.stderr");
+        let mut rounds = KillOnDrop(
+            Command::new(&binary)
+                .arg("--root")
+                .arg(&site)
+                .arg("--json")
+                .args(["build", &tree, "--verify-repro", "--profile", "default"])
+                .env("ROUNDS_ROLE", "worker")
+                .env("ROUNDS_AGENT", "replay")
+                .env_remove("ROUNDS_CARD")
+                .stdout(File::create(&stdout)?)
+                .stderr(File::create(&stderr)?)
+                .spawn()?,
+        );
+        let mut published = None;
+        let mut lock_at_admission = Ok(());
+        if !reused {
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            loop {
+                for entry in fs::read_dir(&jobs)? {
+                    let entry = entry?;
+                    if entry.path() == recent_job {
+                        continue;
+                    }
+                    let steps = live_steps(&entry.path().join("steps.jsonl"))?;
+                    if let Some(admission) = steps
+                        .iter()
+                        .find(|step| step["step"] == "build-verify" && step["op"] == "admission")
+                    {
+                        let job_record: serde_json::Value =
+                            serde_json::from_slice(&fs::read(entry.path().join("job.json"))?)?;
+                        let created = artifact_created(&state, &tree)?;
+                        assert_eq!(
+                            job_record["artifact_keys"],
+                            serde_json::json!([created.as_ref().unwrap().id])
+                        );
+                        published = Some((created, admission.clone()));
+                        let (created, _) = published.as_ref().unwrap();
+                        if let Some(created) = created {
+                            let lock = rounds_core::build::artifact_lock(&created.id)?;
+                            lock_at_admission = state.lock(&lock, Duration::ZERO).map(drop);
+                        }
+                        break;
+                    }
+                }
+                if published.is_some() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline && rounds.0.try_wait()?.is_none(),
+                    "build exited before observing side B admission: {}",
+                    fs::read_to_string(&stderr)?
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let status = rounds.0.wait()?;
+        {
+            let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+            drop(recent_lock);
+            fs::remove_dir_all(&recent_job)?;
+        }
+        let stderr = fs::read_to_string(stderr)?;
+        let stdout = fs::read_to_string(stdout)?;
+        assert!(status.success(), "{stderr}\n{stdout}");
+        let result: serde_json::Value = serde_json::from_str(&stdout)?;
+        verify_build_result(&site, &binary, &result)?;
+        if let Some((created, admission)) = published {
+            let created = created.expect("side B admitted before artifact creation");
+            assert!(created.ts.as_str() <= admission["ts"].as_str().unwrap());
+            lock_at_admission.expect("artifact lock held during side B admission");
+            assert_eq!(result["build"]["artifact"]["key"], created.id);
+            eprintln!(
+                "artifact {} created at ledger seq {} before side B admission",
+                created.id, created.seq
+            );
+        }
+        assert_eq!(result["build"]["artifact"]["reused"], reused);
+        assert_eq!(result["build"]["repro"]["outcome"], "identical");
+        assert!(result["admission"]["cpu_percent"].is_number());
+        assert_eq!(result["admission"]["recent_admitted"], serde_json::json!([recent_id]));
+        let build_steps: Vec<_> = result["timings"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|step| step["name"].as_str())
+            .filter(|name| matches!(*name, "build" | "build-verify"))
+            .collect();
+        assert_eq!(build_steps, ["build", "build-verify"]);
+        let id = result["job_id"].as_str().unwrap();
+        let log = fs::read_to_string(site.join("tmp/runs").join(id).join("logs/steps.jsonl"))?;
+        let steps: Vec<serde_json::Value> = log.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+        let admissions: Vec<_> = steps.iter().filter(|step| step["op"] == "admission").collect();
+        assert!(
+            !steps.iter().any(|step| step["step"] == "wineserver -k"),
+            "Wine stop ran on an idle prefix: {steps:?}"
+        );
+        assert_eq!(admissions.len(), 2);
+        assert_eq!(admissions[0]["step"], "build");
+        assert_eq!(admissions[1]["step"], "build-verify");
+        assert!(
+            !admissions[1]["admission"]["recent_admitted"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|recent| recent == id),
+            "side B counted its own job in admission"
+        );
+        let recent: serde_json::Value =
+            serde_json::from_slice(&fs::read(site.join("tmp/state/recent-admissions.json"))?)?;
+        assert!(
+            recent["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["job_id"] == id && entry["step"] == "build-verify" }),
+            "missing side B reservation for {id}: {recent}"
+        );
+        assert!(stderr.contains("/scratch/verify/src"));
+        assert!(!site.join("tmp/jobs").join(id).exists());
+        eprintln!("{}", result["build"]["artifact"]["path"].as_str().unwrap());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a private build site with a mirror and a local imported driver toolchain"]
+fn verify_repro_stops_after_failed_wine_cleanup() -> io::Result<()> {
+    verify_failed_wine_stop("ROUNDS_REPLAY_BUILD_TREE", false, false)
+}
+
+#[test]
+#[ignore = "requires a private site whose mirror contains a separate, unpublished build tree"]
+fn verify_repro_publishes_before_failed_wine_cleanup() -> io::Result<()> {
+    verify_failed_wine_stop("ROUNDS_REPLAY_FRESH_TREE", true, false)
+}
+
+#[test]
+#[ignore = "requires a published default artifact and a private build site"]
+fn verify_repro_stops_after_failed_side_b_wine_cleanup() -> io::Result<()> {
+    verify_failed_wine_stop("ROUNDS_REPLAY_BUILD_TREE", false, true)
+}
+
+fn verify_failed_wine_stop(tree_var: &str, fresh: bool, side_b: bool) -> io::Result<()> {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let Some((site, binary, tree)) = build_replay_inputs(tree_var)? else {
+        return Ok(());
+    };
+    let jobs = site.join("tmp/jobs");
+    fs::create_dir_all(&jobs)?;
+    assert!(fs::read_dir(&jobs)?.next().is_none());
+    let state = rounds_core::state::State::open(&site)?;
+    let previously_published = artifact_created(&state, &tree)?;
+    assert_eq!(
+        previously_published.is_none(),
+        fresh,
+        "unexpected artifact state before probe"
+    );
+    let stdout = site.join("tmp/wine-stop-test.json");
+    let stderr = site.join("tmp/wine-stop-test.stderr");
+    let mut rounds = KillOnDrop(
+        Command::new(binary)
+            .arg("--root")
+            .arg(&site)
+            .arg("--json")
+            .args(["build", &tree, "--verify-repro", "--profile", "default"])
+            .env("ROUNDS_ROLE", "worker")
+            .env("ROUNDS_AGENT", "replay")
+            .env_remove("ROUNDS_CARD")
+            .stdout(File::create(&stdout)?)
+            .stderr(File::create(stderr)?)
+            .spawn()?,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut wait = || -> io::Result<()> {
+        assert!(Instant::now() < deadline, "timed out waiting for Wine stop probe");
+        assert!(rounds.0.try_wait()?.is_none(), "build exited before Wine stop probe");
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    };
+    let (id, prefix) = loop {
+        if let Some(entry) = fs::read_dir(&jobs)?.next() {
+            let entry = entry?;
+            let prefix = entry.path().join("scratch/wine");
+            if prefix.is_dir()
+                && (!side_b
+                    || live_steps(&entry.path().join("steps.jsonl"))?
+                        .iter()
+                        .any(|step| step["step"] == "build-verify" && step["op"] == "admission"))
+            {
+                break (entry.file_name(), prefix);
+            }
+        }
+        wait()?;
+    };
+    let mut lingering = KillOnDrop(
+        Command::new("/usr/bin/sleep")
+            .arg("180")
+            .env_clear()
+            .env("WINEPREFIX", &prefix)
+            .stdin(Stdio::null())
+            .spawn()?,
+    );
+    let publication_at_stop = if fresh {
+        let live = jobs.join(&id).join("steps.jsonl");
+        let start = loop {
+            if let Some(start) = live_steps(&live)?
+                .into_iter()
+                .find(|step| step["step"] == "wineserver -k" && step["op"] == "start")
+            {
+                break start;
+            }
+            wait()?;
+        };
+        Some((artifact_created(&state, &tree)?, start))
+    } else {
+        None
+    };
+    let archived = site.join("tmp/runs").join(id).join("logs/steps.jsonl");
+    while !archived.is_file() {
+        wait()?;
+    }
+    lingering.0.kill()?;
+    lingering.0.wait()?;
+
+    while rounds.0.try_wait()?.is_none() {
+        assert!(Instant::now() < deadline, "timed out finishing Wine stop probe");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rounds.0.wait()?.code(), Some(4), "{}", fs::read_to_string(&stdout)?);
+    let result: serde_json::Value = serde_json::from_reader(File::open(stdout)?)?;
+    assert_eq!(result["status"], "infra");
+    assert!(result["summary"].as_str().unwrap().contains("server-alive"), "{result}");
+    let archived = live_steps(&archived)?;
+    assert_eq!(archived.iter().any(|step| step["step"] == "build-verify"), side_b);
+    let published_key = if let Some((created, stop)) = publication_at_stop {
+        let created = created.expect("artifact missing when the after-build Wine stop started");
+        let path = created.path.unwrap();
+        assert!(path.join("manifest.json").is_file(), "published artifact was removed");
+        assert!(created.ts.as_str() <= stop["ts"].as_str().unwrap());
+        eprintln!(
+            "artifact {} created at ledger seq {} before failed Wine stop",
+            created.id, created.seq
+        );
+        created.id
+    } else {
+        previously_published.unwrap().id
+    };
+    assert_eq!(result["build"]["artifact"]["key"], published_key);
+    assert_eq!(result["build"].get("repro"), Some(&serde_json::Value::Null));
+    let mut stops = archived.iter().filter(|step| step["step"] == "wineserver -k");
+    stops
+        .find(|step| step["op"] == "start")
+        .expect("missing start of failed Wine stop");
+    assert!(
+        stops.next().is_none_or(|step| step["op"] == "spawning"),
+        "failed Wine stop has an end line: {archived:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a published default artifact and its imported driver toolchain"]
+fn default_artifact_matches_makefile() -> io::Result<()> {
+    let Some([artifact, import, source, binary]) = replay_inputs([
+        "ROUNDS_REPLAY_ARTIFACT",
+        "ROUNDS_REPLAY_TOOLCHAIN",
+        "ROUNDS_REPLAY_BASE_SOURCE",
+        "ROUNDS_REPLAY_BASE_BINARY",
+    ])?
+    else {
+        return Ok(());
+    };
+    let artifact = PathBuf::from(artifact).canonicalize()?;
+    let import = PathBuf::from(import).canonicalize()?;
+    let source = PathBuf::from(source).canonicalize()?;
+    let binary = PathBuf::from(binary).canonicalize()?;
+    let digest = import.file_name().unwrap().to_str().unwrap();
+    let manifest: serde_json::Value = serde_json::from_reader(File::open(artifact.join("manifest.json"))?)?;
+    assert_eq!(manifest["profile"]["name"], "default");
+    assert_eq!(manifest["toolchain"], digest);
+    let epoch = manifest["source_date_epoch"].as_u64().unwrap();
+    let version = manifest["versions"]["driver_ver"].as_str().unwrap();
+    let run = std::env::temp_dir().join(format!("default-artifact-{}", std::process::id()));
+    eprintln!("comparison outputs: {}", run.display());
+    let scratch = run.join("scratch");
+    let cache = run.join("cache");
+    fs::create_dir_all(scratch.join("src"))?;
+    fs::create_dir(&cache)?;
+    copy_at(
+        &source,
+        &scratch.join("src/windrivers2"),
+        UNIX_EPOCH + Duration::from_secs(epoch),
+    )?;
+    let toolchains = run.join("toolchain");
+    fs::create_dir(&toolchains)?;
+    std::os::unix::fs::symlink(&import, toolchains.join(digest))?;
+    let build = Build {
+        toolchains: &toolchains,
+        digest,
+        scratch: &scratch,
+        cache: &cache,
+        rounds: &binary,
+        driver_ver: version,
+        source_date_epoch: epoch,
+        jobs: 4,
+    };
+    build.make_unrestricted_for_comparison(&["wddm-trial-package".into()], TIMEOUT)?;
+    let mut baseline = BTreeMap::new();
+    for entry in fs::read_dir(scratch.join("stage/wddm"))? {
+        let entry = entry?;
+        baseline.insert(entry.file_name(), sha256_file(entry.path())?);
+    }
+    for name in ["DRIVER-VER", "select.exe", "SHA256SUMS"] {
+        baseline.insert(name.into(), sha256_file(scratch.join("stage").join(name))?);
+    }
+    let mut actual = BTreeMap::new();
+    for entry in fs::read_dir(artifact.join("package"))? {
+        let entry = entry?;
+        actual.insert(entry.file_name(), sha256_file(entry.path())?);
+    }
+    assert_eq!(actual, baseline);
+    for (name, sha) in baseline {
+        eprintln!("{sha}  {}", name.to_string_lossy());
+    }
+    fs::remove_dir_all(run)?;
+    Ok(())
+}
+
+fn interrupt_between_build_sides(
+    site: &Path,
+    binary: &Path,
+    tree: &str,
+    change: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<serde_json::Value> {
+    let state = rounds_core::state::State::open(site)?;
+    let jobs = site.join("tmp/jobs");
+    fs::create_dir_all(&jobs)?;
+    assert!(fs::read_dir(&jobs)?.next().is_none());
+    let stdout = site.join("tmp/verify-failure.json");
+    let stderr = site.join("tmp/verify-failure.stderr");
+    let mut child = KillOnDrop(
+        Command::new(binary)
+            .arg("--root")
+            .arg(site)
+            .arg("--json")
+            .args(["build", tree, "--verify-repro", "--profile", "default"])
+            .env("ROUNDS_ROLE", "worker")
+            .env("ROUNDS_AGENT", "replay")
+            .env_remove("ROUNDS_CARD")
+            .stdout(File::create(&stdout)?)
+            .stderr(File::create(&stderr)?)
+            .spawn()?,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let mut wait = || -> io::Result<()> {
+        assert!(
+            std::time::Instant::now() < deadline && child.0.try_wait()?.is_none(),
+            "cannot intercept verify build: {}",
+            fs::read_to_string(&stderr)?
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    };
+    let job = loop {
+        if let Some(entry) = fs::read_dir(&jobs)?.next() {
+            let job = entry?.path();
+            if live_steps(&job.join("steps.jsonl"))?
+                .iter()
+                .any(|step| step["step"] == "build" && step["op"] == "start")
+            {
+                break job;
+            }
+        }
+        wait()?;
+    };
+    // Side A can publish without the scheduler lock. Side B needs it to admit.
+    let scheduler = state.lock("scheduler", Duration::from_secs(5))?;
+    let artifact = loop {
+        if let Some(event) = artifact_created(&state, tree)? {
+            break event;
+        }
+        wait()?;
+    };
+    assert!(
+        !live_steps(&job.join("steps.jsonl"))?
+            .iter()
+            .any(|step| step["step"] == "build-verify")
+    );
+    change(&job)?;
+    drop(scheduler);
+    let exit = child.0.wait()?;
+    let result: serde_json::Value = serde_json::from_reader(File::open(stdout)?)?;
+    assert_eq!(exit.code(), Some(4), "{result}");
+    assert_eq!(result["status"], "infra");
+    assert_eq!(result["exit_code"], 4);
+    assert_eq!(result["build"]["artifact"]["key"], artifact.id);
+    assert!(artifact.path.unwrap().join("manifest.json").is_file());
+    Ok(result)
+}
+
+struct RestoreManifest {
+    file: File,
+    original: Vec<u8>,
+}
+
+impl RestoreManifest {
+    fn open(path: &Path) -> io::Result<Self> {
+        let original = fs::read(path)?;
+        let permissions = fs::metadata(path)?.permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(permissions.mode() | 0o200))?;
+        let file = File::options().write(true).open(path);
+        fs::set_permissions(path, permissions)?;
+        Ok(Self { file: file?, original })
+    }
+}
+
+impl Drop for RestoreManifest {
+    fn drop(&mut self) {
+        use std::io::Seek;
+
+        self.file
+            .rewind()
+            .and_then(|()| self.file.set_len(0))
+            .and_then(|()| self.file.write_all(&self.original))
+            .expect("restore the private toolchain manifest");
+    }
+}
+
+#[test]
+#[ignore = "requires a private build site and an unpublished fixture tree"]
+fn verify_repro_reports_toolchain_changed_after_publication() -> io::Result<()> {
+    let Some((site, binary, tree)) = build_replay_inputs("ROUNDS_REPLAY_FRESH_TREE")? else {
+        return Ok(());
+    };
+    let Some([import]) = replay_inputs(["ROUNDS_REPLAY_TOOLCHAIN"])? else {
+        return Ok(());
+    };
+    let import = PathBuf::from(import).canonicalize()?;
+    let digest = import.file_name().unwrap().to_str().unwrap();
+    assert_eq!(import, site.join("tmp/toolchain").join(digest));
+    let state = rounds_core::state::State::open(&site)?;
+    assert!(artifact_created(&state, &tree)?.is_none());
+    let manifest = import.join("MANIFEST");
+    let mut restore = None;
+    let result = interrupt_between_build_sides(&site, &binary, &tree, |_| {
+        let restore = restore.insert(RestoreManifest::open(&manifest)?);
+        restore.file.set_len(0)?;
+        restore.file.write_all(b"modified after publication\n")
+    })?;
+    drop(restore);
+    verify_build_result(&site, &binary, &result)?;
+    let summary = format!("refused: toolchain {digest} modified: MANIFEST");
+    assert_eq!(result["summary"], summary);
+    let event = result["infra_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "toolchain-unverified")
+        .expect("missing toolchain-unverified event");
+    assert_eq!(
+        event["detail"],
+        serde_json::json!({"toolchain": digest, "path": "MANIFEST", "message": summary})
+    );
+    let id = result["job_id"].as_str().unwrap();
+    let steps = live_steps(&site.join("tmp/runs").join(id).join("logs/steps.jsonl"))?;
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|row| row["step"] == "build" && row["op"] == "start")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a published default artifact and a private build site"]
+fn verify_repro_second_compile_failure_is_infra() -> io::Result<()> {
+    let Some((site, binary, tree)) = build_replay_inputs("ROUNDS_REPLAY_BUILD_TREE")? else {
+        return Ok(());
+    };
+    let state = rounds_core::state::State::open(&site)?;
+    assert!(artifact_created(&state, &tree)?.is_some());
+    let result = interrupt_between_build_sides(&site, &binary, &tree, |job| {
+        let makefile = job.join("scratch/verify/src/windrivers2/Makefile");
+        writeln!(
+            File::options().append(true).open(makefile)?,
+            "\n$(error injected side B failure)"
+        )
+    })?;
+    assert_eq!(
+        result["summary"],
+        "side B compile error (log evidence/build/verify-default-b.log): make exited with exit status: 2"
+    );
+    verify_build_result(&site, &binary, &result)?;
+    let expected = "evidence/build/verify-default-b.log";
+    assert!(
+        result["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|evidence| evidence["path"] == expected)
+    );
+    let log = site
+        .join("tmp/runs")
+        .join(result["job_id"].as_str().unwrap())
+        .join(expected);
+    assert!(fs::read_to_string(log)?.contains("injected side B failure"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a private build site and an unpublished broken fixture tree"]
+fn verify_repro_first_compile_failure_is_fail() -> io::Result<()> {
+    let Some((site, binary, tree)) = build_replay_inputs("ROUNDS_REPLAY_BROKEN_TREE")? else {
+        return Ok(());
+    };
+    let state = rounds_core::state::State::open(&site)?;
+    assert!(artifact_created(&state, &tree)?.is_none());
+    let output = Command::new(&binary)
+        .arg("--root")
+        .arg(&site)
+        .args(["--json", "build", &tree, "--verify-repro", "--profile", "default"])
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "replay")
+        .env_remove("ROUNDS_CARD")
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["status"], "fail");
+    assert_eq!(
+        result["build"],
+        serde_json::json!({"artifact": null, "compare": null, "compare_unmatched": null, "repro": null})
+    );
+    verify_build_result(&site, &binary, &result)?;
+    let run = site.join("tmp/runs").join(result["job_id"].as_str().unwrap());
+    assert!(fs::read_to_string(run.join("evidence/build/build.log"))?.contains("injected side A failure"));
+    let steps = live_steps(&run.join("logs/steps.jsonl"))?;
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|row| row["step"] == "build" && row["op"] == "start")
+            .count(),
+        1
+    );
+    assert!(!steps.iter().any(|row| row["step"] == "build-verify"));
+    assert!(artifact_created(&state, &tree)?.is_none());
+    let artifacts = site.join("tmp/artifacts");
+    if artifacts.try_exists()? {
+        for entry in fs::read_dir(artifacts)? {
+            assert!(!entry?.file_name().to_string_lossy().contains(".partial"));
+        }
+    }
+    Ok(())
+}

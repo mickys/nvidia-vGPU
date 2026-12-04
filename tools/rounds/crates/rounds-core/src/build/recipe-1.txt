@@ -1,0 +1,79 @@
+rounds-artifact-key v1
+tree aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+profile default 06ceeea0c20f198a07d58747c21a62d2b2985ac3776bfbeeaa1ea7a106c190ab
+toolchain bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+recipe 1
+
+package:
+/toolchain/bin/make
+-C
+/scratch/src/windrivers2
+SDK_SHARED=/toolchain/sdk/shared
+SDK_UM=/toolchain/sdk/um
+WDK_SHARED=/toolchain/wdk/shared
+WDK_UM=/toolchain/wdk/um
+WDK_KM=/toolchain/wdk/km
+WDK_KM_LIB=/toolchain/wdk/km-lib-x64
+WINDOWS_TEST_RUNNER=/toolchain/bin/wine
+OSVGPU_KEY=/scratch/src/windrivers2/keys/osvgpu-key.pem
+OSVGPU_CERT=/scratch/src/windrivers2/keys/osvgpu-test-leaf.pem
+OSVGPU_CA_CERT=/scratch/src/windrivers2/keys/osvgpu-test-ca.pem
+OSVGPU_PACKAGE_DIR=/scratch/stage/wddm
+OSVGPU_CATGEN=/scratch/bin/osvgpu-catgen
+OSVGPU_SIGN=/scratch/bin/osvgpu-sign
+OSVGPU_GEN=/scratch/bin/osvgpu-gen
+VULKAN_HEADERS=/usr/include
+BUILD=../../build
+WDDM_DRIVER_VER=12/03/2026,2026.12.3.20000
+WINRC=/toolchain/bin/x86_64-w64-mingw32-windres --preprocessor=/toolchain/bin/x86_64-w64-mingw32-gcc-posix --preprocessor-arg=-E --preprocessor-arg=-xc-header --preprocessor-arg=-DRC_INVOKED
+OSVGPU_COMPILER_STAGE_ARGS=--standalone /toolchain/shader-compiler/build /toolchain/shader-compiler/vkd3d /toolchain/shader-compiler/libvkd3d-shader-1.dll /toolchain/shader-compiler/libgcc_s_seh-1.dll
+CC=ccache gcc
+CLANG=ccache clang
+CLANGXX=ccache clang++ --sysroot=/usr
+WINCC=ccache x86_64-w64-mingw32-gcc
+WINCXX=ccache x86_64-w64-mingw32-g++
+WIN32CC=ccache i686-w64-mingw32-gcc
+WIN32CXX=ccache i686-w64-mingw32-g++
+wddm-trial-package
+
+programs:
+../../build/a.exe
+../../build/sub/b.exe
+
+environment:
+CARGO_HOME=/scratch/cargo-home
+CARGO_TARGET_DIR=/scratch/cargo-target
+CCACHE_BASEDIR=/scratch
+CCACHE_COMPILERCHECK=content
+CCACHE_CONFIGPATH=/dev/null
+CCACHE_DIR=/cache/digest
+CCACHE_NOHASHDIR=1
+CCACHE_TEMPDIR=/scratch/tmp
+HOME=/scratch/home
+LC_ALL=C
+MAKEFLAGS=-j4
+PATH=/scratch/bin:/toolchain/bin
+PYTHONDONTWRITEBYTECODE=1
+ROUNDS_BUILD_SCRATCH=/scratch
+ROUNDS_DRIVER_TOOLCHAIN=/toolchain
+SOURCE_DATE_EPOCH=1796256000
+TEMP=/scratch/tmp
+TMP=/scratch/tmp
+TMPDIR=/scratch/tmp
+TZ=UTC
+WDDM_DRIVER_VER=12/03/2026,2026.12.3.20000
+WINEDEBUG=-all
+WINEDLLOVERRIDES=mscoree,mshtml=d
+WINEPREFIX=/scratch/wine
+
+iso:
+-quiet
+-J
+-joliet-long
+-V
+OSVGPU_20261203_20000
+-creation-date
+1796256000
+-o
+/scratch/out.iso
+iso-root

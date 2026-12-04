@@ -12,6 +12,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds work status [<path>]",
     "rounds work list",
     "rounds work drop <path> [--discard]",
+    "rounds build <tree> --profile <name> [--verify-repro] [--no-wait]",
     "rounds build --which <version>",
     #[cfg(target_os = "linux")]
     "rounds toolchain <import|verify|list>",

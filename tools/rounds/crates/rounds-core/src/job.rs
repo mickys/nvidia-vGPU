@@ -469,6 +469,25 @@ impl<'a> Scheduler<'a> {
 
     fn recover_entries(&mut self, events: Vec<((String, String), Event)>, registry: &Registry) -> io::Result<()> {
         for ((kind, id), mut event) in events {
+            #[cfg(target_os = "linux")]
+            let _artifact_lock = if matches!(kind.as_str(), "artifact" | "artifact-partial")
+                && matches!(event.op, Op::Intent | Op::Removing)
+            {
+                let key = if kind == "artifact-partial" {
+                    id.split_once('.')
+                        .ok_or_else(|| invalid("invalid artifact partial ID"))?
+                        .0
+                } else {
+                    &id
+                };
+                match self.state.lock(&crate::build::artifact_lock(key)?, Duration::ZERO) {
+                    Ok(lock) => Some(lock),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
             // Recovering a job can finish its run entry from this snapshot.
             if self
                 .state
@@ -545,6 +564,13 @@ impl<'a> Scheduler<'a> {
                         event.bytes.get_or_insert(0);
                         self.state.ledger()?.record_removed(&mut event)?;
                     }
+                    Op::Intent if event.kind == "artifact" && exists => {
+                        if !path.join("manifest.json").is_file() {
+                            return Err(invalid("published artifact has no manifest"));
+                        }
+                        event.bytes = Some(directory_size(&path)?);
+                        self.state.ledger()?.record(&mut event, Op::Created)?;
+                    }
                     Op::Intent => {
                         if matches!(event.kind.as_str(), "artifact-partial" | "toolchain-partial") {
                             self.remove_partial(&event.kind, &path)?;
@@ -601,7 +627,7 @@ impl<'a> Scheduler<'a> {
 
     fn remove_partial(&self, _kind: &str, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if _kind == "toolchain-partial" {
+        if matches!(_kind, "toolchain-partial" | "artifact-partial") {
             return crate::toolchain::remove_import_partial(self.state, path);
         }
         self.state.remove(path)
@@ -1095,6 +1121,23 @@ impl Job<'_> {
         &mut self.result
     }
 
+    pub(crate) fn record_build_admission(&self, step: &str, admission: &Admission) -> io::Result<()> {
+        append(
+            &self.paths.job.join("steps.jsonl"),
+            &serde_json::json!({
+                "step": step, "op": "admission", "ts": admission.checked_utc, "admission": admission,
+            }),
+        )
+    }
+
+    pub(crate) fn stop_build_wine(&mut self) -> io::Result<()> {
+        let report = self.stop_wine()?;
+        match report.detail(&self.record.spec.inputs.toolchain, 0) {
+            Some(detail) => Err(detail.error()),
+            None => Ok(()),
+        }
+    }
+
     /// Record the intent before acquiring a resource.
     pub fn record_resource(&mut self, resource: Resource) -> io::Result<()> {
         self.record.resources.push(resource);
@@ -1162,6 +1205,26 @@ impl Job<'_> {
     /// Run one local step after making its process identity durable.
     /// Call check_tree before acquiring mirror or artifact locks.
     pub fn run_step(&mut self, step: &LocalStep, gate: &Path) -> io::Result<StepOutcome> {
+        self.run_step_inner(step, gate, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn run_logged_step(
+        &mut self,
+        step: &LocalStep,
+        gate: &Path,
+        log: &File,
+        input: &Path,
+    ) -> io::Result<StepOutcome> {
+        self.run_step_inner(step, gate, Some((log, input)))
+    }
+
+    fn run_step_inner(
+        &mut self,
+        step: &LocalStep,
+        gate: &Path,
+        log: Option<(&File, &Path)>,
+    ) -> io::Result<StepOutcome> {
         if self.cancellation_requested()? {
             return Ok(StepOutcome::Cancelled);
         }
@@ -1249,7 +1312,11 @@ impl Job<'_> {
         } else {
             command.env_remove("WINEPREFIX");
         }
-        let mut child = command
+        if let Some((log, input)) = log {
+            command.stdout(log.try_clone()?).stderr(log.try_clone()?);
+            command.env("ROUNDS_STEP_STDIN", self.state.path(input)?);
+        }
+        command
             .env("ROUNDS_STEP", &marker)
             .env("HOME", home)
             .env("TMPDIR", &temp)
@@ -1258,7 +1325,11 @@ impl Job<'_> {
             .env("CARGO_HOME", cargo)
             .env("CARGO_TARGET_DIR", target)
             .env("LC_ALL", "C")
-            .env("TZ", "UTC")
+            .env("TZ", "UTC");
+        if log.is_some() {
+            command.envs(step.env.iter().map(|(key, value)| (key, value)));
+        }
+        let mut child = command
             .current_dir(scratch)
             .process_group(0)
             .stdin(Stdio::piped())
@@ -1356,7 +1427,11 @@ impl Job<'_> {
             StepOutcome::Cancelled | StepOutcome::TreeRemoved => "infra",
             StepOutcome::Timeout => {
                 event_for(&mut self.result, "timeout", name, "step deadline exceeded");
-                if step.failure == Status::Fail { "fail" } else { "infra" }
+                if log.is_none() && step.failure == Status::Fail {
+                    "fail"
+                } else {
+                    "infra"
+                }
             }
             StepOutcome::DiskLimit { bytes, free_bytes } => {
                 event_for(
@@ -1414,8 +1489,7 @@ impl Job<'_> {
     }
 
     fn disk_usage(&self) -> io::Result<(u64, u64)> {
-        let allocated = |metadata: &fs::Metadata| metadata.blocks().saturating_mul(512);
-        let bytes = tree_size(&self.paths.job, allocated)?.saturating_add(tree_size(&self.paths.run, allocated)?);
+        let bytes = allocated_size([&self.paths.job, &self.paths.run])?;
         Ok((bytes, statvfs(self.state.tmp())?.0))
     }
 
@@ -1659,7 +1733,15 @@ pub fn step_gate(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Erro
     let Some(program) = args.next() else {
         return invalid("missing step program");
     };
-    Command::new(program).args(args).stdin(Stdio::null()).exec()
+    let input = match std::env::var_os("ROUNDS_STEP_STDIN").map(File::open).transpose() {
+        Ok(input) => input.map_or_else(Stdio::null, Stdio::from),
+        Err(error) => return error,
+    };
+    Command::new(program)
+        .args(args)
+        .env_remove("ROUNDS_STEP_STDIN")
+        .stdin(input)
+        .exec()
 }
 
 pub(crate) fn directory_size(path: &Path) -> io::Result<u64> {
@@ -1688,6 +1770,40 @@ fn tree_size(path: &Path, size_of: fn(&fs::Metadata) -> u64) -> io::Result<u64> 
         }
     }
     Ok(size)
+}
+
+fn allocated_size<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> io::Result<u64> {
+    fn walk(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> io::Result<u64> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if vanished(&error) => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        if !seen.insert((metadata.dev(), metadata.ino())) {
+            return Ok(0);
+        }
+        let mut size = metadata.blocks().saturating_mul(512);
+        if metadata.is_dir() {
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(error) if vanished(&error) => return Ok(0),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                match entry {
+                    Ok(entry) => size = size.saturating_add(walk(&entry.path(), seen)?),
+                    Err(error) if vanished(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(size)
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    paths.into_iter().try_fold(0_u64, |total, path| {
+        walk(path, &mut seen).map(|size| total.saturating_add(size))
+    })
 }
 
 fn vanished(error: &io::Error) -> bool {

@@ -6,6 +6,10 @@ use std::io;
 
 #[cfg(target_os = "linux")]
 mod replay;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use replay::iso_arguments;
+#[cfg(target_os = "linux")]
+pub(crate) use replay::make_iso_with_program;
 #[cfg(target_os = "linux")]
 pub use replay::{ScratchBuild, compare_builds, make_iso};
 
