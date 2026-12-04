@@ -254,7 +254,7 @@ mod tests {
                 expire: case == "deadline",
             };
             let mut client = Client::connect(replay, "fixture", |_| Ok(())).unwrap();
-            let mut document = serde_json::from_value::<Pending>(json!({
+            let pending = serde_json::from_value::<Pending>(json!({
                 "schema":"rounds.result/1", "kind":"run", "job_id":case, "created_utc":"",
                 "tool":{"tool_id":"","commit":"","binary_sha256":"","rust_toolchain":""},
                 "caller":{"role":"worker","agent":"","card":473}, "request":{},
@@ -263,8 +263,9 @@ mod tests {
                     "mem_available_gib":0,"free_gib":0,"job_dir_gib_max":0,
                     "waited_ms":0,"planned":{"cpus":0,"mem_gib":0},"recent_admitted":[]}
             }))
-            .unwrap()
-            .result();
+            .unwrap();
+            let admission = pending.admission.clone().unwrap();
+            let mut document = pending.result(admission);
             document.status = Status::Pass;
             document.exit_code = 0;
             let job = Path::new("runs").join(case);

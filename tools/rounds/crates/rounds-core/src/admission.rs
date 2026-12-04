@@ -12,14 +12,9 @@ pub enum Decision {
 
 pub fn check(state: &State, planned: Bounds) -> io::Result<Decision> {
     let measured = Measurement::sample(state.tmp())?;
-    let (allowed, admission) = measured.evaluate(planned, &[], 0);
-    Ok(if allowed {
-        Decision::Admitted(admission)
-    } else if measured.free_bytes < 100 * crate::job::GIB {
-        Decision::Wait("disk")
-    } else if measured.cpu_percent + 100.0 * f64::from(planned.cpus) / f64::from(measured.cpus) > 85.0 {
-        Decision::Wait("cpu")
-    } else {
-        Decision::Wait("memory")
+    let (reason, admission) = measured.evaluate_with_reason(planned, &crate::queue::recent(state)?, 0);
+    Ok(match reason {
+        Some(reason) => Decision::Wait(reason),
+        None => Decision::Admitted(admission),
     })
 }

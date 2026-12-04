@@ -179,7 +179,7 @@ pub struct Pending {
     pub caller: Caller,
     pub request: Value,
     pub inputs: Inputs,
-    pub admission: Admission,
+    pub admission: Option<Admission>,
 }
 
 impl From<&Document> for Pending {
@@ -193,14 +193,14 @@ impl From<&Document> for Pending {
             caller: doc.caller.clone(),
             request: doc.request.clone(),
             inputs: doc.inputs.clone(),
-            admission: doc.admission.clone(),
+            admission: Some(doc.admission.clone()),
         }
     }
 }
 
 #[cfg(unix)]
 impl Pending {
-    pub(crate) fn result(self) -> Document {
+    pub(crate) fn result(self, admission: Admission) -> Document {
         let block = std::collections::BTreeMap::from([(self.kind.clone(), serde_json::json!({}))]);
         Document {
             schema: self.schema,
@@ -216,7 +216,7 @@ impl Pending {
             caller: self.caller,
             request: self.request,
             inputs: self.inputs,
-            admission: self.admission,
+            admission,
             timings: Timings {
                 total_ms: 0,
                 steps: Vec::new(),

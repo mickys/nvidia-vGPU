@@ -8,10 +8,10 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds gen list | <name> [--check] [--path <work-clone>]";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds result show <job>\nrounds result diff <job-a> <job-b>\nrounds result post <job> [--card <card>]\nrounds result verify <job>\nrounds gen list | <name> [--check] [--path <work-clone>]\nrounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\nrounds serve";
 
 #[derive(Serialize)]
-struct ErrorDocument<'a> {
+pub(super) struct ErrorDocument<'a> {
     schema: &'static str,
     exit_code: u8,
     name: &'static str,
@@ -33,6 +33,8 @@ struct Version {
 
 enum Command<'a> {
     Result(super::result::Action<'a>),
+    Queue(&'a [OsString]),
+    Serve,
     Which(&'a str),
     Retry(&'a str),
     Overview,
@@ -80,11 +82,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             _ => break,
         }
     }
-    let usage = if args_left.first().is_some_and(|command| command == "result") {
-        super::result::USAGE
-    } else {
-        USAGE
-    };
+    let usage = command_usage(args_left.first().and_then(|command| command.to_str()));
     if json && args_left == ["--version"] {
         return match emit(&Version {
             schema: "rounds.version/1",
@@ -112,7 +110,10 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             None
         };
         let root = resolve_root(root)?;
-        let state = State::open_with_registry(&root, Registry::new(vec![]))?;
+        let state = State::open_with_registry(
+            &root,
+            Registry::new(vec![Box::new(rounds_core::queue::SlotLeaseRecovery)]),
+        )?;
         let caller = caller()?;
         #[cfg(target_os = "linux")]
         if toolchain.is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
@@ -176,7 +177,15 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     }
 }
 
-fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
+pub(super) fn command_usage(command: Option<&str>) -> &'static str {
+    if command == Some("result") {
+        super::result::USAGE
+    } else {
+        USAGE
+    }
+}
+
+pub(super) fn error_document<'a>(error: &'a Error, usage: &'static str) -> ErrorDocument<'a> {
     let name = match error.code {
         2 => "refused",
         3 => "invalid",
@@ -185,17 +194,30 @@ fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
         64 => "usage",
         _ => "internal",
     };
+    ErrorDocument {
+        schema: "rounds.error/1",
+        exit_code: error.code,
+        name,
+        reason: &error.reason,
+        usage: (error.code == 64).then_some(usage),
+        job_id: None,
+        detail: error.detail.as_ref(),
+    }
+}
+
+pub(super) fn human_error(error: &Error, usage: &'static str) -> String {
+    if error.code == 64 {
+        format!("usage: {usage}\n")
+    } else {
+        let doc = error_document(error, usage);
+        let prefix = if matches!(error.code, 4 | 6) { "error" } else { doc.name };
+        format!("{prefix}: {}\n", error.reason)
+    }
+}
+
+fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
     if json {
-        let doc = ErrorDocument {
-            schema: "rounds.error/1",
-            exit_code: error.code,
-            name,
-            reason: &error.reason,
-            usage: (error.code == 64).then_some(usage),
-            job_id: None,
-            detail: error.detail.as_ref(),
-        };
-        match emit(&doc) {
+        match emit(&error_document(error, usage)) {
             Ok(()) => error.code,
             Err(error) => {
                 eprintln!("internal: {}", error.reason);
@@ -203,12 +225,7 @@ fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
             }
         }
     } else {
-        if error.code == 64 {
-            eprintln!("usage: {usage}");
-        } else {
-            let prefix = if matches!(error.code, 4 | 6) { "error" } else { name };
-            eprintln!("{prefix}: {}", error.reason);
-        }
+        eprint!("{}", human_error(error, usage));
         error.code
     }
 }
@@ -220,8 +237,11 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
-    if args == ["status"] {
-        return Ok(Command::Overview);
+    match args {
+        [command] if command == "status" => return Ok(Command::Overview),
+        [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
+        [command] if command == "serve" => return Ok(Command::Serve),
+        _ => (),
     }
     let [command, sub, tail @ ..] = args else {
         return Err(error(64, "expected a subcommand"));
@@ -351,6 +371,8 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
                     .collect())
             }
         }
+        Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
+        Command::Serve => super::serve::serve(state),
         Command::Which(version) => {
             if caller.role == Role::Publisher {
                 return Err(error(2, "role publisher may not call build --which"));

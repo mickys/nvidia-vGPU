@@ -2,7 +2,7 @@
 
 use crate::recovery::{RecoveryCtx, Registry, Resource};
 pub use crate::result::job_id_kind;
-use crate::result::{Admission, Bounds, Document, InfraEvent, Pending, Status, StepTiming};
+use crate::result::{Admission, Binding, Bounds, Document, InfraEvent, Pending, RunBlock, Status, StepTiming};
 use crate::state::{Event, Op, State, append, invalid, read_lines, utc_now};
 use crate::sys_unix::{kill_group, statvfs};
 use serde::{Deserialize, Serialize};
@@ -111,15 +111,33 @@ impl Measurement {
     }
 
     pub fn evaluate(&self, planned: Bounds, recent: &[(String, Bounds)], waited_ms: u64) -> (bool, Admission) {
+        let (reason, admission) = self.evaluate_with_reason(planned, recent, waited_ms);
+        (reason.is_none(), admission)
+    }
+
+    pub(crate) fn evaluate_with_reason(
+        &self,
+        planned: Bounds,
+        recent: &[(String, Bounds)],
+        waited_ms: u64,
+    ) -> (Option<&'static str>, Admission) {
         let total_cpus = f64::from(planned.cpus) + recent.iter().map(|(_, b)| f64::from(b.cpus)).sum::<f64>();
         let total_mem = f64::from(planned.mem_gib) + recent.iter().map(|(_, b)| f64::from(b.mem_gib)).sum::<f64>();
         let total_memory_gib = self.total_memory as f64 / GIB as f64;
         let mem_percent = 100.0 * (1.0 - self.available_memory as f64 / self.total_memory as f64);
-        let allowed = self.free_bytes >= 100 * GIB
-            && self.cpu_percent + 100.0 * total_cpus / f64::from(self.cpus) <= 85.0
-            && mem_percent + 100.0 * total_mem / total_memory_gib <= 85.0;
+        let cpu_ok = self.cpu_percent + 100.0 * total_cpus / f64::from(self.cpus) <= 85.0;
+        let mem_ok = mem_percent + 100.0 * total_mem / total_memory_gib <= 85.0;
+        let reason = if self.free_bytes < 100 * GIB {
+            Some("disk")
+        } else if !cpu_ok {
+            Some("cpu")
+        } else if !mem_ok {
+            Some("memory")
+        } else {
+            None
+        };
         (
-            allowed,
+            reason,
             Admission {
                 checked_utc: utc_now(),
                 cpu_percent: Some(self.cpu_percent),
@@ -145,6 +163,14 @@ pub struct JobRecord {
     recovery_events: Vec<InfraEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed: Option<Document>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_evidence: Option<RunEvidence>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RunEvidence {
+    binding: serde_json::Value,
+    run: serde_json::Value,
 }
 
 struct JobPaths {
@@ -210,24 +236,11 @@ pub struct Job<'a> {
 
 impl<'a> Scheduler<'a> {
     pub fn enqueue(&self, pending: &Pending) -> io::Result<()> {
-        if job_id_kind(&pending.job_id) != Some(pending.kind.as_str()) {
-            return Err(invalid("invalid queued job ID or kind"));
-        }
-        let paths = JobPaths::new(self.state, &pending.job_id)?;
-        if paths.job.try_exists()? || paths.run.try_exists()? {
-            return Err(invalid("job ID already used"));
-        }
-        #[derive(Serialize)]
-        struct Queued<'a> {
-            #[serde(flatten)]
-            spec: &'a Pending,
-            queued_utc: String,
-        }
-        let queued = Queued {
-            spec: pending,
-            queued_utc: utc_now(),
-        };
-        self.state.json(format!("state/queue/{}.json", pending.job_id), &queued)
+        self.submit(pending.clone(), None)
+    }
+
+    pub(crate) fn state(&self) -> &'a State {
+        self.state
     }
 
     pub fn measure(
@@ -254,17 +267,17 @@ impl<'a> Scheduler<'a> {
         self.create_admitted(spec).map(Some)
     }
 
-    fn create_admitted(&self, spec: Document) -> io::Result<Job<'a>> {
+    pub(crate) fn create_admitted(&self, mut spec: Document) -> io::Result<Job<'a>> {
         let id = &spec.job_id;
         let paths = JobPaths::new(self.state, id)?;
         if job_id_kind(id) != Some(spec.kind.as_str()) {
             return Err(invalid("job ID and result kind mismatch"));
         }
         let mut ledger = self.state.ledger()?;
-        if ledger.events().iter().any(|e| e.kind == "job" && e.id == *id)
-            || paths.job.try_exists()?
-            || paths.run.try_exists()?
-        {
+        let last = ledger.events().iter().rev().find(|e| e.kind == "job" && e.id == *id);
+        let retry = last.is_some_and(|event| event.op == Op::Failed)
+            && self.state.path(format!("state/queue/{id}.json"))?.try_exists()?;
+        if (last.is_some() && !retry) || paths.job.try_exists()? || paths.run.try_exists()? {
             return Err(invalid("job ID already used"));
         }
         let mut event = Event::path("job", id, &paths.job);
@@ -283,8 +296,9 @@ impl<'a> Scheduler<'a> {
             spec: Pending::from(&spec),
             state: "admitted".into(),
             resources: Vec::new(),
-            recovery_events: Vec::new(),
+            recovery_events: std::mem::take(&mut spec.infra_events),
             completed: None,
+            run_evidence: None,
         };
         self.state.json(paths.job.join("job.json"), &record)?;
         checkpoint("admitted");
@@ -324,7 +338,7 @@ impl<'a> Scheduler<'a> {
         {
             self.recover_entries(pending, registry)?;
         }
-        for directory in ["state", "state/queue"] {
+        for directory in ["state", "state/queue", "state/slots"] {
             clean_temps(self.state, &self.state.path(directory)?)?;
         }
         let queue = self.state.path("state/queue")?;
@@ -342,6 +356,8 @@ impl<'a> Scheduler<'a> {
                 }
             }
         }
+        crate::queue::recover_cancellations(self.state, &mut self.recovery_errors)?;
+        crate::queue::recover_released_slots(self.state, &mut self.recovery_errors)?;
         Ok(())
     }
 
@@ -558,10 +574,20 @@ impl<'a> Scheduler<'a> {
         }
         let record_path = &paths.job.join("job.json");
         if let DeadJob::Live(mut record) = evidence {
-            let mut result = record.completed.clone().unwrap_or_else(|| record.spec.clone().result());
+            let mut result = match record.completed.clone() {
+                Some(result) => result,
+                None => {
+                    let mut result = result_from_pending(record.spec.clone())?;
+                    if let Some(evidence) = &record.run_evidence {
+                        result.binding = Some(evidence.binding.clone());
+                        result.block.insert("run".into(), evidence.run.clone());
+                    }
+                    result
+                }
+            };
             let steps = steps_for(&paths)?;
             stop_job_steps(self.state, record_path, &mut record, &steps)?;
-            result.infra_events.append(&mut record.recovery_events);
+            result.infra_events.extend(record.recovery_events.iter().cloned());
             let hooks = registry.ordered(&record.resources)?;
             if !record.state.starts_with("done:") || !hooks.is_empty() {
                 let last = steps.last().map_or("before-start", |step| step.step.as_str());
@@ -583,9 +609,21 @@ impl<'a> Scheduler<'a> {
                 } else {
                     Status::Infra
                 };
+                let state = record.state.clone();
                 set_completion(&mut record, &mut result, status, "Recovered interrupted job");
+                if let Err(error) = result.encode() {
+                    record.state = state;
+                    // Hooks already released the resources. Preserve the job
+                    // and its original journal for status attention.
+                    if !record.resources.is_empty() {
+                        record.resources.clear();
+                        self.state.json(record_path, &record)?;
+                    }
+                    return Err(error);
+                }
                 record.resources.clear();
             }
+            record.recovery_events.clear();
             record.completed = Some(result.clone());
             self.state.json(record_path, &record)?;
             checkpoint("recovery-done");
@@ -608,13 +646,17 @@ impl<'a> Scheduler<'a> {
                     .ok_or_else(|| io::Error::other("job intent has no spec"))?
             };
             let pending: Pending = serde_json::from_value(spec)?;
-            let mut result = pending.result();
+            let mut result = result_from_pending(pending)?;
             // An intent with no directory has no admitted job and normally needs only a failed line.
             // If recovery already wrote a result, replaying this branch leaves that result intact.
             if paths.job.try_exists()? {
+                result
+                    .infra_events
+                    .extend(crate::queue::queued_wait_event(self.state, &event.id)?);
                 result.summary = "Recovered job before start".into();
                 result.finished_utc = utc_now();
                 event_for(&mut result, "tool-recovered", "", "before-start");
+                result.encode()?;
                 write_result(self.state, &paths, &result)?;
             }
             remove_before_start(self.state, event, &paths)?;
@@ -721,10 +763,19 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err),
             };
-            let Err(err) = classify_dead_job(&paths, &event) else {
-                continue;
+            let message = match classify_dead_job(&paths, &event) {
+                Err(err) => err.to_string(),
+                Ok(DeadJob::BeforeStart) if job_id_kind(&event.id) == Some("run") => {
+                    "run interrupted before binding was recorded".into()
+                }
+                Ok(DeadJob::Live(record))
+                    if record.spec.kind == "run" && record.completed.is_none() && record.run_evidence.is_none() =>
+                {
+                    "run interrupted before binding was recorded".into()
+                }
+                Ok(_) => continue,
             };
-            ("internal", Some(serde_json::json!({"message": err.to_string()})))
+            ("internal", Some(serde_json::json!({"message": message})))
         } else {
             continue;
         };
@@ -840,6 +891,10 @@ fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
 }
 
 impl Job<'_> {
+    pub fn cancellation_requested(&self) -> io::Result<bool> {
+        crate::queue::cancelled(self.state, &self.record.spec.job_id)
+    }
+
     pub fn scratch(&self) -> &Path {
         &self.paths.scratch
     }
@@ -853,6 +908,22 @@ impl Job<'_> {
             &self.record.spec.job_id,
             &self.paths.job.join("steps.jsonl"),
         )
+    }
+
+    /// Persist the observed run and binding before a worker can be interrupted.
+    /// The binding and run block are also used for a recovered result.
+    pub fn record_run_evidence(&mut self, binding: &Binding, run: &RunBlock) -> io::Result<()> {
+        if self.result.kind != "run" {
+            return Err(invalid("run evidence requires a run job"));
+        }
+        let evidence = RunEvidence {
+            binding: serde_json::to_value(binding)?,
+            run: serde_json::to_value(run)?,
+        };
+        self.result.binding = Some(evidence.binding.clone());
+        self.result.block.insert("run".into(), evidence.run.clone());
+        self.record.run_evidence = Some(evidence);
+        self.state.json(self.paths.job.join("job.json"), &self.record)
     }
 
     pub fn result_mut(&mut self) -> &mut Document {
@@ -1583,7 +1654,15 @@ fn event_for(spec: &mut Document, kind: &str, step: &str, detail: &str) {
     });
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+fn result_from_pending(spec: Pending) -> io::Result<Document> {
+    let admission = spec
+        .admission
+        .clone()
+        .ok_or_else(|| invalid("admitted job has no admission block"))?;
+    Ok(spec.result(admission))
+}
+
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     match fs::read(path) {
         Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

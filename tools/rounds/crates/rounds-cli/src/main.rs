@@ -14,6 +14,8 @@ mod local;
 use rounds_core::record;
 #[cfg(unix)]
 mod result;
+#[cfg(unix)]
+mod serve;
 #[cfg(target_os = "linux")]
 mod toolchain;
 
@@ -113,6 +115,8 @@ fn main() -> ExitCode {
                 "status",
                 "result",
                 "gen",
+                "queue",
+                "serve",
             ]
             .contains(&first.to_str().unwrap_or_default()) =>
         {

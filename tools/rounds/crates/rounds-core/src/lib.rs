@@ -76,3 +76,6 @@ pub mod record;
 pub mod host;
 
 pub mod collectors;
+
+#[cfg(unix)]
+pub mod queue;
