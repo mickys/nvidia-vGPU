@@ -10,7 +10,7 @@ use crate::result::{Bounds, Caller, Document, InfraEvent, Pending, Role, Status}
 use crate::state::{State, invalid, parse_utc_seconds, utc_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -724,9 +724,23 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error),
         };
-        let Some(result) = read_json::<Document>(&state.path(format!("runs/{id}/result.json"))?)? else {
+        let result_path = state.path(format!("runs/{id}/result.json"))?;
+        let bytes = match fs::read(&result_path) {
+            Ok(bytes) => bytes,
             // DESIGN 3.3/D8: a failed recovery must leave the lease intact.
-            continue;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let result = match Document::decode(&bytes) {
+            Ok(result) => result,
+            Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
+                errors.insert(
+                    slot.into(),
+                    io::Error::new(error.kind(), format!("runs/{id}/result.json: {error}")),
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         if result.status == Status::Quarantined {
             record.quarantine(&result.summary, Some(&id));
@@ -1068,6 +1082,7 @@ fn dispatch<'a>(
         let mut workers = Vec::new();
         let queue_path = state.path("state/queue")?;
         let mut queue_modified = None;
+        let mut reported_unsupported = BTreeSet::new();
         while poll()? {
             while let Ok(outcome) = receive.try_recv() {
                 outcome?;
@@ -1093,10 +1108,12 @@ fn dispatch<'a>(
                         continue;
                     }
                     if !backend.supports(&entry.spec.kind) {
-                        eprintln!(
-                            "internal: no backend for waiting {} job {}",
-                            entry.spec.kind, entry.spec.job_id
-                        );
+                        if reported_unsupported.insert(entry.spec.job_id.clone()) {
+                            eprintln!(
+                                "internal: no backend for waiting {} job {}",
+                                entry.spec.kind, entry.spec.job_id
+                            );
+                        }
                         // DESIGN 16.11 D6: only an admission refusal blocks later jobs.
                         continue;
                     }
