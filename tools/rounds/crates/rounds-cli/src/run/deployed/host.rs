@@ -188,6 +188,7 @@ pub(crate) struct Journal {
     slots: BTreeMap<String, String>,
     boot: Option<String>,
     cursor: String,
+    boundary: Option<String>,
     since_us: u64,
     partial: Vec<u8>,
     last_row: Instant,
@@ -209,6 +210,7 @@ impl Journal {
             slots: BTreeMap::new(),
             boot: None,
             cursor: "boot".into(),
+            boundary: None,
             since_us,
             partial: Vec::new(),
             last_row: Instant::now(),
@@ -281,26 +283,55 @@ impl Journal {
         Ok(())
     }
 
+    fn follow(&self) -> io::Result<BufReader<Relay>> {
+        let cursor = quote_cursor(&self.cursor)?;
+        let cmd = self.edi.command(&["host", "journal", "follow", "--since", &cursor]);
+        Ok(BufReader::new(Relay::spawn(cmd, Duration::from_secs(30))?))
+    }
+
+    fn header(&mut self, stream: &mut BufReader<Relay>) -> io::Result<()> {
+        stream.get_mut().arm(Duration::from_secs(30))?;
+        let mut line = String::new();
+        (&mut *stream).take(16_384).read_line(&mut line)?;
+        let header: Value = serde_json::from_str(&line)?;
+        let boot = header["boot"]
+            .as_str()
+            .ok_or_else(|| invalid("missing journal boot ID"))?;
+        if self.boot.as_deref().is_some_and(|previous| previous != boot) {
+            return Err(invalid("journal host rebooted"));
+        }
+        self.slots = serde_json::from_value(header["slots"].clone())?;
+        self.boot = Some(boot.into());
+        self.boundary = match &header["tail"] {
+            Value::Null if header.get("tail").is_some() => None,
+            Value::String(cursor) => {
+                quote_cursor(cursor)?;
+                Some(cursor.clone())
+            }
+            _ => return Err(invalid("missing journal tail")),
+        };
+        Ok(())
+    }
+
+    fn begin_follow(&mut self) -> io::Result<()> {
+        let mut stream = self.follow()?;
+        let old_boundary = self.boundary.take();
+        self.header(&mut stream)?;
+        self.boundary = old_boundary;
+        self.stream = Some(stream);
+        self.last_row = Instant::now();
+        Ok(())
+    }
+
     fn poll(&mut self) -> io::Result<Option<Row>> {
         if self.stream.is_none() {
-            let cursor = quote_cursor(&self.cursor)?;
-            let cmd = self.edi.command(&["host", "journal", "follow", "--since", &cursor]);
-            self.stream = Some(BufReader::new(Relay::spawn(cmd, Duration::from_secs(30))?));
-            self.last_row = Instant::now();
+            self.begin_follow()?;
         }
         if self.last_row.elapsed() >= Duration::from_secs(30) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "journal follow silent"));
         }
         let Some(row) = self.line()? else { return Ok(None) };
         self.last_row = Instant::now();
-        if let Some(boot) = row["boot"].as_str() {
-            if self.boot.as_deref().is_some_and(|previous| previous != boot) {
-                return Err(invalid("journal host rebooted"));
-            }
-            self.slots = serde_json::from_value(row["slots"].clone())?;
-            self.boot = Some(boot.into());
-            return Ok(None);
-        }
         if let Some(cursor) = row["__CURSOR"].as_str() {
             self.cursor = cursor.into();
         }
@@ -350,6 +381,20 @@ fn quote_cursor(cursor: &str) -> io::Result<String> {
 }
 
 impl Feed for Journal {
+    fn begin_boundary(&mut self) -> io::Result<()> {
+        let mut sample = self.follow()?;
+        self.header(&mut sample)?;
+        if self.stream.is_none() {
+            self.stream = Some(sample);
+            self.last_row = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn boundary_reached(&self) -> bool {
+        self.boundary.as_ref().is_none_or(|tail| tail == &self.cursor)
+    }
+
     fn slots(&self) -> &BTreeMap<String, String> {
         &self.slots
     }

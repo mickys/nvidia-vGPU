@@ -126,7 +126,13 @@ impl<const EOF: bool> Fixture<EOF> {
             }
             "desktop" => json!({"ready":false}),
             "screenshot" => return Err(ErrorCode::NoInteractiveSession),
-            "dumps" => json!({"dumps":[]}),
+            "dumps" => {
+                let path = r"W:\rounds\fixture.dmp";
+                let bytes = b"fixture dump".to_vec();
+                let size = bytes.len();
+                self.files.insert(path.into(), bytes);
+                json!({"dumps":[{"guest_path":path,"bytes":size,"mtime_utc":"9999-12-31T23:59:59Z"}]})
+            }
             "install" => json!({"installer_exit":0,"published_name":"oem1.inf"}),
             "driver_files" => json!({"sys_path":SYS,"umd_paths":[UMD]}),
             "device" => json!({"problem_code":0}),
@@ -179,8 +185,8 @@ impl<const EOF: bool> Write for Fixture<EOF> {
     }
 }
 
-fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
-    let root = std::env::temp_dir().join(format!("rounds-package-check-{}-{EOF}", std::process::id()));
+fn package_check<const EOF: bool>(interrupt: bool) -> (Status, Value, Vec<InfraEvent>) {
+    let root = std::env::temp_dir().join(format!("rounds-package-check-{}-{EOF}-{interrupt}", std::process::id()));
     fs::create_dir(&root).unwrap();
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -234,7 +240,35 @@ fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
         package: Some(&key),
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
     };
+    if interrupt {
+        state
+            .json(
+                format!("jobs/{JOB}/xid.json"),
+                &json!({
+                    "reason":"xid", "slot":"c04", "xid":31, "pid":null, "mdev":null,
+                    "journal":{"path":"evidence/host/journal.txt","sha256":"", "bytes":0, "kind":"journal"}
+                }),
+            )
+            .unwrap();
+    }
     let (status, report) = suite::run(&mut session, JOB, &"a".repeat(64), BUILD, false, true);
+    if interrupt {
+        assert!(
+            session.client.is_none(),
+            "test expects the interrupted suite to close its session"
+        );
+        assert!(session.job.host_interruption_requested().unwrap());
+        session.capture_interruption();
+        for path in ["eventlog/System.evtx", "dump-0.dmp"] {
+            let path = format!("evidence/guest/{path}");
+            assert!(
+                session.job.result_mut().evidence.iter().any(|entry| entry.path == path),
+                "{path}"
+            );
+        }
+        let log = fs::read_to_string(state.path(format!("runs/{JOB}/evidence/guest/runner.jsonl")).unwrap()).unwrap();
+        assert_eq!(log.lines().filter(|line| line.starts_with("{\"hello\"")).count(), 2);
+    }
     (
         status,
         json!(report),
@@ -244,7 +278,7 @@ fn package_check<const EOF: bool>() -> (Status, Value, Vec<InfraEvent>) {
 
 #[test]
 fn ringlog_eof_stops_runner_check_at_install() {
-    let (status, report, events) = package_check::<true>();
+    let (status, report, events) = package_check::<true>(false);
     assert_eq!(status, Status::Infra, "{report}");
     let cases = report["cases"].as_array().unwrap();
     let install = cases.last().unwrap();
@@ -258,7 +292,7 @@ fn ringlog_eof_stops_runner_check_at_install() {
 
 #[test]
 fn ringlog_refusal_fails_install_and_runs_cleanup() {
-    let (status, report, events) = package_check::<false>();
+    let (status, report, events) = package_check::<false>(false);
     assert_eq!(status, Status::Fail, "{report}");
     let cases = report["cases"].as_array().unwrap();
     assert_eq!(cases.last().unwrap()["name"], "cleanup", "{report}");
@@ -267,4 +301,14 @@ fn ringlog_refusal_fails_install_and_runs_cleanup() {
     assert_eq!(install["status"], "fail");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].detail["code"], "tool-failed");
+}
+
+#[test]
+fn interrupted_runner_check_reopens_and_captures_guest_evidence() {
+    let (status, report, events) = package_check::<false>(true);
+    assert_eq!(status, Status::Infra, "{report}");
+    assert!(
+        events.iter().any(|event| event.step == "ringlog"),
+        "ring log was not attempted"
+    );
 }

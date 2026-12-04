@@ -14,6 +14,14 @@ struct Replay<'a> {
 }
 
 impl xid::Feed for Replay<'_> {
+    fn begin_boundary(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn boundary_reached(&self) -> bool {
+        true
+    }
+
     fn slots(&self) -> &BTreeMap<String, String> {
         &self.slots
     }
@@ -45,24 +53,31 @@ impl SlotBackend for FakeBackend {
     }
 }
 
-fn replay(journal: &str, active: &[&str], quarantined: &[&str], stopped: bool, known: bool) {
+struct TestRoot(PathBuf);
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn test_root() -> TestRoot {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let root = std::env::temp_dir().join(format!(
         "rounds-xid-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
     fs::create_dir(&root).unwrap();
-    let _cleanup = Cleanup(root.clone());
-    fs::create_dir_all(root.join("src/.git")).unwrap();
-    fs::create_dir(root.join("tmp")).unwrap();
-    let state = State::open(&root).unwrap();
+    let root = TestRoot(root);
+    fs::create_dir_all(root.0.join("src/.git")).unwrap();
+    fs::create_dir(root.0.join("tmp")).unwrap();
+    root
+}
+
+fn replay(journal: &str, active: &[&str], quarantined: &[&str], stopped: bool, known: bool) {
+    let root = test_root();
+    let state = State::open(&root.0).unwrap();
     let scheduler = state.scheduler().unwrap();
     let mut jobs = Vec::new();
     for (index, slot) in active.iter().enumerate() {
@@ -94,7 +109,7 @@ fn replay(journal: &str, active: &[&str], quarantined: &[&str], stopped: bool, k
         .into(),
         stop: &stop,
     };
-    follow_journal(&state, &mut feed, &stop).unwrap();
+    follow_journal(&state, &mut feed, &stop, std::sync::mpsc::sync_channel(1).0).unwrap();
     let host: Value = read_json(&state.path("state/host.json").unwrap()).unwrap().unwrap();
     assert_eq!(host["admission"], if stopped { "stopped" } else { "open" });
     for (slot, job, records) in jobs {
@@ -204,4 +219,110 @@ fn quarantine_release_is_recorded_before_slot_is_eligible() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn leased_watcher_waits_for_both_journal_boundaries() {
+    struct DelayedFeed {
+        slots: BTreeMap<String, String>,
+        phase: usize,
+        pending: bool,
+        ready: std::sync::Arc<AtomicBool>,
+    }
+
+    impl xid::Feed for DelayedFeed {
+        fn begin_boundary(&mut self) -> io::Result<()> {
+            self.phase += 1;
+            self.pending = true;
+            Ok(())
+        }
+
+        fn boundary_reached(&self) -> bool {
+            !self.pending
+        }
+
+        fn slots(&self) -> &BTreeMap<String, String> {
+            &self.slots
+        }
+
+        fn next(&mut self) -> io::Result<Option<xid::Row>> {
+            thread::sleep(Duration::from_millis(20));
+            if !std::mem::take(&mut self.pending) {
+                return Ok(None);
+            }
+            if self.phase == 1 {
+                self.ready.store(true, Ordering::Release);
+                Ok(Some(xid::Row {
+                    message: MANAGER_1.into(),
+                    historical: true,
+                    timestamp_us: None,
+                }))
+            } else {
+                Ok(Some(xid::Row {
+                    message: FAULT.into(),
+                    historical: false,
+                    timestamp_us: None,
+                }))
+            }
+        }
+    }
+
+    struct Backend(std::sync::Arc<AtomicBool>);
+    impl SlotBackend for Backend {
+        fn slots(&self) -> &[&str] {
+            FakeBackend.slots()
+        }
+
+        fn journal(&self, _: &str) -> io::Result<Option<Box<dyn xid::Feed>>> {
+            Ok(Some(Box::new(DelayedFeed {
+                slots: [("c02".into(), "d09191a1-9f2a-4b1e-aa85-1eb870637d73".into())].into(),
+                phase: 0,
+                pending: false,
+                ready: self.0.clone(),
+            })))
+        }
+
+        fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+            assert!(self.0.load(Ordering::Acquire), "backend ran before journal catch-up");
+            Ok((Status::Infra, "backend returned".into()))
+        }
+    }
+
+    let root = test_root();
+    let state = State::open(&root.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let mut draft = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    draft.request["slot"] = json!("c02");
+    draft.binding = None;
+    draft.admission.edi.as_mut().unwrap()["slot"] = json!("c02");
+    draft.block.insert("run".into(), json!({}));
+    draft.evidence.clear();
+    draft.infra_events.clear();
+    let backend = Backend(Default::default());
+    let mut slots = select_slots(&state, backend.slots(), &Pending::from(&draft))
+        .unwrap()
+        .unwrap();
+    let job = admit(&scheduler, draft, &mut slots).unwrap();
+    drop(scheduler);
+    let result = run_leased(&state, &backend, job, slots, false).unwrap();
+    assert_eq!(result.status, Status::Quarantined, "completion cursor was not drained");
+    assert_eq!(result.block["run"]["quarantine"]["reason"], "xid");
+}
+
+#[test]
+fn audit_failure_leaves_slot_quarantined() {
+    let root = test_root();
+    let state = State::open(&root.0).unwrap();
+    let mut slot = SlotRecord::free("c02");
+    slot.quarantine("xid", None);
+    slot.save(&state).unwrap();
+    let mut caller = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json"))
+        .unwrap()
+        .caller;
+    caller.role = Role::Coordinator;
+    fs::create_dir(state.path("state/audit.jsonl").unwrap()).unwrap();
+    assert!(quarantine_release(&state, &caller, "c02", "evidence checked").is_err());
+    let saved = SlotRecord::read(&state, "c02").unwrap();
+    assert!(saved.state == SlotState::Quarantined);
+    assert!(saved.quarantine.unwrap().release_reason.is_none());
 }

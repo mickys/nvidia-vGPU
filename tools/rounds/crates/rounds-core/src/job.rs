@@ -816,13 +816,22 @@ impl<'a> Scheduler<'a> {
                     state: self.state,
                     quarantine: None,
                 };
-                if record.completed.is_none()
-                    && let Some(incident) = crate::host::xid::incident(self.state, &record.spec.job_id)?
-                {
+                let completed_quarantine = result.status == Status::Quarantined && record.completed.is_some();
+                if let Some(incident) = crate::host::xid::incident(self.state, &record.spec.job_id)? {
                     if incident.reason != "host-instability" {
                         ctx.quarantine = Some(incident.reason.clone());
                     }
-                    crate::host::xid::apply(&mut result, incident);
+                    if record.completed.is_none() {
+                        crate::host::xid::apply(&mut result, incident);
+                    }
+                }
+                if completed_quarantine && ctx.quarantine.is_none() {
+                    let reason = result
+                        .block
+                        .get("run")
+                        .and_then(|run| run["quarantine"]["reason"].as_str())
+                        .unwrap_or(result.summary.as_str());
+                    ctx.quarantine = Some(reason.to_owned());
                 }
                 for (resource, hook) in hooks {
                     let outcome = hook.recover(&record, resource, &mut ctx)?;
@@ -838,7 +847,9 @@ impl<'a> Scheduler<'a> {
                     Status::Infra
                 };
                 let state = record.state.clone();
-                set_completion(&mut record, &mut result, status, "Recovered interrupted job");
+                if !completed_quarantine {
+                    set_completion(&mut record, &mut result, status, "Recovered interrupted job");
+                }
                 if let Err(error) = result.encode() {
                     record.state = state;
                     // Hooks already released the resources. Preserve the job

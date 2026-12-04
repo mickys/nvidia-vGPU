@@ -255,10 +255,13 @@ impl SlotBackend for Backend<'_> {
                 self.options.package.is_some(),
             );
             runner_check = serde_json::to_value(report)?;
-            session.index_log("evidence/guest/runner-events.jsonl")?;
-            session.index_log("evidence/guest/runner.jsonl")?;
             Ok::<_, io::Error>(verdict)
         })();
+        if session.job.host_interruption_requested()? {
+            session.capture_interruption();
+        }
+        session.index_log("evidence/guest/runner-events.jsonl")?;
+        session.index_log("evidence/guest/runner.jsonl")?;
         let (status, summary) = match result {
             Ok(status) => {
                 if status == Status::Infra {
@@ -385,6 +388,56 @@ impl<T: Read + Write> Session<'_, '_, T> {
         Ok(())
     }
 
+    fn capture_interruption(&mut self) {
+        self.deadline.set(Instant::now() + Duration::from_secs(900));
+        if self.client.is_none()
+            && let Err(error) = self.open()
+        {
+            self.infra(
+                "runner-lost",
+                json!({"capture":"reconnect","message":error.to_string()}),
+            );
+            return;
+        }
+
+        let since = self.job.result_mut().started_utc.clone();
+        let eventlog = self
+            .runner_call(
+                Call {
+                    op: "eventlog",
+                    args: json!({"channel":"System","since_utc":since}),
+                    timeout_ms: 120_000,
+                },
+                None,
+            )
+            .and_then(|reply| {
+                let reply = reply.map_err(|refusal| invalid(refusal.message))?;
+                self.evidence("eventlog/System.evtx", &reply.payload)
+            });
+        if let Err(error) = eventlog {
+            self.infra("runner-lost", json!({"capture":"eventlog","message":error.to_string()}));
+        }
+
+        let run_dir = self.run_dir();
+        let client = self.client.as_mut().expect("capture session");
+        let work = match client.hello.work_volume {
+            WorkVolume::W => r"W:\rounds",
+            WorkVolume::C => r"C:\ProgramData\rounds\work",
+        };
+        let package = format!(r"{work}\media\{}", self.id);
+        let document = self.job.result_mut();
+        document.block.entry("child".into()).or_insert_with(|| json!({}));
+        if let Err(error) = rounds_core::ringlog::collect(client, self.state, &run_dir, document, &package, |_| Ok(()))
+        {
+            self.infra("runner-lost", json!({"capture":"ringlog","message":error.to_string()}));
+        }
+        if let Some(client) = &mut self.client
+            && let Err(error) = rounds_core::run::collect_guest_dumps(self.state, self.job, client)
+        {
+            self.infra("runner-lost", json!({"capture":"dumps","message":error.to_string()}));
+        }
+    }
+
     fn start(&mut self) -> io::Result<()> {
         self.check_interruption()?;
         host_call(
@@ -432,26 +485,8 @@ impl<T: Read + Write> Session<'_, '_, T> {
     }
 }
 
-impl<T: Read + Write> Runner for Session<'_, '_, T> {
-    fn open(&mut self) -> io::Result<Hello> {
-        let guest = self.state.path(self.run_dir().join("evidence/guest"))?;
-        fs::create_dir_all(&guest)?;
-        let events = self
-            .state
-            .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
-        let client = (self.connect)(self.slot, &self.tool, Rc::clone(&self.deadline), &events)?;
-        let hello = client.hello.clone();
-        rounds_core::state::append(&guest.join("runner.jsonl"), &json!({"hello":hello}))?;
-        self.client = Some(client);
-        Ok(hello)
-    }
-
-    fn close(&mut self) {
-        self.client = None;
-    }
-
-    fn call(&mut self, call: Call, mut upload: Option<&[u8]>) -> Response {
-        self.check_interruption()?;
+impl<T: Read + Write> Session<'_, '_, T> {
+    fn runner_call(&mut self, call: Call, mut upload: Option<&[u8]>) -> Response {
         let events = self
             .state
             .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
@@ -489,6 +524,30 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
             reply
         }))
     }
+}
+
+impl<T: Read + Write> Runner for Session<'_, '_, T> {
+    fn open(&mut self) -> io::Result<Hello> {
+        let guest = self.state.path(self.run_dir().join("evidence/guest"))?;
+        fs::create_dir_all(&guest)?;
+        let events = self
+            .state
+            .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
+        let client = (self.connect)(self.slot, &self.tool, Rc::clone(&self.deadline), &events)?;
+        let hello = client.hello.clone();
+        rounds_core::state::append(&guest.join("runner.jsonl"), &json!({"hello":hello}))?;
+        self.client = Some(client);
+        Ok(hello)
+    }
+
+    fn close(&mut self) {
+        self.client = None;
+    }
+
+    fn call(&mut self, call: Call, upload: Option<&[u8]>) -> Response {
+        self.check_interruption()?;
+        self.runner_call(call, upload)
+    }
 
     fn cold_start(&mut self) -> io::Result<()> {
         let started = Instant::now();
@@ -523,6 +582,7 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
     fn evidence(&mut self, name: &str, payload: &[u8]) -> io::Result<()> {
         let path = format!("evidence/guest/{name}");
         self.state.write(self.run_dir().join(&path), payload)?;
+        self.job.result_mut().evidence.retain(|entry| entry.path != path);
         self.job.result_mut().evidence.push(Evidence {
             path,
             sha256: rounds_core::sha256(payload)?,

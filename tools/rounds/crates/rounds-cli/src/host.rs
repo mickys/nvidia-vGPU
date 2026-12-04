@@ -133,14 +133,41 @@ fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
         })
         .collect::<io::Result<std::collections::BTreeMap<_, _>>>()?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    println!("{}", json!({"slots": slots, "boot": boot.trim()}));
+    let tail = Live.run_with_timeout(
+        &[
+            "journalctl",
+            "--boot",
+            "--no-pager",
+            "--output=json",
+            "--lines=1",
+            "--output-fields=__CURSOR",
+        ],
+        Duration::from_secs(15),
+    )?;
+    if tail.exit != Some(0) {
+        return Err(io::Error::other("cannot read journal tail"));
+    }
+    let tail = tail.stdout.as_deref().unwrap_or_default().trim();
+    let tail = if tail.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_str::<Value>(tail)?["__CURSOR"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing journal tail cursor"))?
+                .to_owned(),
+        )
+    };
     let mut command = Command::new("journalctl");
     command.args(["--boot", "--follow", "--no-pager", "--output=json", "--lines=all"]);
     if cursor != "boot" {
         command.arg(format!("--after-cursor={cursor}"));
     }
     // Read-only journal stream. EOF on SSH stdin ends the remote follower.
-    let mut child = command.stdin(Stdio::null()).spawn()?;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    println!("{}", json!({"slots": slots, "boot": boot.trim(), "tail": tail}));
+    let mut rows = child.stdout.take().expect("piped journal output");
+    let forward = std::thread::spawn(move || io::copy(&mut rows, &mut io::stdout().lock()));
     let closed = Arc::new(AtomicBool::new(false));
     let eof = Arc::clone(&closed);
     std::thread::spawn(move || {
@@ -149,6 +176,9 @@ fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
     });
     loop {
         if let Some(status) = child.try_wait()? {
+            forward
+                .join()
+                .map_err(|_| io::Error::other("journal relay panicked"))??;
             return if status.success() {
                 Ok(())
             } else {

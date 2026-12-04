@@ -24,6 +24,7 @@ enum Case {
     BindingTimeout,
     Cancel,
     LateCancel,
+    XidAtRestart,
     Timeout,
 }
 
@@ -31,6 +32,7 @@ struct Replay<'a> {
     input: Cursor<Vec<u8>>,
     calls: &'a Mutex<Vec<String>>,
     binding_elapsed: Option<&'a AtomicUsize>,
+    incident: Option<(&'a State, &'a str)>,
 }
 
 impl Read for Replay<'_> {
@@ -57,6 +59,11 @@ impl Write for Replay<'_> {
                     }
                     _ => {}
                 }
+            }
+            if request["op"] == "install"
+                && let Some((state, id)) = self.incident
+            {
+                crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
             }
             if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
@@ -192,6 +199,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 1,
                 json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"}),
             );
+            if self.case == Case::XidAtRestart {
+                refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+                let capture = send_stream(&mut wire, 3, 0, b"recorded event data".as_slice())?;
+                reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
+                reply(&mut wire, 4, json!({"dumps":[]}));
+            }
         } else {
             reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
             let sys_digest = if self.case == Case::Binding {
@@ -245,6 +258,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 input: Cursor::new(wire),
                 calls: &self.calls,
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
+                incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
             },
             tool_id,
             |_| Ok(()),
@@ -337,13 +351,19 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
+    if case == Case::XidAtRestart {
+        assert_eq!(
+            fs::read(path.join("evidence/guest/eventlog/System.evtx")).unwrap(),
+            b"recorded event data"
+        );
+    }
     let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
     assert_eq!(
         slot["state"],
-        if matches!(status, Status::Pass | Status::Fail) {
-            "free"
-        } else {
-            "needs-reset"
+        match status {
+            Status::Pass | Status::Fail => "free",
+            Status::Quarantined => "quarantined",
+            _ => "needs-reset",
         }
     );
 }
@@ -432,6 +452,28 @@ fn cancel() {
             "Stop",
             "Start",
             "Stop",
+            "PullEvidence",
+        ],
+    );
+}
+
+#[test]
+fn xid_at_restart_captures_before_destructive_lifecycle() {
+    check(
+        Case::XidAtRestart,
+        Status::Quarantined,
+        TestStatus::NotRun,
+        &[],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "ringlog",
+            "eventlog",
+            "dumps",
             "PullEvidence",
         ],
     );

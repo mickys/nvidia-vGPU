@@ -84,6 +84,9 @@ fn is_uuid(token: &str) -> bool {
 }
 
 pub trait Feed: Send {
+    /// Sample the producer's current tail. Poll until the tail has been consumed.
+    fn begin_boundary(&mut self) -> io::Result<()>;
+    fn boundary_reached(&self) -> bool;
     fn slots(&self) -> &BTreeMap<String, String>;
     /// Return one row, or None when the poll deadline expires.
     fn next(&mut self) -> io::Result<Option<Row>>;

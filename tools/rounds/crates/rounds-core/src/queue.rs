@@ -1276,27 +1276,56 @@ fn apply_journal_event(
     Ok(())
 }
 
-fn follow_journal(state: &State, feed: &mut dyn xid::Feed, stop: &AtomicBool) -> io::Result<()> {
+fn journal_boundary(
+    feed: &mut dyn xid::Feed,
+    mut poll: impl FnMut(&mut dyn xid::Feed) -> io::Result<()>,
+) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    feed.begin_boundary()?;
+    while !feed.boundary_reached() {
+        if started.elapsed() >= Duration::from_secs(120) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "journal boundary not reached"));
+        }
+        poll(feed)?;
+    }
+    Ok(())
+}
+
+fn follow_journal(
+    state: &State,
+    feed: &mut dyn xid::Feed,
+    stop: &AtomicBool,
+    ready: std::sync::mpsc::SyncSender<()>,
+) -> io::Result<()> {
     let mut parser = xid::Attribution::default();
     let mut window = std::collections::VecDeque::new();
-    while !stop.load(Ordering::Acquire) {
-        let row = match feed.next() {
-            Ok(Some(row)) => row,
-            Ok(None) => continue,
-            Err(error) => return apply_journal_event(state, None, None, &format!("{error}\n")),
-        };
+    let mut poll = |feed: &mut dyn xid::Feed| -> io::Result<()> {
+        let Some(row) = feed.next()? else { return Ok(()) };
         let event = parser.observe(&row.message, feed.slots());
-        if row.historical {
-            continue;
+        if !row.historical {
+            if window.len() == 128 {
+                window.pop_front();
+            }
+            window.push_back(row.message);
+            if let Some(event) = event {
+                let evidence = window.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+                apply_journal_event(state, Some(event), row.timestamp_us, &evidence)?;
+            }
         }
-        if window.len() == 128 {
-            window.pop_front();
+        Ok(())
+    };
+    let followed = (|| {
+        journal_boundary(feed, &mut poll)?;
+        let _ = ready.send(());
+        while !stop.load(Ordering::Acquire) {
+            poll(feed)?;
         }
-        window.push_back(row.message);
-        if let Some(event) = event {
-            let evidence = window.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
-            apply_journal_event(state, Some(event), row.timestamp_us, &evidence)?;
-        }
+        journal_boundary(feed, &mut poll)?;
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(error) = followed {
+        apply_journal_event(state, None, None, &format!("{error}\n"))?;
+        return Err(error);
     }
     Ok(())
 }
@@ -1326,13 +1355,14 @@ fn run_leased(
             }
         }
         let stop_on_drop = StopOnDrop(&stop);
+        let (ready, readiness) = std::sync::mpsc::sync_channel(1);
         let worker = if slots.is_empty() || job.cancellation_requested()? {
             None
         } else {
             match backend.journal(&job.result_mut().started_utc) {
                 Ok(Some(mut feed)) => {
                     let stop = &stop;
-                    Some(scope.spawn(move || follow_journal(state, feed.as_mut(), stop)))
+                    Some(scope.spawn(move || follow_journal(state, feed.as_mut(), stop, ready)))
                 }
                 Ok(None) => None,
                 Err(error) => {
@@ -1342,6 +1372,11 @@ fn run_leased(
             }
         };
         let result = (|| {
+            if worker.is_some() {
+                readiness
+                    .recv()
+                    .map_err(|_| io::Error::other("journal watcher failed before readiness"))?;
+            }
             if job.cancellation_requested()? {
                 Ok((Status::Infra, "cancelled".into()))
             } else if job.host_interruption_requested()? {
