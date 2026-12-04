@@ -1,11 +1,82 @@
 //! Platform-independent runner operation logic.
 
-use crate::{Failure, Output, Upload};
+use crate::{Failure, Output, Reply, Upload, arguments, bad};
 use rounds_core::{png, runner_session::ErrorCode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+pub struct ScratchFile {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Read for ScratchFile {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.file.as_mut().unwrap().read(data)
+    }
+}
+
+impl ScratchFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self { file: None, path }
+    }
+
+    fn into_reply(mut self, result: Value) -> Result<Reply, Failure> {
+        self.file = Some(File::open(&self.path)?);
+        Ok(Reply {
+            result,
+            payload: Some(Box::new(self)),
+        })
+    }
+}
+
+pub fn scratch_result(path: PathBuf, result: Value) -> Result<Reply, Failure> {
+    ScratchFile::new(path).into_reply(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Eventlog {
+    channel: String,
+    since_utc: String,
+}
+
+/// Export the requested channel verbatim, using the lower time bound in DESIGN §9.4.
+pub fn export_eventlog(
+    args: Value,
+    scratch_dir: &Path,
+    run: impl FnOnce(&str, Vec<String>) -> Result<(), Failure>,
+) -> Result<Reply, Failure> {
+    let Eventlog { channel, since_utc } = arguments(args)?;
+    if channel.is_empty()
+        || channel.starts_with(['/', '-'])
+        || !since_utc.ends_with('Z')
+        || !since_utc.bytes().all(|c| c.is_ascii_digit() || b"-:TZ.".contains(&c))
+    {
+        return Err(bad("invalid event channel or UTC time"));
+    }
+    let scratch = ScratchFile::new(scratch_dir.join("events.evtx"));
+    run(
+        "wevtutil.exe",
+        vec![
+            "epl".into(),
+            channel,
+            scratch.path.to_string_lossy().into_owned(),
+            format!("/q:*[System[TimeCreated[@SystemTime>='{since_utc}']]]"),
+        ],
+    )?;
+    scratch.into_reply(json!({"format":"evtx"}))
+}
 
 pub const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
@@ -244,6 +315,105 @@ pub fn verifier_query(raw: &str, raw_sha256: String) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SINCE: &str = "2026-01-02T03:04:05.0000000Z";
+    const PNP_CHANNEL: &str = "Microsoft-Windows-Kernel-PnP/Configuration";
+
+    fn eventlog_scratch(case: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("rounds-eventlog-{}-{case}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn eventlog_exports_requested_channel_since_inclusive_and_streams_receipt() {
+        let scratch = eventlog_scratch("ok");
+        let file = scratch.join("events.evtx");
+        for (channel, payload) in [(PNP_CHANNEL, b"mock configuration data".as_slice()), ("System", b"")] {
+            let reply = export_eventlog(
+                json!({"channel":channel,"since_utc":SINCE}),
+                &scratch,
+                |program, args| {
+                    assert_eq!(program, "wevtutil.exe");
+                    assert_eq!(
+                        args,
+                        [
+                            "epl",
+                            channel,
+                            file.to_str().unwrap(),
+                            "/q:*[System[TimeCreated[@SystemTime>='2026-01-02T03:04:05.0000000Z']]]",
+                        ]
+                    );
+                    fs::write(&file, payload)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut wire = Vec::new();
+            let receipt = crate::send_reply(
+                &mut wire,
+                1,
+                reply,
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap();
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                receipt,
+                json!({"format":"evtx","bytes":payload.len(),"sha256":format!("{:x}", Sha256::digest(payload))})
+            );
+            assert!(!file.exists());
+        }
+        fs::remove_dir(&scratch).unwrap();
+    }
+
+    #[test]
+    fn eventlog_query_failure_preserves_diagnostic_and_discards_partial_file() {
+        let scratch = eventlog_scratch("query");
+        let file = scratch.join("events.evtx");
+        let failure = export_eventlog(json!({"channel":PNP_CHANNEL,"since_utc":SINCE}), &scratch, |_, _| {
+            fs::write(&file, b"partial export")?;
+            let mut error = Failure::new(ErrorCode::ToolFailed, "query denied");
+            error.detail = json!({"exit_code":5});
+            Err(error)
+        })
+        .err()
+        .expect("an exporter failure cannot produce a receipt");
+        assert_eq!(failure.code, ErrorCode::ToolFailed);
+        assert_eq!(failure.message, "query denied");
+        assert_eq!(failure.detail, json!({"exit_code":5}));
+        assert!(!file.exists(), "a partial EVTX must not block a subsequent export");
+        fs::remove_dir(&scratch).unwrap();
+    }
+
+    #[test]
+    fn eventlog_rejects_invalid_request_without_running_exporter() {
+        for args in [
+            json!({"channel":"/option","since_utc":SINCE}),
+            json!({"channel":"System","since_utc":"' or @SystemTime > 'Z"}),
+            json!({"channel":"System","since_utc":SINCE,"instance_id":"unexpected"}),
+        ] {
+            let failure = export_eventlog(args, Path::new("unused"), |_, _| {
+                panic!("invalid request reached exporter")
+            })
+            .err()
+            .expect("invalid eventlog request");
+            assert_eq!(failure.code, ErrorCode::BadRequest);
+        }
+    }
+
+    #[test]
+    fn eventlog_success_without_export_returns_error() {
+        let scratch = eventlog_scratch("missing");
+        let failure = export_eventlog(json!({"channel":"System","since_utc":SINCE}), &scratch, |_, _| Ok(()))
+            .err()
+            .expect("a missing export cannot produce a receipt");
+        assert_eq!(failure.code, ErrorCode::NotFound);
+        fs::remove_dir(&scratch).unwrap();
+    }
+
     use std::io::Cursor;
     use std::sync::Mutex;
 

@@ -1667,11 +1667,11 @@ fn file_mtime(raw: u64) -> io::Result<String> {
 }
 
 mod capture {
-    use super::ops::scratch_result;
     use super::*;
     use rounds_core::png;
     use rounds_core::runner_session::ErrorCode;
     use rounds_runner::Session;
+    use rounds_runner::portable::scratch_result;
 
     #[repr(C)]
     struct BitmapInfo {

@@ -28,6 +28,8 @@ enum Case {
     Fail,
     Boot,
     InstallFailed,
+    EventlogQueryFailed,
+    EventlogBadDigest,
     Binding,
     InfBinding,
     EmptyInf,
@@ -450,12 +452,19 @@ impl<'a> Backend for &'a Fake<'a> {
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
             if self.case == Case::XidOnFinalDropWithEventlogTimeout {
                 refusal(id + 1, ErrorCode::Timeout, "eventlog timed out", Value::Null).write(&mut wire)?;
+            } else if self.case == Case::EventlogQueryFailed {
+                refusal(id + 1, ErrorCode::ToolFailed, "query denied", json!({"exit_code":5})).write(&mut wire)?;
             } else {
-                let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+                let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
+                let digest = if self.case == Case::EventlogBadDigest {
+                    DIGEST.into()
+                } else {
+                    capture.digest()
+                };
                 reply(
                     &mut wire,
                     id + 1,
-                    json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+                    json!({"bytes":capture.bytes(),"sha256":digest,"format":"evtx"}),
                 );
             }
         }
@@ -629,6 +638,19 @@ fn check_run(
             "completed result missing {event_log}"
         );
         assert_eq!(fs::read(path.join(event_log)).unwrap(), EVENT_LOG_PAYLOAD);
+    }
+    let expected_error = match case {
+        Case::EventlogQueryFailed => Some("query denied"),
+        Case::EventlogBadDigest => Some("runner stream length or digest mismatch"),
+        _ => None,
+    };
+    if let Some(message) = expected_error {
+        assert!(written.infra_events.iter().any(|event| {
+            event.step == "eventlog" && event.detail["message"].as_str().unwrap_or("").contains(message)
+        }));
+        let event_log = "evidence/guest/eventlog/System.evtx";
+        assert!(written.evidence.iter().all(|entry| entry.path != event_log));
+        assert!(!path.join(event_log).exists());
     }
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
@@ -815,6 +837,16 @@ fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
             "PullEvidence",
         ],
     );
+}
+
+#[test]
+fn eventlog_query_failure_preserves_run_verdict_without_publishing_evidence() {
+    check(Case::EventlogQueryFailed, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
+
+#[test]
+fn eventlog_digest_mismatch_preserves_run_verdict_without_publishing_evidence() {
+    check(Case::EventlogBadDigest, Status::Pass, TestStatus::Pass, &[], NORMAL);
 }
 
 #[test]

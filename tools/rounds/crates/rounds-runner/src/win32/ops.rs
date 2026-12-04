@@ -1,6 +1,9 @@
 use super::*;
 use rounds_core::runner_session::ErrorCode;
-use rounds_runner::{Session, arguments};
+use rounds_runner::{
+    Session, arguments,
+    portable::{self, ScratchFile, scratch_result},
+};
 use serde::Deserialize;
 use std::os::windows::fs::MetadataExt;
 
@@ -73,22 +76,20 @@ fn collect_ringlog(
         }
         Ok(_) => {}
     }
-    let scratch = ScratchFile {
-        file: None,
-        path: scratch_dir.join(format!("ringlog-{id}.bin")),
-    };
-    match fs::remove_file(&scratch.path) {
+    let path = scratch_dir.join(format!("ringlog-{id}.bin"));
+    let _scratch = ScratchFile::new(path.clone());
+    match fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     let output = run(
         program.to_string_lossy().into_owned(),
-        vec!["--out".into(), scratch.path.to_string_lossy().into_owned()],
+        vec!["--out".into(), path.to_string_lossy().into_owned()],
     )?;
     let events = rounds_runner::portable::ringlog_events(output.exit_code, &output.stdout)
         .ok_or_else(|| tool_failed(&output))?;
-    let bytes = read_ringlog(&scratch.path, &output)?;
+    let bytes = read_ringlog(&path, &output)?;
     if !rounds_core::ringlog::decode(&bytes).is_ok_and(|(count, _)| count == events) {
         return Err(tool_failed(&output));
     }
@@ -124,33 +125,6 @@ fn field<'a>(output: &'a str, name: &str) -> Option<&'a str> {
 fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
-}
-
-struct ScratchFile {
-    file: Option<File>,
-    path: PathBuf,
-}
-
-impl Drop for ScratchFile {
-    fn drop(&mut self) {
-        self.file.take();
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-impl Read for ScratchFile {
-    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.file.as_mut().unwrap().read(data)
-    }
-}
-
-pub(super) fn scratch_result(path: PathBuf, result: Value) -> Result<Reply, Failure> {
-    let mut file = ScratchFile { file: None, path };
-    file.file = Some(File::open(&file.path)?);
-    Ok(Reply {
-        result,
-        payload: Some(Box::new(file)),
-    })
 }
 
 #[derive(Deserialize)]
@@ -201,13 +175,6 @@ struct Install {
 #[serde(deny_unknown_fields)]
 struct Ringlog {
     package_guest_dir: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Eventlog {
-    channel: String,
-    since_utc: String,
 }
 
 #[derive(Deserialize)]
@@ -454,32 +421,9 @@ impl Windows {
                 };
                 Ok(json!({"installer_exit":output.exit_code,"reboot_required":output.exit_code == 3,"published_name":published}).into())
             }
-            "eventlog" => {
-                let args: Eventlog = arguments(args)?;
-                if args.channel.is_empty()
-                    || args.channel.starts_with(['/', '-'])
-                    || !args.since_utc.ends_with('Z')
-                    || !args
-                        .since_utc
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || b"-:TZ.".contains(&c))
-                {
-                    return Err(bad("invalid event channel or UTC time"));
-                }
-                let path = self.scratch.join("events.evtx");
-                self.successful(
-                    "wevtutil.exe",
-                    vec![
-                        "epl".into(),
-                        args.channel,
-                        path.to_string_lossy().into_owned(),
-                        format!("/q:*[System[TimeCreated[@SystemTime>='{}']]]", args.since_utc),
-                    ],
-                    started,
-                    timeout,
-                )?;
-                scratch_result(path, json!({"format":"evtx"}))
-            }
+            "eventlog" => portable::export_eventlog(args, &self.scratch, |program, args| {
+                self.successful(program, args, started, timeout).map(|_| ())
+            }),
             "dumps" => {
                 let _: Empty = arguments(args)?;
                 dumps().map(Reply::from)

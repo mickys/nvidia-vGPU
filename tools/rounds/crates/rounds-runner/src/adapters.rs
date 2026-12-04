@@ -225,6 +225,36 @@ mod inventory_tests {
     use super::*;
 
     #[test]
+    fn reports_problem_code_and_bound_package_for_each_instance() {
+        let devices = r"Instance ID: PCI\VEN_10DE&DEV_26B1\test0
+Driver Name: oem99.inf
+Problem Code: 0
+
+Instance ID: PCI\VEN_10DE&DEV_26B1\test
+Driver Name: oem10.inf
+Problem Code: 0x2B (CM_PROB_FAILED_POST_START)
+
+Matching Drivers:
+Driver Name: oem99.inf
+Driver Version: 01/01/2026 9.9.9.9
+
+Driver Name: OEM10.inf
+Driver Version: 01/02/2026 1.2.3.4";
+        let result = inventory(devices, None, Ok(BTreeSet::new()), |_| unreachable!());
+        let adapters = result["adapters"].as_array().unwrap();
+        assert_eq!(adapters.len(), 2);
+        let target = &adapters[0];
+        assert_eq!(target["instance_id"], r"PCI\VEN_10DE&DEV_26B1\test");
+        assert_eq!(target["inf_name"], "oem10.inf");
+        assert_eq!(target["problem_code"], 43);
+        assert_eq!(target["driver_version"], "1.2.3.4");
+        let neighbor = &adapters[1];
+        assert_eq!(neighbor["instance_id"], r"PCI\VEN_10DE&DEV_26B1\test0");
+        assert_eq!(neighbor["inf_name"], "oem99.inf");
+        assert_eq!(neighbor["problem_code"], 0);
+    }
+
+    #[test]
     fn matches_the_bound_driver_and_reports_enumeration_status() {
         let devices = "Instance ID: PCI\\VEN_10DE&DEV_1234\\0\nDriver Name: oem27.inf\n\nMatching Drivers:\n\
             Driver Name: oem99.inf\nDriver Version: 12/01/2026 9.9.9.9\n\n\
