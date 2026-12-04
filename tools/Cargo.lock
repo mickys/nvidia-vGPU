@@ -110,6 +110,7 @@ name = "nvos"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "rounds-core",
  "roxmltree",
  "serde",
  "serde_json",

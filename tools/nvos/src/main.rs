@@ -1,19 +1,29 @@
-use std::ffi::OsStr;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: nvos [--help | --version]";
+const USAGE: &str = "Usage: nvos [--help | --version]
+       nvos [--json] [--root <workspace>] release prepare --artifact <key> --card <card>... --description <file>
+       nvos [--json] [--root <workspace>] release preview <preview-id>
+       nvos [--json] [--root <workspace>] release publish <preview-id> --approval <approval-id>
+       nvos [--json] [--root <workspace>] changelog add --card <card> --description <file>
+       nvos [--json] [--root <workspace>] assets list|prune --dry-run";
+
+#[cfg(unix)]
+mod cli;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    match (first.as_deref(), args.next()) {
-        (Some(arg), None) if arg == OsStr::new("--version") => println!("nvos {} (dev)", nvos::VERSION),
-        (Some(arg), None) if arg == OsStr::new("--help") => println!("{USAGE}"),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(64);
-        }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["--version"] {
+        println!("nvos {} (dev)", nvos::VERSION);
+        return ExitCode::SUCCESS;
     }
-
-    ExitCode::SUCCESS
+    if args == ["--help"] {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(unix)]
+    if let Some(code) = cli::run(&args) {
+        return ExitCode::from(code);
+    }
+    eprintln!("{USAGE}");
+    ExitCode::from(64)
 }
