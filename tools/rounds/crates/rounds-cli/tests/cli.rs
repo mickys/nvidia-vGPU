@@ -105,6 +105,129 @@ mod work {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn merge_uses_the_production_gate_cache() {
+        let fixture = Fixture::new("merge-cache");
+        let src = fixture.0.join("src");
+        let driver = src.join("windrivers2");
+        fs::create_dir_all(driver.join("mk")).unwrap();
+        fs::create_dir_all(driver.join("tests")).unwrap();
+        fs::write(driver.join("mk/.gitkeep"), "").unwrap();
+        fs::write(driver.join("tests/.gitkeep"), "").unwrap();
+        fs::write(driver.join("Makefile"), "all:\n").unwrap();
+        fs::write(
+            driver.join("profiles.toml"),
+            r#"schema = 1
+[profile.default]
+description = "Fixture"
+risk = "user-mode"
+switches = {}
+"#,
+        )
+        .unwrap();
+        git(&src, &["add", "windrivers2"]);
+        git(&src, &["commit", "-m", "Gate fixture"]);
+        let remote = fixture.0.join("origin.git");
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-b", "main"]);
+        git(&src, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&src, &["push", "origin", "main"]);
+
+        let installed = fixture.0.join("installed");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        let executable = installed.join("rounds");
+        fs::hard_link(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
+        fs::write(
+            installed.join("MANIFEST.json"),
+            r#"{"schema":"rounds.tool/1","tool_id":"fixture","commit":"2222222222222222222222222222222222222222"}"#,
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/rounds.toml"),
+            "[toolchain]\n[budget]\nbuild_jobs=1\n[attribution]\nbuilder='Builder <builder@example.invalid>'\n",
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/gate.toml"),
+            r#"schema = 1
+[[suite]]
+name = "manifests"
+needs = ["host"]
+builtin = "manifests"
+timeout_s = 90
+results = "exit"
+"#,
+        )
+        .unwrap();
+        let rounds = |role: &str, agent: &str, args: &[&str]| {
+            Command::new(&executable)
+                .args(["--json", "--root", fixture.0.to_str().unwrap()])
+                .args(args)
+                .env("ROUNDS_ROLE", role)
+                .env("ROUNDS_AGENT", agent)
+                .env_remove("ROUNDS_CARD")
+                .output()
+                .unwrap()
+        };
+        let success = |output: Output| {
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let work = success(rounds("worker", "builder", &["work", "start", "459"]));
+        let work_path = Path::new(work["path"].as_str().unwrap());
+        fs::write(work_path.join("file"), "accepted change").unwrap();
+        git(work_path, &["add", "file"]);
+        let submission = success(rounds(
+            "worker",
+            "builder",
+            &[
+                "submit",
+                "--title",
+                "Tools: Test gate cache",
+                "--path",
+                work_path.to_str().unwrap(),
+            ],
+        ));
+        let reference = submission["ref"].as_str().unwrap();
+        let findings = fixture.0.join("findings");
+        fs::write(&findings, "Accepted.").unwrap();
+        success(rounds(
+            "reviewer",
+            "reviewer",
+            &[
+                "review",
+                reference,
+                "--verdict",
+                "accepted",
+                "--findings",
+                findings.to_str().unwrap(),
+            ],
+        ));
+        assert_eq!(
+            rounds("worker", "builder", &["merge", reference]).status.code(),
+            Some(2)
+        );
+        let result = success(rounds("coordinator", "coordinator", &["merge", reference]));
+        let row = &result["merge"]["refs"][0];
+        let gate_job = row["gate_job"].as_str().unwrap();
+        let gate = fs::read(fixture.0.join(format!("tmp/runs/{gate_job}/result.json"))).unwrap();
+        let gate: Value = serde_json::from_slice(&gate).unwrap();
+        assert_eq!(gate["gate"]["cache"]["hit"], true);
+        assert_eq!(gate["gate"]["cache"]["source_job"], submission["gate_job"]);
+        assert_eq!(gate["inputs"]["tree"], row["new_tree"]);
+        assert_eq!(
+            git(&src, &["rev-parse", "HEAD^{tree}"]),
+            gate["inputs"]["tree"].as_str().unwrap()
+        );
+        assert_eq!(git(&remote, &["rev-parse", "main"]), row["commit"].as_str().unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn build_cache_hit_and_refusals() {
         use rounds_core::{build, profile::Profiles};
 

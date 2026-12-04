@@ -649,13 +649,45 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_git(cwd, args, stdin, input, false)
+}
+
+pub(crate) fn git_push(cwd: &Path, remote: &str, commit: &str, stdin: Stdio) -> Result<Vec<u8>> {
+    run_git(
+        cwd,
+        [
+            "-c",
+            &format!("remote.{remote}.mirror=false"),
+            "push",
+            "--no-force",
+            "--no-follow-tags",
+            "--",
+            remote,
+            &format!("{commit}:refs/heads/main"),
+        ],
+        stdin,
+        None,
+        true,
+    )
+}
+
+fn run_git<I, S>(cwd: &Path, args: I, stdin: Stdio, input: Option<Vec<u8>>, push: bool) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let timeout = if push { Duration::from_secs(120) } else { GIT_WAIT };
     let args: Vec<_> = args.into_iter().collect();
-    let step = args
-        .iter()
-        .map(AsRef::as_ref)
-        .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
-        .map_or_else(|| "git".into(), |arg| format!("git {}", arg.to_string_lossy()));
-    let mut child = Command::new("/usr/bin/git")
+    let step = if push {
+        "git push".into()
+    } else {
+        args.iter()
+            .map(AsRef::as_ref)
+            .find(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+            .map_or_else(|| "git".into(), |arg| format!("git {}", arg.to_string_lossy()))
+    };
+    let mut command = Command::new("/usr/bin/git");
+    command
         .current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -663,7 +695,16 @@ where
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_ALLOW_PROTOCOL", if push { "file:https:ssh" } else { "file" });
+    if push {
+        for name in ["HOME", "SSH_AUTH_SOCK"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let mut child = command
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -696,9 +737,9 @@ where
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= GIT_WAIT {
+        if started.elapsed() >= timeout {
             crate::job::stop_child(&mut child, true)?;
-            return Err(Error::external(&step, "git timed out", Some(GIT_WAIT.as_secs())));
+            return Err(Error::external(&step, "git timed out", Some(timeout.as_secs())));
         }
         std::thread::sleep(Duration::from_millis(20));
     };

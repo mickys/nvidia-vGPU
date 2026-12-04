@@ -263,6 +263,21 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
     output(&run(state, caller, args)?, json)
 }
 
+pub(super) fn installed_tool(exe: &Path) -> Result<Tool, Error> {
+    let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
+    let manifest: Identity =
+        serde_json::from_slice(&fs::read(installed.join("MANIFEST.json")).map_err(infra)?).map_err(infra)?;
+    if manifest.schema != "rounds.tool/1" {
+        return Err(infra("invalid installed tool manifest schema"));
+    }
+    Ok(Tool {
+        binary_sha256: sha256_file(exe).map_err(infra)?,
+        rust_toolchain: "none".into(),
+        tool_id: manifest.tool_id,
+        commit: manifest.commit,
+    })
+}
+
 pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<Document, Error> {
     let request = Request::parse(args)?;
     if caller.role == Role::Publisher {
@@ -275,11 +290,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
     #[cfg(test)]
     let exe = tests::EXECUTE_FIXTURE.with_borrow(|fixture| fixture.as_ref().map_or(exe, |fixture| fixture.exe.clone()));
     let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
-    let manifest: Identity =
-        serde_json::from_slice(&fs::read(installed.join("MANIFEST.json")).map_err(infra)?).map_err(infra)?;
-    if manifest.schema != "rounds.tool/1" {
-        return Err(infra("invalid installed tool manifest schema"));
-    }
+    let tool = installed_tool(&exe)?;
     let settings: Config = config(installed, "rounds.toml")?;
     let jobs = settings.budget.build_jobs;
     if !(1..=4).contains(&jobs) {
@@ -345,12 +356,6 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
         needs_rust: suites.iter().any(|suite| suite.needs.iter().any(|need| need == "rust")),
     };
     let driver_digest = verify.driver.as_deref().unwrap_or("none");
-    let tool = Tool {
-        binary_sha256: sha256_file(&exe).map_err(infra)?,
-        rust_toolchain: "none".into(),
-        tool_id: manifest.tool_id,
-        commit: manifest.commit,
-    };
     let mut bytes = [0; 4];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))

@@ -17,3 +17,6 @@ argv = ["gc", "--apply"]
 [git]
 user_name = "mickys"
 user_email_from = "src"
+
+[merge]
+push_remote = "origin"

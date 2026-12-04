@@ -2250,7 +2250,7 @@ fn set_completion(record: &mut JobRecord, result: &mut Document, status: Status,
         }
     );
     result.status = status;
-    result.exit_code = status.exit_code();
+    result.exit_code = result.completion_exit_code(status);
     result.summary = summary.into();
     result.finished_utc = utc_now();
 }

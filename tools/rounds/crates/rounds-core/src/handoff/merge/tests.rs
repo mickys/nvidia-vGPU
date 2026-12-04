@@ -1,0 +1,426 @@
+use super::*;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GATE_JOB: &str = "gate-20261204T000000Z-00000001";
+
+struct Fixture {
+    root: PathBuf,
+    state: State,
+    src: PathBuf,
+    mirror: PathBuf,
+    remote: PathBuf,
+    base: String,
+    caller: Caller,
+    settings: Settings,
+}
+
+fn tool() -> Tool {
+    Tool {
+        tool_id: "fixture".into(),
+        commit: "a".repeat(40),
+        binary_sha256: "b".repeat(64),
+        rust_toolchain: "none".into(),
+    }
+}
+
+fn command(repo: &Path, args: &[&str]) -> String {
+    git_text(repo, args.iter().copied()).unwrap()
+}
+
+fn gate_result(tree: &str, base: &str, card: u32, status: Status) -> Document {
+    let mut doc = Document::decode(include_bytes!("../../../../../tests/fixtures/results/gate.json")).unwrap();
+    doc.job_id = GATE_JOB.into();
+    doc.request = json!({"card":card,"suite":[]});
+    doc.inputs.tree = tree.into();
+    doc.inputs.base_tree = Some(base.into());
+    doc.status = status;
+    doc.exit_code = status.exit_code();
+    doc
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "rounds-merge-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let src = root.join("src");
+        let mirror = root.join("tmp").join(MIRROR);
+        let remote = root.join("remote.git");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&mirror).unwrap();
+        command(&src, &["init", "-b", "main"]);
+        command(&src, &["config", "user.name", "Test Coordinator"]);
+        command(&src, &["config", "user.email", "test@example.test"]);
+        fs::write(src.join("shared"), "original\n").unwrap();
+        fs::write(src.join("dirty"), "tracked\n").unwrap();
+        command(&src, &["add", "shared", "dirty"]);
+        command(&src, &["commit", "-m", "Base"]);
+        let base = command(&src, &["rev-parse", MAIN]);
+        command(&mirror, &["init", "--bare", "-b", "main"]);
+        command(&root, &["init", "--bare", "-b", "main", remote.to_str().unwrap()]);
+        command(&src, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        command(&src, &["push", "origin", MAIN]);
+        command(&mirror, &["fetch", src.to_str().unwrap(), "main:main"]);
+        let state = State::open(&root).unwrap();
+        let caller = Caller {
+            role: Role::Coordinator,
+            agent: "coordinator".into(),
+            card: None,
+        };
+        let settings = Settings {
+            attribution: BTreeMap::from([("builder-model".into(), "Builder <builder@example.test>".into())]),
+            ..Settings::default()
+        };
+        Self {
+            root,
+            state,
+            src,
+            mirror,
+            remote,
+            base,
+            caller,
+            settings,
+        }
+    }
+
+    fn queue(&self, card: u32, path: &str, contents: &str) -> String {
+        let repo = self.root.join(format!("author-{card}"));
+        command(
+            &self.root,
+            &["clone", self.mirror.to_str().unwrap(), repo.to_str().unwrap()],
+        );
+        command(&repo, &["checkout", "--detach", &self.base]);
+        fs::write(repo.join(path), contents).unwrap();
+        command(&repo, &["add", path]);
+        let tree = command(&repo, &["write-tree"]);
+        let commit = commit_tree(
+            &repo,
+            &("Builder".into(), "builder@example.test".into()),
+            &tree,
+            &self.base,
+            &format!("Tools: Update {path} (#{card})\n"),
+        )
+        .unwrap();
+        import(&self.mirror, &repo, &commit).unwrap();
+        let reference = format!("refs/queue/{card}/1");
+        command(&self.mirror, &["update-ref", &reference, &commit]);
+        super::super::save(
+            &self.state,
+            &Entry {
+                schema: "rounds.queue-ref/1".into(),
+                reference: reference.clone(),
+                card,
+                n: 1,
+                commit,
+                tree,
+                base_commit: self.base.clone(),
+                submitter: "builder-model G01".into(),
+                state: Lifecycle::Gated,
+                state_reason: None,
+                gate_job: GATE_JOB.into(),
+                reviews: vec![],
+                native_jobs: vec![],
+                merge_job: None,
+            },
+        )
+        .unwrap();
+        let findings = repo.join("findings");
+        fs::write(&findings, "Accepted.").unwrap();
+        let reviewer = Caller {
+            role: Role::Reviewer,
+            agent: "reviewer".into(),
+            card: None,
+        };
+        super::super::review(&self.state, &reviewer, &reference, Verdict::Accepted, &findings).unwrap();
+        reference
+    }
+
+    fn advance(&self, path: &str, contents: &str) -> String {
+        fs::write(self.src.join(path), contents).unwrap();
+        command(&self.src, &["add", path]);
+        command(&self.src, &["commit", "-m", "Advance main"]);
+        command(&self.src, &["push", "origin", MAIN]);
+        command(&self.mirror, &["fetch", self.src.to_str().unwrap(), "main:main"]);
+        command(&self.src, &["rev-parse", MAIN])
+    }
+
+    fn mains(&self, expected: &str) {
+        for repo in [&self.src, &self.mirror, &self.remote] {
+            assert_eq!(command(repo, &["rev-parse", MAIN]), expected, "{}", repo.display());
+        }
+    }
+
+    fn run(&self, refs: &[String], gate: impl FnMut(&str, &str, u32) -> Result<Document>) -> (Document, u8) {
+        let result = execute(&self.state, &self.caller, refs, &self.settings, tool(), gate).unwrap();
+        let code = result.exit_code;
+        (result, code)
+    }
+
+    fn entry(&self, reference: &str) -> Entry {
+        super::super::lookup(&self.state, reference).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn clean_rebase_carries_review_and_pushes_only_after_exact_gate() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "new-file", "queued\n");
+    let old = f.entry(&reference);
+    let main = f.advance("upstream", "upstream\n");
+    fs::write(f.src.join("dirty"), "local edit\n").unwrap();
+    let mut gates = Vec::new();
+    let (result, code) = f.run(std::slice::from_ref(&reference), |tree, base, card| {
+        f.mains(&main);
+        assert_ne!(tree, old.tree);
+        assert_eq!(base, tree_of(&f.mirror, &main).unwrap());
+        assert_eq!(command(&f.mirror, &["show", &format!("{tree}:upstream")]), "upstream");
+        gates.push(tree.to_owned());
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 0, "{}", result.summary);
+    assert_eq!(gates.len(), 1);
+    let commit = command(&f.src, &["rev-parse", MAIN]);
+    f.mains(&commit);
+    assert_eq!(tree_of(&f.src, &commit).unwrap(), gates[0]);
+    assert_eq!(command(&f.src, &["rev-parse", "HEAD^"]), main);
+    assert_eq!(fs::read_to_string(f.src.join("dirty")).unwrap(), "local edit\n");
+    let entry = f.entry(&reference);
+    assert_eq!(entry.state, Lifecycle::Merged);
+    let review = super::super::reviews(&f.state, &gates[0]).unwrap().pop().unwrap().1;
+    assert_eq!(review.carried_from.as_ref(), old.reviews.last());
+    assert_eq!(review.commit, commit);
+    assert_eq!(result.block["merge"]["refs"][0]["review_id"], review.review_id);
+    assert_eq!(result.block["merge"]["pushed"], true);
+    assert_eq!(
+        command(&f.src, &["show", "-s", "--format=%B", &commit]),
+        format!(
+            "Tools: Update new-file (#459)\n\nQueue: {reference} ({}), tree {} on {}.\nReview: {} accepted by reviewer.\nGate: {GATE_JOB} pass.\nNative: offline only (needs-native).\n\nCo-Authored-By: Builder <builder@example.test>",
+            &old.commit[..12],
+            &gates[0][..12],
+            &main[..12],
+            review.review_id,
+        )
+    );
+}
+
+#[test]
+fn empty_rebased_diff_returns_to_author() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "shared", "already upstream\n");
+    let main = f.advance("shared", "already upstream\n");
+    let (result, code) = f.run(std::slice::from_ref(&reference), |_, _, _| {
+        panic!("changed diff reached gate")
+    });
+    assert_eq!(code, 6, "{}", result.summary);
+    let entry = f.entry(&reference);
+    assert_eq!(entry.state, Lifecycle::Returned);
+    assert_eq!(entry.state_reason.as_deref(), Some("changed diff"));
+    f.mains(&main);
+}
+
+#[test]
+fn conflict_returns_to_author() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "shared", "queue\n");
+    let main = f.advance("shared", "other edit\n");
+    let (result, code) = f.run(std::slice::from_ref(&reference), |_, _, _| {
+        panic!("conflict reached gate")
+    });
+    assert_eq!(code, 6, "{}", result.summary);
+    let entry = f.entry(&reference);
+    assert_eq!(entry.state, Lifecycle::Returned);
+    assert_eq!(entry.state_reason.as_deref(), Some("conflict"));
+    f.mains(&main);
+}
+
+#[test]
+fn gate_failure_keeps_main_and_ref() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue\n");
+    let (result, code) = f.run(std::slice::from_ref(&reference), |tree, base, card| {
+        Ok(gate_result(tree, base, card, Status::Fail))
+    });
+    assert_eq!(code, 1, "{}", result.summary);
+    f.mains(&f.base);
+    let entry = f.entry(&reference);
+    assert_eq!(entry.state, Lifecycle::Gated);
+    assert_eq!(entry.state_reason, Some(format!("merge-gate-failed: {GATE_JOB}")));
+}
+
+#[test]
+fn gate_pass_from_another_tree_is_refused() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue\n");
+    let (result, code) = f.run(&[reference], |_, base, card| {
+        Ok(gate_result(base, base, card, Status::Pass))
+    });
+    assert_eq!(code, 4, "{}", result.summary);
+    f.mains(&f.base);
+}
+
+#[test]
+fn train_bisects_and_publishes_only_verified_prefix() {
+    let f = Fixture::new();
+    let refs = [
+        f.queue(1, "first", "one"),
+        f.queue(2, "second", "two"),
+        f.queue(3, "third", "three"),
+        f.queue(4, "fourth", "four"),
+    ];
+    let mut cards = Vec::new();
+    let (result, code) = f.run(&refs, |tree, base, card| {
+        cards.push(card);
+        let contains_failure = git(&f.mirror, ["cat-file", "-e", &format!("{tree}:second")]).is_ok();
+        Ok(gate_result(
+            tree,
+            base,
+            card,
+            if contains_failure { Status::Fail } else { Status::Pass },
+        ))
+    });
+    assert_eq!(code, 1, "{}", result.summary);
+    assert_eq!(cards, [4, 2, 1]);
+    let commit = command(&f.src, &["rev-parse", MAIN]);
+    f.mains(&commit);
+    assert_eq!(command(&f.src, &["rev-parse", "HEAD^"]), f.base);
+    assert_eq!(f.entry(&refs[0]).state, Lifecycle::Merged);
+    assert_eq!(
+        f.entry(&refs[1]).state_reason,
+        Some(format!("merge-gate-failed: {GATE_JOB}"))
+    );
+    assert_eq!(f.entry(&refs[2]).state_reason, None);
+    assert_eq!(f.entry(&refs[3]).state_reason, None);
+    assert!(result.summary.contains(&refs[1]));
+}
+
+#[test]
+fn role_refusal_has_no_repository_effect() {
+    let mut f = Fixture::new();
+    let reference = f.queue(459, "change", "queue");
+    for role in [Role::Worker, Role::Fixer, Role::Reviewer, Role::Publisher, Role::Owner] {
+        f.caller.role = role;
+        let error = execute(
+            &f.state,
+            &f.caller,
+            std::slice::from_ref(&reference),
+            &f.settings,
+            tool(),
+            |_, _, _| panic!("unauthorized gate"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 2);
+    }
+    f.mains(&f.base);
+}
+
+#[test]
+fn rejected_push_keeps_merge_and_retry_pushes_current_main() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue");
+    let other = f.root.join("other");
+    command(&f.root, &["clone", f.remote.to_str().unwrap(), other.to_str().unwrap()]);
+    let tree = tree_of(&other, &f.base).unwrap();
+    let divergent = commit_tree(
+        &other,
+        &("Other".into(), "other@example.test".into()),
+        &tree,
+        &f.base,
+        "Diverge",
+    )
+    .unwrap();
+    command(&other, &["push", "origin", &format!("{divergent}:{MAIN}")]);
+    command(&f.src, &["config", "remote.origin.mirror", "true"]);
+    let (result, code) = f.run(std::slice::from_ref(&reference), |tree, base, card| {
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 4, "{}", result.summary);
+    assert_eq!(result.infra_events[0].kind, "push-failed");
+    let commit = command(&f.src, &["rev-parse", MAIN]);
+    assert_eq!(command(&f.mirror, &["rev-parse", MAIN]), commit);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), divergent);
+    assert_eq!(f.entry(&reference).state, Lifecycle::Merged);
+    command(&f.remote, &["update-ref", MAIN, &f.base, &divergent]);
+    let (retried, code) = f.run(&[], |_, _, _| panic!("push retry ran a gate"));
+    assert_eq!(code, 0, "{}", retried.summary);
+    assert_eq!(retried.block["merge"]["pushed"], true);
+    f.mains(&commit);
+}
+
+#[test]
+fn nonempty_changed_diff_returns_to_author() {
+    let mut f = Fixture::new();
+    let middle = "context\n".repeat(12);
+    let initial = format!("first\n{middle}last\n");
+    let base = f.advance("shared", &initial);
+    f.base = base;
+    let reference = f.queue(459, "shared", &format!("updated first\n{middle}updated last\n"));
+    let main = f.advance("shared", &format!("updated first\n{middle}last\n"));
+    let (result, code) = f.run(std::slice::from_ref(&reference), |_, _, _| {
+        panic!("changed diff reached gate")
+    });
+    assert_eq!(code, 6, "{}", result.summary);
+    assert_eq!(f.entry(&reference).state_reason.as_deref(), Some("changed diff"));
+    f.mains(&main);
+}
+
+#[test]
+fn recovery_before_and_after_mirror_update() {
+    const MERGE_JOB: &str = "merge-20261204T000000Z-00000001";
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "reviewed change");
+    let mut entry = f.entry(&reference);
+    let journal = Journal {
+        reference: reference.clone(),
+        new_commit: entry.commit.clone(),
+        main_before: f.base.clone(),
+        step: JournalStep::Prepared,
+    };
+
+    let _mirror = f.state.lock("mirror", WAIT).unwrap();
+    let mark_merging = |entry: &mut Entry, journal: &Journal| {
+        f.state.json(journal_path(MERGE_JOB), journal).unwrap();
+        entry.state = Lifecycle::Merging;
+        entry.merge_job = Some(MERGE_JOB.into());
+        super::super::save(&f.state, entry).unwrap();
+    };
+    mark_merging(&mut entry, &journal);
+    recover_locked(&f.state, &f.mirror, Some(&f.settings)).unwrap();
+    f.mains(&f.base);
+    let recovered = f.entry(&reference);
+    assert_eq!(recovered.state, Lifecycle::Gated);
+    assert_eq!(recovered.merge_job, None);
+    assert!(!f.state.path(journal_path(MERGE_JOB)).unwrap().exists());
+
+    // Simulate a crash after a gated candidate reached mirror main.
+    mark_merging(&mut entry, &journal);
+    command(&f.mirror, &["update-ref", MAIN, &entry.commit, &f.base]);
+    recover_locked(&f.state, &f.mirror, Some(&f.settings)).unwrap();
+    recover_locked(&f.state, &f.mirror, Some(&f.settings)).unwrap();
+    f.mains(&entry.commit);
+    assert_eq!(f.entry(&reference).state, Lifecycle::Merged);
+}
+
+#[test]
+fn passing_train_tip_cannot_hide_a_failing_intermediate_tree() {
+    let f = Fixture::new();
+    let refs = [f.queue(1, "first", "one"), f.queue(2, "second", "two")];
+    let (result, code) = f.run(&refs, |tree, base, card| {
+        let status = if card == 1 { Status::Fail } else { Status::Pass };
+        Ok(gate_result(tree, base, card, status))
+    });
+    assert_eq!(code, 1, "{}", result.summary);
+    f.mains(&f.base);
+    assert!(result.summary.contains(&refs[0]));
+    assert_eq!(f.entry(&refs[1]).state_reason, None);
+}

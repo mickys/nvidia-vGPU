@@ -1,4 +1,6 @@
 //! Queue handoffs and tree-bound reviews stored in the workspace.
+pub mod merge;
+
 use crate::result::{Caller, Document, Role, Status, job_id_kind};
 use crate::state::{Event, Op, State, utc_now};
 use crate::work::{Error, git, git_text, git_with_input, parse_card};
@@ -52,13 +54,13 @@ pub enum Verdict {
     Changes,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Reviewer {
     role: Role,
     agent: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Review {
     schema: String,
     pub review_id: String,
@@ -272,6 +274,7 @@ fn unlinked_reviews(state: &State, entry: &Entry) -> io::Result<Vec<Review>> {
 }
 
 pub(crate) fn recover(state: &State) -> Result<()> {
+    merge::recover(state)?;
     for directory in [QUEUE, "state/reviews"] {
         for path in children(state, Path::new(directory))? {
             crate::job::clean_temps(state, &state.path(path)?)?;
@@ -282,7 +285,9 @@ pub(crate) fn recover(state: &State) -> Result<()> {
             // Status reports malformed records independently of recovery.
             continue;
         };
-        if entry.state != Lifecycle::Submitting && unlinked_reviews(state, &entry)?.is_empty() {
+        if !matches!(entry.state, Lifecycle::Submitting | Lifecycle::Merging)
+            && unlinked_reviews(state, &entry)?.is_empty()
+        {
             continue;
         }
 
@@ -312,6 +317,18 @@ pub(crate) fn recover(state: &State) -> Result<()> {
                 entry.state = Lifecycle::Withdrawn;
                 entry.state_reason = Some("interrupted-submit".into());
             }
+            save(state, &entry)?;
+        }
+        if entry.state == Lifecycle::Merging
+            && entry.merge_job.as_ref().is_none_or(|job| {
+                crate::result::job_id_kind(job) != Some("merge")
+                    || state
+                        .path(format!("state/merge/{job}.json"))
+                        .is_ok_and(|path| !path.exists())
+            })
+        {
+            entry.state = Lifecycle::Gated;
+            entry.merge_job = None;
             save(state, &entry)?;
         }
         for review in unlinked_reviews(state, &entry)? {
@@ -453,6 +470,16 @@ pub fn show(state: &State, reference_or_tree: &str) -> Result<Vec<Review>> {
     Ok(reviews(state, &tree)?.into_iter().map(|(_, record)| record).collect())
 }
 
+fn patch_id(repo: &Path, parent: &str, commit: &str) -> Result<Option<String>> {
+    let diff = git(repo, ["diff", "--binary", parent, commit, "--"])?;
+    let output = git_with_input(repo, ["patch-id", "--verbatim"], Stdio::piped(), Some(diff))?;
+    match String::from_utf8_lossy(&output).split_whitespace().next() {
+        Some(id) if oid(id) => Ok(Some(id.into())),
+        None => Ok(None),
+        _ => Err(Error::new(70, "invalid patch ID")),
+    }
+}
+
 pub fn review(state: &State, caller: &Caller, reference: &str, verdict: Verdict, findings: &Path) -> Result<String> {
     if !matches!(caller.role, Role::Reviewer | Role::Owner) {
         return Err(Error::new(2, "role may not record a review"));
@@ -485,14 +512,8 @@ pub fn review(state: &State, caller: &Caller, reference: &str, verdict: Verdict,
     if parent != entry.base_commit {
         return Err(Error::new(70, "queue commit differs from its recorded base"));
     }
-    let diff = git(&mirror, ["diff", "--binary", &parent, &entry.commit, "--"])?;
-    let output = git_with_input(&mirror, ["patch-id", "--verbatim"], Stdio::piped(), Some(diff))?;
-    let patch_id = String::from_utf8_lossy(&output)
-        .split_whitespace()
-        .next()
-        .filter(|value| oid(value))
-        .ok_or_else(|| Error::new(70, "queue commit has no valid patch ID"))?
-        .to_owned();
+    let patch_id = patch_id(&mirror, &parent, &entry.commit)?
+        .ok_or_else(|| Error::new(70, "queue commit has no valid patch ID"))?;
     let n = next(reviews(state, &tree)?.last().map(|(n, _)| *n))?;
     let review_id = format!("{tree}/{n}");
     let review = Review {
