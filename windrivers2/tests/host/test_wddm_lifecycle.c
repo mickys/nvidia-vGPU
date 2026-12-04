@@ -453,7 +453,25 @@ static void check_bootstrap(void)
                   bar_writes == writes && !recv[3] && !adapter->guest_info_complete);
         }
         adapter->preempt_capture.enabled = 1;
+        /* Simulate a private texture backing whose host release was never
+         * confirmed. Remove must free its descriptor and retain the MDL/pages. */
+        PHYSICAL_ADDRESS low = {0}, high = {.QuadPart = MAXLONGLONG};
+        PMDL mdl = MmAllocatePagesForMdl(low, high, low, PAGE_SIZE);
+        CHECK(mdl != NULL);
+        osvgpu_wddm_allocation *backing = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+            sizeof(*backing), OSVGPU_WDDM_ALLOCATION_TAG);
+        CHECK(backing != NULL);
+        backing->backing_mdl = mdl;
+        backing->owns_backing_pages = TRUE;
+        adapter->texture_backing = backing;
+        CHECK(fake_mdl_live() == 1);
+
         CHECK(osvgpu_wddm_remove_device(adapter) == STATUS_SUCCESS);
+        CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 1);
+        CHECK(fake_mdl_live() == 1);
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        CHECK(fake_mdl_live() == 0);
         CHECK(fake_registry_value_writes("RemoveDevicePreemptTelemetryStatus") == 1);
         CHECK(bar_unmaps == (acked ? 1u : 2u));
         CHECK(fake_contiguous_live() == initial + 3 && fake_pool_live() == pool &&

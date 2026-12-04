@@ -43,7 +43,7 @@ typedef struct ctest_case {
 #endif
 
 extern int ctest_report_fd;
-static const char *ctest_root_dir = ".";
+extern const char *ctest_root_dir;
 
 /* Fail the running case with a printf-style reason; does not return. */
 void ctest_fail(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn));
@@ -216,11 +216,15 @@ static int ctest_run_case(const ctest_case *test)
     return 0;
 }
 
-static int ctest_main(const char *suite, const ctest_case *cases, size_t count, int argc,
+static inline int ctest_main(const char *suite, const ctest_case *cases, size_t count, int argc,
                       char **argv)
 {
     int list = 0;
     size_t selected = 0, total = 0, passed = 0;
+    /* A heap-backed stdout buffer can point one past its allocation into
+     * an otherwise unreachable block inherited by a later case's leak check. */
+    CHECK(setvbuf(stdout, NULL, _IONBF, 0) == 0);
+
     /* Compact the selected names into the already parsed part of argv. */
     char **only = argv + 1;
 

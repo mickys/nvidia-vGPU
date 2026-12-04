@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-#include <stdarg.h>
-#include <stdio.h>
-#include <unistd.h>
+#define _POSIX_C_SOURCE 200809L
+#include "ctest.h"
 
 int ctest_report_fd = -1;
+const char *ctest_root_dir = ".";
 
 void ctest_fail(const char *format, ...)
 {

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Run the deadline and descendant cleanup probes without exposing inner results. */
+/* Run the runner probes without exposing inner results. */
 #include <sys/prctl.h>
 
 #include "fakewdk.h"
@@ -60,11 +60,12 @@ static void registry_write_above_passive(void)
     (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &value, sizeof(value));
 }
 
-static void probe(void (*run)(void), int passed, const char *report,
-                  int has_descendant)
+static void probe_suite(const ctest_case *cases, size_t count, int expected_status,
+                        const char *report, int has_descendant)
 {
     int output[2];
-    CHECK(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
+    if (has_descendant)
+        CHECK(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
     CHECK(pipe(output) == 0);
     const pid_t runner = fork();
     CHECK(runner >= 0);
@@ -73,12 +74,13 @@ static void probe(void (*run)(void), int passed, const char *report,
         CHECK(dup2(output[1], STDOUT_FILENO) >= 0);
         CHECK(dup2(output[1], STDERR_FILENO) >= 0);
         close(output[1]);
-        const int result = ctest_run_case(&(const ctest_case){"inner", run, 1});
+        char *args[] = {"inner", NULL};
+        const int result = ctest_main("inner", cases, count, 1, args);
         fflush(NULL);
-        _exit(result == passed ? 0 : 1);
+        _exit(result);
     }
     close(output[1]);
-    char captured[1024];
+    char captured[4096];
     size_t used = 0;
     for (;;) {
         CHECK(used < sizeof(captured) - 1);
@@ -95,7 +97,7 @@ static void probe(void (*run)(void), int passed, const char *report,
 
     int status;
     CHECK(waitpid(runner, &status, 0) == runner);
-    CHECKF(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    CHECKF(WIFEXITED(status) && WEXITSTATUS(status) == expected_status,
            "unexpected inner verdict: %.200s", captured);
     if (has_descendant) {
         CHECK(waitpid(-1, &status, 0) > 0);
@@ -104,6 +106,36 @@ static void probe(void (*run)(void), int passed, const char *report,
     }
     CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
     CHECKF(strstr(captured, report) != NULL, "inner report: %.200s", captured);
+}
+
+static void probe(void (*run)(void), int passed, const char *report,
+                  int has_descendant)
+{
+    probe_suite(&(const ctest_case){"inner", run, 1}, 1, !passed, report, has_descendant);
+}
+
+static void no_leak(void)
+{
+}
+
+static void leak_page(void)
+{
+    /* Keep the allocation observable to the compiler, then drop its address. */
+    void *volatile page = malloc(4096);
+    CHECK(page != NULL);
+    memset(page, 0x5a, 4096);
+    page = NULL;
+}
+
+static void test_leak_after_first_case(void)
+{
+    const ctest_case cases[] = {
+        {"first", no_leak, 1},
+        {"later", leak_page, 1},
+    };
+    probe_suite(cases, sizeof(cases) / sizeof(*cases), 1,
+                "CASE later FAIL LeakSanitizer detected a leak\n"
+                "SUITE inner total=2 passed=1 failed=1\n", 0);
 }
 
 static void test_timeout(void)
@@ -142,6 +174,7 @@ int main(int argc, char **argv)
         {"test_cleanup_after_pass", test_cleanup_after_pass, 8},
         {"test_cleanup_after_failure", test_cleanup_after_failure, 8},
         {"test_registry_irql_before_fault", test_registry_irql_before_fault, 8},
+        {"test_leak_after_first_case", test_leak_after_first_case, 8},
     };
     return ctest_main("test_ctest_runner", cases, sizeof(cases) / sizeof(*cases), argc, argv);
 }
