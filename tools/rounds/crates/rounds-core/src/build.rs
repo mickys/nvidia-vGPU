@@ -575,7 +575,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
 fn build_spec(pending: Pending, admission: Admission, wait: Option<AdmissionWait>) -> io::Result<Document> {
     let mut spec = pending.result(admission);
     spec.infra_events
-        .extend(wait.map(|wait| wait.event("build")).transpose()?);
+        .extend(wait.map(|wait| wait.event("admission")).transpose()?);
     Ok(spec)
 }
 

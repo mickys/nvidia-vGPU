@@ -240,8 +240,6 @@ impl TestManifest {
     }
 }
 
-/// Validate all declarations using the tree's profiles and return planner inputs.
-/// The gate also dry-runs each returned declaration's make target.
 pub(crate) fn profile_error(windrivers: &Path, error: profile::Error) -> Error {
     let operational = error.is_read_failure();
     match error {
@@ -250,6 +248,8 @@ pub(crate) fn profile_error(windrivers: &Path, error: profile::Error) -> Error {
     }
 }
 
+/// Validate all declarations using the tree's profiles and return planner inputs.
+/// The gate also dry-runs each returned declaration's make target.
 pub fn load_plan_inputs(windrivers: &Path) -> Result<Vec<TestManifest>, Error> {
     let profiles = Profiles::load(windrivers).map_err(|error| profile_error(windrivers, error))?;
     let tests = windrivers.join("tests");
