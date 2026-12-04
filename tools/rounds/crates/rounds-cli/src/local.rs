@@ -529,7 +529,9 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             }
         }
         Command::Overview => {
-            let status = job::status(state)?;
+            let mut status = job::status(state)?;
+            status.attention.extend(super::result::expired_posts(state)?);
+            status.attention.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
             if json {
                 json_output(&status)
             } else if status.attention.is_empty() {

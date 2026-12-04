@@ -948,6 +948,16 @@ pub fn stop_job_wine(state: &State, job_id: &str, digest: &str) -> io::Result<Wi
 }
 
 impl Attention {
+    pub fn expired_post(id: String, path: PathBuf, last_error: Option<String>) -> Self {
+        Self {
+            kind: "post".into(),
+            id,
+            path: Some(path),
+            reason: "post-expired",
+            detail: Some(serde_json::json!({ "last_error": last_error })),
+        }
+    }
+
     pub(crate) fn internal(kind: &str, id: String, path: PathBuf, error: &dyn std::fmt::Display) -> Self {
         Self {
             kind: kind.into(),
@@ -1651,7 +1661,7 @@ impl<'a> Job<'a> {
     }
 
     pub fn finish(self, status: Status, summary: &str) -> io::Result<Document> {
-        self.finish_live(status, summary, None::<fn(Option<&Document>) -> io::Result<()>>)
+        self.finish_live(status, summary, |_| {}, None::<fn(Option<&Document>) -> io::Result<()>>)
     }
 
     /// Retire the slots under scheduler. A published result supplies the normal
@@ -1660,15 +1670,17 @@ impl<'a> Job<'a> {
         self,
         status: Status,
         summary: &str,
+        published: impl FnOnce(&Document),
         release: impl FnMut(Option<&Document>) -> io::Result<()>,
     ) -> io::Result<Document> {
-        self.finish_live(status, summary, Some(release))
+        self.finish_live(status, summary, published, Some(release))
     }
 
     fn finish_live(
         mut self,
         status: Status,
         summary: &str,
+        after_publish: impl FnOnce(&Document),
         mut release: Option<impl FnMut(Option<&Document>) -> io::Result<()>>,
     ) -> io::Result<Document> {
         let mut scheduler = None;
@@ -1676,6 +1688,7 @@ impl<'a> Job<'a> {
         let prepared = (|| {
             self.commit_completion(status, summary, &mut scheduler)?;
             let published = publish_finished(self.state, &mut event, &self.paths, &self.result, false)?;
+            after_publish(&published);
             checkpoint("end-5-wait");
             scheduler = Some(end_scheduler(self.state, || Ok(()))?);
             if let Some(release) = &mut release {

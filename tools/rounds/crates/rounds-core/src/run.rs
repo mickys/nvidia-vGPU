@@ -229,6 +229,9 @@ pub trait Backend: Sync {
     type Transport: Read + Write;
 
     fn slots(&self) -> &[&str];
+    fn post_result(&self, _result: &result::Document) -> io::Result<()> {
+        Ok(())
+    }
     fn binding_now(&self) -> Instant {
         Instant::now()
     }
@@ -300,6 +303,10 @@ fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(),
 impl<B: Backend> SlotBackend for Dispatcher<'_, B> {
     fn slots(&self) -> &[&str] {
         self.backend.slots()
+    }
+
+    fn post_run_result(&self, result: &result::Document) -> io::Result<()> {
+        self.backend.post_result(result)
     }
 
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
