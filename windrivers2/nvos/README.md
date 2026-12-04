@@ -63,3 +63,17 @@ windrivers2/tools/check_nvos_placeholders.sh <directory of generated files>
 `make -C windrivers2 test` runs `tests/test_publish_nvos.py`, which publishes a
 throwaway site to a local directory and checks the guard, the dry run, the
 removal rules and the refusals. It uses no network.
+
+## Carried catalogue rows
+
+`rounds nvos catalog generate` uses `catalog-carried-keys.txt` to enumerate
+accepted evidence rows missing from the pinned generator inputs. Each sorted
+line contains the exact API and row name separated by a tab. An unpinned
+missing row is an error. When the generator produces a pinned row, generation
+fails with “no longer carried” so the pin and its carry metadata can be removed
+together.
+
+The accepted evidence supplies the carried description and the five remaining
+fields, in catalogue order (status, scope, layer, label and URL). Its `carry`
+metadata places the row after a generated predecessor, or at the head when
+`after` is null. The `order` number sorts rows sharing that predecessor.

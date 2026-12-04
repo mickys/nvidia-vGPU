@@ -1,0 +1,54 @@
+Direct3D 10	D3D10 CheckCounter capability-query offline profile
+Direct3D 10	D3D10 CheckFormatSupport error-contract offline profile
+Direct3D 10	D3D10 CheckMultisampleQualityLevels capability-query offline profile
+Direct3D 11	D3D11 DDI R16G16_UINT UAV clears (created view)
+Direct3D 11	D3D11 DDI R16_UINT UAV clears (created view)
+Direct3D 11	D3D11 DDI R32G32_FLOAT UAV clears (created view)
+Direct3D 11	D3D11 DDI R32G32_UINT UAV clears (created view)
+Direct3D 11	D3D11 DDI R32_FLOAT UAV clears (created view)
+Direct3D 11	D3D11 DDI R8G8B8A8_UINT UAV clears (created view)
+Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
+Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
+Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
+OpenGL	GL 1.1 ClearAccum internal CPU state
+OpenGL	GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification
+OpenGL	GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification
+OpenGL	GL 1.1 Texture1D internal state and pixel qualification
+OpenGL	GL 1.1 line stipple internal D3D11 pixels
+OpenGL	GL 1.1 line width and stipple internal D3D11 pixels
+OpenGL	GL 1.1 logical texture readback component qualification
+OpenGL	GL 1.1 logical texture-level component metadata qualification
+OpenGL	GL 1.1 point size internal D3D11 pixels
+OpenGL	GL 1.1 selection internal CPU behavior
+OpenGL	GL logic-operation fallback pixel qualification
+OpenGL	OpenGL TexGen planes and generated coordinates offline profile
+OpenGL	OpenGL advisory hint state offline profile
+OpenGL	OpenGL atomic DrawPixels/CopyPixels resource-pixel offline profile
+OpenGL	OpenGL evaluator attribute state offline profile
+OpenGL	OpenGL typed client arrays and interleaved layouts offline profile
+OpenGL	OpenGL typed query conversion offline profile
+OpenGL	OpenGL viewport and attribute group offline profile
+OpenGL	ReadPixels core (native Windows internal context)
+OpenGL	Typed OpenGL texture upload offline profile
+Vulkan	Private Ada QMD completion encoder
+Vulkan	VK_ARM_cooperative_matrix_layouts
+Vulkan	VK_EXT_vertex_address_binding_unrestricted
+Vulkan	VK_KHR_maintenance12
+Vulkan	VK_NV_internal_handle
+Vulkan	Vulkan KHR requirements2/bind2 dispatch offline profile
+Vulkan	Vulkan bounded Y8 byte-copy command encoder
+Vulkan	Vulkan bounded buffer and memory transfer profile
+Vulkan	Vulkan controlled empty-recording and no-work submission profile
+Vulkan	Vulkan controlled fence and binary semaphore synchronization profile
+Vulkan	Vulkan controlled primary command-buffer reset profile
+Vulkan	Vulkan controlled single-pool free-array profile
+Vulkan	Vulkan controlled two-owned-buffer transfer profile
+Vulkan	Vulkan host event lifecycle offline profile
+Vulkan	Vulkan linear R8 image transfer offline profile
+Vulkan	Vulkan queue/device idle completion profile
+Vulkan	Vulkan secondary command-buffer replay offline profile
+Vulkan	Vulkan transfer command callback offline profile
+Vulkan	vkGetCommandBufferInternalHandleNV
+Vulkan	vkGetDeviceInternalHandleNV
+Vulkan	vkGetPhysicalDeviceInternalHandleNV
+Vulkan	vkGetQueueInternalHandleNV
