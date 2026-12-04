@@ -632,11 +632,9 @@ mod tests {
     #[test]
     fn carried_pins_reject_unsorted_and_duplicate_keys() {
         for input in ["Example\tb\nExample\ta\n", "Example\ta\nExample\ta\n"] {
-            assert!(
-                pinned_keys(input)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("unique and sorted")
+            assert_eq!(
+                pinned_keys(input).unwrap_err().to_string(),
+                "Carried keys must be unique and sorted: Example / a"
             );
         }
     }
@@ -646,8 +644,10 @@ mod tests {
         let mut evidence: serde_json::Value = parse(FIXTURE_EVIDENCE).unwrap();
         evidence["rows"][0]["carry"]["after"] = serde_json::Value::Null;
         let pins = pinned_keys(FIXTURE_PINS).unwrap();
-        let (catalog, _) = fixture_generator(evidence.to_string().as_bytes(), &pins).unwrap();
-        assert_eq!(catalog["Example"].rows[0][0], "carry");
+        let (catalog, carried) = fixture_generator(evidence.to_string().as_bytes(), &pins).unwrap();
+        assert_eq!(carried, pins);
+        let names: Vec<_> = catalog["Example"].rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(names, ["carry", "first", "last"]);
     }
 
     #[test]
@@ -658,16 +658,24 @@ mod tests {
         let catalogue: Catalog = parse(&fs::read(root.join(RELATIVE_OUTPUT)).unwrap()).unwrap();
         let mut carried = BTreeSet::new();
         for row in evidence.rows {
-            if let Some(carry) = row.carry {
-                let actual = catalogue[&row.api]
-                    .rows
-                    .iter()
-                    .find(|fields| fields[0] == row.name)
-                    .unwrap();
-                assert_eq!(actual[1], row.description, "{} / {}", row.api, row.name);
-                assert_eq!(actual[2..], carry.fields, "{} / {}", row.api, row.name);
-                assert!(carried.insert((row.api, row.name)));
-            }
+            let Some(carry) = row.carry else { continue };
+            let (api, name) = (&row.api, &row.name);
+            let mut matching = catalogue
+                .get(api)
+                .unwrap_or_else(|| panic!("Missing catalogue API: {api}"))
+                .rows
+                .iter()
+                .filter(|fields| &fields[0] == name);
+            let actual = matching
+                .next()
+                .unwrap_or_else(|| panic!("Missing carried catalogue row: {api} / {name}"));
+            assert!(
+                matching.next().is_none(),
+                "Duplicate carried catalogue row: {api} / {name}"
+            );
+            assert_eq!(actual[1], row.description, "{api} / {name}");
+            assert_eq!(actual[2..], carry.fields, "{api} / {name}");
+            assert!(carried.insert((row.api, row.name)), "Duplicate carry evidence");
         }
         assert_eq!(carried, pins);
     }
@@ -705,9 +713,29 @@ mod tests {
             report.verdict
         };
         let missing = check("differs", 1);
-        assert_eq!(missing["summary"]["matched"], 0);
-        assert_eq!(missing["summary"]["carried"], 1);
-        assert_eq!(missing["summary"]["bundle_only"], 2);
+        assert!(missing["expected_sha256"].is_null());
+        assert_eq!(missing["first_difference"]["offset"], 0);
+        assert_eq!(
+            missing["summary"],
+            serde_json::json!({
+                "matched": 0,
+                "carried": 1,
+                "bundle_only": 2,
+                "tracked_only": 0,
+                "carried_rows": [["Example", "carry"]],
+                "bundle_only_rows": [["Example", "first"], ["Example", "last"]],
+                "tracked_only_rows": [],
+                "nvdec": {
+                    "matched": 0,
+                    "carried": 0,
+                    "bundle_only": 0,
+                    "tracked_only": 0,
+                    "carried_rows": [],
+                    "bundle_only_rows": [],
+                    "tracked_only_rows": []
+                }
+            })
+        );
         assert!(!output.exists());
         let report = evaluate_with(&inputs, false, fixture_generator).unwrap();
         let bytes = report.write.unwrap();
