@@ -736,7 +736,7 @@ fn terminate_step(child: &mut Child) -> io::Result<()> {
     Ok(())
 }
 
-fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
+pub(crate) fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
     let local = Mutex::new(None);
     run_step(command, timeout, IMPORT_STEP.get().unwrap_or(&local), terminate_step)
 }

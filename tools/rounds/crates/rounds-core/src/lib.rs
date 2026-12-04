@@ -22,6 +22,7 @@ use std::path::Path;
 
 pub mod manifests;
 pub mod profile;
+pub mod repro;
 pub mod verdict;
 #[cfg(unix)]
 pub mod versions;

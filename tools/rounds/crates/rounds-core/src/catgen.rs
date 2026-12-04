@@ -211,6 +211,8 @@ fn guid_bytes(guid: &str) -> io::Result<[u8; 16]> {
 mod generate;
 #[cfg(target_os = "linux")]
 pub use generate::generate;
+#[cfg(target_os = "linux")]
+pub(crate) use generate::generate_at;
 
 #[cfg(test)]
 mod tests {

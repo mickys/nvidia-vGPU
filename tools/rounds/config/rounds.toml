@@ -1,0 +1,6 @@
+schema = 1
+
+[[schedule]]
+name = "repro-main-default"
+at_utc = "03:00"
+argv = ["build", "main", "--profile", "default", "--verify-repro"]

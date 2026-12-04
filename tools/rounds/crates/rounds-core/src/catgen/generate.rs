@@ -4,6 +4,10 @@ use std::fs;
 use std::path::Path;
 
 pub fn generate(args: &[OsString], driver_ver: &str, epoch: u64) -> io::Result<()> {
+    generate_at(Path::new("."), args, driver_ver, epoch)
+}
+
+pub(crate) fn generate_at(root: &Path, args: &[OsString], driver_ver: &str, epoch: u64) -> io::Result<()> {
     let options = crate::toolchain::catalog_options(args, driver_ver, epoch)?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid catalogue argument");
     let string = |index: usize| args[index].to_str().ok_or_else(invalid);
@@ -14,12 +18,12 @@ pub fn generate(args: &[OsString], driver_ver: &str, epoch: u64) -> io::Result<(
     }
     let mut members = Vec::new();
     for file in &args[8..] {
-        let path = Path::new(file);
+        let path = root.join(file);
         let filename = path.file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?;
-        if !fs::metadata(path)?.is_file() {
+        if !fs::metadata(&path)?.is_file() {
             return Err(invalid());
         }
-        let bytes = fs::read(path)?;
+        let bytes = fs::read(&path)?;
         let ranges = pe_ranges(&bytes);
         let hash = match ranges {
             Some(parts) => sha1(&parts),
@@ -33,7 +37,7 @@ pub fn generate(args: &[OsString], driver_ver: &str, epoch: u64) -> io::Result<(
     }
     members.sort_by(|a, b| (&a.hash, a.pe, &a.filename).cmp(&(&b.hash, b.pe, &b.filename)));
     fs::write(
-        output,
+        root.join(output),
         encode(
             &guid_bytes(options[1].to_str().ok_or_else(invalid)?)?,
             options[3].to_str().ok_or_else(invalid)?,
