@@ -655,19 +655,35 @@ impl<T: Read + Write> Session<'_, '_, T> {
             WorkVolume::C => r"C:\ProgramData\rounds\work",
         };
         let package = format!(r"{work}\media\{}", self.id);
+        let mut guest_names = std::collections::BTreeSet::new();
+        let package_files = files
+            .iter()
+            .filter_map(|file| Some((file["path"].as_str()?.strip_prefix("package/")?, file)))
+            .map(|(relative, file)| {
+                if relative
+                    .split('/')
+                    .any(|part| part.is_empty() || part.ends_with(['.', ' ']) || part.contains(['\\', ':', '\0']))
+                {
+                    return Err(invalid("invalid artifact package path"));
+                }
+                if !guest_names.insert(relative.to_uppercase()) {
+                    return Err(invalid(format!(
+                        "case-insensitive artifact package collision: {relative}"
+                    )));
+                }
+                Ok((relative, file))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for required in ["osvgpu-wddm.inf", "osvgpu-install-wddm.exe"] {
+            if !guest_names.contains(&required.to_ascii_uppercase()) {
+                return Err(invalid(format!("artifact package is missing {required}")));
+            }
+        }
+
         let mut expected = BTreeMap::new();
         let mut driver_ver = None;
         let mut has_ringlog = false;
-        for file in files {
-            let Some(relative) = file["path"].as_str().and_then(|path| path.strip_prefix("package/")) else {
-                continue;
-            };
-            if relative
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']))
-            {
-                return Err(invalid("invalid artifact package path"));
-            }
+        for (relative, file) in package_files {
             let source = self.state.path(root.join("package").join(relative))?;
             let metadata = fs::symlink_metadata(&source)?;
             if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 * 1024 || file["bytes"] != metadata.len() {
