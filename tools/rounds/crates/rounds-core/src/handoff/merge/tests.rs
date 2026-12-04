@@ -384,6 +384,7 @@ fn recovery_before_and_after_mirror_update() {
         reference: reference.clone(),
         new_commit: entry.commit.clone(),
         main_before: f.base.clone(),
+        gated_tree: Some(entry.tree.clone()),
         step: JournalStep::Prepared,
     };
 
@@ -423,4 +424,108 @@ fn passing_train_tip_cannot_hide_a_failing_intermediate_tree() {
     f.mains(&f.base);
     assert!(result.summary.contains(&refs[0]));
     assert_eq!(f.entry(&refs[1]).state_reason, None);
+}
+
+#[test]
+fn retry_refuses_an_ungated_current_main() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue");
+    command(&f.src, &["config", "remote.origin.pushurl", "missing-bare.git"]);
+    let (result, code) = f.run(&[reference], |tree, base, card| {
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 4, "{}", result.summary);
+    command(&f.src, &["config", "--unset", "remote.origin.pushurl"]);
+    fs::write(f.src.join("ungated"), "no gate").unwrap();
+    command(&f.src, &["add", "ungated"]);
+    command(&f.src, &["commit", "-m", "Ungated change"]);
+    command(&f.mirror, &["fetch", f.src.to_str().unwrap(), "main:main"]);
+
+    let (result, code) = f.run(&[], |_, _, _| panic!("retry gated an unreviewed commit"));
+    assert_eq!(code, 4, "{}", result.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+}
+
+#[test]
+fn push_requires_the_gated_parent_even_if_a_fast_forward_is_possible() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue");
+    let main = f.advance("upstream", "upstream");
+    let (result, code) = f.run(&[reference], |tree, base, card| {
+        command(&f.remote, &["update-ref", MAIN, &f.base, &main]);
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 4, "{}", result.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+    let (result, code) = f.run(&[], |_, _, _| panic!("unchanged retry ran a gate"));
+    assert_eq!(code, 4, "{}", result.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+}
+
+#[test]
+fn main_move_during_gate_rebases_and_gates_again() {
+    let f = Fixture::new();
+    let reference = f.queue(459, "change", "queue");
+    let mut trees = Vec::new();
+    let mut moved: Option<String> = None;
+    let (result, code) = f.run(&[reference], |tree, base, card| {
+        if let Some(main) = &moved {
+            assert_eq!(base, tree_of(&f.mirror, main).unwrap());
+        } else {
+            moved = Some(f.advance("upstream", "new parent"));
+        }
+        trees.push(tree.to_owned());
+        Ok(gate_result(tree, base, card, Status::Pass))
+    });
+    assert_eq!(code, 0, "{}", result.summary);
+    assert_eq!(trees.len(), 2);
+    assert_ne!(trees[0], trees[1]);
+    let published = command(&f.remote, &["rev-parse", MAIN]);
+    assert_eq!(tree_of(&f.remote, &published).unwrap(), trees[1]);
+    assert_eq!(command(&f.remote, &["rev-parse", "main^"]), moved.unwrap());
+}
+
+#[test]
+fn later_infra_does_not_hide_failure_or_discard_passing_prefix() {
+    let f = Fixture::new();
+    let refs = [
+        f.queue(1, "first", "one"),
+        f.queue(2, "second", "two"),
+        f.queue(3, "third", "three"),
+    ];
+    let (result, code) = f.run(&refs, |tree, base, card| match card {
+        1 => Ok(gate_result(tree, base, card, Status::Pass)),
+        2 => Ok(gate_result(tree, base, card, Status::Fail)),
+        _ => Err(Error::new(4, "later gate could not start")),
+    });
+    assert_eq!(code, 1, "{}", result.summary);
+    assert!(result.summary.contains(&refs[1]));
+    assert_eq!(result.infra_events[0].detail["ref"], refs[2]);
+    assert_eq!(result.infra_events[0].detail["exit_code"], 4);
+    assert_eq!(result.block["merge"]["refs"][0]["ref"], refs[0]);
+    assert_eq!(result.block["merge"]["refs"].as_array().unwrap().len(), 1);
+    f.mains(result.block["merge"]["refs"][0]["commit"].as_str().unwrap());
+    assert_eq!(f.entry(&refs[0]).state, Lifecycle::Merged);
+    assert!(f.entry(&refs[1]).state_reason.unwrap().contains(GATE_JOB));
+    assert_eq!(f.entry(&refs[2]).state_reason, None);
+}
+
+#[test]
+fn first_candidate_infra_does_not_publish() {
+    for completed in [false, true] {
+        let f = Fixture::new();
+        let reference = f.queue(459, "change", "queue");
+        let (result, code) = f.run(std::slice::from_ref(&reference), |tree, base, card| {
+            if completed {
+                Ok(gate_result(tree, base, card, Status::Infra))
+            } else {
+                Err(Error::new(4, "gate could not start"))
+            }
+        });
+        assert_eq!(code, 4, "{}", result.summary);
+        assert!(result.summary.contains(&reference));
+        assert_eq!(result.infra_events[0].detail["ref"], reference);
+        assert_eq!(f.entry(&reference).state, Lifecycle::Gated);
+        f.mains(&f.base);
+    }
 }

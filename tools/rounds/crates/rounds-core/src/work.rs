@@ -652,14 +652,14 @@ where
     run_git(cwd, args, stdin, input, false)
 }
 
-pub(crate) fn git_push(cwd: &Path, remote: &str, commit: &str, stdin: Stdio) -> Result<Vec<u8>> {
+pub(crate) fn git_push(cwd: &Path, remote: &str, commit: &str, expected: &str, stdin: Stdio) -> Result<Vec<u8>> {
     run_git(
         cwd,
         [
             "-c",
             &format!("remote.{remote}.mirror=false"),
             "push",
-            "--no-force",
+            &format!("--force-with-lease=refs/heads/main:{expected}"),
             "--no-follow-tags",
             "--",
             remote,

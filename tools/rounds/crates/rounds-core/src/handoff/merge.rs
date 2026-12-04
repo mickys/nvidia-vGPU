@@ -108,6 +108,8 @@ struct Journal {
     reference: String,
     new_commit: String,
     main_before: String,
+    #[serde(default)]
+    gated_tree: Option<String>,
     step: JournalStep,
 }
 
@@ -199,8 +201,23 @@ fn retry_push(state: &State, mirror: &Path, settings: &Settings, report: &mut Re
         return Err(Error::new(2, "src main differs from mirror main"));
     }
     report.main_after = main;
-    report.pushed = push(&src, settings, &report.main_after, &src_lock)?;
-    Ok(())
+    if settings.publication.push_remote.is_empty() {
+        return Ok(());
+    }
+    for record in super::children(state, &state.path("state/merge")?)? {
+        if record.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let journal: Journal = super::read(&state.path(&record)?)?;
+        if journal.step == JournalStep::Done && journal.new_commit == report.main_after {
+            report.pushed = push(&src, settings, &journal, &src_lock)?;
+            return Ok(());
+        }
+    }
+    Err(Error::new(
+        4,
+        "current main has no gated publication; merge reviewed refs again",
+    ))
 }
 
 fn accepted_ref(state: &State, mirror: &Path, reference: &str, settings: &Settings) -> Result<Accepted> {
@@ -359,21 +376,47 @@ fn check_gate(gate: &mut Gate<'_>, candidate: &Candidate, accepted: &Accepted) -
     Ok(doc)
 }
 
-fn gate_prefixes(candidates: &[Candidate], accepted: &[Accepted], gate: &mut Gate<'_>) -> Result<Vec<Document>> {
-    let mut checks = vec![None; candidates.len()];
+fn gate_prefixes(
+    candidates: &[Candidate],
+    accepted: &[Accepted],
+    gate: &mut Gate<'_>,
+    infra_events: &mut Vec<InfraEvent>,
+) -> Vec<Result<Document>> {
+    let mut checks: Vec<_> = (0..candidates.len()).map(|_| None).collect();
+    let mut probe = |i: usize| {
+        let result = check_gate(gate, &candidates[i], &accepted[i]);
+        let detail = match &result {
+            Err(error) => Some(json!({"ref": accepted[i].entry.reference, "reason": error.reason, "exit_code": 4})),
+            Ok(doc) if doc.status == Status::Infra => {
+                Some(json!({"ref": accepted[i].entry.reference, "gate_job": doc.job_id, "exit_code": 4}))
+            }
+            Ok(_) => None,
+        };
+        if let Some(detail) = detail {
+            infra_events.push(InfraEvent {
+                kind: "host-command-failed".into(),
+                at_utc: utc_now(),
+                step: "gate".into(),
+                detail,
+                evidence: None,
+            });
+        }
+        result
+    };
+    let passed = |check: &Result<Document>| check.as_ref().is_ok_and(|doc| doc.status == Status::Pass);
     if candidates.len() > 1 {
         let mut low = 0;
         let mut high = candidates.len() - 1;
-        let doc = check_gate(gate, &candidates[high], &accepted[high])?;
-        let failed = doc.status != Status::Pass;
-        checks[high] = Some(doc);
+        let tip = probe(high);
+        let failed = !passed(&tip);
+        checks[high] = Some(tip);
         if failed {
             while low < high {
                 let mid = low + (high - low) / 2;
-                let doc = check_gate(gate, &candidates[mid], &accepted[mid])?;
-                let passed = doc.status == Status::Pass;
-                checks[mid] = Some(doc);
-                if passed {
+                let check = probe(mid);
+                let pass = passed(&check);
+                checks[mid] = Some(check);
+                if pass {
                     low = mid + 1;
                 } else {
                     high = mid;
@@ -381,21 +424,18 @@ fn gate_prefixes(candidates: &[Candidate], accepted: &[Accepted], gate: &mut Gat
             }
         }
     }
-    // A later patch may mask an earlier failure. Check every prefix that
-    // could be published, even when bisection already found a passing prefix.
+    // A speculative failure (including infra) only narrows the search.
+    // Verify every publishable prefix and stop at the first non-pass in order.
     let mut verified = Vec::new();
     for (i, check) in checks.into_iter().enumerate() {
-        let doc = match check {
-            Some(doc) => doc,
-            None => check_gate(gate, &candidates[i], &accepted[i])?,
-        };
-        let passed = doc.status == Status::Pass;
-        verified.push(doc);
-        if !passed {
+        let check = check.unwrap_or_else(|| probe(i));
+        let pass = passed(&check);
+        verified.push(check);
+        if !pass {
             break;
         }
     }
-    Ok(verified)
+    verified
 }
 
 fn train(
@@ -408,49 +448,67 @@ fn train(
     gate: &mut Gate<'_>,
 ) -> Result<()> {
     fs::create_dir(job.scratch())?;
-    let repo = job.scratch().join("merge");
-    git(
-        job.scratch(),
-        [
-            "clone".as_ref(),
-            "--shared".as_ref(),
-            "--no-checkout".as_ref(),
-            "--".as_ref(),
-            mirror.as_os_str(),
-            repo.as_os_str(),
-        ],
-    )?;
     let identity = git_identity(state)?;
-    let mut parent = report.main_before.clone();
-    let mut candidates = Vec::new();
-    let mut rejected = None;
-    for item in accepted {
-        let (candidate, commit) = match rebase(&repo, &parent, item, &identity) {
-            Ok(candidate) => candidate,
-            Err(error) if error.code == 6 => {
-                rejected = Some((item, error));
-                break;
+    let mut attempt = 1;
+    let (_mirror, repo, candidates, rejected, checks) = loop {
+        let repo = job.scratch().join(format!("merge-{attempt}"));
+        git(
+            job.scratch(),
+            [
+                "clone".as_ref(),
+                "--shared".as_ref(),
+                "--no-checkout".as_ref(),
+                "--".as_ref(),
+                mirror.as_os_str(),
+                repo.as_os_str(),
+            ],
+        )?;
+        let mut parent = report.main_after.clone();
+        let mut candidates = Vec::new();
+        let mut rejected = None;
+        for item in accepted {
+            let (candidate, commit) = match rebase(&repo, &parent, item, &identity) {
+                Ok(candidate) => candidate,
+                Err(error) if error.code == 6 => {
+                    rejected = Some((item, error));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            {
+                let _mirror = state.lock("mirror", WAIT)?;
+                import(mirror, &repo, &commit)?;
             }
-            Err(error) => return Err(error),
-        };
-        {
-            let _mirror = state.lock("mirror", WAIT)?;
-            import(mirror, &repo, &commit)?;
+            parent = commit;
+            candidates.push(candidate);
         }
-        parent = commit;
-        candidates.push(candidate);
-    }
-    if job.check_cancel("merge")? {
-        return Err(Error::new(4, "merge cancelled"));
-    }
-    let checks = gate_prefixes(&candidates, accepted, gate)?;
+        if job.check_cancel("merge")? {
+            return Err(Error::new(4, "merge cancelled"));
+        }
+        let checks = gate_prefixes(&candidates, accepted, gate, &mut job.result_mut().infra_events);
+        let mirror_lock = state.lock("mirror", WAIT)?;
+        let main = git_text(mirror, ["rev-parse", MAIN])?;
+        if main == report.main_after {
+            break (mirror_lock, repo, candidates, rejected, checks);
+        }
+        if attempt == 3 {
+            return Err(Error::new(4, "mirror main kept moving during the gate"));
+        }
+        report.main_after = main;
+        attempt += 1;
+    };
     let job_id = job.result_mut().job_id.clone();
     for ((item, candidate), check) in accepted.iter().zip(&candidates).zip(checks) {
         if job.check_cancel("merge")? {
             return Err(Error::new(4, "merge cancelled"));
         }
-        let _mirror = state.lock("mirror", WAIT)?;
         let mut entry = current_entry(state, mirror, item, &report.main_after)?;
+        let check = check.map_err(|error| {
+            Error::new(
+                4,
+                format!("{} gate infrastructure error: {}", entry.reference, error.reason),
+            )
+        })?;
         if check.status != Status::Pass {
             entry.state_reason = Some(format!("merge-gate-failed: {}", check.job_id));
             super::save(state, &entry)?;
@@ -473,6 +531,7 @@ fn train(
             reference: entry.reference.clone(),
             new_commit: commit.clone(),
             main_before: report.main_after.clone(),
+            gated_tree: Some(check.inputs.tree.clone()),
             step: JournalStep::Prepared,
         };
         state.json(journal_path(&job_id), &journal)?;
@@ -506,7 +565,6 @@ fn train(
         report.pushed = finish_publication(state, mirror, &job_id, journal, entry, settings, &src_lock)?;
     }
     if let Some((item, error)) = rejected {
-        let _mirror = state.lock("mirror", WAIT)?;
         let mut entry = current_entry(state, mirror, item, &report.main_after)?;
         entry.state = Lifecycle::Returned;
         entry.state_reason = Some(error.reason.clone());
@@ -593,13 +651,25 @@ fn journal_path(job: &str) -> String {
     format!("state/merge/{job}.json")
 }
 
-fn push(src: &Path, settings: &Settings, commit: &str, lock: &StateLock) -> Result<bool> {
+fn push(src: &Path, settings: &Settings, journal: &Journal, lock: &StateLock) -> Result<bool> {
     let remote = &settings.publication.push_remote;
     if remote.is_empty() {
         return Ok(false);
     }
-    git_push(src, remote, commit, Stdio::from(lock.inherited_file()?))
-        .map_err(|error| Error::new(4, format!("push failed: {}", error.reason)))?;
+    let commit = &journal.new_commit;
+    if journal.gated_tree.as_deref() != Some(&tree_of(src, commit)?)
+        || git_text(src, ["rev-parse", &format!("{commit}^")])? != journal.main_before
+    {
+        return Err(Error::new(4, "push failed: commit has no matching gated publication"));
+    }
+    git_push(
+        src,
+        remote,
+        commit,
+        &journal.main_before,
+        Stdio::from(lock.inherited_file()?),
+    )
+    .map_err(|error| Error::new(4, format!("push failed: {}", error.reason)))?;
     Ok(true)
 }
 
@@ -637,7 +707,7 @@ fn finish_publication(
     if git_text(&src, ["rev-parse", MAIN])? != journal.new_commit {
         return Err(Error::new(2, "src main differs from the gated commit"));
     }
-    let pushed = push(&src, settings, &journal.new_commit, lock);
+    let pushed = push(&src, settings, &journal, lock);
     entry.state = Lifecycle::Merged;
     entry.state_reason = None;
     entry.merge_job = Some(job.into());
