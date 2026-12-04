@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod fixture_executable;
+
 use std::process::Command;
 
 #[test]
@@ -45,6 +48,7 @@ fn reports_version() {
 
 #[cfg(unix)]
 mod work {
+    use super::fixture_executable;
     use serde_json::Value;
     use std::fs;
     use std::io::Write;
@@ -129,7 +133,7 @@ switches = {}
         let toolchain = "b".repeat(64);
         let installed = fixture.0.join("tmp/installed");
         fs::create_dir_all(installed.join("config")).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_rounds"), installed.join("rounds")).unwrap();
+        fixture_executable::copy(installed.join("rounds"));
         fs::write(
             installed.join("config/rounds.toml"),
             format!("[toolchain]\ndriver = \"{toolchain}\"\n[budget]\nbuild_jobs = 4\n"),
@@ -435,7 +439,7 @@ switches = {}
         fs::write(&commands, "").unwrap();
 
         let executable = test.0.join("rounds");
-        fs::copy(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
+        fixture_executable::copy(&executable);
         fs::create_dir(test.0.join("config")).unwrap();
         let config = test.0.join("config/rounds.toml");
         let run = |check| {

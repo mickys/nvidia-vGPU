@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod fixture_executable;
+
 use rounds_core::sha256_file;
 use serde_json::{Value, json};
 use std::fs;
@@ -36,7 +38,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("rounds-gate-{name}-{}", std::process::id()));
         let installed = root.join("tmp/tool/1111111111111111111111111111111111111111");
         fs::create_dir_all(installed.join("config")).unwrap();
-        fs::copy(env!("CARGO_BIN_EXE_rounds"), installed.join("rounds")).unwrap();
+        fixture_executable::copy(installed.join("rounds"));
         fs::write(
             installed.join("MANIFEST.json"),
             json!({

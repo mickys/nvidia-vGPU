@@ -508,7 +508,7 @@ fn check_refusal(risky: bool) {
         )
         .unwrap();
         let executable = installed.join("rounds-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        crate::tests::copy_executable(&std::env::current_exe().unwrap(), &executable);
         let output = std::process::Command::new(executable)
             .env(CHILD, "1")
             .args(["--exact", &format!("run::tests::{name}")])

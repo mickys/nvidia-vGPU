@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+mod fixture_executable;
+
 use rounds_core::state::State;
 use rounds_core::work::git;
 use serde_json::{Value, json};
@@ -36,7 +38,7 @@ fn check_gate(wrong_digest: Option<&str>) {
     let installed = root.join("tmp/tool/fixture");
     fs::create_dir_all(installed.join("config")).unwrap();
     let binary = installed.join("rounds");
-    fs::copy(env!("CARGO_BIN_EXE_rounds"), &binary).unwrap();
+    fixture_executable::copy(&binary);
     let driver = "c".repeat(64);
     fs::write(
         installed.join("config/rounds.toml"),
