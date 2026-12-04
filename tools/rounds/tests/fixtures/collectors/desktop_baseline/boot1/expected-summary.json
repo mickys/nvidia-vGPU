@@ -1,0 +1,328 @@
+{
+  "slot": "c01",
+  "config": "stock",
+  "package_sha256": null,
+  "first_boot": {
+    "start_to_agent_s": 17.5,
+    "start_to_kernel_boot_s": 4.2,
+    "start_to_logon_s": 20.1,
+    "dwm_exits_by_collection": 0
+  },
+  "boot": {
+    "start_to_agent_s": 17.5,
+    "start_to_kernel_boot_s": 4.2,
+    "start_to_logon_s": 20.1,
+    "start_to_explorer_s": 21.1,
+    "start_to_first_probe_s": 22.6,
+    "start_to_usable_desktop_s": 28.1,
+    "probe_tray_ms_p95": 2.2,
+    "probe_tray_unanswered": 0,
+    "dwm_exits": 0,
+    "dwm_exit_codes": [],
+    "dwm_fault_modules": [],
+    "first_dwm_exit_s": null,
+    "last_dwm_exit_s": null,
+    "dwm_exit_message": null,
+    "dwm_distinct_pids_sampled": 1,
+    "dwm_modules": [
+      "d3d10warp.dll",
+      "d3d11.dll",
+      "osvgpu-shader-compiler.dll",
+      "osvgpu-wddm-umd.dll"
+    ],
+    "processes_with_our_umd": [
+      "CrossDeviceResume",
+      "dwm",
+      "explorer",
+      "msedgewebview2",
+      "PhoneExperienceHost",
+      "SearchHost",
+      "ShellHost",
+      "StartMenuExperienceHost",
+      "TextInputHost"
+    ],
+    "video": [
+      {
+        "width": 800,
+        "name": "Open Source vGPU WDDM Miniport (experimental)",
+        "driver": "2026.11.29.5108",
+        "height": 600,
+        "status": "OK",
+        "error": 0,
+        "refresh": 60,
+        "pnp": "PCI\\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&REV_A1\\4&28AA03CD&0&0012"
+      },
+      {
+        "width": 800,
+        "name": "Microsoft Basic Display Adapter",
+        "driver": "10.0.26100.1",
+        "height": 600,
+        "status": "Error",
+        "error": 22,
+        "refresh": 60,
+        "pnp": "PCI\\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\\3&11583659&0&08"
+      }
+    ],
+    "boot_performance": [
+      {
+        "MainPathBootTime": "14387",
+        "BootTime": "100318",
+        "BootPostBootTime": "85931",
+        "BootExplorerInitTime": "5097",
+        "BootUserProfileProcessingTime": "282"
+      }
+    ],
+    "bugchecks": 0,
+    "sampled_seconds": 164,
+    "cpu_s_by_process": {
+      "explorer": 111.3,
+      "dwm": 54.8,
+      "System": 38.4,
+      "MsMpEng": 13.3,
+      "svchost": 12.3,
+      "wermgr": 11.3,
+      "powershell": 5.9,
+      "TextInputHost": 5.5,
+      "msedgewebview2": 3.4,
+      "OneDrive": 2.0,
+      "PhoneExperienceHost": 2.0,
+      "StartMenuExperienceHost": 1.7
+    },
+    "logon_window": {
+      "from_start_s": [
+        27.1,
+        58.4
+      ],
+      "guest_cpu_percent_mean": 78.5,
+      "guest_cpu_percent_p95": 99.9,
+      "disk_busy_percent_mean": 18.3,
+      "disk_busy_percent_p95": 34,
+      "top_cpu_s": {
+        "explorer": 19.0,
+        "dwm": 10.0,
+        "wermgr": 9.1,
+        "System": 7.6,
+        "svchost": 5.7,
+        "TextInputHost": 5.4
+      }
+    },
+    "settled_window": {
+      "from_start_s": [
+        128.0,
+        188.4
+      ],
+      "guest_cpu_percent_mean": 52.2,
+      "guest_cpu_percent_p95": 65.5,
+      "disk_busy_percent_mean": 1.9,
+      "disk_busy_percent_p95": 6,
+      "top_cpu_s": {
+        "explorer": 43.9,
+        "dwm": 20.4,
+        "System": 13.5,
+        "MsMpEng": 4.5,
+        "svchost": 3.1,
+        "powershell": 1.8
+      }
+    },
+    "vgpu_gpu_percent": {
+      "samples": 2,
+      "mean": 24.5,
+      "max": 37.0
+    },
+    "host_load_first_last": [
+      "1.25",
+      "1.50"
+    ],
+    "host_running_round_domains": "1"
+  },
+  "displays": [
+    "\\\\.\\DISPLAY1|Open Source vGPU WDDM Miniport (experimental)|primary=True"
+  ],
+  "load": {
+    "idle": {
+      "seconds": 30.0,
+      "dwm_pid_begin": [
+        1172
+      ],
+      "dwm_pid_end": [
+        1172
+      ],
+      "frames_begin": "1,2,100000000,1666660",
+      "frames_end": "2,3,100000000,1666660",
+      "presents": {
+        "explorer": {
+          "count": 302,
+          "per_s": 10.1,
+          "frame_ms_p50": 89.9,
+          "frame_ms_p95": 233.4,
+          "frame_ms_max": 330.3
+        },
+        "dwm": {
+          "count": 339,
+          "per_s": 11.3,
+          "frame_ms_p50": 88.6,
+          "frame_ms_p95": 108.1,
+          "frame_ms_max": 142.3
+        }
+      },
+      "cpu_percent_of_guest_mean": 54.1,
+      "dwm_percent_of_one_cpu": 33.4,
+      "explorer_percent_of_one_cpu": 62.2,
+      "top_cpu_s": {
+        "explorer": 18.6,
+        "dwm": 10.0,
+        "System": 7.8,
+        "powershell": 1.7,
+        "MsMpEng": 1.6,
+        "wermgr": 1.2,
+        "svchost": 1.1,
+        "csrss": 0.2
+      },
+      "vgpu_gpu_percent_samples": [
+        9.0,
+        8.0,
+        5.0,
+        18.0,
+        12.0,
+        19.0,
+        16.0
+      ]
+    },
+    "drag": {
+      "seconds": 15.0,
+      "dwm_pid_begin": [
+        1172
+      ],
+      "dwm_pid_end": [
+        1172
+      ],
+      "frames_begin": "3,4,100000000,1666666",
+      "frames_end": "4,5,100000000,1666660",
+      "presents": {
+        "explorer": {
+          "count": 110,
+          "per_s": 7.3,
+          "frame_ms_p50": 127.1,
+          "frame_ms_p95": 353.0,
+          "frame_ms_max": 469.9
+        },
+        "dwm": {
+          "count": 104,
+          "per_s": 6.9,
+          "frame_ms_p50": 140.9,
+          "frame_ms_p95": 164.7,
+          "frame_ms_max": 195.2
+        }
+      },
+      "cpu_percent_of_guest_mean": 52.5,
+      "dwm_percent_of_one_cpu": 41.0,
+      "explorer_percent_of_one_cpu": 52.3,
+      "top_cpu_s": {
+        "explorer": 8.0,
+        "dwm": 6.3,
+        "System": 3.8,
+        "powershell": 2.3,
+        "MsMpEng": 0.7,
+        "svchost": 0.2,
+        "WmiPrvSE": 0.1,
+        "conhost": 0.1
+      },
+      "vgpu_gpu_percent_samples": [
+        9.0,
+        6.0,
+        7.0
+      ],
+      "window_moves": {
+        "event": "drag",
+        "moves": 823,
+        "move_gap_ms_p50": 16.3,
+        "move_gap_ms_max": 147.8,
+        "move_gap_ms_p95": 32.3,
+        "utc": 1795979797514,
+        "seconds": 15.02
+      }
+    },
+    "start": {
+      "seconds": 25.6,
+      "dwm_pid_begin": [
+        1172
+      ],
+      "dwm_pid_end": [
+        1172
+      ],
+      "frames_begin": "5,6,100000000,1666666",
+      "frames_end": "6,7,100000000,1666666",
+      "presents": {
+        "explorer": {
+          "count": 256,
+          "per_s": 10.0,
+          "frame_ms_p50": 81.5,
+          "frame_ms_p95": 258.3,
+          "frame_ms_max": 476.3
+        },
+        "dwm": {
+          "count": 161,
+          "per_s": 6.3,
+          "frame_ms_p50": 123.3,
+          "frame_ms_p95": 369.8,
+          "frame_ms_max": 1065.7
+        },
+        "StartMenuExperienceHost": {
+          "count": 8,
+          "per_s": 0.3,
+          "frame_ms_p50": 3188.8,
+          "frame_ms_p95": 3536.8,
+          "frame_ms_max": 3536.8
+        }
+      },
+      "cpu_percent_of_guest_mean": 60.8,
+      "dwm_percent_of_one_cpu": 45.1,
+      "explorer_percent_of_one_cpu": 65.7,
+      "top_cpu_s": {
+        "explorer": 16.8,
+        "dwm": 11.5,
+        "System": 7.6,
+        "StartMenuExperienceHost": 2.4,
+        "MsMpEng": 1.3,
+        "SearchHost": 1.2,
+        "svchost": 1.2,
+        "powershell": 0.8
+      },
+      "vgpu_gpu_percent_samples": [
+        22.0,
+        18.0,
+        2.0,
+        15.0,
+        10.0,
+        1.0
+      ],
+      "open_latency_ms": {
+        "cycles": 8,
+        "opened": 8,
+        "p50": 129.2,
+        "max": 305.8,
+        "all": [
+          305.8,
+          129.2,
+          34.2,
+          33.1,
+          174.4,
+          64.1,
+          159.3,
+          70.6
+        ]
+      }
+    }
+  },
+  "load_displays": [
+    "\\\\.\\DISPLAY1|Open Source vGPU WDDM Miniport (experimental)|primary=True"
+  ],
+  "dwm_exits_after_load": 0,
+  "dwm_modules_after_load": [
+    "d3d10warp.dll",
+    "d3d11.dll",
+    "osvgpu-shader-compiler.dll",
+    "osvgpu-wddm-umd.dll"
+  ],
+  "bugchecks_after_load": 0
+}

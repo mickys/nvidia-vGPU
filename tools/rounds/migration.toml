@@ -965,7 +965,7 @@ callers = ["doc:windrivers2/notes/desktop-baseline-20261129.md", "import:windriv
 dest_kind = "collector"
 dest_detail = "desktop_baseline"
 owner_card = "PT-35"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/system-sampler.ps1"
@@ -1221,7 +1221,7 @@ callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py", "import:wi
 dest_kind = "collector"
 dest_detail = "desktop paint recovery verdict"
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/replay_compiler_build.py"

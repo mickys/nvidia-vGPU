@@ -1,6 +1,8 @@
 pub mod bc_decode;
 pub mod browser_etw;
 pub mod browser_module_identity;
+pub mod desktop_baseline;
+pub mod desktop_paint_recovery;
 pub mod present_operands;
 mod replay_json;
 pub mod wddm_debug_snapshot;
