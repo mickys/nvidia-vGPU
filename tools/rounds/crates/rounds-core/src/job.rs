@@ -45,8 +45,6 @@ impl State {
     }
 
     pub fn scheduler_with(&self, registry: &Registry) -> io::Result<Scheduler<'_>> {
-        // Queue recovery needs Git and the mirror lock, outside the scheduler lock.
-        crate::handoff::recover(self)?;
         self.recovered_scheduler(registry, false)
     }
 
@@ -56,6 +54,14 @@ impl State {
 
     fn recovered_scheduler(&self, registry: &Registry, local_only: bool) -> io::Result<Scheduler<'_>> {
         let lock = self.lock("scheduler", LOCK_WAIT)?;
+        // The process shares this State. Scheduler serializes the startup pass
+        // across the serve threads and subsequent admission attempts. gc stays
+        // local-only and leaves queue recovery to the next ordinary command.
+        use std::sync::atomic::Ordering::Relaxed;
+        if !local_only && !self.queue_recovered.load(Relaxed) {
+            crate::handoff::recover(self).map_err(|error| io::Error::other(error.reason))?;
+            self.queue_recovered.store(true, Relaxed);
+        }
         let mut scheduler = Scheduler {
             state: self,
             _lock: lock,
@@ -964,6 +970,7 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
         latest.insert((event.kind.clone(), event.id.clone()), event);
     }
     let mut attention = crate::queue::state_attention(state)?;
+    attention.extend(crate::handoff::state_attention(state)?);
     if let Err(error) = crate::admission::Recent::load(state) {
         attention.push(Attention {
             kind: "state".into(),

@@ -620,6 +620,33 @@ fn publishes_directory_once_and_removes_loser() {
 }
 
 #[test]
+fn malformed_queue_ref_is_reported_without_blocking_listing_or_admission() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let relative = "state/queue-refs/458/1.json";
+    let path = state.path(relative).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{").unwrap();
+
+    let scheduler = state.scheduler().unwrap();
+    scheduler.listing(false).unwrap();
+    let spec = spec(&fixture.1);
+    scheduler.enqueue(&Pending::from(&spec)).unwrap();
+    let job = scheduler.create_admitted(spec).unwrap();
+    assert!(job.paths.job.join("job.json").is_file());
+    drop(job);
+    drop(scheduler);
+
+    let attention = status(&state).unwrap().attention;
+    let records: Vec<_> = attention.iter().filter(|item| item.kind == "queue-ref").collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, "refs/queue/458/1");
+    assert_eq!(records[0].path.as_deref(), Some(Path::new(relative)));
+    assert_eq!(records[0].reason, "internal");
+    assert_eq!(fs::read(path).unwrap(), b"{");
+}
+
+#[test]
 fn admission_removes_pending_queue_entry_and_records_only_pending_fields() {
     let fixture = Fixture::new();
     let id = fixture.1.as_str();

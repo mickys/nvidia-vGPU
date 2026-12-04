@@ -83,6 +83,9 @@ fn oid(value: &str) -> bool {
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular record file"));
+    }
     serde_json::from_reader(File::open(path)?).map_err(io::Error::other)
 }
 
@@ -93,21 +96,21 @@ fn children(state: &State, directory: &Path) -> io::Result<Vec<PathBuf>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    entries.map(|entry| state.path(entry?.path())).collect()
+    entries.map(|entry| Ok(entry?.path())).collect()
 }
 
-fn records<T: DeserializeOwned>(state: &State, directory: &Path) -> io::Result<Vec<(u32, T)>> {
-    let mut records = Vec::new();
+fn numbered_paths(state: &State, directory: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
+    let mut paths = Vec::new();
     for path in children(state, directory)? {
         if let Some(n) = path.file_stem().and_then(|s| s.to_str()).and_then(parse_card)
             && n <= 9999
             && path.extension().is_some_and(|ext| ext == "json")
         {
-            records.push((n, read(&path)?));
+            paths.push((n, path));
         }
     }
-    records.sort_by_key(|(n, _)| *n);
-    Ok(records)
+    paths.sort_by_key(|(n, _)| *n);
+    Ok(paths)
 }
 
 fn next(last: Option<u32>) -> Result<u32> {
@@ -118,39 +121,85 @@ fn next(last: Option<u32>) -> Result<u32> {
     Ok(n)
 }
 
-fn entries(state: &State) -> io::Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for path in children(state, Path::new(QUEUE))? {
-        let Some(card) = path.file_name().and_then(|s| s.to_str()).and_then(parse_card) else {
+fn card_paths(state: &State, card: u32) -> io::Result<Vec<(u32, PathBuf)>> {
+    numbered_paths(state, Path::new(&format!("{QUEUE}/{card}")))
+}
+
+fn queue_paths(state: &State) -> io::Result<Vec<(u32, u32, PathBuf)>> {
+    let mut paths = Vec::new();
+    for directory in children(state, Path::new(QUEUE))? {
+        let Some(card) = directory.file_name().and_then(|s| s.to_str()).and_then(parse_card) else {
             continue;
         };
-        for (n, entry) in records::<Entry>(state, &path)? {
-            if entry.card != card
-                || entry.n != n
-                || entry.reference != format!("refs/queue/{card}/{n}")
-                || !oid(&entry.tree)
-                || !oid(&entry.commit)
-                || !oid(&entry.base_commit)
-                || entry.schema != "rounds.queue-ref/1"
-            {
-                return Err(io::Error::other("invalid queue record"));
-            }
-            entries.push(entry);
-        }
+        paths.extend(
+            numbered_paths(state, &directory)?
+                .into_iter()
+                .map(|(n, path)| (card, n, path)),
+        );
     }
-    entries.sort_by_key(|entry| (entry.card, entry.n));
-    Ok(entries)
+    paths.sort_by_key(|(card, n, _)| (*card, *n));
+    Ok(paths)
+}
+
+fn read_entry(state: &State, path: &Path, card: u32, n: u32) -> io::Result<Entry> {
+    let entry: Entry = read(&state.path(path)?)?;
+    if entry.card != card
+        || entry.n != n
+        || entry.reference != format!("refs/queue/{card}/{n}")
+        || !oid(&entry.tree)
+        || !oid(&entry.commit)
+        || !oid(&entry.base_commit)
+        || entry.schema != "rounds.queue-ref/1"
+    {
+        return Err(io::Error::other("invalid queue record"));
+    }
+    Ok(entry)
+}
+
+fn read_review(state: &State, path: &Path, tree: &str, n: u32) -> io::Result<Review> {
+    let review: Review = read(&state.path(path)?)?;
+    if review.tree != tree || review.review_id != format!("{tree}/{n}") || review.schema != "rounds.review/1" {
+        return Err(io::Error::other("invalid review record"));
+    }
+    Ok(review)
 }
 
 fn reviews(state: &State, tree: &str) -> io::Result<Vec<(u32, Review)>> {
-    let directory = state.path(format!("state/reviews/{tree}"))?;
-    let records = records::<Review>(state, &directory)?;
-    for (n, review) in &records {
-        if review.tree != tree || review.review_id != format!("{tree}/{n}") || review.schema != "rounds.review/1" {
-            return Err(io::Error::other("invalid review record"));
+    numbered_paths(state, Path::new(&format!("state/reviews/{tree}")))?
+        .into_iter()
+        .map(|(n, path)| Ok((n, read_review(state, &path, tree, n)?)))
+        .collect()
+}
+
+pub(crate) fn state_attention(state: &State) -> io::Result<Vec<crate::job::Attention>> {
+    use crate::job::Attention;
+    let mut attention = Vec::new();
+    for (card, n, path) in queue_paths(state)? {
+        if let Err(error) = read_entry(state, &path, card, n) {
+            attention.push(Attention::internal(
+                "queue-ref",
+                format!("refs/queue/{card}/{n}"),
+                PathBuf::from(format!("{QUEUE}/{card}/{n}.json")),
+                &error,
+            ));
         }
     }
-    Ok(records)
+    for path in children(state, Path::new("state/reviews"))? {
+        let Some(tree) = path.file_name().and_then(|name| name.to_str()).filter(|name| oid(name)) else {
+            continue;
+        };
+        for (n, record) in numbered_paths(state, &path)? {
+            if let Err(error) = read_review(state, &record, tree, n) {
+                attention.push(Attention::internal(
+                    "review",
+                    format!("{tree}/{n}"),
+                    PathBuf::from(format!("state/reviews/{tree}/{n}.json")),
+                    &error,
+                ));
+            }
+        }
+    }
+    Ok(attention)
 }
 
 fn save(state: &State, entry: &Entry) -> io::Result<()> {
@@ -180,15 +229,44 @@ fn apply_review(entry: &mut Entry, review: &Review) {
     }
 }
 
-fn recover_entries(state: &State) -> Result<Vec<Entry>> {
-    for path in children(state, Path::new(QUEUE))?
-        .into_iter()
-        .chain(children(state, Path::new("state/reviews"))?)
-    {
-        crate::job::clean_temps(state, &path)?;
+fn unlinked_reviews(state: &State, entry: &Entry) -> io::Result<Vec<Review>> {
+    if !matches!(entry.state, Lifecycle::Gated | Lifecycle::Returned) {
+        return Ok(Vec::new());
     }
-    let mut entries = entries(state)?;
-    for entry in &mut entries {
+    Ok(
+        numbered_paths(state, Path::new(&format!("state/reviews/{}", entry.tree)))?
+            .into_iter()
+            .filter_map(|(n, path)| read_review(state, &path, &entry.tree, n).ok())
+            .filter(|review| {
+                review.reference == entry.reference
+                    && review.commit == entry.commit
+                    && !entry.reviews.contains(&review.review_id)
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn recover(state: &State) -> Result<()> {
+    for directory in [QUEUE, "state/reviews"] {
+        for path in children(state, Path::new(directory))? {
+            crate::job::clean_temps(state, &state.path(path)?)?;
+        }
+    }
+    for (card, n, path) in queue_paths(state)? {
+        let Ok(entry) = read_entry(state, &path, card, n) else {
+            // Status reports malformed records independently of recovery.
+            continue;
+        };
+        if entry.state != Lifecycle::Submitting && unlinked_reviews(state, &entry)?.is_empty() {
+            continue;
+        }
+
+        // Scheduler is already held. Re-read under mirror in case the writer
+        // completed publication before releasing its lock.
+        let _mirror = state.lock("mirror", WAIT)?;
+        let Ok(mut entry) = read_entry(state, &path, card, n) else {
+            continue;
+        };
         if entry.state == Lifecycle::Submitting {
             let mirror = state.path(MIRROR)?;
             let published =
@@ -209,27 +287,12 @@ fn recover_entries(state: &State) -> Result<Vec<Entry>> {
                 entry.state = Lifecycle::Withdrawn;
                 entry.state_reason = Some("interrupted-submit".into());
             }
-            save(state, entry)?;
+            save(state, &entry)?;
         }
-        if matches!(entry.state, Lifecycle::Gated | Lifecycle::Returned) {
-            for (_, review) in reviews(state, &entry.tree)? {
-                if review.reference == entry.reference
-                    && review.commit == entry.commit
-                    && !entry.reviews.contains(&review.review_id)
-                {
-                    apply_review(entry, &review);
-                    save(state, entry)?;
-                }
-            }
+        for review in unlinked_reviews(state, &entry)? {
+            apply_review(&mut entry, &review);
+            save(state, &entry)?;
         }
-    }
-    Ok(entries)
-}
-
-pub(crate) fn recover(state: &State) -> io::Result<()> {
-    if state.path(QUEUE)?.try_exists()? {
-        let _mirror = state.lock("mirror", WAIT)?;
-        recover_entries(state).map_err(|e| io::Error::other(e.reason))?;
     }
     Ok(())
 }
@@ -264,10 +327,14 @@ pub struct NativeStatus {
 
 pub fn list(state: &State, card: Option<u32>, all: bool) -> Result<Listing> {
     let mut refs = Vec::new();
-    for record in entries(state)? {
-        if card.is_some_and(|card| card != record.card)
-            || (!all && matches!(record.state, Lifecycle::Merged | Lifecycle::Withdrawn))
-        {
+    for (record_card, n, path) in queue_paths(state)? {
+        if card.is_some_and(|card| card != record_card) {
+            continue;
+        }
+        let Ok(record) = read_entry(state, &path, record_card, n) else {
+            continue;
+        };
+        if !all && matches!(record.state, Lifecycle::Merged | Lifecycle::Withdrawn) {
             continue;
         }
         let latest_review = reviews(state, &record.tree)?.pop().map(|(_, review)| LatestReview {
@@ -321,9 +388,11 @@ fn result_status(state: &State, job: &str, kind: &str) -> Result<Option<Status>>
 }
 
 pub(crate) fn has_submission(state: &State, mirror: &Path, card: u32, tree: &str) -> Result<bool> {
-    for entry in entries(state)? {
-        if entry.card == card
-            && entry.tree == tree
+    for (n, path) in card_paths(state, card)? {
+        let Ok(entry) = read_entry(state, &path, card, n) else {
+            continue;
+        };
+        if entry.tree == tree
             && !matches!(entry.state, Lifecycle::Submitting | Lifecycle::Withdrawn)
             && job_id_kind(&entry.gate_job) == Some("gate")
             && ref_commit(mirror, &entry.reference)?.as_ref() == Some(&entry.commit)
@@ -334,18 +403,27 @@ pub(crate) fn has_submission(state: &State, mirror: &Path, card: u32, tree: &str
     Ok(false)
 }
 
-fn lookup(entries: Vec<Entry>, reference: &str) -> Result<Entry> {
-    entries
-        .into_iter()
-        .find(|entry| entry.reference == reference)
-        .ok_or_else(|| Error::new(2, "unknown queue ref"))
+fn lookup(state: &State, reference: &str) -> Result<Entry> {
+    let unknown = || Error::new(2, "unknown queue ref");
+    let (card, n) = reference
+        .strip_prefix("refs/queue/")
+        .and_then(|suffix| suffix.split_once('/'))
+        .and_then(|(card, n)| Some((parse_card(card)?, parse_card(n)?)))
+        .filter(|(_, n)| *n <= 9999)
+        .ok_or_else(unknown)?;
+    let path = state.path(format!("{QUEUE}/{card}/{n}.json"))?;
+    match read_entry(state, &path, card, n) {
+        Ok(entry) => Ok(entry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(unknown()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub fn show(state: &State, reference_or_tree: &str) -> Result<Vec<Review>> {
     let tree = if oid(reference_or_tree) {
         reference_or_tree.to_owned()
     } else {
-        lookup(entries(state)?, reference_or_tree)?.tree
+        lookup(state, reference_or_tree)?.tree
     };
     Ok(reviews(state, &tree)?.into_iter().map(|(_, record)| record).collect())
 }
@@ -363,7 +441,7 @@ pub fn review(state: &State, caller: &Caller, reference: &str, verdict: Verdict,
     let findings = String::from_utf8(bytes).map_err(|_| Error::new(2, "findings must be UTF-8"))?;
 
     let _mirror = state.lock("mirror", WAIT)?;
-    let mut entry = lookup(recover_entries(state)?, reference)?;
+    let mut entry = lookup(state, reference)?;
     if !matches!(entry.state, Lifecycle::Gated | Lifecycle::Returned) {
         return Err(Error::new(2, "queue ref cannot be reviewed in its current state"));
     }
@@ -520,14 +598,8 @@ pub fn submit(
     crate::job::checkpoint("submit-after-gate");
 
     let lock = state.lock("mirror", WAIT)?;
-    let entries = recover_entries(state)?;
-    let mut n = next(
-        entries
-            .iter()
-            .filter(|entry| entry.card == card)
-            .map(|entry| entry.n)
-            .max(),
-    )?;
+    // A damaged record still reserves its number.
+    let mut n = next(card_paths(state, card)?.last().map(|(n, _)| *n))?;
     let reference = loop {
         let reference = format!("refs/queue/{card}/{n}");
         if ref_commit(&mirror, &reference)?.is_none() {
@@ -556,22 +628,7 @@ pub fn submit(
     let mut event = ref_event(state, "queue-ref", &reference);
     state.ledger()?.record(&mut event, Op::Intent)?;
     crate::job::checkpoint("submit-intent");
-    let destination = format!("{commit}:{reference}");
-    let lease = format!("--force-with-lease={reference}:");
-    // The Git subprocess inherits the mirror lock through its unused stdin.
-    // Recovery waits even if the submitting process dies during the push.
-    git_with_input(
-        &path,
-        [
-            "push".as_ref(),
-            lease.as_ref(),
-            "--".as_ref(),
-            mirror.as_os_str(),
-            destination.as_ref(),
-        ],
-        Stdio::from(lock.inherited_file()?),
-        None,
-    )?;
+    publish_ref(&lock, &path, &mirror, &commit, &reference)?;
     crate::job::checkpoint("submit-ref-written");
     event.bytes = Some(0);
     state.ledger()?.record(&mut event, Op::Created)?;
@@ -587,6 +644,32 @@ pub fn submit(
         base_commit,
         gate_job,
     }))
+}
+
+fn publish_ref(
+    lock: &crate::state::StateLock,
+    path: &Path,
+    mirror: &Path,
+    commit: &str,
+    reference: &str,
+) -> Result<()> {
+    let destination = format!("{commit}:{reference}");
+    let lease = format!("--force-with-lease={reference}:");
+    // The Git subprocess inherits the mirror lock through its unused stdin.
+    // Recovery waits even if the submitting process dies during the push.
+    git_with_input(
+        path,
+        [
+            "push".as_ref(),
+            lease.as_ref(),
+            "--".as_ref(),
+            mirror.as_os_str(),
+            destination.as_ref(),
+        ],
+        Stdio::from(lock.inherited_file()?),
+        None,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -693,8 +776,9 @@ mod tests {
             ("submit-gated", Some(Lifecycle::Gated)),
         ] {
             let root = std::env::temp_dir().join(format!("rounds-queue-{}-{checkpoint}", std::process::id()));
-            let (state, work) = fixture(&root);
+            let (_, work) = fixture(&root);
             killed_at(&root, checkpoint);
+            let state = State::open(&root).unwrap();
             drop(state.scheduler().unwrap());
             let mirror = state.path(MIRROR).unwrap();
             let found = ref_commit(&mirror, REF).unwrap();
@@ -726,12 +810,80 @@ mod tests {
     }
 
     #[test]
+    fn queue_recovery_runs_once_per_scheduler_process() {
+        let root = std::env::temp_dir().join(format!("rounds-queue-once-{}", std::process::id()));
+        fixture(&root);
+        let state = State::open(&root).unwrap();
+        drop(state.scheduler().unwrap());
+        killed_at(&root, "submit-intent");
+
+        let record = state.path(format!("{QUEUE}/458/1.json")).unwrap();
+        drop(state.scheduler().unwrap());
+        assert_eq!(read::<Entry>(&record).unwrap().state, Lifecycle::Submitting);
+        drop(State::open(&root).unwrap().scheduler().unwrap());
+        assert_eq!(read::<Entry>(&record).unwrap().state, Lifecycle::Withdrawn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scheduler_does_not_wait_for_mirror_when_queue_recovery_has_no_work() {
+        let root = std::env::temp_dir().join(format!("rounds-queue-no-mirror-{}", std::process::id()));
+        let (writer, work) = fixture(&root);
+        submit_fixture(&writer, &work);
+        let state = State::open(&root).unwrap();
+        let mirror = writer.lock("mirror", WAIT).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            send.send(
+                state
+                    .scheduler()
+                    .and_then(|scheduler| scheduler.listing(false))
+                    .map(|_| ()),
+            )
+            .unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        drop(mirror);
+        thread.join().unwrap();
+        result.expect("scheduler waited for mirror").unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn submit_skips_an_existing_queue_ref_number() {
+        let root = std::env::temp_dir().join(format!("rounds-queue-skip-ref-{}", std::process::id()));
+        let (state, work) = fixture(&root);
+        let mirror = state.path(MIRROR).unwrap();
+        let original = git_text(&mirror, ["rev-parse", "main"]).unwrap();
+        git(&mirror, ["update-ref", REF, &original]).unwrap();
+        assert_eq!(submit_fixture(&state, &work).reference, "refs/queue/458/2");
+        assert_eq!(ref_commit(&mirror, REF).unwrap(), Some(original));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publish_ref_cannot_overwrite_an_existing_queue_ref() {
+        let root = std::env::temp_dir().join(format!("rounds-queue-lease-{}", std::process::id()));
+        let (state, work) = fixture(&root);
+        let submission = submit_fixture(&state, &work);
+        let mirror = state.path(MIRROR).unwrap();
+        let original = git_text(&mirror, ["rev-parse", "main"]).unwrap();
+        // Simulate a competing writer creating the ref after allocation.
+        git(&mirror, ["update-ref", REF, &original]).unwrap();
+        let lock = state.lock("mirror", WAIT).unwrap();
+        assert!(publish_ref(&lock, &work, &mirror, &submission.commit, REF).is_err());
+        assert_eq!(ref_commit(&mirror, REF).unwrap(), Some(original));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn scheduler_repairs_review_link_after_kill() {
         let root = std::env::temp_dir().join(format!("rounds-review-recovery-{}", std::process::id()));
         let (state, work) = fixture(&root);
         let submission = submit_fixture(&state, &work);
         fs::write(root.join("findings.md"), b"Changes needed.\n").unwrap();
         killed_at(&root, "review-recorded");
+        let state = State::open(&root).unwrap();
         for _ in 0..2 {
             drop(state.scheduler().unwrap());
             let entry: Entry = read(&state.path(format!("{QUEUE}/458/1.json")).unwrap()).unwrap();
