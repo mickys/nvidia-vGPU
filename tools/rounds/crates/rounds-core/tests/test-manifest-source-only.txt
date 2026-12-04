@@ -49,7 +49,6 @@ tests/test_opencl_unload_compiler.c
 tests/test_opencl_unload_compiler_win.c
 tests/test_opencl_vendor_win.c
 tests/test_rgba8_4x_resolve.c
-tests/test_sampler_lod.c
 tests/test_spirv_compute_uav_view.c
 tests/test_vulkan_adapter_identity.cpp
 tests/test_vulkan_compute_storage_bank.c

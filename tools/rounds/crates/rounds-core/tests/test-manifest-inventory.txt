@@ -266,7 +266,6 @@ tests/test_opencl_unload_compiler.c	host; compiled and run by opencl-unload-linu
 tests/test_opencl_unload_compiler_win.c	source-only; built within the phony opencl-unload-windows recipe without a file goal.
 tests/test_opencl_vendor_win.c	source-only; no make goal.
 tests/test_rgba8_4x_resolve.c	source-only; no make goal.
-tests/test_sampler_lod.c	host; compiled and exercised by test_sampler_lod.py.
 tests/test_spirv_compute_uav_view.c	source-only; no make goal.
 tests/test_vulkan_adapter_identity.cpp	source-only; no make goal.
 tests/test_vulkan_compute_storage_bank.c	source-only; no make goal.
