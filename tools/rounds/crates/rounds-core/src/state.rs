@@ -157,10 +157,22 @@ impl State {
     }
 
     pub fn lock(&self, name: &str, wait: Duration) -> io::Result<StateLock> {
+        self.lock_while(name, wait, || Ok(Duration::MAX))
+    }
+
+    pub(crate) fn lock_while(
+        &self,
+        name: &str,
+        wait: Duration,
+        mut remaining: impl FnMut() -> io::Result<Duration>,
+    ) -> io::Result<StateLock> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(invalid("invalid lock name"));
         }
-        self.lock_path(&self.path(format!("state/locks/{name}.lock"))?, wait)
+        let path = self.path(format!("state/locks/{name}.lock"))?;
+        fs::create_dir_all(parent(&path)?)?;
+        let file = open_state(&path)?;
+        Self::lock_file(file, &path, wait, &mut remaining)
     }
 
     /// One nonblocking attempt at the lock shared by import, recovery and GC.
@@ -177,7 +189,7 @@ impl State {
         let path = self.path(path)?;
         fs::create_dir_all(parent(&path)?)?;
         let file = open_state(&path)?;
-        Self::lock_file(file, &path, wait)
+        Self::lock_file(file, &path, wait, || Ok(Duration::MAX))
     }
 
     pub(crate) fn lock_existing_path(&self, path: &Path) -> io::Result<StateLock> {
@@ -187,7 +199,7 @@ impl State {
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
-        Self::lock_file(file, &path, Duration::ZERO)
+        Self::lock_file(file, &path, Duration::ZERO, || Ok(Duration::MAX))
     }
 
     /// Reject waits from a caller already holding a lock that could invert the order.
@@ -208,9 +220,19 @@ impl State {
         Ok(())
     }
 
-    fn lock_file(file: File, path: &Path, wait: Duration) -> io::Result<StateLock> {
+    fn lock_file(
+        file: File,
+        path: &Path,
+        wait: Duration,
+        mut remaining: impl FnMut() -> io::Result<Duration>,
+    ) -> io::Result<StateLock> {
         let started = Instant::now();
+        let timeout = || io::Error::new(io::ErrorKind::TimedOut, format!("lock {}", path.display()));
         loop {
+            let budget = remaining()?;
+            if budget.is_zero() {
+                return Err(timeout());
+            }
             match file.try_lock() {
                 Ok(()) => {
                     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -232,14 +254,12 @@ impl State {
                     }
                     return Ok(StateLock(file, owner));
                 }
-                Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("lock {}", path.display()),
-                    ));
+                    let delay = wait.saturating_sub(started.elapsed()).min(budget);
+                    if delay.is_zero() {
+                        return Err(timeout());
+                    }
+                    std::thread::sleep(delay.min(Duration::from_millis(20)));
                 }
                 Err(TryLockError::Error(error)) => return Err(error),
             }

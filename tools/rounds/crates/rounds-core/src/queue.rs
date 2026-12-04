@@ -906,6 +906,7 @@ pub fn run_local_until(
                 state,
                 || Measurement::sample_cpu(state),
                 |cpu| read_measurement(state, &cpu),
+                shutdown,
             )
         },
         || wait_until_retry(RETRY, shutdown),
@@ -1243,9 +1244,10 @@ pub fn submit_scheduled_build(
 pub fn schedule(
     state: &State,
     backend: &impl SlotBackend,
+    shutdown: &dyn Fn() -> bool,
     mut poll: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
-    dispatch(
+    let result = dispatch(
         state,
         backend,
         || {
@@ -1253,10 +1255,15 @@ pub fn schedule(
                 state,
                 || Measurement::sample_cpu(state),
                 |cpu| read_measurement(state, &cpu),
+                shutdown,
             )
         },
         &mut poll,
-    )
+    );
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown() => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -1275,14 +1282,19 @@ pub(crate) fn read_measurement(state: &State, sample: &CpuSample) -> io::Result<
         .transpose()
 }
 
-fn measure_admission<T>(
-    state: &State,
+fn measure_admission<'a, T>(
+    state: &'a State,
     sample: impl Fn() -> io::Result<T>,
     measure: impl Fn(T) -> io::Result<Option<Measurement>>,
-) -> io::Result<(Scheduler<'_>, Option<Measurement>)> {
+    shutdown: &dyn Fn() -> bool,
+) -> io::Result<(Scheduler<'a>, Option<Measurement>)> {
     for attempt in 0..3 {
+        check_shutdown(shutdown)?;
         let sample = sample()?;
-        let scheduler = state.scheduler()?;
+        let scheduler = state.scheduler_while(|| {
+            check_shutdown(shutdown)?;
+            Ok(Duration::MAX)
+        })?;
         let measured = measure(sample)?;
         if measured.is_some() || attempt == 2 {
             return Ok((scheduler, measured));
@@ -1299,7 +1311,12 @@ pub(crate) fn schedule_with_sample<T>(
     measure: impl Fn(T) -> io::Result<Option<Measurement>>,
     poll: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
-    dispatch(state, backend, || measure_admission(state, &sample, &measure), poll)
+    dispatch(
+        state,
+        backend,
+        || measure_admission(state, &sample, &measure, &|| false),
+        poll,
+    )
 }
 
 fn dispatch<'a>(
@@ -1732,6 +1749,28 @@ mod xid_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn shutdown_interrupts_contended_scheduler_admission() {
+        let root = std::env::temp_dir().join(format!("rounds-scheduler-shutdown-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let _held = state.lock("scheduler", Duration::ZERO).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let outcome = measure_admission(
+            &state,
+            || Ok(()),
+            |()| panic!("measurement ran despite shutdown"),
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 3
+            },
+        );
+        assert_eq!(outcome.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        drop(_held);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn shutdown_interrupts_local_admission_wait() {

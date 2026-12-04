@@ -384,7 +384,7 @@ fn admit_compare_side(state: &State, job: &mut Job<'_>, jobs: u32, step: &str) -
         job,
         jobs,
         step,
-        (|| Measurement::sample_cpu(state), Measurement::read),
+        (|budget| Measurement::sample_cpu_for(state, budget), Measurement::read),
         || start.elapsed(),
         std::thread::sleep,
     )

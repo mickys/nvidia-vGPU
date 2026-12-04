@@ -427,6 +427,7 @@ pub(super) fn run_until(
             scheduler.measure_admission(bounds, &sample, waited_ms)
         },
         |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
+        shutdown,
     )?;
     let run = format!("runs/{job_id}");
     let verification_request = job.scratch().join("toolchain-verify.json");
@@ -554,6 +555,10 @@ pub(super) fn run_until(
             .map_err(|err| error(70, err.to_string()))?;
         return Ok(doc);
     }
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_SUITES.take() {
+        hook();
+    }
     let (rows, infra_failure) = execute_suites(suites, |suite| {
         let start = Instant::now();
         if suite.name == "default-unchanged" {
@@ -633,16 +638,17 @@ pub(super) fn run_until(
             let refusal = admit_suite(
                 &work.suite,
                 &mut events,
-                || {
+                |deadline| {
                     #[cfg(test)]
-                    if let Some(decision) = tests::EXECUTE_FIXTURE.with_borrow_mut(|fixture| {
-                        fixture
-                            .as_mut()
-                            .map(|fixture| fixture.decisions.next().expect("bounded decisions"))
-                    }) {
+                    if let Some(decision) = tests::EXECUTE_FIXTURE
+                        .with_borrow_mut(|fixture| fixture.as_mut().and_then(|fixture| fixture.decisions.next()))
+                    {
                         return Ok(decision);
                     }
-                    job.check_admission(&work.suite.name, bounds)
+                    job.check_admission_until(&work.suite.name, bounds, || {
+                        rounds_core::queue::check_shutdown(shutdown)?;
+                        Ok(deadline.saturating_duration_since(Instant::now()))
+                    })
                 },
                 |delay| {
                     #[cfg(test)]
@@ -677,7 +683,12 @@ pub(super) fn run_until(
                             let refusal = admit_suite(
                                 &trial.suite,
                                 &mut events,
-                                || job.check_admission(&step_name, bounds),
+                                |deadline| {
+                                    job.check_admission_until(&step_name, bounds, || {
+                                        rounds_core::queue::check_shutdown(shutdown)?;
+                                        Ok(deadline.saturating_duration_since(Instant::now()))
+                                    })
+                                },
                                 std::thread::sleep,
                             )?;
                             job.result_mut().infra_events.extend(events);
@@ -958,13 +969,20 @@ fn suite_status(outcome: Option<StepOutcome>, valid_results: bool) -> &'static s
 fn admit_suite(
     suite: &suite::Suite,
     events: &mut Vec<InfraEvent>,
-    mut measure: impl FnMut() -> io::Result<Decision>,
+    mut measure: impl FnMut(Instant) -> io::Result<Decision>,
     mut wait: impl FnMut(Duration),
 ) -> Result<Option<&'static str>, Error> {
     let mut waits: Option<AdmissionWait> = None;
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
     let refusal = loop {
-        match measure().map_err(infra)? {
+        let decision = match measure(deadline) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+                events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
+                break Some("Timeout: step admission deadline exceeded");
+            }
+            outcome => outcome.map_err(infra)?,
+        };
+        match decision {
             Decision::Admitted(_) => break None,
             Decision::Cancelled => break Some("Cancelled"),
             Decision::DiskLimit { bytes, free_bytes } => {
@@ -1006,12 +1024,18 @@ fn admit_gate<'a, S>(
     mut sample: impl FnMut() -> io::Result<S>,
     mut measure: impl FnMut(&rounds_core::job::Scheduler<'_>, S, u64) -> io::Result<(Option<&'static str>, Admission)>,
     mut wait: impl FnMut(Duration) -> io::Result<()>,
+    shutdown: &dyn Fn() -> bool,
 ) -> Result<rounds_core::job::Job<'a>, Error> {
     let started = Instant::now();
     let mut waits: Option<AdmissionWait> = None;
     loop {
         let cpu = sample().map_err(infra)?;
-        let scheduler = state.scheduler().map_err(infra)?;
+        let scheduler = state
+            .scheduler_while(|| {
+                rounds_core::queue::check_shutdown(shutdown)?;
+                Ok(Duration::MAX)
+            })
+            .map_err(infra)?;
         let (reason, admission) = measure(&scheduler, cpu, elapsed_ms(started)).map_err(infra)?;
         let Some(reason) = reason else {
             let mut spec = document(admission);
@@ -1107,6 +1131,48 @@ mod tests {
     }
 
     #[test]
+    fn in_process_gate_shutdown_interrupts_scheduler_wait() {
+        let root = std::env::temp_dir().join(format!("rounds-gate-scheduler-shutdown-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let held = state.lock("scheduler", Duration::ZERO).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let outcome = admit_gate(
+            &state,
+            |_| panic!("shutdown gate created a document"),
+            || Ok(()),
+            |_, (), _| panic!("shutdown gate reached admission measurement"),
+            |_| panic!("shutdown gate retried admission"),
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 2
+            },
+        );
+        assert_eq!(outcome.err().unwrap().reason, "daemon shutdown");
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn expired_suite_admission_records_timeout() {
+        let mut suite = suite::Suite::builtin("manifests");
+        suite.timeout_s = 0;
+        let mut events = Vec::new();
+        let refusal = admit_suite(
+            &suite,
+            &mut events,
+            |_| Err(io::Error::new(io::ErrorKind::TimedOut, "lock scheduler")),
+            |_| panic!("expired admission should not retry"),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.reason));
+        assert_eq!(refusal, Some("Timeout: step admission deadline exceeded"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "timeout");
+        assert_eq!(events[0].step, suite.name);
+    }
+
+    #[test]
     fn in_process_gate_waits_twice_without_a_queue_file() {
         let root = std::env::temp_dir().join(format!("rounds-gate-admission-{}", std::process::id()));
         fs::create_dir_all(root.join("src/.git")).unwrap();
@@ -1146,6 +1212,7 @@ mod tests {
                 assert!(sleeps <= 2, "gate did not admit after the two refusals");
                 Ok(())
             },
+            &|| false,
         );
         let job = job.unwrap_or_else(|error| panic!("{}", error.reason));
         assert_eq!(sleeps, 2);
@@ -1189,17 +1256,23 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    #[test]
-    fn production_gate_retains_refused_suites_and_admission_events() {
-        let root = std::env::temp_dir().join(format!("rounds-gate-refusal-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
+    thread_local! {
+        pub(super) static BEFORE_SUITES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let _cleanup = Cleanup(root.clone());
+    }
+
+    fn gate_fixture(name: &str, timeout: u64) -> (Cleanup, State, PathBuf) {
+        let root = std::env::temp_dir().join(format!("rounds-gate-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cleanup = Cleanup(root.clone());
         let installed = root.join("installed");
         fs::create_dir_all(installed.join("config")).unwrap();
         let exe = installed.join("rounds");
@@ -1217,20 +1290,22 @@ mod tests {
         .unwrap();
         fs::write(
             installed.join("config/gate.toml"),
-            r#"schema = 1
+            format!(
+                r#"schema = 1
 [[suite]]
 name = "manifests"
 needs = ["host"]
 builtin = "manifests"
-timeout_s = 1
+timeout_s = {timeout}
 results = "exit"
 [[suite]]
 name = "script-ban"
 needs = ["host"]
 builtin = "script-ban"
-timeout_s = 90
+timeout_s = {timeout}
 results = "exit"
-"#,
+"#
+            ),
         )
         .unwrap();
 
@@ -1268,6 +1343,71 @@ results = "exit"
         ]);
 
         let state = State::open(&root).unwrap();
+        (cleanup, state, exe)
+    }
+
+    #[test]
+    fn production_gate_shutdown_interrupts_suite_admission() {
+        let (_cleanup, state, exe) = gate_fixture("scheduler-shutdown", 1);
+        fs::write(state.tmp().join("test-admission-cpu"), "5").unwrap();
+        EXE_OVERRIDE.replace(Some(exe));
+        EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
+            decisions: vec![].into_iter(),
+            wait_for_deadline: false,
+        }));
+
+        let polls = std::cell::Cell::new(0);
+        let (start, go) = std::sync::mpsc::channel();
+        let (ready, held) = std::sync::mpsc::channel();
+        let (release, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                go.recv_timeout(Duration::from_secs(5)).unwrap();
+                let _lock = state.lock("scheduler", Duration::ZERO).unwrap();
+                ready.send(()).unwrap();
+                // Hold beyond the suite deadline and let a timed-out Gate finish.
+                let _ = done.recv_timeout(Duration::from_secs(2));
+            });
+            // Acquire the lock before the suite starts.
+            BEFORE_SUITES.replace(Some(Box::new(move || {
+                start.send(()).unwrap();
+                held.recv().unwrap();
+            })));
+            let result = run_until(state, &sample_document().caller, &["main".into()], &|| {
+                // Before the lock is held, the hook is still installed.
+                if BEFORE_SUITES.with_borrow(Option::is_some) {
+                    return false;
+                }
+                let count = polls.get() + 1;
+                polls.set(count);
+                // The first three polls bracket sampling and precede the first
+                // lock attempt. Raise shutdown on the first retry.
+                count >= 4
+            });
+            let _ = release.send(());
+            let failure = match result {
+                Err(failure) => failure,
+                Ok(doc) => panic!("shutdown published {:?} with events {:?}", doc.status, doc.infra_events),
+            };
+            assert_eq!(failure.reason, "daemon shutdown");
+            for path in ["state/gate", "state/queue"] {
+                assert!(state.path(path).unwrap().read_dir().map_or_else(
+                    |error| error.kind() == io::ErrorKind::NotFound,
+                    |mut entries| entries.next().is_none()
+                ));
+            }
+            for entry in state.path("runs").unwrap().read_dir().unwrap() {
+                assert!(!entry.unwrap().path().join("result.json").exists());
+            }
+        });
+        EXECUTE_FIXTURE.take();
+        EXE_OVERRIDE.take();
+    }
+
+    #[test]
+    fn production_gate_retains_refused_suites_and_admission_events() {
+        let (_cleanup, state, exe) = gate_fixture("refusal", 1);
         for (refusal, expected_event) in [
             (
                 Some(Decision::DiskLimit {
@@ -1345,7 +1485,7 @@ results = "exit"
                 let refusal = admit_suite(
                     suite,
                     &mut events,
-                    || {
+                    |_| {
                         Ok(Decision::DiskLimit {
                             bytes: 42,
                             free_bytes: 0,
@@ -1393,7 +1533,7 @@ results = "exit"
             let refusal = admit_suite(
                 &suite,
                 &mut events,
-                || Ok(decision.take().expect("single admission decision")),
+                |_| Ok(decision.take().expect("single admission decision")),
                 |_| panic!("a refused trial must not wait"),
             )
             .unwrap();
@@ -1430,7 +1570,7 @@ results = "exit"
             admit_suite(
                 &suite,
                 &mut events,
-                || Ok(decisions.next().expect("bounded decisions")),
+                |_| Ok(decisions.next().expect("bounded decisions")),
                 |delay| assert_eq!(delay, Duration::from_secs(30)),
             )
             .unwrap_or_else(|error| panic!("{}", error.reason))

@@ -561,7 +561,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
             job,
             config.jobs,
             "build-verify",
-            (|| Measurement::sample_cpu(state), Measurement::read),
+            (|budget| Measurement::sample_cpu_for(state, budget), Measurement::read),
             || started.elapsed(),
             std::thread::sleep,
         )
@@ -802,8 +802,8 @@ fn admit_build_side(
     job: &mut Job<'_>,
     jobs: u32,
     step: &str,
-    (mut sample_cpu, mut read_measurement): (
-        impl FnMut() -> io::Result<CpuSample>,
+    sampling: (
+        impl FnMut(Duration) -> io::Result<CpuSample>,
         impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
     ),
     job_elapsed: impl Fn() -> Duration,
@@ -815,25 +815,24 @@ fn admit_build_side(
     let wait_started = job_elapsed();
     let remaining = || BUILD_TIMEOUT.saturating_sub(job_elapsed());
     let mut wait = None;
-    let mut timed_out = false;
-    let mut check_deadline = || {
-        if remaining().is_zero() {
-            timed_out = true;
-            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout.clone()));
-        }
-        Ok(())
-    };
+    let mut sampling = sampling;
     let outcome = (|| {
         loop {
-            check_deadline()?;
+            if remaining().is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, timeout.clone()));
+            }
             if job.check_cancel(step)? {
                 return Err(io::Error::other("build cancelled"));
             }
-            match admission::check_with(state, &id, step, bounds, Some(&id), &mut sample_cpu, |path, cpu| {
-                let measured = read_measurement(path, cpu)?;
-                check_deadline()?;
-                Ok(measured)
-            })? {
+            match admission::check_with(
+                state,
+                &id,
+                step,
+                bounds,
+                Some(&id),
+                || Ok(remaining()),
+                (&mut sampling.0, &mut sampling.1),
+            )? {
                 Decision::Admitted(mut admission) => {
                     admission.waited_ms = job_elapsed()
                         .saturating_sub(wait_started)
@@ -863,7 +862,11 @@ fn admit_build_side(
         }
     })();
     let events = &mut job.result_mut().infra_events;
-    if timed_out {
+    if outcome
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        && remaining().is_zero()
+    {
         events.push(InfraEvent {
             kind: "timeout".into(),
             at_utc: crate::state::utc_now(),
@@ -871,6 +874,7 @@ fn admit_build_side(
             detail: json!(timeout),
             evidence: None,
         });
+        return Err(io::Error::new(io::ErrorKind::TimedOut, timeout));
     }
     outcome
 }
@@ -1817,7 +1821,7 @@ mod tests {
             bounds.cpus,
             "build-verify",
             (
-                || Ok(CpuSample::fixture(5.0)),
+                |_| Ok(CpuSample::fixture(5.0)),
                 |_: &Path, _: &CpuSample| Ok(measurement(if attempts.get() == 0 { 4 } else { 6 })),
             ),
             || Duration::from_secs(600 + 30 * attempts.get()),
@@ -1866,7 +1870,7 @@ mod tests {
             bounds.cpus,
             "build-verify",
             (
-                || Ok(CpuSample::fixture(5.0)),
+                |_| Ok(CpuSample::fixture(5.0)),
                 |_: &Path, _: &CpuSample| Ok(measurement(4)),
             ),
             || clock.get(),
@@ -1904,8 +1908,9 @@ mod tests {
             bounds.cpus,
             "build-verify",
             (
-                || {
-                    clock.set(BUILD_TIMEOUT);
+                |budget| {
+                    assert_eq!(budget, Duration::from_millis(1));
+                    clock.set(clock.get() + budget);
                     Ok(CpuSample::fresh_for_test())
                 },
                 |_, _| Ok(measurement(6)),
@@ -1917,6 +1922,63 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(fs::read(recent).unwrap(), before);
         assert_eq!(job.result_mut().infra_events[0].kind, "timeout");
+    }
+
+    #[test]
+    fn verify_admission_times_out_waiting_for_scheduler() {
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let bounds = Bounds { cpus: 4, mem_gib: 8 };
+        let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
+        let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
+        let recent = state.path(admission::RECENT_PATH).unwrap();
+        let before = fs::read(&recent).unwrap();
+        let sampled = std::cell::Cell::new(false);
+        let reads = std::cell::Cell::new(0);
+
+        std::thread::scope(|scope| {
+            let (ready, held) = std::sync::mpsc::channel();
+            let (release, done) = std::sync::mpsc::channel();
+            let state = &state;
+            scope.spawn(move || {
+                let _lock = state.lock("scheduler", Duration::ZERO).unwrap();
+                ready.send(()).unwrap();
+                let _ = done.recv_timeout(Duration::from_secs(2));
+            });
+            held.recv().unwrap();
+            let error = admit_build_side(
+                state,
+                &mut job,
+                bounds.cpus,
+                "build-verify",
+                (
+                    |_| {
+                        sampled.set(true);
+                        Ok(CpuSample::fresh_for_test())
+                    },
+                    |_, _| panic!("measurement followed the expired lock wait"),
+                ),
+                || {
+                    if sampled.get() {
+                        reads.set(reads.get() + 1);
+                    }
+                    if reads.get() >= 3 {
+                        BUILD_TIMEOUT
+                    } else {
+                        BUILD_TIMEOUT - Duration::from_millis(100)
+                    }
+                },
+                |_| panic!("expired admission should not retry"),
+            )
+            .unwrap_err();
+            release.send(()).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        });
+        assert_eq!(fs::read(recent).unwrap(), before);
+        let events = &job.result_mut().infra_events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "timeout");
+        assert_eq!(events[0].step, "build-verify");
     }
 
     #[test]
@@ -1935,7 +1997,7 @@ mod tests {
             bounds.cpus,
             "build-verify",
             (
-                || {
+                |_| {
                     fs::write(&cancel, [])?;
                     Ok(CpuSample::fresh_for_test())
                 },

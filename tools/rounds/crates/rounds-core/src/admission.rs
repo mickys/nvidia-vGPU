@@ -144,14 +144,24 @@ impl Recent {
 
 /// Check and record a heavy step for an existing job.
 pub fn check(state: &State, job_id: &str, step: &str, planned: Bounds) -> io::Result<Decision> {
+    check_until(state, job_id, step, planned, || Ok(Duration::MAX))
+}
+
+pub(crate) fn check_until(
+    state: &State,
+    job_id: &str,
+    step: &str,
+    planned: Bounds,
+    remaining: impl Fn() -> io::Result<Duration>,
+) -> io::Result<Decision> {
     check_with(
         state,
         job_id,
         step,
         planned,
         None,
-        || Measurement::sample_cpu(state),
-        Measurement::read,
+        remaining,
+        (|budget| Measurement::sample_cpu_for(state, budget), Measurement::read),
     )
 }
 
@@ -161,16 +171,32 @@ pub(crate) fn check_with(
     step: &str,
     planned: Bounds,
     exclude_recent_job: Option<&str>,
-    mut sample: impl FnMut() -> io::Result<CpuSample>,
-    mut read: impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
+    remaining: impl Fn() -> io::Result<Duration>,
+    (mut sample, mut read): (
+        impl FnMut(Duration) -> io::Result<CpuSample>,
+        impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
+    ),
 ) -> io::Result<Decision> {
     if job_id_kind(job_id).is_none() {
         return Err(invalid("invalid admission job ID"));
     }
     state.require_job_lock_order()?;
+    let budget = || {
+        let budget = remaining()?;
+        if budget.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "step admission deadline exceeded",
+            ));
+        }
+        Ok(budget)
+    };
     for _ in 0..3 {
-        let cpu = sample()?;
-        let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+        let cpu = sample(budget()?);
+        budget()?;
+        let cpu = cpu?;
+        let _scheduler = state.lock_while("scheduler", Duration::from_secs(30), budget)?;
+        budget()?;
         if state.path(format!("jobs/{job_id}/cancel"))?.try_exists()? {
             return Ok(Decision::Cancelled);
         }
@@ -184,6 +210,7 @@ pub(crate) fn check_with(
             reservations.retain(|(id, _)| id != excluded);
         }
         let (reason, admission) = measured.evaluate_with_reason(planned, &reservations, 0);
+        budget()?;
         if let Some(reason) = reason {
             return Ok(Decision::Wait(reason));
         }
