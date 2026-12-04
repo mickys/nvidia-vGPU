@@ -620,6 +620,59 @@ mod tests {
     }
 
     #[test]
+    fn carried_pin_requires_evidence() {
+        let pins = pinned_keys("Example\tcarry\nExample\tmissing\n").unwrap();
+        let error = fixture_generator(FIXTURE_EVIDENCE, &pins).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Missing pinned accepted evidence row: Example / missing"
+        );
+    }
+
+    #[test]
+    fn carried_pins_reject_unsorted_and_duplicate_keys() {
+        for input in ["Example\tb\nExample\ta\n", "Example\ta\nExample\ta\n"] {
+            assert!(
+                pinned_keys(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unique and sorted")
+            );
+        }
+    }
+
+    #[test]
+    fn carried_row_without_predecessor_goes_first() {
+        let mut evidence: serde_json::Value = parse(FIXTURE_EVIDENCE).unwrap();
+        evidence["rows"][0]["carry"]["after"] = serde_json::Value::Null;
+        let pins = pinned_keys(FIXTURE_PINS).unwrap();
+        let (catalog, _) = fixture_generator(evidence.to_string().as_bytes(), &pins).unwrap();
+        assert_eq!(catalog["Example"].rows[0][0], "carry");
+    }
+
+    #[test]
+    fn checked_in_carried_pins_agree_with_evidence_and_catalogue() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let pins = pinned_keys(&fs::read_to_string(root.join(CARRIED_KEYS)).unwrap()).unwrap();
+        let evidence: Overlay = parse(&fs::read(root.join(EVIDENCE)).unwrap()).unwrap();
+        let catalogue: Catalog = parse(&fs::read(root.join(RELATIVE_OUTPUT)).unwrap()).unwrap();
+        let mut carried = BTreeSet::new();
+        for row in evidence.rows {
+            if let Some(carry) = row.carry {
+                let actual = catalogue[&row.api]
+                    .rows
+                    .iter()
+                    .find(|fields| fields[0] == row.name)
+                    .unwrap();
+                assert_eq!(actual[1], row.description, "{} / {}", row.api, row.name);
+                assert_eq!(actual[2..], carry.fields, "{} / {}", row.api, row.name);
+                assert!(carried.insert((row.api, row.name)));
+            }
+        }
+        assert_eq!(carried, pins);
+    }
+
+    #[test]
     fn check_detects_carried_row_edits_and_missing_output() {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
@@ -649,8 +702,12 @@ mod tests {
             assert_eq!(report.verdict["status"], status);
             assert_eq!(report.code, code);
             assert!(report.write.is_none());
+            report.verdict
         };
-        check("differs", 1);
+        let missing = check("differs", 1);
+        assert_eq!(missing["summary"]["matched"], 0);
+        assert_eq!(missing["summary"]["carried"], 1);
+        assert_eq!(missing["summary"]["bundle_only"], 2);
         assert!(!output.exists());
         let report = evaluate_with(&inputs, false, fixture_generator).unwrap();
         let bytes = report.write.unwrap();
@@ -715,6 +772,21 @@ mod tests {
         .unwrap();
         assert_eq!(report.code, 0);
         assert_eq!(report.verdict["status"], "matches");
+        assert!(report.write.is_none());
+
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let report = evaluate(
+            &Inputs {
+                clone: &checkout,
+                ..inputs
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.verdict["errors"], serde_json::json!([]));
+        assert_eq!(report.code, 0);
+        assert_eq!(report.verdict["status"], "matches");
+        assert_eq!(report.verdict["inputs"]["overrides"]["entries"], 1433);
         assert!(report.write.is_none());
     }
 
