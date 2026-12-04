@@ -935,6 +935,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn work_drop_mount_refused_before_removing() {
+        let root = std::env::temp_dir().join(format!("rounds-work-mount-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        fs::create_dir(fixture.0.join("tmp")).unwrap();
+        let source = fixture.0.join("src");
+        fs::create_dir(&source).unwrap();
+        git(&source, ["init", "-b", "main"]).unwrap();
+        git(&source, ["config", "user.name", "test"]).unwrap();
+        git(&source, ["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&source, ["commit", "--allow-empty", "-m", "fixture"]).unwrap();
+        let state = State::open(&fixture.0).unwrap();
+        let path = start(&state, &caller(), 457, None).unwrap().path;
+        let mount = path.join(".git");
+        crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(mount.clone())));
+        let result = drop_clone(&state, &caller(), &path, false);
+        crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+
+        let error = result.err().expect("work drop must refuse the mount");
+        assert_eq!(error.code, 4);
+        assert!(mount.exists());
+        let event = Event::path("work", "457-1", &path);
+        assert_eq!(state.ledger().unwrap().current(&event).unwrap().op, Op::Created);
+        drop_clone(&state, &caller(), &path, false).unwrap();
+        assert!(!path.exists());
+    }
+
     fn caller() -> Caller {
         Caller {
             role: Role::Worker,

@@ -984,3 +984,89 @@ fn bind_mount_inside_run_leaves_both_trees_intact() {
     collect(&state, &board("done"), &References::default(), true).unwrap();
     assert!(!path.exists());
 }
+
+#[test]
+fn recovery_refuses_journaled_removal_through_a_mount() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, None, "test");
+    let mut event = Event::path("run", OLD, &path);
+    state.ledger().unwrap().record(&mut event, Op::Removing).unwrap();
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(path.clone())));
+    let recovery = state.scheduler();
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+
+    assert_eq!(
+        recovery.err().expect("recovery must refuse the mount").kind(),
+        io::ErrorKind::CrossesDevices
+    );
+    assert!(path.join("result.json").exists());
+    drop(state.scheduler().unwrap());
+    assert!(!path.exists());
+    assert_eq!(state.ledger().unwrap().current(&event).unwrap().op, Op::Removed);
+}
+
+#[test]
+fn recovery_rejects_malformed_wip_ref_removing_line() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mut event = Event::path("wip-ref", "refs/heads/main", Path::new(""));
+    event.path = None;
+    event.git_ref = Some("refs/heads/main".into());
+    state.ledger().unwrap().record(&mut event, Op::Removing).unwrap();
+    let error = state.scheduler().err().expect("recovery must reject a non-WIP ref");
+    assert!(error.to_string().contains("WIP"));
+    assert_eq!(state.ledger().unwrap().current(&event).unwrap().op, Op::Removing);
+}
+
+#[test]
+fn dry_run_omits_held_artifact() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = artifact(&state, ARTIFACT_KEY, &format!("artifacts/{ARTIFACT_KEY}"));
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    let job_path = state.path(format!("jobs/{NEW}/job.json")).unwrap();
+    let spec = Pending::from(&job::tests::spec(NEW));
+    state
+        .json(
+            &job_path,
+            &serde_json::json!({
+                "state": "running:build",
+                "spec": spec,
+                "resources": [],
+                "artifact_keys": [ARTIFACT_KEY],
+            }),
+        )
+        .unwrap();
+    assert!(collect(&state, &board("done"), &refs, false).unwrap().is_empty());
+    let mut record = read_json::<JobRecord>(&job_path).unwrap().unwrap();
+    record.artifact_keys = Some(Vec::new());
+    state.json(&job_path, &record).unwrap();
+    assert_eq!(collect(&state, &board("done"), &refs, false).unwrap().len(), 1);
+    assert!(path.exists());
+}
+
+#[test]
+fn queue_created_job_holds_every_artifact_until_it_ends() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = artifact(&state, ARTIFACT_KEY, &format!("artifacts/{ARTIFACT_KEY}"));
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(job::tests::spec(NEW)).unwrap();
+    drop(scheduler);
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(
+        path.exists(),
+        "an admitted job with unknown keys must hold the artifact"
+    );
+    job.finish(crate::result::Status::Pass, "completed").unwrap();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(!path.exists());
+}

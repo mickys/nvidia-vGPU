@@ -5475,3 +5475,101 @@ fn heavy_step_admission_applies_disk_refusal_and_journals_admission() {
     );
     job.finish(Status::Pass, "passed").unwrap();
 }
+
+#[test]
+fn job_end_mount_refused_before_removing() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    let path = job.paths.job.clone();
+    let mount = path.join("nested");
+    fs::create_dir(&mount).unwrap();
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(mount.clone())));
+    let result = job.finish(Status::Pass, "completed");
+    let recovery = state.scheduler();
+    let attention = status(&state);
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+
+    let error = crate::work::Error::from(result.unwrap_err());
+    assert_eq!(error.code, 70);
+    assert!(error.reason.contains("unmount it before retrying"));
+    assert!(mount.is_dir());
+    assert_eq!(job_ops(&state, id), [Op::Intent, Op::Created]);
+    drop(recovery.unwrap());
+    assert!(
+        attention
+            .unwrap()
+            .attention
+            .iter()
+            .any(|entry| entry.id == *id && entry.reason == "internal")
+    );
+
+    drop(state.scheduler().unwrap());
+    assert!(!path.exists());
+    assert_eq!(
+        job_ops(&state, id),
+        [Op::Intent, Op::Created, Op::Removing, Op::Removed]
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires a private mount namespace"]
+fn job_root_bind_refuses_archival_until_unmounted() {
+    let outer_namespace = std::env::var_os("ROUNDS_TEST_OUTER_MNT_NS")
+        .expect("record the outer mount namespace before running this test");
+    assert_ne!(
+        fs::read_link("/proc/self/ns/mnt").unwrap(),
+        PathBuf::from(outer_namespace)
+    );
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let job = state.scheduler().unwrap().create_admitted(spec(id)).unwrap();
+    let path = job.paths.job.clone();
+    assert!(
+        Command::new("/usr/bin/mount")
+            .arg("--bind")
+            .arg(&path)
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let finish = job.finish(Status::Pass, "completed");
+    let recovery = state.scheduler();
+    let attention = status(&state);
+    let live_record_kept = path.join("job.json").is_file();
+    let before_unmount = job_ops(&state, id);
+    assert!(Command::new("/usr/bin/umount").arg(&path).status().unwrap().success());
+
+    drop(recovery.unwrap());
+    let error = crate::work::Error::from(finish.unwrap_err());
+    assert_eq!(error.code, 70);
+    assert!(live_record_kept);
+    assert_eq!(before_unmount, [Op::Intent, Op::Created]);
+    assert!(
+        attention.unwrap().attention.iter().any(|entry| {
+            entry.kind == "job"
+                && entry.id == *id
+                && entry.reason == "internal"
+                && entry.detail.as_ref().is_some_and(|detail| {
+                    detail["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("unmount it before retrying"))
+                })
+        }),
+        "mounted job missing from status attention"
+    );
+
+    drop(state.scheduler().unwrap());
+    assert!(!path.exists());
+    assert_eq!(
+        job_ops(&state, id),
+        [Op::Intent, Op::Created, Op::Removing, Op::Removed]
+    );
+}
