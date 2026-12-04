@@ -2774,6 +2774,7 @@ mod pt22 {
                 &cli.job_id,
                 "build",
                 Bounds { cpus: 4, mem_gib: 8 },
+                None,
                 || {
                     Ok(CpuSample {
                         percent: 5.0,
@@ -2781,6 +2782,7 @@ mod pt22 {
                         ended: Instant::now(),
                     })
                 },
+                Measurement::read,
             ));
             drop(build);
             fake.release.store(true, Ordering::Release);
@@ -4797,7 +4799,7 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
         })
     };
     assert!(matches!(
-        check_with(&state, &fixture.1, "compile", planned, sample).unwrap(),
+        check_with(&state, &fixture.1, "compile", planned, None, sample, Measurement::read).unwrap(),
         Decision::Wait("cpu")
     ));
 
@@ -4819,12 +4821,14 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
         })
     };
     assert!(matches!(
-        check_with(&state, &fixture.1, "compile", planned, stale).unwrap(),
+        check_with(&state, &fixture.1, "compile", planned, None, stale, Measurement::read).unwrap(),
         Decision::Wait("cpu")
     ));
     assert_eq!(samples, 3);
 
-    let Decision::Admitted(admission) = check_with(&state, &fixture.1, "compile", planned, sample).unwrap() else {
+    let Decision::Admitted(admission) =
+        check_with(&state, &fixture.1, "compile", planned, None, sample, Measurement::read).unwrap()
+    else {
         panic!("expired admission still affected the decision");
     };
     assert!(admission.recent_admitted.is_empty());
@@ -5071,9 +5075,17 @@ fn heavy_step_admission_refuses_incompatible_lock_before_sampling() {
         "work-test",
     ] {
         let _held = state.lock(lock, LOCK_WAIT).unwrap();
-        let error = crate::admission::check_with(&state, &fixture.1, "build", Bounds { cpus: 1, mem_gib: 1 }, || {
-            panic!("sampled while holding {lock}");
-        })
+        let error = crate::admission::check_with(
+            &state,
+            &fixture.1,
+            "build",
+            Bounds { cpus: 1, mem_gib: 1 },
+            None,
+            || {
+                panic!("sampled while holding {lock}");
+            },
+            Measurement::read,
+        )
         .err()
         .unwrap();
         assert!(error.to_string().contains("job operation while holding"));

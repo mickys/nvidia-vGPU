@@ -168,6 +168,10 @@ switches = {}
         assert!(result["timings"]["total_ms"].as_u64().unwrap() < 1000);
         assert_eq!(result["build"]["artifact"]["reused"], true);
         let id = result["job_id"].as_str().unwrap();
+        let audit = fs::read_to_string(fixture.0.join("tmp/state/audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 1, "{audit}");
+        assert_eq!(rows[0]["job_id"], id);
         let persisted = fs::read(fixture.0.join("tmp/runs").join(id).join("result.json")).unwrap();
         let decoded = rounds_core::result::Document::decode(&persisted).unwrap();
         assert_eq!(decoded.status, rounds_core::result::Status::Pass);
