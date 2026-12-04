@@ -151,6 +151,57 @@ mod tests {
     }
 
     #[test]
+    fn test_child_stop_require_clean_uses_confirmed_shutdown() {
+        use std::collections::VecDeque;
+
+        struct Replay(VecDeque<Exchange>);
+
+        impl Commands for Replay {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let next = self.0.pop_front().expect("unexpected command after end of replay");
+                assert_eq!(next.argv, argv);
+                Ok(next)
+            }
+        }
+
+        let domain = "vgpu-round-c01";
+        let exchange = |argv: &[&str], stdout: &str| Exchange {
+            argv: argv.iter().map(|arg| (*arg).into()).collect(),
+            exit: Some(0),
+            stdout: Some(stdout.into()),
+            ..Exchange::default()
+        };
+        let query = ["virsh", "domstate", domain];
+        let mut off = Replay([exchange(&query, "shut off")].into());
+        let error = stop_child(&mut off, "c01", true, Duration::from_secs(30), |_| {
+            panic!("an already stopped domain must be refused");
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("expected running domain, got shut off"));
+        assert!(off.0.is_empty());
+
+        let mut running = Replay(
+            [
+                exchange(&query, "running"),
+                exchange(&["virsh", "shutdown", domain], ""),
+                exchange(&query, "running"),
+                exchange(&query, "shut off"),
+                exchange(&["systemctl", "stop", "vgpu-round-c01-tpm"], ""),
+                exchange(&["systemctl", "reset-failed", "vgpu-round-c01-tpm"], ""),
+            ]
+            .into(),
+        );
+        let mut waits = Vec::new();
+        let outcome = stop_child(&mut running, "c01", true, Duration::from_secs(30), |delay| {
+            waits.push(delay);
+        })
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("vgpu-round-c01: clean shutdown confirmed"));
+        assert_eq!(waits, [Duration::from_secs(5)]);
+        assert!(running.0.is_empty());
+    }
+
+    #[test]
     fn clean_stop_rejects_late_shutdown_and_late_shut_off_poll() {
         for slow in ["shutdown", "poll"] {
             let time = Cell::new(Duration::ZERO);
