@@ -29,6 +29,8 @@ const COMMAND_HELP: &[&str] = &[
     "rounds serve",
     "rounds recover --retry <job-id>",
     "rounds host <status|custody check|child status <slot>>",
+    #[cfg(target_os = "linux")]
+    "rounds nvos catalog generate [--check] [--path <work-clone>]",
     "rounds gen list | <name> [--check] [--path <work-clone>]",
 ];
 
@@ -40,6 +42,8 @@ mod host;
 mod local;
 #[cfg(unix)]
 mod migration;
+#[cfg(target_os = "linux")]
+mod nvos;
 #[cfg(unix)]
 use rounds_core::record;
 #[cfg(unix)]
@@ -156,6 +160,8 @@ fn main() -> ExitCode {
                 "status",
                 "result",
                 "gen",
+                #[cfg(target_os = "linux")]
+                "nvos",
                 "queue",
                 "serve",
                 "migration",

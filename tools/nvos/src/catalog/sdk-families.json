@@ -1,0 +1,18 @@
+{
+  "Direct3D 9": "d3d9*.h",
+  "Direct3D 10": "d3d10.h d3d10_1.h d3d10*shader.h",
+  "Direct3D 11": "d3d11.h d3d11_[1-4].h d3d11shader.h",
+  "Direct3D 12": "d3d12.h d3d12shader.h",
+  "D3D12 Video": "d3d12video.h",
+  "DXGI": "dxgi.h dxgi1_*.h dxgiformat.h",
+  "DirectDraw": "ddraw.h",
+  "Direct3D 1–7": "d3d.h d3dcaps.h",
+  "Direct2D": "d2d1*.h",
+  "DirectWrite": "dwrite*.h",
+  "DirectComposition": "dcomp.h",
+  "DXVA": "dxva.h dxva2api.h dxvahd.h",
+  "DirectML": "DirectML.h",
+  "Media Foundation": "mfapi.h mfidl.h mftransform.h mfobjects.h",
+  "WDDM": "d3dkmthk.h",
+  "Shaders": "d3dcommon.h d3dcompiler.h"
+}

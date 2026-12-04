@@ -106,7 +106,9 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     let result = (|| {
         #[cfg(target_os = "linux")]
         let toolchain = match args_left {
-            [command, rest @ ..] if command == "toolchain" || command == "gen" => Some((command, rest)),
+            [command, rest @ ..] if matches!(command.to_str(), Some("toolchain" | "gen" | "nvos")) => {
+                Some((command, rest))
+            }
             _ => None,
         };
         #[cfg(not(target_os = "linux"))]
@@ -179,6 +181,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
                 Some(args) => super::gate::execute(&state, &caller, args, json),
                 None => match toolchain.unwrap() {
                     (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
+                    (name, rest) if name == "nvos" => super::nvos::execute(&state, &caller, rest),
                     (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
                 },
             },

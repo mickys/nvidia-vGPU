@@ -777,6 +777,7 @@ fn help_lists_commands_in_design_order() {
             "rounds serve\n",
             "rounds recover --retry <job-id>\n",
             "rounds host <status|custody check|child status <slot>>\n",
+            "rounds nvos catalog generate [--check] [--path <work-clone>]\n",
             "rounds gen list | <name> [--check] [--path <work-clone>]\n",
         )
     );

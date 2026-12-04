@@ -1,0 +1,13 @@
+PT-40 attempt 5, batch base b1f3cb3bd2b7e3761acbe350240cc139658825b2.
+Legacy command (from a private copy with accepted-row-evidence.json and catalog.json beside it):
+  LC_ALL=C.UTF-8 python3 -IB <recording>/catalog.py <bundle>/inputs <driver-toolchain>/sdk <recording-output>/legacy.json
+Bundle: tmp/inputs/nvos-bundle-20261204
+Bundle MANIFEST SHA-256: 93aa7f7e1bfd366789d1d0672bb65409eabb9751fbcbdc36e63c1e5a7d5bb7e1
+Driver toolchain: 194d07dc6039b457f0e4abdd7725635f8dfc225fb100b10ce4fa44437bcf66b2
+Recording patch SHA-256: 011844122ceaeabda559c7af3a50024d1827e2407c6e4981ed236bacee99bc9f
+Legacy output SHA-256: a5786cd25ea89685c9e1c30e74c5fa44f48c519b930be1b1a9d7e75385508297
+The recording patch carries 54 missing accepted evidence rows verbatim from
+the tracked catalogue. Its diff and the complete recording are in the handoff.
+Run with NVOS_RECORDING_INPUTS, NVOS_RECORDING_SDK NVOS_RECORDING_LEGACY, NVOS_RECORDING_CLONE, and NVOS_RECORDING_GENERATED_CLONE:
+  cargo test --offline --locked -j4 -p nvos --no-fail-fast -- --ignored --nocapture
+The first clone contains the batch-base catalogue. The second contains the recorded output.
