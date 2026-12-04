@@ -1,5 +1,6 @@
 use super::Deployment;
 use rounds_core::base::build::HostReply;
+use rounds_core::host::StartFailureKind;
 use rounds_core::job::Job;
 use rounds_core::queue::LeasedSlot;
 use rounds_core::result::{Evidence, InfraEvent, Status, StepTiming};
@@ -68,9 +69,13 @@ fn classify(reply: &io::Result<HostReply>) -> Class {
     let start = &reply.data["start"];
     match (reply.exit, start["cleanup"].as_str(), start["reason"].as_str()) {
         (0, _, _) => Class::Ready,
-        (3, Some("tpm-stopped"), Some("shut off (shutdown)"))
-        | (1, Some("tpm-stopped"), Some("shut off (crashed)")) => Class::Ended,
-        (1, Some("kept-running"), _) => Class::Running,
+        (3, Some("tpm-stopped"), Some("shut off (shutdown)")) => Class::Ended,
+        (1, Some("kept-running"), _)
+            if StartFailureKind::deserialize(&start["failure_kind"]).ok()
+                == Some(StartFailureKind::ReadinessDeadline) =>
+        {
+            Class::Running
+        }
         (1, Some("tpm-stopped"), Some("shut off (destroyed)")) => Class::Foreign,
         (1, Some("left" | "failed"), _) => Class::Uncertain,
         (2, _, _) if !reply.data["admission"].is_null() => Class::Admission,
@@ -133,12 +138,13 @@ impl Outcome {
         attempt: &Attempt,
         class: Class,
         start: &Value,
-    ) {
+    ) -> bool {
         let (job, slot) = placement;
         let n = attempt.attempt;
         let mut files = Vec::new();
         let mut preferred = None;
         let mut errors = Vec::new();
+        let mut required_verified = true;
         let screenshot = start["screenshot"]
             .as_str()
             .filter(|name| matches!(*name, "screenshot.ppm" | "screenshot.png" | "screenshot.bin"));
@@ -179,12 +185,13 @@ impl Outcome {
             match result {
                 Ok(evidence) => {
                     self.evidence.push(evidence);
-                    if filename != "domstate.txt" {
-                        preferred = Some(path.clone());
-                    }
+                    preferred = Some(path.clone());
                     files.push(path);
                 }
-                Err(error) => errors.push(format!("{filename}: {error}")),
+                Err(error) => {
+                    required_verified &= Some(filename) == screenshot;
+                    errors.push(format!("{filename}: {error}"));
+                }
             }
         }
         let mut detail = json!({
@@ -199,6 +206,7 @@ impl Outcome {
             detail["capture_errors"] = json!(errors);
         }
         self.events.push(event(class.name(), &attempt.step, detail, preferred));
+        required_verified
     }
 }
 
@@ -269,8 +277,9 @@ fn start(
         match class {
             Class::Ended | Class::Running => {
                 let reply = reply.as_ref().unwrap();
-                outcome.capture(state, request, (job, slot), attempt, class, &reply.data["start"]);
-                if class == Class::Running && !hard_stop(request, slot) {
+                if !outcome.capture(state, request, (job, slot), attempt, class, &reply.data["start"]) {
+                    terminal = Class::Failed;
+                } else if class == Class::Running && !hard_stop(request, slot) {
                     outcome.events.push(event(
                         "host-command-failed",
                         &step,
@@ -323,16 +332,69 @@ impl Deployment<'_> {
         let [lease] = slots else {
             return Err(invalid("child start requires one slot lease"));
         };
-        let slot = &lease.slot;
-        let id = job.result_mut().job_id.clone();
-        let mut request = |args: &[&str], timeout| self.settings.edi.request(args, &[], timeout);
-        job.record_resource(rounds_core::recovery::Resource {
-            kind: "host-step".into(),
-            slot: slot.clone(),
-            since_utc: utc_now(),
-        })?;
+        start_leased(
+            self.state,
+            &mut |args, timeout| self.settings.edi.request(args, &[], timeout),
+            lease,
+            job,
+        )
+    }
+}
+
+fn reset_child(state: &State, request: &mut Request<'_>, id: &str, slot: &str, job: &mut Job<'_>) -> io::Result<u8> {
+    let journal = state.path(format!("jobs/{id}/steps.jsonl"))?;
+    let step = "child-reset";
+    let started_utc = utc_now();
+    let started = Instant::now();
+    rounds_core::state::append(&journal, &json!({"step":step,"op":"start","ts":started_utc}))?;
+    let reply = request(&["child", "reset", slot], Duration::from_secs(300));
+    let exit = reply.as_ref().ok().map(|reply| reply.exit);
+    let ok = exit == Some(0);
+    rounds_core::state::append(
+        &journal,
+        &json!({"step":step,"op":"end","ts":utc_now(),"exit_code":exit}),
+    )?;
+    if ok {
+        job.record_slot_reset(slot);
+    } else {
+        let detail = match reply {
+            Ok(reply) => json!(reply.error.or(reply.refused_reason)),
+            Err(error) => json!(error.to_string()),
+        };
+        job.result_mut()
+            .infra_events
+            .push(event("host-command-failed", step, detail, None));
+    }
+    job.result_mut().timings.steps.push(StepTiming {
+        name: step.into(),
+        started_utc,
+        duration_ms: started.elapsed().as_millis() as u64,
+        status: if ok { "pass" } else { "infra" }.into(),
+    });
+    Ok(exit.unwrap_or(1))
+}
+
+fn start_leased(
+    state: &State,
+    request: &mut Request<'_>,
+    lease: &LeasedSlot,
+    job: &mut Job<'_>,
+) -> io::Result<(Status, String)> {
+    let slot = &lease.slot;
+    let id = job.result_mut().job_id.clone();
+    job.record_resource(rounds_core::recovery::Resource {
+        kind: "host-step".into(),
+        slot: slot.clone(),
+        since_utc: utc_now(),
+    })?;
+    let reset_exit = if lease.reset && !job.cancellation_requested()? {
+        reset_child(state, request, &id, slot, job)?
+    } else {
+        0
+    };
+    let (class, outcome) = if reset_exit == 0 {
         let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
-        let (class, outcome) = start(self.state, &mut request, &id, slot, |delay| {
+        start(state, request, &id, slot, |delay| {
             let until = Instant::now() + delay;
             while Instant::now() < until {
                 if Instant::now() >= deadline || job.cancellation_requested()? {
@@ -341,27 +403,35 @@ impl Deployment<'_> {
                 std::thread::sleep(Duration::from_secs(1).min(until.saturating_duration_since(Instant::now())));
             }
             Ok(!job.cancellation_requested()?)
-        })?;
-        job.release_resource("host-step", slot)?;
-        let result = job.result_mut();
-        let status = completion_status(class);
-        let after = match class {
-            Class::Ready => "running",
-            Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile => "shut off",
-            _ => "unknown",
-        };
-        result.block.insert(
-            "child".into(),
-            json!({
-                "slot":slot,"action":"start","domain_state_before":"unknown","domain_state_after":after,
-                "attempts":outcome.attempts,"host_exit":outcome.host_exit,"runner_check":null
-            }),
-        );
-        result.infra_events.extend(outcome.events);
-        result.evidence.extend(outcome.evidence);
-        result.timings.steps.extend(outcome.timings);
-        Ok((status, class.name().into()))
-    }
+        })?
+    } else {
+        (
+            Class::Failed,
+            Outcome {
+                host_exit: reset_exit,
+                ..Outcome::default()
+            },
+        )
+    };
+    job.release_resource("host-step", slot)?;
+    let result = job.result_mut();
+    let status = completion_status(class);
+    let after = match class {
+        Class::Ready => "running",
+        Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile => "shut off",
+        _ => "unknown",
+    };
+    result.block.insert(
+        "child".into(),
+        json!({
+            "slot":slot,"action":"start","domain_state_before":"unknown","domain_state_after":after,
+            "attempts":outcome.attempts,"host_exit":outcome.host_exit,"runner_check":null
+        }),
+    );
+    result.infra_events.extend(outcome.events);
+    result.evidence.extend(outcome.evidence);
+    result.timings.steps.extend(outcome.timings);
+    Ok((status, class.name().into()))
 }
 
 pub(crate) struct BootRecovery;
@@ -461,6 +531,196 @@ mod tests {
     }
 
     #[test]
+    fn host_command_failures_that_leave_the_guest_running_do_not_retry() {
+        use rounds_core::exchange::Exchange;
+        use rounds_core::host::{Commands, StartConfig, start_child};
+
+        struct FailedBoot {
+            fault: &'static str,
+            started: bool,
+        }
+
+        impl Commands for FailedBoot {
+            fn run(&mut self, args: &[&str]) -> io::Result<Exchange> {
+                let (exit, stdout) = match args {
+                    ["virsh", "list", ..] => (0, ""),
+                    ["virsh", "domstate", _] if self.started => (0, "running"),
+                    ["virsh", "domstate", _] => (0, "shut off"),
+                    ["systemctl", "is-active", ..] => (0, ""),
+                    ["virsh", "start", _] => {
+                        self.started = true;
+                        (i32::from(self.fault == "virsh"), "")
+                    }
+                    ["virsh", "qemu-agent-command", ..] if self.fault == "transport" => {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "agent transport failed"));
+                    }
+                    ["virsh", "qemu-agent-command", ..] if self.fault == "json" => (0, "not json"),
+                    _ => panic!("unexpected host-side command {args:?}"),
+                };
+                Ok(Exchange {
+                    exit: Some(exit),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        for fault in ["virsh", "transport", "json"] {
+            let fixture = Fixture::new(fault);
+            let host_reply = crate::host::start_wire_fixture(start_child(
+                &mut FailedBoot { fault, started: false },
+                &StartConfig {
+                    slot: "c04",
+                    root: &fixture.0,
+                    mdev: "unused",
+                    swtpm_root: &fixture.0,
+                    agent_timeout: Duration::from_secs(5),
+                },
+                |_| panic!("unexpected TPM setup"),
+                |_| panic!("unexpected agent wait"),
+            ));
+            assert_eq!(host_reply.exit, 1);
+            assert_eq!(host_reply.data["start"]["cleanup"], "kept-running");
+            assert_eq!(host_reply.data["start"]["failure_kind"], "command");
+            let mut first = Some(host_reply);
+            let (class, outcome) = start(
+                &fixture.1,
+                &mut |args, _| match args {
+                    ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => Ok(first.take().unwrap()),
+                    _ => panic!("{fault}: unexpected host call {args:?}"),
+                },
+                JOB,
+                "c04",
+                |_| Ok(true),
+            )
+            .unwrap();
+            assert_eq!(completion_status(class), Status::Infra);
+            assert_eq!(outcome.attempts, 1);
+            assert_eq!(outcome.events[0].kind, "host-command-failed");
+        }
+    }
+
+    #[test]
+    fn missing_required_evidence_prevents_retry_and_preserves_verified_files() {
+        for missing in ["domstate.txt", "qemu-tail.txt"] {
+            let fixture = Fixture::new(missing);
+            let (class, outcome) = start(
+                &fixture.1,
+                &mut |args, _| {
+                    Ok(match args {
+                        ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
+                            failed(3, "tpm-stopped", "shut off", "shut off (shutdown)")
+                        }
+                        ["get", path] if path.ends_with(missing) && missing == "domstate.txt" => reply(1, Value::Null),
+                        ["get", path] if path.ends_with(missing) => {
+                            reply(0, json!({"contents":"corrupted","sha256":"wrong"}))
+                        }
+                        ["get", path] => evidence(path),
+                        _ => panic!("retried without required evidence: {args:?}"),
+                    })
+                },
+                JOB,
+                "c04",
+                |_| Ok(true),
+            )
+            .unwrap();
+            assert_eq!(completion_status(class), Status::Infra);
+            assert_eq!(outcome.attempts, 1);
+            assert_eq!(outcome.evidence.len(), 1);
+            let event = &outcome.events[0];
+            assert_eq!(event.evidence.as_ref(), Some(&outcome.evidence[0].path));
+            assert!(event.detail["capture_errors"][0].as_str().unwrap().starts_with(missing));
+        }
+    }
+
+    #[test]
+    fn optional_screenshot_failure_allows_retry() {
+        let fixture = Fixture::new("optional-screenshot");
+        let (class, outcome) = start(
+            &fixture.1,
+            &mut |args, _| {
+                Ok(match args {
+                    ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
+                        let mut failure = failed(1, "kept-running", "running", "");
+                        failure.data["start"]["failure_kind"] = json!(StartFailureKind::ReadinessDeadline);
+                        failure.data["start"]["screenshot"] = json!("screenshot.png");
+                        failure
+                    }
+                    ["get", path] if path.ends_with("screenshot.png") => reply(1, Value::Null),
+                    ["get", path] => evidence(path),
+                    ["child", "stop", "c04", "--hard"] | ["child", "start", "c04", "--job", JOB, "--attempt", "2"] => {
+                        reply(0, Value::Null)
+                    }
+                    _ => panic!("unexpected host call {args:?}"),
+                })
+            },
+            JOB,
+            "c04",
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(completion_status(class), Status::Pass);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(outcome.evidence.len(), 2);
+        assert!(
+            outcome.events[0].detail["capture_errors"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("screenshot.png")
+        );
+    }
+
+    #[test]
+    fn needs_reset_lease_replaces_stale_child_before_any_start() {
+        for reset_exit in [0, 1] {
+            let fixture = Fixture::new(if reset_exit == 0 { "reset-pass" } else { "reset-fail" });
+            let mut spec: rounds_core::result::Document =
+                serde_json::from_str(include_str!("../../../../../tests/fixtures/results/run.json")).unwrap();
+            spec.timings.steps.clear();
+            spec.infra_events.clear();
+            let mut job = fixture.1.scheduler().unwrap().create_admitted(spec).unwrap();
+            let id = job.result_mut().job_id.clone();
+            let lease = LeasedSlot {
+                slot: "c04".into(),
+                reset: true,
+            };
+            let mut stale = true;
+            let (status, _) = start_leased(
+                &fixture.1,
+                &mut |args, timeout| {
+                    Ok(match args {
+                        ["child", "reset", "c04"] => {
+                            assert!(stale);
+                            assert_eq!(timeout, Duration::from_secs(300));
+                            assert!(!fixture.1.path(format!("jobs/{id}/boot.json")).unwrap().exists());
+                            stale = reset_exit != 0;
+                            reply(reset_exit, Value::Null)
+                        }
+                        ["child", "start", "c04", "--job", _, "--attempt", "1"] => {
+                            assert!(!stale, "stale child must never boot");
+                            reply(0, Value::Null)
+                        }
+                        _ => panic!("unexpected host call {args:?}"),
+                    })
+                },
+                &lease,
+                &mut job,
+            )
+            .unwrap();
+            let result = job.result_mut();
+            assert_eq!(result.timings.steps[0].name, "child-reset");
+            if reset_exit == 0 {
+                assert_eq!(status, Status::Pass);
+                assert_eq!(result.timings.steps[1].name, "child-start#1");
+            } else {
+                assert_eq!(status, Status::Infra);
+                assert_eq!(result.block["child"]["attempts"], 0);
+                assert_eq!(result.infra_events[0].step, "child-reset");
+            }
+        }
+    }
+
+    #[test]
     fn exit_three_retries_and_records_the_failure() {
         let fixture = Fixture::new("exit-three");
         let (class, outcome) = start(
@@ -504,6 +764,7 @@ mod tests {
                     ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
                         assert_eq!(limit, Duration::from_secs(1080));
                         let mut reply = failed(1, "kept-running", "running", "running (booted)");
+                        reply.data["start"]["failure_kind"] = json!(StartFailureKind::ReadinessDeadline);
                         reply.data["start"]["screenshot"] = json!("screenshot.png");
                         reply.data["start"]["screenshot_mime"] = json!("image/png");
                         reply
@@ -588,8 +849,14 @@ mod tests {
     fn reply_classification_uses_cleanup_and_reason() {
         for (exit, cleanup, state, reason, want) in [
             (3, "tpm-stopped", "shut off", "shut off (shutdown)", "boot-retry"),
-            (1, "tpm-stopped", "shut off", "shut off (crashed)", "boot-retry"),
-            (1, "kept-running", "running", "", "first-boot-failed"),
+            (
+                1,
+                "tpm-stopped",
+                "shut off",
+                "shut off (crashed)",
+                "host-command-failed",
+            ),
+            (1, "kept-running", "running", "", "host-command-failed"),
             (1, "tpm-stopped", "shut off", "shut off (destroyed)", "foreign-change"),
             (1, "tpm-stopped", "shut off", "shut off (failed)", "host-command-failed"),
             (1, "destroyed", "shut off", "paused (crashed)", "host-command-failed"),

@@ -710,7 +710,9 @@ fn start_response(
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<host::StartFailure>())
             {
-                Ok((1, json!({"start":failure.outcome,"error":error.to_string()})))
+                let mut start = serde_json::to_value(&failure.outcome)?;
+                start["failure_kind"] = json!(failure.kind);
+                Ok((1, json!({"start":start,"error":error.to_string()})))
             } else {
                 Err(error)
             }
@@ -1052,6 +1054,15 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) fn start_wire_fixture(outcome: io::Result<host::StartOutcome>) -> rounds_core::base::build::HostReply {
+    let (exit, reply) = response(start_response(outcome, "child/rounds/c04", Value::Null, &|| false));
+    let decoded: rounds_core::base::build::HostReply =
+        serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    assert_eq!(decoded.exit, exit);
+    decoded
+}
+
+#[cfg(test)]
 mod start_tests {
     use super::*;
     use rounds_core::exchange::Exchange;
@@ -1122,6 +1133,14 @@ mod start_tests {
             assert_eq!(exit, 1);
             assert_eq!(reply["exit"], 1);
             assert_eq!(reply["data"]["start"]["cleanup"], cleanup);
+            assert_eq!(
+                reply["data"]["start"]["failure_kind"],
+                if timeout.is_zero() {
+                    "readiness-deadline"
+                } else {
+                    "command"
+                }
+            );
             assert_eq!(reply["data"]["start"]["settled_state"], state);
             assert_eq!(reply["data"]["start"]["reason"], reason);
             assert_eq!(commands.stopped_tpm, state == "shut off");

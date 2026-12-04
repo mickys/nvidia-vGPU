@@ -18,9 +18,17 @@ pub struct StartCleanup {
     pub waited_s: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartFailureKind {
+    Command,
+    ReadinessDeadline,
+}
+
 #[derive(Debug)]
 pub struct StartFailure {
     cause: io::Error,
+    pub kind: StartFailureKind,
     pub outcome: StartCleanup,
 }
 
@@ -74,15 +82,15 @@ fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) 
     }
 }
 
-fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error) -> io::Error {
+fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error, kind: StartFailureKind) -> io::Error {
     let state = cleanup_output(commands, &["virsh", "domstate", domain])
         .ok()
         .map(|state| state.trim().to_owned());
-    start_failure(cause, reconcile(commands, domain, state))
+    start_failure(cause, kind, reconcile(commands, domain, state))
 }
 
-fn start_failure(cause: io::Error, outcome: StartCleanup) -> io::Error {
-    io::Error::other(StartFailure { cause, outcome })
+fn start_failure(cause: io::Error, kind: StartFailureKind, outcome: StartCleanup) -> io::Error {
+    io::Error::other(StartFailure { cause, kind, outcome })
 }
 
 /// Start parameters from the managed slot and host configuration.
@@ -191,13 +199,13 @@ pub(super) fn start_domain(
     }
 
     if let Err(cause) = output(commands, &["virsh", "start", &domain]) {
-        return Err(failed_start(commands, &domain, cause));
+        return Err(failed_start(commands, &domain, cause, StartFailureKind::Command));
     }
     await_agent(commands, &domain, config.agent_timeout, &mut wait).map_err(|error| {
         if error.get_ref().is_some_and(|cause| cause.is::<StartFailure>()) {
             error
         } else {
-            failed_start(commands, &domain, error)
+            failed_start(commands, &domain, error, StartFailureKind::Command)
         }
     })
 }
@@ -252,7 +260,16 @@ fn await_agent(
             return Ok(StartOutcome::EndedBeforeAgent);
         }
         let detail = outcome.reason.as_deref().unwrap_or(state);
-        return Err(start_failure(io::Error::other(format!("{domain}: {detail}")), outcome));
+        return Err(start_failure(
+            io::Error::other(format!("{domain}: {detail}")),
+            StartFailureKind::Command,
+            outcome,
+        ));
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"))
+    Err(failed_start(
+        commands,
+        domain,
+        io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"),
+        StartFailureKind::ReadinessDeadline,
+    ))
 }

@@ -14,7 +14,7 @@ pub mod admission;
 pub mod guest;
 pub mod lifecycle;
 mod start;
-pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_child};
+pub use start::{StartCleanup, StartConfig, StartFailure, StartFailureKind, StartOutcome, start_child};
 mod stop;
 pub use stop::stop_child;
 mod base_guest;
