@@ -1,4 +1,5 @@
 use crate::local::{error, json_output};
+use rounds_core::board::{PostRecord, PostState};
 use rounds_core::exchange::{process, stdin_digest};
 use rounds_core::job::ShownResult;
 use rounds_core::result::{Document, MissingRunBinding, ReferenceKind, Role, job_id_kind};
@@ -490,42 +491,18 @@ impl PostStep {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum PostState {
-    Pending,
-    Started,
-    Done,
+fn save_post(record: &mut PostRecord, state: &State, path: &Path) -> Result<(), Error> {
+    record.updated_utc = utc_now();
+    state.json(path, record)?;
+    #[cfg(test)]
+    tests::post_checkpoint(record);
+    Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-struct PostRecord {
-    schema: String,
-    job_id: String,
-    card: u32,
-    result_sha256: String,
-    comment: PostState,
-    attachment: PostState,
-    attempts: u64,
-    #[serde(deserialize_with = "rounds_core::result::nullable")]
-    last_error: Option<String>,
-    updated_utc: String,
-}
-
-impl PostRecord {
-    fn save(&mut self, state: &State, path: &Path) -> Result<(), Error> {
-        self.updated_utc = utc_now();
-        state.write(path, json_output(self)?.as_bytes())?;
-        #[cfg(test)]
-        tests::post_checkpoint(self);
-        Ok(())
-    }
-
-    fn step(&mut self, step: PostStep) -> &mut PostState {
-        match step {
-            PostStep::Comment => &mut self.comment,
-            PostStep::Attachment => &mut self.attachment,
-        }
+fn post_step(record: &mut PostRecord, step: PostStep) -> &mut PostState {
+    match step {
+        PostStep::Comment => &mut record.comment,
+        PostStep::Attachment => &mut record.attachment,
     }
 }
 
@@ -594,17 +571,10 @@ fn post_locked(
             }
             record
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => PostRecord {
-            schema: "rounds.post/1".into(),
-            job_id: doc.job_id.clone(),
-            card: card.or(doc.caller.card).ok_or_else(|| error(2, "result has no card"))?,
-            result_sha256: hash,
-            comment: PostState::Pending,
-            attachment: PostState::Pending,
-            attempts: 0,
-            last_error: None,
-            updated_utc: String::new(),
-        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let card = card.or(doc.caller.card).ok_or_else(|| error(2, "result has no card"))?;
+            PostRecord::pending(doc, card, bytes)
+        }
         Err(err) => return Err(err.into()),
     };
     let body = comment(doc, bytes)?;
@@ -620,12 +590,12 @@ fn post_locked(
     }
     let mut proved = false;
     for (index, step) in [PostStep::Comment, PostStep::Attachment].into_iter().enumerate() {
-        let previous = *record.step(step);
+        let previous = *post_step(&mut record, step);
         if previous == PostState::Done {
             continue;
         }
-        *record.step(step) = PostState::Started;
-        record.save(state, &path)?;
+        *post_step(&mut record, step) = PostState::Started;
+        save_post(&mut record, state, &path)?;
         let result = (|| {
             let expected = match step {
                 PostStep::Comment => body.lines().next().expect("comment has a header"),
@@ -650,15 +620,15 @@ fn post_locked(
         })();
         match result {
             Ok(outcome) => {
-                *record.step(step) = PostState::Done;
+                *post_step(&mut record, step) = PostState::Done;
                 record.last_error = None;
-                record.save(state, &path)?;
+                save_post(&mut record, state, &path)?;
                 outcomes[index] = outcome;
             }
             Err(err) => {
                 let err: Error = err;
                 record.last_error = Some(err.reason.clone());
-                record.save(state, &path)?;
+                save_post(&mut record, state, &path)?;
                 return Err(err);
             }
         }
@@ -717,8 +687,13 @@ fn retry_state(state: &State, id: &str, now: SystemTime) -> Result<(PostRecord, 
     let timing = if record.comment == PostState::Done && record.attachment == PostState::Done {
         Retry::Wait
     } else {
-        let first = fs::metadata(post_lock_path(state, id)?)?.modified()?;
         let latest = file.metadata()?.modified()?;
+        // A prepublication intent has no dispatch attempt or lock timestamp yet.
+        let first = if record.attempts == 0 {
+            latest
+        } else {
+            fs::metadata(post_lock_path(state, id)?)?.modified()?
+        };
         if now.duration_since(first).unwrap_or_default() >= RETRY_WINDOW {
             Retry::Expired
         } else if now.duration_since(latest).unwrap_or_default() >= RETRY_INTERVAL {

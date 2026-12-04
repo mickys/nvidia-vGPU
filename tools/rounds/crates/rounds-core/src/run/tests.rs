@@ -97,8 +97,14 @@ impl<'a> Backend for &'a Fake<'a> {
     fn post_result(&self, result: &Document) -> io::Result<()> {
         self.posts.fetch_add(1, Ordering::Relaxed);
         let path = self.state.path(format!("runs/{}/result.json", result.job_id))?;
-        assert_eq!(fs::read(path)?, result.encode()?);
-        let _scheduler = self.state.lock("scheduler", Duration::ZERO)?;
+        assert_eq!(
+            fs::read(path).expect("post requires the published result"),
+            result.encode()?
+        );
+        let _scheduler = self
+            .state
+            .lock("scheduler", Duration::ZERO)
+            .expect("post runs outside scheduler");
         let slot: Value = serde_json::from_slice(&fs::read(self.state.path("state/slots/c01.json")?)?)?;
         assert_eq!(slot["state"], "leased");
         assert_eq!(slot["lease_job"], result.job_id);

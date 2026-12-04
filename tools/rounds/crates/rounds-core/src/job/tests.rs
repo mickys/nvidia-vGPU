@@ -3138,6 +3138,35 @@ mod pt22 {
     }
 
     #[test]
+    fn run_post_intent_survives_kill_at_result_publication() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let mut spec = queued(0);
+        spec.caller.card = Some(476);
+        let id = spec.job_id.clone();
+        let paths = JobPaths::new(&state, &id).unwrap();
+        state.scheduler().unwrap().submit(spec, None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let mut child = checkpoint_child(
+            &fixture,
+            "pt22::run_finish_checkpoint_child",
+            "result-published",
+            &marker,
+        );
+        wait_marker(&mut child, &marker, "result-published");
+        drop(child);
+
+        assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+        let bytes = fs::read(paths.run.join("result.json")).unwrap();
+        let intent: crate::board::PostRecord = read_json(&state.path(format!("state/posts/{id}.json")).unwrap())
+            .unwrap()
+            .expect("published run must have a durable post intent");
+        assert_eq!(intent.card, 476);
+        assert_eq!(intent.result_sha256, crate::exchange::stdin_digest(&bytes));
+        assert_eq!(intent.attempts, 0);
+    }
+
+    #[test]
     fn cancel_first_seen_at_end_step_one_leaves_slot_needing_reset() {
         let fixture = Fixture::new();
         let state = state(&fixture);

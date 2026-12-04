@@ -2330,6 +2330,17 @@ fn write_result(state: &State, paths: &JobPaths, document: &Document) -> io::Res
         if let Some(bad) = document.verify_evidence(&paths.run).first() {
             return Err(invalid(format!("result evidence failed verification: {}", bad.path)));
         }
+        // A restart may retire this job as soon as the result exists. Make
+        // its retry record durable first, using exactly the bytes to be posted.
+        if document.kind == "run"
+            && document.request["no_post"] != true
+            && let Some(card) = document.caller.card
+        {
+            state.json(
+                format!("state/posts/{}.json", document.job_id),
+                &crate::board::PostRecord::pending(document, card, &bytes),
+            )?;
+        }
         state.write(paths.run.join("result.json"), &bytes)?;
     }
     checkpoint("result-published");
