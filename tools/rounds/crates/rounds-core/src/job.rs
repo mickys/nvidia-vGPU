@@ -1008,6 +1008,11 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
                 {
                     "run interrupted before binding was recorded".into()
                 }
+                Ok(DeadJob::Published(_) | DeadJob::Archived(_)) => match state.check_removal(&paths.job) {
+                    Err(err) if err.kind() == io::ErrorKind::CrossesDevices => err.to_string(),
+                    Err(err) => return Err(err),
+                    Ok(()) => continue,
+                },
                 Ok(_) => continue,
             };
             ("internal", Some(serde_json::json!({"message": message})))
@@ -1690,7 +1695,14 @@ impl<'a> Job<'a> {
             return Err(error);
         }
         checkpoint("end-5-locked");
-        remove_job(self.state, &mut event, &self.paths)?;
+        remove_job(self.state, &mut event, &self.paths).map_err(|error| {
+            if error.kind() == io::ErrorKind::CrossesDevices {
+                // A live job that cannot finish step 5 requires operator attention.
+                io::Error::other(error)
+            } else {
+                error
+            }
+        })?;
         Ok(self.result)
     }
 

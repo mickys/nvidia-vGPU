@@ -5431,3 +5431,42 @@ fn heavy_step_admission_applies_disk_refusal_and_journals_admission() {
     );
     job.finish(Status::Pass, "passed").unwrap();
 }
+
+#[test]
+fn job_end_mount_refused_before_removing() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(id)).unwrap();
+    drop(scheduler);
+    let path = job.paths.job.clone();
+    let mount = path.join("nested");
+    fs::create_dir(&mount).unwrap();
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(mount.clone())));
+    let result = job.finish(Status::Pass, "completed");
+    let recovery = state.scheduler();
+    let attention = status(&state);
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+
+    let error = crate::work::Error::from(result.unwrap_err());
+    assert_eq!(error.code, 70);
+    assert!(error.reason.contains("unmount it before retrying"));
+    assert!(mount.is_dir());
+    assert_eq!(job_ops(&state, id), [Op::Intent, Op::Created]);
+    drop(recovery.unwrap());
+    assert!(
+        attention
+            .unwrap()
+            .attention
+            .iter()
+            .any(|entry| entry.id == *id && entry.reason == "internal")
+    );
+
+    drop(state.scheduler().unwrap());
+    assert!(!path.exists());
+    assert_eq!(
+        job_ops(&state, id),
+        [Op::Intent, Op::Created, Op::Removing, Op::Removed]
+    );
+}

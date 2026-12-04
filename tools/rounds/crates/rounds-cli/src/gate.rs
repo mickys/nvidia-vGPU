@@ -502,7 +502,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
         job.result_mut().block.insert("gate".into(), block);
         let doc = job
             .finish(Status::Infra, "gate toolchain verification failed")
-            .map_err(infra)?;
+            .map_err(|err| error(70, err.to_string()))?;
         return Ok(doc);
     }
     let driver = (verification.driver.status == "verified").then(|| verify.toolchains.join(driver_digest));
@@ -523,7 +523,9 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
         block["cache"]["hit"] = json!(true);
         block["cache"]["source_job"] = json!(source.job_id);
         job.result_mut().block.insert("gate".into(), block);
-        let doc = job.finish(Status::Pass, "gate passed").map_err(infra)?;
+        let doc = job
+            .finish(Status::Pass, "gate passed")
+            .map_err(|err| error(70, err.to_string()))?;
         return Ok(doc);
     }
     let (rows, infra_failure) = execute_suites(suites, |suite| {
@@ -792,8 +794,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                 },
             )
         },
-    )
-    .map_err(infra)?;
+    )?;
     Ok(doc)
 }
 
@@ -856,10 +857,10 @@ fn publish_gate(
     finish: impl FnOnce() -> io::Result<Document>,
     cacheable: bool,
     write_pointer: impl FnOnce(Status) -> io::Result<()>,
-) -> io::Result<Document> {
-    let doc = finish()?;
+) -> Result<Document, Error> {
+    let doc = finish().map_err(|err| error(70, err.to_string()))?;
     if cacheable && doc.status == Status::Pass {
-        write_pointer(doc.status)?;
+        write_pointer(doc.status).map_err(infra)?;
     }
     Ok(doc)
 }
@@ -1059,6 +1060,18 @@ mod tests {
     pub(super) fn sample_document() -> Document {
         let bytes = include_bytes!("../../../tests/fixtures/results/gate.json");
         Document::decode(bytes).unwrap()
+    }
+
+    #[test]
+    fn gate_finish_failure_is_internal() {
+        let result = publish_gate(
+            || Err(io::Error::other("job removal refused")),
+            true,
+            |_| panic!("failed finish must not publish a cache pointer"),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.code, 70);
+        assert_eq!(error.reason, "job removal refused");
     }
 
     #[test]

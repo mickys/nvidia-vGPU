@@ -374,6 +374,7 @@ pub(crate) fn checked_path(state: &State, event: &Event) -> io::Result<PathBuf> 
         "artifact" if digest(id) => "artifacts",
         "reference" if digest(id) => "artifacts/references",
         "toolchain" if digest(id) => "toolchain",
+        // Defense in depth behind the exact ledger path check below.
         "work" if crate::work::valid_work_id(id) => "work",
         "cache" if digest(id) => "state/gate",
         _ => return Err(invalid(format!("invalid {} ID in gc ledger: {id}", event.kind))),
