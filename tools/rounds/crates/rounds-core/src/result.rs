@@ -284,7 +284,12 @@ impl From<&Document> for Pending {
 #[cfg(unix)]
 impl Pending {
     pub(crate) fn result(self, admission: Admission) -> Document {
-        let block = std::collections::BTreeMap::from([(self.kind.clone(), serde_json::json!({}))]);
+        let body = if self.kind == "build" {
+            serde_json::json!({"artifact": null, "compare": null, "compare_unmatched": null, "repro": null})
+        } else {
+            serde_json::json!({})
+        };
+        let block = std::collections::BTreeMap::from([(self.kind.clone(), body)]);
         Document {
             schema: self.schema,
             kind: self.kind,

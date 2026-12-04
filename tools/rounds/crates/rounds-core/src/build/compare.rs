@@ -284,7 +284,6 @@ pub(super) fn execute(
             )
         }
     };
-    complete_build_block(job.result_mut());
     Ok(job.finish(status, &summary)?)
 }
 

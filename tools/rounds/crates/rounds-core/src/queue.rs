@@ -205,6 +205,17 @@ fn denied(message: &str) -> io::Error {
 }
 
 impl Scheduler<'_> {
+    fn used_job_id(&self, id: &str) -> io::Result<bool> {
+        let state = self.state();
+        Ok(state.path(queue_path(id)?)?.try_exists()?
+            || state
+                .ledger()?
+                .events()
+                .iter()
+                .any(|entry| entry.kind == "job" && entry.id == id)
+            || cancelled(state, id)?)
+    }
+
     pub fn submit(&self, mut spec: Pending, priority: Option<u8>) -> io::Result<()> {
         let priority = priority.unwrap_or(5);
         let id = &spec.job_id;
@@ -219,14 +230,7 @@ impl Scheduler<'_> {
             }
             validate_slot_request(&spec)?;
         }
-        if state.path(&path)?.try_exists()?
-            || state
-                .ledger()?
-                .events()
-                .iter()
-                .any(|entry| entry.kind == "job" && entry.id == *id)
-            || cancelled(state, id)?
-        {
+        if self.used_job_id(id)? {
             return Err(denied("job ID already used"));
         }
         spec.admission = None;
@@ -1015,6 +1019,67 @@ fn blocks_slots(state: &State, spec: &Pending) -> io::Result<bool> {
     } else {
         Ok(spec.request["slot"].is_null())
     }
+}
+
+/// Submit at most one build for the latest occurrence of a daily schedule.
+pub fn submit_scheduled_build(
+    state: &State,
+    name: &str,
+    now: SystemTime,
+    utc_offset: Duration,
+    prepare: impl FnOnce(String) -> io::Result<Pending>,
+) -> io::Result<Option<String>> {
+    const DAY: u64 = 86_400;
+    let offset = utc_offset.as_secs();
+    if offset >= DAY {
+        return Err(invalid("daily UTC offset must be less than one day"));
+    }
+    let Ok(elapsed) = now.duration_since(SystemTime::UNIX_EPOCH) else {
+        return Ok(None);
+    };
+    let Some(since_first) = elapsed.as_secs().checked_sub(offset) else {
+        return Ok(None);
+    };
+    // Unix day boundaries are UTC. Before today's cutoff the latest due
+    // occurrence is yesterday's; after downtime only the latest is eligible.
+    let seconds = since_first / DAY * DAY + offset;
+    let occurrence = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let digest = crate::sha256(name.as_bytes())?;
+    let marker = state.path(format!("state/schedule/{digest}.json"))?;
+    let already_current = || -> io::Result<bool> { Ok(read_json::<u64>(&marker)?.is_some_and(|last| last >= seconds)) };
+    if already_current()? {
+        return Ok(None);
+    }
+
+    // The stable ID bridges a kill between the queue commit and the marker
+    // write. Queue entries, the ledger and cancellations all reserve it.
+    let stamp = crate::state::utc_at(occurrence).replace(['-', ':'], "");
+    let id = format!("build-{stamp}-{}", &digest[..8]);
+    {
+        let scheduler = state.scheduler()?;
+        if already_current()? {
+            return Ok(None);
+        }
+        if scheduler.used_job_id(&id)? {
+            state.json(&marker, &seconds)?;
+            return Ok(None);
+        }
+    }
+
+    let spec = prepare(id.clone())?;
+    if spec.job_id != id || spec.kind != "build" || spec.caller.role != Role::Coordinator {
+        return Err(invalid("invalid scheduled build envelope"));
+    }
+    let scheduler = state.scheduler()?;
+    if already_current()? {
+        return Ok(None);
+    }
+    let submitted = !scheduler.used_job_id(&id)?;
+    if submitted {
+        scheduler.submit(spec, None)?;
+    }
+    state.json(marker, &seconds)?;
+    Ok(submitted.then_some(id))
 }
 
 /// Poll the control plane while workers run. Completion wakes dispatch

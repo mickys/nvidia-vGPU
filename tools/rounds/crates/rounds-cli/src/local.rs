@@ -664,6 +664,14 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn scheduled_build_request(args: &[OsString]) -> Result<rounds_core::build::Request<'_>, Error> {
+    match parse(args)? {
+        Command::Build(request) => Ok(request),
+        _ => Err(error(64, "expected scheduled build arguments")),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn execute_build(
     state: &State,
     caller: &Caller,
@@ -671,48 +679,14 @@ fn execute_build(
     json: bool,
     job_id: &mut Option<String>,
 ) -> Result<(String, u8), Error> {
-    use rounds_core::build::{self, Config};
-    use rounds_core::result::Tool;
-
+    use rounds_core::build;
     build::check_request(state, caller, &request)?;
     let rounds = std::env::current_exe()?.canonicalize()?;
-    let installed = rounds.parent().ok_or_else(|| error(70, "binary has no parent"))?;
-    let path = installed.join("config/rounds.toml");
+    let path = rounds.with_file_name("config").join("rounds.toml");
     let config: toml::Value =
         toml::from_str(&std::fs::read_to_string(path)?).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
-    let digest = config
-        .get("toolchain")
-        .and_then(|table| table.get("driver"))
-        .and_then(toml::Value::as_str)
-        .ok_or_else(|| error(2, "missing [toolchain].driver"))?;
-    let jobs = config
-        .get("budget")
-        .and_then(|table| table.get("build_jobs"))
-        .and_then(toml::Value::as_integer)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or_else(|| error(2, "invalid [budget].build_jobs"))?;
-    let tool = Tool {
-        tool_id: installed.file_name().unwrap_or_default().to_string_lossy().into(),
-        commit: option_env!("ROUNDS_COMMIT").unwrap_or_default().into(),
-        binary_sha256: rounds_core::sha256_file(&rounds)?,
-        rust_toolchain: toml::from_str::<toml::Value>(include_str!("../../../../rust-toolchain.toml"))
-            .map_err(|err| error(70, err.to_string()))?["toolchain"]["channel"]
-            .as_str()
-            .ok_or_else(|| error(70, "missing Rust toolchain channel"))?
-            .into(),
-    };
-    let document = build::execute(
-        state,
-        caller,
-        &Config {
-            rounds: &rounds,
-            digest,
-            jobs,
-            tool,
-        },
-        &request,
-    )?;
+    let settings = BuildSettings::load(rounds, &config)?;
+    let document = build::execute(state, caller, &settings.config(), &request)?;
     *job_id = Some(document.job_id.clone());
     let output = if json {
         json_output(&document)?
@@ -720,6 +694,63 @@ fn execute_build(
         format!("{}\n", document.summary)
     };
     Ok((output, document.exit_code))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct BuildSettings {
+    rounds: std::path::PathBuf,
+    digest: String,
+    jobs: u32,
+    tool: rounds_core::result::Tool,
+}
+
+#[cfg(target_os = "linux")]
+impl BuildSettings {
+    pub(super) fn load(rounds: std::path::PathBuf, config: &toml::Value) -> Result<Self, Error> {
+        use rounds_core::result::Tool;
+        let installed = rounds.parent().ok_or_else(|| error(70, "binary has no parent"))?;
+        let digest = config
+            .get("toolchain")
+            .and_then(|table| table.get("driver"))
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| error(2, "missing [toolchain].driver"))?;
+        let jobs = config
+            .get("budget")
+            .and_then(|table| table.get("build_jobs"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| error(2, "invalid [budget].build_jobs"))?;
+        let tool = Tool {
+            tool_id: installed.file_name().unwrap_or_default().to_string_lossy().into(),
+            commit: option_env!("ROUNDS_COMMIT").unwrap_or_default().into(),
+            binary_sha256: rounds_core::sha256_file(&rounds)?,
+            rust_toolchain: toml::from_str::<toml::Value>(include_str!("../../../../rust-toolchain.toml"))
+                .map_err(|err| error(70, err.to_string()))?["toolchain"]["channel"]
+                .as_str()
+                .ok_or_else(|| error(70, "missing Rust toolchain channel"))?
+                .into(),
+        };
+        Ok(Self {
+            rounds,
+            digest: digest.into(),
+            jobs,
+            tool,
+        })
+    }
+
+    pub(super) fn config(&self) -> rounds_core::build::Config<'_> {
+        rounds_core::build::Config {
+            rounds: &self.rounds,
+            digest: &self.digest,
+            jobs: self.jobs,
+            tool: self.tool.clone(),
+        }
+    }
+
+    pub(super) fn jobs(&self) -> u32 {
+        self.jobs
+    }
 }
 
 #[derive(Serialize)]
