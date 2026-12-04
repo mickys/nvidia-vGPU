@@ -625,11 +625,10 @@ fn build_replay_inputs(tree_var: &str) -> io::Result<Option<(PathBuf, PathBuf, S
     let tree = tree
         .into_string()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{tree_var} is not UTF-8")))?;
-    Ok(Some((
-        PathBuf::from(site).canonicalize()?,
-        PathBuf::from(binary).canonicalize()?,
-        tree,
-    )))
+    let site = PathBuf::from(site).canonicalize()?;
+    let state = rounds_core::state::State::open(&site)?;
+    rounds_core::job::Measurement::require_cpu_fixture(&state)?;
+    Ok(Some((site, PathBuf::from(binary).canonicalize()?, tree)))
 }
 
 fn verify_build_result(site: &Path, binary: &Path, result: &serde_json::Value) -> io::Result<()> {

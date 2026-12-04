@@ -5335,11 +5335,30 @@ fn recent_admissions_only_counts_fresh_live_jobs() {
     assert_eq!(recent[0].0, fixture.1);
     assert_eq!(recent[0].1.cpus, planned.cpus);
     assert_eq!(recent[0].1.mem_gib, planned.mem_gib);
-    let sample = Measurement::sample_cpu().unwrap();
+    let sample = CpuSample::fixture(5.0);
     let measured = Measurement::read(state.tmp(), &sample).unwrap();
     let (_, side_a) = crate::build::measure_build(&scheduler, &measured, planned, 0).unwrap();
     assert_eq!(side_a.recent_admitted, std::slice::from_ref(&fixture.1));
     drop((live_job, old_job));
+}
+
+#[test]
+fn cpu_fixture_requires_a_marker_at_a_temporary_test_root() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    assert!(fixture_cpu(&state).unwrap().is_none());
+
+    let marker = state.tmp().join("test-admission-cpu");
+    fs::write(&marker, "5\n").unwrap();
+    let sample = Measurement::sample_cpu(&state).unwrap();
+    assert_eq!(sample.percent, 5.0);
+    assert_eq!(sample.cpus, 32);
+
+    let nested = fixture.0.join("rounds-other-site");
+    fs::create_dir_all(nested.join("src/.git")).unwrap();
+    fs::create_dir_all(nested.join("tmp")).unwrap();
+    fs::copy(&marker, nested.join("tmp/test-admission-cpu")).unwrap();
+    assert!(fixture_cpu(&State::open(&nested).unwrap()).unwrap().is_none());
 }
 
 #[test]

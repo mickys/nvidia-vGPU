@@ -397,7 +397,13 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
             binding: None,
             block: BTreeMap::from([("gate".into(), json!({}))]),
         },
-        Measurement::sample_cpu,
+        || {
+            #[cfg(test)]
+            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                return Ok(rounds_core::job::CpuSample::fixture(5.0));
+            }
+            Measurement::sample_cpu(state)
+        },
         |scheduler, sample, waited_ms| {
             #[cfg(test)]
             if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {

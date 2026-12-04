@@ -7,6 +7,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-admission = []
+
 [dependencies]
 serde.workspace = true
 regex.workspace = true

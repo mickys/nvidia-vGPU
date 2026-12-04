@@ -831,7 +831,13 @@ pub fn run_local(
         backend,
         spec,
         priority,
-        || measure_admission(state, Measurement::sample_cpu, |cpu| read_measurement(state, &cpu)),
+        || {
+            measure_admission(
+                state,
+                || Measurement::sample_cpu(state),
+                |cpu| read_measurement(state, &cpu),
+            )
+        },
         || thread::sleep(RETRY),
     )
 }
@@ -1027,7 +1033,13 @@ pub fn schedule(
     dispatch(
         state,
         backend,
-        || measure_admission(state, Measurement::sample_cpu, |cpu| read_measurement(state, &cpu)),
+        || {
+            measure_admission(
+                state,
+                || Measurement::sample_cpu(state),
+                |cpu| read_measurement(state, &cpu),
+            )
+        },
         &mut poll,
     )
 }

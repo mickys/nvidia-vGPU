@@ -72,6 +72,36 @@ impl State {
     }
 }
 
+// Cargo builds the CLI integration-test executable with the dev-only feature.
+#[cfg(any(test, feature = "test-admission"))]
+fn fixture_cpu(state: &State) -> io::Result<Option<CpuSample>> {
+    let root = state.tmp().parent().expect("state tmp has a workspace root");
+    let Ok(temp) = std::env::temp_dir().canonicalize() else {
+        return Ok(None);
+    };
+    if root.parent() != Some(temp.as_path())
+        || !root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rounds-"))
+    {
+        return Ok(None);
+    }
+    let marker = state.tmp().join("test-admission-cpu");
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {
+            let percent: f64 = fs::read_to_string(marker)?.trim().parse().map_err(io::Error::other)?;
+            if !(0.0..=100.0).contains(&percent) {
+                return Err(invalid("fixture CPU percent is outside 0..=100"));
+            }
+            Ok(Some(CpuSample::fixture(percent)))
+        }
+        Ok(_) => Err(invalid("fixture CPU measurement must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Measurement {
     pub cpu_percent: f64,
@@ -88,13 +118,38 @@ pub struct CpuSample {
 }
 
 impl CpuSample {
+    #[cfg(any(test, feature = "test-admission"))]
+    pub fn fixture(percent: f64) -> Self {
+        Self {
+            percent,
+            cpus: 32,
+            ended: Instant::now(),
+        }
+    }
+
     pub fn is_stale(&self) -> bool {
         self.ended.elapsed() > Duration::from_secs(5)
     }
 }
 
 impl Measurement {
-    pub fn sample_cpu() -> io::Result<CpuSample> {
+    /// Require the same fixed CPU sample for externally prepared replay sites.
+    #[cfg(any(test, feature = "test-admission"))]
+    pub fn require_cpu_fixture(state: &State) -> io::Result<()> {
+        if fixture_cpu(state)?.is_some_and(|sample| sample.percent == 5.0) {
+            return Ok(());
+        }
+        Err(invalid(
+            "replay needs a temporary rounds-* site with tmp/test-admission-cpu set to 5",
+        ))
+    }
+
+    pub fn sample_cpu(_state: &State) -> io::Result<CpuSample> {
+        #[cfg(any(test, feature = "test-admission"))]
+        if let Some(sample) = fixture_cpu(_state)? {
+            return Ok(sample);
+        }
+
         fn cpu() -> io::Result<(u64, u64, u32)> {
             let stat = fs::read_to_string("/proc/stat")?;
             let mut lines = stat.lines();

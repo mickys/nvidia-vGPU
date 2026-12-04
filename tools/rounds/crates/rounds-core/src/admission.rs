@@ -150,7 +150,7 @@ pub fn check(state: &State, job_id: &str, step: &str, planned: Bounds) -> io::Re
         step,
         planned,
         None,
-        Measurement::sample_cpu,
+        || Measurement::sample_cpu(state),
         Measurement::read,
     )
 }
