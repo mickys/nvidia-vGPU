@@ -44,7 +44,7 @@ pub(in super::super) fn execute(
     let candidates = batch.candidates(refs)?;
     if flags.contains("--no-wait") {
         let mut first = batch
-            .prepare(&candidates, 0, &BTreeSet::new())?
+            .prepare(&candidates, &candidates, 0, &BTreeSet::new())?
             .into_iter()
             .next()
             .ok_or_else(|| error(70, "batch prepared no runs"))?;
@@ -55,7 +55,7 @@ pub(in super::super) fn execute(
     }
     let mut results = Vec::new();
     bisect(&candidates, |group, step, retry| {
-        let documents = batch.probe(group, step, retry)?;
+        let documents = batch.probe(group, &candidates, step, retry)?;
         let verdict = verdict(&documents)?;
         for doc in documents {
             results.push(serde_json::to_value(doc).map_err(io::Error::other)?);
@@ -102,7 +102,7 @@ pub(super) fn resume(state: &State, first: &Document, shutdown: &dyn Fn() -> boo
             step_reached = step;
             queue::check_shutdown(shutdown)?;
             if step == 0 {
-                let jobs = batch.prepare_tree(group, step, &first.inputs.tree, commit, retry)?;
+                let jobs = batch.prepare_tree(group, &candidates, step, &first.inputs.tree, commit, retry)?;
                 let remaining = jobs
                     .into_iter()
                     .filter(|spec| spec.inputs.profile != first.inputs.profile);
@@ -110,7 +110,7 @@ pub(super) fn resume(state: &State, first: &Document, shutdown: &dyn Fn() -> boo
                 documents.extend(batch.run_jobs(remaining)?);
                 verdict(&documents)
             } else {
-                verdict(&batch.probe(group, step, retry)?)
+                verdict(&batch.probe(group, &candidates, step, retry)?)
             }
         })
     })();
@@ -244,7 +244,13 @@ impl<'a> BatchRun<'a> {
             .collect()
     }
 
-    fn prepare(&self, candidates: &[Candidate], step: u32, retry: &BTreeSet<String>) -> Result<Vec<Pending>, Error> {
+    fn prepare(
+        &self,
+        candidates: &[Candidate],
+        selectors: &[Candidate],
+        step: u32,
+        retry: &BTreeSet<String>,
+    ) -> Result<Vec<Pending>, Error> {
         queue::check_shutdown(self.shutdown)?;
         let state = self.deployment.state;
         let scratch = state.path(format!("batch-{}", job_id("run")?))?;
@@ -252,12 +258,13 @@ impl<'a> BatchRun<'a> {
         let combined = self.combine(&scratch, candidates);
         state.remove(&scratch)?;
         let (tree, commit) = combined?;
-        self.prepare_tree(candidates, step, &tree, &commit, retry)
+        self.prepare_tree(candidates, selectors, step, &tree, &commit, retry)
     }
 
     fn prepare_tree(
         &self,
         candidates: &[Candidate],
+        selectors: &[Candidate],
         step: u32,
         tree: &str,
         commit: &str,
@@ -298,16 +305,14 @@ impl<'a> BatchRun<'a> {
         let mut jobs = Vec::new();
         for (profile, plan) in &plans {
             let mut spec = request.pending(profile, plan)?;
-            spec.request["batch"] = serde_json::to_value(Batch {
-                refs: refs.clone(),
-                attribution: attribution(
-                    candidates
-                        .iter()
-                        .map(|candidate| (candidate.reference(), &candidate.tests)),
-                    plan.tests(),
-                ),
-                bisect_steps: step,
-            })
+            spec.request["batch"] = serde_json::to_value(batch_block(
+                &refs,
+                selectors
+                    .iter()
+                    .map(|candidate| (candidate.reference(), &candidate.tests)),
+                plan.tests(),
+                step,
+            ))
             .map_err(io::Error::other)?;
             jobs.push((plan, spec));
         }
@@ -334,8 +339,14 @@ impl<'a> BatchRun<'a> {
         Ok(jobs.into_iter().map(|(_, spec)| spec).collect())
     }
 
-    fn probe(&self, candidates: &[Candidate], step: u32, retry: &BTreeSet<String>) -> Result<Vec<Document>, Error> {
-        self.run_jobs(self.prepare(candidates, step, retry)?)
+    fn probe(
+        &self,
+        candidates: &[Candidate],
+        selectors: &[Candidate],
+        step: u32,
+        retry: &BTreeSet<String>,
+    ) -> Result<Vec<Document>, Error> {
+        self.run_jobs(self.prepare(candidates, selectors, step, retry)?)
     }
 
     fn run_jobs(&self, jobs: impl IntoIterator<Item = Pending>) -> Result<Vec<Document>, Error> {
@@ -398,23 +409,38 @@ fn refuse_high(reference: &str, risk: RiskClass) -> Result<(), Error> {
     Ok(())
 }
 
-fn attribution<'a>(
-    candidates: impl IntoIterator<Item = (&'a str, &'a BTreeSet<String>)>,
+fn batch_block<'a>(
+    refs: &[String],
+    selectors: impl IntoIterator<Item = (&'a str, &'a BTreeSet<String>)>,
     tests: &[String],
-) -> Vec<Attribution> {
+    step: u32,
+) -> Batch {
+    let selectors: Vec<_> = selectors.into_iter().collect();
+    let in_probe = |reference: &str| refs.iter().any(|current| current == reference);
+    let selected_here: BTreeSet<_> = selectors
+        .iter()
+        .filter(|(reference, _)| in_probe(reference))
+        .flat_map(|(_, selected)| selected.iter())
+        .collect();
     let mut attribution = Vec::new();
-    for (reference, owned) in candidates {
+    for (reference, selected) in selectors {
+        let local = in_probe(reference);
         attribution.extend(
             tests
                 .iter()
-                .filter(|test| owned.contains(*test))
+                .filter(|test| selected.contains(*test) && (local || !selected_here.contains(*test)))
                 .map(|test| Attribution {
                     test: test.clone(),
                     r#ref: reference.to_owned(),
+                    carried: !local,
                 }),
         );
     }
-    attribution
+    Batch {
+        refs: refs.to_vec(),
+        attribution,
+        bisect_steps: step,
+    }
 }
 
 #[cfg(test)]
@@ -524,7 +550,8 @@ collectors = []
         let b = BTreeSet::from(["beta".into()]);
         let c = BTreeSet::from(["gamma".into()]);
         let mut isolated = Vec::new();
-        bisect(&[("a", &a), ("b", &b), ("c", &c)], |group, step, retry| {
+        let selectors = [("a", &a), ("b", &b), ("c", &c)];
+        bisect(&selectors, |group, step, retry| {
             let tree = if group.iter().any(|(reference, _)| *reference == "a") {
                 &full
             } else {
@@ -547,6 +574,19 @@ collectors = []
                 return Ok(Verdict::Pass);
             }
             if let [(reference, _)] = group {
+                let refs = [(*reference).to_owned()];
+                let result = batch_block(&refs, selectors, tests, step);
+                assert_eq!(
+                    serde_json::to_value(result).unwrap(),
+                    json!({
+                        "refs": ["b"],
+                        "attribution": [
+                            {"test": "alpha", "ref": "a", "carried": true},
+                            {"test": "beta", "ref": "b"}
+                        ],
+                        "bisect_steps": step,
+                    }),
+                );
                 isolated.push(*reference);
             }
             Ok(Verdict::Fail(failed))
@@ -621,7 +661,13 @@ collectors = []
     fn batch_attributes_shared_and_distinct_tests_to_candidates() {
         let a = BTreeSet::from(["shared".into(), "alpha".into()]);
         let b = BTreeSet::from(["shared".into(), "beta".into()]);
-        let rows = attribution([("ref-a", &a), ("ref-b", &b)], &["shared".into(), "beta".into()]);
+        let rows = batch_block(
+            &["ref-a".into(), "ref-b".into()],
+            [("ref-a", &a), ("ref-b", &b)],
+            &["shared".into(), "beta".into()],
+            0,
+        )
+        .attribution;
         assert_eq!(
             rows.iter()
                 .map(|row| (row.test.as_str(), row.r#ref.as_str()))
