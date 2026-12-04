@@ -43,7 +43,7 @@ A pass requires the named test to execute and pass. The evidence is
 | crash-recovery | rounds-core | `scheduler_recovers_submit_after_kill_at_each_publication_boundary` | Kill the submitting process at nine checkpoints. Scheduler recovery reconciles the ref, gate and ledger. Resubmission succeeds and a second recovery adds no ledger entries. |
 | boot-failure | rounds-core | `run::tests::boot_failure` | The fake exhausted boot produces infra and a not-run test, stops the child and pulls logs. |
 | simulated-xid | rounds-core | `one_xid_quarantines_one_slot` | Inject a journal line through the watcher's replay feed. Follow the production watcher and leased-job paths to a quarantined result and slot record with Xid 31 and verified journal evidence. |
-| xid-attribution | rounds-core | `xid_does_not_quarantine_the_other_slot` | A second concurrent lease finishes normally while the attributed lease is quarantined. |
+| xid-attribution | rounds-core | `xid_does_not_quarantine_the_other_slot` | The attributed lease is quarantined. The second concurrent lease is not quarantined, reaches the fake backend and ends with that backend's `Infra` status (`fake job ran`); the drill shows the absence of quarantine, not a successful finish. |
 | xid-unattributed | rounds-core | `unmatched_pid_stops_host_and_quarantines_every_lease` | An unmatched PID stops admission and quarantines both leases with reason `xid-unattributed`. |
 | xid-persistence | rounds-core | `quarantine_copies_xid_to_slot_record` | Companion check for scheduler persistence of an already classified Xid 31. |
 
