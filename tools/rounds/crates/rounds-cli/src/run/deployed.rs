@@ -7,6 +7,7 @@ use rounds_core::result::{Caller, Document, Inputs, Pending, Status, Tool, job_i
 use rounds_core::run::{self, Backend, Child, Dispatcher, Lifecycle, Package, Plan, PulledEvidence, Selection};
 use rounds_core::runner_client::Client;
 use rounds_core::state::{State, invalid, utc_now};
+use rounds_core::toolchain::Verified;
 use rounds_core::work::Error;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -74,7 +75,10 @@ impl<'a> Deployment<'a> {
             tool_id: identity.tool_id,
             commit: identity.commit,
             binary_sha256: rounds_core::sha256_file(&binary)?,
-            rust_toolchain: "rust-1.100.0".into(),
+            rust_toolchain: Verified::open(&state.path("toolchain")?, crate::gate::RUST)
+                .map_err(|err| error(2, format!("cannot verify Rust toolchain: {err}")))?
+                .digest()
+                .to_owned(),
         };
         Ok(Self {
             state,
@@ -249,6 +253,7 @@ impl SlotBackend for DaemonBackend<'_> {
         let spec = job.result_mut();
         if spec.tool.tool_id != deployment.tool.tool_id
             || spec.tool.binary_sha256 != deployment.tool.binary_sha256
+            || spec.tool.rust_toolchain != deployment.tool.rust_toolchain
             || spec.inputs.toolchain != deployment.settings.toolchain.driver
         {
             return Err(invalid("queued run was submitted under a different tool or toolchain"));
