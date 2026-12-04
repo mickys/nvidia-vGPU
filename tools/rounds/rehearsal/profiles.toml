@@ -1,0 +1,6 @@
+schema = 1
+
+[profile.default]
+description = "Shipped configuration"
+risk = "user-mode"
+switches = {}

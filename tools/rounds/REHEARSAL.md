@@ -27,7 +27,7 @@ drill() {
 }
 ```
 
-All nine drills here are **offline**. The assertions use private Git
+All drills here are **offline**. The assertions use private Git
 repositories, fake host/runner responses or private local processes.
 A pass requires the named test to execute and pass. The evidence is
 `$E/<id>.log`, including for a failing invocation.
@@ -42,7 +42,15 @@ A pass requires the named test to execute and pass. The evidence is
 | killed-job | rounds-core | `killed_jobs_recover_at_transaction_boundaries` | A killed job is finalized by recovery at each tested transaction boundary. |
 | crash-recovery | rounds-core | `scheduler_recovers_submit_after_kill_at_each_publication_boundary` | Kill the submitting process at nine checkpoints. Scheduler recovery reconciles the ref, gate and ledger. Resubmission succeeds and a second recovery adds no ledger entries. |
 | boot-failure | rounds-core | `run::tests::boot_failure` | The fake exhausted boot produces infra and a not-run test, stops the child and pulls logs. |
-| simulated-xid | rounds-core | `quarantine_copies_xid_to_slot_record` | The fake Xid quarantines the slot and the persisted slot record carries code 31. |
+| simulated-xid | rounds-core | `one_xid_quarantines_one_slot` | Inject a journal line through the watcher's replay feed. Follow the production watcher and leased-job paths to a quarantined result and slot record with Xid 31 and verified journal evidence. |
+| xid-attribution | rounds-core | `xid_does_not_quarantine_the_other_slot` | A second concurrent lease finishes normally while the attributed lease is quarantined. |
+| xid-unattributed | rounds-core | `unmatched_pid_stops_host_and_quarantines_every_lease` | An unmatched PID stops admission and quarantines both leases with reason `xid-unattributed`. |
+| xid-persistence | rounds-core | `quarantine_copies_xid_to_slot_record` | Companion check for scheduler persistence of an already classified Xid 31. |
+
+The journal-input drills depend on PT-30 (`4074b9bd1`) landing in the same
+batch. Run them on the integrated tree and retain each log. Their fake
+journal feed calls `follow_journal` and checks the result of `run_leased`.
+The persistence companion alone cannot satisfy the simulated Xid drill.
 
 Also run `drill submit-gate rounds-cli submit_propagates_a_failed_gate_without_writing_any_ref`
 to verify submit's failure path and
@@ -101,9 +109,6 @@ difference is explicitly checked so any additional change fails.
         else
             test "$replay" = "$merged"
         fi
-        if ! git cat-file -e "$merged:windrivers2/profiles.toml" 2>/dev/null; then
-            printf '%s full rounds gate comparison blocked (historical tree has no profiles.toml)\n' "$id"
-        fi
     done <<'RECORDS'
 29-r3 card29-committed-buffer-r3/source.patch ceefc81b407888635b4506fb2ab26e0e233707218abb85c4c6faf83775b94977 4366e287a0ec728e3f8313a0209bcfdb1d164fae f6ebf601199e7df08004a85e0fe5240e8bb8cba5 257ba73abc79a169b7bbd983621cf9ec975b57b9
 29-r4 card29-committed-buffer-r4/source.patch 362590d4ee18608a1c471116f9c3b5c72037c69e828f9d6ad26bb7285d03d4cc 257ba73abc79a169b7bbd983621cf9ec975b57b9 53b03aee01b5fff48afb8ccdc082311d6438b829 b81ae391865e95bd02351cf31257378e773a525d
@@ -139,25 +144,41 @@ each replay row's directory. The old outcomes to compare are:
 | #280 B | Internal D3D11 table, both bitness builds and C6 callback tests pass. | Offline-only patch-state validation. The handoff leaves native submission and a WARP comparison outstanding. |
 | #436 | Preserve reference-reader checks, executables and Wine control outputs. | Original handoff leaves native acceptance pending. See the r2 `NATIVE.md` for trial 6376 and the interactive reference-device procedure. |
 
-### New-route workflow on a compatible rehearsal baseline
+### Projected trees and same-scope comparisons
 
-The seven historical commits predate the profiles and test manifests required
-by the new tool. A historical Git tree can be reproduced exactly. A
-full build or gate on a tree with the migration prerequisites has a different
-tree ID. For each case record the exact projected base, submitted tree and
-reviewed merge tree as separate fields. Derive and review the projection
-before running any full gate. The historical replay above remains the
-independent check of the original trees.
+[The comparison inputs](rehearsal/gate-comparison.md) pin the projected
+trees and the exact scope and expected verdict of each check. Reproduce
+these IDs after the independent historical replay. Run the comparisons
+offline in separate rehearsal roots with private tool configurations. An
+individual suite result establishes only the corresponding historical
+check. Preserve the full suite receipt, its logs and the registry used.
 
-Use an initialized rehearsal root `R` under the installed binary's
-workspace `tmp/rehearsal/`, following DESIGN §§3.1, 4.0 and 13. Seed its
-independent mirror with the reviewed compatible baseline, without a remote
-push destination. Choose one `card`, approved `patch` (absolute path),
-and `label` per replay. For a single rehearsal train, the recorded merge
-order was #29 r3, #280 A, #280 B, #436, #265, #147, #29 r4. Use the author,
-reviewer and coordinator identities required by DESIGN for their respective
-commands. The named `work`, `ref`, `base_tree` and `submitted_tree` below
-come from the corresponding JSON receipts. Record each command and both
+### Offline submit and merge
+
+For each case use a fresh initialized rehearsal root `R` under a private
+installed-shaped tool's `tmp/rehearsal/`. For a historical-workflow
+replay, seed the private `src` main with a commit whose tree is the
+projected historical merge parent. Set the private repository's local
+`user.email`. Let `work start` initialize the mirror. Apply the original
+historical patch and expect the projected historical merge tree, except
+for #29 r4 where the expected tree is the projected reapplied tree with
+the present-pitch prerequisite. Compare the latter separately to the
+projected historical merge.
+
+For this offline replay use a reviewed private registry containing only
+the supported passing scoped suites for that case. Its default gate is
+the rehearsal workflow gate. Run intentional failure comparisons such as
+the #265 stock fixture separately. Keep the registry and scope with the
+receipts. If the rehearsal must also exercise the production full gate
+offline, use a migration-bearing baseline with the approved profile,
+manifest inventory and full gate targets. Record and approve the added
+compatibility changes and the exact extended tree IDs before running it.
+
+Use one `card`, approved `patch` (absolute path), and `label` per replay.
+The historical order was #29 r3, #280 A, #280 B, #436, #265, #147, #29 r4.
+Use the author, reviewer and coordinator identities required by DESIGN for
+their respective commands. The named `work`, `ref`, `base_tree` and
+`submitted_tree` come from the corresponding JSON receipts. Record each command and both
 streams plus exit status, preserving failures before stopping the sequence.
 
 ```bash
@@ -167,81 +188,112 @@ git -C "$work" write-tree
 rounds --root "$R" --json submit --card "$card" --path "$work" --title "Rehearsal: $label"
 rounds --root "$R" --json gate "$submitted_tree" --base "$base_tree" --card "$card" --no-cache
 rounds --root "$R" --json review "$ref" --verdict accepted --findings "$E/$label-findings.md"
-# Complete any required native run from the native section before merging.
+# Record required native qualification from the installed-root procedure below.
 rounds --root "$R" --json merge "$ref"
 git --git-dir="$R/tmp/mirror/vgpu-drivers.git" rev-parse 'main^{tree}'
 ```
 
 Retain receipts under `$E/$label/`. Compare the submit tree to the staged
-tree, and compare the final mirror tree to the expected projected merge
-tree. Review each legacy check against the corresponding new suite's status
-and logs in `$R/tmp/runs/<job>/evidence/gate/`. Save the submit gate, explicit
+tree, and compare the final mirror tree to the expected projected tree
+for the patch on the merge parent. Review each legacy check against the
+corresponding new suite's status and logs in `$R/tmp/runs/<job>/evidence/gate/`. Save the submit gate, explicit
 gate and merge gate result IDs and verify their evidence with
 `rounds --root "$R" result verify <job>`. Record unmatched checks and suite
 criteria explicitly. A skipped suite, unavailable prerequisite or an
 unexplained verdict difference leaves the comparison open. A rehearsal root
 must keep publication and board posts disabled.
 
-For an approved same-scope mapping, run the following comparison offline.
-Invoke `compare_gate make-test 0` and `compare_gate wddm-check 0` for the
-matching #147 merge checks, and `compare_gate test-umd 0` for its UMD test.
-The #29 and #265 switches, the #265 stock and adjusted fixtures, and the
-#280 table and export checks need mappings that preserve those exact
-inputs. The registry's standard suite result alone cannot prove those
-variants. Store the mapping and source log references with the receipts.
-
-```bash
-compare_gate() {
-    local suite=$1 expected=$2 actual
-    if rounds --root "$R" --json gate "$submitted_tree" --base "$base_tree" \
-        --card "$card" --suite "$suite" --no-cache \
-        >"$E/$label/$suite.json" 2>"$E/$label/$suite.stderr"; then
-        actual=0
-    else
-        actual=$?
-    fi
-    printf '%s expected_exit=%s actual_exit=%s\n' "$suite" "$expected" "$actual" \
-        >>"$E/$label/gate-comparison.log"
-    test "$actual" -eq "$expected"
-}
-```
-
-Check the result's suite details even when the numeric verdict matches.
-For example, exit 1 can also represent a missing prerequisite. The
-original trees have no compatible baseline projection in this card, so
-these comparisons remain pending.
-
 ## Native rehearsal and timing
 
-Use the approved rehearsal root and custody per DESIGN. Before dispatch,
-confirm c01–c04 are idle and under the new tool's custody. Save the output of
-`rounds --root "$R" --json slot status >"$E/slots-before.json"` before
-dispatch. Record the host
-resource measurements, configured guest bounds and scheduler admission. Use
-only already gated and reviewed trees. Each selection must have an approved
-manifest matching the historical commands, profile, device identity and
-oracle. Missing manifests or completed old verdicts remain open in the
-report. In particular, a #265 card-wide run selecting only the sampler
-control cannot count as the MRT replay.
+Use the installed workspace root `I`, with the executable at
+`$I/tmp/tool/<tool-id>/rounds`. Use that same deployed binary for every
+installed command below. Confirm the coordinator has exclusive custody
+under DESIGN §10.2. Complete c04-only first-live qualification before wider
+work. Capture managed host state and the four local slot records before and
+after each run group, along with resource measurements and admission. Save
+the scheduler view with `rounds --root "$I" --json queue list --all`.
+Require the deployed scheduler to be active for background submissions.
+The reviewed PT-42 base still has a host child-preparation stub. Begin
+native dispatch only once the integrated deployment has working managed
+preparation, runner and evidence pull.
 
-For each native replay select the specific manifest and pin its evidence to
-the new tree and slot. The coordinator sets `tree`, `tests` (one approved
-comma-separated selection), `slot`, and `label`:
+### Transfer an approved native commit
+
+The coordinator takes the reviewed projection commit with the planned
+manifest blobs already in that commit's `windrivers2/tests/*.test.toml`.
+Review the precise manifest selection, commands, profile, probe build and
+oracle before transfer. Adding or altering a manifest creates a new tree
+that needs review and its own gate. Record `commit`, its parent tree
+`base_tree`, `tree`, manifest paths and their SHA-256 values, profile and
+the offline review evidence in the receipt. Each selection below must
+resolve to exactly one profile. For #265 the MRT commands and WARP control
+are required. The sampler control alone is insufficient. The historical
+corrected probe SHA-256 is
+`adfca36d18bb35f825c680bd3b7f334481f5789824326adeff56f219d6cec670`.
+Its commands were `probe.exe --mrt-word-budget` and the same command with
+`--warp`. The uncorrected staged executable exited 2 before testing. Bind
+the approved native probe to its actual source and package and preserve
+that distinction in the comparison.
+
+Have the source custodian export a local Git bundle of that commit at
+`refs/heads/pt42-transfer`; capture the bundle SHA-256 during export and
+verify it against the approved receipt before import. The coordinator is
+the sole mirror writer for this transfer. With other mirror writers
+quiesced, fetch the single local ref into a new isolated ref on the
+installed mirror. Use a fresh `label` per transfer. Initialize the installed
+mirror through normal deployment before this step. Leave both mains,
+queue refs and the offline rehearsal workspace in place. Keep the
+transfer ref pinned through evidence acceptance.
 
 ```bash
-rounds --root "$R" --json run "$tree" --tests "$tests" --slot "$slot" --no-post \
-    >"$E/$label-native.json" 2>"$E/$label-native.stderr"
-rounds --root "$R" --json result verify "$job" >"$E/$label-verify.json"
+mirror="$I/tmp/mirror/vgpu-drivers.git"
+pin="refs/rehearsal/pt42/$label"
+git --git-dir="$mirror" fetch --no-tags --no-write-fetch-head -- "$bundle" "refs/heads/pt42-transfer:$pin"
+test "$(git --git-dir="$mirror" rev-parse "$pin")" = "$commit"
+test "$(git --git-dir="$mirror" rev-parse "$commit^{tree}")" = "$tree"
+test "$(git --git-dir="$mirror" rev-parse "$commit^1^{tree}")" = "$base_tree"
+git --git-dir="$mirror" show "$commit:$manifest" | sha256sum
 ```
 
-Preserve the run result and its bound evidence from `$R/tmp/runs/$job/`.
-Compare status, per-probe exits and decisive fields against the recorded
-verdicts above. Compare #29 native and WARP modes separately and record
-same-session prerequisite evidence. Compare both refused #265 draws and
-the succeeding five-target draw on the same device, with the WARP control.
-For #147 and #436 record device identity and compare against their pinned
-reference under the procedures above. Use `not applicable` only for
-qualification that had no native target. An unavailable oracle is open.
+Repeat the final hash check for each manifest and compare it to the
+approved receipt. Retain the command outputs. Run a fresh **full** gate
+in the installed root using the installed registry and toolchain. Verify
+the resulting `gate_job` there and require its pass. For a profile or delta
+requiring native risk approval, authorization is local to the installed
+root. For a bundle-only import without an installed review, the owner
+records an explicit override for the exact tree after inspecting the
+offline review, native manifest and installed gate. Preserve the owner
+reason and decision. Never copy a gate result, review record, override,
+queue entry or custody record between roots.
+
+```bash
+rounds --root "$I" --json gate "$tree" --base "$base_tree" --card "$card" --no-cache
+rounds --root "$I" --json result verify "$gate_job"
+# Owner identity, when required by the risk check.
+rounds --root "$I" --json review override "$tree" --reason "$approved_reason"
+```
+
+### Run and bind the evidence
+
+Set `tests` to the approved comma-separated selection, `slot` to the
+assigned slot, and `job` to the returned native job ID. Use the full
+commit ID so the run also resolves the reviewed parent.
+
+```bash
+rounds --root "$I" --json run "$commit" --tests "$tests" --slot "$slot" --no-post \
+    >"$E/$label-native.json" 2>"$E/$label-native.stderr"
+rounds --root "$I" --json result verify "$job" >"$E/$label-verify.json"
+```
+
+Preserve the result and verified evidence from `$I/tmp/runs/$job/`.
+Correlate the run's commit, tree, base, tool and toolchain to the approved
+receipt and installed gate. Check the manifest digests, test/profile
+selection, artifact and installed-file binding, slot and child identity. Record evidence locations and hashes in the offline workflow report.
+Compare #29's native and WARP modes separately, including same-session
+prerequisite evidence. Compare both refused #265 draws and the successful
+five-target draw on the same device, with WARP as control. For #147 and #436
+record device identity and compare against the pinned references. An
+unavailable oracle or missing manifest keeps the case open.
 
 For the timed comparison use #265. Retain the old manager start and clean
 stop records and the trial probe exits. Time the corresponding new
@@ -251,12 +303,12 @@ routes provide the same boundaries. A measurement with different boundaries
 needs its own label. The old run happened before the new run. Use the
 recording, with any fresh old route requiring a separate owner decision and
 sequential scheduling before new-tool custody. With the approved #265
-selection in `tree`, `tests` and `slot`, capture elapsed client time and the
+selection in `commit`, `tests` and `slot`, capture elapsed client time and the
 native receipt in one invocation:
 
 ```bash
 TIMEFORMAT='elapsed_s=%R'
-{ time rounds --root "$R" --json run "$tree" --tests "$tests" --slot "$slot" --no-post \
+{ time rounds --root "$I" --json run "$commit" --tests "$tests" --slot "$slot" --no-post \
     >"$E/265-timed.json" 2>"$E/265-timed.stderr"; } 2>"$E/265-timed.elapsed"
 ```
 
@@ -264,26 +316,25 @@ Record that client measurement separately from the active native interval
 derived from the result. A missing old timestamp leaves the corresponding
 phase comparison open.
 
-For the full four-slot run use four approved, distinct selections and set
-`tree1` through `tree4` and `tests1` through `tests4` to those immutable
-trees and manifest selections. Submit all four to the same scheduler:
+For the full four-slot run, approve and preflight four distinct selections.
+Set `commit1` through `commit4` and `tests1` through `tests4` to the
+installed pins' commit IDs and manifest selections. Submit all four to the
+same scheduler in one pass. Keep each receipt and exit. A queued receipt has exit 7 and schema `rounds.pending/1` on this base.
+Record other exits before proceeding and preserve any jobs already queued. Use the four resulting job IDs to retrieve final
+verdicts after the scheduler finishes.
 
 ```bash
-rounds --root "$R" --json run "$tree1" --tests "$tests1" --slot c01 --no-post >"$E/c01.json" 2>"$E/c01.stderr" &
-p1=$!
-rounds --root "$R" --json run "$tree2" --tests "$tests2" --slot c02 --no-post >"$E/c02.json" 2>"$E/c02.stderr" &
-p2=$!
-rounds --root "$R" --json run "$tree3" --tests "$tests3" --slot c03 --no-post >"$E/c03.json" 2>"$E/c03.stderr" &
-p3=$!
-rounds --root "$R" --json run "$tree4" --tests "$tests4" --slot c04 --no-post >"$E/c04.json" 2>"$E/c04.stderr" &
-p4=$!
-for pid in "$p1" "$p2" "$p3" "$p4"; do
-    if wait "$pid"; then rc=0; else rc=$?; fi
-    printf '%s %s\n' "$pid" "$rc"
-done >"$E/four-slot-exits.log"
-rounds --root "$R" --json queue list --all >"$E/four-slot-queue.json"
-rounds --root "$R" --json slot status >"$E/slots-after.json"
+rounds --root "$I" --json run "$commit1" --tests "$tests1" --slot c01 --no-post --no-wait >"$E/c01.json" 2>"$E/c01.stderr"
+rounds --root "$I" --json run "$commit2" --tests "$tests2" --slot c02 --no-post --no-wait >"$E/c02.json" 2>"$E/c02.stderr"
+rounds --root "$I" --json run "$commit3" --tests "$tests3" --slot c03 --no-post --no-wait >"$E/c03.json" 2>"$E/c03.stderr"
+rounds --root "$I" --json run "$commit4" --tests "$tests4" --slot c04 --no-post --no-wait >"$E/c04.json" 2>"$E/c04.stderr"
+rounds --root "$I" --json queue list --all >"$E/four-slot-queue.json"
+rounds --root "$I" --json result show "$job" >"$E/$job-result.json"
+rounds --root "$I" --json result verify "$job" >"$E/$job-verify.json"
 ```
+
+Repeat `result show` and `result verify` for every submitted job after it
+finishes.
 
 Verification requires an interval when all four jobs were doing native work,
 the expected verdict and binding from each, clean release, and evidence
@@ -292,8 +343,7 @@ of overlapping execution. Record job IDs, active intervals, final slot
 state, host health and admission figures. Use the offline simulated Xid and
 boot drills for failure injection. DESIGN §10.2 also calls for a
 foreign-change drill. A fake for the actual fingerprint check and
-quarantine path is a separate prerequisite. The fake Xid test only covers
-scheduler quarantine persistence.
+quarantine path is a separate prerequisite.
 
 The owner reviews the linked evidence for every drill, replay, timing
 interval and slot before accepting the rehearsal report and authorizing
