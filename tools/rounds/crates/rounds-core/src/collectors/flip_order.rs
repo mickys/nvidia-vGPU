@@ -120,7 +120,7 @@ pub fn analyse(bytes: &[u8]) -> Result<Report, Error> {
     let mut events = Vec::new();
     while !input.is_empty() {
         let row = csv_row(&mut input)?;
-        if row.len() < 20 || row[0] != "Microsoft-Windows-DxgKrnl" {
+        if row.len() < 3 || row[0] != "Microsoft-Windows-DxgKrnl" {
             continue;
         }
         let number = match row[2].as_str() {
@@ -132,6 +132,9 @@ pub fn analyse(bytes: &[u8]) -> Result<Report, Error> {
             "259" => 259,
             _ => continue,
         };
+        if row.len() < 20 {
+            return Err(Error::InvalidEvent(number));
+        }
         let tick = row[16].parse::<i64>().map_err(|_| Error::InvalidEvent(number))?;
         let pid = row[9]
             .strip_prefix("0x")
@@ -269,6 +272,22 @@ mod tests {
         )+};
     }
     cases!(ordered, early, retired, extra_programming, lost, idle);
+
+    #[test]
+    fn truncated_programming_event() {
+        let mut csv = include_bytes!("../../../../tests/fixtures/collectors/flip_order/ordered.csv").to_vec();
+        csv.extend_from_slice(b"\nMicrosoft-Windows-DxgKrnl,Info,259,0,0\n");
+        assert_eq!(analyse(&csv).unwrap_err(), Error::InvalidEvent(259));
+    }
+
+    #[test]
+    fn unrelated_short_rows() {
+        let mut csv = include_bytes!("../../../../tests/fixtures/collectors/flip_order/ordered.csv").to_vec();
+        csv.extend_from_slice(
+            b"\nOtherProvider,Info,259,0,0\nMicrosoft-Windows-DxgKrnl,Info,999\nMicrosoft-Windows-DxgKrnl\n",
+        );
+        assert_eq!(analyse(&csv).unwrap().verdict(), Verdict::Ordered);
+    }
 
     #[test]
     fn short_queue_event() {
