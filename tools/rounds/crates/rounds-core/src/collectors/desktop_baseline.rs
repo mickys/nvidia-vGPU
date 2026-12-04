@@ -273,7 +273,7 @@ fn max(values: &[f64]) -> Option<f64> {
 }
 
 fn top_cpu(rows: &[&SystemRow], limit: usize) -> BTreeMap<String, f64> {
-    let mut names = Vec::<(&str, u64)>::new();
+    let mut names = Vec::<(&str, u128)>::new();
     let mut indexes = BTreeMap::new();
     for row in rows {
         for (name, ms) in &row.top_ms {
@@ -282,7 +282,7 @@ fn top_cpu(rows: &[&SystemRow], limit: usize) -> BTreeMap<String, f64> {
                 names.push((name, 0));
                 next
             });
-            names[index].1 += ms;
+            names[index].1 += u128::from(*ms);
         }
     }
     // Stable sort preserves first observation when totals tie at the limit.
@@ -375,8 +375,8 @@ pub fn summarise_boot<'a>(
         video: &events.video,
         boot_performance: &events.boot_performance,
         bugchecks: events.bugchecks,
-        sampled_seconds: (system.iter().map(|row| row.interval_ms).sum::<u64>() as f64 / 1000.0).round_ties_even()
-            as u64,
+        sampled_seconds: (system.iter().map(|row| u128::from(row.interval_ms)).sum::<u128>() as f64 / 1000.0)
+            .round_ties_even() as u64,
         cpu_s_by_process: top_cpu(&rows, 12),
         logon_window: boot_window(&rows[..rows.len().min(30)], since),
         settled_window: boot_window(&rows[rows.len().saturating_sub(60)..], since),
@@ -493,7 +493,7 @@ pub fn summarise_load<'a>(
     let mut result = BTreeMap::<_, PhaseSummary<'_>>::new();
     for (name, (first, last)) in phases {
         let inside = |utc| (first.utc..=last.utc).contains(&utc);
-        let seconds = (last.utc - first.utc) as f64 / 1000.0;
+        let seconds = (i128::from(last.utc) - i128::from(first.utc)) as f64 / 1000.0;
         let mut metrics = BTreeMap::new();
         for (&process, stamps) in &presents {
             let mut ticks: Vec<_> = stamps
@@ -510,7 +510,7 @@ pub fn summarise_load<'a>(
             ticks.sort_unstable();
             let gaps: Vec<_> = ticks
                 .windows(2)
-                .map(|pair| (pair[1] - pair[0]) as f64 / 10000.0)
+                .map(|pair| (i128::from(pair[1]) - i128::from(pair[0])) as f64 / 10000.0)
                 .collect();
             metrics.insert(
                 process,
@@ -527,16 +527,18 @@ pub fn summarise_load<'a>(
         let cpu = if window.is_empty() {
             None
         } else {
-            let wall = window.iter().map(|row| row.interval_ms).sum::<u64>() as f64;
+            let wall = window.iter().map(|row| u128::from(row.interval_ms)).sum::<u128>() as f64;
             let values: Vec<_> = window.iter().filter_map(|row| row.cpu_percent).collect();
             if wall == 0.0 || values.len() != window.len() {
                 return Err(LoadError::InvalidCpuWindow(name.into()));
             }
             Some(PhaseCpu {
                 cpu_percent_of_guest_mean: mean(&values).expect("nonempty CPU window"),
-                dwm_percent_of_one_cpu: rounded(100.0 * window.iter().map(|row| row.dwm_ms).sum::<u64>() as f64 / wall),
+                dwm_percent_of_one_cpu: rounded(
+                    100.0 * window.iter().map(|row| u128::from(row.dwm_ms)).sum::<u128>() as f64 / wall,
+                ),
                 explorer_percent_of_one_cpu: rounded(
-                    100.0 * window.iter().map(|row| row.explorer_ms).sum::<u64>() as f64 / wall,
+                    100.0 * window.iter().map(|row| u128::from(row.explorer_ms)).sum::<u128>() as f64 / wall,
                 ),
                 top_cpu_s: top_cpu(&window, 8),
             })
