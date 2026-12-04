@@ -220,9 +220,16 @@ impl Document {
         Ok((verdict, summary))
     }
 
+    pub(crate) fn completion_exit_code(&self, status: Status) -> u8 {
+        if self.kind == "merge" && status == Status::Fail && matches!(self.exit_code, 2 | 6) {
+            return self.exit_code;
+        }
+        status.exit_code()
+    }
+
     fn validate_envelope(&self) -> std::io::Result<()> {
         if self.schema != "rounds.result/1"
-            || self.exit_code != self.status.exit_code()
+            || self.exit_code != self.completion_exit_code(self.status)
             || self.summary.contains(['\n', '\r'])
             || self.summary.chars().count() > 200
             || self.block.keys().any(|key| key != &self.kind && is_result_kind(key))

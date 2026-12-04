@@ -38,6 +38,8 @@ enum Command<'a> {
     Result(super::result::Action<'a>),
     Queue(&'a [OsString]),
     Handoff(super::handoff::Command<'a>),
+    #[cfg(target_os = "linux")]
+    Merge(&'a [OsString]),
     Run(&'a [OsString]),
     Serve,
     Which(&'a str),
@@ -204,6 +206,8 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             }
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
+            #[cfg(target_os = "linux")]
+            Some(Command::Merge(args)) => super::merge::execute(&state, &caller, args, json, &mut job_id),
             Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
             Some(Command::Gc(apply)) => execute_gc(&state, &root, &caller, apply, json),
             Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
@@ -307,6 +311,13 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    #[cfg(target_os = "linux")]
+    if let [command, rest @ ..] = args
+        && command == "merge"
+    {
+        return Ok(Command::Merge(rest));
+    }
+
     if let [command, sub, tail @ ..] = args
         && command == "child"
         && sub == "runner-check"
@@ -547,6 +558,8 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
         Command::Retry(_) | Command::Result(_) | Command::RunnerCheck(_) => {
             unreachable!("command returns its own exit code")
         }
+        #[cfg(target_os = "linux")]
+        Command::Merge(_) => unreachable!("merge has its own verdict exit code"),
         Command::Gc(_) => unreachable!("command returns its own exit code"),
         Command::UsageReport => {
             let bytes = state.usage_by_category()?;
