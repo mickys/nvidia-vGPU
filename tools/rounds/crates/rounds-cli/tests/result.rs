@@ -786,6 +786,7 @@ fn help_lists_commands_in_design_order() {
             "rounds gc [--apply | --report]\n",
             "rounds serve\n",
             "rounds recover --retry <job-id>\n",
+            "rounds child start <slot>\n",
             "rounds child runner-check <slot> [--package <artifact-key>] [--cycle]\n",
             "rounds slot define <slot>\n",
             "rounds base build --recipe <name> [--publish] [--no-wait]\n",
