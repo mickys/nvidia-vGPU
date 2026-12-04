@@ -5,6 +5,7 @@ use super::define::write_new;
 use super::lifecycle::{self, Journal, RecipeBuild, SupportBuild, refuse};
 use super::{Commands, StartConfig, StartOutcome, builder_exec, checked_output, output};
 use crate::base::{Record, recipe::Recipe};
+use crate::exchange::decode_qga_output;
 use crate::state::utc_now;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -134,6 +135,7 @@ pub fn build_recipe(
     };
     let mut step = "guest-configuration";
     let mut tidy = Vec::new();
+    let mut verified_boot = 0;
     let mut proof = proof::Proof::prepared(id);
 
     let evidence_id = format!("evidence/{build}");
@@ -153,7 +155,7 @@ pub fn build_recipe(
             |guest| {
                 tidy = tidy_guest(guest);
                 guest.restart(restart)?;
-                guest.start_final_verification(&evidence)?;
+                verified_boot = guest.start_final_verification(&evidence)?;
                 Ok(())
             },
         )?;
@@ -178,7 +180,15 @@ pub fn build_recipe(
             json!({"result":"pass","ts":utc_now(),"detail":{"pins":gate.pins}}),
         )?;
         step = "clean-shutdown";
-        clean(commands)?;
+        let began = Instant::now();
+        super::stop::clean_shutdown_with(
+            commands,
+            DOMAIN,
+            shutdown,
+            std::thread::sleep,
+            || began.elapsed(),
+            |commands, remaining| shutdown_verified_boot(commands, verified_boot, remaining),
+        )?;
         proof.passed(proof::Step::CleanShutdown);
         step = "convert";
         finish(root, commands, journal, &dir, &record)?;
@@ -228,6 +238,44 @@ pub fn build_recipe(
     }))
 }
 
+// Windows reports the current boot's last boot time via Win32_OperatingSystem.
+const BOOT_TIME: &str = "$ErrorActionPreference = 'Stop'; \
+    $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks;";
+
+fn boot_command(commands: &mut impl Commands, script: &str, timeout: Duration) -> io::Result<(i64, Value)> {
+    builder_exec(
+        commands,
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        timeout,
+    )
+}
+
+fn read_boot_time(commands: &mut impl Commands) -> io::Result<u64> {
+    let (exit, reply) = boot_command(commands, &format!("{BOOT_TIME} $boot"), Duration::from_secs(30))?;
+    let bytes = decode_qga_output(reply["out-data"].as_str().unwrap_or_default())?;
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|&ticks| exit == 0 && ticks > 0 && reply["out-truncated"] != true)
+        .ok_or_else(|| io::Error::other("could not read Windows last boot time"))
+}
+
+fn shutdown_verified_boot(commands: &mut impl Commands, verified: u64, remaining: Duration) -> io::Result<()> {
+    // Check and request shutdown in the same guest process. A separate host
+    // shutdown request could reach a new boot after a successful check.
+    let script =
+        format!("{BOOT_TIME} if ($boot -ne {verified}) {{ exit 42 }}; shutdown.exe /s /t 0; exit $LASTEXITCODE");
+    let (exit, _) = boot_command(commands, &script, remaining.min(Duration::from_secs(30)))?;
+    match exit {
+        0 => Ok(()),
+        42 => Err(io::Error::other(
+            "Windows rebooted after final Update verification began",
+        )),
+        _ => Err(io::Error::other(format!("verified Windows shutdown exited {exit}"))),
+    }
+}
+
 fn stop_failed_builder(commands: &mut impl Commands) -> io::Result<()> {
     let run = |cmd: &mut _, argv: &[&str]| checked_output(Commands::cleanup(cmd, argv, Duration::from_secs(30))?, argv);
     let query = ["virsh", "domstate", DOMAIN];
@@ -247,7 +295,7 @@ struct GuestEvidence<'a, C> {
     boot: u32,
 }
 
-impl<'a, C> GuestEvidence<'a, C> {
+impl<'a, C: Commands> GuestEvidence<'a, C> {
     fn new(commands: &'a mut C, evidence: &Path, build_id: &'a str) -> io::Result<Self> {
         Ok(Self {
             commands,
@@ -263,9 +311,11 @@ impl<'a, C> GuestEvidence<'a, C> {
         Ok(())
     }
 
-    fn start_final_verification(&mut self, evidence: &Path) -> io::Result<()> {
-        self.log = Self::open_log(evidence, "final-update.jsonl")?;
-        Ok(())
+    fn start_final_verification(&mut self, evidence: &Path) -> io::Result<u64> {
+        let log = Self::open_log(evidence, "final-update.jsonl")?;
+        let boot_time = read_boot_time(self)?;
+        self.log = log;
+        Ok(boot_time)
     }
 
     fn open_log(evidence: &Path, name: &str) -> io::Result<File> {

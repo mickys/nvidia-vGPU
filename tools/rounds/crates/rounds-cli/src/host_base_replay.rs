@@ -68,8 +68,10 @@ struct Fake {
     uuid: String,
     live_xml: String,
     running: bool,
+    shutdown_requested: bool,
     boots: usize,
     drift: bool,
+    reboot_after_readback: bool,
     drift_repaired: bool,
     guest_failure: bool,
     final_writes: usize,
@@ -102,8 +104,10 @@ impl Fake {
             uuid,
             live_xml: String::new(),
             running: false,
+            shutdown_requested: false,
             boots: 0,
             drift: false,
+            reboot_after_readback: false,
             drift_repaired: false,
             guest_failure: false,
             final_writes: 0,
@@ -147,6 +151,27 @@ impl Fake {
                 let program = args["path"].as_str().unwrap().rsplit('\\').next().unwrap();
                 let mut exit = 0;
                 let output = match (program, argv.as_slice()) {
+                    ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) => {
+                        assert!(script.contains("Get-CimInstance Win32_OperatingSystem"));
+                        if script.ends_with("$boot") {
+                            self.boots.to_string()
+                        } else {
+                            let expected = script
+                                .split_once("if ($boot -ne ")
+                                .unwrap()
+                                .1
+                                .split_once(')')
+                                .unwrap()
+                                .0;
+                            if expected == "$boot" || expected.parse::<usize>().unwrap() == self.boots {
+                                assert!(script.contains("shutdown.exe /s /t 0"));
+                                self.shutdown_requested = true;
+                            } else {
+                                exit = 42;
+                            }
+                            String::new()
+                        }
+                    }
                     ("sc.exe", ["sdshow", "wuauserv"]) => DACL.into(),
                     ("sc.exe", ["sdset" | "stop" | "create", ..]) | ("schtasks.exe", ["/change", ..]) => {
                         self.final_writes += usize::from(self.boots >= 2 + usize::from(self.balloon));
@@ -249,7 +274,11 @@ impl Commands for Fake {
         match argv {
             ["virsh", "qemu-agent-command", "vgpu-round-c00", "--timeout", _, request] => {
                 assert!(self.running);
-                self.qga(serde_json::from_str(request)?)
+                let request: Value = serde_json::from_str(request)?;
+                if request["execute"] == "guest-exec-status" && std::mem::take(&mut self.shutdown_requested) {
+                    self.running = false;
+                }
+                self.qga(request)
             }
             ["virsh", "list", "--all", "--name"] => {
                 reply(0, host::SLOTS.map(|slot| format!("vgpu-round-{slot}\n")).concat())
@@ -265,6 +294,17 @@ impl Commands for Fake {
             ["mdevctl", "list", "-d"] => reply(0, format!("{MDEV} parent type\n")),
             ["virsh", "dumpxml", "--inactive", _] => reply(0, self.xml.clone()),
             ["virsh", "dumpxml", "vgpu-round-c00"] => {
+                if self.reboot_after_readback {
+                    // The guest resets without stopping QEMU or losing its runner.
+                    self.boots += 1;
+                    self.drift = true;
+                    assert!(
+                        host::verify_update_policy(self)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("UsoSvc Start")
+                    );
+                }
                 self.gate_calls += 1;
                 reply(0, self.live_xml.clone())
             }
@@ -1030,4 +1070,67 @@ fn base_publish_refuses_evidence_with_changed_bytes() {
     let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
     assert_eq!(exit, 2, "{result}");
     assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "created");
+}
+
+#[test]
+fn reviewer_reboot_after_readback() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    fake.reboot_after_readback = true;
+    let build = run_adapter(&root.0, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    let ledger = root.0.join("ledger.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(fs::read(ledger).unwrap(), before);
+    assert_eq!(build.status, rounds_core::result::Status::Infra);
+    assert!(
+        build.infra.unwrap().detail["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Windows rebooted")
+    );
+    assert_eq!(
+        (fake.boots, fake.gate_calls, fake.converts, fake.final_writes),
+        (3, 1, 0, 0)
+    );
+    assert!(!root.0.join("bases/b0004").exists());
+}
+
+#[test]
+fn reviewer_missing_or_changed_base_payload() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    assert_eq!(
+        run_adapter(&root.0, &mut fake, false).status,
+        rounds_core::result::Status::Pass
+    );
+    thread.join().unwrap().unwrap();
+    let ledger = root.0.join("ledger.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    let mut refuses = |case: &str| {
+        let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+        assert_eq!(exit, 2, "{case}: {result}");
+        assert_eq!(fs::read(&ledger).unwrap(), before, "{case}");
+    };
+    let base = root.0.join("bases/b0004");
+    let removed = root.0.join("removed-payload");
+    for name in ["work.qcow2", "nvram.fd", "tpm-state"] {
+        let path = base.join(name);
+        fs::rename(&path, &removed).unwrap();
+        refuses(name);
+        fs::rename(&removed, &path).unwrap();
+    }
+    for name in ["work.qcow2", "nvram.fd", "tpm-state/state"] {
+        let path = base.join(name);
+        fs::rename(&path, &removed).unwrap();
+        fs::write(&path, b"changed payload").unwrap();
+        refuses(name);
+        fs::rename(&removed, &path).unwrap();
+    }
+    let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 0, "{result}");
 }
