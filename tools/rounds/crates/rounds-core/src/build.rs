@@ -100,8 +100,8 @@ fn seal(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(metadata.permissions().mode() & !0o222))
 }
 
-use crate::admission::AdmissionWait;
-use crate::job::{Job, LocalStep, StepOutcome};
+use crate::admission::{self, AdmissionWait, Decision};
+use crate::job::{CpuSample, Job, LocalStep, Measurement, StepOutcome};
 use crate::profile::{Profile, Profiles};
 use crate::repro::{self, FileDigest, ScratchBuild};
 use crate::result::{Admission, Bounds, Caller, Document, InfraEvent, Inputs, Pending, Role, Status, Tool};
@@ -222,8 +222,8 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
         &key,
         bounds,
         request.verify_repro,
-        crate::job::Measurement::sample_cpu,
-        crate::job::Measurement::read,
+        (Measurement::sample_cpu, Measurement::read),
+        std::thread::sleep,
     )?;
     let outcome = job.check_tree().and_then(|present| {
         if !present {
@@ -387,36 +387,31 @@ fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Opt
         };
     let _mirror = state.lock("mirror", Duration::from_secs(300))?;
     let read = |path| work::git_text(&repo, ["show", &format!("{tree}:{path}")]);
-    let makefiles = work::git_text(
-        &repo,
-        [
-            "grep",
-            "-h",
-            "-I",
-            "-e",
-            "",
-            &tree,
-            "--",
-            "windrivers2/Makefile",
-            ":(glob)windrivers2/mk/**/*.mk",
-        ],
-    )?;
-    let mut declarations = BTreeSet::new();
-    crate::profile::collect_assignments(&makefiles, &mut declarations);
     let text = read("windrivers2/profiles.toml")?;
-    let profiles = Profiles::parse(&text, &declarations)
-        .or_else(|error| {
-            // The extracted candidate's directory check owns this structural failure.
-            // We still need the selected profile to resolve the build key and create its job.
-            if work::git_text(&repo, ["ls-tree", &tree, "--", "windrivers2/mk"])
-                .is_ok_and(|entry| entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "))
-            {
-                Profiles::parse_without_declarations(&text)
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|error| refused(error.to_string()))?;
+    let mk = work::git_text(&repo, ["ls-tree", &tree, "--", "windrivers2/mk"])?;
+    let profiles = if mk.starts_with("040000 tree ") {
+        let makefiles = work::git_text(
+            &repo,
+            [
+                "grep",
+                "-h",
+                "-I",
+                "-e",
+                "",
+                &tree,
+                "--",
+                "windrivers2/Makefile",
+                ":(glob)windrivers2/mk/**/*.mk",
+            ],
+        )?;
+        let mut declarations = BTreeSet::new();
+        crate::profile::collect_assignments(&makefiles, &mut declarations);
+        Profiles::parse(&text, &declarations)
+    } else {
+        // Resolve the build key and create a job so candidate validation can report this path.
+        Profiles::parse_without_declarations(&text)
+    }
+    .map_err(|error| refused(error.to_string()))?;
     let profile = profiles
         .get(request.profile)
         .cloned()
@@ -515,7 +510,15 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
             let files = inventory(&first.output)?;
             (first, files)
         };
-        admit_build_side(state, job, config.jobs)?;
+        let start = Instant::now();
+        admit_build_side(
+            state,
+            job,
+            config.jobs,
+            (Measurement::sample_cpu, Measurement::read),
+            || start.elapsed(),
+            std::thread::sleep,
+        )?;
         let second = compile(state, config, job, &scratch.join("verify"), profile, &allocation);
         job.stop_build_wine()?;
         let second = side_b_result(second, profile.name())?;
@@ -585,8 +588,11 @@ fn admit_build<'a>(
     key: &str,
     bounds: Bounds,
     verify: bool,
-    mut sample_cpu: impl FnMut() -> io::Result<crate::job::CpuSample>,
-    read_measurement: impl Fn(&Path, &crate::job::CpuSample) -> io::Result<crate::job::Measurement>,
+    (mut sample_cpu, mut read_measurement): (
+        impl FnMut() -> io::Result<CpuSample>,
+        impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
+    ),
+    mut sleep: impl FnMut(Duration),
 ) -> io::Result<Job<'a>> {
     let cache_admission = Admission {
         checked_utc: crate::state::utc_now(),
@@ -637,7 +643,7 @@ fn admit_build<'a>(
             break;
         }
         AdmissionWait::record(&mut wait, reason);
-        std::thread::sleep(Duration::from_secs(30));
+        sleep(Duration::from_secs(30));
     };
     if job.result_mut().admission.cpu_percent.is_some() {
         let admission = job.result_mut().admission.clone();
@@ -657,63 +663,67 @@ pub(crate) fn measure_build(
     Ok(measured.evaluate_with_reason(bounds, &recent.bounds(), waited_ms))
 }
 
-fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32) -> io::Result<()> {
-    let start = Instant::now();
+fn admit_build_side(
+    state: &State,
+    job: &mut Job<'_>,
+    jobs: u32,
+    (mut sample_cpu, mut read_measurement): (
+        impl FnMut() -> io::Result<CpuSample>,
+        impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
+    ),
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    const STEP: &str = "build-verify";
+    const TIMEOUT: &str = "verify build admission timed out";
+    let id = job.result_mut().job_id.clone();
+    let bounds = Bounds { cpus: jobs, mem_gib: 8 };
     let mut wait = None;
+    let mut timed_out = false;
     let outcome = (|| {
         loop {
-            if start.elapsed() >= BUILD_TIMEOUT {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "verify build admission timed out",
-                ));
+            if elapsed() >= BUILD_TIMEOUT {
+                timed_out = true;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT));
             }
-            if job.check_cancel("build-verify")? {
+            if job.check_cancel(STEP)? {
                 return Err(io::Error::other("build cancelled"));
             }
-            let mut reason = "cpu";
-            for _ in 0..3 {
-                let sample = crate::job::Measurement::sample_cpu()?;
-                let scheduler = state.scheduler()?;
-                if sample.is_stale() {
-                    continue;
+            match admission::check_with(
+                state,
+                &id,
+                STEP,
+                bounds,
+                Some(&id),
+                &mut sample_cpu,
+                &mut read_measurement,
+            )? {
+                Decision::Admitted(mut admission) => {
+                    admission.waited_ms = elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                    return job.record_build_admission(STEP, &admission);
                 }
-                let bounds = Bounds { cpus: jobs, mem_gib: 8 };
-                let measured = crate::job::Measurement::read(state.tmp(), &sample)?;
-                match admit_verify_step(&scheduler, job, &measured, bounds, elapsed_ms(start))? {
-                    None => return Ok(()),
-                    Some(refusal) => reason = refusal,
+                Decision::Wait(reason) => AdmissionWait::record(&mut wait, reason),
+                Decision::Cancelled => {
+                    job.check_cancel(STEP)?;
+                    return Err(io::Error::other("build cancelled"));
                 }
-                break;
+                Decision::DiskLimit { .. } => unreachable!("check_with returns disk refusals as waits"),
             }
-            AdmissionWait::record(&mut wait, reason);
-            std::thread::sleep(Duration::from_secs(30));
+            sleep(Duration::from_secs(30));
         }
     })();
-    job.result_mut()
-        .infra_events
-        .extend(wait.map(|wait| wait.event("build-verify")).transpose()?);
-    outcome
-}
-
-fn admit_verify_step(
-    scheduler: &crate::job::Scheduler<'_>,
-    job: &mut Job<'_>,
-    measured: &crate::job::Measurement,
-    bounds: Bounds,
-    waited_ms: u64,
-) -> io::Result<Option<&'static str>> {
-    let state = scheduler.state();
-    let id = &job.result_mut().job_id;
-    let mut recent = crate::admission::Recent::read(state)?;
-    let mut other_jobs = recent.bounds();
-    other_jobs.retain(|(other, _)| other != id);
-    let (reason, admission) = measured.evaluate_with_reason(bounds, &other_jobs, waited_ms);
-    if reason.is_none() {
-        recent.record(state, id, "build-verify", bounds)?;
-        job.record_build_admission("build-verify", &admission)?;
+    let events = &mut job.result_mut().infra_events;
+    events.extend(wait.map(|wait| wait.event(STEP)).transpose()?);
+    if timed_out {
+        events.push(InfraEvent {
+            kind: "timeout".into(),
+            at_utc: crate::state::utc_now(),
+            step: STEP.into(),
+            detail: json!(TIMEOUT),
+            evidence: None,
+        });
     }
-    Ok(reason)
+    outcome
 }
 
 fn allocate(state: &State, job: &mut Job<'_>, key: &str, tree: &str, profile: &Profile) -> io::Result<Allocation> {
@@ -1309,12 +1319,15 @@ mod tests {
                 TOOLCHAIN,
                 Bounds { cpus: 4, mem_gib: 8 },
                 false,
-                || {
-                    assert!(!initially_published, "an immediate cache hit sampled the CPU");
-                    publish();
-                    crate::job::Measurement::sample_cpu()
-                },
-                |_, _| panic!("a cache hit read host capacity"),
+                (
+                    || {
+                        assert!(!initially_published, "an immediate cache hit sampled the CPU");
+                        publish();
+                        Measurement::sample_cpu()
+                    },
+                    |_: &Path, _: &CpuSample| panic!("a cache hit read host capacity"),
+                ),
+                |_| panic!("a cache hit waited"),
             )
             .unwrap();
             assert_eq!(job.result_mut().admission.cpu_percent, None);
@@ -1338,8 +1351,8 @@ mod tests {
                 TOOLCHAIN,
                 bounds,
                 false,
-                crate::job::Measurement::sample_cpu,
-                |_, _| Ok(measurement(22)),
+                (Measurement::sample_cpu, |_: &Path, _: &CpuSample| Ok(measurement(22))),
+                |_| panic!("an admissible build waited"),
             )
             .unwrap()
         };
@@ -1355,30 +1368,73 @@ mod tests {
         );
     }
 
+    fn assert_wait_event(events: &[InfraEvent], step: &str) {
+        let waits: Vec<_> = events.iter().filter(|event| event.kind == "admission-wait").collect();
+        assert_eq!(waits.len(), 1, "expected one {step} wait event");
+        assert_eq!(waits[0].step, step);
+        assert_eq!(waits[0].detail["count"], 1);
+        assert_eq!(waits[0].detail["last_reason"], "cpu");
+    }
+
+    #[test]
+    fn side_a_records_admission_wait_after_refusal() {
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let spec = pending(TREE);
+        let id = spec.job_id.clone();
+        let _job = admit_build(
+            &state,
+            spec,
+            TOOLCHAIN,
+            Bounds { cpus: 4, mem_gib: 8 },
+            false,
+            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| {
+                Ok(measurement(if attempts.get() == 0 { 4 } else { 6 }))
+            }),
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(30));
+                assert_eq!(attempts.replace(1), 0);
+            },
+        )
+        .unwrap();
+        let path = state.path(format!("jobs/{id}/job.json")).unwrap();
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let events: Vec<InfraEvent> =
+            serde_json::from_value(record.get("recovery_events").cloned().unwrap_or_else(|| json!([]))).unwrap();
+        assert_wait_event(&events, "admission");
+    }
+
     #[test]
     fn verify_step_records_reservation_and_excludes_its_own_job() {
         let workspace = Workspace::new();
         let state = State::open(&workspace.0).unwrap();
-        let scheduler = state.scheduler().unwrap();
         let bounds = Bounds { cpus: 4, mem_gib: 8 };
-        let measured = measurement(6);
-        let spec = pending(TREE).result(measured.evaluate(bounds, &[], 0).1);
+        let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
         let id = spec.job_id.clone();
-        let mut job = scheduler.create_admitted(spec).unwrap();
-        assert_eq!(
-            admit_verify_step(&scheduler, &mut job, &measurement(4), bounds, 0).unwrap(),
-            Some("cpu")
-        );
+        let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
         let read_recent = || {
             serde_json::from_slice::<Value>(&fs::read(state.path(crate::admission::RECENT_PATH).unwrap()).unwrap())
                 .unwrap()
         };
-        assert_eq!(read_recent()["entries"].as_array().unwrap().len(), 1);
+        let attempts = std::cell::Cell::new(0);
         // Four of six CPUs fit. Counting the first side's four again would refuse this step.
-        assert_eq!(
-            admit_verify_step(&scheduler, &mut job, &measured, bounds, 0).unwrap(),
-            None
-        );
+        admit_build_side(
+            &state,
+            &mut job,
+            bounds.cpus,
+            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| {
+                Ok(measurement(if attempts.get() == 0 { 4 } else { 6 }))
+            }),
+            || Duration::from_secs(30 * attempts.get()),
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(30));
+                assert_eq!(attempts.replace(1), 0);
+                assert_eq!(read_recent()["entries"].as_array().unwrap().len(), 1);
+            },
+        )
+        .unwrap();
+        assert_wait_event(&job.result_mut().infra_events, "build-verify");
         let recent = read_recent();
         let entries = recent["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
@@ -1388,6 +1444,35 @@ mod tests {
         assert_eq!(step["cpus"], 4);
         assert_eq!(step["mem_gib"], 8);
         assert!(step["at_utc"].as_str().is_some());
+    }
+
+    #[test]
+    fn verify_admission_timeout_records_infra_event() {
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let bounds = Bounds { cpus: 4, mem_gib: 8 };
+        let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
+        let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let error = admit_build_side(
+            &state,
+            &mut job,
+            bounds.cpus,
+            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| Ok(measurement(4))),
+            || clock.get(),
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(30));
+                assert_eq!(clock.replace(BUILD_TIMEOUT), Duration::ZERO);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(build_error_status(&error), Status::Infra);
+        let events = &job.result_mut().infra_events;
+        assert_wait_event(events, "build-verify");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].kind, "timeout");
+        assert_eq!(events[1].step, "build-verify");
     }
 
     #[test]
@@ -1433,7 +1518,13 @@ mod tests {
     }
 
     #[test]
-    fn resolver_defers_mk_blob_to_candidate_validation() {
+    fn resolver_defers_invalid_mk_to_candidate_validation() {
+        for kind in ["blob", "symlink", "missing"] {
+            assert_invalid_mk_fails_candidate(kind);
+        }
+    }
+
+    fn assert_invalid_mk_fails_candidate(kind: &str) {
         let workspace = Workspace::new();
         let state = State::open(&workspace.0).unwrap();
         let src = workspace.0.join("src");
@@ -1445,7 +1536,14 @@ mod tests {
         )
         .unwrap();
         fs::write(driver.join("Makefile"), "all:\n").unwrap();
-        fs::write(driver.join("mk"), "").unwrap();
+        fs::create_dir(driver.join("fragments")).unwrap();
+        fs::write(driver.join("fragments/switches.mk"), "OSVGPU_KMD_SYMBOLS ?= 0\n").unwrap();
+        match kind {
+            "blob" => fs::write(driver.join("mk"), "").unwrap(),
+            "symlink" => std::os::unix::fs::symlink("fragments", driver.join("mk")).unwrap(),
+            "missing" => {}
+            _ => unreachable!(),
+        }
         work::git(&src, ["init", "-b", "main"]).unwrap();
         work::git(&src, ["add", "windrivers2"]).unwrap();
         work::git(
@@ -1457,7 +1555,7 @@ mod tests {
                 "user.email=fixture@example.invalid",
                 "commit",
                 "-m",
-                "mk blob",
+                kind,
             ],
         )
         .unwrap();
@@ -1472,7 +1570,7 @@ mod tests {
                 no_wait: false,
             },
         )
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{kind}: {}", error.reason));
         let spec = pending(&tree);
         let config = Config {
             rounds: &src,

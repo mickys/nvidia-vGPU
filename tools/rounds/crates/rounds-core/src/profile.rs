@@ -300,6 +300,12 @@ fn collect_fragments(path: &Path, declarations: &mut BTreeSet<String>) -> Result
         path: path.into(),
         source,
     };
+    if !std::fs::symlink_metadata(path).map_err(read_error)?.is_dir() {
+        return Err(read_error(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "expected a directory",
+        )));
+    }
     for entry in std::fs::read_dir(path).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
         let kind = entry.file_type().map_err(read_error)?;

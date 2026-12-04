@@ -5,6 +5,7 @@ use crate::result::{Admission, Bounds, InfraEvent, job_id_kind};
 use crate::state::{State, invalid, utc_at, utc_now};
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 pub(crate) const RECENT_PATH: &str = "state/recent-admissions.json";
@@ -143,7 +144,15 @@ impl Recent {
 
 /// Check and record a heavy step for an existing job.
 pub fn check(state: &State, job_id: &str, step: &str, planned: Bounds) -> io::Result<Decision> {
-    check_with(state, job_id, step, planned, Measurement::sample_cpu)
+    check_with(
+        state,
+        job_id,
+        step,
+        planned,
+        None,
+        Measurement::sample_cpu,
+        Measurement::read,
+    )
 }
 
 pub(crate) fn check_with(
@@ -151,7 +160,9 @@ pub(crate) fn check_with(
     job_id: &str,
     step: &str,
     planned: Bounds,
+    exclude_recent_job: Option<&str>,
     mut sample: impl FnMut() -> io::Result<CpuSample>,
+    mut read: impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
 ) -> io::Result<Decision> {
     if job_id_kind(job_id).is_none() {
         return Err(invalid("invalid admission job ID"));
@@ -166,9 +177,13 @@ pub(crate) fn check_with(
         if cpu.is_stale() {
             continue;
         }
-        let measured = Measurement::read(state.tmp(), &cpu)?;
+        let measured = read(state.tmp(), &cpu)?;
         let mut recent = Recent::read(state)?;
-        let (reason, admission) = measured.evaluate_with_reason(planned, &recent.bounds(), 0);
+        let mut reservations = recent.bounds();
+        if let Some(excluded) = exclude_recent_job {
+            reservations.retain(|(id, _)| id != excluded);
+        }
+        let (reason, admission) = measured.evaluate_with_reason(planned, &reservations, 0);
         if let Some(reason) = reason {
             return Ok(Decision::Wait(reason));
         }
