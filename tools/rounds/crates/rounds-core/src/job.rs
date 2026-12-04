@@ -133,6 +133,17 @@ impl CpuSample {
 }
 
 impl Measurement {
+    /// Require the same fixed CPU sample for externally prepared replay sites.
+    #[cfg(any(test, feature = "test-admission"))]
+    pub fn require_cpu_fixture(state: &State) -> io::Result<()> {
+        if fixture_cpu(state)?.is_some_and(|sample| sample.percent == 5.0) {
+            return Ok(());
+        }
+        Err(invalid(
+            "replay needs a temporary rounds-* site with tmp/test-admission-cpu set to 5",
+        ))
+    }
+
     pub fn sample_cpu(_state: &State) -> io::Result<CpuSample> {
         #[cfg(any(test, feature = "test-admission"))]
         if let Some(sample) = fixture_cpu(_state)? {
