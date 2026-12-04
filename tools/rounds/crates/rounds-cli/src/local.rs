@@ -346,6 +346,43 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         }
     }
     #[cfg(target_os = "linux")]
+    if command == "build" && sub == "--compare" {
+        let [_, _, options @ ..] = tail else {
+            return Err(error(64, "expected --compare <base-tree> <tree>"));
+        };
+        let tree_arg = |index: usize| {
+            tail.get(index)
+                .filter(|arg| is_path(arg))
+                .and_then(|arg| arg.to_str())
+                .ok_or_else(|| error(64, "expected --compare <base-tree> <tree>"))
+        };
+        let mut profiles = Vec::new();
+        let (pairs, remainder) = options.as_chunks();
+        if !remainder.is_empty() {
+            return Err(error(64, "expected --profile <name>"));
+        }
+        for [flag, name] in pairs {
+            if flag != "--profile" {
+                return Err(error(64, "invalid compare option"));
+            }
+            profiles.push(
+                name.to_str()
+                    .filter(|_| is_path(name))
+                    .ok_or_else(|| error(64, "expected --profile <name>"))?,
+            );
+        }
+        return Ok(Command::Build(rounds_core::build::Request {
+            tree: tree_arg(1)?,
+            profile: "",
+            compare: Some(rounds_core::build::Compare {
+                base: tree_arg(0)?,
+                profiles,
+            }),
+            verify_repro: false,
+            no_wait: false,
+        }));
+    }
+    #[cfg(target_os = "linux")]
     if command == "build" && is_path(sub) {
         let tree = sub.to_str().ok_or_else(|| error(64, "tree must be UTF-8"))?;
         let (mut verify_repro, mut no_wait, mut profile) = (false, false, None);
@@ -370,6 +407,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         return Ok(Command::Build(rounds_core::build::Request {
             tree,
             profile,
+            compare: None,
             verify_repro,
             no_wait,
         }));

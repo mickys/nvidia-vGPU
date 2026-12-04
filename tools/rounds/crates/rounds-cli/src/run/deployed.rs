@@ -364,6 +364,7 @@ impl Backend for Deployment<'_> {
                         tool: spec.tool,
                     },
                     &build::Request {
+                        compare: None,
                         tree: &spec.inputs.tree,
                         profile: plan.profile.name(),
                         verify_repro: false,
