@@ -43,6 +43,7 @@ pub struct References {
 pub struct Objects {
     incomplete_manifests: bool,
     snapshot_runs: BTreeSet<String>,
+    legacy_artifacts_by_original_run: BTreeMap<String, String>,
     artifact_toolchains: BTreeMap<String, String>,
     unknown_artifact_runs: BTreeSet<String>,
     unknown_capture_runs: BTreeSet<String>,
@@ -58,6 +59,8 @@ pub struct Removal {
     #[serde(flatten)]
     entry: Event,
     pub reason: &'static str,
+    #[serde(skip)]
+    legacy_artifact: Option<String>,
 }
 
 impl Removal {
@@ -278,11 +281,107 @@ fn run_path(state: &State, entry: &Event) -> io::Result<std::path::PathBuf> {
     Ok(expected)
 }
 
+// A dry run is advisory. On Linux, observe existing flock holders without
+// touching lock files or contending with apply, builders or result posting.
+#[derive(Default)]
+struct BusyLocks(#[cfg(target_os = "linux")] BTreeSet<String>);
+
+impl BusyLocks {
+    fn read() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let locks = fs::read_to_string("/proc/locks")?;
+            Ok(Self(
+                locks
+                    .lines()
+                    .filter_map(|line| {
+                        let mut fields = line.split_whitespace().skip(1);
+                        (fields.next()? == "FLOCK").then_some(())?;
+                        Some(fields.nth(3)?.to_owned())
+                    })
+                    .collect(),
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self::default())
+    }
+
+    fn contains(&self, state: &State, name: &str) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            if self.0.is_empty() {
+                return Ok(false);
+            }
+            let path = state.path(format!("state/locks/{name}.lock"))?;
+            match fs::metadata(path) {
+                Ok(metadata) => Ok(self.0.contains(&format!(
+                    "{:02x}:{:02x}:{}",
+                    libc::major(metadata.dev()),
+                    libc::minor(metadata.dev()),
+                    metadata.ino()
+                ))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (state, name);
+            Ok(false)
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArtifactChecks {
+    busy: Option<BusyLocks>,
+    locks: Vec<crate::state::StateLock>,
+}
+
+impl ArtifactChecks {
+    fn collectible(&mut self, state: &State, candidates: &[&Event]) -> io::Result<BTreeSet<String>> {
+        let mut keys = BTreeSet::new();
+        for entry in candidates {
+            let name = format!("artifact-{}", entry.id);
+            let lock = if let Some(busy) = &self.busy {
+                if busy.contains(state, &name)? {
+                    continue;
+                }
+                None
+            } else {
+                let Some(lock) = try_lock(state, &name)? else { continue };
+                Some(lock)
+            };
+            if !artifact_is_held(state, &entry.id)? {
+                keys.insert(entry.id.clone());
+                self.locks.extend(lock);
+            }
+        }
+        // A publisher may have changed an entry before GC secured its lock.
+        // Resolve that skip before following the surviving results' references.
+        if self.busy.is_none() && !keys.is_empty() {
+            let latest = Inventory::read(state)?.latest;
+            for entry in candidates {
+                if !latest
+                    .get(&(entry.kind.clone(), entry.id.clone()))
+                    .is_some_and(|current| current.seq == entry.seq)
+                {
+                    keys.remove(&entry.id);
+                }
+            }
+        }
+        Ok(keys)
+    }
+}
+
 fn plan(
     state: &State,
     inventory: &mut Inventory,
     reads: &[Observation],
     refs: &References,
+    artifact_checks: &mut ArtifactChecks,
 ) -> io::Result<(Vec<Event>, Vec<Removal>)> {
     let mut done = Vec::new();
     for read in reads.iter().filter(|read| read.read.column == "done") {
@@ -315,6 +414,7 @@ fn plan(
     let mut removals = Vec::new();
     let mut kept_runs = BTreeSet::new();
     let mut kept_trees = BTreeSet::new();
+    let mut legacy_inputs = BTreeMap::new();
     let mut unknown_tree = false;
     for entry in inventory
         .latest
@@ -342,9 +442,18 @@ fn plan(
                 unknown_tree = true;
             }
         } else {
+            let legacy_artifact = refs
+                .objects
+                .as_ref()
+                .and_then(|objects| objects.legacy_artifacts_by_original_run.get(id))
+                .cloned();
+            if let Some(doc) = result.filter(|_| legacy_artifact.is_some()) {
+                legacy_inputs.insert(id, doc.inputs);
+            }
             removals.push(Removal {
                 entry: entry.clone(),
                 reason: "no live run reference",
+                legacy_artifact,
             });
         }
     }
@@ -354,6 +463,60 @@ fn plan(
             .is_none_or(|seq| seq > inventory.boundaries.get(&queue.card).copied().unwrap_or(0))
         {
             kept_trees.insert(queue.tree.clone());
+        }
+    }
+
+    let mut collectible_artifacts = BTreeSet::new();
+    if let Some(objects) = &refs.objects
+        && objects.unknown_artifact_runs.is_disjoint(&kept_runs)
+    {
+        let run_artifacts: BTreeSet<_> = kept_runs
+            .iter()
+            .filter_map(|id| objects.artifacts_by_run.get(id))
+            .flatten()
+            .collect();
+        let candidates = inventory
+            .latest
+            .values()
+            .filter(|entry| {
+                entry.op == Op::Created
+                    && entry.kind == "artifact"
+                    && !held(entry)
+                    && !objects.main_artifacts.contains(&entry.id)
+                    && !objects.artifacts_by_live_snapshot.contains(&entry.id)
+                    && !run_artifacts.contains(&entry.id)
+            })
+            .collect::<Vec<_>>();
+        collectible_artifacts = artifact_checks.collectible(state, &candidates)?;
+    }
+
+    if let Some(objects) = &refs.objects {
+        // Start with independently retained packages. Each original result can
+        // then keep the other packages it used, including their provenance.
+        loop {
+            let previous = collectible_artifacts.len();
+            removals.retain(|removal| {
+                let id = &removal.entry.id;
+                if let Some(key) = &removal.legacy_artifact
+                    && !collectible_artifacts.contains(key.as_str())
+                {
+                    kept_runs.insert(id.clone());
+                    if let Some(inputs) = legacy_inputs.remove(id) {
+                        kept_trees.insert(inputs.tree);
+                        kept_trees.extend(inputs.base_tree);
+                    }
+                    if let Some(keys) = objects.artifacts_by_run.get(id) {
+                        for reference in keys {
+                            collectible_artifacts.remove(reference.as_str());
+                        }
+                    }
+                    return false;
+                }
+                true
+            });
+            if collectible_artifacts.len() == previous {
+                break;
+            }
         }
     }
 
@@ -378,24 +541,7 @@ fn plan(
                 }
                 "gate result is being collected"
             }
-            "artifact"
-                if refs.objects.as_ref().is_some_and(|objects| {
-                    objects.unknown_artifact_runs.is_disjoint(&kept_runs)
-                        && !objects.main_artifacts.contains(&entry.id)
-                        && !objects.artifacts_by_live_snapshot.contains(&entry.id)
-                        && !kept_runs.iter().any(|id| {
-                            objects
-                                .artifacts_by_run
-                                .get(id)
-                                .is_some_and(|keys| keys.contains(&entry.id))
-                        })
-                }) =>
-            {
-                if artifact_is_held(state, &entry.id)? {
-                    continue;
-                }
-                "no live artifact reference"
-            }
+            "artifact" if collectible_artifacts.contains(entry.id.as_str()) => "no live artifact reference",
             "reference"
                 if refs.objects.as_ref().is_some_and(|objects| {
                     !objects.hold_captures
@@ -437,6 +583,7 @@ fn plan(
         removals.push(Removal {
             entry: entry.clone(),
             reason,
+            legacy_artifact: None,
         });
     }
     Ok((done, removals))
@@ -594,7 +741,13 @@ fn collect_report(
     if config.is_some() {
         refs.objects = Some(live::objects(state, &inventory, refs.main_tree.as_deref())?);
     }
-    let (done, mut removals) = plan(state, &mut inventory, &reads, &refs)?;
+    // Retain acquired locks through the removal phase. This makes the
+    // package decisions used by the provenance closure stable during apply.
+    let mut artifact_checks = ArtifactChecks {
+        busy: (!apply).then(BusyLocks::read).transpose()?,
+        ..ArtifactChecks::default()
+    };
+    let (done, mut removals) = plan(state, &mut inventory, &reads, &refs, &mut artifact_checks)?;
     if config.is_some() {
         let planned_artifacts = removals
             .iter()
@@ -607,18 +760,25 @@ fn collect_report(
             |id: &str| pinned.as_ref().is_none_or(|pins| pins.contains(id)) || toolchain_is_held(&inputs, id);
         removals.retain(|item| item.entry.kind != "toolchain" || !retained_toolchains(&item.entry.id));
     }
-    if !apply {
-        return Ok(Report { removals, main_moved });
-    }
     let mut post_locks = Vec::new();
     let mut blocked_runs = BTreeSet::new();
     let mut after_posts = References::default();
     for removal in removals.iter().filter(|removal| removal.entry.kind == "run") {
         let id = &removal.entry.id;
         // Create the lock if needed to exclude the first post as well as a repost.
-        if let Some(lock) = try_lock(state, &format!("post-{id}"))? {
-            post_locks.push(lock);
+        let name = format!("post-{id}");
+        let busy = if let Some(busy) = &artifact_checks.busy {
+            busy.contains(state, &name)?
         } else {
+            match try_lock(state, &name)? {
+                Some(lock) => {
+                    post_locks.push(lock);
+                    false
+                }
+                None => true,
+            }
+        };
+        if busy {
             blocked_runs.insert(id.clone());
         }
     }
@@ -635,10 +795,13 @@ fn collect_report(
     }
     if !blocked_runs.is_empty() {
         removals.retain(|removal| match removal.entry.kind.as_str() {
-            "run" => !blocked_runs.contains(&removal.entry.id),
+            "run" => removal.legacy_artifact.is_none() && !blocked_runs.contains(&removal.entry.id),
             "artifact" | "reference" | "cache" | "wip-ref" | "toolchain" => false,
             _ => true,
         });
+    }
+    if !apply {
+        return Ok(Report { removals, main_moved });
     }
     job::checkpoint("gc-planned");
     for read in reads {
@@ -652,31 +815,26 @@ fn collect_report(
     // Remove a gate pointer before its run, so an interrupted apply will
     // rediscover the run even if the pointer removal had already completed.
     // If run removal is skipped or fails, the lost pointer is a cache miss.
+    // Collect a legacy package before deleting its provenance. If its
+    // collection is interrupted or skipped, the original result survives.
     removals.sort_by_key(|removal| match removal.entry.kind.as_str() {
         "cache" => 0,
-        "run" => 1,
+        "run" if removal.legacy_artifact.is_none() => 1,
+        "run" => 3,
         _ => 2,
     });
     for removal in &mut removals {
         let event = &mut removal.entry;
-        if !matches!(event.kind.as_str(), "run" | "cache") {
-            post_locks.clear();
+        if let Some(key) = &removal.legacy_artifact
+            && state.path(format!("artifacts/{key}"))?.try_exists()?
+        {
+            continue;
         }
         if event.git_ref.is_none() && event.kind != "toolchain" && (config.is_none() || event.kind != "work") {
-            let _artifact_lock = if event.kind == "artifact" {
-                let Some(lock) = try_lock(state, &format!("artifact-{}", event.id))? else {
-                    continue;
-                };
-                if artifact_is_held(state, &event.id)? {
-                    continue;
-                }
-                Some(lock)
-            } else {
-                None
-            };
             remove_path(state, event)?;
         }
     }
+    drop(artifact_checks);
     drop(post_locks);
     drop(mirror);
     drop(scheduler);
@@ -944,6 +1102,7 @@ fn include_deferred_removals(state: &State, removals: &mut Vec<Removal>) -> io::
             .map(|entry| Removal {
                 entry,
                 reason: "interrupted removal",
+                legacy_artifact: None,
             }),
     );
     Ok(())

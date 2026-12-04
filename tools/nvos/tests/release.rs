@@ -474,20 +474,34 @@ fn rejects_coordinated_version_substitution_at_prepare_and_publish() {
     assert_eq!(fixture.read("tmp/nvos-site/Changelog.md"), OLD.as_bytes());
 }
 
-struct LocalBoard;
+struct LocalBoard {
+    reuse_done: bool,
+}
 
 impl Board for LocalBoard {
     fn card_column(&self, card: u32) -> Result<CardRead, BoardError> {
         Ok(CardRead {
             card,
-            column: if card == 483 { "done" } else { "in_progress" }.into(),
+            column: if card == 483 || self.reuse_done {
+                "done"
+            } else {
+                "in_progress"
+            }
+            .into(),
             read_utc: rounds_core::state::utc_now(),
         })
     }
 }
 
-#[test]
-fn releases_after_gc_removes_original_run() {
+const SNAPSHOT: &str = "run-20261204T000002Z-00000003";
+
+fn record_run(state: &State, id: &str, card: u32) {
+    let mut event = Event::path("run", id, &state.path(format!("runs/{id}")).unwrap());
+    event.card = Some(card);
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+}
+
+fn gc_release_fixture(legacy: bool) -> (Fixture, State, String) {
     let fixture = Fixture::new();
     let repo = fixture.root.join("src");
     let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
@@ -495,9 +509,15 @@ fn releases_after_gc_removes_original_run() {
     let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
     manifest["toolchain"] = json!(hash(b"toolchain"));
     fixture.write_manifest(&manifest);
-    let path = fixture.publish_artifact(&state, &tree);
+    if legacy {
+        let path = state.path(format!("artifacts/{}", fixture.key)).unwrap();
+        let mut event = Event::path("artifact", &fixture.key, &path);
+        state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+    } else {
+        fixture.publish_artifact(&state, &tree);
+    }
 
-    // Advance mirror main beyond the artifact's tree so only the reuse run retains it.
+    // The original result and package are both off main.
     fs::write(repo.join("driver"), "new main").unwrap();
     git(&repo, &["add", "driver"]);
     git(&repo, &["commit", "-m", "Advance main"]);
@@ -509,19 +529,104 @@ fn releases_after_gc_removes_original_run() {
         &["update-ref", "refs/heads/main", &git(&repo, &["rev-parse", "HEAD"])],
     );
 
-    for (id, card, reused) in [(ORIGINAL, 483, false), (REUSE, 484, true)] {
-        fixture.build_result(id, &tree, &fixture.commit, reused);
-        let mut event = Event::path("run", id, &state.path(format!("runs/{id}")).unwrap());
-        event.card = Some(card);
-        state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
-    }
-    collect_live(&state, &LocalBoard, &fixture.root.join("absent.toml"), true).unwrap();
+    fixture.build_result(ORIGINAL, &tree, &fixture.commit, false);
+    record_run(&state, ORIGINAL, 483);
+    (fixture, state, tree)
+}
+
+fn add_reuse(fixture: &Fixture, state: &State, tree: &str) {
+    fixture.build_result(REUSE, tree, &fixture.commit, true);
+    record_run(state, REUSE, 484);
+}
+
+fn apply_release_gc(fixture: &Fixture, state: &State) {
+    collect_live(
+        state,
+        &LocalBoard { reuse_done: false },
+        &fixture.root.join("absent.toml"),
+        true,
+    )
+    .unwrap();
+}
+
+#[test]
+fn releases_after_gc_removes_original_run() {
+    let (fixture, state, tree) = gc_release_fixture(false);
+    add_reuse(&fixture, &state, &tree);
+    apply_release_gc(&fixture, &state);
     assert!(!state.path(format!("runs/{ORIGINAL}")).unwrap().exists());
     assert!(state.path(format!("runs/{REUSE}/result.json")).unwrap().is_file());
-    assert!(path.is_dir());
+    assert!(fixture.root.join(fixture.artifact("manifest.json")).is_file());
 
     let id = fixture.preview_id();
     document(fixture.publish(&id, &fixture.approval(&id, "owner")));
+}
+
+#[test]
+fn legacy_release_gc_retains_original_for_reuse() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    add_reuse(&fixture, &state, &tree);
+    apply_release_gc(&fixture, &state);
+    assert!(state.path(format!("runs/{REUSE}/result.json")).unwrap().is_file());
+    fixture.preview_id();
+    assert!(state.path(format!("runs/{ORIGINAL}/result.json")).unwrap().is_file());
+}
+
+#[test]
+fn legacy_release_gc_retains_original_for_snapshot() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let mut result: Value = serde_json::from_slice(&fixture.read(&format!("tmp/runs/{ORIGINAL}/result.json"))).unwrap();
+    result["kind"] = json!("run");
+    result["job_id"] = json!(SNAPSHOT);
+    result.as_object_mut().unwrap().remove("build");
+    result["run"] = json!({
+        "slot":"vgpu-round-c01", "base_id":"b0003", "snapshot":{"key":hash(b"snapshot"), "used":true},
+        "cold":false, "tests":[], "collectors":[], "ring_log":null, "batch":null, "quarantine":null
+    });
+    result["binding"] = json!({
+        "artifact_key":fixture.key, "tree":tree, "profile":"default", "binaries":[], "driver_store_path":null,
+        "runner":{"tool_id":"fixture","sha256":hash(b"runner")}, "base_id":"b0003", "base_recorded":true,
+        "windows_build":"fixture", "host":{"nvidia_driver_version":"fixture","vgpu_manager_version":"fixture",
+        "mdev_type":"fixture"}, "reference_capture_keys":[], "tree_is_ancestor_of_candidate":null, "checked_utc":DATE
+    });
+    fixture.write(
+        &format!("tmp/runs/{SNAPSHOT}/result.json"),
+        serde_json::to_vec(&result).unwrap(),
+    );
+    record_run(&state, SNAPSHOT, 483);
+    apply_release_gc(&fixture, &state);
+    assert!(state.path(format!("runs/{SNAPSHOT}/result.json")).unwrap().is_file());
+    fixture.preview_id();
+    assert!(state.path(format!("runs/{ORIGINAL}/result.json")).unwrap().is_file());
+}
+
+#[test]
+fn legacy_release_gc_collects_original_when_reuse_closes() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    add_reuse(&fixture, &state, &tree);
+    apply_release_gc(&fixture, &state);
+    let collect_closed = || {
+        collect_live(
+            &state,
+            &LocalBoard { reuse_done: true },
+            &fixture.root.join("absent.toml"),
+            true,
+        )
+        .unwrap();
+    };
+
+    let lock = state
+        .lock(&format!("artifact-{}", fixture.key), std::time::Duration::from_secs(1))
+        .unwrap();
+    collect_closed();
+    assert!(fixture.root.join(fixture.artifact("manifest.json")).is_file());
+    assert!(state.path(format!("runs/{ORIGINAL}/result.json")).unwrap().is_file());
+    drop(lock);
+
+    collect_closed();
+    assert!(!state.path(format!("runs/{REUSE}")).unwrap().exists());
+    assert!(!state.path(format!("runs/{ORIGINAL}")).unwrap().exists());
+    assert!(!fixture.root.join(fixture.artifact("")).exists());
 }
 
 #[test]
@@ -535,4 +640,151 @@ fn releases_published_artifact_before_result_exists() {
     fixture.publish_artifact(&state, &tree);
     let id = fixture.preview_id();
     document(fixture.publish(&id, &fixture.approval(&id, "owner")));
+}
+
+#[test]
+fn legacy_release_gc_unledgered_package_does_not_pin_original() {
+    let (fixture, state, _) = gc_release_fixture(true);
+    let path = state.path(format!("artifacts/{}", fixture.key)).unwrap();
+    // Model an orphaned directory: the ledger no longer owns this package.
+    let mut event = Event::path("artifact", &fixture.key, &path);
+    {
+        let mut ledger = state.ledger().unwrap();
+        ledger.record(&mut event, Op::Removing).unwrap();
+        ledger.record(&mut event, Op::Removed).unwrap();
+    }
+    let ledger_before = fs::read(state.path("state/ledger.jsonl").unwrap()).unwrap();
+    let result_path = state.path(format!("runs/{ORIGINAL}/result.json")).unwrap();
+    let result_before = fs::read(&result_path).unwrap();
+    let report = collect_live(
+        &state,
+        &LocalBoard { reuse_done: true },
+        &fixture.root.join("absent.toml"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(state.path("state/ledger.jsonl").unwrap()).unwrap(),
+        ledger_before
+    );
+    assert_eq!(fs::read(&result_path).unwrap(), result_before);
+    assert!(!state.path("state/cards/483.json").unwrap().exists());
+    assert!(path.exists());
+    assert!(
+        !report
+            .removals
+            .iter()
+            .any(|entry| entry.target().contains(&fixture.key))
+    );
+
+    apply_release_gc(&fixture, &state);
+    assert!(path.exists(), "GC must leave the unledgered directory alone");
+    assert!(
+        !result_path.exists(),
+        "an orphaned package must not pin its original result"
+    );
+}
+
+fn add_compare_base(fixture: &Fixture, state: &State, tree: &str) -> PathBuf {
+    let repo = fixture.root.join("src");
+    let base_commit = git(&repo, &["rev-parse", &format!("{}^", fixture.commit)]);
+    let base_tree = git(&repo, &["rev-parse", &format!("{base_commit}^{{tree}}")]);
+    let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    let base_key_text = manifest["key_text"].as_str().unwrap().replace(tree, &base_tree);
+    let base_key = hash(base_key_text.as_bytes());
+    manifest["key"] = json!(base_key);
+    manifest["key_text"] = json!(base_key_text);
+    manifest["tree"] = json!(base_tree);
+    manifest["commit"] = json!(base_commit);
+    fixture.write(&format!("tmp/artifacts/{base_key}/driver.sys"), "driver bytes");
+    fixture.write(
+        &format!("tmp/artifacts/{base_key}/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let base_path = state.path(format!("artifacts/{base_key}")).unwrap();
+    let mut event = Event::path("artifact", &base_key, &base_path);
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+
+    let result_file = format!("tmp/runs/{ORIGINAL}/result.json");
+    let mut original: Value = serde_json::from_slice(&fixture.read(&result_file)).unwrap();
+    original["inputs"]["base_tree"] = json!(base_tree);
+    original["build"]["compare"] = json!([{
+        "profile":"default", "base_key":base_key,
+        "base_identity":{"seq":1,"driver_ver":"fixture","source_date_epoch":0},
+        "candidate_tree":tree, "files":[], "differs":[], "reason":null, "reason_detail":null
+    }]);
+    fixture.write(&result_file, serde_json::to_vec(&original).unwrap());
+
+    base_path
+}
+
+#[test]
+fn legacy_release_gc_kept_original_retains_distinct_compare_base() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let base_path = add_compare_base(&fixture, &state, &tree);
+    add_reuse(&fixture, &state, &tree);
+    apply_release_gc(&fixture, &state);
+    assert!(state.path(format!("runs/{ORIGINAL}/result.json")).unwrap().is_file());
+    fixture.preview_id();
+    assert!(
+        base_path.exists(),
+        "a kept build result still references this compare base"
+    );
+}
+
+#[test]
+fn legacy_release_gc_busy_original_keeps_distinct_compare_base() {
+    for busy_package in [true, false] {
+        let (fixture, state, tree) = gc_release_fixture(true);
+        let base = add_compare_base(&fixture, &state, &tree);
+        let package = fixture.root.join(fixture.artifact(""));
+        let run = state.path(format!("runs/{ORIGINAL}")).unwrap();
+        let lock_name = if busy_package {
+            format!("artifact-{}", fixture.key)
+        } else {
+            format!("post-{ORIGINAL}")
+        };
+        let _lock = state.lock(&lock_name, std::time::Duration::from_secs(1)).unwrap();
+
+        for apply in [true, false] {
+            let report = collect_live(
+                &state,
+                &LocalBoard { reuse_done: true },
+                &fixture.root.join("absent.toml"),
+                apply,
+            )
+            .unwrap();
+            for path in [&package, &run, &base] {
+                assert!(path.exists(), "a kept legacy result needs {path:?}");
+                assert!(report.removals.iter().all(|entry| Path::new(entry.target()) != path));
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_release_gc_collects_package_result_and_compare_base_after_unlock() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let base = add_compare_base(&fixture, &state, &tree);
+    let package = fixture.root.join(fixture.artifact(""));
+    let run = state.path(format!("runs/{ORIGINAL}")).unwrap();
+    let lock = state
+        .lock(&format!("artifact-{}", fixture.key), std::time::Duration::from_secs(1))
+        .unwrap();
+    apply_release_gc(&fixture, &state);
+    drop(lock);
+
+    for apply in [false, true] {
+        let report = collect_live(
+            &state,
+            &LocalBoard { reuse_done: true },
+            &fixture.root.join("absent.toml"),
+            apply,
+        )
+        .unwrap();
+        for path in [&package, &run, &base] {
+            assert!(report.removals.iter().any(|entry| Path::new(entry.target()) == path));
+            assert_eq!(path.exists(), !apply, "unexpected collection state for {path:?}");
+        }
+    }
 }
