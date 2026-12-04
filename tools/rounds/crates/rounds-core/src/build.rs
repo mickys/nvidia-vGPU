@@ -1,5 +1,9 @@
 //! Artifact identity and atomic publication.
 
+mod compare;
+pub(crate) use compare::default_unchanged;
+pub use compare::{Compare, DefaultUnchanged, Difference};
+
 use crate::state::{Event, Op, State, invalid};
 use std::fs::{self, File};
 use std::io;
@@ -146,6 +150,7 @@ struct Artifact {
 pub struct Request<'a> {
     pub tree: &'a str,
     pub profile: &'a str,
+    pub compare: Option<Compare<'a>>,
     pub verify_repro: bool,
     pub no_wait: bool,
 }
@@ -180,8 +185,16 @@ pub fn check_request(state: &State, caller: &Caller, request: &Request<'_>) -> R
 pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Request<'_>) -> Result<Document, Error> {
     check_request(state, caller, request)?;
     artifact_lock(config.digest)?;
-    let (repo, tree, commit, profile) = resolve(state, request)?;
-    let (key, key_text) = key(&tree, &profile, config.digest);
+    if let Some(compare) = &request.compare {
+        return compare::execute(state, caller, config, request.tree, compare);
+    }
+    let tree = resolve_tree(state, request.tree)?;
+    let profiles = tree.profiles(state, false)?;
+    let profile = profiles
+        .get(request.profile)
+        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
+    let Tree { repo, tree, commit } = tree;
+    let (key, key_text) = key(&tree, profile, config.digest);
     let inputs = Inputs {
         tree,
         commit,
@@ -219,7 +232,7 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
     let mut job = admit_build(
         state,
         pending,
-        &key,
+        std::slice::from_ref(&key),
         bounds,
         request.verify_repro,
         crate::job::Measurement::sample_cpu,
@@ -235,7 +248,7 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
             &mut job,
             RunInputs {
                 repo: &repo,
-                profile: &profile,
+                profile,
                 key: &key,
                 key_text: &key_text,
                 verify: request.verify_repro,
@@ -322,18 +335,23 @@ fn toolchain_failure(digest: &str, step: &str, error: io::Error) -> (InfraEvent,
 }
 
 fn archive_log(state: &State, job: &mut Job<'_>, source: &Path, relative: &str) -> io::Result<()> {
-    if !source.is_file() {
-        return Ok(());
+    match fs::read(source) {
+        Ok(bytes) => archive_evidence(state, job, relative, "log", &bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
+}
+
+fn archive_evidence(state: &State, job: &mut Job<'_>, relative: &str, kind: &str, bytes: &[u8]) -> io::Result<()> {
     let id = &job.result_mut().job_id;
     let destination = state.path(format!("runs/{id}/{relative}"))?;
     eprintln!("build evidence: {}", destination.display());
-    state.write(&destination, &fs::read(source)?)?;
+    state.write(&destination, bytes)?;
     job.result_mut().evidence.push(crate::result::Evidence {
         path: relative.into(),
         sha256: crate::sha256_file(&destination)?,
         bytes: fs::metadata(destination)?.len(),
-        kind: "log".into(),
+        kind: kind.into(),
     });
     Ok(())
 }
@@ -354,74 +372,91 @@ fn job_id() -> io::Result<String> {
     Ok(format!("build-{}Z-{:08x}", &stamp[..15], u32::from_be_bytes(nonce)))
 }
 
-fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Option<String>, Profile), Error> {
-    let (repo, tree, commit) =
-        if request.tree == "." || request.tree.starts_with("./") || Path::new(request.tree).is_absolute() {
-            let (repo, tree, commit) = work::build_tree(state, request.tree)?;
-            (repo, tree, Some(commit))
+struct Tree {
+    repo: PathBuf,
+    tree: String,
+    commit: Option<String>,
+}
+
+fn resolve_tree(state: &State, reference: &str) -> Result<Tree, Error> {
+    let (repo, tree, commit) = if reference == "." || reference.starts_with("./") || Path::new(reference).is_absolute()
+    {
+        let (repo, tree, commit) = work::build_tree(state, reference)?;
+        (repo, tree, Some(commit))
+    } else {
+        let _mirror = state.lock("mirror", Duration::from_secs(300))?;
+        let mirror = state.path("mirror/vgpu-drivers.git")?;
+        let repo = mirror;
+        let tree = work::git_text(
+            &repo,
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{reference}^{{tree}}"),
+            ],
+        )
+        .map_err(|_| refused(format!("unknown tree {reference}")))?;
+        let commit = work::git_text(
+            &repo,
+            [
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ],
+        )
+        .ok();
+        (repo, tree, commit)
+    };
+    Ok(Tree { repo, tree, commit })
+}
+
+impl Tree {
+    fn profiles(&self, state: &State, comparison: bool) -> Result<Profiles, Error> {
+        let Self { repo, tree, .. } = self;
+        let _mirror = state.lock("mirror", Duration::from_secs(300))?;
+        let read = |path| work::git_text(repo, ["show", &format!("{tree}:{path}")]);
+        let makefiles = work::git_text(
+            repo,
+            [
+                "grep",
+                "-h",
+                "-I",
+                "-e",
+                "",
+                tree,
+                "--",
+                "windrivers2/Makefile",
+                ":(glob)windrivers2/mk/**/*.mk",
+            ],
+        )?;
+        let mut declarations = BTreeSet::new();
+        crate::profile::collect_assignments(&makefiles, &mut declarations);
+        let text = read("windrivers2/profiles.toml")?;
+        let parsed = if comparison {
+            Profiles::parse_for_comparison(&text, Some(&declarations))
         } else {
-            let _mirror = state.lock("mirror", Duration::from_secs(300))?;
-            let mirror = state.path("mirror/vgpu-drivers.git")?;
-            let repo = mirror;
-            let tree = work::git_text(
-                &repo,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    &format!("{}^{{tree}}", request.tree),
-                ],
-            )
-            .map_err(|_| refused(format!("unknown tree {}", request.tree)))?;
-            let commit = work::git_text(
-                &repo,
-                [
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    &format!("{}^{{commit}}", request.tree),
-                ],
-            )
-            .ok();
-            (repo, tree, commit)
+            Profiles::parse(&text, &declarations)
         };
-    let _mirror = state.lock("mirror", Duration::from_secs(300))?;
-    let read = |path| work::git_text(&repo, ["show", &format!("{tree}:{path}")]);
-    let makefiles = work::git_text(
-        &repo,
-        [
-            "grep",
-            "-h",
-            "-I",
-            "-e",
-            "",
-            &tree,
-            "--",
-            "windrivers2/Makefile",
-            ":(glob)windrivers2/mk/**/*.mk",
-        ],
-    )?;
-    let mut declarations = BTreeSet::new();
-    crate::profile::collect_assignments(&makefiles, &mut declarations);
-    let text = read("windrivers2/profiles.toml")?;
-    let profiles = Profiles::parse(&text, &declarations)
-        .or_else(|error| {
-            // The extracted candidate's directory check owns this structural failure.
-            // We still need the selected profile to resolve the build key and create its job.
-            if work::git_text(&repo, ["ls-tree", &tree, "--", "windrivers2/mk"])
-                .is_ok_and(|entry| entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "))
-            {
-                Profiles::parse_without_declarations(&text)
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|error| refused(error.to_string()))?;
-    let profile = profiles
-        .get(request.profile)
-        .cloned()
-        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
-    Ok((repo, tree, commit, profile))
+        parsed
+            .or_else(|error| {
+                // The extracted candidate's directory check owns this structural failure.
+                // We still need the selected profile to resolve the build key and create its job.
+                if work::git_text(repo, ["ls-tree", tree, "--", "windrivers2/mk"])
+                    .is_ok_and(|entry| entry.starts_with("100644 blob ") || entry.starts_with("100755 blob "))
+                {
+                    if comparison {
+                        Profiles::parse_for_comparison(&text, None)
+                    } else {
+                        Profiles::parse_without_declarations(&text)
+                    }
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|error| refused(error.to_string()))
+    }
 }
 
 struct RunInputs<'a> {
@@ -457,27 +492,18 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
     let published_build = reuse_or_build(state, key, &id, || {
         let allocation = allocate(state, job, key, &inputs.tree, profile)?;
         let result = compile(state, config, job, &scratch, profile, &allocation)?;
-        let artifact = Artifact {
-            schema: "rounds.artifact/1".into(),
-            key: key.into(),
-            key_text: key_text.into(),
-            tree: inputs.tree.clone(),
-            commit: inputs.commit.clone(),
-            profile: json!({"name": profile.name(), "digest": profile.digest(), "switches": profile.switches(), "risk": profile.risk().as_str()}),
-            toolchain: config.digest.into(),
-            recipe: BUILD_RECIPE,
-            source_date_epoch: allocation.source_date_epoch()?,
-            versions: json!({"driver_ver":allocation.driver_ver()?, "file_version":allocation.file_version()?,
-                "iso_label":allocation.iso_label()?, "seq":allocation.seq,"date":allocation.date,"n":allocation.n}),
-            files: inventory(&result.output)?,
-            build_log: json!({"path":"build.log","sha256":crate::sha256_file(result.output.join("build.log"))?}),
-            built_utc: crate::state::utc_now(),
-            duration_ms: result.duration_ms,
-        };
-        state.json(result.output.join("manifest.json"), &artifact)?;
+        let files = write_manifest(
+            state,
+            config,
+            profile,
+            (&inputs.tree, inputs.commit.as_deref()),
+            (key, key_text),
+            &allocation,
+            &result,
+        )?;
         let output = result.output.clone();
         identity = Some(allocation);
-        built = Some((result, artifact.files));
+        built = Some((result, files));
         Ok(output)
     });
     let stopped = job.stop_build_wine();
@@ -515,7 +541,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
             let files = inventory(&first.output)?;
             (first, files)
         };
-        admit_build_side(state, job, config.jobs)?;
+        admit_build_side(state, job, config.jobs, "build-verify")?;
         let second = compile(state, config, job, &scratch.join("verify"), profile, &allocation);
         job.stop_build_wine()?;
         let second = side_b_result(second, profile.name())?;
@@ -582,12 +608,14 @@ fn build_spec(pending: Pending, admission: Admission, wait: Option<AdmissionWait
 fn admit_build<'a>(
     state: &'a State,
     pending: Pending,
-    key: &str,
+    keys: &[String],
     bounds: Bounds,
     verify: bool,
     mut sample_cpu: impl FnMut() -> io::Result<crate::job::CpuSample>,
     read_measurement: impl Fn(&Path, &crate::job::CpuSample) -> io::Result<crate::job::Measurement>,
 ) -> io::Result<Job<'a>> {
+    let compare = pending.inputs.base_tree.is_some();
+    let cache_key = keys.first().filter(|_| !compare && !verify);
     let cache_admission = Admission {
         checked_utc: crate::state::utc_now(),
         cpu_percent: None,
@@ -606,20 +634,21 @@ fn admit_build<'a>(
         if start.elapsed() >= BUILD_TIMEOUT {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "build admission timed out"));
         }
-        if !verify {
+        if let Some(key) = cache_key {
             let scheduler = state.scheduler()?;
             if published(state, key)?.is_some() {
-                break scheduler
-                    .create_with_artifacts(build_spec(pending, cache_admission, wait)?, vec![key.to_owned()])?;
+                break scheduler.create_with_artifacts(build_spec(pending, cache_admission, wait)?, keys.to_vec())?;
             }
         }
         let mut reason = "cpu";
         for _ in 0..3 {
             let sample = sample_cpu()?;
             let scheduler = state.scheduler()?;
-            if !verify && published(state, key)?.is_some() {
+            if let Some(key) = cache_key
+                && published(state, key)?.is_some()
+            {
                 break 'admission scheduler
-                    .create_with_artifacts(build_spec(pending, cache_admission, wait)?, vec![key.to_owned()])?;
+                    .create_with_artifacts(build_spec(pending, cache_admission, wait)?, keys.to_vec())?;
             }
             if sample.is_stale() {
                 continue;
@@ -630,7 +659,7 @@ fn admit_build<'a>(
             match refusal {
                 None => {
                     break 'admission scheduler
-                        .create_with_artifacts(build_spec(pending, admission, wait)?, vec![key.to_owned()])?;
+                        .create_with_artifacts(build_spec(pending, admission, wait)?, keys.to_vec())?;
                 }
                 Some(refusal) => reason = refusal,
             }
@@ -639,7 +668,7 @@ fn admit_build<'a>(
         AdmissionWait::record(&mut wait, reason);
         std::thread::sleep(Duration::from_secs(30));
     };
-    if job.result_mut().admission.cpu_percent.is_some() {
+    if !compare && job.result_mut().admission.cpu_percent.is_some() {
         let admission = job.result_mut().admission.clone();
         job.record_build_admission("build", &admission)?;
     }
@@ -657,7 +686,7 @@ pub(crate) fn measure_build(
     Ok(measured.evaluate_with_reason(bounds, &recent.bounds(), waited_ms))
 }
 
-fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32) -> io::Result<()> {
+fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32, step: &str) -> io::Result<()> {
     let start = Instant::now();
     let mut wait = None;
     let outcome = (|| {
@@ -665,10 +694,10 @@ fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32) -> io::Result<(
             if start.elapsed() >= BUILD_TIMEOUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "verify build admission timed out",
+                    format!("{step} admission timed out"),
                 ));
             }
-            if job.check_cancel("build-verify")? {
+            if job.check_cancel(step)? {
                 return Err(io::Error::other("build cancelled"));
             }
             let mut reason = "cpu";
@@ -680,7 +709,7 @@ fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32) -> io::Result<(
                 }
                 let bounds = Bounds { cpus: jobs, mem_gib: 8 };
                 let measured = crate::job::Measurement::read(state.tmp(), &sample)?;
-                match admit_verify_step(&scheduler, job, &measured, bounds, elapsed_ms(start))? {
+                match admit_verify_step(&scheduler, job, &measured, bounds, elapsed_ms(start), step)? {
                     None => return Ok(()),
                     Some(refusal) => reason = refusal,
                 }
@@ -692,7 +721,7 @@ fn admit_build_side(state: &State, job: &mut Job<'_>, jobs: u32) -> io::Result<(
     })();
     job.result_mut()
         .infra_events
-        .extend(wait.map(|wait| wait.event("build-verify")).transpose()?);
+        .extend(wait.map(|wait| wait.event(step)).transpose()?);
     outcome
 }
 
@@ -702,6 +731,7 @@ fn admit_verify_step(
     measured: &crate::job::Measurement,
     bounds: Bounds,
     waited_ms: u64,
+    step: &str,
 ) -> io::Result<Option<&'static str>> {
     let state = scheduler.state();
     let id = &job.result_mut().job_id;
@@ -710,10 +740,40 @@ fn admit_verify_step(
     other_jobs.retain(|(other, _)| other != id);
     let (reason, admission) = measured.evaluate_with_reason(bounds, &other_jobs, waited_ms);
     if reason.is_none() {
-        recent.record(state, id, "build-verify", bounds)?;
-        job.record_build_admission("build-verify", &admission)?;
+        recent.record(state, id, step, bounds)?;
+        job.record_build_admission(step, &admission)?;
     }
     Ok(reason)
+}
+
+fn write_manifest(
+    state: &State,
+    config: &Config<'_>,
+    profile: &Profile,
+    (tree, commit): (&str, Option<&str>),
+    (key, key_text): (&str, &str),
+    allocation: &Allocation,
+    result: &Compiled,
+) -> io::Result<Vec<ArtifactFile>> {
+    let artifact = Artifact {
+        schema: "rounds.artifact/1".into(),
+        key: key.into(),
+        key_text: key_text.into(),
+        tree: tree.into(),
+        commit: commit.map(str::to_owned),
+        profile: json!({"name": profile.name(), "digest": profile.digest(), "switches": profile.switches(), "risk": profile.risk().as_str()}),
+        toolchain: config.digest.into(),
+        recipe: BUILD_RECIPE,
+        source_date_epoch: allocation.source_date_epoch()?,
+        versions: json!({"driver_ver":allocation.driver_ver()?, "file_version":allocation.file_version()?,
+                "iso_label":allocation.iso_label()?, "seq":allocation.seq,"date":allocation.date,"n":allocation.n}),
+        files: inventory(&result.output)?,
+        build_log: json!({"path":"build.log","sha256":crate::sha256_file(result.output.join("build.log"))?}),
+        built_utc: crate::state::utc_now(),
+        duration_ms: result.duration_ms,
+    };
+    state.json(result.output.join("manifest.json"), &artifact)?;
+    Ok(artifact.files)
 }
 
 fn allocate(state: &State, job: &mut Job<'_>, key: &str, tree: &str, profile: &Profile) -> io::Result<Allocation> {
@@ -857,12 +917,14 @@ fn compile(
     };
     let switches = profile.make_args();
     let package_args = make_arguments(&switches, &[]);
-    let step = if scratch == job.scratch() {
-        "build"
-    } else {
-        "build-verify"
+    let step = match scratch.strip_prefix(job.scratch()).map_err(io::Error::other)?.to_str() {
+        Some("") => "build".to_owned(),
+        Some("verify") => "build-verify".to_owned(),
+        Some("compare/base") => format!("compare-{}-base", profile.name()),
+        Some("compare/candidate") => format!("compare-{}-candidate", profile.name()),
+        _ => return Err(invalid("unknown build side")),
     };
-    run_make(job, config.rounds, &build, step, &package_args, &log)?;
+    run_make(job, config.rounds, &build, &step, &package_args, &log)?;
     if !programs.is_empty() {
         let program_args = make_arguments(&switches, &programs);
         run_make(
@@ -1306,7 +1368,7 @@ mod tests {
             let mut job = admit_build(
                 &state,
                 spec,
-                TOOLCHAIN,
+                &[TOOLCHAIN.into()],
                 Bounds { cpus: 4, mem_gib: 8 },
                 false,
                 || {
@@ -1335,7 +1397,7 @@ mod tests {
             admit_build(
                 &state,
                 spec,
-                TOOLCHAIN,
+                &[TOOLCHAIN.into()],
                 bounds,
                 false,
                 crate::job::Measurement::sample_cpu,
@@ -1366,7 +1428,7 @@ mod tests {
         let id = spec.job_id.clone();
         let mut job = scheduler.create_admitted(spec).unwrap();
         assert_eq!(
-            admit_verify_step(&scheduler, &mut job, &measurement(4), bounds, 0).unwrap(),
+            admit_verify_step(&scheduler, &mut job, &measurement(4), bounds, 0, "build-verify").unwrap(),
             Some("cpu")
         );
         let read_recent = || {
@@ -1376,7 +1438,7 @@ mod tests {
         assert_eq!(read_recent()["entries"].as_array().unwrap().len(), 1);
         // Four of six CPUs fit. Counting the first side's four again would refuse this step.
         assert_eq!(
-            admit_verify_step(&scheduler, &mut job, &measured, bounds, 0).unwrap(),
+            admit_verify_step(&scheduler, &mut job, &measured, bounds, 0, "build-verify").unwrap(),
             None
         );
         let recent = read_recent();
@@ -1463,16 +1525,10 @@ mod tests {
         .unwrap();
         fs::create_dir(state.path("mirror").unwrap()).unwrap();
         work::git(&src, ["clone", "--bare", ".", "../tmp/mirror/vgpu-drivers.git"]).unwrap();
-        let (repo, tree, _, profile) = resolve(
-            &state,
-            &Request {
-                tree: "main",
-                profile: "default",
-                verify_repro: false,
-                no_wait: false,
-            },
-        )
-        .unwrap();
+        let resolved = resolve_tree(&state, "main").unwrap();
+        let profiles = resolved.profiles(&state, false).unwrap();
+        let profile = profiles.get("default").unwrap();
+        let Tree { repo, tree, .. } = resolved;
         let spec = pending(&tree);
         let config = Config {
             rounds: &src,
@@ -1480,7 +1536,7 @@ mod tests {
             jobs: 4,
             tool: spec.tool.clone(),
         };
-        let (key, key_text) = key(&tree, &profile, TOOLCHAIN);
+        let (key, key_text) = key(&tree, profile, TOOLCHAIN);
         let mut job = state
             .scheduler()
             .unwrap()
@@ -1493,7 +1549,7 @@ mod tests {
             &mut job,
             RunInputs {
                 repo: &repo,
-                profile: &profile,
+                profile,
                 key: &key,
                 key_text: &key_text,
                 verify: false,

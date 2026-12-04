@@ -763,6 +763,7 @@ fn help_lists_commands_in_design_order() {
             "rounds work list\n",
             "rounds work drop <path> [--discard]\n",
             "rounds build <tree> --profile <name> [--verify-repro] [--no-wait]\n",
+            "rounds build --compare <base-tree> <tree> [--profile <name>]...\n",
             "rounds build --which <version>\n",
             "rounds toolchain <import|verify|list>\n",
             "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]\n",

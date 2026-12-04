@@ -60,7 +60,11 @@ impl Suite {
     pub fn builtin(name: &str) -> Self {
         Self {
             name: name.into(),
-            needs: vec!["host".into()],
+            needs: if name == "default-unchanged" {
+                ["wdk", "wine", "mingw"].map(str::to_owned).into()
+            } else {
+                vec!["host".into()]
+            },
             timeout_s: 1800,
             results: Results::Exit,
             make: None,
@@ -75,7 +79,10 @@ impl Suite {
 
     pub fn needs_driver(&self) -> bool {
         self.make.is_some()
-            || matches!(self.name.as_str(), "inventory-live" | "offline-goals" | "python-tests")
+            || matches!(
+                self.name.as_str(),
+                "default-unchanged" | "inventory-live" | "offline-goals" | "python-tests"
+            )
             || self.needs("rust")
             || self
                 .needs
@@ -401,7 +408,6 @@ fn run_checked_out(
                 && cargo(work, tools.clone(), &args, MUSL, stdout, stderr)?
                 && cargo(work, tools, &args, WINDOWS, stdout, stderr)?)
         }
-        Some("default-unchanged") => default_unchanged(stderr),
         Some(name) => {
             writeln!(&*stderr, "{name}: not yet available")?;
             Ok(false)
@@ -521,11 +527,6 @@ fn python_tests(
     log_python_script(stdout, "test_active_display_paths", script)?;
     stop()?;
     Ok(passed && script.success())
-}
-
-fn default_unchanged(log: &File) -> io::Result<bool> {
-    writeln!(&*log, "default-unchanged: not yet available (PT-10)")?;
-    Ok(false)
 }
 
 fn live_test_inventory_check(work: &Work, src: &Path, stdout: &File, stderr: &File) -> io::Result<bool> {

@@ -80,7 +80,7 @@ pub mod host;
 
 pub mod collectors;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod gate;
 #[cfg(unix)]
 pub mod queue;

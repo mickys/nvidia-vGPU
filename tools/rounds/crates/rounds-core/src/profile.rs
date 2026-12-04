@@ -142,26 +142,40 @@ struct Entry {
 impl Profiles {
     /// Load profiles and check their declarations against the same source tree.
     pub fn load(windrivers: &Path) -> Result<Self, Error> {
+        Self::load_inner(windrivers, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn load_for_comparison(windrivers: &Path) -> Result<Self, Error> {
+        Self::load_inner(windrivers, false)
+    }
+
+    fn load_inner(windrivers: &Path, require_default: bool) -> Result<Self, Error> {
         let path = windrivers.join("profiles.toml");
         let text = read_text(&path)?;
         let mut declarations = BTreeSet::new();
         collect_assignments(&read_text(&windrivers.join("Makefile"))?, &mut declarations);
         collect_fragments(&windrivers.join("mk"), &mut declarations)?;
-        Self::parse(&text, &declarations)
+        Self::parse_inner(&text, Some(&declarations), require_default)
     }
 
     /// Parse and validate a document using names declared with make's `?=`.
     pub fn parse(text: &str, declarations: &BTreeSet<String>) -> Result<Self, Error> {
-        Self::parse_inner(text, Some(declarations))
+        Self::parse_inner(text, Some(declarations), true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn parse_for_comparison(text: &str, declarations: Option<&BTreeSet<String>>) -> Result<Self, Error> {
+        Self::parse_inner(text, declarations, false)
     }
 
     /// Resolve a profile's identity when the extracted tree will fail its mk directory check.
     #[cfg(target_os = "linux")]
     pub(crate) fn parse_without_declarations(text: &str) -> Result<Self, Error> {
-        Self::parse_inner(text, None)
+        Self::parse_inner(text, None, true)
     }
 
-    fn parse_inner(text: &str, declarations: Option<&BTreeSet<String>>) -> Result<Self, Error> {
+    fn parse_inner(text: &str, declarations: Option<&BTreeSet<String>>, require_default: bool) -> Result<Self, Error> {
         let document: Document = toml::from_str(text).map_err(Error::Toml)?;
         if document.schema != 1 {
             return Err(Error::Invalid(format!(
@@ -169,12 +183,12 @@ impl Profiles {
                 document.schema
             )));
         }
-        let default = document
-            .profile
-            .get("default")
-            .ok_or_else(|| Error::Invalid("profiles.toml must declare profile.default".into()))?;
-        if !default.switches.is_empty() {
-            return Err(Error::Invalid("profile.default must have no switches".into()));
+        match document.profile.get("default") {
+            None if require_default => return Err(Error::Invalid("profiles.toml must declare profile.default".into())),
+            Some(default) if !default.switches.is_empty() => {
+                return Err(Error::Invalid("profile.default must have no switches".into()));
+            }
+            _ => {}
         }
 
         let mut profiles = BTreeMap::new();

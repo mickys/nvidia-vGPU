@@ -3,7 +3,8 @@ mod suite;
 
 use crate::local::{error, json_output};
 use rounds_core::admission::{AdmissionWait, Decision};
-use rounds_core::job::{LocalStep, Measurement, StepOutcome};
+use rounds_core::gate::{DEFAULT_UNCHANGED_LOG, DefaultUnchangedOutcome, HookError, default_unchanged};
+use rounds_core::job::{Job, LocalStep, Measurement, StepOutcome};
 use rounds_core::result::{Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Role, Status, Tool};
 use rounds_core::state::{State, utc_now};
 use rounds_core::toolchain::Verified;
@@ -288,12 +289,14 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         .as_deref()
         .map(|base| crate::migration::resolve(&mirror, base))
         .transpose()?;
+    let mut declaration = None;
     if let Some(card) = request.card {
         let path = format!("changes/{card}/change.toml");
         if !git(&mirror, ["ls-tree", "-r", &tree, "--", &path])?.is_empty() {
             if base.is_none() {
                 return Err(error(2, "change-dependent checks require --base"));
             }
+            declaration = Some(format!("{tree}:{path}"));
             for name in CHANGE_CHECKS {
                 suites.push(suite::Suite::builtin(name));
             }
@@ -490,6 +493,60 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
     }
     let (rows, infra_failure) = execute_suites(suites, |suite| {
         let start = Instant::now();
+        if suite.name == "default-unchanged" {
+            let config = rounds_core::build::Config {
+                rounds: &exe,
+                digest: driver_digest,
+                jobs,
+                tool: job.result_mut().tool.clone(),
+            };
+            let inputs = base.as_deref().zip(declaration.as_deref());
+            let (status, skip, log_path, message) = if driver.is_none() {
+                let reason = "no-driver-toolchain";
+                ("skipped-missing", Some(reason), None, Some(reason.to_owned()))
+            } else if let Some((base, declaration)) = inputs {
+                match read_gated(&mirror, declaration) {
+                    Ok(Ok(gated)) => match default_unchanged(&mut job, &config, base, &tree, gated) {
+                        Ok(DefaultUnchangedOutcome::Compared(report)) => {
+                            let status = if report.accepted { "pass" } else { "fail" };
+                            block["default_unchanged"] = serde_json::to_value(report).map_err(infra)?;
+                            (status, None, None, None)
+                        }
+                        Ok(DefaultUnchangedOutcome::BuildFailed { log, .. }) => ("fail", None, Some(log), None),
+                        Ok(DefaultUnchangedOutcome::MissingDefault { .. }) => ("fail", None, None, None),
+                        Err(HookError::Unavailable) => (
+                            "skipped-missing",
+                            Some("compare-unavailable"),
+                            None,
+                            Some("compare-unavailable".into()),
+                        ),
+                        Err(HookError::WineStop(report)) => (
+                            "infra",
+                            None,
+                            None,
+                            Some(format!("Wine stop failed: {}", report.cause.unwrap_or("unknown"))),
+                        ),
+                        Err(HookError::Io(error)) => ("infra", None, None, Some(error.to_string())),
+                    },
+                    Ok(Err(reason)) => ("fail", None, None, Some(reason)),
+                    Err(error) => ("infra", None, None, Some(error.reason)),
+                }
+            } else {
+                (
+                    "fail",
+                    None,
+                    None,
+                    Some("default-unchanged requires a base and change declaration".into()),
+                )
+            };
+            let evidence = default_suite_log(state, &mut job, &run, log_path.as_deref(), message)?;
+            let row = json!({
+                "name": suite.name, "needs": suite.needs, "status": status, "skip_reason": skip,
+                "duration_ms": elapsed_ms(start), "log": {"path": evidence.path, "sha256": evidence.sha256},
+                "cases": null, "failed_cases": [],
+            });
+            return Ok(Some((row, status == "infra")));
+        }
         let suite_dir = job.scratch().join(&suite.name);
         let work = suite::Work {
             suite: suite.clone(),
@@ -504,13 +561,7 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
             covered_goals: covered_goals.clone(),
         };
         let request_path = work.suite_dir.join("request.json");
-        let skip_reason = if work.suite.name == "default-unchanged"
-            && rounds_core::gate::default_unchanged(&job, base.as_deref().unwrap(), &tree).is_err()
-        {
-            Some("compare-unavailable")
-        } else {
-            work.missing()
-        };
+        let skip_reason = work.missing();
         let step = if let Some(reason) = skip_reason {
             (None, format!("{reason}\n").into_bytes())
         } else {
@@ -644,6 +695,50 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
     )
     .map_err(infra)?;
     output(&doc, json)
+}
+
+fn read_gated(mirror: &Path, declaration: &str) -> Result<Result<bool, String>, Error> {
+    #[derive(Deserialize)]
+    struct Change {
+        gated: bool,
+    }
+
+    let bytes = git(mirror, ["show", declaration])?;
+    Ok(String::from_utf8(bytes)
+        .map_err(|error| error.to_string())
+        .and_then(|text| toml::from_str::<Change>(&text).map_err(|error| error.to_string()))
+        .map(|change| change.gated)
+        .map_err(|error| format!("change.toml: {error}")))
+}
+
+fn default_suite_log(
+    state: &State,
+    job: &mut Job<'_>,
+    run: &str,
+    build_log: Option<&Path>,
+    message: Option<String>,
+) -> Result<Evidence, Error> {
+    let evidence = &mut job.result_mut().evidence;
+    if let Some(found) = build_log
+        .and_then(Path::to_str)
+        .and_then(|path| evidence.iter().find(|entry| entry.path == path))
+        .or_else(|| evidence.iter().find(|entry| entry.path == DEFAULT_UNCHANGED_LOG))
+    {
+        return Ok(found.clone());
+    }
+
+    let bytes = (message.unwrap_or_else(|| "default comparison log unavailable".into()) + "\n").into_bytes();
+    state
+        .write(format!("{run}/{DEFAULT_UNCHANGED_LOG}"), &bytes)
+        .map_err(infra)?;
+    let entry = Evidence {
+        path: DEFAULT_UNCHANGED_LOG.into(),
+        sha256: sha256(bytes.as_slice()).map_err(infra)?,
+        bytes: bytes.len() as u64,
+        kind: "log".into(),
+    };
+    evidence.push(entry.clone());
+    Ok(entry)
 }
 
 fn execute_suites(
