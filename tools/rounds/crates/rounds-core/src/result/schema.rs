@@ -306,6 +306,17 @@ object!(Binding {
     checked_utc: String,
 });
 impl Binding {
+    pub(crate) fn verdict_override(&self, verdict: Status, requested_tree: &str) -> Option<&'static str> {
+        if verdict == Status::Quarantined || !self.invalid_for(requested_tree) {
+            return None;
+        }
+        Some(if self.base_recorded {
+            "binary binding mismatch"
+        } else {
+            "base is unrecorded"
+        })
+    }
+
     pub(crate) fn invalid_for(&self, requested_tree: &str) -> bool {
         !self.base_recorded
             || self.tree != requested_tree
@@ -662,18 +673,21 @@ impl Document {
 
     fn validate_run(&self) -> io::Result<()> {
         let run = self.run_block()?;
-        let invalid_binding = if self.binding.is_some() {
-            self.binding_block()?.invalid_for(&self.inputs.tree)
+        let verdict = run.verdict_status();
+        let expected = if self.binding.is_some() {
+            if self
+                .binding_block()?
+                .verdict_override(verdict, &self.inputs.tree)
+                .is_some()
+            {
+                Status::Invalid
+            } else {
+                verdict
+            }
         } else if run.allows_null_binding(self.status) {
-            false
+            verdict
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, MissingRunBinding));
-        };
-        let status = run.verdict_status();
-        let expected = if invalid_binding && status != Status::Quarantined {
-            Status::Invalid
-        } else {
-            status
         };
         // Job-level infrastructure failures and quarantine preserve the recorded test verdicts.
         if !matches!(self.status, Status::Infra | Status::Quarantined) && self.status != expected {

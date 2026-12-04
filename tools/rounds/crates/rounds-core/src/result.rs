@@ -209,13 +209,8 @@ impl Document {
         if matches!(job_status, Status::Infra | Status::Quarantined) {
             return Ok((job_status, summary));
         }
-        if verdict != Status::Quarantined {
-            if !binding.base_recorded {
-                return Ok((Status::Invalid, "base is unrecorded"));
-            }
-            if binding.invalid_for(&self.inputs.tree) {
-                return Ok((Status::Invalid, "binary binding mismatch"));
-            }
+        if let Some(reason) = binding.verdict_override(verdict, &self.inputs.tree) {
+            return Ok((Status::Invalid, reason));
         }
         Ok((verdict, summary))
     }

@@ -430,11 +430,11 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         self.save_block()?;
         let verdict = self.block.verdict_status();
         let (status, detail) = match outcome {
-            Ok(()) => (verdict, None),
+            Ok(()) => (Status::Pass, None),
             Err(error) => (error.status, Some(error.summary)),
         };
         let summary = detail.unwrap_or_else(|| {
-            match status {
+            match if status == Status::Pass { verdict } else { status } {
                 Status::Pass => "run passed",
                 Status::Fail => "run failed",
                 Status::Invalid => "invalid run binding or test verdict",
