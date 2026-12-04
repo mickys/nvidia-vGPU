@@ -244,7 +244,19 @@ timestamps. Record total wall time, queue wait and phase times where both
 routes provide the same boundaries. A measurement with different boundaries
 needs its own label. The old run happened before the new run. Use the
 recording, with any fresh old route requiring a separate owner decision and
-sequential scheduling before new-tool custody.
+sequential scheduling before new-tool custody. With the approved #265
+selection in `tree`, `tests` and `slot`, capture elapsed client time and the
+native receipt in one invocation:
+
+```bash
+TIMEFORMAT='elapsed_s=%R'
+{ time rounds --root "$R" --json run "$tree" --tests "$tests" --slot "$slot" --no-post \
+    >"$E/265-timed.json" 2>"$E/265-timed.stderr"; } 2>"$E/265-timed.elapsed"
+```
+
+Record that client measurement separately from the active native interval
+derived from the result. A missing old timestamp leaves the corresponding
+phase comparison open.
 
 For the full four-slot run use four approved, distinct selections and set
 `tree1` through `tree4` and `tests1` through `tests4` to those immutable
