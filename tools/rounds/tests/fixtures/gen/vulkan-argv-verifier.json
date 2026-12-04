@@ -1,0 +1,63 @@
+[
+  {
+    "case": "round_trip_repeated_whitespace_and_utf8_path",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n38:2d444f53564750555f5245564945575f50524f42453d6f6e65202074776f2020207468726565\n25:2d492f746d702fe8b7afe5be84207769746820737061636573\n0:\n",
+    "tokens": [
+      "-DOSVGPU_REVIEW_PROBE=one  two   three",
+      "-I/tmp/路径 with spaces",
+      ""
+    ]
+  },
+  {
+    "case": "empty_record",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n",
+    "tokens": []
+  },
+  {
+    "case": "noncanonical_legacy_hex",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n0002:41  4A\r\n",
+    "tokens": [
+      "AJ"
+    ]
+  },
+  {
+    "case": "bad_header",
+    "input": "VULKAN-ICD-ARGV-UTF8-HEX-V1]\n",
+    "error": "invalid Vulkan driver flag record header"
+  },
+  {
+    "case": "missing_final_newline",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n1:41",
+    "error": "invalid Vulkan driver flag record header"
+  },
+  {
+    "case": "missing_length",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n:41\n",
+    "error": "invalid Vulkan driver flag record"
+  },
+  {
+    "case": "odd_hex",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n1:4\n",
+    "error": "invalid Vulkan driver flag record"
+  },
+  {
+    "case": "bad_hex",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n1:zz\n",
+    "error": "invalid Vulkan driver flag record encoding"
+  },
+  {
+    "case": "invalid_utf8",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n1:ff\n",
+    "error": "invalid Vulkan driver flag record encoding"
+  },
+  {
+    "case": "wrong_byte_length",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n1:c3a9\n",
+    "error": "invalid Vulkan driver flag record length"
+  },
+  {
+    "case": "large_wrong_length",
+    "input": "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n9999999999999999999999:41\n",
+    "error": "invalid Vulkan driver flag record length"
+  }
+]
