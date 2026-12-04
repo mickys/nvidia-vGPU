@@ -182,9 +182,10 @@ lines = 95
 purpose = "Check flip-order verdicts on ordered, early, retired, untrusted and empty captures."
 callers = ["make:flip-order-check-test"]
 dest_kind = "tool-command"
-dest_detail = "Rust flip_order fixture tests (PT-35-8), pending merge."
+# Reviewed parity: PT-35/PT-35-8-fix1.review.md
+dest_detail = "collectors::flip_order::tests::{ordered, early, retired, extra_programming, lost, idle, truncated_programming_event}"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_correlate_present_phase.py"
@@ -193,9 +194,10 @@ lines = 31
 purpose = "Reject ambiguous Present correlation across overlapping context lifetimes."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust present_phase fixture tests (PT-35-8), pending merge."
+# Reviewed parity: PT-35/PT-35-8-fix1.review.md
+dest_detail = "collectors::present_phase::tests::{test_overlapping_handle_generations, packet_and_completion_replay, retained_card81_trace_replay}"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_d3d11_centroid.py"
@@ -237,9 +239,10 @@ lines = 66
 purpose = "Check preemption decoding against native recorder layout and malformed inputs."
 callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
 dest_kind = "tool-command"
-dest_detail = "Rust preempt_telemetry native-layout fixture tests (PT-35-8), pending merge."
+# Reviewed parity: PT-35/PT-35-8-fix1.review.md
+dest_detail = "collectors::preempt_telemetry::tests::{native_c_layout, incomplete_status, malformed_input}"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_desktop_paint_recovery.py"
@@ -270,9 +273,10 @@ lines = 74
 purpose = "Replay valid and invalid Fn51/Fn80 receipt pairs, including stale boots and poison."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of framebuffer_profile_pair. Awaiting collector merge."
+# Reviewed parity: PT-35/PT-35-9.review.md
+dest_detail = "collectors::framebuffer_profile_pair::tests::{test_matched_and_mismatched_span, test_attempt_sequence_and_underflow, test_boot_scope_rejects_stale_fn51_even_with_matching_attempt, test_failure_and_poison_are_unpaired}"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_firefox_gpu_activity.py"
@@ -395,9 +399,10 @@ lines = 66
 purpose = "Check VA history decoding and filtering against records in the miniport's layout."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust va_history fixture tests (PT-35-8), pending merge."
+# Reviewed parity: PT-35/PT-35-8-fix1.review.md
+dest_detail = "collectors::va_history::tests::{ring_wrap, hex_text_and_utf16, malformed_histories, address_filter_and_fences}"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_verify_wow64_run.py"
@@ -417,9 +422,10 @@ lines = 171
 purpose = "Replay consumption and refusal of scoped, one-use custody receipts."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Host custody, headroom and scheduler admission landed. PT-18 and PT-22 still own disposition of the legacy one-use receipt and publication-failure cases."
+# Reviewed parity: PT-39/PT-39-11-fix1.handoff.md and PT-39/PT-39-11-fix1.review.md
+dest_detail = "host::tests::custody_reports_all_blockers_and_accepts_clean_host covers custody refusals. pt18_recorded_lifecycle::pt39_capacity::test_capacity_checks_reviewed_gpu_and_disk_floors covers admission floors. Eight receipt-specific cases are obsolete under DESIGN 10.2."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_broker.py"
@@ -450,9 +456,10 @@ lines = 259
 purpose = "Test exact c04 custody transfer, evidence retention and admission refusals."
 callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py"]
 dest_kind = "tool-command"
-dest_detail = "Host custody check and take landed. PT-18 still owns disposition of legacy retained-source pins, approvals and interrupted publication."
+# Reviewed parity: PT-39/PT-39-11-fix1.handoff.md and PT-39/PT-39-11.review.md
+dest_detail = "host::tests::custody_reports_all_blockers_and_accepts_clean_host covers running and busy/unresolved refusals. Thirteen legacy dual-approval, source-pin and transfer-publication cases are obsolete under DESIGN 10.2."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_rounds.py"
