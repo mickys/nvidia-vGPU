@@ -261,7 +261,9 @@ rejects redundant slot assignments that leave the registered pointer unchanged.
 
 ### Lifecycle, release and delivery
 
-The lifecycle script maps to eight C cases in `case-map.toml`. The C fixture
+The lifecycle script maps to ten C cases in `case-map.toml`. The three
+StopDevice private-backing cases are C-only because the Python fixture stubs
+backing teardown. The C fixture
 uses the miniport's actual Add/Start/Stop/Remove callbacks, fake WDK allocation
 and timer faults, and the fake RM host. At the doorbell it reads the ring PFNs
 the guest published. Its host build substitutes the hardware-only object,
@@ -278,9 +280,12 @@ no guest is contacted. The signed package and selector are fixtures.
 These two C harnesses still need the packaging and guest implementations
 available until the replacement tools are wired in during cutover.
 
-Set `TMPDIR` to an absolute, private workspace directory for package test
-fixtures and captured child output. Each command runs inside the existing
-C case deadline. Fixture builds use explicit local output paths.
+Set `TMPDIR` to an absolute, private workspace directory. Each package suite
+creates a `<suite>.XXXXXX` directory there for case fixtures and captured
+child output. After all selected cases pass, the suite removes the directory.
+On failure, it keeps the directory and prints its path to stderr. Each command
+runs inside the existing C case deadline. Fixture builds use explicit local
+output paths.
 
 ## test_wddm_allocation_formats
 

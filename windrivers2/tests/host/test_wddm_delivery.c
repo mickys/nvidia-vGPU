@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <stddef.h>
 
@@ -399,5 +400,5 @@ int main(int argc, char **argv)
         {"test_symlink_payload", test_symlink_payload, 0},
         {"test_trial_recipe_copies_and_checksums_record", test_trial_recipe_copies_and_checksums_record, 0},
     };
-    return ctest_main("test_wddm_delivery", cases, sizeof(cases) / sizeof(cases[0]), argc, argv);
+    return package_test_main("test_wddm_delivery", cases, sizeof(cases) / sizeof(cases[0]), argc, argv);
 }

@@ -28,6 +28,8 @@ static fake_rm_device device, owned_device;
 static DXGKRNL_INTERFACE interface;
 static fake_rm_action reply_action;
 static ULONG *host_message;
+static const ULONG texture_memory_handle = 0xc1d20001u;
+static ULONG free_result;
 static unsigned setup_stage, bar_writes, post_starts;
 
 static unsigned timer_creates, timer_deletes, bar_unmaps, work_items_freed;
@@ -88,6 +90,17 @@ static void lifecycle_write_register(volatile ULONG *reg, ULONG value)
 static fake_rm_action bootstrap_reply(void *context, const fake_rm_request *request, ULONG *result)
 {
     (void)context;
+    if (request->function == OSVGPU_FN_FREE) {
+        ULONG handle;
+        CHECK(request->length == OSVGPU_FREE_MESSAGE);
+        memcpy(&handle, request->message + OSVGPU_RPC_HEADER_BYTES + 2 * sizeof(ULONG),
+               sizeof(handle));
+        CHECK(handle == texture_memory_handle);
+        /* The pages must still be live when the host is asked to free them. */
+        CHECK(fake_mdl_live() == 1);
+        *result = free_result;
+        return FAKE_RM_REPLY;
+    }
     CHECK(request->function == OSVGPU_FN_SET_GUEST_SYSTEM_INFO && request->sequence == 1);
     host_message = (ULONG *)request->message;
     *result = 0;
@@ -155,6 +168,7 @@ static void reset(void)
     interface.DxgkCbReadDeviceSpace = read_pci;
     interface.DxgkCbAcquirePostDisplayOwnership = acquire_post;
     reply_action = FAKE_RM_REPLY;
+    free_result = 0;
     host_message = NULL;
     setup_stage = bar_writes = post_starts = 0;
     timer_creates = timer_deletes = bar_unmaps = work_items_freed = 0;
@@ -406,6 +420,7 @@ static void test_stop_retains_private_backing(void)
     reset();
     osvgpu_wddm_adapter *adapter = add_adapter();
     /* With no BAR mapping, StopDevice cannot confirm host-side release. */
+    CHECK(adapter->bar0 == NULL);
     PMDL mdl = seed_texture_backing(adapter);
     osvgpu_wddm_allocation *backing = adapter->texture_backing;
     const size_t pool = fake_pool_live();
@@ -422,6 +437,63 @@ static void test_stop_retains_private_backing(void)
     MmFreePagesFromMdl(mdl);
     ExFreePool(mdl);
     CHECK(fake_mdl_live() == 0);
+    finish();
+}
+
+/* C-only coverage: the Python lifecycle harness stubs private backing teardown. */
+static void test_stop_releases_private_backing(void)
+{
+    reset();
+    osvgpu_wddm_adapter *adapter = add_adapter();
+    ULONG sources = 0, children = 0;
+    CHECK(start(adapter, &sources, &children) == STATUS_SUCCESS);
+    CHECK(adapter->bar0 && adapter->message_page);
+    PVOID send = adapter->send_page, recv = adapter->recv_page, message = adapter->message_page;
+
+    seed_texture_backing(adapter);
+    adapter->texture_backing->memory_registered = TRUE;
+    adapter->texture_backing->memory_handle = texture_memory_handle;
+    const unsigned long requests = fake_rm_requests();
+    CHECK(fake_mdl_live() == 1);
+
+    CHECK(osvgpu_wddm_stop_device(adapter) == STATUS_SUCCESS);
+    CHECK(adapter->texture_backing == NULL && fake_mdl_live() == 0);
+    CHECK(fake_rm_requests() == requests + 1);
+    CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 0);
+
+    CHECK(osvgpu_wddm_remove_device(adapter) == STATUS_SUCCESS);
+    /* The published RPC pages stay live until the host is retired. */
+    MmFreeContiguousMemory(send);
+    MmFreeContiguousMemory(recv);
+    MmFreeContiguousMemory(message);
+    finish();
+}
+
+static void test_stop_refused_free_retains(void)
+{
+    reset();
+    osvgpu_wddm_adapter *adapter = add_adapter();
+    ULONG sources = 0, children = 0;
+    CHECK(start(adapter, &sources, &children) == STATUS_SUCCESS);
+    CHECK(adapter->bar0 && adapter->message_page);
+    PVOID send = adapter->send_page, recv = adapter->recv_page, message = adapter->message_page;
+    PMDL mdl = seed_texture_backing(adapter);
+    osvgpu_wddm_allocation *backing = adapter->texture_backing;
+    backing->memory_registered = TRUE;
+    backing->memory_handle = texture_memory_handle;
+    const unsigned long requests = fake_rm_requests();
+    free_result = 1; /* the host refuses the FREE */
+    CHECK(osvgpu_wddm_stop_device(adapter) == STATUS_SUCCESS);
+    CHECK(fake_rm_requests() == requests + 1);
+    CHECK(adapter->texture_backing == backing && backing->backing_mdl == mdl && fake_mdl_live() == 1);
+    CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 0);
+    CHECK(osvgpu_wddm_remove_device(adapter) == STATUS_SUCCESS);
+    CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 1);
+    MmFreePagesFromMdl(mdl);
+    ExFreePool(mdl);
+    MmFreeContiguousMemory(send);
+    MmFreeContiguousMemory(recv);
+    MmFreeContiguousMemory(message);
     finish();
 }
 
@@ -571,6 +643,8 @@ int main(int argc, char **argv)
         {"check_stopped_queued_fault", check_stopped_queued_fault, 0},
         {"check_one_stale_descriptor", check_one_stale_descriptor, 0},
         {"test_stop_retains_private_backing", test_stop_retains_private_backing, 0},
+        {"test_stop_releases_private_backing", test_stop_releases_private_backing, 0},
+        {"test_stop_refused_free_retains", test_stop_refused_free_retains, 0},
         {"check_bootstrap", check_bootstrap, 0},
         {"check_failure_before_message_publication", check_failure_before_message_publication, 0},
     };

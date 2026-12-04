@@ -2,19 +2,52 @@
 #ifndef OSVGPU_PACKAGE_TEST_H
 #define OSVGPU_PACKAGE_TEST_H
 
+#include <ftw.h>
 #include <limits.h>
 #include <sys/stat.h>
 
 #include "ctest.h"
 
 static char scratch[PATH_MAX];
+static char scratch_root[PATH_MAX];
+
+static inline int scratch_remove_entry(const char *path, const struct stat *info,
+                                       int type, struct FTW *walk)
+{
+    (void)info;
+    (void)type;
+    (void)walk;
+    return remove(path);
+}
+
+static inline int package_test_main(const char *suite, const ctest_case *cases,
+                                    size_t count, int argc, char **argv)
+{
+    const char *parent = getenv("TMPDIR");
+    if (parent && parent[0] == '/') {
+        int size = snprintf(scratch_root, sizeof(scratch_root), "%s/%s.XXXXXX", parent, suite);
+        CHECK(size >= 0 && (size_t)size < sizeof(scratch_root));
+        CHECKF(mkdtemp(scratch_root), "mkdtemp: %s", strerror(errno));
+    }
+
+    int result = ctest_main(suite, cases, count, argc, argv);
+    if (result != 0 && scratch_root[0]) {
+        fprintf(stderr, "%s: kept scratch directory %s\n", suite, scratch_root);
+        return result;
+    }
+    /* After the cases pass, remove their scratch files without following symlinks. */
+    if (scratch_root[0] && nftw(scratch_root, scratch_remove_entry, 16, FTW_DEPTH | FTW_PHYS) != 0) {
+        fprintf(stderr, "cannot remove scratch directory %s: %s\n", scratch_root, strerror(errno));
+        return 1;
+    }
+    return result;
+}
 
 static inline void scratch_init(const char *suite)
 {
-    const char *parent = getenv("TMPDIR");
     /* The isolated gate provides a private temporary directory. */
-    CHECK(parent && parent[0] == '/');
-    int size = snprintf(scratch, sizeof(scratch), "%s/%s.XXXXXX", parent, suite);
+    CHECKF(scratch_root[0], "TMPDIR must be an absolute directory");
+    int size = snprintf(scratch, sizeof(scratch), "%s/%s.XXXXXX", scratch_root, suite);
     CHECK(size >= 0 && (size_t)size < sizeof(scratch));
     CHECKF(mkdtemp(scratch), "mkdtemp: %s", strerror(errno));
 }

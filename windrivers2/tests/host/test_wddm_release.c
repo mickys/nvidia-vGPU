@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
 #include "package-test.h"
 
 #define STAGE "OSVGPU_COMPILER_STAGE_ARGS"
@@ -311,5 +312,5 @@ int main(int argc, char **argv)
         {"test_actual_make_producer_round_trip", test_actual_make_producer_round_trip, 0},
         {"test_release_stamp_includes_actual_tokens", test_release_stamp_includes_actual_tokens, 0},
     };
-    return ctest_main("test_wddm_release", cases, sizeof(cases) / sizeof(cases[0]), argc, argv);
+    return package_test_main("test_wddm_release", cases, sizeof(cases) / sizeof(cases[0]), argc, argv);
 }
