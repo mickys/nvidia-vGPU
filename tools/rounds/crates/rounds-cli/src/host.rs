@@ -34,6 +34,13 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
 
 fn dispatch(root: &Path, args: &[&str], commands: &mut impl host::Commands) -> io::Result<(u8, Value)> {
     match args {
+        ["gc", "--apply"] => match host::gc_runner_inputs(root) {
+            Ok(removed) => Ok((0, json!({ "removed": removed }))),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Ok((2, json!({ "refused_reason": error.to_string() })))
+            }
+            Err(error) => Err(error),
+        },
         ["custody", "check"] => host::custody_check(root, commands)
             .map(|findings| (if findings.is_empty() { 0 } else { 2 }, json!({"findings": findings}))),
         ["child", "status", slot] if host::SLOTS.contains(slot) => fs::read_to_string(root.join("ledger.jsonl"))

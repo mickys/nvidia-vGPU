@@ -1,0 +1,776 @@
+//! Ledger-based retention. Board reads precede scheduler acquisition.
+
+use crate::board::{Board, CardRead};
+use crate::job::{self, JobRecord, read_json};
+use crate::result::{Document, Pending};
+use crate::state::{Event, Op, State, invalid};
+use crate::work::Error;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Serialize)]
+struct Observation {
+    #[serde(flatten)]
+    read: CardRead,
+    #[serde(skip)]
+    boundary: u64,
+}
+
+/// References from integrations that are not present in the base checkout.
+/// Optional inventories enable collection only when their provider is available.
+#[derive(Clone, Default)]
+pub struct References {
+    /// PT-34: job ID to cards on which its result was posted.
+    pub posted: BTreeMap<String, BTreeSet<u32>>,
+    /// D7-E1: current mirror main tree. Unknown main conservatively pins build results.
+    pub main_tree: Option<String>,
+    /// PT-09/PT-25: complete artifact and reference-capture inventory and edges.
+    pub objects: Option<Objects>,
+    /// PT-07/config: digests pinned by configuration, artifacts or import jobs.
+    pub toolchains: Option<BTreeSet<String>>,
+    /// Work owner: ledger creation sequences whose clean state is protected
+    /// against further edits for the lifetime of this collection.
+    pub clean_work: BTreeSet<u64>,
+}
+
+#[derive(Clone, Default)]
+pub struct Objects {
+    pub artifacts_by_run: BTreeMap<String, BTreeSet<String>>,
+    pub captures_by_run: BTreeMap<String, BTreeSet<String>>,
+    pub artifacts_by_live_snapshot: BTreeSet<String>,
+    pub main_artifacts: BTreeSet<String>,
+}
+
+#[derive(Serialize)]
+pub struct Removal {
+    #[serde(flatten)]
+    entry: Event,
+    pub reason: &'static str,
+}
+
+impl Removal {
+    pub fn target(&self) -> &str {
+        self.entry
+            .git_ref
+            .as_deref()
+            .or_else(|| self.entry.path.as_ref().and_then(|path| path.to_str()))
+            .unwrap_or(&self.entry.id)
+    }
+}
+
+struct Inventory {
+    latest: BTreeMap<(String, String), Event>,
+    jobs: BTreeMap<String, (u64, Pending)>,
+    boundaries: BTreeMap<u32, u64>,
+}
+
+impl Inventory {
+    fn read(state: &State) -> io::Result<Self> {
+        let mut inventory = Self {
+            latest: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            boundaries: BTreeMap::new(),
+        };
+        for mut entry in state.ledger_snapshot()? {
+            if entry.kind == "job"
+                && entry.op == Op::Intent
+                && let Some(spec) = entry.spec.take()
+            {
+                inventory
+                    .jobs
+                    .insert(entry.id.clone(), (entry.seq, serde_json::from_value(spec)?));
+            }
+            if entry.op == Op::CardDone {
+                let Some(card) = entry.card else {
+                    return Err(invalid("card-done ledger entry lacks a card"));
+                };
+                let previous = inventory.boundaries.entry(card).or_default();
+                *previous = (*previous).max(entry.boundary);
+            }
+            inventory.latest.insert((entry.kind.clone(), entry.id.clone()), entry);
+        }
+        for entry in inventory
+            .latest
+            .values_mut()
+            .filter(|entry| entry.kind == "run" && entry.op == Op::Created)
+        {
+            if !inventory.jobs.contains_key(&entry.id) {
+                let path = run_path(state, entry)?;
+                entry.card = read_json::<Document>(&state.path(path.join("result.json"))?)?
+                    .and_then(|result| result.caller.card)
+                    .or(entry.card);
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn cards(&self, entry: &Event, refs: &References) -> (u64, BTreeSet<u32>) {
+        let mut cards = entry.card.into_iter().collect::<BTreeSet<_>>();
+        let mut seq = entry.seq;
+        if entry.kind == "run" {
+            if let Some((intent, job)) = self.jobs.get(&entry.id) {
+                seq = *intent;
+                cards.extend(job.caller.card);
+            }
+            if let Some(posted) = refs.posted.get(&entry.id) {
+                cards.extend(posted);
+            }
+        }
+        (seq, cards)
+    }
+}
+
+fn read_posted_cards(state: &State, refs: &mut References) -> io::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct PostLink {
+        schema: String,
+        job_id: String,
+        card: u32,
+    }
+    let directory = state.path("state/posts")?;
+    if !directory.try_exists()? {
+        return Ok(());
+    }
+    for record in fs::read_dir(directory)? {
+        let path = state.path(record?.path())?;
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(post) = read_json::<PostLink>(&path)? else {
+            continue;
+        };
+        if post.schema != "rounds.post/1"
+            || job::job_id_kind(&post.job_id).is_none()
+            || path.file_stem().and_then(|name| name.to_str()) != Some(&post.job_id)
+            || post.card == 0
+        {
+            return Err(invalid("invalid result post record"));
+        }
+        refs.posted.entry(post.job_id).or_default().insert(post.card);
+    }
+    Ok(())
+}
+
+fn read_board(state: &State, board: &impl Board, refs: &References) -> Result<Vec<Observation>, Error> {
+    let inventory = Inventory::read(state)?;
+    let cards = inventory
+        .latest
+        .values()
+        .filter(|entry| {
+            entry.op == Op::Created
+                && matches!(
+                    entry.kind.as_str(),
+                    "run" | "artifact" | "reference" | "work" | "wip-ref" | "queue-ref" | "toolchain"
+                )
+        })
+        .flat_map(|entry| inventory.cards(entry, refs).1)
+        .collect::<BTreeSet<_>>();
+    cards
+        .into_iter()
+        .map(|card| {
+            let boundary = state.ledger_snapshot()?.last().map_or(0, |entry| entry.seq);
+            let read = board.card_column(card).map_err(|error| {
+                let (kind, detail) = error.detail();
+                Error {
+                    code: 4,
+                    reason: format!("board read for card {card}: {detail}"),
+                    detail: Some(crate::work::ErrorDetail::Board {
+                        board_error: crate::work::BoardErrorDetail { card, kind, detail },
+                    }),
+                }
+            })?;
+            Ok(Observation { read, boundary })
+        })
+        .collect()
+}
+
+fn run_path(state: &State, entry: &Event) -> io::Result<std::path::PathBuf> {
+    if job::job_id_kind(&entry.id).is_none() {
+        return Err(invalid("invalid run ID in ledger"));
+    }
+    let expected = state.path(format!("runs/{}", entry.id))?;
+    if entry.path.as_deref().map(|path| state.path(path)).transpose()?.as_ref() != Some(&expected) {
+        return Err(invalid("run ledger path does not match its ID"));
+    }
+    Ok(expected)
+}
+
+fn plan(
+    state: &State,
+    inventory: &mut Inventory,
+    reads: &[Observation],
+    refs: &References,
+) -> io::Result<(Vec<Event>, Vec<Removal>)> {
+    let mut done = Vec::new();
+    for read in reads.iter().filter(|read| read.read.column == "done") {
+        let previous = inventory.boundaries.get(&read.read.card).copied().unwrap_or(0);
+        if read.boundary > previous
+            && inventory.latest.values().any(|entry| {
+                let (seq, cards) = inventory.cards(entry, refs);
+                entry.op == Op::Created && seq > previous && seq <= read.boundary && cards.contains(&read.read.card)
+            })
+        {
+            let mut event = Event::path("card", &read.read.card.to_string(), Path::new(""));
+            event.path = None;
+            event.card = Some(read.read.card);
+            event.ts.clone_from(&read.read.read_utc);
+            event.boundary = read.boundary;
+            inventory.boundaries.insert(read.read.card, read.boundary);
+            done.push(event);
+        }
+    }
+    let held = |entry: &Event| {
+        let (seq, cards) = inventory.cards(entry, refs);
+        cards
+            .iter()
+            .any(|card| seq > inventory.boundaries.get(card).copied().unwrap_or(0))
+    };
+
+    let mut removals = Vec::new();
+    let mut kept_runs = BTreeSet::new();
+    let mut kept_trees = BTreeSet::new();
+    let mut unknown_tree = false;
+    for entry in inventory
+        .latest
+        .values()
+        .filter(|e| e.op == Op::Created && e.kind == "run")
+    {
+        let path = run_path(state, entry)?;
+        let id = &entry.id;
+        let result = read_json::<Document>(&state.path(path.join("result.json"))?)?;
+        let open = state.path(format!("jobs/{id}"))?.try_exists()?
+            || state.path(format!("state/queue/{id}.json"))?.try_exists()?;
+        let build = result.as_ref().is_some_and(|doc| {
+            doc.kind == "build" && refs.main_tree.as_ref().is_none_or(|tree| tree == &doc.inputs.tree)
+        });
+        if open || held(entry) || build || result.is_none() {
+            kept_runs.insert(id.clone());
+            if let Some(doc) = result {
+                kept_trees.insert(doc.inputs.tree);
+                kept_trees.extend(doc.inputs.base_tree);
+            } else {
+                unknown_tree = true;
+            }
+        } else {
+            removals.push(Removal {
+                entry: entry.clone(),
+                reason: "no live run reference",
+            });
+        }
+    }
+    let removed_jobs = removals
+        .iter()
+        .map(|removal| removal.entry.id.clone())
+        .collect::<BTreeSet<_>>();
+    for entry in inventory
+        .latest
+        .values()
+        .filter(|e| e.op == Op::Created && e.kind != "run")
+    {
+        if held(entry) {
+            continue;
+        }
+        let reason = match entry.kind.as_str() {
+            "work" if entry.card.is_some() && refs.clean_work.contains(&entry.seq) => "Done card and clean work clone",
+            "cache" => {
+                let Some(path) = gate_path(state, entry)? else { continue };
+                if !read_json::<GatePointer>(&path)?.is_some_and(|gate| removed_jobs.contains(&gate.job_id)) {
+                    continue;
+                }
+                "gate result is being collected"
+            }
+            "artifact"
+                if refs.objects.as_ref().is_some_and(|objects| {
+                    !objects.main_artifacts.contains(&entry.id)
+                        && !objects.artifacts_by_live_snapshot.contains(&entry.id)
+                        && !kept_runs.iter().any(|id| {
+                            objects
+                                .artifacts_by_run
+                                .get(id)
+                                .is_some_and(|keys| keys.contains(&entry.id))
+                        })
+                }) =>
+            {
+                if artifact_is_held(state, &entry.id)? {
+                    continue;
+                }
+                "no live artifact reference"
+            }
+            "reference"
+                if refs.objects.as_ref().is_some_and(|objects| {
+                    !kept_runs.iter().any(|id| {
+                        objects
+                            .captures_by_run
+                            .get(id)
+                            .is_some_and(|keys| keys.contains(&entry.id))
+                    })
+                }) =>
+            {
+                "no live capture reference"
+            }
+            "toolchain"
+                if refs
+                    .toolchains
+                    .as_ref()
+                    .is_some_and(|pinned| !pinned.contains(&entry.id)) =>
+            {
+                "no retained toolchain reference"
+            }
+            "wip-ref" if !unknown_tree => {
+                let Some(tree) = wip_tree(entry) else { continue };
+                if kept_trees.contains(tree) || ref_is_held(state, tree)? {
+                    continue;
+                }
+                "no retained run names the WIP tree"
+            }
+            _ => continue,
+        };
+        if is_path_kind(&entry.kind) {
+            checked_path(state, entry)?;
+        }
+        removals.push(Removal {
+            entry: entry.clone(),
+            reason,
+        });
+    }
+    Ok((done, removals))
+}
+
+fn wip_tree(entry: &Event) -> Option<&str> {
+    let (_, tree) = entry.git_ref.as_deref()?.strip_prefix("refs/wip/")?.split_once('/')?;
+    Some(tree)
+}
+
+pub(crate) fn validate_wip_ref(event: &Event) -> io::Result<()> {
+    let reference = event.git_ref.as_deref().ok_or_else(|| invalid("missing WIP ref"))?;
+    if event.path.is_some() || !reference.starts_with("refs/wip/") || reference != event.id {
+        return Err(invalid("WIP ref does not match its ledger kind and ID"));
+    }
+    crate::work::validate_ledger_ref(reference)
+}
+
+pub(crate) fn is_path_kind(kind: &str) -> bool {
+    matches!(kind, "run" | "artifact" | "reference" | "toolchain" | "work" | "cache")
+}
+
+fn digest(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(crate) fn checked_path(state: &State, event: &Event) -> io::Result<PathBuf> {
+    if event.git_ref.is_some() {
+        return Err(invalid("gc path entry also names a Git ref"));
+    }
+    let id = &event.id;
+    let prefix = match event.kind.as_str() {
+        "run" => return run_path(state, event),
+        "artifact" if digest(id) => "artifacts",
+        "reference" if digest(id) => "artifacts/references",
+        "toolchain" if digest(id) => "toolchain",
+        "work" if crate::work::valid_work_id(id) => "work",
+        "cache" if digest(id) => "state/gate",
+        _ => return Err(invalid(format!("invalid {} ID in gc ledger: {id}", event.kind))),
+    };
+    let path = state.path(event.path.as_ref().ok_or_else(|| invalid("missing gc path"))?)?;
+    let name = if event.kind == "cache" {
+        format!("{id}.json")
+    } else {
+        id.clone()
+    };
+    if path != state.path(prefix)?.join(name) || (event.kind == "cache" && path.is_dir()) {
+        return Err(invalid("gc path does not match its ledger kind and ID"));
+    }
+    Ok(path)
+}
+
+pub(crate) fn toolchain_removed_path(state: &State, path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid toolchain path"))?;
+    state.path(path.with_file_name(format!(".removing-{name}")))
+}
+
+fn remove_path(state: &State, event: &mut Event) -> io::Result<()> {
+    let path = checked_path(state, event)?;
+    state.check_removal(&path)?;
+    let bytes = job::directory_size(&path)?;
+    {
+        let mut ledger = state.ledger()?;
+        if !ledger.current(event).is_some_and(|current| current.seq == event.seq) {
+            return Ok(());
+        }
+        if event.op != Op::Removing {
+            ledger.record(event, Op::Removing)?;
+        }
+    }
+    job::checkpoint("gc-removing");
+    state.remove(&path)?;
+    job::checkpoint("gc-unlinked");
+    event.bytes = Some(bytes);
+    state.ledger()?.record_removed(event)?;
+    job::checkpoint("gc-removed");
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct MainMoved {
+    pub before: String,
+    pub after: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub removals: Vec<Removal>,
+    pub main_moved: Option<MainMoved>,
+}
+
+#[cfg(test)]
+fn collect(state: &State, board: &impl Board, refs: &References, apply: bool) -> Result<Vec<Removal>, Error> {
+    Ok(collect_report(state, board, refs, apply)?.removals)
+}
+
+pub fn collect_report(state: &State, board: &impl Board, refs: &References, apply: bool) -> Result<Report, Error> {
+    let main = crate::work::gc_main(state)?;
+    let mut refs = refs.clone();
+    read_posted_cards(state, &mut refs)?;
+    let reads = read_board(state, board, &refs)?;
+    job::checkpoint("gc-board-read");
+    let scheduler = apply.then(|| state.gc_scheduler()).transpose()?;
+    job::checkpoint("gc-recovered");
+    read_posted_cards(state, &mut refs)?;
+    let main_moved = if let Some((before, tree)) = main {
+        let after = crate::work::gc_main_from_files(state)?;
+        if after.as_deref() == Some(&before) {
+            refs.main_tree = Some(tree);
+            None
+        } else {
+            refs.main_tree = None;
+            refs.objects = None;
+            Some(MainMoved { before, after })
+        }
+    } else {
+        None
+    };
+    let (done, mut removals) = plan(state, &mut Inventory::read(state)?, &reads, &refs)?;
+    if !apply {
+        return Ok(Report { removals, main_moved });
+    }
+    let mut post_locks = Vec::new();
+    let mut blocked_runs = BTreeSet::new();
+    let mut after_posts = References::default();
+    for removal in removals.iter().filter(|removal| removal.entry.kind == "run") {
+        let id = &removal.entry.id;
+        // Create the lock if needed to exclude the first post as well as a repost.
+        if let Some(lock) = try_lock(state, &format!("post-{id}"))? {
+            post_locks.push(lock);
+        } else {
+            blocked_runs.insert(id.clone());
+        }
+    }
+    read_posted_cards(state, &mut after_posts)?;
+    for (id, cards) in after_posts.posted {
+        if refs.posted.get(&id).is_none_or(|before| !cards.is_subset(before)) {
+            blocked_runs.insert(id);
+        }
+    }
+    if !blocked_runs.is_empty() {
+        removals.retain(|removal| match removal.entry.kind.as_str() {
+            "run" => !blocked_runs.contains(&removal.entry.id),
+            "artifact" | "reference" | "cache" | "wip-ref" | "toolchain" => false,
+            _ => true,
+        });
+    }
+    job::checkpoint("gc-planned");
+    for read in reads {
+        state.json(format!("state/cards/{}.json", read.read.card), &read)?;
+        job::checkpoint("gc-card-cache");
+    }
+    for mut event in done {
+        state.ledger()?.record(&mut event, Op::CardDone)?;
+        job::checkpoint("gc-card-done");
+    }
+    // Remove a gate pointer before its run, so an interrupted apply will
+    // rediscover the run even if the pointer removal had already completed.
+    // If run removal is skipped or fails, the lost pointer is a cache miss.
+    removals.sort_by_key(|removal| match removal.entry.kind.as_str() {
+        "cache" => 0,
+        "run" => 1,
+        _ => 2,
+    });
+    for removal in &mut removals {
+        let event = &mut removal.entry;
+        if !matches!(event.kind.as_str(), "run" | "cache") {
+            post_locks.clear();
+        }
+        if event.git_ref.is_none() && event.kind != "toolchain" {
+            let _artifact_lock = if event.kind == "artifact" {
+                let Some(lock) = try_lock(state, &format!("artifact-{}", event.id))? else {
+                    continue;
+                };
+                if artifact_is_held(state, &event.id)? {
+                    continue;
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            remove_path(state, event)?;
+        }
+    }
+    drop(post_locks);
+    drop(scheduler);
+    job::checkpoint("gc-scheduler-released");
+    include_deferred_removals(state, &mut removals)?;
+    finish_refs(state, &mut removals)?;
+    finish_toolchains(state, &mut removals)?;
+    job::checkpoint("gc-mirror-maintained");
+    removals.retain(|removal| removal.entry.op == Op::Removed);
+    Ok(Report { removals, main_moved })
+}
+
+fn open_inputs(state: &State, include_queue: bool) -> io::Result<Vec<Option<crate::result::Inputs>>> {
+    let inventory = Inventory::read(state)?;
+    let mut inputs = Vec::new();
+    for dir in if include_queue {
+        &["jobs", "state/queue"][..]
+    } else {
+        &["jobs"][..]
+    } {
+        let directory = state.path(dir)?;
+        if !directory.try_exists()? {
+            continue;
+        }
+        for item in fs::read_dir(directory)? {
+            let item = item?;
+            let name = item.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if *dir == "jobs" && item.file_type()?.is_dir() {
+                let spec = |path: std::path::PathBuf| {
+                    read_json::<JobRecord>(&path)
+                        .ok()
+                        .flatten()
+                        .map(|record| record.spec.inputs)
+                };
+                inputs.push(
+                    spec(state.path(item.path().join("job.json"))?)
+                        .or_else(|| state.path(format!("runs/{name}/logs/job.json")).ok().and_then(spec))
+                        .or_else(|| inventory.jobs.get(name).map(|(_, job)| job.inputs.clone())),
+                );
+            } else if *dir == "state/queue" && name.ends_with(".json") {
+                inputs.push(
+                    read_json::<Pending>(&state.path(item.path())?)
+                        .ok()
+                        .flatten()
+                        .map(|job| job.inputs),
+                );
+            }
+        }
+    }
+    Ok(inputs)
+}
+
+fn toolchain_is_held(inputs: &[Option<crate::result::Inputs>], digest: &str) -> bool {
+    inputs.iter().any(|input| {
+        input
+            .as_ref()
+            .is_none_or(|input| input.toolchain.is_empty() || input.toolchain == digest)
+    })
+}
+
+fn try_lock(state: &State, name: &str) -> io::Result<Option<crate::state::StateLock>> {
+    match state.lock(name, Duration::ZERO) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn artifact_is_held(state: &State, key: &str) -> io::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct ArtifactKeys {
+        #[serde(default)]
+        artifact_keys: Option<Vec<String>>,
+    }
+    let jobs = state.path("jobs")?;
+    if !jobs.try_exists()? {
+        return Ok(false);
+    }
+    for job in fs::read_dir(jobs)? {
+        let job = job?;
+        if job.file_type()?.is_dir() {
+            let path = state.path(job.path().join("job.json"))?;
+            match read_json::<ArtifactKeys>(&path) {
+                Ok(Some(record))
+                    if record
+                        .artifact_keys
+                        .as_ref()
+                        .is_some_and(|keys| !keys.iter().any(|name| name == key)) => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn finish_toolchains(state: &State, removals: &mut [Removal]) -> io::Result<()> {
+    if !removals.iter().any(|removal| removal.entry.kind == "toolchain") {
+        return Ok(());
+    }
+    let scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+    let Some(_toolchain) = state.try_toolchain_lock()? else {
+        return Ok(());
+    };
+    let inputs = open_inputs(state, false)?;
+    let mut renamed = Vec::new();
+    for removal in removals.iter_mut().filter(|removal| removal.entry.kind == "toolchain") {
+        let event = &mut removal.entry;
+        let path = checked_path(state, event)?;
+        let target = toolchain_removed_path(state, &path)?;
+        if path.try_exists()? && toolchain_is_held(&inputs, &event.id) {
+            continue;
+        }
+        state.check_removal(&path)?;
+        state.check_removal(&target)?;
+        let bytes = job::directory_size(&path)?.saturating_add(job::directory_size(&target)?);
+        {
+            let mut ledger = state.ledger()?;
+            if !ledger.current(event).is_some_and(|current| current.seq == event.seq) {
+                continue;
+            }
+            if event.op != Op::Removing {
+                ledger.record(event, Op::Removing)?;
+            }
+        }
+        job::checkpoint("gc-toolchain-removing");
+        if path.try_exists()? {
+            fs::rename(&path, &target)?;
+            fs::File::open(path.parent().unwrap())?.sync_all()?;
+        }
+        job::checkpoint("gc-toolchain-renamed");
+        renamed.push((event, target, bytes));
+    }
+    drop(scheduler);
+    for (event, target, bytes) in renamed {
+        #[cfg(target_os = "linux")]
+        crate::toolchain::remove_import_partial(state, &target)?;
+        #[cfg(not(target_os = "linux"))]
+        state.remove(&target)?;
+        job::checkpoint("gc-toolchain-unlinked");
+        event.bytes = Some(bytes);
+        state.ledger()?.record_removed(event)?;
+        job::checkpoint("gc-toolchain-removed");
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct GatePointer {
+    tree: String,
+    job_id: String,
+}
+
+fn gate_path(state: &State, event: &Event) -> io::Result<Option<std::path::PathBuf>> {
+    let Some(path) = &event.path else { return Ok(None) };
+    let path = state.path(path)?;
+    Ok((path.parent() == Some(state.path("state/gate")?.as_path())
+        && path.extension().is_some_and(|ext| ext == "json"))
+    .then_some(path))
+}
+
+fn ref_is_held(state: &State, tree: &str) -> io::Result<bool> {
+    if open_inputs(state, true)?.iter().any(|input| {
+        input
+            .as_ref()
+            .is_none_or(|input| input.tree == tree || input.base_tree.as_deref() == Some(tree))
+    }) {
+        return Ok(true);
+    }
+    let gate = state.path("state/gate")?;
+    if gate.try_exists()? {
+        for entry in fs::read_dir(gate)? {
+            let path = state.path(entry?.path())?;
+            if path.extension().is_some_and(|ext| ext == "json")
+                && read_json::<GatePointer>(&path)?.is_some_and(|gate| gate.tree == tree)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn finish_refs(state: &State, removals: &mut [Removal]) -> Result<(), Error> {
+    if !removals.iter().any(|removal| removal.entry.kind == "wip-ref") {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let (scheduler, _mirror) = loop {
+        let scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+        if let Some(mirror) = try_lock(state, "mirror")? {
+            break (scheduler, mirror);
+        }
+        drop(scheduler);
+        if started.elapsed() >= Duration::from_secs(300) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let mut selected = Vec::new();
+    for removal in removals.iter_mut().filter(|removal| removal.entry.kind == "wip-ref") {
+        let event = &mut removal.entry;
+        let tree = wip_tree(event).ok_or_else(|| invalid("invalid WIP ref"))?;
+        if ref_is_held(state, tree)? {
+            continue;
+        }
+        validate_wip_ref(event)?;
+        {
+            let mut ledger = state.ledger()?;
+            if !ledger.current(event).is_some_and(|current| current.seq == event.seq) {
+                continue;
+            }
+            if event.op != Op::Removing {
+                ledger.record(event, Op::Removing)?;
+            }
+        }
+        job::checkpoint("gc-ref-removing");
+        selected.push(event);
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    crate::work::gc_delete_refs(state, selected.iter().filter_map(|event| event.git_ref.as_deref()))?;
+    for event in selected {
+        job::checkpoint("gc-ref-unlinked");
+        event.bytes = Some(0);
+        state.ledger()?.record_removed(event)?;
+        job::checkpoint("gc-ref-removed");
+    }
+    drop(scheduler);
+    crate::work::gc_mirror_locked(state)?;
+    Ok(())
+}
+
+fn include_deferred_removals(state: &State, removals: &mut Vec<Removal>) -> io::Result<()> {
+    removals.extend(
+        Inventory::read(state)?
+            .latest
+            .into_values()
+            .filter(|entry| entry.op == Op::Removing && matches!(entry.kind.as_str(), "toolchain" | "wip-ref"))
+            .map(|entry| Removal {
+                entry,
+                reason: "interrupted removal",
+            }),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

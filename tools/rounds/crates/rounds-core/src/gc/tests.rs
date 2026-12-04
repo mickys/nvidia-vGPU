@@ -1,0 +1,986 @@
+use super::*;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Instant;
+
+const OLD: &str = "test-20261204T033000Z-00000001";
+const BUILD_OLD: &str = "build-20261204T033000Z-00000001";
+const NEW: &str = "test-20261204T033000Z-00000002";
+const TREE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rounds-gc-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        Self(root)
+    }
+
+    fn state(&self) -> State {
+        State::open(&self.0).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+struct FakeBoard<F>(std::cell::RefCell<F>);
+
+impl<F: FnMut(u32) -> io::Result<String>> Board for FakeBoard<F> {
+    fn card_column(&self, card: u32) -> Result<CardRead, crate::board::BoardError> {
+        (self.0.borrow_mut())(card)
+            .map(|column| CardRead {
+                card,
+                column,
+                read_utc: crate::state::utc_now(),
+            })
+            .map_err(|error| crate::board::BoardError::Unparsable {
+                detail: error.to_string(),
+            })
+    }
+}
+
+fn fake_board<F: FnMut(u32) -> io::Result<String>>(read: F) -> FakeBoard<F> {
+    FakeBoard(std::cell::RefCell::new(read))
+}
+
+fn board(column: &'static str) -> impl Board {
+    fake_board(move |card| {
+        assert_eq!(card, 457);
+        Ok(column.into())
+    })
+}
+
+fn run(state: &State, id: &str, card: Option<u32>, kind: &str) -> PathBuf {
+    let path = state.path(format!("runs/{id}")).unwrap();
+    let mut result = job::tests::spec(id);
+    result.kind = kind.into();
+    result.block = BTreeMap::from([(kind.into(), serde_json::json!({}))]);
+    result.caller.card = card;
+    let mut event = Event::path("job", id, &state.path(format!("jobs/{id}")).unwrap());
+    event.spec = Some(serde_json::to_value(Pending::from(&result)).unwrap());
+    state.ledger().unwrap().record(&mut event, Op::Intent).unwrap();
+    state.ledger().unwrap().record(&mut event, Op::Removed).unwrap();
+    state
+        .write(path.join("result.json"), &result.encode().unwrap())
+        .unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut Event::path("run", id, &path), Op::Created)
+        .unwrap();
+    path
+}
+
+fn done_lines(state: &State) -> Vec<Event> {
+    state
+        .ledger_snapshot()
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.op == Op::CardDone)
+        .collect()
+}
+
+#[test]
+fn reopening_releases_only_through_each_done_boundary() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let old = run(&state, OLD, Some(457), "test");
+    let refs = References::default();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(!old.exists());
+    let new = run(&state, NEW, Some(457), "test");
+    collect(&state, &board("in_progress"), &refs, true).unwrap();
+    assert!(new.exists(), "an old Done observation removed a reopened card's run");
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(
+        !new.exists(),
+        "the second Done observation did not advance the boundary"
+    );
+    assert_eq!(done_lines(&state).len(), 2);
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert_eq!(done_lines(&state).len(), 2);
+}
+
+#[test]
+fn entries_created_during_board_read_stay_above_boundary() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let old = run(&state, OLD, Some(457), "test");
+    let boundary = state.ledger_snapshot().unwrap().last().unwrap().seq;
+    let read = fake_board(|_| {
+        let _lock = state.lock("scheduler", Duration::ZERO).unwrap();
+        run(&state, NEW, Some(457), "test");
+        Ok("done".into())
+    });
+    collect(&state, &read, &References::default(), true).unwrap();
+    let lines = done_lines(&state);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].boundary, boundary);
+    assert_ne!(lines[0].seq, boundary);
+    assert!(!old.exists());
+    assert!(state.path(format!("runs/{NEW}")).unwrap().exists());
+}
+
+#[test]
+fn dry_run_leaves_dead_job_and_ledger_untouched_with_scheduler_held() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, Some(457), "test");
+    let job = state.path(format!("jobs/{NEW}")).unwrap();
+    state.write(job.join("marker"), b"keep for recovery").unwrap();
+    let mut entry = Event::path("job", NEW, &job);
+    state.ledger().unwrap().record(&mut entry, Op::Intent).unwrap();
+    let ledger = state.path("state/ledger.jsonl").unwrap();
+    let before = fs::read(&ledger).unwrap();
+    let _scheduler = state.lock("scheduler", Duration::ZERO).unwrap();
+    let planned = collect(&state, &board("done"), &References::default(), false).unwrap();
+    assert_eq!(planned.len(), 1);
+    assert!(path.exists());
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+    assert_eq!(fs::read(job.join("marker")).unwrap(), b"keep for recovery");
+    assert!(!state.path("state/cards").unwrap().exists());
+}
+
+#[test]
+fn main_build_outputs_survive_done_and_follow_main() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, BUILD_OLD, Some(457), "build");
+    let target = state
+        .path("artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap();
+    fs::create_dir_all(&target).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(
+            &mut Event::path(
+                "artifact",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &target,
+            ),
+            Op::Created,
+        )
+        .unwrap();
+    let mut refs = References {
+        main_tree: Some(TREE.into()),
+        objects: Some(Objects {
+            artifacts_by_run: BTreeMap::from([(
+                BUILD_OLD.into(),
+                BTreeSet::from(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()]),
+            )]),
+            ..Objects::default()
+        }),
+        ..References::default()
+    };
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(path.exists() && target.exists());
+    refs.main_tree = Some("b".repeat(40));
+    collect(&state, &board("in_progress"), &refs, true).unwrap();
+    assert!(!path.exists() && !target.exists());
+}
+
+#[test]
+fn board_failure_keeps_card_evidence() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, Some(457), "test");
+    let board = fake_board(|_| Err(io::Error::other("fake timeout")));
+    let Err(error) = collect(&state, &board, &References::default(), true) else {
+        panic!("board failure must return infra");
+    };
+    assert_eq!(error.code, 4);
+    assert!(path.exists());
+    assert!(done_lines(&state).is_empty());
+}
+
+fn toolchain(state: &State) -> PathBuf {
+    let target = state
+        .path("toolchain/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+        .unwrap();
+    fs::create_dir_all(&target).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(
+            &mut Event::path(
+                "toolchain",
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                &target,
+            ),
+            Op::Created,
+        )
+        .unwrap();
+    target
+}
+
+#[test]
+fn skipped_toolchain_is_never_journaled_or_recovered_away() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = toolchain(&state);
+    let lock = state.try_toolchain_lock().unwrap().unwrap();
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+    collect(&state, &board("done"), &refs, true).unwrap();
+    drop(lock);
+    assert!(
+        state
+            .ledger_snapshot()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.op != Op::Removing)
+    );
+    drop(state.scheduler().unwrap());
+    assert!(path.exists());
+}
+
+fn wip_ref(state: &State) -> Event {
+    let reference = format!("refs/wip/457-1/{TREE}");
+    let mut entry = Event::path("wip-ref", &reference, Path::new(""));
+    entry.path = None;
+    entry.git_ref = Some(reference);
+    state.ledger().unwrap().record(&mut entry, Op::Created).unwrap();
+    entry
+}
+
+#[test]
+fn new_job_pins_wip_ref_after_local_plan() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let entry = wip_ref(&state);
+    let (_, mut planned) = plan(
+        &state,
+        &mut Inventory::read(&state).unwrap(),
+        &[],
+        &References::default(),
+    )
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    let spec = Pending::from(&job::tests::spec(NEW));
+    state
+        .json(
+            format!("jobs/{NEW}/job.json"),
+            &serde_json::json!({
+                "state": "admitted", "spec": spec, "resources": [],
+            }),
+        )
+        .unwrap();
+    finish_refs(&state, &mut planned).unwrap();
+    assert_eq!(state.ledger().unwrap().current(&entry).unwrap().op, Op::Created);
+}
+
+#[test]
+fn base_tree_pins_wip_ref_for_queued_and_newly_open_jobs() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let entry = wip_ref(&state);
+    let refs = References::default();
+    let (_, mut planned) = plan(&state, &mut Inventory::read(&state).unwrap(), &[], &refs).unwrap();
+    assert_eq!(planned.len(), 1);
+    let mut spec = Pending::from(&job::tests::spec(NEW));
+    spec.inputs.tree = "b".repeat(40);
+    spec.inputs.base_tree = Some(TREE.into());
+    let queue_path = format!("state/queue/{NEW}.json");
+    state.json(&queue_path, &spec).unwrap();
+    assert!(collect(&state, &board("done"), &refs, false).unwrap().is_empty());
+
+    state.remove(queue_path).unwrap();
+    state
+        .json(
+            format!("jobs/{NEW}/job.json"),
+            &serde_json::json!({"state": "admitted", "spec": spec, "resources": []}),
+        )
+        .unwrap();
+    finish_refs(&state, &mut planned).unwrap();
+    assert_eq!(state.ledger().unwrap().current(&entry).unwrap().op, Op::Created);
+}
+
+#[test]
+fn base_tree_of_kept_run_pins_wip_ref_in_both_plans() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let entry = wip_ref(&state);
+    let path = run(&state, OLD, Some(457), "test").join("result.json");
+    let mut result = read_json::<Document>(&path).unwrap().unwrap();
+    result.inputs.tree = "b".repeat(40);
+    result.inputs.base_tree = Some(TREE.into());
+    state.write(path, &result.encode().unwrap()).unwrap();
+
+    for apply in [false, true] {
+        assert!(
+            collect(&state, &board("review"), &References::default(), apply)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state.ledger().unwrap().current(&entry).unwrap().op, Op::Created);
+    }
+}
+
+#[test]
+fn toolchain_mount_preflight_runs_before_removal_journal() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = toolchain(&state);
+    let nested = path.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("keep"), b"keep").unwrap();
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(nested.clone())));
+    let result = collect(&state, &board("done"), &refs, true);
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+    assert!(
+        state
+            .ledger_snapshot()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.op != Op::Removing),
+        "toolchain removal was journaled despite the mount"
+    );
+    assert_eq!(result.err().expect("mount must block removal").code, 4);
+    assert_eq!(fs::read(nested.join("keep")).unwrap(), b"keep");
+    assert!(!toolchain_removed_path(&state, &path).unwrap().exists());
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn new_job_pins_toolchain_after_local_plan() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let target = toolchain(&state);
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+    let (_, mut planned) = plan(&state, &mut Inventory::read(&state).unwrap(), &[], &refs).unwrap();
+    assert_eq!(planned.len(), 1);
+    let mut spec = Pending::from(&job::tests::spec(NEW));
+    spec.inputs.toolchain = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
+    state
+        .json(
+            format!("jobs/{NEW}/job.json"),
+            &serde_json::json!({
+                "state": "admitted", "spec": spec, "resources": [],
+            }),
+        )
+        .unwrap();
+    finish_toolchains(&state, &mut planned).unwrap();
+    assert!(target.exists());
+    assert_eq!(planned[0].entry.op, Op::Created);
+}
+
+#[test]
+fn keeps_shared_objects_and_unledgered_paths() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let old = run(&state, OLD, Some(457), "test");
+    let new = run(&state, NEW, None, "test");
+    let neighbor = state.path("runs/unledgered").unwrap();
+    fs::create_dir(&neighbor).unwrap();
+    let artifact = state
+        .path("artifacts/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        .unwrap();
+    fs::create_dir_all(&artifact).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(
+            &mut Event::path(
+                "artifact",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &artifact,
+            ),
+            Op::Created,
+        )
+        .unwrap();
+    let refs = References {
+        posted: BTreeMap::from([(NEW.into(), BTreeSet::from([458]))]),
+        objects: Some(Objects {
+            artifacts_by_run: BTreeMap::from([
+                (
+                    OLD.into(),
+                    BTreeSet::from(["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()]),
+                ),
+                (
+                    NEW.into(),
+                    BTreeSet::from(["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()]),
+                ),
+            ]),
+            ..Objects::default()
+        }),
+        ..References::default()
+    };
+    let read = fake_board(|card| Ok(if card == 457 { "done" } else { "in_progress" }.into()));
+    collect(&state, &read, &refs, true).unwrap();
+    assert!(!old.exists());
+    assert!(new.exists() && artifact.exists() && neighbor.exists());
+}
+
+#[test]
+fn gc_crash_worker() {
+    let Some(root) = std::env::var_os("ROUNDS_GC_TEST_ROOT") else {
+        return;
+    };
+    let state = State::open(Path::new(&root)).unwrap();
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+    collect(&state, &board("done"), &refs, true).unwrap();
+}
+
+#[test]
+fn killed_apply_recovers_each_durable_local_step() {
+    for step in [
+        "gc-board-read",
+        "gc-recovered",
+        "gc-planned",
+        "gc-card-cache",
+        "gc-card-done",
+        "gc-removing",
+        "gc-unlinked",
+        "gc-removed",
+        "gc-scheduler-released",
+        "gc-toolchain-removing",
+        "gc-toolchain-renamed",
+        "gc-toolchain-unlinked",
+        "gc-toolchain-removed",
+        "gc-ref-removing",
+        "gc-ref-unlinked",
+        "gc-ref-removed",
+        "gc-mirror-maintained",
+    ] {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let path = run(&state, OLD, Some(457), "test");
+        let toolchain_path = toolchain(&state);
+        wip_ref(&state);
+        let marker = fixture.0.join("checkpoint");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gc::tests::gc_crash_worker"])
+            .env("ROUNDS_GC_TEST_ROOT", &fixture.0)
+            .env("ROUNDS_TEST_CHECKPOINT", step)
+            .env("ROUNDS_TEST_MARKER", &marker)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !marker.exists() && Instant::now() < deadline {
+            assert!(child.try_wait().unwrap().is_none(), "worker exited before {step}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(fs::read_to_string(marker).unwrap(), step);
+        if !step.starts_with("gc-toolchain-") && !step.starts_with("gc-ref-") {
+            drop(state.scheduler().unwrap());
+        }
+        let refs = References {
+            toolchains: Some(BTreeSet::new()),
+            ..References::default()
+        };
+        collect(&state, &board("done"), &refs, true).unwrap();
+        assert!(!path.exists() && !toolchain_path.exists(), "{step}");
+        assert_eq!(
+            state
+                .ledger_snapshot()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "wip-ref" && e.op == Op::Removed)
+                .count(),
+            1
+        );
+        assert_eq!(done_lines(&state).len(), 1, "{step}");
+        assert_eq!(
+            state
+                .ledger_snapshot()
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == "run" && e.op == Op::Removed)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn kept_dead_job_holds_its_run_and_toolchain_after_done() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let evidence = run(&state, OLD, Some(457), "test");
+    let target = toolchain(&state);
+    let mut spec = Pending::from(&job::tests::spec(OLD));
+    spec.inputs.toolchain = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
+    let job_path = state.path(format!("jobs/{OLD}")).unwrap();
+    fs::create_dir_all(&job_path).unwrap();
+    let archived = evidence.join("logs/job.json");
+    state
+        .json(
+            &archived,
+            &serde_json::json!({
+                "state": "done:infra", "spec": spec, "resources": [],
+            }),
+        )
+        .unwrap();
+    let mut event = Event::path("job", OLD, &job_path);
+    event.keep = Some(true);
+    event.detail = Some(job::WineStopDetail {
+        reason: "wine-stop".into(),
+        cause: "server-alive".into(),
+        digest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+        processes: Vec::new(),
+        message: "fixture".into(),
+        retries: 0,
+    });
+    state.ledger().unwrap().record(&mut event, Op::Failed).unwrap();
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(archived.exists(), "a kept job lost its archived job record");
+    assert!(target.exists(), "a kept job lost its toolchain");
+}
+
+#[test]
+fn legacy_done_line_covers_no_run_until_refreshed() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, Some(457), "test");
+    let mut event = Event::path("card", "457", Path::new(""));
+    event.path = None;
+    event.card = Some(457);
+    event.ts = crate::state::utc_now();
+    state.ledger().unwrap().record(&mut event, Op::CardDone).unwrap();
+
+    collect(&state, &board("in_progress"), &References::default(), true).unwrap();
+    assert!(path.exists());
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    assert!(!path.exists());
+    let lines = done_lines(&state);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].boundary > 0);
+}
+
+#[test]
+fn lower_later_done_line_does_not_reduce_boundary() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, Some(457), "test");
+    let high = state.ledger_snapshot().unwrap().last().unwrap().seq;
+    for boundary in [high, 0] {
+        let mut event = Event::path("card", "457", Path::new(""));
+        event.path = None;
+        event.card = Some(457);
+        event.boundary = boundary;
+        state.ledger().unwrap().record(&mut event, Op::CardDone).unwrap();
+    }
+    collect(&state, &board("in_progress"), &References::default(), true).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn artifact_is_kept_by_lock_or_job_record() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = state
+        .path("artifacts/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        .unwrap();
+    fs::create_dir_all(&path).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(
+            &mut Event::path(
+                "artifact",
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                &path,
+            ),
+            Op::Created,
+        )
+        .unwrap();
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    let lock = state
+        .lock(
+            "artifact-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            Duration::ZERO,
+        )
+        .unwrap();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(path.exists());
+    drop(lock);
+
+    // Keep recovery from interpreting this producer's directory as a dead job.
+    let job_lock = state
+        .lock_path(&state.path(format!("jobs/{NEW}/job.lock")).unwrap(), Duration::ZERO)
+        .unwrap();
+    state
+        .json(
+            format!("jobs/{NEW}/job.json"),
+            &serde_json::json!({"artifact_keys": ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}),
+        )
+        .unwrap();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(path.exists());
+    drop(job_lock);
+    state.remove(format!("jobs/{NEW}")).unwrap();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(!path.exists());
+}
+
+fn git(mirror: &Path, args: &[&str]) -> String {
+    let output = Command::new("/usr/bin/git")
+        .current_dir(mirror)
+        .args(["-c", "user.name=GC fixture", "-c", "user.email=gc@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+#[test]
+fn moving_main_during_board_read_defers_build_removal() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "--bare", "--initial-branch=main"]);
+    let tree = git(&mirror, &["mktree"]);
+    let before = git(&mirror, &["commit-tree", &tree, "-m", "before"]);
+    let after = git(&mirror, &["commit-tree", &tree, "-m", "after"]);
+    git(&mirror, &["update-ref", "refs/heads/main", &before]);
+    let path = run(&state, BUILD_OLD, Some(457), "build");
+    let board = fake_board(|_| {
+        git(&mirror, &["update-ref", "refs/heads/main", &after]);
+        Ok("done".into())
+    });
+    let report = collect_report(&state, &board, &References::default(), true).unwrap();
+    assert!(path.exists());
+    let moved = report.main_moved.unwrap();
+    assert_eq!(moved.before, before);
+    assert_eq!(moved.after.as_deref(), Some(after.as_str()));
+}
+
+#[test]
+fn host_runner_input_retention_counts_only_pending_builds() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("tmp");
+    let input = root.join("inputs/runner/tool-1/rounds-runner.exe");
+    fs::create_dir_all(input.parent().unwrap()).unwrap();
+    fs::write(&input, b"runner").unwrap();
+    let ledger = root.join("ledger.jsonl");
+    let entries = [
+        serde_json::json!({"seq": 1, "id": "custody/rounds", "kind": "custody", "op": "created"}),
+        serde_json::json!({"seq": 2, "id": "input/runner/tool-1", "kind": "input", "op": "created", "paths": [input]}),
+        serde_json::json!({"seq": 3, "id": "build/b0004", "kind": "build", "op": "created", "runner_input": "input/runner/tool-1"}),
+    ];
+    let mut content = entries.iter().map(|event| format!("{event}\n")).collect::<String>();
+    fs::write(&ledger, &content).unwrap();
+    assert!(crate::host::gc_runner_inputs(&root).unwrap().is_empty());
+    assert!(input.exists());
+    content.push_str("{\"seq\":4,\"id\":\"build/b0004\",\"kind\":\"build\",\"op\":\"failed\",\"keep\":false}\n");
+    fs::write(&ledger, &content).unwrap();
+    assert_eq!(crate::host::gc_runner_inputs(&root).unwrap(), ["input/runner/tool-1"]);
+    assert!(!root.join("inputs").exists());
+    let latest = crate::host::ledger(&fs::read_to_string(ledger).unwrap()).unwrap();
+    assert_eq!(latest["input/runner/tool-1"]["op"], "removed");
+    assert_eq!(latest["input/runner/tool-1"]["seq"], 6);
+    assert!(crate::host::gc_runner_inputs(&root).unwrap().is_empty());
+}
+
+#[test]
+fn post_record_holds_a_cardless_run() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, None, "test");
+    state
+        .json(
+            format!("state/posts/{OLD}.json"),
+            &serde_json::json!({
+                "schema": "rounds.post/1", "job_id": OLD, "card": 457, "comment": "started",
+            }),
+        )
+        .unwrap();
+    collect(&state, &board("in_progress"), &References::default(), true).unwrap();
+    assert!(path.exists());
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn managed_mirror_deletes_only_ledgered_wip_refs() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "--bare", "--initial-branch=main"]);
+    let tree = git(&mirror, &["mktree"]);
+    let commit = git(&mirror, &["commit-tree", &tree, "-m", "main"]);
+    let wip = format!("refs/wip/457-1/{tree}");
+    let other = format!("refs/wip/457-2/{tree}");
+    git(&mirror, &["update-ref", "refs/heads/main", &commit]);
+    git(&mirror, &["update-ref", &wip, &commit]);
+    git(&mirror, &["update-ref", &other, &commit]);
+    let mut entry = Event::path("wip-ref", &wip, Path::new(""));
+    entry.path = None;
+    entry.git_ref = Some(wip.clone());
+    state.ledger().unwrap().record(&mut entry, Op::Created).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut Event::path("mirror", "vgpu-drivers", &mirror), Op::Created)
+        .unwrap();
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    let refs = git(&mirror, &["for-each-ref", "--format=%(refname)"]);
+    assert!(!refs.lines().any(|reference| reference == wip));
+    assert!(refs.lines().any(|reference| reference == other));
+    assert!(refs.lines().any(|reference| reference == "refs/heads/main"));
+}
+
+const ARTIFACT_KEY: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+fn artifact(state: &State, id: &str, path: &str) -> PathBuf {
+    let target = state.path(path).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("payload"), b"payload").unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut Event::path("artifact", id, &target), Op::Created)
+        .unwrap();
+    target
+}
+
+#[test]
+fn artifact_entry_pointing_at_a_run_is_refused() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let evidence = run(&state, OLD, Some(457), "test");
+    // A ledger artifact entry whose path is a kept run directory.
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut Event::path("artifact", ARTIFACT_KEY, &evidence), Op::Created)
+        .unwrap();
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    let _ = collect(&state, &board("in_progress"), &refs, true);
+    assert!(
+        evidence.join("result.json").exists(),
+        "artifact entry removed a run directory"
+    );
+}
+
+#[test]
+fn artifact_named_references_cannot_remove_captures() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let capture = state
+        .path("artifacts/references/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+        .unwrap();
+    fs::create_dir_all(&capture).unwrap();
+    fs::write(capture.join("capture.json"), b"{}").unwrap();
+    let mut entry = Event::path(
+        "reference",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        &capture,
+    );
+    entry.card = Some(457);
+    state.ledger().unwrap().record(&mut entry, Op::Created).unwrap();
+    let _ = artifact(&state, "references", "artifacts/references");
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    let error = collect(&state, &board("in_progress"), &refs, true).err().unwrap();
+    assert!(error.reason.contains("references"));
+    assert!(
+        capture.join("capture.json").exists(),
+        "an artifact keyed 'references' removed every capture held by an open card"
+    );
+    let mut entry = Event::path("artifact", "references", &state.path("artifacts/references").unwrap());
+    state.ledger().unwrap().record(&mut entry, Op::Removing).unwrap();
+    assert!(state.scheduler().is_err(), "recovery must reject the same reserved ID");
+    assert!(capture.join("capture.json").exists());
+}
+
+#[test]
+fn live_job_without_artifact_keys_holds_every_artifact() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = artifact(&state, ARTIFACT_KEY, &format!("artifacts/{ARTIFACT_KEY}"));
+    let _job_lock = state
+        .lock_path(&state.path(format!("jobs/{NEW}/job.lock")).unwrap(), Duration::ZERO)
+        .unwrap();
+    let spec = Pending::from(&job::tests::spec(NEW));
+    // job.json as written before artifact_keys existed (16.10: absent means unknown).
+    state
+        .json(
+            format!("jobs/{NEW}/job.json"),
+            &serde_json::json!({"state": "running:build", "spec": spec, "resources": []}),
+        )
+        .unwrap();
+    let job_path = state.path(format!("jobs/{NEW}/job.json")).unwrap();
+    let record = read_json::<JobRecord>(&job_path).unwrap().unwrap();
+    state.json(&job_path, &record).unwrap();
+    assert!(
+        read_json::<serde_json::Value>(&job_path)
+            .unwrap()
+            .unwrap()
+            .get("artifact_keys")
+            .is_none()
+    );
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(
+        path.exists(),
+        "16.10: job.json without artifact_keys must keep every artifact while the job is live"
+    );
+    let mut record = record;
+    record.artifact_keys = Some(Vec::new());
+    state.json(&job_path, &record).unwrap();
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(!path.exists(), "an explicitly empty inventory permits collection");
+}
+
+#[test]
+fn unreadable_job_record_holds_artifacts() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = artifact(&state, ARTIFACT_KEY, &format!("artifacts/{ARTIFACT_KEY}"));
+    let _job_lock = state
+        .lock_path(&state.path(format!("jobs/{NEW}/job.lock")).unwrap(), Duration::ZERO)
+        .unwrap();
+    let refs = References {
+        objects: Some(Objects::default()),
+        ..References::default()
+    };
+    // job directory exists, job.json not yet written.
+    collect(&state, &board("done"), &refs, true).unwrap();
+    assert!(path.exists(), "a live job without job.json must keep artifacts");
+}
+
+#[test]
+fn in_flight_post_lock_keeps_cardless_run() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, None, "test");
+    let _post = state.lock(&format!("post-{OLD}"), Duration::ZERO).unwrap();
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    assert!(path.exists(), "run removed while its post was in flight");
+}
+
+#[test]
+fn recovery_completes_renamed_toolchain_only() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let target = toolchain(&state);
+    let other = state.path("toolchain/other").unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("MANIFEST"), b"x").unwrap();
+    let mut entry = state
+        .ledger()
+        .unwrap()
+        .current(&Event::path(
+            "toolchain",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            &target,
+        ))
+        .unwrap()
+        .clone();
+    state.ledger().unwrap().record(&mut entry, Op::Removing).unwrap();
+    let renamed = toolchain_removed_path(&state, &target).unwrap();
+    fs::rename(&target, &renamed).unwrap();
+    drop(state.scheduler().unwrap());
+    assert!(!renamed.exists(), "recovery left the renamed toolchain");
+    assert!(!target.exists());
+    assert!(other.join("MANIFEST").exists());
+    assert_eq!(state.ledger().unwrap().current(&entry).unwrap().op, Op::Removed);
+}
+
+#[test]
+fn mount_boundary_leaves_run_intact_and_retryable() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let path = run(&state, OLD, None, "test");
+    let mount = path.join("nested");
+    fs::create_dir(&mount).unwrap();
+    fs::write(mount.join("keep"), b"keep").unwrap();
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(Some(mount.clone())));
+    let result = collect(&state, &board("done"), &References::default(), true);
+    crate::state::TEST_FOREIGN_DEVICE.with(|device| device.replace(None));
+    let err = result.err().expect("a foreign filesystem must block removal");
+    assert_eq!(err.code, 4);
+    assert!(err.reason.contains("unmount it before retrying"));
+    assert!(path.join("result.json").exists());
+    assert_eq!(fs::read(mount.join("keep")).unwrap(), b"keep");
+    let event = Event::path("run", OLD, &path);
+    assert_eq!(state.ledger().unwrap().current(&event).unwrap().op, Op::Created);
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+#[ignore = "requires unshare -rm and a private mount namespace"]
+fn bind_mount_inside_run_leaves_both_trees_intact() {
+    // The test launcher records its namespace before calling unshare -rm.
+    let outer_namespace = std::env::var_os("ROUNDS_TEST_OUTER_MNT_NS")
+        .expect("record the outer mount namespace before running this test");
+    assert_ne!(
+        fs::read_link("/proc/self/ns/mnt").unwrap(),
+        PathBuf::from(outer_namespace)
+    );
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let source = fixture.0.join("outside");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("keep"), b"keep").unwrap();
+    let path = run(&state, OLD, None, "test");
+    let mount = path.join("nested");
+    fs::create_dir(&mount).unwrap();
+    assert!(
+        Command::new("/usr/bin/mount")
+            .arg("--bind")
+            .arg(&source)
+            .arg(&mount)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = collect(&state, &board("done"), &References::default(), true);
+    assert!(Command::new("/usr/bin/umount").arg(&mount).status().unwrap().success());
+    let error = result.err().expect("a same-device bind mount must block removal");
+    assert_eq!(error.code, 4);
+    assert!(error.reason.contains("unmount it before retrying"));
+    assert_eq!(fs::read(source.join("keep")).unwrap(), b"keep");
+    assert!(path.join("result.json").exists());
+    collect(&state, &board("done"), &References::default(), true).unwrap();
+    assert!(!path.exists());
+}

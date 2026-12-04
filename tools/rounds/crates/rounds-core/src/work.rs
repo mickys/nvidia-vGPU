@@ -30,6 +30,9 @@ pub enum ErrorDetail {
         path: PathBuf,
         problem: String,
     },
+    Board {
+        board_error: BoardErrorDetail,
+    },
     External {
         step: String,
         timeout_s: Option<u64>,
@@ -41,12 +44,19 @@ pub enum ErrorDetail {
     },
 }
 
+#[derive(Debug, Serialize)]
+pub struct BoardErrorDetail {
+    pub card: u32,
+    pub kind: &'static str,
+    pub detail: String,
+}
+
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self {
             code: match error.kind() {
                 io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => 2,
-                io::ErrorKind::TimedOut => 4,
+                io::ErrorKind::TimedOut | io::ErrorKind::CrossesDevices => 4,
                 _ => 70,
             },
             reason: error.to_string(),
@@ -139,6 +149,11 @@ pub fn valid_queue_ref(value: &str) -> bool {
     value
         .strip_prefix("refs/queue/")
         .and_then(|tail| tail.split_once('/'))
+        .is_some_and(|(card, n)| parse_card(card).is_some() && n.len() <= 4 && parse_card(n).is_some())
+}
+
+pub(crate) fn valid_work_id(id: &str) -> bool {
+    id.split_once('-')
         .is_some_and(|(card, n)| parse_card(card).is_some() && n.len() <= 4 && parse_card(n).is_some())
 }
 
@@ -491,6 +506,7 @@ pub fn drop_clone(state: &State, caller: &Caller, path: &Path, discard: bool) ->
         Err(error) if discard && error.code == 6 => true,
         Err(error) => return Err(error),
     };
+    state.check_removal(&path)?;
     let bytes = crate::job::directory_size(&path)?;
     state.ledger()?.record(&mut event, Op::Removing)?;
     crate::job::checkpoint("work-drop-removal");
@@ -683,21 +699,108 @@ impl WorkStatus {
     }
 }
 
-pub(crate) fn recover_ref(state: &State, reference: &str, remove: bool) -> io::Result<bool> {
+pub fn mirror_main_tree(state: &State) -> Result<Option<String>> {
+    let mirror = state.path(MIRROR)?;
+    if !mirror.try_exists()? {
+        return Ok(None);
+    }
+    git_text(&mirror, ["rev-parse", "--verify", "refs/heads/main^{tree}"]).map(Some)
+}
+
+pub(crate) fn gc_main(state: &State) -> Result<Option<(String, String)>> {
+    let mirror = state.path(MIRROR)?;
+    if !mirror.try_exists()? {
+        return Ok(None);
+    }
+    let value = git_text(&mirror, ["rev-parse", "--verify", "refs/heads/main"]).ok();
+    let Some(commit) = value else { return Ok(None) };
+    let tree = git_text(&mirror, ["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+    Ok(Some((commit, tree)))
+}
+
+pub(crate) fn gc_main_from_files(state: &State) -> io::Result<Option<String>> {
+    let loose = state.path(format!("{MIRROR}/refs/heads/main"))?;
+    match fs::read_to_string(loose) {
+        Ok(value) => return Ok(Some(value.trim().into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let packed = state.path(format!("{MIRROR}/packed-refs"))?;
+    match fs::read_to_string(packed) {
+        Ok(value) => Ok(value
+            .lines()
+            .find_map(|line| line.strip_suffix(" refs/heads/main"))
+            .map(str::to_owned)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn gc_mirror_locked(state: &State) -> Result<()> {
+    let mirror = state.path(MIRROR)?;
+    if state
+        .ledger_snapshot()?
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == "mirror" && entry.id == "vgpu-drivers")
+        .is_some_and(|entry| entry.op == Op::Created && entry.path.as_deref() == Some(mirror.as_path()))
+        && mirror.try_exists()?
+    {
+        git(&mirror, ["gc", "--prune=now"])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ledger_ref(reference: &str) -> io::Result<()> {
     let wip = reference
         .strip_prefix("refs/wip/")
         .and_then(|tail| tail.split_once('/'))
-        .and_then(|(clone, tree)| clone.split_once('-').map(|(card, n)| (card, n, tree)))
-        .is_some_and(|(card, n, tree)| {
-            parse_card(card).is_some()
-                && n.len() <= 4
-                && parse_card(n).is_some()
+        .is_some_and(|(clone, tree)| {
+            valid_work_id(clone)
                 && tree.len() == 40
                 && tree.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
     if !valid_queue_ref(reference) && !wip {
         return Err(crate::state::invalid("invalid ledger ref"));
     }
+    Ok(())
+}
+
+pub(crate) fn gc_delete_refs<'a>(state: &State, refs: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    let mut input = String::new();
+    for reference in refs {
+        validate_ledger_ref(reference)?;
+        input.push_str("delete ");
+        input.push_str(reference);
+        input.push('\n');
+    }
+    let mirror = state.path(MIRROR)?;
+    if input.is_empty() || !mirror.try_exists()? {
+        return Ok(());
+    }
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .current_dir(mirror)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"]);
+    let step = crate::exchange::process::run(
+        command,
+        vec!["git update-ref --stdin".into()],
+        input.as_bytes(),
+        Duration::from_secs(30),
+    )?;
+    if step.exit != Some(0) {
+        return Err(io::Error::other(step.stderr.unwrap_or_default()));
+    }
+    Ok(())
+}
+
+pub(crate) fn recover_ref(state: &State, reference: &str, remove: bool) -> io::Result<bool> {
+    validate_ledger_ref(reference)?;
     let mirror = state.path(MIRROR)?;
     if !mirror.try_exists()? {
         return Ok(false);

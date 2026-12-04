@@ -1183,3 +1183,88 @@ fn recover_retry_malformed_id_is_a_usage_error() {
     assert_eq!(json["schema"], "rounds.error/1");
     assert_eq!(json["exit_code"], 64);
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_report_reads_ledger_categories() {
+    use rounds_core::state::{Event, Op, State};
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("rounds-gc-report-{}", std::process::id()));
+    fs::create_dir_all(root.join("src/.git")).unwrap();
+    fs::create_dir(root.join("tmp")).unwrap();
+    let state = State::open(&root).unwrap();
+    let mut event = Event::path("toolchain-partial", "test", &state.tmp().join("toolchain/.test"));
+    event.bytes = Some(42);
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+
+    let gc = |args: &[&str], role: &str| {
+        Command::new(env!("CARGO_BIN_EXE_rounds"))
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .env("ROUNDS_ROLE", role)
+            .env("ROUNDS_AGENT", "report-test")
+            .env_remove("ROUNDS_CARD")
+            .output()
+            .unwrap()
+    };
+    let assert_document = |output: std::process::Output, exit_code: u8| {
+        assert_eq!(output.status.code(), Some(i32::from(exit_code)), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(value["schema"], "rounds.gc/1");
+        assert_eq!(value["exit_code"], exit_code);
+        assert!(stdout.trim_end().ends_with(&format!("\"exit_code\": {exit_code}\n}}")));
+        value
+    };
+
+    let text = gc(&["gc", "--report"], "worker");
+    assert!(text.status.success(), "{text:?}");
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line == "toolchain\t42")
+    );
+
+    let report = assert_document(gc(&["--json", "gc", "--report"], "worker"), 0);
+    assert_eq!(report["bytes"]["toolchain"], 42);
+    let plan = assert_document(gc(&["--json", "gc"], "worker"), 0);
+    assert_eq!(plan["removals"], serde_json::json!([]));
+    let refused = gc(&["--json", "gc", "--apply"], "worker");
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert_document(gc(&["--json", "gc", "--apply"], "coordinator"), 0);
+
+    let id = "gate-20261204T033000Z-0000000b";
+    let path = state.path(format!("runs/{id}")).unwrap();
+    fs::create_dir_all(&path).unwrap();
+    let mut event = Event::path("run", id, &path);
+    event.card = Some(457);
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+    let failed = assert_document(gc(&["--json", "gc", "--apply"], "owner"), 4);
+    assert_eq!(failed["board_error"]["card"], 457);
+    assert_eq!(failed["board_error"]["kind"], "unparsable");
+    assert!(
+        failed["board_error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("installed binary")
+    );
+    assert_eq!(failed["removals"], serde_json::json!([]));
+    assert!(path.exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_rejects_apply_with_report() {
+    for flags in [["--apply", "--report"], ["--report", "--apply"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+            .args(["--json", "gc"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(64));
+    }
+}

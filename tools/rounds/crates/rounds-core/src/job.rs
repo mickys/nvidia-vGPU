@@ -45,13 +45,21 @@ impl State {
     }
 
     pub fn scheduler_with(&self, registry: &Registry) -> io::Result<Scheduler<'_>> {
+        self.recovered_scheduler(registry, false)
+    }
+
+    pub(crate) fn gc_scheduler(&self) -> io::Result<Scheduler<'_>> {
+        self.recovered_scheduler(&self.recovery, true)
+    }
+
+    fn recovered_scheduler(&self, registry: &Registry, local_only: bool) -> io::Result<Scheduler<'_>> {
         let lock = self.lock("scheduler", LOCK_WAIT)?;
         let mut scheduler = Scheduler {
             state: self,
             _lock: lock,
             recovery_errors: Default::default(),
         };
-        scheduler.recover(registry)?;
+        scheduler.recover(registry, local_only)?;
         Ok(scheduler)
     }
 }
@@ -248,6 +256,30 @@ impl JobPaths {
             run,
         })
     }
+
+    fn print_outputs(&self, state: &State) -> io::Result<()> {
+        let paths = [
+            self.job.clone(),
+            self.run.clone(),
+            self.log.clone(),
+            self.scratch.clone(),
+            self.job.join("job.lock"),
+            self.job.join("job.json"),
+            self.job.join("steps.jsonl"),
+            self.run.join("result.json"),
+            self.log.join("job.json"),
+            self.log.join("steps.jsonl"),
+            self.scratch.join("home"),
+            self.scratch.join("tmp"),
+            self.scratch.join("wine"),
+            self.scratch.join("cargo-home"),
+            self.scratch.join("target"),
+        ];
+        for path in paths {
+            eprintln!("{}", state.path(path)?.display());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -374,6 +406,7 @@ impl<'a> Scheduler<'a> {
         if job_id_kind(id) != Some(spec.kind.as_str()) {
             return Err(invalid("job ID and result kind mismatch"));
         }
+        paths.print_outputs(self.state)?;
         let mut ledger = self.state.ledger()?;
         let last = ledger.events().iter().rev().find(|e| e.kind == "job" && e.id == *id);
         let retry = last.is_some_and(|event| event.op == Op::Failed)
@@ -423,13 +456,17 @@ impl<'a> Scheduler<'a> {
         })
     }
 
-    fn recover(&mut self, registry: &Registry) -> io::Result<()> {
+    fn recover(&mut self, registry: &Registry, local_only: bool) -> io::Result<()> {
         let (toolchains, other): (Vec<_>, Vec<_>) = self
             .state
             .ledger()?
             .latest()
             .into_iter()
             .partition(|((kind, _), _)| matches!(kind.as_str(), "toolchain-partial" | "toolchain"));
+        let other = other
+            .into_iter()
+            .filter(|(_, event)| !local_only || event.git_ref.is_none())
+            .collect();
         self.recover_entries(other, registry)?;
         // Keep partially published imports and their publication intents together.
         let pending: Vec<_> = toolchains
@@ -439,12 +476,13 @@ impl<'a> Scheduler<'a> {
                     || (kind == "toolchain-partial" && event.op == Op::Created)
             })
             .collect();
-        if !pending.is_empty()
+        if !local_only
+            && !pending.is_empty()
             && let Some(_toolchain) = self.state.try_toolchain_lock()?
         {
             self.recover_entries(pending, registry)?;
         }
-        for directory in ["state", "state/queue", "state/slots"] {
+        for directory in ["state", "state/queue", "state/slots", "state/cards"] {
             clean_temps(self.state, &self.state.path(directory)?)?;
         }
         let queue = self.state.path("state/queue")?;
@@ -500,6 +538,9 @@ impl<'a> Scheduler<'a> {
             {
                 continue;
             }
+            if event.kind == "wip-ref" && event.op == Op::Removing {
+                crate::gc::validate_wip_ref(&event)?;
+            }
             if event.kind == "job" {
                 if let Err(error) = self.recover_job(&mut event, registry) {
                     self.recovery_errors.insert(id, error);
@@ -546,7 +587,11 @@ impl<'a> Scheduler<'a> {
                 {
                     continue;
                 }
-                let path = self.state.path(path)?;
+                let path = if event.op == Op::Removing && crate::gc::is_path_kind(&event.kind) {
+                    crate::gc::checked_path(self.state, &event)?
+                } else {
+                    self.state.path(path)?
+                };
                 let exists = path.try_exists()?;
                 match event.op {
                     Op::Removing => {
@@ -598,6 +643,7 @@ impl<'a> Scheduler<'a> {
                         .ok_or_else(|| invalid("invalid artifact partial path"))?;
                     let job = JobPaths::new(self.state, id)?;
                     if !self.recovery_errors.contains_key(id) && !self.job_is_live(&job)? {
+                        self.state.check_removal(&path)?;
                         let bytes = directory_size(&path)?;
                         self.state.ledger()?.record(&mut event, Op::Removing)?;
                         self.state.remove(&path)?;
@@ -627,8 +673,17 @@ impl<'a> Scheduler<'a> {
 
     fn remove_partial(&self, _kind: &str, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if matches!(_kind, "toolchain-partial" | "artifact-partial") {
-            return crate::toolchain::remove_import_partial(self.state, path);
+        if matches!(_kind, "toolchain-partial" | "artifact-partial" | "toolchain") {
+            let renamed = if _kind == "toolchain" {
+                Some(crate::gc::toolchain_removed_path(self.state, path)?)
+            } else {
+                None
+            };
+            let target = match renamed.as_deref() {
+                Some(renamed) if renamed.try_exists()? => renamed,
+                _ => path,
+            };
+            return crate::toolchain::remove_import_partial(self.state, target);
         }
         self.state.remove(path)
     }
@@ -988,7 +1043,7 @@ pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::
         .iter()
         .rev()
         .find(|event| event.kind == "run" && event.id == id)
-        .is_some_and(|event| event.op == Op::Removed)
+        .is_some_and(|event| matches!(event.op, Op::Removing | Op::Removed))
     {
         return Err(refuse("removed by gc; see the card comment".into()));
     }
@@ -2410,6 +2465,7 @@ fn remove_before_start(state: &State, event: &mut Event, paths: &JobPaths) -> io
 }
 
 fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<()> {
+    state.check_removal(&paths.job)?;
     let bytes = directory_size(&paths.job)?;
     if event.op != Op::Removing {
         state.ledger()?.record(event, Op::Removing)?;
@@ -2446,7 +2502,7 @@ pub(crate) fn checkpoint(_stage: &str) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Debug, Serialize)]
 pub struct RecoverRetry {
