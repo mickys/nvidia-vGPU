@@ -245,7 +245,7 @@ fn outcome(statuses: &[Value]) -> Status {
     }
 }
 
-fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> {
+pub(super) fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> {
     let text = if json {
         json_output(doc)?
     } else {
@@ -258,6 +258,10 @@ fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> {
 }
 
 pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
+    output(&run(state, caller, args)?, json)
+}
+
+pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<Document, Error> {
     let request = Request::parse(args)?;
     if caller.role == Role::Publisher {
         return Err(error(2, "role publisher may not call gate"));
@@ -465,7 +469,7 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         let doc = job
             .finish(Status::Infra, "gate toolchain verification failed")
             .map_err(infra)?;
-        return output(&doc, json);
+        return Ok(doc);
     }
     let driver = (verification.driver.status == "verified").then(|| verify.toolchains.join(driver_digest));
     let rust = (verification.rust.status == "verified").then(|| verify.toolchains.join(RUST));
@@ -486,7 +490,7 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         block["cache"]["source_job"] = json!(source.job_id);
         job.result_mut().block.insert("gate".into(), block);
         let doc = job.finish(Status::Pass, "gate passed").map_err(infra)?;
-        return output(&doc, json);
+        return Ok(doc);
     }
     let (rows, infra_failure) = execute_suites(suites, |suite| {
         let start = Instant::now();
@@ -643,7 +647,7 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         },
     )
     .map_err(infra)?;
-    output(&doc, json)
+    Ok(doc)
 }
 
 fn execute_suites(

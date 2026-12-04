@@ -4,3 +4,7 @@ schema = 1
 name = "repro-main-default"
 at_utc = "03:00"
 argv = ["build", "main", "--profile", "default", "--verify-repro"]
+
+[git]
+user_name = "mickys"
+user_email_from = "src"

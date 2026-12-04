@@ -658,9 +658,11 @@ preserved = "{}"
         git(a, &["commit", "-m", "submission fixture"]);
         assert_eq!(drop("alice", a, false), Some(6));
         git(&mirror, &["fetch", a.to_str().unwrap(), "HEAD:refs/queue/457/1"]);
-        let clean = document(json_drop("alice", a, false));
+        assert_eq!(drop("alice", a, false), Some(6), "a mirror ref alone is not a handoff");
+        assert!(a.exists());
+        let clean = document(json_drop("alice", a, true));
         assert_eq!(clean["schema"], "rounds.work-drop/1");
-        assert_eq!(clean["discarded"], false);
+        assert_eq!(clean["discarded"], true);
         assert_eq!(clean["card"], 457);
         assert_eq!(clean["n"], alice["n"]);
         assert!(clean["removed_bytes"].as_u64().unwrap() > 0);
@@ -676,7 +678,7 @@ preserved = "{}"
         }
         assert!(src.exists() && mirror.exists());
         let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
-        assert_eq!(audit.lines().count(), 10);
+        assert_eq!(audit.lines().count(), 11);
     }
 
     #[cfg(target_os = "linux")]

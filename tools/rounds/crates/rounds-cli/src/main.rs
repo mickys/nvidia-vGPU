@@ -18,7 +18,12 @@ const COMMAND_HELP: &[&str] = &[
     "rounds toolchain <import|verify|list>",
     #[cfg(target_os = "linux")]
     "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]",
+    #[cfg(target_os = "linux")]
+    "rounds submit --title <text> [--card <card>] [--path <work-clone>]",
+    "rounds review <ref> --verdict accepted|changes --findings <file>",
+    "rounds review show <ref|tree>",
     "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
+    "rounds queue refs [--card <card>] [--all]",
     "rounds result show <job> [--candidate <commit>]",
     "rounds result diff <job-a> <job-b> [--candidate <commit>]",
     "rounds result post <job> [--card <card>]",
@@ -36,6 +41,8 @@ const COMMAND_HELP: &[&str] = &[
 
 #[cfg(unix)]
 mod r#gen;
+#[cfg(unix)]
+mod handoff;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
@@ -166,6 +173,8 @@ fn main() -> ExitCode {
                 "serve",
                 "migration",
                 "gate",
+                "submit",
+                "review",
             ]
             .contains(&first.to_str().unwrap_or_default()) =>
         {

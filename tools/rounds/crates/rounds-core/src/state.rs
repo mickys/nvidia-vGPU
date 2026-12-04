@@ -506,7 +506,6 @@ impl StateLock {
         self.0.metadata()
     }
 
-    #[cfg(test)]
     pub(crate) fn inherited_file(&self) -> io::Result<File> {
         self.0.try_clone()
     }

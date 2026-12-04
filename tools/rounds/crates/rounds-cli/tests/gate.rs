@@ -448,3 +448,229 @@ fn manifests_suite_rejects_an_invalid_test_manifest() {
         .join(entry["log"]["path"].as_str().unwrap());
     assert!(fs::read_to_string(log).unwrap().contains("broken.test.toml"));
 }
+
+impl Fixture {
+    fn rounds(&self, role: &str, agent: &str, args: &[&str]) -> Output {
+        Command::new(self.installed.join("rounds"))
+            .args(args)
+            .env("ROUNDS_ROLE", role)
+            .env("ROUNDS_AGENT", agent)
+            .env_remove("ROUNDS_ROOT")
+            .env_remove("ROUNDS_CARD")
+            .output()
+            .unwrap()
+    }
+
+    fn work_clone(&self) -> PathBuf {
+        fs::remove_dir_all(self.root.join("tmp/mirror/vgpu-drivers.git")).unwrap();
+        git(
+            &self.root.join("src"),
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        let work = self.rounds("worker", "builder", &["--json", "work", "start", "458"]);
+        PathBuf::from(response(work, 0)["path"].as_str().unwrap())
+    }
+
+    fn submit(&self, work: &Path) -> Output {
+        self.rounds(
+            "worker",
+            "builder",
+            &[
+                "--json",
+                "submit",
+                "--title",
+                "Tools: queue fixture",
+                "--path",
+                work.to_str().unwrap(),
+            ],
+        )
+    }
+}
+
+fn response(output: Output, code: i32) -> Value {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn submit_hands_off_index_and_every_changed_tree_requires_review() {
+    let fixture = Fixture::new("submit-review", MANIFESTS);
+    let work = fixture.work_clone();
+    assert!(
+        response(fixture.submit(&work), 2)["reason"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to submit")
+    );
+    fs::write(work.join("fixture"), "first\n").unwrap();
+    let refused = response(fixture.submit(&work), 2);
+    assert_eq!(refused["detail"]["untracked"], json!(["fixture"]));
+    git(&work, &["add", "fixture"]);
+    fs::write(work.join("fixture"), "unstaged\n").unwrap();
+    let refused = response(fixture.submit(&work), 2);
+    assert_eq!(refused["detail"]["unstaged"], json!(["fixture"]));
+    fs::write(work.join("fixture"), "first\n").unwrap();
+    let first = response(fixture.submit(&work), 0);
+    assert_eq!(first["schema"], "rounds.submit/1");
+    assert_eq!(first["ref"], "refs/queue/458/1");
+    let mirror = fixture.root.join("tmp/mirror/vgpu-drivers.git");
+    let reference = first["ref"].as_str().unwrap();
+    let tree = first["tree"].as_str().unwrap();
+    let commit = first["commit"].as_str().unwrap();
+    let base = first["base_commit"].as_str().unwrap();
+    use rounds_core::work::git as read_git;
+    let raw = String::from_utf8(read_git(&mirror, ["cat-file", "commit", reference]).unwrap()).unwrap();
+    let (headers, message) = raw.split_once("\n\n").unwrap();
+    assert!(headers.starts_with(&format!("tree {tree}\nparent {base}\n")));
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.starts_with("author mickys <fixture@example.invalid> "))
+    );
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.starts_with("committer mickys <fixture@example.invalid> "))
+    );
+    assert_eq!(
+        message,
+        format!("Tools: queue fixture (#458)\n\nRounds-Card: 458\nRounds-Base: {base}\nRounds-Submitted-By: builder\n"),
+    );
+    assert_eq!(
+        String::from_utf8(read_git(&mirror, ["rev-parse", reference]).unwrap())
+            .unwrap()
+            .trim(),
+        commit
+    );
+    assert_eq!(
+        read_git(&mirror, ["show", &format!("{reference}:fixture")]).unwrap(),
+        b"first\n"
+    );
+    let gate_job = first["gate_job"].as_str().unwrap();
+    let gate: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join(format!("tmp/runs/{gate_job}/result.json"))).unwrap())
+            .unwrap();
+    assert_eq!(gate["status"], "pass");
+    assert_eq!(gate["inputs"]["tree"], tree);
+
+    let findings = fixture.root.join("findings.md");
+    fs::write(&findings, "# Findings\n").unwrap();
+    let review = |agent, reference, verdict| {
+        fixture.rounds(
+            "reviewer",
+            agent,
+            &[
+                "--json",
+                "review",
+                reference,
+                "--verdict",
+                verdict,
+                "--findings",
+                findings.to_str().unwrap(),
+            ],
+        )
+    };
+    response(review("builder", reference, "accepted"), 2);
+    let accepted = response(review("reviewer", reference, "accepted"), 0);
+    assert_eq!(accepted["review_id"], format!("{tree}/1"));
+
+    fs::write(work.join("fixture"), "changed\n").unwrap();
+    git(&work, &["add", "fixture"]);
+    let second = response(fixture.submit(&work), 0);
+    let changed = second["ref"].as_str().unwrap();
+    assert_eq!(changed, "refs/queue/458/2");
+    assert_ne!(second["tree"], first["tree"]);
+    let show_review = |arg| {
+        response(
+            fixture.rounds("reviewer", "reviewer", &["--json", "review", "show", arg]),
+            0,
+        )
+    };
+    assert_eq!(show_review(changed)["reviews"], json!([]));
+    let old = show_review(reference);
+    assert_eq!(old, show_review(tree));
+    assert_eq!(old["reviews"][0]["findings"], "# Findings\n");
+    assert_eq!(old["reviews"][0]["tree"], tree);
+    assert_eq!(old["reviews"][0]["findings_sha256"], sha256_file(&findings).unwrap());
+    assert_eq!(old["reviews"][0]["patch_id"].as_str().unwrap().len(), 40);
+
+    let dropped = response(
+        fixture.rounds("worker", "builder", &["--json", "work", "drop", work.to_str().unwrap()]),
+        0,
+    );
+    assert_eq!(dropped["discarded"], false);
+
+    let changes = response(review("reviewer", changed, "changes"), 0);
+    let list = |flags: &[&str]| {
+        let mut args = vec!["--json", "queue", "refs"];
+        args.extend_from_slice(flags);
+        response(fixture.rounds("worker", "builder", &args), 0)
+    };
+    let listing = list(&[]);
+    assert_eq!(listing["schema"], "rounds.queue-refs/1");
+    assert_eq!(listing["exit_code"], 0);
+    let entries = &listing["refs"];
+    assert_eq!(entries[0]["record"]["state"], "gated");
+    assert_eq!(entries[0]["record"]["reviews"], json!([accepted["review_id"]]));
+    assert_eq!(entries[0]["latest_review"]["verdict"], "accepted");
+    assert_eq!(entries[1]["record"]["state"], "returned");
+    assert_eq!(
+        entries[1]["record"]["state_reason"],
+        format!("review {}", changes["review_id"].as_str().unwrap())
+    );
+    assert_eq!(entries[1]["record"]["reviews"], json!([changes["review_id"]]));
+    assert_eq!(entries[1]["latest_review"]["reviewer_agent"], "reviewer");
+    assert_eq!(entries[1]["native"], json!([]));
+    assert_eq!(list(&["--card", "459"])["refs"], json!([]));
+
+    // Exercise display of downstream state with a fixture record, without a guest.
+    let record = fixture.root.join("tmp/state/queue-refs/458/1.json");
+    let mut entry = entries[0]["record"].clone();
+    let native_job = "run-20261204T020500Z-12345678";
+    let pending_job = "run-20261204T020500Z-12345679";
+    entry["native_jobs"] = json!([native_job, pending_job]);
+    entry["state"] = json!("merged");
+    entry["merge_job"] = json!("merge-20261204T020600Z-12345678");
+    fs::write(record, entry.to_string()).unwrap();
+    let native = fixture.root.join(format!("tmp/runs/{native_job}"));
+    fs::create_dir_all(&native).unwrap();
+    let mut result: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    result["job_id"] = json!(native_job);
+    let status = result["status"].as_str().unwrap().to_owned();
+    fs::write(native.join("result.json"), result.to_string()).unwrap();
+    let human = fixture.rounds("worker", "builder", &["queue", "refs", "--all"]);
+    assert!(human.status.success(), "{human:?}");
+    let listing = String::from_utf8(human.stdout).unwrap();
+    assert!(listing.contains("refs/queue/458/1 merged"));
+    assert!(listing.contains(&format!("native {status},- merge -")));
+    assert_eq!(list(&[])["refs"][0]["record"]["ref"], changed);
+    assert_eq!(list(&["--all", "--card", "458"])["refs"][0]["record"], entry);
+    assert_eq!(
+        list(&["--all"])["refs"][0]["native"],
+        json!([
+            {"job_id": native_job, "status": status},
+            {"job_id": pending_job, "status": null},
+        ])
+    );
+}
+
+#[test]
+fn submit_propagates_a_failed_gate_without_writing_any_ref() {
+    let fixture = Fixture::new("submit-gate-failure", WDDM);
+    let work = fixture.work_clone();
+    fs::write(work.join("fixture"), "candidate\n").unwrap();
+    git(&work, &["add", "fixture"]);
+    let failure = response(fixture.submit(&work), 1);
+    assert_eq!(failure["status"], "fail");
+    assert_eq!(failure["kind"], "gate");
+    let mirror = fixture.root.join("tmp/mirror/vgpu-drivers.git");
+    assert!(
+        rounds_core::work::git(&mirror, ["for-each-ref", "refs/queue", "refs/wip"])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        response(fixture.rounds("worker", "builder", &["--json", "queue", "refs"]), 0)["refs"],
+        json!([])
+    );
+}

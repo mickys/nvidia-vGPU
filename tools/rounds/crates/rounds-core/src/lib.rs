@@ -84,3 +84,6 @@ pub mod collectors;
 pub mod gate;
 #[cfg(unix)]
 pub mod queue;
+
+#[cfg(unix)]
+pub mod handoff;
