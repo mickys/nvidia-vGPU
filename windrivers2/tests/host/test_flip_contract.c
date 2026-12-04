@@ -37,8 +37,24 @@ static void test_flip_contract(void)
     request.Flags.Value = 0;
     request.Flags.Blt = 1;
     request.NumDstAllocations = 1;
-    /* The empty entries fail the surface lookup after the entry guards. */
-    CHECK(osvgpu_wddm_present(&context, &request) == STATUS_INVALID_HANDLE);
+    MDL backing = {0};
+    osvgpu_wddm_allocation source = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_mdl = &backing,
+        .gpu_virtual_address = 0x1000,
+        .desc = {
+            .allocation_bytes = OSVGPU_TWOD_PITCH_ALIGNMENT,
+            .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+            .pitch = OSVGPU_TWOD_PITCH_ALIGNMENT, .width = 1, .height = 1,
+        },
+    };
+    osvgpu_wddm_allocation destination = source;
+    destination.gpu_virtual_address = 0x2000;
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &source;
+    allocations[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = &destination;
+    request.SrcRect = request.DstRect = (RECT){.right = 1, .bottom = 1};
+    request.DmaSize = sizeof(dma);
+    /* Both surfaces must resolve before the undersized DMA buffer is rejected. */
+    CHECK(osvgpu_wddm_present(&context, &request) == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER);
     request.pDmaBuffer = NULL;
     CHECK(osvgpu_wddm_present(&context, &request) == STATUS_INVALID_PARAMETER);
 
