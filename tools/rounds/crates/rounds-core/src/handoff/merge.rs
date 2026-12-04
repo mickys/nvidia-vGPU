@@ -240,7 +240,29 @@ fn retry_push(state: &State, mirror: &Path, settings: &Settings, report: &mut Re
             continue;
         }
         let journal: Journal = super::read(&state.path(&record)?)?;
-        if journal.step == JournalStep::Done && journals.insert(journal.new_commit.clone(), journal).is_some() {
+        if journal.step != JournalStep::Done {
+            continue;
+        }
+        // Archived proofs are named <job>.<commit>.json. Legacy <job>.json
+        // records still use only their payload for retry.
+        let mut parts = record
+            .file_stem()
+            .unwrap_or_default()
+            .as_encoded_bytes()
+            .splitn(2, |&byte| byte == b'.');
+        if let (Some(job), Some(commit)) = (parts.next(), parts.next()) {
+            if commit != journal.new_commit.as_bytes() {
+                return Err(Error::new(4, "push failed: proof filename does not match its commit"));
+            }
+            let entry = super::lookup(state, &journal.reference).map_err(push_failure)?;
+            if entry.merge_job.as_deref().map(str::as_bytes) != Some(job) {
+                return Err(Error::new(
+                    4,
+                    "push failed: proof filename does not match its merge job",
+                ));
+            }
+        }
+        if journals.insert(journal.new_commit.clone(), journal).is_some() {
             return Err(Error::new(4, "push failed: duplicate publication journal for a commit"));
         }
     }
