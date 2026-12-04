@@ -30,6 +30,15 @@ pub struct Scheduler<'a> {
     pub recovery_errors: std::collections::BTreeMap<String, io::Error>,
 }
 
+pub(crate) fn job_lock_held(state: &State, job: &Path) -> io::Result<bool> {
+    match state.lock_existing_path(&job.join("job.lock")) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 impl State {
     pub fn scheduler(&self) -> io::Result<Scheduler<'_>> {
         self.scheduler_with(&self.recovery)
@@ -56,8 +65,20 @@ pub struct Measurement {
     pub free_bytes: u64,
 }
 
+pub struct CpuSample {
+    percent: f64,
+    cpus: u32,
+    ended: Instant,
+}
+
+impl CpuSample {
+    pub fn is_stale(&self) -> bool {
+        self.ended.elapsed() > Duration::from_secs(5)
+    }
+}
+
 impl Measurement {
-    pub(crate) fn sample(root: &Path) -> io::Result<Self> {
+    pub fn sample_cpu() -> io::Result<CpuSample> {
         fn cpu() -> io::Result<(u64, u64, u32)> {
             let stat = fs::read_to_string("/proc/stat")?;
             let mut lines = stat.lines();
@@ -82,6 +103,22 @@ impl Measurement {
             Ok((values.iter().sum(), values[3] + values[4], cpus))
         }
 
+        let (start, idle_start, _) = cpu()?;
+        std::thread::sleep(Duration::from_secs(1));
+        let (end, idle_end, cpus) = cpu()?;
+        let elapsed = end.saturating_sub(start);
+        if elapsed == 0 || cpus == 0 {
+            return Err(invalid("CPU statistics did not advance"));
+        }
+        let busy = elapsed.saturating_sub(idle_end.saturating_sub(idle_start));
+        Ok(CpuSample {
+            percent: 100.0 * busy as f64 / elapsed as f64,
+            cpus,
+            ended: Instant::now(),
+        })
+    }
+
+    pub(crate) fn read(root: &Path, cpu: &CpuSample) -> io::Result<Self> {
         fn memory(meminfo: &str, key: &str) -> io::Result<u64> {
             meminfo
                 .lines()
@@ -92,18 +129,10 @@ impl Measurement {
                 .ok_or_else(|| invalid(format!("missing memory statistic {key}")))
         }
 
-        let (start, idle_start, _) = cpu()?;
-        std::thread::sleep(Duration::from_secs(1));
-        let (end, idle_end, cpus) = cpu()?;
-        let elapsed = end.saturating_sub(start);
-        if elapsed == 0 || cpus == 0 {
-            return Err(invalid("CPU statistics did not advance"));
-        }
-        let busy = elapsed.saturating_sub(idle_end.saturating_sub(idle_start));
         let meminfo = fs::read_to_string("/proc/meminfo")?;
         Ok(Self {
-            cpu_percent: 100.0 * busy as f64 / elapsed as f64,
-            cpus,
+            cpu_percent: cpu.percent,
+            cpus: cpu.cpus,
             total_memory: memory(&meminfo, "MemTotal:")?,
             available_memory: memory(&meminfo, "MemAvailable:")?,
             free_bytes: statvfs(root)?.0,
@@ -156,12 +185,30 @@ impl Measurement {
 
 #[derive(Deserialize, Serialize)]
 pub struct JobRecord {
+    #[serde(deserialize_with = "read_job_spec")]
     pub spec: Pending,
     pub state: String,
     pub resources: Vec<Resource>,
+    #[serde(
+        default,
+        deserialize_with = "crate::state::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub artifact_keys: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::state::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovery_events: Vec<InfraEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::state::optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     completed: Option<Document>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_evidence: Option<RunEvidence>,
@@ -171,6 +218,21 @@ pub struct JobRecord {
 struct RunEvidence {
     binding: serde_json::Value,
     run: serde_json::Value,
+}
+
+fn read_job_spec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Pending, D::Error> {
+    let pending = Pending::deserialize(deserializer)?;
+    if pending.schema != "rounds.result/1" || job_id_kind(&pending.job_id) != Some(pending.kind.as_str()) {
+        return Err(serde::de::Error::custom("invalid pending job envelope"));
+    }
+    Ok(pending)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdmittedSlotState {
+    Free,
+    NeedsReset,
 }
 
 struct JobPaths {
@@ -222,6 +284,14 @@ enum StepOp {
     Spawning,
     Start,
     End,
+    Retry,
+    Admission,
+}
+
+impl StepOp {
+    fn is_note(&self) -> bool {
+        matches!(self, Self::Retry | Self::Admission)
+    }
 }
 
 pub struct Job<'a> {
@@ -231,6 +301,7 @@ pub struct Job<'a> {
     result: Document,
     started: Instant,
     disk_limit: u64,
+    tree_checked: bool,
     _lock: crate::state::StateLock,
 }
 
@@ -243,31 +314,38 @@ impl<'a> Scheduler<'a> {
         self.state
     }
 
-    pub fn measure(
-        &self,
-        planned: Bounds,
-        recent: &[(String, Bounds)],
-        waited_ms: u64,
-    ) -> io::Result<(bool, Admission)> {
-        Ok(Measurement::sample(self.state.tmp())?.evaluate(planned, recent, waited_ms))
-    }
-
+    /// Admit a new job using a CPU sample taken before acquiring scheduler.
     pub fn create(
         &self,
         mut spec: Document,
         planned: Bounds,
-        recent: &[(String, Bounds)],
+        sample: &CpuSample,
         waited_ms: u64,
+        artifact_keys: Vec<String>,
     ) -> io::Result<Option<Job<'a>>> {
-        let (allowed, admission) = self.measure(planned, recent, waited_ms)?;
+        if sample.is_stale() {
+            return Ok(None);
+        }
+        let recent = crate::admission::Recent::read(self.state)?;
+        let measured = Measurement::read(self.state.tmp(), sample)?;
+        let (allowed, admission) = measured.evaluate(planned, &recent.bounds(), waited_ms);
         if !allowed {
             return Ok(None);
         }
         spec.admission = admission;
-        self.create_admitted(spec).map(Some)
+        self.create_with_artifacts(spec, artifact_keys).map(Some)
     }
 
-    pub(crate) fn create_admitted(&self, mut spec: Document) -> io::Result<Job<'a>> {
+    pub(crate) fn create_admitted(&self, spec: Document) -> io::Result<Job<'a>> {
+        self.create_admitted_inner(spec, None)
+    }
+
+    /// Create a job whose admission has already been decided under scheduler.
+    pub fn create_with_artifacts(&self, spec: Document, artifact_keys: Vec<String>) -> io::Result<Job<'a>> {
+        self.create_admitted_inner(spec, Some(artifact_keys))
+    }
+
+    fn create_admitted_inner(&self, mut spec: Document, artifact_keys: Option<Vec<String>>) -> io::Result<Job<'a>> {
         let id = &spec.job_id;
         let paths = JobPaths::new(self.state, id)?;
         if job_id_kind(id) != Some(spec.kind.as_str()) {
@@ -296,6 +374,8 @@ impl<'a> Scheduler<'a> {
             spec: Pending::from(&spec),
             state: "admitted".into(),
             resources: Vec::new(),
+            artifact_keys,
+            admitted_slot_states: None,
             recovery_events: std::mem::take(&mut spec.infra_events),
             completed: None,
             run_evidence: None,
@@ -305,6 +385,7 @@ impl<'a> Scheduler<'a> {
         event.bytes = Some(directory_size(&paths.job)?);
         self.state.ledger()?.record(&mut event, Op::Created)?;
         checkpoint("created");
+        crate::admission::Recent::read(self.state)?.record(self.state, id, "admission", spec.admission.planned)?;
         self.state.remove(format!("state/queue/{}.json", record.spec.job_id))?;
         Ok(Job {
             state: self.state,
@@ -313,6 +394,7 @@ impl<'a> Scheduler<'a> {
             result: spec,
             started: Instant::now(),
             disk_limit: DISK_LIMIT,
+            tree_checked: false,
             _lock: lock,
         })
     }
@@ -425,7 +507,17 @@ impl<'a> Scheduler<'a> {
                 let exists = path.try_exists()?;
                 match event.op {
                     Op::Removing => {
-                        self.remove_partial(&event.kind, &path)?;
+                        if event.kind == "toolchain" {
+                            let name = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .ok_or_else(|| invalid("invalid toolchain removal path"))?;
+                            let renamed = self.state.path(path.with_file_name(format!(".removing-{name}")))?;
+                            let target = if renamed.try_exists()? { &renamed } else { &path };
+                            self.remove_partial("toolchain-partial", target)?;
+                        } else {
+                            self.remove_partial(&event.kind, &path)?;
+                        }
                         event.bytes.get_or_insert(0);
                         self.state.ledger()?.record_removed(&mut event)?;
                     }
@@ -513,12 +605,7 @@ impl<'a> Scheduler<'a> {
     }
 
     fn job_is_live(&self, paths: &JobPaths) -> io::Result<bool> {
-        match self.state.lock_existing_path(&paths.job.join("job.lock")) {
-            Ok(_) => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(true),
-            Err(error) => Err(error),
-        }
+        job_lock_held(self.state, &paths.job)
     }
 
     fn recover_job(&self, event: &mut Event, registry: &Registry) -> io::Result<()> {
@@ -570,7 +657,7 @@ impl<'a> Scheduler<'a> {
             return remove_job(self.state, event, &paths);
         }
         if let DeadJob::Archived(record) = evidence {
-            return finish(self.state, event, &paths, completed_result(&record)?, true);
+            return finish_recovered(self.state, event, &paths, completed_result(&record)?);
         }
         let record_path = &paths.job.join("job.json");
         if let DeadJob::Live(mut record) = evidence {
@@ -590,7 +677,11 @@ impl<'a> Scheduler<'a> {
             result.infra_events.extend(record.recovery_events.iter().cloned());
             let hooks = registry.ordered(&record.resources)?;
             if !record.state.starts_with("done:") || !hooks.is_empty() {
-                let last = steps.last().map_or("before-start", |step| step.step.as_str());
+                let last = steps
+                    .iter()
+                    .rev()
+                    .find(|step| !step.op.is_note())
+                    .map_or("before-start", |step| step.step.as_str());
                 event_for(&mut result, "tool-recovered", last, last);
                 let mut ctx = RecoveryCtx {
                     state: self.state,
@@ -633,7 +724,7 @@ impl<'a> Scheduler<'a> {
                 event.bytes = Some(directory_size(&paths.job)?);
                 self.state.ledger()?.record(event, Op::Created)?;
             }
-            finish(self.state, event, &paths, &result, true)?;
+            finish_recovered(self.state, event, &paths, &result)?;
         } else if event.op == Op::Intent {
             let spec = {
                 let ledger = self.state.ledger()?;
@@ -706,7 +797,7 @@ fn classify_dead_job(paths: &JobPaths, event: &Event) -> io::Result<DeadJob> {
             "admitted job has no readable live or archived job record",
         ));
     }
-    if !steps_for(paths)?.is_empty() || paths.scratch.try_exists()? {
+    if steps_for(paths)?.iter().any(|step| !step.op.is_note()) || paths.scratch.try_exists()? {
         return Err(io::Error::other("job record missing after a step was recorded"));
     }
     Ok(DeadJob::BeforeStart)
@@ -728,6 +819,12 @@ pub struct Attention {
     detail: Option<serde_json::Value>,
 }
 
+/// Stop Wine for an active job and record the attempt in its live journal.
+pub fn stop_job_wine(state: &State, job_id: &str, digest: &str) -> io::Result<WineStop> {
+    let paths = JobPaths::new(state, job_id)?;
+    stop_wine(state, &paths, digest, job_id, &paths.job.join("steps.jsonl"))
+}
+
 pub fn status(state: &State) -> io::Result<StatusReport> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -740,6 +837,15 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
         latest.insert((event.kind.clone(), event.id.clone()), event);
     }
     let mut attention = Vec::new();
+    if let Err(error) = crate::admission::Recent::load(state) {
+        attention.push(Attention {
+            kind: "state".into(),
+            id: "recent-admissions".into(),
+            path: Some(crate::admission::RECENT_PATH.into()),
+            reason: "internal",
+            detail: Some(serde_json::json!({"message": error.to_string()})),
+        });
+    }
     for event in latest.into_values() {
         let kept = event.op == Op::Failed && event.keep == Some(true);
         let (reason, detail) = if kept {
@@ -787,6 +893,7 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
             detail,
         });
     }
+    attention.sort_by(|left, right| (&left.kind, &left.id).cmp(&(&right.kind, &right.id)));
     Ok(StatusReport {
         schema: "rounds.status/1",
         attention,
@@ -899,7 +1006,7 @@ fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
 
 impl Job<'_> {
     pub fn cancellation_requested(&self) -> io::Result<bool> {
-        crate::queue::cancelled(self.state, &self.record.spec.job_id)
+        self.state.path(self.paths.job.join("cancel"))?.try_exists()
     }
 
     pub fn scratch(&self) -> &Path {
@@ -908,13 +1015,7 @@ impl Job<'_> {
 
     /// Stop Wine using this job's prefix, toolchain and journal.
     pub fn stop_wine(&mut self) -> io::Result<WineStop> {
-        stop_wine(
-            self.state,
-            &self.paths,
-            &self.record.spec.inputs.toolchain,
-            &self.record.spec.job_id,
-            &self.paths.job.join("steps.jsonl"),
-        )
+        stop_job_wine(self.state, &self.record.spec.job_id, &self.record.spec.inputs.toolchain)
     }
 
     /// Persist the observed run and binding before a worker can be interrupted.
@@ -949,10 +1050,68 @@ impl Job<'_> {
         self.state.json(self.paths.job.join("job.json"), &self.record)
     }
 
-    /// Run one local step via the gate in the rounds executable. The gate cannot start
-    /// the actual command until the step's process identity is durable.
+    /// Before starting work on a resolved tree, verify that it survived mirror maintenance.
+    pub fn check_tree(&mut self) -> io::Result<bool> {
+        if self.tree_checked {
+            return Ok(!self
+                .result
+                .infra_events
+                .iter()
+                .any(|event| event.kind == "tree-removed"));
+        }
+        let tree = &self.record.spec.inputs.tree;
+        if tree.is_empty() || matches!(self.record.spec.kind.as_str(), "base" | "child" | "self" | "test") {
+            self.tree_checked = true;
+            return Ok(true);
+        }
+        self.state.require_job_lock_order()?;
+        let started_utc = utc_now();
+        let started = Instant::now();
+        let journal = self.paths.job.join("steps.jsonl");
+        self.record.state = "running:tree-check".into();
+        self.state.json(self.paths.job.join("job.json"), &self.record)?;
+        let mut entry = Step {
+            step: "tree-check".into(),
+            op: StepOp::Start,
+            ts: started_utc.clone(),
+            process: None,
+            marker: None,
+            exit_code: None,
+        };
+        append(&journal, &entry)?;
+        let missing = crate::work::missing_tree(self.state, tree, self.record.spec.inputs.base_tree.as_deref())?;
+        entry.op = StepOp::End;
+        entry.ts = utc_now();
+        append(&journal, &entry)?;
+        if let Some(tree) = missing {
+            self.result.infra_events.push(InfraEvent {
+                kind: "tree-removed".into(),
+                step: "tree-check".into(),
+                at_utc: utc_now(),
+                detail: serde_json::json!({ "tree": tree }),
+                evidence: None,
+            });
+        }
+        self.result.timings.steps.push(StepTiming {
+            name: "tree-check".into(),
+            started_utc,
+            duration_ms: millis(started.elapsed()),
+            status: if missing.is_none() { "pass" } else { "infra" }.into(),
+        });
+        self.tree_checked = true;
+        Ok(missing.is_none())
+    }
+
+    /// Run one local step after making its process identity durable.
+    /// Call check_tree before acquiring mirror or artifact locks.
     pub fn run_step(&mut self, step: &LocalStep, gate: &Path) -> io::Result<StepOutcome> {
         let name = &step.name;
+        if self.check_cancel(name)? {
+            return Ok(StepOutcome::Cancelled);
+        }
+        if !self.check_tree()? {
+            return Ok(StepOutcome::TreeRemoved);
+        }
         let started_utc = utc_now();
         let started = Instant::now();
         self.record.state = format!("running:{name}");
@@ -984,7 +1143,12 @@ impl Job<'_> {
         }
         let journal = self.state.path(self.paths.job.join("steps.jsonl"))?;
         let steps = read_lines::<Step>(&journal)?;
-        if steps.last().is_some_and(|step| step.op != StepOp::End) {
+        if steps
+            .iter()
+            .rev()
+            .find(|step| !step.op.is_note())
+            .is_some_and(|step| step.op != StepOp::End)
+        {
             return Err(io::Error::other("previous step has no durable end"));
         }
         let index = steps.iter().filter(|s| s.op == StepOp::Spawning).count();
@@ -1125,6 +1289,7 @@ impl Job<'_> {
                 Status::Invalid => "invalid",
                 _ => "infra",
             },
+            StepOutcome::Cancelled | StepOutcome::TreeRemoved => "infra",
             StepOutcome::Timeout => {
                 event_for(&mut self.result, "timeout", name, "step deadline exceeded");
                 if step.failure == Status::Fail { "fail" } else { "infra" }
@@ -1146,6 +1311,9 @@ impl Job<'_> {
             status: status.into(),
         });
         self.state.json(self.paths.job.join("job.json"), &self.record)?;
+        if self.check_cancel(name)? {
+            return Ok(StepOutcome::Cancelled);
+        }
         Ok(outcome)
     }
 
@@ -1223,7 +1391,108 @@ impl Job<'_> {
         }
     }
 
-    pub fn finish(mut self, status: Status, summary: &str) -> io::Result<Document> {
+    /// One heavy-step admission attempt for this job.
+    pub fn check_admission(&mut self, step: &str, planned: Bounds) -> io::Result<crate::admission::Decision> {
+        if self.check_cancel(step)? {
+            return Ok(crate::admission::Decision::Cancelled);
+        }
+        let decision = crate::admission::check(self.state, &self.record.spec.job_id, step, planned)?;
+        if self.check_cancel(step)? {
+            return Ok(crate::admission::Decision::Cancelled);
+        }
+        Ok(decision)
+    }
+
+    /// Check at step boundaries and before retrying a heavy-step admission.
+    pub fn check_cancel(&mut self, step: &str) -> io::Result<bool> {
+        let cancelled = self.cancellation_requested()?;
+        if cancelled && !self.result.infra_events.iter().any(|event| event.kind == "cancelled") {
+            event_for(&mut self.result, "cancelled", step, "cancel marker");
+        }
+        Ok(cancelled)
+    }
+
+    pub fn finish(self, status: Status, summary: &str) -> io::Result<Document> {
+        self.finish_live(status, summary, None::<fn(Option<&Document>) -> io::Result<()>>)
+    }
+
+    /// Retire the slots under scheduler. A published result supplies the normal
+    /// release decision. A finish error calls the same hook without a result.
+    pub(crate) fn finish_with_release(
+        self,
+        status: Status,
+        summary: &str,
+        release: impl FnMut(Option<&Document>) -> io::Result<()>,
+    ) -> io::Result<Document> {
+        self.finish_live(status, summary, Some(release))
+    }
+
+    fn finish_live(
+        mut self,
+        status: Status,
+        summary: &str,
+        mut release: Option<impl FnMut(Option<&Document>) -> io::Result<()>>,
+    ) -> io::Result<Document> {
+        let mut scheduler = None;
+        let mut event = Event::path("job", &self.record.spec.job_id, &self.paths.job);
+        let prepared = (|| {
+            self.commit_completion(status, summary, &mut scheduler)?;
+            let published = publish_finished(self.state, &mut event, &self.paths, &self.result, false)?;
+            checkpoint("end-5-wait");
+            scheduler = Some(end_scheduler(self.state, || Ok(()))?);
+            if let Some(release) = &mut release {
+                release(Some(&published))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = prepared {
+            if let Some(release) = &mut release {
+                if scheduler.is_none() {
+                    scheduler = Some(end_scheduler(self.state, || Ok(()))?);
+                }
+                if let Err(slot_error) = release(None) {
+                    self.preserve_quarantine_for_recovery(status)?;
+                    return Err(slot_error);
+                }
+                drop(scheduler);
+            }
+            return Err(error);
+        }
+        checkpoint("end-5-locked");
+        remove_job(self.state, &mut event, &self.paths)?;
+        Ok(self.result)
+    }
+
+    fn preserve_quarantine_for_recovery(&mut self, status: Status) -> io::Result<()> {
+        // After publication or archival, recovery already has the quarantined
+        // completion. An encode failure can leave only the recorded run evidence.
+        if status != Status::Quarantined || self.record.completed.is_some() {
+            return Ok(());
+        }
+        let Some(evidence) = &self.record.run_evidence else {
+            return Ok(());
+        };
+        let mut result = result_from_pending(self.record.spec.clone())?;
+        result.binding = Some(evidence.binding.clone());
+        result.block.insert("run".into(), evidence.run.clone());
+        set_completion(
+            &mut self.record,
+            &mut result,
+            Status::Quarantined,
+            "Quarantined run failed to finish",
+        );
+        result.encode()?;
+        self.record.completed = Some(result);
+        self.state.json(self.paths.job.join("job.json"), &self.record)
+    }
+
+    fn commit_completion(
+        &mut self,
+        status: Status,
+        summary: &str,
+        scheduler: &mut Option<crate::state::StateLock>,
+    ) -> io::Result<()> {
+        self.state.require_job_lock_order()?;
         if !self.record.resources.is_empty() {
             return Err(io::Error::other("job has unreleased resources"));
         }
@@ -1233,16 +1502,49 @@ impl Job<'_> {
         self.state.json(self.paths.job.join("job.json"), &self.record)?;
         checkpoint("finishing");
         self.result.infra_events.append(&mut self.record.recovery_events);
+        checkpoint("end-1-wait");
+        let journal = self.paths.job.join("steps.jsonl");
+        *scheduler = Some(end_scheduler(self.state, || {
+            append(
+                &journal,
+                &Step {
+                    step: "end-1-scheduler".into(),
+                    op: StepOp::Retry,
+                    ts: utc_now(),
+                    process: None,
+                    marker: None,
+                    exit_code: None,
+                },
+            )
+        })?);
+        let cancelled = self.check_cancel("end-1")?;
+        checkpoint("end-1-checked");
         let (status, summary) = self.result.completion_status(status, summary)?;
+        let (status, summary) = if self
+            .result
+            .infra_events
+            .iter()
+            .any(|event| event.kind == "tree-removed")
+            && status != Status::Quarantined
+        {
+            (Status::Infra, "Resolved tree was removed")
+        } else if cancelled && matches!(status, Status::Pass | Status::Fail | Status::Invalid) {
+            (Status::Infra, "Job cancelled")
+        } else {
+            (status, summary)
+        };
         set_completion(&mut self.record, &mut self.result, status, summary);
         self.result.timings.total_ms = millis(self.started.elapsed());
         self.result.encode()?;
         self.record.completed = Some(self.result.clone());
-        self.state.json(self.paths.job.join("job.json"), &self.record)?;
+        if let Err(error) = self.state.json(self.paths.job.join("job.json"), &self.record) {
+            self.record.completed = None;
+            return Err(error);
+        }
+        checkpoint("end-1-written");
+        drop(scheduler.take());
         checkpoint("done");
-        let mut event = Event::path("job", &self.record.spec.job_id, &self.paths.job);
-        finish(self.state, &mut event, &self.paths, &self.result, false)?;
-        Ok(self.result)
+        Ok(())
     }
 }
 
@@ -1258,6 +1560,8 @@ pub struct LocalStep {
 #[derive(Debug)]
 pub enum StepOutcome {
     Exited(ExitStatus),
+    Cancelled,
+    TreeRemoved,
     Timeout,
     DiskLimit { bytes: u64, free_bytes: u64 },
 }
@@ -1310,6 +1614,7 @@ fn vanished(error: &io::Error) -> bool {
 }
 
 pub(crate) struct ProcStat {
+    flags: u64,
     pub(crate) pid: i32,
     comm: String,
     pub(crate) pgid: i32,
@@ -1334,8 +1639,10 @@ fn proc_stat_at(proc_root: &Path, pid: i32) -> io::Result<Option<ProcStat>> {
         let mut fields = fields.split_whitespace();
         let zombie = fields.next()? == "Z";
         let pgid = fields.nth(1)?.parse().ok()?;
-        let starttime = fields.nth(16)?.parse().ok()?;
+        let flags = fields.nth(3)?.parse().ok()?;
+        let starttime = fields.nth(12)?.parse().ok()?;
         Some(ProcStat {
+            flags,
             pid,
             comm: comm.into(),
             pgid,
@@ -1564,10 +1871,14 @@ fn stop_active_steps(
 ) -> io::Result<()> {
     let mut active = std::collections::BTreeMap::new();
     for step in steps {
-        if step.op == StepOp::End {
-            active.remove(&step.step);
-        } else {
-            active.insert(&step.step, step);
+        match step.op {
+            StepOp::End => {
+                active.remove(&step.step);
+            }
+            StepOp::Spawning | StepOp::Start => {
+                active.insert(&step.step, step);
+            }
+            StepOp::Retry | StepOp::Admission => {}
         }
     }
     for step in active.into_values() {
@@ -1718,7 +2029,18 @@ fn write_result(state: &State, paths: &JobPaths, document: &Document) -> io::Res
     record_published_run(state, paths, document)
 }
 
-fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Document, recovery: bool) -> io::Result<()> {
+fn finish_recovered(state: &State, event: &mut Event, paths: &JobPaths, document: &Document) -> io::Result<()> {
+    publish_finished(state, event, paths, document, true)?;
+    remove_job(state, event, paths)
+}
+
+fn publish_finished(
+    state: &State,
+    event: &mut Event,
+    paths: &JobPaths,
+    document: &Document,
+    recovery: bool,
+) -> io::Result<Document> {
     run_intent(state, paths, document)?;
     checkpoint("run-intent");
     fs::create_dir_all(&paths.log)?;
@@ -1753,7 +2075,24 @@ fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Documen
     clean_temps(state, &paths.run)?;
     write_result(state, paths, result)?;
     checkpoint("result");
-    remove_job(state, event, paths)
+    Ok(result.clone())
+}
+
+fn end_scheduler(state: &State, mut retry: impl FnMut() -> io::Result<()>) -> io::Result<crate::state::StateLock> {
+    state.require_job_lock_order()?;
+    let wait = LOCK_WAIT;
+    #[cfg(test)]
+    let wait = if std::env::var_os("ROUNDS_TEST_SHORT_END_WAIT").is_some() {
+        Duration::from_millis(100)
+    } else {
+        wait
+    };
+    loop {
+        match state.lock("scheduler", wait) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => retry()?,
+            acquired => return acquired,
+        }
+    }
 }
 
 fn completed_result(record: &JobRecord) -> io::Result<&Document> {
@@ -1846,11 +2185,23 @@ fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<
 #[inline]
 pub(crate) fn checkpoint(_stage: &str) {
     #[cfg(test)]
-    if std::env::var("ROUNDS_TEST_CHECKPOINT").as_deref() == Ok(_stage) {
-        let marker = std::env::var_os("ROUNDS_TEST_MARKER").unwrap();
-        fs::write(marker, _stage).unwrap();
-        loop {
-            std::thread::park();
+    {
+        let first = std::env::var("ROUNDS_TEST_CHECKPOINT").as_deref() == Ok(_stage);
+        let second = std::env::var("ROUNDS_TEST_SECOND_CHECKPOINT").as_deref() == Ok(_stage);
+        if first || second {
+            let marker = PathBuf::from(std::env::var_os("ROUNDS_TEST_MARKER").unwrap());
+            let (marker, resume) = if second {
+                (
+                    marker.with_extension("second"),
+                    Some(marker.with_extension("second-resume")),
+                )
+            } else {
+                (marker, std::env::var_os("ROUNDS_TEST_RESUME").map(PathBuf::from))
+            };
+            fs::write(marker, _stage).unwrap();
+            while !resume.as_deref().is_some_and(Path::exists) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }

@@ -78,42 +78,89 @@ pub(super) fn scan(prefix: &Path) -> io::Result<Vec<WineProcess>> {
     let own_pid = std::process::id() as i32;
     let mut key = b"WINEPREFIX=".to_vec();
     key.extend_from_slice(prefix.as_os_str().as_bytes());
-    let mut found = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
+    let pids = fs::read_dir("/proc")?
+        .filter_map(|entry| match entry {
+            Ok(entry) => entry
+                .file_name()
+                .to_string_lossy()
+                .parse::<i32>()
+                .ok()
+                .filter(|pid| *pid != own_pid)
+                .map(Ok),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    scan_environments(pids, &key, |pid| {
+        let Some(stat) = proc_stat(pid)? else {
+            return Ok(None);
         };
-        if pid == own_pid {
-            continue;
+        const PF_KTHREAD: u64 = 0x0020_0000;
+        if stat.zombie || stat.flags & PF_KTHREAD != 0 {
+            return Ok(None);
         }
-        let path = entry.path();
+        let path = PathBuf::from(format!("/proc/{pid}"));
         let environ = match fs::read(path.join("environ")) {
             Ok(environ) => environ,
-            Err(error) if exited(&error) => continue,
+            Err(error) if exited(&error) => return Ok(None),
             Err(error) if error.raw_os_error() == Some(libc::EACCES) => {
                 match fs::read_to_string(path.join("status")) {
-                    Ok(status) => {
-                        if uid(&status)? != own_uid {
-                            continue;
-                        }
-                    }
-                    Err(error) if exited(&error) => continue,
+                    Ok(status) if uid(&status)? != own_uid => return Ok(None),
+                    Ok(_) => {}
+                    Err(error) if exited(&error) => return Ok(None),
                     Err(error) => return Err(error),
                 }
                 return Err(io::Error::other(format!("{}: {error}", path.join("environ").display())));
             }
             Err(error) => return Err(io::Error::other(format!("{}: {error}", path.join("environ").display()))),
         };
-        if environ.split(|byte| *byte == 0).any(|entry| entry == key)
-            && let Some(stat) = proc_stat(pid)?
-            && !stat.zombie
-        {
-            found.push(WineProcess { pid, comm: stat.comm });
+        Ok(Some((stat.comm, environ)))
+    })
+}
+
+fn scan_environments(
+    mut pending: Vec<i32>,
+    key: &[u8],
+    mut read: impl FnMut(i32) -> io::Result<Option<(String, Vec<u8>)>>,
+) -> io::Result<Vec<WineProcess>> {
+    let mut found = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let mut unknown = Vec::new();
+        for pid in pending {
+            if let Some((comm, environ)) = read(pid)? {
+                if environ.is_empty() {
+                    unknown.push(pid);
+                } else if environ.split(|byte| *byte == 0).any(|entry| entry == key) {
+                    found.push(WineProcess { pid, comm });
+                }
+            }
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if unknown.is_empty() || remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(remaining));
+        pending = unknown;
     }
     found.sort_unstable_by_key(|process| process.pid);
     Ok(found)
+}
+
+#[test]
+fn empty_environments_are_retried_together() {
+    let start = Instant::now();
+    let key = b"WINEPREFIX=/private/test";
+    let found = scan_environments(vec![1, 2, 3], key, |pid| {
+        let env = if pid == 1 && start.elapsed() >= Duration::from_millis(300) {
+            key.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(("fixture".into(), env)))
+    })
+    .unwrap();
+    assert_eq!(found.iter().map(|process| process.pid).collect::<Vec<_>>(), [1]);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 fn poll(prefix: &Path, report: &mut WineStop) -> bool {

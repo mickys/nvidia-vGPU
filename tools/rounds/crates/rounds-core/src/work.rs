@@ -493,6 +493,37 @@ fn drop_conflict(state: &State, path: &Path, card: u32) -> Result<()> {
     Ok(())
 }
 
+/// Return the first missing tree while keeping both lookups in one mirror snapshot.
+pub(crate) fn missing_tree<'a>(
+    state: &State,
+    tree: &'a str,
+    base_tree: Option<&'a str>,
+) -> io::Result<Option<&'a str>> {
+    state.require_job_lock_order()?;
+    let _mirror = state.lock("mirror", GIT_WAIT)?;
+    let path = state.path(MIRROR)?;
+    for tree in std::iter::once(tree).chain(base_tree) {
+        if !tree_exists(&path, tree)? {
+            return Ok(Some(tree));
+        }
+    }
+    Ok(None)
+}
+
+fn tree_exists(path: &Path, tree: &str) -> io::Result<bool> {
+    if tree.len() != 40 || !tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(crate::state::invalid("invalid resolved tree"));
+    }
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    match git(path, ["cat-file", "-e", &format!("{tree}^{{tree}}")]) {
+        Ok(_) => Ok(true),
+        Err(error) if error.reason.starts_with("git failed:") => Ok(false),
+        Err(error) => Err(io::Error::other(error.reason)),
+    }
+}
+
 fn git_text<I, S>(cwd: &Path, args: I) -> Result<String>
 where
     I: IntoIterator<Item = S>,

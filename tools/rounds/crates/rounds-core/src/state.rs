@@ -6,8 +6,12 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static ORDERED_LOCKS: Mutex<Vec<(PathBuf, ThreadId)>> = Mutex::new(Vec::new());
 
 static TEMP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -155,11 +159,48 @@ impl State {
         Self::lock_file(file, &path, Duration::ZERO)
     }
 
+    /// Reject waits from a caller already holding a lock that could invert the order.
+    pub(crate) fn require_job_lock_order(&self) -> io::Result<()> {
+        let directory = self.tmp.join("state/locks");
+        let caller = thread::current().id();
+        if let Some((path, _)) = ORDERED_LOCKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(path, owner)| *owner == caller && path.parent() == Some(directory.as_path()))
+        {
+            return Err(io::Error::other(format!(
+                "job operation while holding {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn lock_file(file: File, path: &Path, wait: Duration) -> io::Result<StateLock> {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(StateLock(file)),
+                Ok(()) => {
+                    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                    let tracked = (matches!(
+                        name,
+                        "scheduler.lock"
+                            | "mirror.lock"
+                            | "toolchain.lock"
+                            | "src-main.lock"
+                            | "versions.lock"
+                            | "ledger.lock"
+                    ) || ["artifact-", "post-", "work-"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix)))
+                        && path.parent().is_some_and(|parent| parent.ends_with("state/locks"));
+                    let owner = tracked.then(|| (path.to_path_buf(), thread::current().id()));
+                    if let Some(owner) = &owner {
+                        ORDERED_LOCKS.lock().unwrap().push(owner.clone());
+                    }
+                    return Ok(StateLock(file, owner));
+                }
                 Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -344,6 +385,15 @@ pub fn append(path: &Path, value: &impl Serialize) -> io::Result<()> {
     File::open(parent(path)?)?.sync_all()
 }
 
+/// Deserialize a field that may be omitted, but must have its declared type when present.
+pub(crate) fn optional_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Op {
@@ -366,11 +416,19 @@ pub struct Event {
     pub path: Option<PathBuf>,
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub spec: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_field",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub detail: Option<crate::job::WineStopDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
@@ -387,6 +445,11 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl Event {
+    /// Older card-done entries cover no ledger entry.
+    pub fn card_done_boundary(&self) -> u64 {
+        self.boundary
+    }
+
     /// Under the cooperating-writers model, callers must keep validated directory components
     /// stable until the operation completes. A concurrent symlink swap between validation
     /// and use can escape this guard. PT-32 owns enforcement against untrusted writers.
@@ -413,11 +476,14 @@ impl Event {
 /// An exclusive state lock. Unlock the open description even if a concurrent
 /// fork inherited it before the child's close-on-exec ran.
 #[derive(Debug)]
-pub struct StateLock(File);
+pub struct StateLock(File, Option<(PathBuf, ThreadId)>);
 
 impl Drop for StateLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+        if let Some(owner) = &self.1 {
+            ORDERED_LOCKS.lock().unwrap().retain(|held| held != owner);
+        }
     }
 }
 

@@ -1,7 +1,9 @@
 use super::*;
 use crate::result::{Caller, Inputs, Role, Timings, Tool};
+use crate::state::utc_at;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::SystemTime;
 
 static FIXTURE_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -239,6 +241,8 @@ fn killed_jobs_recover_at_transaction_boundaries() {
         "mid-step",
         "step-ended",
         "finishing",
+        "end-1-wait",
+        "end-1-checked",
         "done",
         "run-intent",
         "steps-archived",
@@ -247,6 +251,8 @@ fn killed_jobs_recover_at_transaction_boundaries() {
         "scratch-removed",
         "result-published",
         "result",
+        "end-5-wait",
+        "end-5-locked",
         "removing",
         "job-removed",
     ] {
@@ -323,6 +329,8 @@ fn killed_jobs_recover_at_transaction_boundaries() {
                 | "scratch-removed"
                 | "result-published"
                 | "result"
+                | "end-5-wait"
+                | "end-5-locked"
                 | "removing"
                 | "job-removed"
         );
@@ -955,6 +963,9 @@ fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -
         "ROUNDS_TEST_RECOVERY_ROOT"
     };
     let mut command = Command::new(std::env::current_exe().unwrap());
+    if marker.ends_with("short-end-wait") {
+        command.env("ROUNDS_TEST_SHORT_END_WAIT", "1");
+    }
     if test == "job_child"
         && let Ok(entries) = fs::read_dir(fixture.0.join("tmp/toolchain"))
     {
@@ -969,6 +980,7 @@ fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -
             .env("ROUNDS_TEST_JOB_ID", &fixture.1)
             .env("ROUNDS_TEST_CHECKPOINT", stage)
             .env("ROUNDS_TEST_MARKER", marker)
+            .env("ROUNDS_TEST_RESUME", marker.with_extension("resume"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1069,6 +1081,31 @@ fn recovery_killed_at_each_finish_step() {
     }
 }
 
+#[test]
+fn journal_notes_do_not_make_an_intent_look_started() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    fs::create_dir_all(&paths.job).unwrap();
+    let journal = paths.job.join("steps.jsonl");
+    let event = Event::path("job", &fixture.1, &paths.job);
+    assert_eq!(event.op, Op::Intent);
+    let at = utc_now();
+    append(
+        &journal,
+        &serde_json::json!({"step":"end-1-scheduler","op":"retry","ts":at}),
+    )
+    .unwrap();
+    append(
+        &journal,
+        &serde_json::json!({
+            "step":"compile","op":"admission","ts":at,"admission":spec(&fixture.1).admission
+        }),
+    )
+    .unwrap();
+    assert!(matches!(classify_dead_job(&paths, &event), Ok(DeadJob::BeforeStart)));
+}
+
 /// X7 / v6 case 5: replay on both sides of removing the never-started job.
 #[test]
 fn before_start_recovery_killed_after_publish() {
@@ -1162,9 +1199,9 @@ fn finish_publishes_the_archived_completion() {
     let mut event = Event::path("job", id, &job.paths.job);
     let archived_file = job.paths.log.join("job.json");
     fs::remove_file(job.paths.job.join("job.json")).unwrap();
-    assert!(finish(&state, &mut event, &job.paths, &job.result, false).is_err());
+    assert!(publish_finished(&state, &mut event, &job.paths, &job.result, false).is_err());
     state.json(&archived_file, &job.record).unwrap();
-    assert!(finish(&state, &mut event, &job.paths, &job.result, false).is_err());
+    assert!(publish_finished(&state, &mut event, &job.paths, &job.result, false).is_err());
     assert!(!job.paths.run.join("result.json").exists());
     let mut archived = job.result.clone();
     set_completion(&mut job.record, &mut archived, Status::Pass, "archived completion");
@@ -1172,10 +1209,10 @@ fn finish_publishes_the_archived_completion() {
     state.json(&archived_file, &job.record).unwrap();
     let journal = job.paths.log.join("steps.jsonl");
     fs::remove_file(&journal).unwrap();
-    let error = finish(&state, &mut event, &job.paths, &job.result, false).unwrap_err();
+    let error = publish_finished(&state, &mut event, &job.paths, &job.result, false).unwrap_err();
     assert!(error.to_string().contains("missing live and archived steps.jsonl"));
     state.write(journal, b"").unwrap();
-    finish(&state, &mut event, &job.paths, &job.result, false).unwrap();
+    publish_finished(&state, &mut event, &job.paths, &job.result, false).unwrap();
     assert_eq!(
         fs::read(job.paths.run.join("result.json")).unwrap(),
         archived.encode().unwrap()
@@ -1216,6 +1253,12 @@ fn owner_and_recovery_append_removed_once() {
         .remove(&("job".into(), fixture.1.clone()))
         .unwrap();
     assert_eq!(snapshot.op, Op::Removing);
+    assert_eq!(
+        state.lock("scheduler", Duration::ZERO).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    owner.0.kill().unwrap();
+    owner.0.wait().unwrap();
     assert!(state.scheduler().unwrap().recovery_errors.is_empty());
     // Replay the remaining owner operation using its pre-recovery snapshot.
     remove_job(&state, &mut snapshot, &paths).unwrap();
@@ -1663,13 +1706,10 @@ fn retry_refuses_ineligible_entries_and_held_lock() {
     state.ledger().unwrap().record(&mut work, Op::Failed).unwrap();
     refuse(&caller, id, 2, "is not a job kept");
     let finished_id = "test-20261204T041000Z-12345678";
-    state
-        .scheduler()
-        .unwrap()
-        .create_admitted(spec(finished_id))
-        .unwrap()
-        .finish(Status::Pass, "passed")
-        .unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let finished = scheduler.create_admitted(spec(finished_id)).unwrap();
+    drop(scheduler);
+    finished.finish(Status::Pass, "passed").unwrap();
     refuse(&caller, finished_id, 2, "is not a job kept");
     let paths = kept_job(&state, id, "0".repeat(64), false);
     let mut worker = coordinator();
@@ -2197,6 +2237,7 @@ mod pt22 {
             ("lease", "queue-resource-recorded", None, false),
             ("lease", "queue-leased", None, false),
             ("lease", "queue-before-slot-release", None, true),
+            ("lease", "end-5-locked", None, true),
             ("start-local", "mkdir", None, true),
         ] {
             let fixture = Fixture::new();
@@ -2238,9 +2279,12 @@ mod pt22 {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let reached = marker.exists();
+            let release_unlocked =
+                reached && checkpoint == "queue-before-slot-release" && state.lock("scheduler", Duration::ZERO).is_ok();
             let _ = child.kill();
             child.wait().unwrap();
             assert!(reached, "{operation} did not reach {checkpoint}");
+            assert!(!release_unlocked, "slot release must hold scheduler");
             for _ in 0..2 {
                 let scheduler = state.scheduler().unwrap();
                 let unbound = operation == "lease" && checkpoint != "intent" && !finished;
@@ -2284,6 +2328,12 @@ mod pt22 {
                         assert_eq!(listing["waiting"][0]["wait"]["count"], 1, "{checkpoint}");
                     }
                 }
+                if operation == "lease" && checkpoint == "end-5-locked" {
+                    let slot = slot_state(&state, "c01");
+                    assert_eq!(slot["state"], "free");
+                    assert!(slot["lease_job"].is_null());
+                    assert!(!state.path(format!("jobs/{}", queued(0).job_id)).unwrap().exists());
+                }
                 if checkpoint.starts_with("queue-") && operation == "lease" {
                     let slot: Value = read_json(&state.path("state/slots/c01.json").unwrap())
                         .unwrap()
@@ -2293,7 +2343,6 @@ mod pt22 {
             }
         }
     }
-    use crate::state::StateLock;
 
     struct Recording {
         slots: Vec<&'static str>,
@@ -2325,11 +2374,10 @@ mod pt22 {
             .unwrap_or(Value::Null)
     }
 
-    /// Lock order (8.2): a worker holding slot-<slot> never waits for `scheduler`.
-    /// Another holder keeps `scheduler` while the four workers end; every slot
-    /// must reach `free` and every result must publish while it is held.
+    /// Under 8.2 and D5, workers may wait for scheduler while holding their slot locks.
+    /// Slots remain leased and results stay unpublished until the holder releases scheduler.
     #[test]
-    fn review_workers_finish_while_scheduler_is_held() {
+    fn review_workers_release_slots_after_scheduler_is_dropped() {
         let fixture = Fixture::new();
         let state = state(&fixture);
         let fake = Fake::default();
@@ -2340,43 +2388,142 @@ mod pt22 {
             }
         }
         let done = AtomicBool::new(false);
-        let verdict = Mutex::new(None);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while fake.start.lock().unwrap().len() < 4 && Instant::now() < deadline {
+                while fake.start.lock().unwrap().len() < 4 {
+                    assert!(Instant::now() < deadline, "workers did not start");
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let held: StateLock = state.lock("scheduler", Duration::from_secs(10)).unwrap();
+                let held = state.lock("scheduler", Duration::from_secs(10)).unwrap();
                 fake.release.store(true, Ordering::Release);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let all_free = loop {
-                    let free = ["c01", "c02", "c03", "c04"]
-                        .iter()
-                        .filter(|slot| slot_state(&state, slot)["state"] == "free")
-                        .count();
-                    if free == 4 {
-                        break true;
-                    }
-                    if Instant::now() >= deadline {
-                        break false;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                };
-                *verdict.lock().unwrap() = Some(all_free);
+                while fake.finish.lock().unwrap().len() < 4 {
+                    assert!(Instant::now() < deadline, "backends did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let states = ["c01", "c02", "c03", "c04"].map(|slot| slot_state(&state, slot)["state"].clone());
+                let results = (0..4)
+                    .map(|index| {
+                        state
+                            .path(format!("runs/{}/result.json", queued(index).job_id))
+                            .unwrap()
+                            .exists()
+                    })
+                    .collect::<Vec<_>>();
                 drop(held);
                 done.store(true, Ordering::Release);
+                assert_eq!(states, std::array::from_fn(|_| json!("leased")));
+                assert_eq!(results, vec![false; 4]);
             });
             schedule_with(&state, &fake, &Edi, || Ok(measurement(110)), &mut || {
                 Ok(!done.load(Ordering::Acquire))
             })
             .unwrap();
         });
-        assert_eq!(
-            *verdict.lock().unwrap(),
-            Some(true),
-            "a worker waited for scheduler while holding its slot lease"
+        for slot in ["c01", "c02", "c03", "c04"] {
+            assert_eq!(slot_state(&state, slot)["state"], "free");
+        }
+        for index in 0..4 {
+            assert!(
+                state
+                    .path(format!("runs/{}/result.json", queued(index).job_id))
+                    .unwrap()
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn run_finish_checkpoint_child() {
+        let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+            return;
+        };
+        let state = State::open(Path::new(&root)).unwrap();
+        let backend = Fake {
+            release: AtomicBool::new(true),
+            ..Fake::default()
+        };
+        let mut first = true;
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
+            Ok(std::mem::take(&mut first))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cancel_first_seen_at_end_step_one_leaves_slot_needing_reset() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let spec = queued(0);
+        let paths = JobPaths::new(&state, &spec.job_id).unwrap();
+        state.scheduler().unwrap().submit(spec, None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let mut child = checkpoint_child(&fixture, "pt22::run_finish_checkpoint_child", "end-1-wait", &marker);
+        wait_marker(&mut child, &marker, "end-1-wait");
+        assert_eq!(cancel_fixture(&state, &paths), 0);
+        fs::write(marker.with_extension("resume"), b"").unwrap();
+        assert!(child.0.wait().unwrap().success());
+        let result = read_json::<Document>(&paths.run.join("result.json")).unwrap().unwrap();
+        assert_eq!(result.status, Status::Infra);
+        let cancelled: Vec<_> = result
+            .infra_events
+            .iter()
+            .filter(|event| event.kind == "cancelled")
+            .collect();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].step, "end-1");
+        assert_eq!(slot_state(&state, "c01")["state"], "needs-reset");
+        assert!(slot_state(&state, "c01")["lease_job"].is_null());
+    }
+
+    #[test]
+    fn slot_unlock_follows_record_write_inside_end_step_five() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        state.scheduler().unwrap().submit(queued(0), None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let mut child = checkpoint_child(&fixture, "pt22::run_finish_checkpoint_child", "end-5-locked", &marker);
+        wait_marker(&mut child, &marker, "end-5-locked");
+        let slot = slot_state(&state, "c01");
+        assert_eq!(slot["state"], "free");
+        assert!(slot["lease_job"].is_null());
+        let paths = JobPaths::new(&state, &queued(0).job_id).unwrap();
+        assert!(paths.job.is_dir());
+        drop(state.lock("slot-c01", Duration::ZERO).unwrap());
+        assert!(
+            matches!(state.lock("scheduler", Duration::ZERO), Err(error) if error.kind() == io::ErrorKind::TimedOut)
         );
+        fs::write(marker.with_extension("resume"), b"").unwrap();
+        assert!(child.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn stale_cpu_samples_retry_three_times_before_refusal() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        state.scheduler().unwrap().submit(queued(0), None).unwrap();
+        let samples = std::cell::Cell::new(0);
+        crate::queue::schedule_with_sample(
+            &state,
+            &Fake::default(),
+            &Edi,
+            || {
+                samples.set(samples.get() + 1);
+                Ok(())
+            },
+            |()| Ok(None),
+            &mut || {
+                let pending = state.scheduler()?.listing(false)?;
+                let row = serde_json::to_value(pending)?;
+                if row["waiting"][0]["wait"]["last_reason"] == "cpu" {
+                    return Ok(false);
+                }
+                assert!(samples.get() < 3, "missing CPU refusal");
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(samples.get(), 3);
     }
 
     /// FIFO/priority at dispatch (4.10): with one slot, the priority-9 job that
@@ -2433,6 +2580,7 @@ mod pt22 {
             "finishing",
             "done",
             "result-published",
+            "end-5-locked",
             "removing",
             "job-removed",
         ] {
@@ -2456,6 +2604,7 @@ mod pt22 {
             let _ = child.kill();
             child.wait().unwrap();
             assert!(reached, "child did not reach {stage}");
+            let released = matches!(stage, "end-5-locked" | "removing" | "job-removed");
             let mut first = None;
             for pass in 0..2 {
                 let scheduler = state.scheduler().unwrap();
@@ -2479,7 +2628,11 @@ mod pt22 {
                     );
                 }
                 let slot = slot_state(&state, "c01");
-                assert_eq!(slot["state"], "needs-reset", "{stage} pass {pass}: {slot}");
+                assert_eq!(
+                    slot["state"],
+                    if released { "free" } else { "needs-reset" },
+                    "{stage} pass {pass}: {slot}"
+                );
                 assert!(slot["lease_job"].is_null(), "{stage}");
                 let snapshot = (listing.clone(), slot);
                 if let Some(first) = &first {
@@ -2499,7 +2652,11 @@ mod pt22 {
                 Ok(backend.order.lock().unwrap().is_empty())
             })
             .unwrap();
-            assert_eq!(backend.order.lock().unwrap()[0], (queued(1).job_id, true), "{stage}");
+            assert_eq!(
+                backend.order.lock().unwrap()[0],
+                (queued(1).job_id, !released),
+                "{stage}"
+            );
         }
     }
 
@@ -2527,8 +2684,9 @@ mod pt22 {
         let job = scheduler.create_admitted(spec(id)).unwrap();
         drop(scheduler);
         assert!(
-            crate::queue::recent(&state)
+            crate::admission::Recent::read(&state)
                 .unwrap()
+                .bounds()
                 .iter()
                 .any(|(recent, bounds)| recent == id && bounds.cpus == 4 && bounds.mem_gib == 8)
         );
@@ -2540,7 +2698,7 @@ mod pt22 {
         assert!(!job.cancellation_requested().unwrap());
         drop(scheduler);
         job.finish(Status::Pass, "fixture complete").unwrap();
-        assert!(crate::queue::recent(&state).unwrap().is_empty());
+        assert!(crate::admission::Recent::read(&state).unwrap().bounds().is_empty());
     }
 
     fn verified_run(state: &State, id: &str) -> Document {
@@ -2560,21 +2718,199 @@ mod pt22 {
         check_result_encoding_failure(Status::Quarantined, "quarantined");
     }
 
-    fn check_result_encoding_failure(status: Status, expected_slot_state: &str) {
-        struct InvalidResult(Status);
+    struct InvalidResult(Status);
 
-        impl SlotBackend for InvalidResult {
-            fn slots(&self) -> &[&str] {
-                &["c01"]
-            }
-
-            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
-                bind_fixture(job, slot)?;
-                job.result_mut().block.get_mut("run").unwrap()["tests"] = Value::Null;
-                Ok((self.0, "invalid result".into()))
-            }
+    impl SlotBackend for InvalidResult {
+        fn slots(&self) -> &[&str] {
+            &["c01"]
         }
 
+        fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+            bind_fixture(job, slot)?;
+            job.result_mut().block.get_mut("run").unwrap()["tests"] = Value::Null;
+            Ok((self.0, "invalid result".into()))
+        }
+    }
+
+    #[test]
+    fn result_encoding_failure_checkpoint_child() {
+        let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+            return;
+        };
+        let state = State::open(Path::new(&root)).unwrap();
+        let mut first = true;
+        let error = schedule_with(
+            &state,
+            &InvalidResult(Status::Pass),
+            &Edi,
+            || Ok(measurement(110)),
+            &mut || Ok(std::mem::take(&mut first)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("expected a sequence"), "{error}");
+    }
+
+    #[test]
+    fn encoding_error_retires_slot_under_scheduler() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let pending = queued(0);
+        let paths = JobPaths::new(&state, &pending.job_id).unwrap();
+        state.scheduler().unwrap().submit(pending, None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let mut child = checkpoint_child(
+            &fixture,
+            "pt22::result_encoding_failure_checkpoint_child",
+            "queue-error-slot-unlocked",
+            &marker,
+        );
+        wait_marker(&mut child, &marker, "queue-error-slot-unlocked");
+        assert!(
+            matches!(state.lock("scheduler", Duration::ZERO), Err(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        assert!(paths.job.is_dir());
+        assert!(!paths.run.join("result.json").exists());
+        let slot = slot_state(&state, "c01");
+        assert_eq!(slot["state"], "needs-reset");
+        assert!(slot["lease_job"].is_null());
+        drop(state.lock("slot-c01", Duration::ZERO).unwrap());
+        fs::write(marker.with_extension("resume"), b"").unwrap();
+        assert!(child.0.wait().unwrap().success());
+    }
+
+    #[test]
+    fn quarantined_slot_write_failure_child() {
+        let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+            return;
+        };
+        let state = State::open(Path::new(&root)).unwrap();
+        let mut first = true;
+        let error = schedule_with(
+            &state,
+            &InvalidResult(Status::Quarantined),
+            &Edi,
+            || Ok(measurement(110)),
+            &mut || Ok(std::mem::take(&mut first)),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    fn quarantined_slot_write_failure_preserves_quarantine_for_recovery() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let pending = queued(0);
+        let paths = JobPaths::new(&state, &pending.job_id).unwrap();
+        state.scheduler().unwrap().submit(pending, None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let stage = "queue-error-before-slot-write";
+        let mut child = checkpoint_child(&fixture, "pt22::quarantined_slot_write_failure_child", stage, &marker);
+        wait_marker(&mut child, &marker, stage);
+        let slots = state.path("state/slots").unwrap();
+        let retained = state.path("state/fixture-slots").unwrap();
+        fs::rename(&slots, &retained).unwrap();
+        fs::write(&slots, b"not a directory").unwrap();
+        fs::write(marker.with_extension("resume"), b"").unwrap();
+        assert!(child.0.wait().unwrap().success());
+        fs::remove_file(&slots).unwrap();
+        fs::rename(&retained, &slots).unwrap();
+        assert_eq!(slot_state(&state, "c01")["state"], "leased");
+        assert!(!paths.run.join("result.json").exists());
+        drop(state.lock("slot-c01", Duration::ZERO).unwrap());
+        let scheduler = state.scheduler().unwrap();
+        assert!(scheduler.recovery_errors.is_empty(), "{:?}", scheduler.recovery_errors);
+        assert_eq!(verified_run(&state, &queued(0).job_id).status, Status::Quarantined);
+        let slot = slot_state(&state, "c01");
+        assert_eq!(slot["state"], "quarantined");
+        assert!(slot["lease_job"].is_null());
+    }
+
+    const PUBLICATION_EVIDENCE: &str = "evidence/fixture.txt";
+
+    struct PublicationEvidence;
+
+    impl SlotBackend for PublicationEvidence {
+        fn slots(&self) -> &[&str] {
+            &["c01"]
+        }
+
+        fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+            bind_fixture(job, slot)?;
+            let bytes = b"publication evidence";
+            job.state.write(job.paths.run.join(PUBLICATION_EVIDENCE), bytes)?;
+            job.result_mut().evidence.push(crate::result::Evidence {
+                path: PUBLICATION_EVIDENCE.into(),
+                sha256: crate::sha256(&bytes[..])?,
+                bytes: bytes.len() as u64,
+                kind: "log".into(),
+            });
+            Ok((Status::Pass, "fixture complete".into()))
+        }
+    }
+
+    #[test]
+    fn result_publish_failure_checkpoint_child() {
+        let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+            return;
+        };
+        let state = State::open(Path::new(&root)).unwrap();
+        let mut first = true;
+        let error = schedule_with(&state, &PublicationEvidence, &Edi, || Ok(measurement(110)), &mut || {
+            Ok(std::mem::take(&mut first))
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("result evidence failed verification"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn publication_error_holds_scheduler_before_retiring_slot() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let pending = queued(0);
+        let paths = JobPaths::new(&state, &pending.job_id).unwrap();
+        state.scheduler().unwrap().submit(pending, None).unwrap();
+        let marker = fixture.0.join("checkpoint");
+        let before_write = "queue-error-before-slot-write";
+        let mut child = ChildCleanup(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "job::tests::pt22::result_publish_failure_checkpoint_child"])
+                .env("ROUNDS_TEST_RECOVERY_ROOT", &fixture.0)
+                .env("ROUNDS_TEST_CHECKPOINT", "scratch-removed")
+                .env("ROUNDS_TEST_SECOND_CHECKPOINT", before_write)
+                .env("ROUNDS_TEST_MARKER", &marker)
+                .env("ROUNDS_TEST_RESUME", marker.with_extension("resume"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_marker(&mut child, &marker, "scratch-removed");
+        fs::remove_file(paths.run.join(PUBLICATION_EVIDENCE)).unwrap();
+        fs::write(marker.with_extension("resume"), b"").unwrap();
+        wait_marker(&mut child, &marker.with_extension("second"), before_write);
+        assert!(
+            matches!(state.lock("scheduler", Duration::ZERO), Err(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        let leased = slot_state(&state, "c01");
+        assert_eq!(leased["state"], "leased");
+        assert_eq!(leased["lease_job"], queued(0).job_id);
+        assert!(
+            matches!(state.lock("slot-c01", Duration::ZERO), Err(error) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        fs::write(marker.with_extension("second-resume"), b"").unwrap();
+        assert!(child.0.wait().unwrap().success());
+        let retired = slot_state(&state, "c01");
+        assert_eq!(retired["state"], "needs-reset");
+        assert!(retired["lease_job"].is_null());
+        drop(state.lock("slot-c01", Duration::ZERO).unwrap());
+        assert!(!paths.run.join("result.json").exists());
+        assert!(paths.job.is_dir());
+    }
+
+    fn check_result_encoding_failure(status: Status, expected_slot_state: &str) {
         let fixture = Fixture::new();
         let state = state(&fixture);
         let id = queued(0).job_id;
@@ -3177,5 +3513,463 @@ fn killed_base_refusal_job_recovers_at_durable_boundaries() {
                 "{stage}"
             );
         }
+    }
+}
+
+// Stand-in for the PT-22 running-cancel transaction, sharing its lock and commit order.
+fn cancel_fixture(state: &State, paths: &JobPaths) -> u8 {
+    let _lock = state.lock("scheduler", LOCK_WAIT).unwrap();
+    cancel_fixture_locked(state, paths)
+}
+
+fn cancel_fixture_locked(state: &State, paths: &JobPaths) -> u8 {
+    if !job_lock_held(state, &paths.job).unwrap()
+        || !read_json::<JobRecord>(&paths.job.join("job.json"))
+            .unwrap()
+            .is_some_and(|record| !record.state.starts_with("done:"))
+    {
+        return 2;
+    }
+    append(&state.path("cancel-audit.jsonl").unwrap(), &"cancelled").unwrap();
+    state.write(paths.job.join("cancel"), b"").unwrap();
+    0
+}
+
+#[test]
+fn cancel_is_serialized_with_the_end_decision() {
+    for stage in ["end-1-wait", "end-1-checked", "end-1-written", "done"] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let paths = JobPaths::new(&state, &fixture.1).unwrap();
+        let marker = state
+            .path(if stage == "end-1-wait" {
+                "short-end-wait"
+            } else {
+                "checkpoint"
+            })
+            .unwrap();
+        let mut owner = checkpoint_child(&fixture, "job_child", stage, &marker);
+        wait_marker(&mut owner, &marker, stage);
+        let code = if stage == "end-1-wait" {
+            let scheduler = state.lock("scheduler", LOCK_WAIT).unwrap();
+            fs::write(marker.with_extension("resume"), b"").unwrap();
+            wait_for_scheduler_retry(&paths);
+            let code = cancel_fixture_locked(&state, &paths);
+            drop(scheduler);
+            code
+        } else if matches!(stage, "end-1-checked" | "end-1-written") {
+            let record = read_json::<JobRecord>(&paths.job.join("job.json")).unwrap().unwrap();
+            assert_eq!(
+                record.state,
+                if stage == "end-1-written" {
+                    "done:pass"
+                } else {
+                    "finishing"
+                }
+            );
+            let competing = state.lock("scheduler", Duration::ZERO);
+            std::thread::scope(|scope| {
+                let cancel_state = State::open(&fixture.0).unwrap();
+                let cancel_paths = JobPaths::new(&cancel_state, &fixture.1).unwrap();
+                let cancel = scope.spawn(move || cancel_fixture(&cancel_state, &cancel_paths));
+                // Always release the child, including when checking a lock mutant.
+                let lock_held = matches!(&competing, Err(error) if error.kind() == io::ErrorKind::TimedOut);
+                drop(competing);
+                fs::write(marker.with_extension("resume"), b"").unwrap();
+                let code = cancel.join().unwrap();
+                assert!(lock_held, "scheduler was free inside end step 1");
+                code
+            })
+        } else {
+            let code = cancel_fixture(&state, &paths);
+            fs::write(marker.with_extension("resume"), b"").unwrap();
+            code
+        };
+        assert!(owner.0.wait().unwrap().success(), "{stage}");
+        let result = read_json::<Document>(&paths.run.join("result.json")).unwrap().unwrap();
+        let was_cancelled = stage == "end-1-wait";
+        assert_eq!(code, if was_cancelled { 0 } else { 2 }, "{stage}");
+        assert_eq!(
+            result.status,
+            if was_cancelled { Status::Infra } else { Status::Pass },
+            "{stage}"
+        );
+        assert_eq!(
+            result
+                .infra_events
+                .iter()
+                .filter(|event| event.kind == "cancelled")
+                .count(),
+            usize::from(was_cancelled)
+        );
+        assert_eq!(state.path("cancel-audit.jsonl").unwrap().exists(), was_cancelled);
+    }
+}
+
+#[test]
+fn scheduler_held_for_forty_seconds_does_not_change_job_result() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    let marker = state.path("checkpoint").unwrap();
+    let mut owner = checkpoint_child(&fixture, "job_child", "end-1-wait", &marker);
+    wait_marker(&mut owner, &marker, "end-1-wait");
+    let scheduler = state.lock("scheduler", LOCK_WAIT).unwrap();
+    fs::write(marker.with_extension("resume"), b"").unwrap();
+    std::thread::sleep(Duration::from_secs(40));
+    drop(scheduler);
+    assert!(owner.0.wait().unwrap().success(), "job abandoned end step 1");
+    let result = read_json::<Document>(&paths.run.join("result.json")).unwrap().unwrap();
+    assert_eq!(result.status, Status::Pass);
+    assert_eq!(
+        steps_for(&paths)
+            .unwrap()
+            .iter()
+            .filter(|step| step.op == StepOp::Retry)
+            .count(),
+        1
+    );
+}
+
+fn wait_for_scheduler_retry(paths: &JobPaths) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !steps_for(paths).unwrap().iter().any(|step| step.op == StepOp::Retry) {
+        assert!(Instant::now() < deadline, "no scheduler retry");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn killed_after_scheduler_retry_recovers_last_work_step() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    let marker = state.path("short-end-wait").unwrap();
+    let mut owner = checkpoint_child(&fixture, "job_child", "end-1-wait", &marker);
+    wait_marker(&mut owner, &marker, "end-1-wait");
+    let scheduler = state.lock("scheduler", LOCK_WAIT).unwrap();
+    fs::write(marker.with_extension("resume"), b"").unwrap();
+    wait_for_scheduler_retry(&paths);
+    owner.0.kill().unwrap();
+    owner.0.wait().unwrap();
+    drop(scheduler);
+    wait_for_job_unlock(&state, &paths.job);
+    drop(state.scheduler().unwrap());
+    let result = read_json::<Document>(&paths.run.join("result.json")).unwrap().unwrap();
+    assert_eq!(result.status, Status::Infra);
+    let recovered = result
+        .infra_events
+        .iter()
+        .find(|event| event.kind == "tool-recovered")
+        .unwrap();
+    assert_eq!(recovered.step, "test");
+}
+
+#[test]
+fn finish_refuses_a_scheduler_lock_held_by_the_caller() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    let error = job.finish(Status::Pass, "passed").unwrap_err();
+    assert!(error.to_string().contains("job operation while holding"));
+    assert!(error.to_string().ends_with("scheduler.lock"));
+}
+
+#[test]
+fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
+    use crate::admission::{Decision, Recent, check_with};
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let _job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    drop(scheduler);
+    let planned = Bounds { cpus: 1, mem_gib: 0 };
+    let sample = || {
+        Ok(CpuSample {
+            percent: 60.0,
+            cpus: 10,
+            ended: Instant::now(),
+        })
+    };
+    assert!(matches!(
+        check_with(&state, &fixture.1, "compile", planned, sample).unwrap(),
+        Decision::Wait("cpu")
+    ));
+
+    let path = "state/recent-admissions.json";
+    let scheduler = state.scheduler().unwrap();
+    let mut file: serde_json::Value = read_json(&state.path(path).unwrap()).unwrap().unwrap();
+    file["entries"][0]["at_utc"] = serde_json::json!(utc_at(SystemTime::now() - Duration::from_secs(61)));
+    state.json(path, &file).unwrap();
+    assert!(Recent::read(&state).unwrap().bounds().is_empty());
+    drop(scheduler);
+
+    let mut samples = 0;
+    let stale = || {
+        samples += 1;
+        Ok(CpuSample {
+            percent: 0.0,
+            cpus: 10,
+            ended: Instant::now() - Duration::from_secs(6),
+        })
+    };
+    assert!(matches!(
+        check_with(&state, &fixture.1, "compile", planned, stale).unwrap(),
+        Decision::Wait("cpu")
+    ));
+    assert_eq!(samples, 3);
+
+    let Decision::Admitted(admission) = check_with(&state, &fixture.1, "compile", planned, sample).unwrap() else {
+        panic!("expired admission still affected the decision");
+    };
+    assert!(admission.recent_admitted.is_empty());
+    let file: serde_json::Value = read_json(&state.path(path).unwrap()).unwrap().unwrap();
+    let entries = file["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["job_id"], fixture.1);
+    assert_eq!(entries[0]["step"], "compile");
+}
+
+#[test]
+fn optional_runtime_fields_read_legacy_documents() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    let mut record = serde_json::to_value(&job.record).unwrap();
+    let object = record.as_object_mut().unwrap();
+    object.remove("artifact_keys");
+    object.insert("future".into(), serde_json::json!({"field": true}));
+    let decoded: JobRecord = serde_json::from_value(record.clone()).unwrap();
+    assert!(decoded.artifact_keys.is_none());
+    assert!(decoded.admitted_slot_states.is_none());
+    assert!(decoded.completed.is_none());
+    let mut invalid_record = record.clone();
+    invalid_record["admitted_slot_states"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<JobRecord>(invalid_record).is_err());
+    let mut invalid_record = record.clone();
+    invalid_record["spec"]["schema"] = "rounds.result/2".into();
+    assert!(serde_json::from_value::<JobRecord>(invalid_record).is_err());
+    let mut invalid_record = record;
+    invalid_record["state"] = 0.into();
+    assert!(serde_json::from_value::<JobRecord>(invalid_record).is_err());
+    let mut line = serde_json::to_value(Event::path("card", "457", &job.paths.job)).unwrap();
+    line["op"] = serde_json::json!("card-done");
+    let decoded: Event = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(decoded.card_done_boundary(), 0);
+    assert!(decoded.detail.is_none());
+    line["detail"] = serde_json::json!({"reason":"wine-stop","cause":"server-alive","digest":"digest","processes":[],"message":"still running"});
+    let decoded: Event = serde_json::from_value(line).unwrap();
+    assert_eq!(decoded.detail.unwrap().retries, 0);
+}
+
+#[test]
+fn cancel_at_step_boundary_keeps_quarantine_and_emits_one_event() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let mut job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    drop(scheduler);
+    assert_eq!(cancel_fixture(&state, &job.paths), 0);
+    let step = LocalStep {
+        name: "must-not-run".into(),
+        program: "/missing".into(),
+        args: vec![],
+        env: vec![],
+        timeout: Duration::from_secs(1),
+        failure: Status::Infra,
+    };
+    assert!(matches!(
+        job.run_step(&step, Path::new("/missing")),
+        Ok(StepOutcome::Cancelled)
+    ));
+    assert!(matches!(
+        job.check_admission("build", Bounds { cpus: 4, mem_gib: 8 }),
+        Ok(crate::admission::Decision::Cancelled)
+    ));
+    let result = job.finish(Status::Quarantined, "quarantined").unwrap();
+    assert_eq!(result.status, Status::Quarantined);
+    assert_eq!(
+        result
+            .infra_events
+            .iter()
+            .filter(|event| event.kind == "cancelled")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn shared_recent_admissions_influence_the_next_cli_job() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let live = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    let mut recent = crate::admission::Recent::read(&state).unwrap();
+    let planned = Bounds { cpus: 0, mem_gib: 0 };
+    recent
+        .record(&state, "test-20261204T000000Z-00000001", "admission", planned)
+        .unwrap();
+    drop(scheduler);
+    let id = "test-20261204T000000Z-00000002";
+    let sample = CpuSample {
+        percent: 0.0,
+        cpus: 22,
+        ended: Instant::now(),
+    };
+    let scheduler = state.scheduler().unwrap();
+    let cli = scheduler
+        .create(spec(id), planned, &sample, 0, vec!["artifact".into()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(cli.result.admission.recent_admitted, std::slice::from_ref(&fixture.1));
+    assert_eq!(cli.record.artifact_keys.as_deref().unwrap(), ["artifact"]);
+    assert_eq!(crate::admission::Recent::read(&state).unwrap().bounds().len(), 2);
+    drop(scheduler);
+    drop(live);
+    drop(cli);
+}
+
+#[test]
+fn missing_tree_prevents_the_first_work_step() {
+    missing_tree_case(false, Status::Pass, Status::Infra);
+}
+
+#[test]
+fn missing_compare_base_prevents_the_first_work_step() {
+    missing_tree_case(true, Status::Pass, Status::Infra);
+}
+
+#[test]
+fn missing_tree_preserves_quarantine() {
+    missing_tree_case(false, Status::Quarantined, Status::Quarantined);
+}
+
+fn missing_tree_case(compare: bool, status: Status, expected: Status) {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let id = "build-20261204T000000Z-00000003";
+    let mut document = spec(id);
+    document.kind = "build".into();
+    let build = Document::decode(include_bytes!("../../../../tests/fixtures/results/build.json")).unwrap();
+    document.block = build.block;
+    document.inputs.tree = "a".repeat(40);
+    let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
+    fs::create_dir_all(&mirror).unwrap();
+    assert!(
+        Command::new("/usr/bin/git")
+            .current_dir(&mirror)
+            .args(["init", "--bare", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    if compare {
+        let output = Command::new("/usr/bin/git")
+            .current_dir(&mirror)
+            .args(["mktree"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        document.inputs.tree = String::from_utf8(output.stdout).unwrap().trim().into();
+    }
+    let missing = if compare { "b".repeat(40) } else { "a".repeat(40) };
+    document.inputs.base_tree = Some("b".repeat(40));
+    let mut job = scheduler.create_with_artifacts(document, Vec::new()).unwrap();
+    drop(scheduler);
+    for name in ["mirror", "artifact-fixture"] {
+        let lock = state.lock(name, LOCK_WAIT).unwrap();
+        let error = job.check_tree().unwrap_err();
+        assert!(error.to_string().contains("job operation while holding"));
+        assert!(steps_for(&job.paths).unwrap().is_empty());
+        drop(lock);
+    }
+    let step = LocalStep {
+        name: "compile".into(),
+        program: "/missing".into(),
+        args: vec![],
+        env: vec![],
+        timeout: Duration::from_secs(1),
+        failure: Status::Infra,
+    };
+    assert!(matches!(
+        job.run_step(&step, Path::new("/missing")),
+        Ok(StepOutcome::TreeRemoved)
+    ));
+    let result = job.finish(status, "finished").unwrap();
+    assert_eq!(result.status, expected);
+    assert_eq!(result.timings.steps[0].name, "tree-check");
+    assert_eq!(result.infra_events[0].detail, serde_json::json!({"tree": missing}));
+}
+
+#[test]
+fn recovery_clears_the_renamed_toolchain_under_its_lock() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let digest = "a".repeat(64);
+    let original = state.path(format!("toolchain/{digest}")).unwrap();
+    let renamed = state.path(format!("toolchain/.removing-{digest}")).unwrap();
+    fs::create_dir_all(&renamed).unwrap();
+    state
+        .ledger()
+        .unwrap()
+        .record(&mut Event::path("toolchain", &digest, &original), Op::Removing)
+        .unwrap();
+    let lock = state.try_toolchain_lock().unwrap().unwrap();
+    drop(state.scheduler().unwrap());
+    assert!(renamed.exists());
+    drop(lock);
+    drop(state.scheduler().unwrap());
+    assert!(!renamed.exists());
+    assert_eq!(state.ledger().unwrap().events().last().unwrap().op, Op::Removed);
+}
+
+#[test]
+fn corrupt_recent_admissions_are_reported_and_do_not_block_creation() {
+    for data in [b"{".as_slice(), br#"{"schema":"rounds.recent/99","entries":[]}"#] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let path = crate::admission::RECENT_PATH;
+        state.write(path, data).unwrap();
+        assert!(
+            status(&state)
+                .unwrap()
+                .attention
+                .iter()
+                .any(|entry| { entry.id == "recent-admissions" && entry.reason == "internal" })
+        );
+        let scheduler = state.scheduler().unwrap();
+        assert!(crate::admission::Recent::read(&state).unwrap().bounds().is_empty());
+        let job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+        let record: serde_json::Value = read_json(&job.paths.job.join("job.json")).unwrap().unwrap();
+        assert!(record.get("artifact_keys").is_none());
+        assert_eq!(crate::admission::Recent::read(&state).unwrap().bounds().len(), 1);
+        assert!(status(&state).unwrap().attention.is_empty());
+    }
+}
+
+#[test]
+fn heavy_step_admission_refuses_incompatible_lock_before_sampling() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    for lock in [
+        "mirror",
+        "artifact-fixture",
+        "scheduler",
+        "versions",
+        "ledger",
+        "post-test",
+        "work-test",
+    ] {
+        let _held = state.lock(lock, LOCK_WAIT).unwrap();
+        let error = crate::admission::check_with(&state, &fixture.1, "build", Bounds { cpus: 1, mem_gib: 1 }, || {
+            panic!("sampled while holding {lock}");
+        })
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("job operation while holding"));
     }
 }
