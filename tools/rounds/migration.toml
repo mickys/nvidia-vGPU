@@ -270,7 +270,7 @@ lines = 74
 purpose = "Replay valid and invalid Fn51/Fn80 receipt pairs, including stale boots and poison."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of framebuffer_profile_pair. Pending PT-35 framebuffer_profile_pair collector."
+dest_detail = "Rust tests of framebuffer_profile_pair. Awaiting collector merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -315,7 +315,7 @@ lines = 47
 purpose = "Check parsing of per-process logon DDI logs and adapter observations."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of logon_ddi_trace. Pending PT-35 logon_ddi_trace collector."
+dest_detail = "Rust tests of logon_ddi_trace. Awaiting collector merge."
 owner_card = "PT-39"
 status = "open"
 
@@ -384,7 +384,7 @@ lines = 211
 purpose = "Exercise archive-derived control and DISPLAY2 comparisons on retained Tutorial07 frames."
 callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of tutorial07_paired_frames. Pending PT-35 paired-frames collector and PT-21 evidence binding."
+dest_detail = "Rust tests of tutorial07_paired_frames. Awaiting collector merge and PT-21 evidence binding."
 owner_card = "PT-39"
 status = "open"
 
@@ -406,7 +406,7 @@ lines = 94
 purpose = "Exercise valid WoW64 receipts and reject wrong adapters, fallback and missing native draws."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of wow64_native_run_identity. Pending PT-35 WoW64 collector, PT-24 WoW64 inventory/manifest and PT-21 evidence binding."
+dest_detail = "Rust tests of wow64_native_run_identity. Awaiting collector merge, PT-24 WoW64 inventory/manifest and PT-21 evidence binding."
 owner_card = "PT-39"
 status = "open"
 

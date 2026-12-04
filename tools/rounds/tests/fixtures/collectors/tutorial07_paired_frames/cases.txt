@@ -1,0 +1,40 @@
+intact-replicates: ACCEPT
+stale-stretched: REJECT
+stale-same-origin: REJECT
+wrong-phase-source: REJECT
+blank-client: REJECT
+blank-initial-pair: REJECT
+missing-client: REJECT
+truncated-client: REJECT
+contradictory-desktop-save: REJECT
+missing-stage-write: REJECT
+occluded-between-hit-points: REJECT
+failed-post-ownership: REJECT
+wrong-post-owner: REJECT
+shifted-origin: REJECT
+wrong-phase-begin-hwnd: REJECT
+wrong-staging-phase: REJECT
+unbracketed-capture: REJECT
+one-code-single-capture: ACCEPT
+one-code-replicate-difference: REJECT
+display2 fixture mapped: exit 0
+display2 fixture wrong-output: exit 1
+display2 fixture wrong-adapter: exit 1
+display2 fixture wrong-monitor: exit 1
+display2 fixture bounds: exit 1
+display2 fixture ownership: exit 1
+display2 fixture visible retained BMPs with synthetic mapping: exit 0
+display2 fixture visible origin outside output: exit 1
+display2 fixture visible origin changed within output: exit 1
+display2 fixture visible ownership: exit 1
+display2 fixture visible extra capture: exit 2
+display2 fixture conflicting modes: exit 2
+display2 fixture stale-reported: exit 0
+display2 fixture visible stale: exit 1
+display2 fixture black-reported: exit 0
+display2 fixture visible black: exit 1
+display2 fixture static-source-reported: exit 0
+display2 fixture visible static: exit 1
+display2 fixture ambiguous-reported: exit 0
+display2 fixture visible ambiguous: exit 1
+display2 fixture occluded-status: exit 1

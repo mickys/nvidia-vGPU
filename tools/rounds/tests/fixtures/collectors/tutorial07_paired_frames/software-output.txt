@@ -1,0 +1,13 @@
+phase=0 HWND=ab buffer_identity=cd HMONITOR=1 client_origin=33,59 client=734x501 ownership=9/9 before and after BitBlt
+phase=1 HWND=ab buffer_identity=cd HMONITOR=1 client_origin=33,59 client=634x451 ownership=9/9 before and after BitBlt
+before-source.bmp: 734x501 RGB SHA256=473937423a227edc897102adc151149c9c301d5f664ff6e76ffe4ed50e1fb16e
+before-client.bmp: 734x501 RGB SHA256=473937423a227edc897102adc151149c9c301d5f664ff6e76ffe4ed50e1fb16e
+after-source.bmp: 734x501 RGB SHA256=a15731ae857c2da01c1b7fd458fae34128fa4de765da1388645fdaf4f8bd09aa
+after-client.bmp: 634x451 RGB SHA256=c4778c8db8340d6fb0577c778924b98430263b14c8399d21579a0df6f35a6338
+initial client vs initial source: changed_pixels=0/367734 channels_gt1=0/1103202 MAE=0.000000 max=0
+source pose change: changed_pixels=367734/367734 channels_gt1=1103202/1103202 MAE=79.806585 max=233
+resized client vs fresh stretch: changed_pixels=0/285934 channels_gt1=0/857802 MAE=0.000000 max=0
+resized client vs fresh crop: changed_pixels=284682/285934 channels_gt1=797360/857802 MAE=89.472304 max=241
+resized client vs stale stretch: changed_pixels=285934/285934 channels_gt1=857710/857802 MAE=78.960850 max=233
+resized client vs stale unchanged: changed_pixels=285934/285934 channels_gt1=857480/857802 MAE=89.250019 max=248
+fresh vs stale stretched predictions: changed_pixels=285934/285934 channels_gt1=857710/857802 MAE=78.960850 max=233

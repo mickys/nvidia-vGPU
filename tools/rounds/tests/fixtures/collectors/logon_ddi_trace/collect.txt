@@ -1,0 +1,4 @@
+fault LogonUI.exe Windows.UI.Xaml.dll c000027b 000000000090e1a3 0x4a0 12
+adapter_code 0
+driver 2026.11.29.5950
+log a-b.exe-1.log

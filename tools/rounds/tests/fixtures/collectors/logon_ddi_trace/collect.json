@@ -1,0 +1,1 @@
+{"adapter_code": "0", "driver": "2026.11.29.5950", "faults": [{"app": "LogonUI.exe", "at_s": 12, "code": "c000027b", "module": "Windows.UI.Xaml.dll", "offset": "000000000090e1a3", "pid": 1184}], "logs": ["a-b.exe-1.log"]}
