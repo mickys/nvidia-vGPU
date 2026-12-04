@@ -1140,7 +1140,7 @@ pub(crate) fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
     pub(crate) fn admitted_slot_state(&self, slot: &str) -> AdmittedSlotState {
         self.record
             .admitted_slot_states
@@ -1169,6 +1169,10 @@ impl Job<'_> {
 
     pub fn cancellation_requested(&self) -> io::Result<bool> {
         self.state.path(self.paths.job.join("cancel"))?.try_exists()
+    }
+
+    pub(crate) fn state(&self) -> &'a State {
+        self.state
     }
 
     pub fn scratch(&self) -> &Path {

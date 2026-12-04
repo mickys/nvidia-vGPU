@@ -102,6 +102,30 @@ switches = {}
         .unwrap();
     }
 
+    fn declare_change(&self, declaration: &str) {
+        let source = self.root.join("src");
+        let path = source.join("changes/454");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("change.toml"), declaration).unwrap();
+        git(&source, &["add", "changes/454/change.toml"]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.email=gate@example.invalid",
+                "-c",
+                "user.name=Gate Fixture",
+                "commit",
+                "-m",
+                "change fixture",
+            ],
+        );
+        git(
+            &self.root.join("tmp/mirror/vgpu-drivers.git"),
+            &["fetch", source.to_str().unwrap(), "main:main"],
+        );
+    }
+
     fn gate(&self, args: &[&str]) -> Output {
         Command::new(self.installed.join("rounds"))
             .args(["--json", "gate", "main"])
@@ -346,40 +370,85 @@ fn unknown_suite_is_refused_without_allocating_a_job() {
     assert!(!fixture.root.join("tmp/runs").exists());
 }
 
+const EMPTY_CHANGE: &str = "schema = 1\ncard = 454\ngated = true\nnew_tests = []\ntest_paths = []\n";
+
 #[test]
-fn unavailable_default_compare_is_a_failed_gate_with_a_skip_reason() {
-    let fixture = Fixture::new("compare", MANIFESTS);
+fn declared_empty_checks_publish_result_blocks() {
+    let fixture = Fixture::new("empty-change", MANIFESTS);
+    fixture.declare_change(EMPTY_CHANGE);
+    let result = fixture.result(
+        &[
+            "--base",
+            "main~1",
+            "--card",
+            "454",
+            "--suite",
+            "fails-on-base",
+            "--suite",
+            "mutants",
+        ],
+        0,
+    );
+    assert_eq!(result["gate"]["fails_on_base"], json!([]));
+    assert_eq!(result["gate"]["mutants"], json!([]));
+}
+
+#[test]
+fn invalid_declared_case_fails_the_suite_without_starting_a_trial() {
+    let fixture = Fixture::new("invalid-change", MANIFESTS);
+    fixture.declare_change(&EMPTY_CHANGE.replace("new_tests = []", "new_tests = [\"python-tests::module::case\"]"));
+    let result = fixture.result(&["--base", "main~1", "--card", "454", "--suite", "fails-on-base"], 1);
+    let suite = &result["gate"]["suites"][0];
+    assert_eq!(suite["status"], "fail");
+    assert_eq!(timed_steps(&result), ["tree-check", "toolchain-verify"]);
+    let path = suite["log"]["path"].as_str().unwrap();
+    let job = result["job_id"].as_str().unwrap();
+    let log = fs::read_to_string(fixture.root.join("tmp/runs").join(job).join(path)).unwrap();
+    assert!(log.contains("invalid or duplicate new_tests case"), "{log}");
+}
+
+#[test]
+fn default_compare_rejects_invalid_change_declaration() {
+    let fixture = Fixture::new("compare-invalid-change", MANIFESTS);
     let source = fixture.root.join("src");
-    let path = source.join("changes/454");
-    fs::create_dir_all(&path).unwrap();
-    fs::write(path.join("change.toml"), "gated = true\n").unwrap();
-    git(&source, &["add", "changes/454/change.toml"]);
-    git(
-        &source,
+    fs::write(source.join("windrivers2/driver.c"), "int driver_version = 2;\n").unwrap();
+    git(&source, &["add", "windrivers2/driver.c"]);
+    fixture.declare_change("schema = 2\ncard = 454\ngated = false\nnew_tests = []\ntest_paths = []\n");
+    let result = fixture.result(
         &[
-            "-c",
-            "user.email=gate@example.invalid",
-            "-c",
-            "user.name=Gate Fixture",
-            "commit",
-            "-m",
-            "change fixture",
+            "--suite",
+            "default-unchanged",
+            "--base",
+            "main~1",
+            "--card",
+            "454",
+            "--no-cache",
         ],
+        1,
     );
-    git(
-        &source,
-        &[
-            "push",
-            fixture.root.join("tmp/mirror/vgpu-drivers.git").to_str().unwrap(),
-            "main",
-        ],
-    );
+    let suites = result["gate"]["suites"].as_array().unwrap();
+    assert_eq!(suites.len(), 1);
+    let suite = &suites[0];
+    assert_eq!(suite["name"], "default-unchanged");
+    assert_eq!(suite["status"], "fail");
+    assert_eq!(result["gate"]["default_unchanged"], Value::Null);
+    assert_eq!(timed_steps(&result), ["tree-check", "toolchain-verify"]);
+    let path = suite["log"]["path"].as_str().unwrap();
+    let job = result["job_id"].as_str().unwrap();
+    let log = fs::read_to_string(fixture.root.join("tmp/runs").join(job).join(path)).unwrap();
+    assert!(log.contains("invalid declaration schema or card"), "{log}");
+}
+
+#[test]
+fn default_compare_without_driver_toolchain_is_a_failed_gate_with_a_skip_reason() {
+    let fixture = Fixture::new("compare", MANIFESTS);
+    fixture.declare_change(EMPTY_CHANGE);
     let result = fixture.result(
         &["--suite", "default-unchanged", "--base", "main~1", "--card", "454"],
         1,
     );
     assert_eq!(result["gate"]["suites"][0]["status"], "skipped-missing");
-    assert_eq!(result["gate"]["suites"][0]["skip_reason"], "compare-unavailable");
+    assert_eq!(result["gate"]["suites"][0]["skip_reason"], "no-driver-toolchain");
     assert_eq!(result["gate"]["default_unchanged"], Value::Null);
 }
 

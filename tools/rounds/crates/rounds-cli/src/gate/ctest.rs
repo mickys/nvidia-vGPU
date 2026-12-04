@@ -15,11 +15,70 @@ fn number(field: &str, prefix: &str) -> Option<u64> {
         .flatten()
 }
 
-fn name(field: &str) -> bool {
+pub(super) fn name(field: &str) -> bool {
     !field.is_empty()
         && field
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn protocol_line(line: &[u8], tag: &[u8]) -> bool {
+    line.strip_prefix(tag)
+        .is_some_and(|tail| tail.is_empty() || tail[0].is_ascii_whitespace())
+}
+
+pub(super) fn has_banner(output: &[u8]) -> bool {
+    output
+        .split(|&byte| byte == b'\n')
+        .any(|line| protocol_line(line, b"SUITES"))
+}
+
+pub(super) fn case_result(output: &[u8], wanted_suite: &str, wanted_case: &str) -> Result<bool, &'static str> {
+    let mut banner = false;
+    let mut block = Vec::new();
+    for line in output.split_inclusive(|&byte| byte == b'\n') {
+        if protocol_line(line, b"SUITES") {
+            let count = std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| line.strip_prefix("SUITES "))
+                .and_then(|count| count.strip_suffix('\n'))
+                .and_then(|count| number(count, ""));
+            if banner || !count.is_some_and(|count| count > 0) {
+                return Err("protocol-invalid");
+            }
+            banner = true;
+        } else if banner && protocol_line(line, b"CASE") {
+            block.extend_from_slice(line);
+        } else if banner && protocol_line(line, b"SUITE") {
+            let fields = String::from_utf8_lossy(line);
+            if fields.split_ascii_whitespace().nth(1) == Some(wanted_suite) {
+                let hits = block
+                    .split(|&byte| byte == b'\n')
+                    .filter(|line| {
+                        line.split(|byte| byte.is_ascii_whitespace())
+                            .filter(|field| !field.is_empty())
+                            .nth(1)
+                            == Some(wanted_case.as_bytes())
+                    })
+                    .count();
+                if hits > 1 {
+                    return Err("case-duplicate");
+                }
+                let mut selected = b"SUITES 1\n".to_vec();
+                selected.extend_from_slice(&block);
+                selected.extend_from_slice(line);
+                let (_, failures) = parse(&selected).ok_or("protocol-invalid")?;
+                if hits == 0 {
+                    return Err("case-missing");
+                }
+                return Ok(failures
+                    .iter()
+                    .any(|id| id == &format!("c-tests::{wanted_suite}::{wanted_case}")));
+            }
+            block.clear();
+        }
+    }
+    Err("suite-missing")
 }
 
 pub(super) fn parse(output: &[u8]) -> Option<(Counts, Vec<String>)> {
@@ -29,10 +88,10 @@ pub(super) fn parse(output: &[u8]) -> Option<(Counts, Vec<String>)> {
     let mut totals = Counts::default();
     let mut failures = Vec::new();
     for line in output.split_inclusive(|byte| *byte == b'\n') {
-        if ![b"SUITES".as_slice(), b"SUITE", b"CASE"].iter().any(|tag| {
-            line.strip_prefix(*tag)
-                .is_some_and(|tail| tail.is_empty() || tail[0].is_ascii_whitespace())
-        }) {
+        if ![b"SUITES".as_slice(), b"SUITE", b"CASE"]
+            .iter()
+            .any(|tag| protocol_line(line, tag))
+        {
             continue;
         }
         let line = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;

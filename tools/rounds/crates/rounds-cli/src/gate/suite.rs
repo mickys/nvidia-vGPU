@@ -1,4 +1,4 @@
-use super::infra;
+use super::{change, infra};
 use rounds_core::state::State;
 use rounds_core::toolchain::{Build, Verified};
 use rounds_core::work::Error;
@@ -60,12 +60,26 @@ impl Suite {
     pub fn builtin(name: &str) -> Self {
         Self {
             name: name.into(),
-            needs: vec!["host".into()],
+            needs: if name == "default-unchanged" {
+                ["wdk", "wine", "mingw"].map(str::to_owned).into()
+            } else {
+                vec!["host".into()]
+            },
             timeout_s: 1800,
             results: Results::Exit,
             make: None,
             cargo: None,
             builtin: Some(name.into()),
+        }
+    }
+
+    pub(super) fn c_tests() -> Self {
+        Self {
+            make: Some(["-C", "windrivers2", "test-c"].map(str::to_owned).into()),
+            timeout_s: 600,
+            builtin: None,
+            results: Results::Ctest,
+            ..Self::builtin("c-tests")
         }
     }
 
@@ -75,7 +89,10 @@ impl Suite {
 
     pub fn needs_driver(&self) -> bool {
         self.make.is_some()
-            || matches!(self.name.as_str(), "inventory-live" | "offline-goals" | "python-tests")
+            || matches!(
+                self.name.as_str(),
+                "default-unchanged" | "inventory-live" | "offline-goals" | "python-tests"
+            )
             || self.needs("rust")
             || self
                 .needs
@@ -127,7 +144,7 @@ pub fn validate_registry(schema: u32, suites: &[Suite]) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Work {
     pub suite: Suite,
     pub suite_dir: PathBuf,
@@ -139,6 +156,7 @@ pub struct Work {
     pub workspace: PathBuf,
     pub jobs: u32,
     pub covered_goals: BTreeSet<String>,
+    pub(super) trial: Option<change::Trial>,
 }
 
 impl Work {
@@ -189,8 +207,12 @@ pub fn worker(path: &Path) -> u8 {
         let work: Work = serde_json::from_slice(&fs::read(path)?)?;
         let stdout = File::create(work.suite_dir.join("stdout"))?;
         let mut stderr = File::create(work.suite_dir.join("stderr"))?;
-        match run(&work, &stdout, &stderr) {
-            Ok(pass) => Ok(u8::from(!pass)),
+        let result = match &work.trial {
+            Some(trial) => run_trial(&work, trial, &stdout, &stderr),
+            None => run(&work, &stdout, &stderr).map(|pass| u8::from(!pass)),
+        };
+        match result {
+            Ok(code) => Ok(code),
             Err(err) => {
                 writeln!(stderr, "{err}")?;
                 Ok(4)
@@ -268,40 +290,62 @@ struct RealProcess;
 
 impl SuiteProcess for RealProcess {}
 
-fn run(work: &Work, stdout: &File, stderr: &File) -> io::Result<bool> {
-    let env = work.env()?;
+pub(super) fn tree_git(work: &Work) -> Command {
     let dir = &work.suite_dir;
-    let src = dir.join("src");
-    fs::create_dir(&src)?;
-    let command = |program: &Path| {
-        let mut command = Command::new(program);
-        command.env_clear().envs(env.iter().map(|(key, value)| (*key, value)));
-        command
-    };
-    let execute = |cmd: &mut Command| cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).status();
-    let mut git = command(Path::new("/usr/bin/git"));
-    git.env("PATH", HOST_PATH)
+    let mut git = Command::new("/usr/bin/git");
+    git.env_clear()
+        .env("PATH", HOST_PATH)
+        .env("HOME", dir.join("home"))
+        .env("TMPDIR", dir.join("tmp"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_INDEX_FILE", dir.join("index"))
         .arg("--git-dir")
-        .arg(&work.mirror)
-        .arg("--work-tree")
-        .arg(&src)
-        .current_dir(&src);
-    let status = {
-        let mut read = command(Path::new("/usr/bin/git"));
-        read.env("PATH", HOST_PATH)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_INDEX_FILE", dir.join("index"))
-            .arg("--git-dir")
-            .arg(&work.mirror);
-        execute(read.args(["read-tree", &work.tree]))?
-    };
-    if !status.success() || !execute(git.args(["checkout-index", "--all"]))?.success() {
+        .arg(&work.mirror);
+    git
+}
+
+pub(super) fn checkout(work: &Work, stdout: &File, stderr: &File) -> io::Result<Command> {
+    work.env()?;
+    let src = work.suite_dir.join("src");
+    fs::create_dir(&src)?;
+    let execute = |cmd: &mut Command| cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).status();
+    let mut git = tree_git(work);
+    git.arg("--work-tree").arg(&src).current_dir(&src);
+    if !execute(tree_git(work).args(["read-tree", &work.tree]))?.success()
+        || !execute(git.args(["checkout-index", "--all"]))?.success()
+    {
         return Err(io::Error::other("could not check out gate tree"));
     }
+    let mut git = tree_git(work);
+    git.arg("--work-tree").arg(&src).current_dir(src);
+    Ok(git)
+}
 
-    run_checked_out(work, &src, stdout, stderr, &RealProcess)
+fn run(work: &Work, stdout: &File, stderr: &File) -> io::Result<bool> {
+    checkout(work, stdout, stderr)?;
+    run_checked_out(work, &work.suite_dir.join("src"), stdout, stderr, &RealProcess)
+}
+
+fn run_trial(work: &Work, trial: &change::Trial, stdout: &File, stderr: &File) -> io::Result<u8> {
+    let git = checkout(work, stdout, stderr)?;
+    if !trial.apply(work, git, stdout, stderr)? {
+        return Ok(change::PATCH_REJECTED);
+    }
+    let driver = open_driver(work)?;
+    let exe = std::env::current_exe()?;
+    let status = make_suite_status(
+        work,
+        &driver,
+        &["test-c".into()],
+        &exe,
+        || RealProcess.probe(work, &driver, &exe, stdout, stderr),
+        |cmd| cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).status(),
+        || Ok(()),
+    )?;
+    let code = status
+        .and_then(|status| status.code())
+        .ok_or_else(|| io::Error::other("c-tests trial failed isolation or make did not return an exit code"))?;
+    Ok(u8::from(code != 0))
 }
 
 fn run_checked_out(
@@ -401,7 +445,6 @@ fn run_checked_out(
                 && cargo(work, tools.clone(), &args, MUSL, stdout, stderr)?
                 && cargo(work, tools, &args, WINDOWS, stdout, stderr)?)
         }
-        Some("default-unchanged") => default_unchanged(stderr),
         Some(name) => {
             writeln!(&*stderr, "{name}: not yet available")?;
             Ok(false)
@@ -419,12 +462,24 @@ fn run_make_suite(
     execute: impl FnOnce(&mut Command) -> io::Result<ExitStatus>,
     stop: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<bool> {
+    Ok(make_suite_status(work, driver, args, exe, probe, execute, stop)?.is_some_and(|status| status.success()))
+}
+
+fn make_suite_status(
+    work: &Work,
+    driver: &Verified,
+    args: &[OsString],
+    exe: &Path,
+    probe: impl FnOnce() -> io::Result<bool>,
+    execute: impl FnOnce(&mut Command) -> io::Result<ExitStatus>,
+    stop: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<ExitStatus>> {
     let needs_wine = work.suite.needs("wine");
     let deny_log = work.suite_dir.join("deny.jsonl");
     if work.suite.host_isolated() {
         create_deny_bin(&work.suite_dir.join("deny-bin"), &driver.root().join("bin"), exe)?;
         if !probe()? {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let status = execute(&mut suite_make_command(work, driver, args, exe, needs_wine)?)?;
@@ -436,7 +491,7 @@ fn run_make_suite(
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
-    Ok(status.success() && !denied)
+    Ok((!denied).then_some(status))
 }
 
 fn suite_make_command(
@@ -521,11 +576,6 @@ fn python_tests(
     log_python_script(stdout, "test_active_display_paths", script)?;
     stop()?;
     Ok(passed && script.success())
-}
-
-fn default_unchanged(log: &File) -> io::Result<bool> {
-    writeln!(&*log, "default-unchanged: not yet available (PT-10)")?;
-    Ok(false)
 }
 
 fn live_test_inventory_check(work: &Work, src: &Path, stdout: &File, stderr: &File) -> io::Result<bool> {
@@ -1050,6 +1100,7 @@ mod tests {
                 workspace: root.clone(),
                 jobs: 4,
                 covered_goals: BTreeSet::new(),
+                trial: None,
             };
             Self {
                 root,
