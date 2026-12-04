@@ -134,11 +134,51 @@ struct Evidence {
     api: String,
     name: String,
     description: String,
+    carry: Option<Carry>,
 }
 
-fn apply_evidence(catalog: &mut Catalog, tracked: &Catalog, overlay: Overlay) -> io::Result<BTreeSet<Key>> {
-    let mut seen: BTreeSet<Key> = BTreeSet::new();
+#[derive(Deserialize)]
+struct Carry {
+    after: Option<String>,
+    order: usize,
+    fields: [String; 5],
+}
+
+fn pinned_keys(data: &str) -> io::Result<BTreeSet<Key>> {
+    let mut keys = BTreeSet::new();
+    for line in data.lines() {
+        let (api, name) = line
+            .split_once('\t')
+            .filter(|(api, name)| !api.is_empty() && !name.is_empty() && !name.contains('\t'))
+            .ok_or_else(|| invalid(format!("Invalid carried key: {line:?}")))?;
+        let key = (api.to_owned(), name.to_owned());
+        if keys.last().is_some_and(|last| last >= &key) {
+            return Err(invalid(format!(
+                "Carried keys must be unique and sorted: {api} / {name}"
+            )));
+        }
+        keys.insert(key);
+    }
+    Ok(keys)
+}
+
+fn apply_evidence(
+    catalog: &mut Catalog,
+    overlay: Overlay,
+    pins: &BTreeSet<Key>,
+    after_evidence: Vec<Operation>,
+) -> io::Result<BTreeSet<Key>> {
+    for (api, name) in pins {
+        if catalog.get(api).is_some_and(|group| group.positions.contains_key(name)) {
+            return Err(invalid(format!(
+                "Accepted evidence row no longer carried: {api} / {name}"
+            )));
+        }
+    }
+
+    let mut seen = BTreeSet::new();
     let mut carried = BTreeSet::new();
+    let mut insertions = BTreeMap::<String, BTreeMap<(usize, usize), Row>>::new();
     for item in overlay.rows {
         let key = (item.api, item.name);
         let (api, name) = (&key.0, &key.1);
@@ -147,45 +187,62 @@ fn apply_evidence(catalog: &mut Catalog, tracked: &Catalog, overlay: Overlay) ->
         }
         if let Some(row) = catalog.get_mut(api).and_then(|group| group.get_mut(name)) {
             row[1] = item.description;
-        } else if tracked
-            .get(api)
-            .is_some_and(|group| group.rows.iter().any(|row| row[0] == *name))
-        {
-            carried.insert(key);
-        } else {
-            return Err(invalid(format!("Missing accepted evidence row: {api} / {name}")));
-        }
-    }
-
-    for (api, checked_in) in tracked {
-        if !carried.iter().any(|(name, _)| name == api) {
             continue;
         }
-        let group = catalog.entry(api.clone()).or_insert_with(|| Api {
-            scope: checked_in.scope.clone(),
-            ..Api::default()
-        });
-        // Keep generated order. Place each carried row after its nearest
-        // preceding generated row in the checked-in order.
-        let mut insertions = BTreeMap::<usize, Vec<Row>>::new();
-        let mut position = 0;
-        for row in &checked_in.rows {
-            if let Some(index) = group.positions.get(&row[0]) {
-                position = index + 1;
-            } else if carried.contains(&(api.clone(), row[0].clone())) {
-                insertions.entry(position).or_default().push(row.clone());
-            }
+        if !pins.contains(&key) {
+            return Err(invalid(format!("Unpinned carried evidence row: {api} / {name}")));
         }
+        let carry = item
+            .carry
+            .ok_or_else(|| invalid(format!("Missing carry metadata: {api} / {name}")))?;
+        let index = match carry.after {
+            None => 0,
+            Some(after) => catalog
+                .get(api)
+                .and_then(|group| group.positions.get(&after))
+                .map(|index| index + 1)
+                .ok_or_else(|| invalid(format!("Missing carry predecessor for {api} / {name}: {after}")))?,
+        };
+        let [status, scope, layer, label, url] = carry.fields;
+        let row = [name.clone(), item.description, status, scope, layer, label, url];
+        if insertions
+            .entry(api.clone())
+            .or_default()
+            .insert((index, carry.order), row)
+            .is_some()
+        {
+            return Err(invalid(format!("Duplicate carry position: {api} / {name}")));
+        }
+        carried.insert(key);
+    }
+    if let Some((api, name)) = pins.difference(&carried).next() {
+        return Err(invalid(format!("Missing pinned accepted evidence row: {api} / {name}")));
+    }
+
+    for (api, rows) in &insertions {
+        let group = catalog
+            .get_mut(api)
+            .ok_or_else(|| invalid(format!("Missing generated API for carried rows: {api}")))?;
         let generated = std::mem::take(&mut group.rows);
         group.positions.clear();
+        let mut rows = rows.iter().peekable();
         for (index, row) in generated.into_iter().enumerate() {
-            for carried_row in insertions.remove(&index).unwrap_or_default() {
-                group.push(carried_row);
+            while let Some((_, carried_row)) = rows.next_if(|((position, _), _)| *position == index) {
+                group.push(carried_row.clone());
             }
             group.push(row);
         }
-        for row in insertions.into_values().flatten() {
-            group.push(row);
+        for (_, row) in rows {
+            group.push(row.clone());
+        }
+    }
+    apply_fixed(catalog, after_evidence)?;
+    // Legacy edits still run, but accepted carry evidence has final precedence.
+    for (api, rows) in insertions {
+        let group = catalog.get_mut(&api).expect("validated carried API");
+        for row in rows.into_values() {
+            let name = row[0].clone();
+            *group.get_mut(&name).expect("inserted carried row") = row;
         }
     }
     Ok(carried)
@@ -245,7 +302,7 @@ fn starts_with(name: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|prefix| name.starts_with(prefix))
 }
 
-fn generate(inputs: &Path, sdk: &Path, evidence: &[u8], tracked: &Catalog) -> io::Result<(Catalog, BTreeSet<Key>)> {
+fn generate(inputs: &Path, sdk: &Path, evidence: &[u8], pins: &BTreeSet<Key>) -> io::Result<(Catalog, BTreeSet<Key>)> {
     let fixed: Fixed = parse(include_bytes!("catalog/fixed.json"))?;
     let mut catalog = Catalog::new();
     apply_fixed(&mut catalog, fixed.initial)?;
@@ -259,19 +316,7 @@ fn generate(inputs: &Path, sdk: &Path, evidence: &[u8], tracked: &Catalog) -> io
     apply_fixed(&mut catalog, fixed.checkpoints)?;
     block_unqualified(&mut catalog);
     apply_fixed(&mut catalog, fixed.before_evidence)?;
-    let carried = apply_evidence(&mut catalog, tracked, parse(evidence)?)?;
-    apply_fixed(&mut catalog, fixed.after_evidence)?;
-    for (api, name) in &carried {
-        let original = tracked[api]
-            .rows
-            .iter()
-            .find(|row| &row[0] == name)
-            .expect("validated carried row");
-        *catalog
-            .get_mut(api)
-            .and_then(|group| group.get_mut(name))
-            .expect("inserted carried row") = original.clone();
-    }
+    let carried = apply_evidence(&mut catalog, parse(evidence)?, pins, fixed.after_evidence)?;
     Ok((catalog, carried))
 }
 
@@ -330,6 +375,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 pub const RELATIVE_OUTPUT: &str = "windrivers2/nvos/catalog.json";
 pub const RELATIVE_MANIFEST: &str = "windrivers2/nvos/inputs.manifest";
 const EVIDENCE: &str = "windrivers2/nvos/accepted-row-evidence.json";
+const CARRIED_KEYS: &str = "windrivers2/nvos/catalog-carried-keys.txt";
 const OVERRIDES: &str = "windrivers2/nvos/catalog-overrides.json";
 
 pub struct Output {
@@ -396,10 +442,13 @@ fn differences(result: &Catalog, tracked: &Catalog, carried: &BTreeSet<Key>, api
     let original = keys(tracked);
     let generated = keys(result);
     let carry: Vec<_> = generated.intersection(carried).collect();
-    let bundle: Vec<_> = generated.difference(&original).collect();
+    let bundle: Vec<_> = generated
+        .difference(&original)
+        .filter(|key| !carried.contains(*key))
+        .collect();
     let missing: Vec<_> = original.difference(&generated).collect();
     json!({
-        "matched": generated.intersection(&original).count() - carry.len(),
+        "matched": generated.intersection(&original).filter(|key| !carried.contains(*key)).count(),
         "carried": carry.len(),
         "bundle_only": bundle.len(),
         "tracked_only": missing.len(),
@@ -410,6 +459,16 @@ fn differences(result: &Catalog, tracked: &Catalog, carried: &BTreeSet<Key>, api
 }
 
 pub fn evaluate(inputs: &Inputs<'_>, check: bool) -> io::Result<Output> {
+    evaluate_with(inputs, check, |evidence, pins| {
+        generate(inputs.registry, inputs.sdk, evidence, pins)
+    })
+}
+
+fn evaluate_with(
+    inputs: &Inputs<'_>,
+    check: bool,
+    generate: impl FnOnce(&[u8], &BTreeSet<Key>) -> io::Result<(Catalog, BTreeSet<Key>)>,
+) -> io::Result<Output> {
     use serde_json::json;
     let expected = optional_file(&inputs.clone.join(RELATIVE_OUTPUT))?;
     let evidence = fs::read(inputs.clone.join(EVIDENCE))?;
@@ -429,16 +488,9 @@ pub fn evaluate(inputs: &Inputs<'_>, check: bool) -> io::Result<Output> {
         "expected_sha256": expected.as_deref().map(sha256),
         "status": "error", "first_difference": null, "errors": [], "exit_code": 1,
     });
-    // A malformed output is still a byte mismatch if the evidence can be
-    // resolved without it.
     let tracked = expected.as_deref().and_then(|bytes| parse::<Catalog>(bytes).ok());
-    let no_rows = Catalog::new();
-    let generated = generate(
-        inputs.registry,
-        inputs.sdk,
-        &evidence,
-        tracked.as_ref().unwrap_or(&no_rows),
-    );
+    let pins = fs::read_to_string(inputs.clone.join(CARRIED_KEYS))?;
+    let generated = pinned_keys(&pins).and_then(|pins| generate(&evidence, &pins));
     let (mut catalog, carried) = match generated {
         Ok(generated) => generated,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -498,64 +550,124 @@ pub fn evaluate(inputs: &Inputs<'_>, check: bool) -> io::Result<Output> {
 mod tests {
     use super::*;
 
-    fn carry_fixture() -> (Catalog, Catalog) {
-        let tracked: Catalog = parse(include_bytes!("../tests/fixtures/catalog/carry.json")).unwrap();
+    const FIXTURE_PINS: &str = "Example\tcarry\n";
+    const FIXTURE_EVIDENCE: &[u8] = br#"{"rows":[{"api":"Example","name":"carry",
+        "description":"overlay description","carry":{"after":"first","order":0,
+        "fields":["Native pass","","","accepted label","accepted URL"]}},
+        {"api":"Example","name":"first","description":"overlay description"}]}"#;
+
+    fn fixture_generator(evidence: &[u8], pins: &BTreeSet<Key>) -> io::Result<(Catalog, BTreeSet<Key>)> {
+        let fixture: Catalog = parse(include_bytes!("../tests/fixtures/catalog/carry.json"))?;
         let mut generated = Catalog::new();
-        for row in tracked["Example"].rows.iter().filter(|row| row[0] != "carry") {
+        for row in fixture["Example"].rows.iter().filter(|row| row[0] != "carry") {
             add_row(&mut generated, "Example", row.clone());
         }
-        (tracked, generated)
-    }
-
-    fn overlay(name: &str) -> Evidence {
-        Evidence {
-            api: "Example".into(),
-            name: name.into(),
-            description: "overlay description".into(),
-        }
+        let edits = vec![Operation::Edit(
+            "Example".into(),
+            "carry".into(),
+            1,
+            vec!["legacy description".into(), "Offline pass".into()],
+        )];
+        let carried = apply_evidence(&mut generated, parse(evidence)?, pins, edits)?;
+        Ok((generated, carried))
     }
 
     #[test]
-    fn carried_row_is_verbatim_and_follows_tracked_predecessor() {
-        let (tracked, mut generated) = carry_fixture();
-        let rows = Overlay {
-            rows: vec![overlay("carry"), overlay("first")],
-        };
+    fn carried_row_is_restored_from_evidence_after_legacy_edit() {
+        let pins = pinned_keys(FIXTURE_PINS).unwrap();
+        let (catalog, carried) = fixture_generator(FIXTURE_EVIDENCE, &pins).unwrap();
+        assert_eq!(carried, pins);
+        assert_eq!(catalog["Example"].rows[0][1], "overlay description");
         assert_eq!(
-            apply_evidence(&mut generated, &tracked, rows).unwrap(),
-            BTreeSet::from([("Example".into(), "carry".into())])
+            catalog["Example"].rows[1],
+            [
+                "carry",
+                "overlay description",
+                "Native pass",
+                "",
+                "",
+                "accepted label",
+                "accepted URL"
+            ]
         );
-        assert_eq!(generated["Example"].rows[1], tracked["Example"].rows[1]);
-        assert_eq!(generated["Example"].rows[0][1], "overlay description");
-        assert_eq!(generated["Example"].rows[2][0], "last");
+        assert_eq!(catalog["Example"].rows[2][0], "last");
     }
 
     #[test]
-    fn evidence_absent_from_both_catalogues_is_an_error() {
-        let (tracked, mut generated) = carry_fixture();
-        let rows = Overlay {
-            rows: vec![overlay("absent")],
-        };
-        assert!(
-            apply_evidence(&mut generated, &tracked, rows)
-                .unwrap_err()
-                .to_string()
-                .contains("Missing accepted evidence row")
+    fn dropped_generated_evidence_is_an_unpinned_carry_error() {
+        let error = fixture_generator(FIXTURE_EVIDENCE, &BTreeSet::new()).err().unwrap();
+        assert_eq!(error.to_string(), "Unpinned carried evidence row: Example / carry");
+    }
+
+    #[test]
+    fn generated_pinned_row_is_no_longer_carried() {
+        let pins = pinned_keys("Example\tfirst\n").unwrap();
+        let error = fixture_generator(FIXTURE_EVIDENCE, &pins).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Accepted evidence row no longer carried: Example / first"
         );
     }
 
     #[test]
     fn duplicate_carried_evidence_is_an_error() {
-        let (tracked, mut generated) = carry_fixture();
-        let rows = Overlay {
-            rows: vec![overlay("carry"), overlay("carry")],
+        let mut rows: serde_json::Value = parse(FIXTURE_EVIDENCE).unwrap();
+        let first = rows["rows"][0].clone();
+        rows["rows"].as_array_mut().unwrap().push(first);
+        let pins = pinned_keys(FIXTURE_PINS).unwrap();
+        let error = fixture_generator(rows.to_string().as_bytes(), &pins).err().unwrap();
+        assert_eq!(error.to_string(), "Duplicate accepted evidence row: Example / carry");
+    }
+
+    #[test]
+    fn check_detects_carried_row_edits_and_missing_output() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("nvos-carry-check-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let root = &fixture.0;
+        let inputs = Inputs {
+            registry: root,
+            sdk: root,
+            clone: root,
+            digest: "",
+            driver: "",
+            sdk_files: 0,
         };
-        assert!(
-            apply_evidence(&mut generated, &tracked, rows)
-                .unwrap_err()
-                .to_string()
-                .contains("Duplicate accepted evidence row")
-        );
+        let output = root.join(RELATIVE_OUTPUT);
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(root.join(EVIDENCE), FIXTURE_EVIDENCE).unwrap();
+        fs::write(root.join(CARRIED_KEYS), FIXTURE_PINS).unwrap();
+
+        let check = |status, code| {
+            let report = evaluate_with(&inputs, true, fixture_generator).unwrap();
+            assert_eq!(report.verdict["status"], status);
+            assert_eq!(report.code, code);
+            assert!(report.write.is_none());
+        };
+        check("differs", 1);
+        assert!(!output.exists());
+        let report = evaluate_with(&inputs, false, fixture_generator).unwrap();
+        let bytes = report.write.unwrap();
+        fs::write(&output, &bytes).unwrap();
+        check("matches", 0);
+        for edited in [
+            bytes.replace("accepted label", "hand-edited label"),
+            bytes.replace("Native pass", "Blocked"),
+            bytes.replace(
+                "overlay description\",\"Native pass",
+                "hand-edited description\",\"Native pass",
+            ),
+        ] {
+            assert_ne!(edited, bytes);
+            fs::write(&output, edited).unwrap();
+            check("differs", 1);
+        }
     }
 
     #[test]
@@ -611,13 +723,13 @@ mod tests {
     fn recorded_legacy_parity() {
         let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
         let clone = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../windrivers2/nvos");
-        let tracked = parse(&fs::read(clone.join("catalog.json")).unwrap()).unwrap();
+        let pins = pinned_keys(&fs::read_to_string(clone.join("catalog-carried-keys.txt")).unwrap()).unwrap();
         let evidence = fs::read(clone.join("accepted-row-evidence.json")).unwrap();
         let (catalog, carried) = generate(
             &path("NVOS_RECORDING_INPUTS"),
             &path("NVOS_RECORDING_SDK"),
             &evidence,
-            &tracked,
+            &pins,
         )
         .unwrap();
         let expected = fs::read(path("NVOS_RECORDING_LEGACY")).unwrap();
@@ -641,7 +753,13 @@ mod tests {
                 sha256(&expected)
             );
         }
-        assert_eq!(carried.len(), 54);
+        assert_eq!(pins.len(), 54);
+        assert_eq!(carried, pins);
+        let tracked: Catalog = parse(&fs::read(clone.join("catalog.json")).unwrap()).unwrap();
+        for (api, name) in &carried {
+            let tracked_row = tracked[api].rows.iter().find(|row| &row[0] == name).unwrap();
+            assert_eq!(catalog[api].rows[catalog[api].positions[name]], *tracked_row);
+        }
         assert_eq!(
             sha256(&expected),
             "a5786cd25ea89685c9e1c30e74c5fa44f48c519b930be1b1a9d7e75385508297"

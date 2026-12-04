@@ -469,7 +469,18 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)",
-      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 0,
+        "fields": [
+          "Offline pass",
+          "Vendor behavior not assessed",
+          "Private typed DDI callback",
+          "Reviewed project replay",
+          "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearunorderedaccessviewuint"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -514,7 +525,18 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)",
-      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 1,
+        "fields": [
+          "Offline pass",
+          "Vendor behavior not assessed",
+          "Private typed DDI callback",
+          "Reviewed project replay",
+          "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearunorderedaccessviewfloat"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -554,17 +576,50 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)",
-      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and independent creation-mode, focused-clear and full Wine replays passed RGBA32_UINT buffer UAV sizing, creation/destruction ownership, range guards and raw four-word Uint clears. Float clears reject the UINT view without locking or changing bytes. The complete callback regression retains 106 slots. Creation and clear paths were exercised separately, not as one created-view clear. Public runtime routing, native guest execution and GPU behavior remain unqualified.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 2,
+        "fields": [
+          "Offline pass",
+          "Vendor behavior not assessed",
+          "Private typed DDI callback",
+          "Reviewed project replay",
+          "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createunorderedaccessview"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "ReadPixels core (native Windows internal context)",
-      "description": "Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed."
+      "description": "Reviewed VM03 interactive-session 1 execution of the exact hashed fixture exited 0 with empty stderr. WARP was requested and Microsoft Basic Render Driver (1414:008c) observed; real D3D11 swapchain and staging reads passed RGB/RGBA transfer and alpha, row orientation, packing guards, bounds rejection and identity reset. The same executable in the service-session control created the device but failed swapchain creation with 0x887a0022. This is source-included core execution with an internal Context; public WGL, installed ICD routing and custom GPU-driver qualification remain open. Temporary task, staging directory and host run were removed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Microsoft Basic Render Driver",
+          "Session 1; WARP requested",
+          "Reviewed native receipt",
+          "./evidence.html#accepted-patches"
+        ]
+      }
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R32_FLOAT UAV clears (created view)",
-      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified."
+      "description": "Current-source Werror production UMD and fixture builds and creation-mode, focused-clear and complete Wine regressions passed four-byte R32_FLOAT UAV sizing and an actual created view cleared through both Float and Uint callbacks. Tests verify only Values[0], signed zero, NaN/infinity and finite bits, ignored remaining components, byte guards, ownership, bounds, failed Render before Lock and destruction. Independent final-word and logical/allocation edge controls passed. The callback count remains 106. Public runtime routing, native Windows execution and GPU behavior remain unqualified.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 3,
+        "fields": [
+          "Offline pass",
+          "Vendor behavior not assessed",
+          "Private typed DDI callback",
+          "Reviewed project replay",
+          "https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-clearunorderedaccessviewfloat"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -579,7 +634,18 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R32G32_UINT UAV clears (created view)",
-      "description": "Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified."
+      "description": "Added R32G32_UINT eight-byte buffer UAV creation and Uint clears through the same actually created view. Two distinct channel words repeat, remaining Values components are ignored, surrounding bytes and final valid element are checked; Float rejects before Lock, out-of-range and logical-width truncation reject, destruction restores ownership. Independent and current-source Werror builds, focused clear, separate creation and full 106-callback regressions passed. Fixture/private Wine evidence only; native public runtime and GPU behavior remain unqualified.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 4,
+        "fields": [
+          "Offline pass",
+          "Project DDI fixture",
+          "Private UMD callback",
+          "Independent review",
+          "./evidence.html#scope"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -614,7 +680,18 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R32G32_FLOAT UAV clears (created view)",
-      "description": "Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open."
+      "description": "Added R32G32_FLOAT eight-byte buffer UAV creation and first-two-component Float/Uint clears through the same actually created view. Raw signed-zero, NaN payload, infinity and finite bit pairs, ignored remaining components, byte guards, final valid element, independent logical/allocation limits and destruction ownership passed. Independent and current-source Werror production/fixture builds, focused clear, separate creation and full 106-callback private Wine regressions passed. Native/public runtime and GPU/backend pixel qualification remain open.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 5,
+        "fields": [
+          "Offline pass",
+          "Project DDI fixture",
+          "Private UMD callback",
+          "Independent review",
+          "./evidence.html#scope"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -629,17 +706,50 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R16_UINT UAV clears (created view)",
-      "description": "Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open."
+      "description": "Added R16_UINT two-byte buffer UAV creation and Uint clears repeating only the low 16 bits of Values[0]. Actual created-view lifetime, byte guards, final element, independent logical/allocation bounds, Float rejection before Lock and callback failure ordering passed. Independent and current-source Werror production/fixture builds, targeted creation and clear, existing DXGI flip-table creation and full 106-callback private Wine regressions passed. Prior typed-format behavior is retained; native/public runtime and GPU qualification remain open.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 6,
+        "fields": [
+          "Offline pass",
+          "Project DDI fixture",
+          "Private UMD callback",
+          "Independent review",
+          "./evidence.html#scope"
+        ]
+      }
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R16G16_UINT UAV clears (created view)",
-      "description": "Added four-byte R16G16_UINT buffer UAV creation and Uint clears repeating the low 16 bits of Values[0] and Values[1]. Actual created-view byte guards, last element, logical and allocation bounds, Float rejection before Lock, registered-view/resource ownership and destruction passed. Independent and current-source Werror builds plus targeted creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16_UINT and RG32 paths remain intact. This is offline DDI qualification; native public runtime and GPU execution remain open."
+      "description": "Added four-byte R16G16_UINT buffer UAV creation and Uint clears repeating the low 16 bits of Values[0] and Values[1]. Actual created-view byte guards, last element, logical and allocation bounds, Float rejection before Lock, registered-view/resource ownership and destruction passed. Independent and current-source Werror builds plus targeted creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16_UINT and RG32 paths remain intact. This is offline DDI qualification; native public runtime and GPU execution remain open.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 7,
+        "fields": [
+          "Offline pass",
+          "Project implementation",
+          "Private Windows DDI callbacks",
+          "Project evidence",
+          "./evidence.html#rg16uint-b3344e3"
+        ]
+      }
     },
     {
       "api": "Direct3D 11",
       "name": "D3D11 DDI R8G8B8A8_UINT UAV clears (created view)",
-      "description": "Added four-byte R8G8B8A8_UINT buffer UAV creation and Uint clears repeating the low eight bits of each of the four Values channels. Actual created-view lifetime, full-range guard bytes, final element, bounds rejection and Float rejection before Lock passed. Independent and current-source Werror builds plus creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16G16_UINT ownership controls and earlier typed formats are retained. Offline DDI qualification only; native public runtime and GPU execution remain open."
+      "description": "Added four-byte R8G8B8A8_UINT buffer UAV creation and Uint clears repeating the low eight bits of each of the four Values channels. Actual created-view lifetime, full-range guard bytes, final element, bounds rejection and Float rejection before Lock passed. Independent and current-source Werror builds plus creation, focused clear, DXGI flip-table and full 106-callback private Wine regressions passed. Existing R16G16_UINT ownership controls and earlier typed formats are retained. Offline DDI qualification only; native public runtime and GPU execution remain open.",
+      "carry": {
+        "after": "D3D11 callback table construction prerequisite",
+        "order": 8,
+        "fields": [
+          "Offline pass",
+          "Project implementation",
+          "Private Windows DDI callbacks",
+          "Project evidence",
+          "./evidence.html#rgba8uint-89b8e2e"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -649,7 +759,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 line stipple internal D3D11 pixels",
-      "description": "Implemented glLineStipple at ICD ordinal 167 with factor clamp, pattern/query state, display-list replay and attribute restoration. Separate polygon/line shader variants preserve mixed draw order; points and bitmaps remain unaffected. Real D3D11 target/staging tests cover horizontal, vertical, reversed, diagonal and sampled fractional lines, polygon outlines with edge flags/front-back/culling, and guarded loop closure including 4100-vertex batches. Werror builds, 224 shader variants and texture/mesh regressions passed independently. Prior cache and stale-loop negative controls fail as expected. WARP was requested; Wine adapter identity does not prove physical GPU. Broader fractional/diamond-exit behavior, native public ICD routing and GPU qualification remain open; function status is Partial."
+      "description": "Implemented glLineStipple at ICD ordinal 167 with factor clamp, pattern/query state, display-list replay and attribute restoration. Separate polygon/line shader variants preserve mixed draw order; points and bitmaps remain unaffected. Real D3D11 target/staging tests cover horizontal, vertical, reversed, diagonal and sampled fractional lines, polygon outlines with edge flags/front-back/culling, and guarded loop closure including 4100-vertex batches. Werror builds, 224 shader variants and texture/mesh regressions passed independently. Prior cache and stale-loop negative controls fail as expected. WARP was requested; Wine adapter identity does not prove physical GPU. Broader fractional/diamond-exit behavior, native public ICD routing and GPU qualification remain open; function status is Partial.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 1,
+        "fields": [
+          "Offline pass",
+          "Project implementation",
+          "Private ICD callbacks and resource-backed Wine replay",
+          "Project evidence",
+          "./evidence.html#line-stipple-2a35180"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -659,7 +780,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 point size internal D3D11 pixels",
-      "description": "Internal D3D11/Wine exact-pixel fixture passed aliased point sizes, odd/even and fractional centers, center/user-plane clipping, culling and polygon-state isolation with line and polygon masks set to zero. Offline internal replay only; smooth points, native public ICD pixels and physical GPU behavior remain unverified."
+      "description": "Internal D3D11/Wine exact-pixel fixture passed aliased point sizes, odd/even and fractional centers, center/user-plane clipping, culling and polygon-state isolation with line and polygon masks set to zero. Offline internal replay only; smooth points, native public ICD pixels and physical GPU behavior remain unverified.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 2,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal fixture",
+          "Internal D3D11/Wine replay",
+          "Project evidence",
+          "./evidence.html#glpointsize-4e74318"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -669,7 +801,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 line width and stipple internal D3D11 pixels",
-      "description": "Internal D3D11/Wine exact-pixel fixtures passed aliased widths 1..4, minor-axis replication, full center-line clipping, single-decision stipple phase across replicas, assembled polygon boundaries and integer-endpoint forward/reverse floor(along) controls. Point-size regressions remained passing. Offline internal replay only; smooth lines, native public ICD pixels and physical GPU behavior remain unverified."
+      "description": "Internal D3D11/Wine exact-pixel fixtures passed aliased widths 1..4, minor-axis replication, full center-line clipping, single-decision stipple phase across replicas, assembled polygon boundaries and integer-endpoint forward/reverse floor(along) controls. Point-size regressions remained passing. Offline internal replay only; smooth lines, native public ICD pixels and physical GPU behavior remain unverified.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 3,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal fixture",
+          "Internal D3D11/Wine replay",
+          "Project evidence",
+          "./evidence.html#gllinewidth-80ee357"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -679,7 +822,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 ClearAccum internal CPU state",
-      "description": "Internal CPU state fixtures passed ClearAccum default/query/clamp/context isolation, list capture/replay, GL_ACCUM_BUFFER_BIT restore, Begin nonmutation, null-context and absent-buffer Clear controls. Current-source ClearAccum/width/point/line fixture builds and replays passed. No accumulation arithmetic or attachments were tested; native Windows, public ICD and GPU behavior remain unverified."
+      "description": "Internal CPU state fixtures passed ClearAccum default/query/clamp/context isolation, list capture/replay, GL_ACCUM_BUFFER_BIT restore, Begin nonmutation, null-context and absent-buffer Clear controls. Current-source ClearAccum/width/point/line fixture builds and replays passed. No accumulation arithmetic or attachments were tested; native Windows, public ICD and GPU behavior remain unverified.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 4,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal fixture",
+          "CPU state fixtures",
+          "Project evidence",
+          "./evidence.html#clearaccum-79805e0"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -714,12 +868,34 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 selection internal CPU behavior",
-      "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing, and no-backend selection. Long GL_LINE_LOOP edges close only at the global end across bounded internal batches in both selection and feedback. Independent production and fifteen-fixture Werror builds/replays passed; current integration passed focused feedback-edge and selection Werror builds/replays. No current native/public ICD or GPU result is claimed."
+      "description": "Internal selection CPU fixtures passed bounded hit records, name-stack snapshots, depth conversion, clip/cull behavior, overflow, zero-size/null registration, display-list timing, and no-backend selection. Long GL_LINE_LOOP edges close only at the global end across bounded internal batches in both selection and feedback. Independent production and fifteen-fixture Werror builds/replays passed; current integration passed focused feedback-edge and selection Werror builds/replays. No current native/public ICD or GPU result is claimed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 5,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal fixture",
+          "CPU/Wine selection replay",
+          "Project evidence",
+          "./evidence.html#selection-762b27e"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan controlled two-owned-buffer transfer profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: bounded copy effects and preserved guard gaps. Runner groups: memory groups copy-buffer and buffer-objects; core-basics command-reset; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: bounded copy effects and preserved guard gaps. Runner groups: memory groups copy-buffer and buffer-objects; core-basics command-reset; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Controlled two-owned-buffer transfer profile",
+          "Internal controlled WDDM fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -739,7 +915,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 Texture1D internal state and pixel qualification",
-      "description": "Internal GL_CLAMP mixed-filter crossover passed on the production sampling path for 1D and 2D textures. Linear magnification plus GL_NEAREST_MIPMAP_NEAREST and GL_NEAREST_MIPMAP_LINEAR use the magnification filter through rho=sqrt(2), preserve original coordinate gradients for minification above the crossover, and apply the same crossover to the nearest GL_CLAMP upper endpoint. Current Werror production build and focused fragment, Texture1D pixel, line-stipple pixel, feedback, and selection builds/replays passed. Actual CLAMP and REPEAT pixels passed at rho 0.8/1.2/1.6 for both nearest-mipmap modes; the fragment fixture compiled 10,752 production variants. WARP was requested and an NVIDIA GTX 470 adapter was reported; this is offline evidence only. Explicit border=1 images remain unsupported (G04 work218); no current native/public ICD or physical GPU result is claimed. Native receipt 200 applies to an older tree only."
+      "description": "Internal GL_CLAMP mixed-filter crossover passed on the production sampling path for 1D and 2D textures. Linear magnification plus GL_NEAREST_MIPMAP_NEAREST and GL_NEAREST_MIPMAP_LINEAR use the magnification filter through rho=sqrt(2), preserve original coordinate gradients for minification above the crossover, and apply the same crossover to the nearest GL_CLAMP upper endpoint. Current Werror production build and focused fragment, Texture1D pixel, line-stipple pixel, feedback, and selection builds/replays passed. Actual CLAMP and REPEAT pixels passed at rho 0.8/1.2/1.6 for both nearest-mipmap modes; the fragment fixture compiled 10,752 production variants. WARP was requested and an NVIDIA GTX 470 adapter was reported; this is offline evidence only. Explicit border=1 images remain unsupported (G04 work218); no current native/public ICD or physical GPU result is claimed. Native receipt 200 applies to an older tree only.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 6,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 Texture1D internal profile",
+          "Internal ICD/Wine with WARP request",
+          "Internal Wine/WARP Texture1D and GL_CLAMP pixel fixtures",
+          "./evidence.html#glclamp-21cc0ec"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -789,12 +976,34 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification",
-      "description": "Internal CopyTexImage/CopyTexSubImage passed 263 rendered cases across tested legal GL 1.1 base and sized COLOR formats, including ALPHA, LUMINANCE, LUMINANCE_ALPHA, and INTENSITY. Readback guards, pixel transfer mapping, exactly-once copy, format/error distinctions and failure nonmutation passed in focused private CPU/Wine fixtures. The fragment constant-buffer TextureFormat field is at offset 204 in a 208-byte buffer. Explicit image border=1 remains unsupported. Copy source reads are limited to BACK/BACK_LEFT layers; front-buffer source support is pending G03 work239. WARP was requested; the adapter identity is reported separately and does not establish GPU qualification. No current native/public ICD or physical GPU result is claimed."
+      "description": "Internal CopyTexImage/CopyTexSubImage passed 263 rendered cases across tested legal GL 1.1 base and sized COLOR formats, including ALPHA, LUMINANCE, LUMINANCE_ALPHA, and INTENSITY. Readback guards, pixel transfer mapping, exactly-once copy, format/error distinctions and failure nonmutation passed in focused private CPU/Wine fixtures. The fragment constant-buffer TextureFormat field is at offset 204 in a 208-byte buffer. Explicit image border=1 remains unsupported. Copy source reads are limited to BACK/BACK_LEFT layers; front-buffer source support is pending G03 work239. WARP was requested; the adapter identity is reported separately and does not establish GPU qualification. No current native/public ICD or physical GPU result is claimed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 7,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal copy profile",
+          "Internal ICD/Wine with WARP request",
+          "Private Wine copy/readback fixtures",
+          "./evidence.html#copytex-5e03c91"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "GL 1.1 logical texture readback component qualification",
-      "description": "Offline CPU/Wine qualification of tested GL 1.1 logical component expansion: ALPHA→(0,0,0,A); LUMINANCE and INTENSITY→(R,0,0,1); LUMINANCE_ALPHA→(R,0,0,A); RGB→(R,G,B,1); RGBA unchanged. GetTexImage ordinal 281 passed supported format/type, 1D/2D object, mip, pack layout/swap, error and transfer-bypass checks. The CopyTex query fixture passed 4,256 logical-format query cases and retained 263 rendered cases. CPU line-width bootstrap passed before the SDK d3dcompiler_47.dll was installed in the private Wine prefix. The old logical-mapping negative control failed at the expected Table 6.1 assertion. No native/public ICD or physical GPU result is claimed; GetTexImage remains Partial and explicit image border=1 remains unsupported."
+      "description": "Offline CPU/Wine qualification of tested GL 1.1 logical component expansion: ALPHA→(0,0,0,A); LUMINANCE and INTENSITY→(R,0,0,1); LUMINANCE_ALPHA→(R,0,0,A); RGB→(R,G,B,1); RGBA unchanged. GetTexImage ordinal 281 passed supported format/type, 1D/2D object, mip, pack layout/swap, error and transfer-bypass checks. The CopyTex query fixture passed 4,256 logical-format query cases and retained 263 rendered cases. CPU line-width bootstrap passed before the SDK d3dcompiler_47.dll was installed in the private Wine prefix. The old logical-mapping negative control failed at the expected Table 6.1 assertion. No native/public ICD or physical GPU result is claimed; GetTexImage remains Partial and explicit image border=1 remains unsupported.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 8,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal texture readback profile",
+          "Internal ICD/Wine with WARP request",
+          "GetTexImage and framebuffer-copy query fixtures",
+          "./evidence.html#getteximage-2626c75"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -809,7 +1018,18 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 logical texture-level component metadata qualification",
-      "description": "Offline CPU/Wine fixture passed 714 dispatch-level iv/fv component-size, dimension, internal-format and proxy-default queries for currently allocated supported 8-bit logical texture storage. It checked GL 1.1 logical component membership: ALPHA, LUMINANCE, LUMINANCE_ALPHA, INTENSITY, RGB and RGBA; allocated components report eight bits and nonmembers/unallocated proxy components report zero. Width, height, internal-format, border and undefined-extent policies were unchanged. Current production Werror and six focused fixture builds/replays passed, including 4,256 CopyTex logical-format queries and 263 rendered-copy cases. WARP was requested and adapter identity is reported separately; no current native/public ICD or physical GPU result is claimed. Ordinary upload formats, explicit border=1 images and front-buffer reads remain open."
+      "description": "Offline CPU/Wine fixture passed 714 dispatch-level iv/fv component-size, dimension, internal-format and proxy-default queries for currently allocated supported 8-bit logical texture storage. It checked GL 1.1 logical component membership: ALPHA, LUMINANCE, LUMINANCE_ALPHA, INTENSITY, RGB and RGBA; allocated components report eight bits and nonmembers/unallocated proxy components report zero. Width, height, internal-format, border and undefined-extent policies were unchanged. Current production Werror and six focused fixture builds/replays passed, including 4,256 CopyTex logical-format queries and 263 rendered-copy cases. WARP was requested and adapter identity is reported separately; no current native/public ICD or physical GPU result is claimed. Ordinary upload formats, explicit border=1 images and front-buffer reads remain open.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 9,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal query profile",
+          "Internal ICD/Wine with WARP request",
+          "Texture-level component fixture",
+          "./evidence.html#texlevel-28b39c9"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -824,12 +1044,34 @@
     {
       "api": "OpenGL",
       "name": "GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification",
-      "description": "Offline CPU/Wine qualification for the supported 1D framebuffer-copy query/pixel path, retaining the 2D cases. The shared fixture passed 8,512 logical queries (4,256 per target) and 526 rendered copy cases (263 per target). It checked target-specific 1D storage, logical format membership, dimension/format queries, and 1D pack rules: a one-row image ignores row length, row skips, and alignment but honors pixel skips and byte swapping. The pixel transfer fixture passed CopyTex1D/2D transfer, guards, errors, and display-list once-only behavior. Nine focused private Wine fixtures passed with Werror builds; the exact BASE negative control failed a valid 1D copy with GL_INVALID_OPERATION as expected. WARP was requested; no native/public ICD or physical GPU result is claimed. Explicit border=1 images, front-buffer reads, and ordinary texture uploads remain open."
+      "description": "Offline CPU/Wine qualification for the supported 1D framebuffer-copy query/pixel path, retaining the 2D cases. The shared fixture passed 8,512 logical queries (4,256 per target) and 526 rendered copy cases (263 per target). It checked target-specific 1D storage, logical format membership, dimension/format queries, and 1D pack rules: a one-row image ignores row length, row skips, and alignment but honors pixel skips and byte swapping. The pixel transfer fixture passed CopyTex1D/2D transfer, guards, errors, and display-list once-only behavior. Nine focused private Wine fixtures passed with Werror builds; the exact BASE negative control failed a valid 1D copy with GL_INVALID_OPERATION as expected. WARP was requested; no native/public ICD or physical GPU result is claimed. Explicit border=1 images, front-buffer reads, and ordinary texture uploads remain open.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 10,
+        "fields": [
+          "Offline pass",
+          "OpenGL 1.1 internal CopyTex profile",
+          "Internal ICD/Wine with WARP request",
+          "CopyTex 1D/2D query and pixel fixtures",
+          "./evidence.html#copytex1d-531bff0"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan queue/device idle completion profile",
-      "description": "Native pass for sticky device loss on the synchronous transfer path, on signed trial miniport 2026.11.28.16808 on round child vgpu-round-c02 (host edi), built from the reviewed tree of code commit b4b9d2d3 with the trial-only ICD fault-injection switch (its own += assignment; default builds compile neither the selector nor the wrappers) and the usual SPIR-V and buffer-copy switches: loaded SYS SHA-256 0186709d matching the package, installed DriverStore ICD selected by the system loader; NATIVE TRIAL PASS. For each of render, signal and completion wait, packet 1 completed, packet 2 reached the selected injected failure, vkQueueWaitIdle and vkDeviceWaitIdle each returned sticky VK_ERROR_DEVICE_LOST three times, a separate executable primary submitted afterwards was refused with zero packet attempts and no render, signal or wait callback, and on a recreated device packet 3 completed with the fence, the byte comparison and both idle calls succeeding (runner test_vulkan_idle_fault_native.c; exact packet traces verified). Limits: the failure is injected by the trial-only ICD switch after a real GPU signal and completion, not by a hardware fault; synchronous transfer queue path only. Evidence: ./evidence.html#vulkan-idle-fault-native-b4b9d2d3. Compute-only submissions execute on the queue worker: vkQueueSubmit returns before they complete, and a later failure is reported as VK_ERROR_DEVICE_LOST by the waits and status queries. The QueueSubmit completion described above applies only to submissions that stay on the caller; the worker failure path is checked offline only (test_vulkan_queue_worker.cpp, group failure-after-return). Worker evidence: ./evidence.html#vulkan-queue-worker-wait-idle-native-7d417f4e."
+      "description": "Native pass for sticky device loss on the synchronous transfer path, on signed trial miniport 2026.11.28.16808 on round child vgpu-round-c02 (host edi), built from the reviewed tree of code commit b4b9d2d3 with the trial-only ICD fault-injection switch (its own += assignment; default builds compile neither the selector nor the wrappers) and the usual SPIR-V and buffer-copy switches: loaded SYS SHA-256 0186709d matching the package, installed DriverStore ICD selected by the system loader; NATIVE TRIAL PASS. For each of render, signal and completion wait, packet 1 completed, packet 2 reached the selected injected failure, vkQueueWaitIdle and vkDeviceWaitIdle each returned sticky VK_ERROR_DEVICE_LOST three times, a separate executable primary submitted afterwards was refused with zero packet attempts and no render, signal or wait callback, and on a recreated device packet 3 completed with the fence, the byte comparison and both idle calls succeeding (runner test_vulkan_idle_fault_native.c; exact packet traces verified). Limits: the failure is injected by the trial-only ICD switch after a real GPU signal and completion, not by a hardware fault; synchronous transfer queue path only. Evidence: ./evidence.html#vulkan-idle-fault-native-b4b9d2d3. Compute-only submissions execute on the queue worker: vkQueueSubmit returns before they complete, and a later failure is reported as VK_ERROR_DEVICE_LOST by the waits and status queries. The QueueSubmit completion described above applies only to submissions that stay on the caller; the worker failure path is checked offline only (test_vulkan_queue_worker.cpp, group failure-after-return). Worker evidence: ./evidence.html#vulkan-queue-worker-wait-idle-native-7d417f4e.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "Controlled internal Vulkan profile",
+          "Private WDDM callback fixture",
+          "Native signed trial (c02)",
+          "./evidence.html#vulkan-queue-worker-wait-idle-native-7d417f4e"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -839,7 +1081,18 @@
     {
       "api": "OpenGL",
       "name": "GL logic-operation fallback pixel qualification",
-      "description": "Current-source CPU/Wine fallback pixels verified all 16 Boolean operations per channel, overlapping points/lines/triangles within and across draws, color masks, alpha/stencil/scissor/depth effects (including NOOP), blend precedence, framebuffer-sRGB, copied ALPHA/INTENSITY textures, 1D texture XOR, and zero/full polygon-stipple pixels. Production ICD, fragment compiler and fourteen resource/state fixtures built with Werror; all fourteen Wine/D3D11 resource replays passed. The independent review also passed 27,648 shader variants and an exhaustive 1,048,576-case byte oracle. Shader range [1,2) had an initial interrupted exit 143 before a successful retry; its log records a Wine teardown page-fault diagnostic after the variant PASS line. The fixture reported native D3D11.1 output-merger logic-op support disabled and exercised only the shader fallback. Public glLogicOp/state APIs remain Partial. The older WARP receipt 249 applies only to its old exact source patch and EXE; this composition has no current native guest, installed public ICD, or physical GPU qualification."
+      "description": "Current-source CPU/Wine fallback pixels verified all 16 Boolean operations per channel, overlapping points/lines/triangles within and across draws, color masks, alpha/stencil/scissor/depth effects (including NOOP), blend precedence, framebuffer-sRGB, copied ALPHA/INTENSITY textures, 1D texture XOR, and zero/full polygon-stipple pixels. Production ICD, fragment compiler and fourteen resource/state fixtures built with Werror; all fourteen Wine/D3D11 resource replays passed. The independent review also passed 27,648 shader variants and an exhaustive 1,048,576-case byte oracle. Shader range [1,2) had an initial interrupted exit 143 before a successful retry; its log records a Wine teardown page-fault diagnostic after the variant PASS line. The fixture reported native D3D11.1 output-merger logic-op support disabled and exercised only the shader fallback. Public glLogicOp/state APIs remain Partial. The older WARP receipt 249 applies only to its old exact source patch and EXE; this composition has no current native guest, installed public ICD, or physical GPU qualification.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 11,
+        "fields": [
+          "Offline pass",
+          "Controlled CPU/Wine shader fallback",
+          "Resource-backed D3D11 software fixture",
+          "Current-source Werror + 14 Wine fixtures",
+          "./evidence.html#gl-logicop-6f2f787"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -854,7 +1107,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan controlled primary command-buffer reset profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: checked discard and re-record effects. Runner groups: core-basics command-reset; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: checked discard and re-record effects. Runner groups: core-basics command-reset; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 2,
+        "fields": [
+          "Native pass",
+          "Controlled Vulkan single-pool profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -864,7 +1128,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan controlled single-pool free-array profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: surviving command buffers and checked allocator behavior. Runner groups: core-basics empty-work-free-array and command-pool; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: surviving command buffers and checked allocator behavior. Runner groups: core-basics empty-work-free-array and command-pool; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 3,
+        "fields": [
+          "Native pass",
+          "Controlled Vulkan single-pool profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -874,7 +1149,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan controlled empty-recording and no-work submission profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: empty submissions, fence signaling, sentinel preservation, and the ordered A→B→C chain across empty batches. Runner groups: core-basics empty-work-free-array, fence and submit; not device loss or backend call counts; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: empty submissions, fence signaling, sentinel preservation, and the ordered A→B→C chain across empty batches. Runner groups: core-basics empty-work-free-array, fence and submit; not device loss or backend call counts; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 4,
+        "fields": [
+          "Native pass",
+          "Controlled Vulkan single-pool profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -884,12 +1170,34 @@
     {
       "api": "Vulkan",
       "name": "Vulkan bounded Y8 byte-copy command encoder",
-      "description": "Native pass on signed trial miniport 2026.11.28.12006 (runner added in code commit 6efc136f; the runner and shader blobs are byte-identical to the trial's) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c02 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 19b37736 equal to the media, installed ICD selected by the system loader. Runner test_vulkan_transfer_native.exe --require-compute passed twice: 3 groups, 618 submissions, 425 copy results and 256 dispatch completions; a wrong-expectation control failed on a single differing byte. Group y8-copy: the installed ICD's bounded, single-rectangle COPY_BUFFER path, encoded by the miniport, with whole-buffer comparisons for short, odd, multi-region and end-of-buffer copies. Limits: two-rectangle packets and address endpoints are not covered. The trial driver predates later main changes; the evidence applies to the signed 12006 driver. Evidence: ./evidence.html#vulkan-encoder-profiles-native-6efc136f."
+      "description": "Native pass on signed trial miniport 2026.11.28.12006 (runner added in code commit 6efc136f; the runner and shader blobs are byte-identical to the trial's) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c02 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 19b37736 equal to the media, installed ICD selected by the system loader. Runner test_vulkan_transfer_native.exe --require-compute passed twice: 3 groups, 618 submissions, 425 copy results and 256 dispatch completions; a wrong-expectation control failed on a single differing byte. Group y8-copy: the installed ICD's bounded, single-rectangle COPY_BUFFER path, encoded by the miniport, with whole-buffer comparisons for short, odd, multi-region and end-of-buffer copies. Limits: two-rectangle packets and address endpoints are not covered. The trial driver predates later main changes; the evidence applies to the signed 12006 driver. Evidence: ./evidence.html#vulkan-encoder-profiles-native-6efc136f.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 5,
+        "fields": [
+          "Native pass",
+          "Internal NV902D Y8 byte-copy encoder",
+          "Host CPU command-model fixture",
+          "Native signed trial (c02)",
+          "./evidence.html#vulkan-encoder-profiles-native-6efc136f"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "Typed OpenGL texture upload offline profile",
-      "description": "Current-source CPU/Wine upload fixtures verified typed source conversion for supported GL_TEXTURE_1D and GL_TEXTURE_2D image/subimage resource paths. Cases cover signed/unsigned scalar conversion and color-index lookup, float source-kind/value retention through shift/offset/map lookup, bitmap bit order, byte swapping, overlapping unpack rows/skips and checked address arithmetic, 1D ignored row-length/skip state, logical storage/query integration, and deferred display-list input ownership. The reviewer ran eleven current-source Werror fixture builds and private Wine replays, including actual 1D/2D WARP resource pixels. Float-index fractional examples are implementation regression checks only: GL 1.1 leaves fractional precision unspecified. The portable correction case is exact -1.0 with shift=0, offset=0 and a four-entry map selecting entry 3; non-finite float behavior is not claimed. The producer275 Microsoft Basic Render Driver WARP receipt is producer-only for its exact EXE and was not rerun here. Public glTexImage/glTexSubImage functions remain Partial. Explicit border=1 images, client arrays, public installed ICD and physical GPU behavior remain open."
+      "description": "Current-source CPU/Wine upload fixtures verified typed source conversion for supported GL_TEXTURE_1D and GL_TEXTURE_2D image/subimage resource paths. Cases cover signed/unsigned scalar conversion and color-index lookup, float source-kind/value retention through shift/offset/map lookup, bitmap bit order, byte swapping, overlapping unpack rows/skips and checked address arithmetic, 1D ignored row-length/skip state, logical storage/query integration, and deferred display-list input ownership. The reviewer ran eleven current-source Werror fixture builds and private Wine replays, including actual 1D/2D WARP resource pixels. Float-index fractional examples are implementation regression checks only: GL 1.1 leaves fractional precision unspecified. The portable correction case is exact -1.0 with shift=0, offset=0 and a four-entry map selecting entry 3; non-finite float behavior is not claimed. The producer275 Microsoft Basic Render Driver WARP receipt is producer-only for its exact EXE and was not rerun here. Public glTexImage/glTexSubImage functions remain Partial. Explicit border=1 images, client arrays, public installed ICD and physical GPU behavior remain open.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 12,
+        "fields": [
+          "Offline pass",
+          "Internal typed texture upload fixture",
+          "Private CPU/Wine resource path",
+          "11 Werror fixtures + private Wine replay",
+          "./evidence.html#opengl-upload-4b11763"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -914,7 +1222,18 @@
     {
       "api": "OpenGL",
       "name": "OpenGL typed client arrays and interleaved layouts offline profile",
-      "description": "Current-source production ICD and four fixtures built with Werror; current private Wine replay passed 944 typed/API checks and 83 actual resource target/readback draws. Coverage includes GL 1.1 vertex and texture-coordinate SHORT/INT/FLOAT/DOUBLE pointers, all eight color scalar types and normalization, unaligned/strided values, defaults, descriptor/query preservation, client-attrib restore, list timing and copied draw data. All 14 interleaved layouts passed explicit byte-offset oracles and resource draws; existing edge-array and index-pointer regressions passed. Both the original-base unsupported-coordinate negative and a one-component-double-read mutation exited 3 at their intended assertions. Wine requested WARP but reported NVIDIA GeForce GTX 470; this is internal Wine/resource evidence only. Public pointer/draw APIs remain Partial; no native Windows WARP, public installed ICD, guest, or physical-GPU qualification is claimed."
+      "description": "Current-source production ICD and four fixtures built with Werror; current private Wine replay passed 944 typed/API checks and 83 actual resource target/readback draws. Coverage includes GL 1.1 vertex and texture-coordinate SHORT/INT/FLOAT/DOUBLE pointers, all eight color scalar types and normalization, unaligned/strided values, defaults, descriptor/query preservation, client-attrib restore, list timing and copied draw data. All 14 interleaved layouts passed explicit byte-offset oracles and resource draws; existing edge-array and index-pointer regressions passed. Both the original-base unsupported-coordinate negative and a one-component-double-read mutation exited 3 at their intended assertions. Wine requested WARP but reported NVIDIA GeForce GTX 470; this is internal Wine/resource evidence only. Public pointer/draw APIs remain Partial; no native Windows WARP, public installed ICD, guest, or physical-GPU qualification is claimed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 13,
+        "fields": [
+          "Offline pass",
+          "Internal typed client-array fixtures",
+          "Private CPU/Wine resource path",
+          "944 state checks + 83 resource draws; 4 Werror fixtures",
+          "./evidence.html#opengl-client-arrays-7a673fa"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -964,12 +1283,34 @@
     {
       "api": "OpenGL",
       "name": "OpenGL TexGen planes and generated coordinates offline profile",
-      "description": "Current-source production ICD and five positive fixtures built with Werror. Private Wine replays passed 343 TexGen state checks across nine literal API slots and four coordinates, ten actual resource frames, and Texture1D ABI/pixel plus 714 texture-level query regressions. Coverage includes S/T/R/Q enables and mode/plane setters/getters, object/eye plane handling with execution-time inverse transpose, list-owned plane data, texture-matrix resource paths, attribute restoration, and current/raster texture-coordinate queries. Original-base Q-plane and inverse-transpose mutation negatives exited 3 at intended assertions. Portable V2 replay redirected only two known absolute includes in run-local negative copies; source inputs and test logic were unchanged. Wine requested WARP but reported NVIDIA GeForce GTX 470; this is internal Wine/resource evidence only. Public TexGen functions remain Partial; no native Windows WARP, public installed ICD, guest or physical-GPU qualification is claimed."
+      "description": "Current-source production ICD and five positive fixtures built with Werror. Private Wine replays passed 343 TexGen state checks across nine literal API slots and four coordinates, ten actual resource frames, and Texture1D ABI/pixel plus 714 texture-level query regressions. Coverage includes S/T/R/Q enables and mode/plane setters/getters, object/eye plane handling with execution-time inverse transpose, list-owned plane data, texture-matrix resource paths, attribute restoration, and current/raster texture-coordinate queries. Original-base Q-plane and inverse-transpose mutation negatives exited 3 at intended assertions. Portable V2 replay redirected only two known absolute includes in run-local negative copies; source inputs and test logic were unchanged. Wine requested WARP but reported NVIDIA GeForce GTX 470; this is internal Wine/resource evidence only. Public TexGen functions remain Partial; no native Windows WARP, public installed ICD, guest or physical-GPU qualification is claimed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 14,
+        "fields": [
+          "Offline pass",
+          "Internal TexGen/Wine fixtures",
+          "Private CPU/Wine resource path",
+          "343 state checks + 10 frames; texture regressions",
+          "./evidence.html#opengl-texgen-f17828a"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan bounded buffer and memory transfer profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: guarded copies, map and bind checks on the tested heap. Runner groups: test_vulkan_memory.exe (2,571 valid-use checks) on the tested 1 GiB heap; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: guarded copies, map and bind checks on the tested heap. Runner groups: test_vulkan_memory.exe (2,571 valid-use checks) on the tested 1 GiB heap; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 6,
+        "fields": [
+          "Native pass",
+          "Controlled Vulkan one-queue transfer profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "OpenGL",
@@ -979,57 +1320,178 @@
     {
       "api": "OpenGL",
       "name": "OpenGL advisory hint state offline profile",
-      "description": "Current-source production OpenGL ICD and hint/TexGen state and pixel fixtures built with Werror. Private Wine replay passed 1,535 hint checks covering all five GL 1.1 targets, FASTEST/NICEST/DONT_CARE, four typed queries, GL_HINT_BIT and ALL_ATTRIB_BITS restoration, unrelated attribute groups, display-list compile and compile-and-execute timing, invalid targets/modes, Begin/End behavior and stack bounds. The original current-base typed-query negative and snapshot-restore mutation negative each exited 3 at the intended assertion. TexGen regressions passed 343 state checks and ten resource frames. Hints are advisory: no smoothing or rasterization effect is claimed. Later-version mipmap, compression and derivative targets remain invalid. Wine/internal-resource evidence only; no native guest, public installed ICD or physical GPU result is claimed."
+      "description": "Current-source production OpenGL ICD and hint/TexGen state and pixel fixtures built with Werror. Private Wine replay passed 1,535 hint checks covering all five GL 1.1 targets, FASTEST/NICEST/DONT_CARE, four typed queries, GL_HINT_BIT and ALL_ATTRIB_BITS restoration, unrelated attribute groups, display-list compile and compile-and-execute timing, invalid targets/modes, Begin/End behavior and stack bounds. The original current-base typed-query negative and snapshot-restore mutation negative each exited 3 at the intended assertion. TexGen regressions passed 343 state checks and ten resource frames. Hints are advisory: no smoothing or rasterization effect is claimed. Later-version mipmap, compression and derivative targets remain invalid. Wine/internal-resource evidence only; no native guest, public installed ICD or physical GPU result is claimed.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 15,
+        "fields": [
+          "Offline pass",
+          "OpenGL advisory state and query profile",
+          "Source-included production ICD state fixture",
+          "Werror + 1,535 hint checks; TexGen regressions",
+          "./evidence.html#opengl-hints-be5f25c"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "OpenGL atomic DrawPixels/CopyPixels resource-pixel offline profile",
-      "description": "Current-source Werror production ICD and seven focused fixtures passed internal Wine/resource pixel checks for DrawPixels and CopyPixels, feedback raster preservation/loop closure, selection records, pixel-transfer readback, ClearAccum and logic pixels. DrawPixels covered RGBA/index/depth/stencil, pixel transfer, zoom, masks/scissor, depth/stencil and attachment guards. CopyPixels covered color/depth/stencil across D16/D24S8/D32, transfer-once, overlap snapshots, zoom, fragment operations and display-list live source/state. Feedback/selection tests retained raster position and closed loop edges across internal batches. The original261 and current-tree negative float-index assertions both failed at the intended GL_FLOAT -1 I_TO_RGBA lookup. The decoded production HLSL, macros, cache axes, fragment layout and texture modes match accepted logic source; this supports reuse of the prior shader matrix and is not a new matrix run. Wine requested WARP but reported NVIDIA GeForce GTX 470; this remains internal Wine/resource evidence only. Public glDrawPixels and glCopyPixels remain Partial; public WGL/installed ICD routing, native guest, visible front presentation, and physical GPU behavior remain unqualified. Fractional float-index precision is implementation bounded."
+      "description": "Current-source Werror production ICD and seven focused fixtures passed internal Wine/resource pixel checks for DrawPixels and CopyPixels, feedback raster preservation/loop closure, selection records, pixel-transfer readback, ClearAccum and logic pixels. DrawPixels covered RGBA/index/depth/stencil, pixel transfer, zoom, masks/scissor, depth/stencil and attachment guards. CopyPixels covered color/depth/stencil across D16/D24S8/D32, transfer-once, overlap snapshots, zoom, fragment operations and display-list live source/state. Feedback/selection tests retained raster position and closed loop edges across internal batches. The original261 and current-tree negative float-index assertions both failed at the intended GL_FLOAT -1 I_TO_RGBA lookup. The decoded production HLSL, macros, cache axes, fragment layout and texture modes match accepted logic source; this supports reuse of the prior shader matrix and is not a new matrix run. Wine requested WARP but reported NVIDIA GeForce GTX 470; this remains internal Wine/resource evidence only. Public glDrawPixels and glCopyPixels remain Partial; public WGL/installed ICD routing, native guest, visible front presentation, and physical GPU behavior remain unqualified. Fractional float-index precision is implementation bounded.",
+      "carry": {
+        "after": "glCopyPixels",
+        "order": 0,
+        "fields": [
+          "Offline pass",
+          "Partial OpenGL resource-pixel profile",
+          "Source-included production ICD fixtures",
+          "Werror + seven focused Wine fixtures",
+          "./evidence.html#opengl-pixels-2b64963"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "OpenGL typed query conversion offline profile",
-      "description": "Current-source Werror production ICD and six focused private Wine fixtures passed 1,295 typed-query checks and relevant regressions. The query cases cover boolean zero/nonzero conversion, direct integer/enum casts, bounded floating-to-GLint conversion (signed saturation, NaN to zero, nearest rounding), three legal matrix query cases and explicit normalized color/normal/depth paths. Defensive nonfinite/out-of-range policy is not a portable conformance claim. The current-base legal-query negative and rounding-to-truncation mutation negative exited 3 at their intended assertions. Related regressions passed 1,535 hint checks, 343 TexGen state checks, ten resource frames, color-attrib and pixel-store/transfer checks. Actual decoded production HLSL plus macros/cache/layout/modes match the accepted logic contract; this supports reusing the previous shader matrix and is not a new matrix run. Full Get pname coverage remains incomplete. CPU/Wine internal evidence only; no native guest, public installed ICD or physical GPU claim is made."
+      "description": "Current-source Werror production ICD and six focused private Wine fixtures passed 1,295 typed-query checks and relevant regressions. The query cases cover boolean zero/nonzero conversion, direct integer/enum casts, bounded floating-to-GLint conversion (signed saturation, NaN to zero, nearest rounding), three legal matrix query cases and explicit normalized color/normal/depth paths. Defensive nonfinite/out-of-range policy is not a portable conformance claim. The current-base legal-query negative and rounding-to-truncation mutation negative exited 3 at their intended assertions. Related regressions passed 1,535 hint checks, 343 TexGen state checks, ten resource frames, color-attrib and pixel-store/transfer checks. Actual decoded production HLSL plus macros/cache/layout/modes match the accepted logic contract; this supports reusing the previous shader matrix and is not a new matrix run. Full Get pname coverage remains incomplete. CPU/Wine internal evidence only; no native guest, public installed ICD or physical GPU claim is made.",
+      "carry": {
+        "after": "glGetIntegerv",
+        "order": 0,
+        "fields": [
+          "Offline pass",
+          "Internal typed-query conversion profile",
+          "Source-included production ICD fixtures",
+          "Werror + six focused Wine fixtures; 1,295 query checks",
+          "./evidence.html#opengl-query-2ba8a08"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan controlled fence and binary semaphore synchronization profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: fence states, timeouts, semaphore relay and checked copies in the separate synchronized submit group. Runner groups: core-basics groups fence and submit; not UINT64_MAX waits, same-batch semaphore reuse or device loss; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: fence states, timeouts, semaphore relay and checked copies in the separate synchronized submit group. Runner groups: core-basics groups fence and submit; not UINT64_MAX waits, same-batch semaphore reuse or device loss; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "vkQueueSubmit",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Controlled single synchronous transfer-queue profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "OpenGL viewport and attribute group offline profile",
-      "description": "Current-source Werror production ICD and nine fixtures built. Private Wine replay passed 71 viewport/attribute checks and seven focused positives: attribute groups, hints, TexGen state and resource frames, color attributes, feedback edges and selection. Two expected-negative fixtures exited 3 at the intended viewport assertion. Coverage includes validated viewport arguments, display-list COMPILE/COMPILE_AND_EXECUTE behavior, GL_VIEWPORT_BIT restoration of viewport/depth range, GL_TRANSFORM_BIT restoration of matrix mode/normalize/clip state, and GL_POLYGON_BIT cull enable/face/winding state. Matrix contents remain changed. The fixture checks group masks and GL_ALL_ATTRIB_BITS. A pre-existing cull_face display-list behavior is outside this increment; comprehensive polygon list behavior is not established. Decoded HLSL and macro/cache/layout/texture-mode contract matches accepted logic source; previous shader matrix reused, not rerun. This is CPU/Wine state evidence only; no native guest, public installed ICD, rendered-pixel or physical GPU qualification is claimed."
+      "description": "Current-source Werror production ICD and nine fixtures built. Private Wine replay passed 71 viewport/attribute checks and seven focused positives: attribute groups, hints, TexGen state and resource frames, color attributes, feedback edges and selection. Two expected-negative fixtures exited 3 at the intended viewport assertion. Coverage includes validated viewport arguments, display-list COMPILE/COMPILE_AND_EXECUTE behavior, GL_VIEWPORT_BIT restoration of viewport/depth range, GL_TRANSFORM_BIT restoration of matrix mode/normalize/clip state, and GL_POLYGON_BIT cull enable/face/winding state. Matrix contents remain changed. The fixture checks group masks and GL_ALL_ATTRIB_BITS. A pre-existing cull_face display-list behavior is outside this increment; comprehensive polygon list behavior is not established. Decoded HLSL and macro/cache/layout/texture-mode contract matches accepted logic source; previous shader matrix reused, not rerun. This is CPU/Wine state evidence only; no native guest, public installed ICD, rendered-pixel or physical GPU qualification is claimed.",
+      "carry": {
+        "after": "glPopAttrib",
+        "order": 0,
+        "fields": [
+          "Offline pass",
+          "Bounded viewport and three attribute-group state profile",
+          "Source-included production ICD fixtures",
+          "Werror + 71 focused checks; seven positive replays",
+          "./evidence.html#opengl-attributes-6c069c2"
+        ]
+      }
     },
     {
       "api": "OpenGL",
       "name": "OpenGL evaluator attribute state offline profile",
-      "description": "Current-source Werror production ICD and nine evaluator fixture builds passed. Seven positive private Wine fixtures passed, including 1,119 evaluator state checks across 18 targets. GL_EVAL_BIT restores Map1/Map2 enable flags, grids and AUTO_NORMAL; map definitions remain outside attribute groups and persist across push/pop. The fixture checks EVAL/ALL/ENABLE/CURRENT masks, queries, nested state, display-list behavior and existing evaluator consumers. The original-base and enable-clear mutation negatives exited 3 at their intended assertions with GL_NO_ERROR. Decoded production HLSL, macros, cache axes, fragment layout and texture modes match the accepted logic contract; this permits reuse of the earlier shader matrix only, and no new matrix was run. This is bounded CPU/Wine state evidence: evaluator pixel output, full evaluator API behavior, public installed ICD, native guest and physical GPU remain unqualified."
+      "description": "Current-source Werror production ICD and nine evaluator fixture builds passed. Seven positive private Wine fixtures passed, including 1,119 evaluator state checks across 18 targets. GL_EVAL_BIT restores Map1/Map2 enable flags, grids and AUTO_NORMAL; map definitions remain outside attribute groups and persist across push/pop. The fixture checks EVAL/ALL/ENABLE/CURRENT masks, queries, nested state, display-list behavior and existing evaluator consumers. The original-base and enable-clear mutation negatives exited 3 at their intended assertions with GL_NO_ERROR. Decoded production HLSL, macros, cache axes, fragment layout and texture modes match the accepted logic contract; this permits reuse of the earlier shader matrix only, and no new matrix was run. This is bounded CPU/Wine state evidence: evaluator pixel output, full evaluator API behavior, public installed ICD, native guest and physical GPU remain unqualified.",
+      "carry": {
+        "after": "24 vertex slots stored-coordinate replay",
+        "order": 16,
+        "fields": [
+          "Offline pass",
+          "Bounded GL_EVAL_BIT state profile",
+          "Source-included production ICD fixtures",
+          "Werror + 1,119 evaluator state checks; seven positive replays",
+          "./evidence.html#opengl-evaluator-6312930"
+        ]
+      }
     },
     {
       "api": "Direct3D 10",
       "name": "D3D10 CheckCounter capability-query offline profile",
-      "description": "Current-source Werror SDK/WDK UMD DLL and focused fixture builds passed; private Wine replay passed 376 checks through typed D3D10/10.1/11 callback tables. All 18 optional runtime-defined counter IDs return DXGI_DDI_ERR_UNSUPPORTED; identifiers outside the range, including unadvertised device-dependent IDs, return E_INVALIDARG. The query preserves output buffers and canaries on failure, remains safe after device loss, and handles an absent callback. CheckCounterInfo still advertises zero counters. The full UMD draw/lifetime regression passed. The original-base and invalid-ID misclassification negatives exited 3 at their intended assertions. This checks only the no-counter capability-query error contract; no counter measurement, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified."
+      "description": "Current-source Werror SDK/WDK UMD DLL and focused fixture builds passed; private Wine replay passed 376 checks through typed D3D10/10.1/11 callback tables. All 18 optional runtime-defined counter IDs return DXGI_DDI_ERR_UNSUPPORTED; identifiers outside the range, including unadvertised device-dependent IDs, return E_INVALIDARG. The query preserves output buffers and canaries on failure, remains safe after device loss, and handles an absent callback. CheckCounterInfo still advertises zero counters. The full UMD draw/lifetime regression passed. The original-base and invalid-ID misclassification negatives exited 3 at their intended assertions. This checks only the no-counter capability-query error contract; no counter measurement, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified.",
+      "carry": {
+        "after": "D24 4x MSAA quality query",
+        "order": 0,
+        "fields": [
+          "Offline pass",
+          "Bounded no-counter query error contract",
+          "Source-included UMD callback fixture",
+          "Werror + 376 checks; full UMD draw regression",
+          "./evidence.html#d3d-counter-31905a6"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan transfer command callback offline profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: native fill, update and recorded-data effects. Runner groups: memory fill-buffer, update-buffer and mixed-submission; transfer-commands barriers; trim in core-basics; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: native fill, update and recorded-data effects. Runner groups: memory fill-buffer, update-buffer and mixed-submission; transfer-commands barriers; trim in core-basics; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 7,
+        "fields": [
+          "Native pass",
+          "Single synchronous transfer-queue callback profile",
+          "Source-included ICD and C6 fixtures",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Direct3D 10",
       "name": "D3D10 CheckMultisampleQualityLevels capability-query offline profile",
-      "description": "Current-source Werror SDK/WDK UMD DLL, focused query fixture and full UMD draw regression built. Private Wine replay passed 43,643 checks across 121 non-UNKNOWN/non-FORCE SDK format identities, ten sample-count values, two existing 4x support gates, two prior-device-loss states and typed D3D10/10.1/11 callback tables. For a known SDK format, SampleCount 1 returns one quality level regardless of resource/renderability support; unsupported sample counts return zero. Invalid formats and null output report E_INVALIDARG through the runtime callback. Existing 4x D24 and gated RGBA8/sRGB results are retained, and the query remains answerable after device loss. The original-base and format-validation-bypass negatives exited 3 at their intended caller-visible assertions. This is CPU/Wine callback evidence only; no MSAA resource creation, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified."
+      "description": "Current-source Werror SDK/WDK UMD DLL, focused query fixture and full UMD draw regression built. Private Wine replay passed 43,643 checks across 121 non-UNKNOWN/non-FORCE SDK format identities, ten sample-count values, two existing 4x support gates, two prior-device-loss states and typed D3D10/10.1/11 callback tables. For a known SDK format, SampleCount 1 returns one quality level regardless of resource/renderability support; unsupported sample counts return zero. Invalid formats and null output report E_INVALIDARG through the runtime callback. Existing 4x D24 and gated RGBA8/sRGB results are retained, and the query remains answerable after device loss. The original-base and format-validation-bypass negatives exited 3 at their intended caller-visible assertions. This is CPU/Wine callback evidence only; no MSAA resource creation, D3D11 admission, native guest, runtime-created device or physical GPU behavior is qualified.",
+      "carry": {
+        "after": "D24 4x MSAA quality query",
+        "order": 1,
+        "fields": [
+          "Offline pass",
+          "Bounded multisample quality-query contract",
+          "Source-included UMD callback fixture",
+          "Werror + 43,643 query checks; full draw regression",
+          "./evidence.html#d3d-msaa-query-96d0f50"
+        ]
+      }
     },
     {
       "api": "Direct3D 10",
       "name": "D3D10 CheckFormatSupport error-contract offline profile",
-      "description": "Current-source Werror SDK/WDK UMD DLL, focused format-query fixture and full UMD draw regression built. Private Wine replay passed 8,795 checks across 121 official SDK format identities, RG32/4x gates, prior-device-loss state and typed D3D10/10.1/11 callback tables; the dependent multisample query fixture passed 43,643 checks. Null output reports E_INVALIDARG, while nonexistent, UNKNOWN and reserved format IDs report E_FAIL through the runtime callback. Invalid-device and absent-callback paths remain safe; output guards and existing profile bits are preserved. Original-silent-failure and wrong-error-class negatives exited 3 at their intended caller-visible assertions. This covers the bounded error contract only: mandatory-format capability gaps remain open. CPU/Wine callback evidence only; no runtime-created D3D device, native guest or physical GPU behavior is qualified."
+      "description": "Current-source Werror SDK/WDK UMD DLL, focused format-query fixture and full UMD draw regression built. Private Wine replay passed 8,795 checks across 121 official SDK format identities, RG32/4x gates, prior-device-loss state and typed D3D10/10.1/11 callback tables; the dependent multisample query fixture passed 43,643 checks. Null output reports E_INVALIDARG, while nonexistent, UNKNOWN and reserved format IDs report E_FAIL through the runtime callback. Invalid-device and absent-callback paths remain safe; output guards and existing profile bits are preserved. Original-silent-failure and wrong-error-class negatives exited 3 at their intended caller-visible assertions. This covers the bounded error contract only: mandatory-format capability gaps remain open. CPU/Wine callback evidence only; no runtime-created D3D device, native guest or physical GPU behavior is qualified.",
+      "carry": {
+        "after": "D24 4x MSAA quality query",
+        "order": 2,
+        "fields": [
+          "Offline pass",
+          "Bounded format-query error contract",
+          "Source-included UMD callback fixture",
+          "Werror + 8,795 format checks + 43,643 multisample checks",
+          "./evidence.html#d3d-format-query-8a627b9"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "Vulkan secondary command-buffer replay offline profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: recorded and re-recorded copy observations in the separate transfer runner. Runner groups: test_vulkan_transfer_commands.exe vkCmdExecuteCommands sections; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: recorded and re-recorded copy observations in the separate transfer runner. Runner groups: test_vulkan_transfer_commands.exe vkCmdExecuteCommands sections; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 8,
+        "fields": [
+          "Native pass",
+          "Single synchronous transfer-queue callback profile",
+          "Source-included ICD and C6 fixtures",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -1064,7 +1526,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan host event lifecycle offline profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: 64-event status, set, reset and allocator evidence. Runner groups: core-basics event; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: 64-event status, set, reset and allocator evidence. Runner groups: core-basics event; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 9,
+        "fields": [
+          "Native pass",
+          "Vulkan 1.0 host event operations on a controlled device",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -1114,7 +1587,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan linear R8 image transfer offline profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: only the tested aligned 1D and 2D copies and observed layouts. Runner groups: test_vulkan_images.exe graphics copy sections (5,397 checks); all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: only the tested aligned 1D and 2D copies and observed layouts. Runner groups: test_vulkan_images.exe graphics copy sections (5,397 checks); all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 10,
+        "fields": [
+          "Native pass",
+          "R8_UNORM linear transfer-only image profile",
+          "Private Windows ABI/KMT callback fixture",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -1144,7 +1628,18 @@
     {
       "api": "Vulkan",
       "name": "Vulkan KHR requirements2/bind2 dispatch offline profile",
-      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: enabled extension calls and checked resource bindings. Runner groups: memory groups buffer-objects and bind2-and-churn; images groups image-objects, bind-and-layout and dispatch; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068."
+      "description": "Native pass for valid-use behaviour on signed trial miniport 2026.11.28.11009 built from the reviewed tree of code commit 67360068 with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1 (shader compiler from the same tree), installed on round child vgpu-round-c01 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 b7a501c4 matching the media; core-basics found the installed DriverStore ICD by loader discovery and the memory, transfer-commands and images runners loaded it exclusively. Reviewed scope: enabled extension calls and checked resource bindings. Runner groups: memory groups buffer-objects and bind2-and-churn; images groups image-objects, bind-and-layout and dispatch; all four runners exited 0. Fault injection, invalid-usage rejection and internal callback-byte assertions remain offline evidence. Evidence: ./evidence.html#vulkan-transfer-profiles-native-67360068.",
+      "carry": {
+        "after": "vkBindImageMemory2KHR",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Vulkan 1.0 KHR requirements2 and bind2 dispatch only",
+          "Private WDDM callback and direct-loader fixtures",
+          "Native signed trial (c01)",
+          "./evidence.html#vulkan-transfer-profiles-native-67360068"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -3354,22 +3849,66 @@
     {
       "api": "Vulkan",
       "name": "vkGetPhysicalDeviceInternalHandleNV",
-      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). Physical-device command: vkGetDeviceProcAddr would be NULL for a supported command too, so the three ICD-side lookups carry this row. This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472."
+      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). Physical-device command: vkGetDeviceProcAddr would be NULL for a supported command too, so the three ICD-side lookups carry this row. This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472.",
+      "carry": {
+        "after": "VK_EXT_shader_subgroup_partitioned",
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c01 unsupported-dispatch sweep",
+          "./evidence.html#vulkan-unsupported-vendor-optional-51adc472"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "vkGetDeviceInternalHandleNV",
-      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472."
+      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472.",
+      "carry": {
+        "after": "VK_EXT_shader_subgroup_partitioned",
+        "order": 2,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c01 unsupported-dispatch sweep",
+          "./evidence.html#vulkan-unsupported-vendor-optional-51adc472"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "vkGetQueueInternalHandleNV",
-      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472."
+      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472.",
+      "carry": {
+        "after": "VK_EXT_shader_subgroup_partitioned",
+        "order": 3,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c01 unsupported-dispatch sweep",
+          "./evidence.html#vulkan-unsupported-vendor-optional-51adc472"
+        ]
+      }
     },
     {
       "api": "Vulkan",
       "name": "vkGetCommandBufferInternalHandleNV",
-      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472."
+      "description": "Native pass for unsupported dispatch only: verified absence on the released device, round child vgpu-round-c01 (host edi), 2026-11-27 15:58-15:59 +02:00, reset onto the clean base b0002 inside the slot lock; Windows 11 guest with the released WDDM miniport 2026.11.27.357 (status OK, Code 0 after every run), device 10de:26b1 (Open Source vGPU (NVIDIA RTX 6000 Ada, transfer only), API 1.0, one transfer-only queue family); ICD built from the handoff base 85911642 (ICD source not changed by this patch; SHA-256 9c60f26e); the merged tree passes the same sweep offline, 242/242), run twice both through the guest Khronos loader vulkan-1.dll 1.3.300 (SHA-256 591d4c31) and directly on the ICD entry points. windrivers2/tests/test_vulkan_unsupported.cpp (table generated from vk.xml plus the verbatim VK_NV_internal_handle registry excerpt by tools/gen_vulkan_unsupported.py): commands_passed=242/242 on both paths, checks=2908 failures=0, robustness 38/0, RESULT PASS. The providing extension VK_NV_internal_handle is not advertised in the instance or device extension list; on vkCreateDevice, enabling VK_NV_internal_handle is refused with VK_ERROR_EXTENSION_NOT_PRESENT while a control without it is created (refusal attributable to this extension); the name is not dispatchable: vkGetDeviceProcAddr returns NULL (plain device, device with every advertised extension, and each dependency-only control device) through the loader and on the ICD, and the ICD's vk_icdGetInstanceProcAddr (instance and NULL) and vk_icdGetPhysicalDeviceProcAddr return NULL (6 NULL lookups on the ICD path); mutant ICDs that expose the name through any of these lookups fail the row (all four offline; the vkGetDeviceProcAddr mutant also natively). This is verified absence / unsupported dispatch only: the command has no implementation (the driver defines no interop interface that hands out internal GPU object handles), and no implementation, recording, execution or rendering credit is given. VK_NV_internal_handle is absent from the pinned system registry (header 363); the sweep takes its command and extension entries from a verbatim excerpt of upstream vk.xml header 369 (tests/vulkan_registry_supplement.xml). Evidence: ./evidence.html#vulkan-unsupported-vendor-optional-51adc472.",
+      "carry": {
+        "after": "VK_EXT_shader_subgroup_partitioned",
+        "order": 4,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c01 unsupported-dispatch sweep",
+          "./evidence.html#vulkan-unsupported-vendor-optional-51adc472"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -5244,7 +5783,18 @@
     {
       "api": "Vulkan",
       "name": "Private Ada QMD completion encoder",
-      "description": "Native pass on signed trial miniport 2026.11.28.12006 (runner added in code commit 6efc136f; the runner and shader blobs are byte-identical to the trial's) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c02 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 19b37736 equal to the media, installed ICD selected by the system loader. Runner test_vulkan_transfer_native.exe --require-compute passed twice: 3 groups, 618 submissions, 425 copy results and 256 dispatch completions; a wrong-expectation control failed on a single differing byte. Group qmd-completion: 256 single-workgroup, single-invocation launches (192 one-dispatch submissions and 64 dispatches in one command buffer into disjoint aligned ranges) with shader-to-host visibility and full target comparison. Limits: single-workgroup completions only; multi-workgroup completion is not claimed and the field-by-field encoding test stays offline. The trial driver predates later main changes; the evidence applies to the signed 12006 driver. Evidence: ./evidence.html#vulkan-encoder-profiles-native-6efc136f."
+      "description": "Native pass on signed trial miniport 2026.11.28.12006 (runner added in code commit 6efc136f; the runner and shader blobs are byte-identical to the trial's) with the internal switches OSVGPU_INTERNAL_SPIRV_SUBMIT=1, OSVGPU_INTERNAL_SPIRV_COMPUTE=1, OSVGPU_INTERNAL_SPIRV_RASTER_STATE=1, OSVGPU_INTERNAL_SPIRV_OUTPUT_STATE=1 and OSVGPU_INTERNAL_VULKAN_BUFFER_COPY=1, installed on round child vgpu-round-c02 (host edi) on 2026-11-28 after a reset onto the clean base: loaded SYS SHA-256 19b37736 equal to the media, installed ICD selected by the system loader. Runner test_vulkan_transfer_native.exe --require-compute passed twice: 3 groups, 618 submissions, 425 copy results and 256 dispatch completions; a wrong-expectation control failed on a single differing byte. Group qmd-completion: 256 single-workgroup, single-invocation launches (192 one-dispatch submissions and 64 dispatches in one command buffer into disjoint aligned ranges) with shader-to-host visibility and full target comparison. Limits: single-workgroup completions only; multi-workgroup completion is not claimed and the field-by-field encoding test stays offline. The trial driver predates later main changes; the evidence applies to the signed 12006 driver. Evidence: ./evidence.html#vulkan-encoder-profiles-native-6efc136f.",
+      "carry": {
+        "after": "Guarded WDDM transfer queue opener",
+        "order": 11,
+        "fields": [
+          "Native pass",
+          "Offline encoder format",
+          "Native C11 test fixture",
+          "Native signed trial (c02)",
+          "./evidence.html#vulkan-encoder-profiles-native-6efc136f"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -5499,7 +6049,18 @@
     {
       "api": "Vulkan",
       "name": "VK_ARM_cooperative_matrix_layouts",
-      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772."
+      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772.",
+      "carry": {
+        "after": "VK_KHR_extended_flags",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c03 extension absence (17030)",
+          "./evidence.html#vulkan-extension-absence-sweep-ea0fb772"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -5999,7 +6560,18 @@
     {
       "api": "Vulkan",
       "name": "VK_EXT_vertex_address_binding_unrestricted",
-      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and a device creation request naming this extension with its full dependency closure (the refusal shows the complete request was rejected; enumeration and NULL lookup establish the absence of this extension) is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772."
+      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and a device creation request naming this extension with its full dependency closure (the refusal shows the complete request was rejected; enumeration and NULL lookup establish the absence of this extension) is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772.",
+      "carry": {
+        "after": "vkCmdSetPrimitiveRestartIndexEXT",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c03 extension absence (17030)",
+          "./evidence.html#vulkan-extension-absence-sweep-ea0fb772"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -6249,7 +6821,18 @@
     {
       "api": "Vulkan",
       "name": "VK_KHR_maintenance12",
-      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772."
+      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772.",
+      "carry": {
+        "after": "vkCmdSetPrimitiveRestartIndexEXT",
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c03 extension absence (17030)",
+          "./evidence.html#vulkan-extension-absence-sweep-ea0fb772"
+        ]
+      }
     },
     {
       "api": "Vulkan",
@@ -6604,7 +7187,18 @@
     {
       "api": "Vulkan",
       "name": "VK_NV_internal_handle",
-      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772."
+      "description": "Native pass, scope Vulkan 1.0 extension absence only, on the default build (release-357 transfer-only profile): signed trial 2026.11.28.17030 with default switches on round child vgpu-round-c03 (host edi). Through both the system loader with exclusive direct driver loading and the installed ICD, on a live 1.0 device: the extension is not enumerated, every registry command of it returns NULL from the device, and an isolated device creation request naming only this extension is refused with VK_ERROR_EXTENSION_NOT_PRESENT. This records absence only; it says nothing about the extension's function. Evidence: ./evidence.html#vulkan-extension-absence-sweep-ea0fb772.",
+      "carry": {
+        "after": "VK_EXT_shader_subgroup_partitioned",
+        "order": 0,
+        "fields": [
+          "Native pass",
+          "Profile query required",
+          "Installable runtime",
+          "Native c03 extension absence (17030)",
+          "./evidence.html#vulkan-extension-absence-sweep-ea0fb772"
+        ]
+      }
     },
     {
       "api": "Vulkan",

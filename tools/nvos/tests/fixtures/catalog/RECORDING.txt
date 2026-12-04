@@ -11,3 +11,8 @@ the tracked catalogue. Its diff and the complete recording are in the handoff.
 Run with NVOS_RECORDING_INPUTS, NVOS_RECORDING_SDK NVOS_RECORDING_LEGACY, NVOS_RECORDING_CLONE, and NVOS_RECORDING_GENERATED_CLONE:
   cargo test --offline --locked -j4 -p nvos --no-fail-fast -- --ignored --nocapture
 The first clone contains the batch-base catalogue. The second contains the recorded output.
+
+For PT-40-6 and later, copy the candidate accepted-row-evidence.json and
+catalog-carried-keys.txt into windrivers2/nvos/ in both private clones. Keep
+the original recorded legacy output. The tests compare the candidate's bytes
+with that recording and check that all 54 pinned rows equal the tracked rows.
