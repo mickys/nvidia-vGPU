@@ -253,6 +253,15 @@ static void serialize_dxbc(void)
     CHECK(dlclose(lib) == 0);
 }
 
+static void match_native(const char *fixtures, const char *name, const program *out)
+{
+    char path[4096];
+    shader_path(path, fixtures, name, "code");
+    match_file(path, out->code, out->code_bytes);
+    shader_path(path, fixtures, name, "sph");
+    match_file(path, out->sph, sizeof(out->sph));
+}
+
 static void replay_colour(void)
 {
     capture records[2];
@@ -270,10 +279,7 @@ static void replay_colour(void)
         const char *fixtures = ctest_path("../tools/rounds/tests/fixtures/pt39-shader");
         shader_path(path, fixtures, name, "tokens");
         match_file(path, req.code, 4 * req.dwords);
-        shader_path(path, fixtures, name, "code");
-        match_file(path, out.code, out.code_bytes);
-        shader_path(path, fixtures, name, "sph");
-        match_file(path, out.sph, sizeof(out.sph));
+        match_native(fixtures, name, &out);
         api.release(&out);
         CHECK(!out.code);
     }
@@ -282,13 +288,17 @@ static void replay_colour(void)
 
 static void replay_opt_ins(unsigned flags, int vertex_status, int buffer_status)
 {
-    char *text = ctest_read_file(ctest_path("../tools/rounds/tests/fixtures/pt39-shader/opt-ins.trace"), NULL);
+    const char *fixtures = ctest_path("../tools/rounds/tests/fixtures/pt39-shader");
+    char path[4096];
+    shader_path(path, fixtures, "opt-ins", "trace");
+    char *text = ctest_read_file(path, NULL);
     capture records[2];
     CHECK(read_captures(text, records, COUNT(records)) == COUNT(records));
     free(text);
     CHECK(records[0].first[BEGIN] == 3 && records[0].first[STAGE] == 1);
     CHECK(records[1].first[BEGIN] == 4 && records[1].first[STAGE] == 0);
     const int expected[] = {vertex_status, buffer_status};
+    const char *const names[] = {"opt-ins-vertex", "opt-ins-buffer"};
     bridge api = load_bridge();
     for (size_t i = 0; i < COUNT(records); ++i) {
         signature rows[2][MAX_SIGNATURES];
@@ -299,6 +309,8 @@ static void replay_opt_ins(unsigned flags, int vertex_status, int buffer_status)
         CHECKF(status == expected[i], "stage %u: status %d, expected %d: %.200s",
                req.stage, status, expected[i], error);
         CHECK(status ? (!out.code && *error) : (out.code && !*error));
+        if (!status)
+            match_native(fixtures, names[i], &out);
         api.release(&out);
         CHECK(!out.code);
     }

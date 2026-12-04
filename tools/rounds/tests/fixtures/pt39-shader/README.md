@@ -15,6 +15,10 @@ contains no guest captures.
   from its full CPU replay. `opt-ins.trace` transcribes the vertex ID and typed
   float buffer shaders in the same format. Its four JSON files are the legacy
   replay summaries for the four combinations of CLI opt-ins.
+  The legacy recorder also produced `opt-ins-vertex.{code,sph}` (shader 0
+  with `--zero-based-vertex-id`) and `opt-ins-buffer.{code,sph}` (shader 1
+  with `--buffer-loads`). Recording with both flags gave the same native
+  bytes for each shader.
 - `frontend-native-check.json` and `colour.{vs,ps}.{dxbc,code,sph}` are the
   manifest and baselines from the legacy frontend run with `--nak-probe`.
   `bridge-check.json` is the legacy compiler bridge report.
@@ -48,4 +52,4 @@ contains no guest captures.
 | Capture completeness, PID pairing, bounded fields, framing and identity deduplication | `incomplete_and_deduplicated` |
 | DXBC signatures, tokens and unknown system values | `serialize_dxbc` |
 | Colour CPU replay and native output bytes | `replay_colour` |
-| CPU compilation with replay opt-ins | `replay_default`, `replay_zero_based_vertex_id`, `replay_buffer_loads`, `replay_both_opt_ins` |
+| Replay opt-in status and native code and SPH bytes on success | `replay_default`, `replay_zero_based_vertex_id`, `replay_buffer_loads`, `replay_both_opt_ins` |
