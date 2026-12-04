@@ -737,8 +737,64 @@ fn terminate_step(child: &mut Child) -> io::Result<()> {
 }
 
 pub(crate) fn run(command: &mut Command, timeout: Duration) -> io::Result<()> {
-    let local = Mutex::new(None);
-    run_step(command, timeout, IMPORT_STEP.get().unwrap_or(&local), terminate_step)
+    run_with(command, timeout, &Mutex::new(None), terminate_step)
+}
+
+fn run_with(
+    command: &mut Command,
+    timeout: Duration,
+    local: &Mutex<Option<Child>>,
+    terminate: impl FnOnce(&mut Child) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(active) = IMPORT_STEP.get() {
+        return run_step(command, timeout, active, terminate);
+    }
+    run_step(command, timeout, local, |child| {
+        terminate_local_step(child, terminate, crate::job::signal_group)
+    })
+}
+
+// DESIGN §8.4 requires a timeout to return a defined status. This is a
+// separate reap window after the group termination attempt, not a TERM grace.
+const FORCED_REAP_LIMIT: Duration = Duration::from_secs(2);
+
+fn terminate_local_step(
+    child: &mut Child,
+    terminate: impl FnOnce(&mut Child) -> io::Result<()>,
+    signal_group: impl FnOnce(i32, i32) -> io::Result<bool>,
+) -> io::Result<()> {
+    let Err(error) = terminate(child) else {
+        return Ok(());
+    };
+
+    // Replay and driver builds have no import supervisor to retry. Keep the
+    // leader unreaped until after signaling so the process group ID is reserved.
+    let cleanup = (|| -> io::Result<()> {
+        let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
+        let group = signal_group(pgid, libc::SIGKILL);
+        if !matches!(group, Ok(true)) {
+            child.kill()?;
+        }
+        let start = Instant::now();
+        while child.try_wait()?.is_none() {
+            let remaining = FORCED_REAP_LIMIT.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::other(format!(
+                    "leader {pgid} still live after {} seconds",
+                    FORCED_REAP_LIMIT.as_secs()
+                )));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+        group.map(|_| ())
+    })();
+    match cleanup {
+        Ok(()) => Err(error),
+        Err(cleanup) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; forced step cleanup failed: {cleanup}"),
+        )),
+    }
 }
 
 fn run_step(
@@ -776,7 +832,7 @@ fn wait_step(
             };
         }
         if start.elapsed() >= timeout {
-            // Keep the child registered on failure so the EOF monitor can make its one stop attempt.
+            // Keep the handle on failure. In the import worker the EOF monitor can retry.
             terminate(child)?;
             *step = None;
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command:?}")));
@@ -1113,6 +1169,112 @@ mod tests {
         assert_eq!(
             refusal.unwrap_err().to_string(),
             "previous import step is still registered"
+        );
+    }
+
+    fn injected_termination_failure() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, "injected termination failure")
+    }
+
+    fn live_group_members(pgid: i32) -> Vec<i32> {
+        crate::job::processes()
+            .unwrap()
+            .into_iter()
+            .filter(|stat| stat.pgid == pgid && !stat.zombie)
+            .map(|stat| stat.pid)
+            .collect()
+    }
+
+    #[test]
+    fn local_run_kills_and_reaps_sigterm_ignoring_group_after_failed_stop() {
+        assert!(IMPORT_STEP.get().is_none());
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; /bin/sleep 30 & wait"]);
+        let mut pgid = None;
+        let mut ignored_term = false;
+        let mut injected_at = None;
+        let active = Mutex::new(None);
+        let failure = run_with(&mut command, Duration::ZERO, &active, |child| {
+            let group = i32::try_from(child.id()).unwrap();
+            pgid = Some(group);
+            let start = Instant::now();
+            while live_group_members(group).len() < 2 && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if live_group_members(group).len() == 2 {
+                crate::job::signal_group(group, libc::SIGTERM).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                ignored_term = live_group_members(group).len() == 2;
+            }
+            injected_at = Some(Instant::now());
+            Err(injected_termination_failure())
+        });
+        let elapsed = injected_at.unwrap().elapsed();
+        let pgid = pgid.unwrap();
+        let reaped = !Path::new("/proc").join(pgid.to_string()).exists();
+        let start = Instant::now();
+        let mut live = live_group_members(pgid);
+        while !live.is_empty() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(20));
+            live = live_group_members(pgid);
+        }
+        if !live.is_empty() {
+            crate::job::signal_group(pgid, libc::SIGKILL).unwrap();
+        }
+        if !reaped {
+            let mut child = active.lock().unwrap().take().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(ignored_term, "leader and grandchild must both ignore SIGTERM");
+        assert!(reaped, "leader not reaped");
+        assert!(live.is_empty(), "group members survived: {live:?}");
+        assert!(elapsed < FORCED_REAP_LIMIT + Duration::from_secs(1), "{elapsed:?}");
+        let error = failure.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected termination failure");
+    }
+
+    #[test]
+    fn forced_reap_is_bounded_when_the_leader_survives() {
+        let mut child = Command::new("/bin/sleep").arg("8").spawn().unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        let error =
+            terminate_local_step(&mut child, |_| Err(injected_termination_failure()), |_, _| Ok(true)).unwrap_err();
+        let elapsed = start.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(elapsed >= FORCED_REAP_LIMIT, "{elapsed:?}");
+        assert!(elapsed < FORCED_REAP_LIMIT + Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "injected termination failure; forced step cleanup failed: leader {pid} still live after 2 seconds"
+            )
+        );
+    }
+
+    #[test]
+    fn forced_reap_reports_group_signal_failure_after_direct_kill() {
+        let mut child = Command::new("/bin/sleep").arg("8").spawn().unwrap();
+        let error = terminate_local_step(
+            &mut child,
+            |_| Err(injected_termination_failure()),
+            |_, _| Err(io::Error::other("injected group signal failure")),
+        )
+        .unwrap_err();
+        let status = child.try_wait().unwrap();
+        if status.is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(status.is_some(), "fallback did not reap the leader");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "injected termination failure; forced step cleanup failed: injected group signal failure"
         );
     }
 

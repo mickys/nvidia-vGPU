@@ -828,6 +828,15 @@ mod requirements {
 
     #[test]
     fn verify_refusal_names_missing_bin_link() {
+        assert_verify_refusal_names_bin_link(false);
+    }
+
+    #[test]
+    fn verify_refusal_names_unresolved_bin_link() {
+        assert_verify_refusal_names_bin_link(true);
+    }
+
+    fn assert_verify_refusal_names_bin_link(record_dangling_link: bool) {
         let temp = super::super::tests::Temporary::new();
         let root = temp.0.join("toolchain");
         for directory in inputs::DIRECTORIES {
@@ -839,6 +848,14 @@ mod requirements {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             write_read_only(&file, b"fixture").unwrap();
             entries.insert(("file", path), hash_mode(&file).unwrap());
+        }
+        let program = inputs::PROGRAMS.split_whitespace().next().unwrap();
+        if record_dangling_link {
+            let path = Path::new("bin").join(program);
+            let target = temp.0.join("missing").join(program);
+            fs::create_dir_all(root.join("bin")).unwrap();
+            symlink(&target, root.join(&path)).unwrap();
+            entries.insert(("link", path), target.to_str().unwrap().into());
         }
         let manifest = manifest_text(&entries).unwrap();
         let digest = sha256(manifest.as_bytes()).unwrap();
@@ -859,10 +876,9 @@ mod requirements {
         })
         .unwrap();
 
-        assert!(inventory.is_ok());
-        let error = verified.map(|_| ()).expect_err("missing bin link must be refused");
+        assert!(inventory.is_ok(), "{:?}", inventory.err());
+        let error = verified.map(|_| ()).expect_err("invalid bin link must be refused");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        let program = inputs::PROGRAMS.split_whitespace().next().unwrap();
         assert_eq!(
             error.to_string(),
             format!("refused: toolchain {digest} modified: bin/{program}")
