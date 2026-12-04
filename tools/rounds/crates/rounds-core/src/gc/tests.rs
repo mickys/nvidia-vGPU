@@ -1304,3 +1304,47 @@ fn live_inventory_accepts_recovered_build_with_empty_result_block() {
     assert!(collect_live(&state, &read, &config, false).unwrap().removals.is_empty());
     assert!(path.exists());
 }
+
+#[test]
+fn injected_inventory_keeps_snapshot_artifact_capture_and_toolchain() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    run(&state, OLD, Some(457), "test");
+
+    let snapshot_artifact = artifact(&state, ARTIFACT_KEY, &format!("artifacts/{ARTIFACT_KEY}"));
+    let capture_key = "d".repeat(64);
+    let pinned_toolchain = "e".repeat(64);
+    let orphan_key = "f".repeat(64);
+    let capture = state.path(format!("artifacts/references/{capture_key}")).unwrap();
+    let toolchain = state.path(format!("toolchain/{pinned_toolchain}")).unwrap();
+    for (kind, key, path) in [
+        ("reference", &capture_key, &capture),
+        ("toolchain", &pinned_toolchain, &toolchain),
+    ] {
+        fs::create_dir_all(path).unwrap();
+        state
+            .ledger()
+            .unwrap()
+            .record(&mut Event::path(kind, key, path), Op::Created)
+            .unwrap();
+    }
+    let orphan = artifact(&state, &orphan_key, &format!("artifacts/{orphan_key}"));
+    let refs = References {
+        objects: Some(Objects {
+            artifacts_by_live_snapshot: BTreeSet::from([ARTIFACT_KEY.into()]),
+            captures_by_run: BTreeMap::from([(OLD.into(), BTreeSet::from([capture_key]))]),
+            ..Objects::default()
+        }),
+        toolchains: Some(BTreeSet::from([pinned_toolchain])),
+        ..References::default()
+    };
+
+    let plan = collect(&state, &board("in_progress"), &refs, false).unwrap();
+    assert_eq!(
+        plan.iter().map(Removal::target).collect::<Vec<_>>(),
+        [orphan.to_str().unwrap()]
+    );
+    collect(&state, &board("in_progress"), &refs, true).unwrap();
+    assert!(!orphan.exists());
+    assert!(snapshot_artifact.exists() && capture.exists() && toolchain.exists());
+}
