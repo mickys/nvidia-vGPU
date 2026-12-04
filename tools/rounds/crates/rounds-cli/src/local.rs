@@ -166,7 +166,9 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
-        state.audit(&caller, None, &argv, code)?;
+        if code != 0 || !super::serve::is_cancel(args_left) {
+            state.audit(&caller, None, &argv, code)?;
+        }
         result
     })();
     match result {

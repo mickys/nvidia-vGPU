@@ -302,6 +302,17 @@ impl State {
         argv: &[String],
         exit_code: u8,
     ) -> io::Result<()> {
+        self.audit_command(caller, job_id, argv, exit_code, None)
+    }
+
+    pub(crate) fn audit_command(
+        &self,
+        caller: &crate::result::Caller,
+        job_id: Option<&str>,
+        argv: &[String],
+        exit_code: u8,
+        cancelled: Option<&str>,
+    ) -> io::Result<()> {
         #[derive(Serialize)]
         struct Audit<'a> {
             ts: String,
@@ -311,6 +322,8 @@ impl State {
             job_id: Option<&'a str>,
             argv: &'a [String],
             exit_code: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cancelled: Option<&'a str>,
         }
         let _lock = self.lock("ledger", Duration::from_secs(30))?;
         append(
@@ -323,6 +336,7 @@ impl State {
                 job_id,
                 argv,
                 exit_code,
+                cancelled,
             },
         )
     }

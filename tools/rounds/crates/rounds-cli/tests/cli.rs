@@ -104,6 +104,37 @@ mod work {
     }
 
     #[test]
+    fn queue_cancel_with_global_options_appends_one_audit_entry() {
+        use rounds_core::result::{Document, Pending};
+        use rounds_core::state::State;
+
+        let fixture = Fixture::new("queue-cancel");
+        let state = State::open(&fixture.0).unwrap();
+        let document: Document =
+            serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
+        state
+            .scheduler()
+            .unwrap()
+            .submit(Pending::from(&document), None)
+            .unwrap();
+
+        let output = fixture
+            .command("fixture")
+            .env("ROUNDS_ROLE", "coordinator")
+            .args(["--json", "queue", "cancel", &document.job_id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
+        let mut lines = audit.lines();
+        let entry: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(entry["job_id"], document.job_id);
+        assert_eq!(entry["cancelled"], "waiting");
+        assert_eq!(entry["argv"], serde_json::json!(["queue", "cancel", document.job_id]));
+        assert!(lines.next().is_none(), "{audit}");
+    }
+
+    #[test]
     fn local_commands_refuse_empty_or_blank_agent() {
         let fixture = Fixture::new("missing-agent");
         let commands: &[&[&str]] = &[

@@ -1,9 +1,13 @@
 //! Durable queue and slot dispatch. The guest implementation is supplied by the caller.
 
-use crate::job::{Job, JobRecord, Measurement, Scheduler, checkpoint, job_id_kind, read_json};
+use crate::admission::Recent;
+use crate::job::{
+    AdmittedSlotState, CpuSample, Job, JobRecord, Measurement, Scheduler, checkpoint, job_id_kind, job_lock_held,
+    read_json,
+};
 use crate::recovery::{HookOutcome, RecoveryCtx, RecoveryHook, Resource};
 use crate::result::{Bounds, Caller, Document, InfraEvent, Pending, Role, Status};
-use crate::state::{State, StateLock, invalid, parse_utc_seconds, utc_now};
+use crate::state::{State, invalid, parse_utc_seconds, utc_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,6 +29,8 @@ struct Waiting {
     priority: u8,
     submitter: String,
     queued_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_seq: Option<u64>,
     #[serde(default)]
     wait: Option<AdmissionWait>,
 }
@@ -88,6 +94,12 @@ fn entries(state: &State, directory: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 fn waiting(state: &State) -> io::Result<Vec<Waiting>> {
+    scan_waiting(state, |path, err| {
+        eprintln!("warning: skipping queue file {}: {err}", path.display())
+    })
+}
+
+fn scan_waiting(state: &State, mut report: impl FnMut(&std::path::Path, io::Error)) -> io::Result<Vec<Waiting>> {
     let mut waiting = Vec::new();
     for path in entries(state, "state/queue")? {
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -101,6 +113,8 @@ fn waiting(state: &State) -> io::Result<Vec<Waiting>> {
                 || job_id_kind(&entry.spec.job_id) != Some(entry.spec.kind.as_str())
                 || entry.priority > 9
                 || parse_utc_seconds(&entry.queued_utc).is_none()
+                || entry.spec.schema != "rounds.result/1"
+                || validate_slot_request(&entry.spec).is_err()
             {
                 return Err(invalid("invalid queue record"));
             }
@@ -109,17 +123,73 @@ fn waiting(state: &State) -> io::Result<Vec<Waiting>> {
         match entry {
             Ok(Some(entry)) => waiting.push(entry),
             Ok(None) => (),
-            Err(err) => eprintln!("warning: skipping queue file {}: {err}", path.display()),
+            Err(err) => report(&path, err),
         }
     }
     waiting.sort_by(|a, b| {
         b.priority
             .cmp(&a.priority)
+            .then_with(|| a.queue_seq.cmp(&b.queue_seq))
             .then_with(|| a.queued_utc.cmp(&b.queued_utc))
-            // Second-precision ties use deterministic job ID order.
             .then_with(|| a.spec.job_id.cmp(&b.spec.job_id))
     });
     Ok(waiting)
+}
+
+fn next_sequence(state: &State) -> io::Result<u64> {
+    let path = "state/host.json";
+    let mut host = read_json::<serde_json::Map<String, Value>>(&state.path(path)?)?.unwrap_or_default();
+    let seq = match host.get("queue_seq_next") {
+        Some(value) => value.as_u64().ok_or_else(|| invalid("invalid queue_seq_next"))?,
+        None => waiting(state)?
+            .iter()
+            .filter_map(|entry| entry.queue_seq)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| invalid("queue sequence exhausted"))?,
+    };
+    let next = seq.checked_add(1).ok_or_else(|| invalid("queue sequence exhausted"))?;
+    host.entry("admission").or_insert_with(|| json!("open"));
+    host.insert("queue_seq_next".into(), json!(next));
+    state.json(path, &host)?;
+    checkpoint("queue-sequence");
+    Ok(seq)
+}
+
+pub(crate) fn state_attention(state: &State) -> io::Result<Vec<crate::job::Attention>> {
+    use crate::job::Attention;
+    let mut attention = Vec::new();
+    scan_waiting(state, |path, error| {
+        let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        attention.push(Attention::internal(
+            "queue",
+            id,
+            PathBuf::from("state/queue").join(path.file_name().unwrap_or_default()),
+            &error,
+        ));
+    })?;
+    cancellation_ids(state, |line, error| {
+        attention.push(Attention::internal(
+            "audit",
+            line.to_string(),
+            "state/audit.jsonl".into(),
+            &error,
+        ));
+    })?;
+    for slot in SLOTS {
+        let problem = match SlotRecord::read(state, slot) {
+            Err(error) => Some(error),
+            Ok(record) if record.state == SlotState::Leased && orphaned_lease(state, &record)? => {
+                Some(io::Error::other("orphaned slot lease awaiting recovery"))
+            }
+            Ok(_) => None,
+        };
+        if let Some(error) = problem {
+            attention.push(Attention::internal("slot", slot.into(), slot_path(slot)?, &error));
+        }
+    }
+    Ok(attention)
 }
 
 fn jobs(state: &State, directory: &str, file: &str) -> io::Result<Vec<Value>> {
@@ -160,13 +230,11 @@ impl Scheduler<'_> {
         if job_id_kind(id) != Some(spec.kind.as_str()) || spec.schema != "rounds.result/1" || priority > 9 {
             return Err(invalid("invalid queued envelope or priority"));
         }
-        if spec.kind == "run" {
+        if needs_slots(&spec) {
             if !has_custody(state)? {
                 return Err(denied("slot custody has not been taken"));
             }
-            if !spec.request["slot"].is_null() {
-                slot_path(spec.request["slot"].as_str().ok_or_else(|| invalid("invalid slot"))?)?;
-            }
+            validate_slot_request(&spec)?;
         }
         if state.path(&path)?.try_exists()?
             || state
@@ -184,22 +252,82 @@ impl Scheduler<'_> {
             spec,
             priority,
             queued_utc: utc_now(),
+            queue_seq: Some(next_sequence(state)?),
             wait: None,
         };
-        state.json(path, &queued)
+        state.json(path, &queued)?;
+        checkpoint("queue-submitted");
+        Ok(())
     }
 
     pub fn listing(&self, all: bool) -> io::Result<Listing> {
         let state = self.state();
-        let finished = jobs(state, "runs", "result.json")?;
+        let mut finished = if all {
+            jobs(state, "runs", "result.json")?
+        } else {
+            Vec::new()
+        };
+        finished.sort_by(|a, b| {
+            b["finished_utc"]
+                .as_str()
+                .cmp(&a["finished_utc"].as_str())
+                .then_with(|| a["job_id"].as_str().cmp(&b["job_id"].as_str()))
+        });
+        finished.truncate(200);
+        let finished = finished
+            .into_iter()
+            .map(|result| {
+                json!({
+                    "job_id": result["job_id"], "kind": result["kind"], "status": result["status"],
+                    "exit_code": result["exit_code"], "finished_utc": result["finished_utc"]
+                })
+            })
+            .collect();
         let mut running = jobs(state, "jobs", "job.json")?;
-        running.retain(|job| !finished.iter().any(|result| result["job_id"] == job["spec"]["job_id"]));
+        running.retain(|job| !job["state"].as_str().is_some_and(|state| state.starts_with("done:")));
+        let mut running: Vec<_> = running
+            .into_iter()
+            .map(|job| {
+                let mut slots: Vec<_> = job["resources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|res| res["kind"] == SLOT_LEASE)
+                    .filter_map(|res| res["slot"].as_str())
+                    .collect();
+                slots.sort_unstable();
+                let phase = job["state"].as_str().unwrap_or_default();
+                let step = phase.strip_prefix("running:");
+                let slot = if job["spec"]["kind"] == "base" {
+                    None
+                } else {
+                    slots.first().copied()
+                };
+                json!({
+                    "job_id": job["spec"]["job_id"], "kind": job["spec"]["kind"],
+                    "state": if step.is_some() || phase == "finishing" { "running" } else { "admitted" },
+                    "slot": slot, "slots": slots, "caller": job["spec"]["caller"],
+                    "admitted_utc": job["spec"]["admission"]["checked_utc"], "step": step
+                })
+            })
+            .collect();
+        running.sort_by(|a, b| {
+            a["admitted_utc"]
+                .as_str()
+                .cmp(&b["admitted_utc"].as_str())
+                .then_with(|| a["job_id"].as_str().cmp(&b["job_id"].as_str()))
+        });
         Ok(Listing {
             schema: "rounds.queue/1",
             waiting: waiting(state)?
                 .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()?,
+                .enumerate()
+                .map(|(index, entry)| {
+                    let mut value = serde_json::to_value(entry)?;
+                    value["queue_position"] = json!(index + 1);
+                    Ok(value)
+                })
+                .collect::<Result<_, serde_json::Error>>()?,
             running,
             finished: all.then_some(finished),
         })
@@ -228,22 +356,39 @@ impl Scheduler<'_> {
         {
             return Err(denied("cancellation requires coordinator or waiting-job submitter"));
         }
-        if queued.is_none()
-            && (!state.path(format!("jobs/{id}/job.json"))?.try_exists()?
-                || state.path(format!("runs/{id}/result.json"))?.try_exists()?)
-        {
-            return Err(denied("job is neither waiting nor running"));
+        if queued.is_none() {
+            let path = state.path(format!("jobs/{id}"))?;
+            let record = read_json::<JobRecord>(&path.join("job.json"))?;
+            let live_lock = match state.lock_existing_path(&path.join("job.lock")) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+                Ok(_) => false,
+            };
+            if !live_lock || record.is_none_or(|record| record.state.starts_with("done:")) {
+                let known = state
+                    .ledger_snapshot()?
+                    .iter()
+                    .any(|event| event.kind == "job" && event.id == id);
+                return Err(denied(&if known {
+                    format!("{id} finished")
+                } else {
+                    "job is neither waiting nor running".into()
+                }));
+            }
         }
-        if queued.is_none() && !slots_lease_job(state, id)? {
-            // v7.4 D5: CLI jobs have no cancellation consumer.
-            return Err(denied("running job is not managed by the slot scheduler"));
-        }
-        if !cancelled(state, id)? {
-            state.audit(caller, Some(id), &["queue".into(), "cancel".into(), id.into()], 0)?;
-        }
-        checkpoint("queue-cancel-audited");
+        let argv = ["queue".into(), "cancel".into(), id.into()];
         if queued.is_some() {
+            if !cancelled(state, id)? {
+                state.audit_command(caller, Some(id), &argv, 0, Some("waiting"))?;
+            }
+            checkpoint("queue-cancel-audited");
             state.remove(path)?;
+        } else {
+            state.audit_command(caller, Some(id), &argv, 0, Some("running"))?;
+            checkpoint("queue-running-cancel-audited");
+            state.write(format!("jobs/{id}/cancel"), b"")?;
+            checkpoint("queue-cancel-marker");
         }
         Ok(())
     }
@@ -271,6 +416,7 @@ fn cancellation_ids(state: &State, mut report: impl FnMut(usize, serde_json::Err
         if let Some(id) = entry["job_id"].as_str().filter(|id| job_id_kind(id).is_some())
             && entry["exit_code"] == 0
             && entry["argv"] == json!(["queue", "cancel", id])
+            && entry["cancelled"] != "running"
         {
             ids.push(id.into());
         }
@@ -291,21 +437,55 @@ pub(crate) fn recover_cancellations(state: &State, errors: &mut BTreeMap<String,
     Ok(())
 }
 
-pub trait EdiAdmission: Sync {
-    /// Offline preflight only. The authoritative check must run at child start
-    /// under Edi's ledger.lock (8.6). Post-admission refusal is open in v7.4 D3.
-    fn snapshot(&self, slot: &str) -> io::Result<Option<Value>>;
-}
-
 pub trait SlotBackend: Sync {
     fn slots(&self) -> &[&str];
-    /// Reset first when requested, then run and collect evidence. Check
-    /// Job::cancellation_requested at each step boundary.
+
+    fn planned(&self, kind: &str) -> Bounds {
+        match kind {
+            "build" => Bounds { cpus: 4, mem_gib: 8 },
+            "gate" | "self" => Bounds { cpus: 4, mem_gib: 4 },
+            _ => Bounds { cpus: 0, mem_gib: 0 },
+        }
+    }
+
+    fn supports(&self, kind: &str) -> bool {
+        kind == "run" && !self.slots().is_empty()
+    }
+
+    /// The scheduler has acquired all leases. This is the execution seam for
+    /// job kinds whose command implementations are supplied by the backend.
+    fn execute(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+        let [slot] = slots else {
+            return Err(invalid("run requires one slot"));
+        };
+        self.run(&slot.slot, slot.reset, job)
+    }
+
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)>;
 }
 
-fn guest_bounds() -> Bounds {
-    Bounds { cpus: 0, mem_gib: 0 }
+fn needs_slots(spec: &Pending) -> bool {
+    matches!(spec.kind.as_str(), "run" | "child" | "base")
+}
+
+fn validate_slot_request(spec: &Pending) -> io::Result<()> {
+    match (spec.kind.as_str(), spec.request.get("slot")) {
+        ("run", None | Some(Value::Null)) => Ok(()),
+        ("run" | "child", Some(Value::String(slot))) => slot_path(slot).map(|_| ()),
+        ("run" | "child", _) => Err(invalid("invalid slot")),
+        _ => Ok(()),
+    }
+}
+
+fn resets_slot(spec: &Pending) -> bool {
+    match spec.kind.as_str() {
+        "run" => true,
+        "child" => matches!(
+            spec.request["action"].as_str(),
+            Some("reset" | "start" | "runner-check")
+        ),
+        _ => false,
+    }
 }
 
 fn slot_path(slot: &str) -> io::Result<PathBuf> {
@@ -376,12 +556,12 @@ impl SlotRecord {
         let leased = record.state == SlotState::Leased;
         if record.schema != "rounds.slot/1"
             || record.slot != slot
-            || leased != record.lease_job.is_some()
-            || leased != record.leased_utc.is_some()
+            || (leased != record.lease_job.is_some())
+            || (leased != record.leased_utc.is_some())
             || record
                 .lease_job
                 .as_deref()
-                .is_some_and(|id| job_id_kind(id) != Some("run"))
+                .is_some_and(|id| !matches!(job_id_kind(id), Some("run" | "base" | "child")))
             || (record.state == SlotState::Quarantined && record.quarantine.is_none())
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid slot record"));
@@ -414,27 +594,10 @@ impl SlotRecord {
     }
 }
 
-fn slots_lease_job(state: &State, job: &str) -> io::Result<bool> {
-    for slot in SLOTS {
-        match SlotRecord::read(state, slot) {
-            Ok(record) if record.lease_job.as_deref() == Some(job) => return Ok(true),
-            Ok(_) => (),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => (),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(false)
-}
-
-fn read_slot_or_quarantine(state: &State, slot: &str) -> io::Result<(SlotRecord, Option<io::Error>)> {
+fn readable_slot(state: &State, slot: &str) -> io::Result<Option<SlotRecord>> {
     match SlotRecord::read(state, slot) {
-        Ok(record) => Ok((record, None)),
-        Err(err) if matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
-            let mut record = SlotRecord::free(slot);
-            record.quarantine(&format!("invalid slot record: {err}"), None);
-            record.save(state)?;
-            Ok((record, Some(err)))
-        }
+        Ok(record) => Ok(Some(record)),
+        Err(err) if matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -448,10 +611,9 @@ impl RecoveryHook for SlotLeaseRecovery {
 
     fn recover(&self, job: &JobRecord, res: &Resource, ctx: &mut RecoveryCtx<'_>) -> io::Result<HookOutcome> {
         let _lease = ctx.state.lock(&format!("slot-{}", res.slot), Duration::ZERO)?;
-        let (mut slot, error) = read_slot_or_quarantine(ctx.state, &res.slot)?;
-        if let Some(error) = error {
-            eprintln!("internal: recovery of {}: {error}", res.slot);
-        }
+        let Some(mut slot) = readable_slot(ctx.state, &res.slot)? else {
+            return Ok(HookOutcome::default());
+        };
         let id = job.spec.job_id.as_str();
         if slot.lease_job.as_deref() == Some(id) || (slot.lease_job.is_none() && slot.state != SlotState::Quarantined) {
             if let Some(reason) = &ctx.quarantine {
@@ -465,31 +627,90 @@ impl RecoveryHook for SlotLeaseRecovery {
     }
 }
 
-struct Lease {
-    record: SlotRecord,
-    reset: bool,
-    _lock: StateLock,
+pub struct LeasedSlot {
+    pub slot: String,
+    pub reset: bool,
 }
 
-impl Lease {
-    fn try_take(state: &State, slot: &str) -> io::Result<Option<Self>> {
-        let lock = match state.lock(&format!("slot-{slot}"), Duration::ZERO) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let record = SlotRecord::read(state, slot)?;
-        let reset = match record.state {
-            SlotState::Free => false,
-            SlotState::NeedsReset => true,
-            _ => return Ok(None),
-        };
-        Ok(Some(Self {
-            record,
-            reset,
-            _lock: lock,
-        }))
+impl SlotRecord {
+    fn admission_state(&self) -> Option<AdmittedSlotState> {
+        match self.state {
+            SlotState::Free => Some(AdmittedSlotState::Free),
+            SlotState::NeedsReset => Some(AdmittedSlotState::NeedsReset),
+            SlotState::Leased | SlotState::Quarantined => None,
+        }
     }
+}
+
+fn available_slot(state: &State, slot: &str) -> io::Result<Option<SlotRecord>> {
+    let Some(record) = readable_slot(state, slot)? else {
+        return Ok(None);
+    };
+    if record.admission_state().is_none() {
+        return Ok(None);
+    }
+    // A lock may still be held by a direct slot operation.
+    match state.lock(&format!("slot-{slot}"), Duration::ZERO) {
+        Ok(_) => Ok(Some(record)),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn select_slots(state: &State, offered: &[&str], spec: &Pending) -> io::Result<Option<Vec<SlotRecord>>> {
+    if !needs_slots(spec) {
+        return Ok(Some(Vec::new()));
+    }
+    let base = spec.kind == "base";
+    let pin = spec.request["slot"].as_str();
+    let mut selected = Vec::new();
+    for slot in SLOTS {
+        if !offered.contains(&slot) || (!base && pin.is_some_and(|pin| pin != slot)) {
+            continue;
+        }
+        if let Some(record) = available_slot(state, slot)? {
+            selected.push(record);
+            if !base {
+                break;
+            }
+        }
+    }
+    Ok((selected.len() == if base { SLOTS.len() } else { 1 }).then_some(selected))
+}
+
+fn base_blocks(state: &State) -> io::Result<bool> {
+    for slot in SLOTS {
+        if readable_slot(state, slot)?.is_none_or(|record| record.state == SlotState::Quarantined) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn admit<'a>(scheduler: &Scheduler<'a>, result: Document, slots: &mut [SlotRecord]) -> io::Result<Job<'a>> {
+    let admitted = slots
+        .iter()
+        .map(|record| {
+            (
+                record.slot.clone(),
+                record.admission_state().expect("selected slot is leasable"),
+            )
+        })
+        .collect();
+    let id = result.job_id.clone();
+    let mut job = scheduler.create_with_slots(result, admitted)?;
+    for slot in slots {
+        job.record_resource(Resource {
+            kind: SLOT_LEASE.into(),
+            slot: slot.slot.clone(),
+            since_utc: utc_now(),
+        })?;
+        checkpoint("queue-resource-recorded");
+        slot.set(SlotState::Leased, Some(&id));
+        slot.save(scheduler.state())?;
+        checkpoint("queue-leased");
+    }
+    Ok(job)
 }
 
 // A crash can land after the runtime publishes the result but before the
@@ -499,29 +720,53 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
         if !state.path(slot_path(slot)?)?.try_exists()? {
             continue;
         }
+        let mut record = match SlotRecord::read(state, slot) {
+            Ok(record) => record,
+            Err(error) => {
+                errors.insert(slot.into(), error);
+                continue;
+            }
+        };
+        if record.state != SlotState::Leased {
+            continue;
+        }
+        if !orphaned_lease(state, &record)? {
+            continue;
+        }
+        let Some(id) = record.lease_job.clone() else {
+            continue;
+        };
         let _lock = match state.lock(&format!("slot-{slot}"), Duration::ZERO) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error),
         };
-        let (mut record, error) = read_slot_or_quarantine(state, slot)?;
-        if let Some(error) = error {
-            errors.insert(slot.into(), error);
-        }
-        let Some(id) = record.lease_job.clone() else {
-            continue;
-        };
         let Some(result) = read_json::<Document>(&state.path(format!("runs/{id}/result.json"))?)? else {
+            // DESIGN 3.3/D8: a failed recovery must leave the lease intact.
             continue;
         };
         if result.status == Status::Quarantined {
             record.quarantine(&result.summary, Some(&id));
+            if let Some(quarantine) = &mut record.quarantine {
+                quarantine.xid = result
+                    .block
+                    .get("run")
+                    .and_then(|run| run["quarantine"]["xid"].as_u64());
+            }
         } else {
             record.set(SlotState::NeedsReset, None);
         }
         record.save(state)?;
+        eprintln!("internal: released orphaned lease for slot {slot}");
     }
     Ok(())
+}
+
+fn orphaned_lease(state: &State, record: &SlotRecord) -> io::Result<bool> {
+    match &record.lease_job {
+        Some(id) => job_lock_held(state, &state.path(format!("jobs/{id}"))?).map(|live| !live),
+        None => Ok(true),
+    }
 }
 
 fn wait_time(queued: &str, now: SystemTime) -> io::Result<u64> {
@@ -535,24 +780,261 @@ fn wait_time(queued: &str, now: SystemTime) -> io::Result<u64> {
         .unwrap_or(u64::MAX))
 }
 
+/// A live socket listener makes queue ordering active for local jobs.
+pub fn serve_running(state: &State) -> io::Result<bool> {
+    use std::os::unix::fs::FileTypeExt;
+    let socket = state.path("state/rounds.sock")?;
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) if metadata.file_type().is_socket() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let lock = state.path("state/locks/serve.lock")?;
+    match state.lock_existing_path(&lock) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Submit a prepared job without executing its backend in this process.
+pub fn submit_background(state: &State, spec: Pending, priority: Option<u8>) -> io::Result<Value> {
+    if !serve_running(state)? {
+        return Err(denied("no scheduler (rounds serve is not running)"));
+    }
+    let id = spec.job_id.clone();
+    let scheduler = state.scheduler()?;
+    scheduler.submit(spec, priority)?;
+    let position = waiting(state)?
+        .iter()
+        .position(|entry| entry.spec.job_id == id)
+        .map(|pos| pos + 1);
+    Ok(json!({
+        "schema": "rounds.pending/1", "job_id": id, "exit_code": 7,
+        "state": "queued", "queue_position": position
+    }))
+}
+
+/// Run a prepared job in the caller, including local-only admission retries.
+pub fn run_local(
+    state: &State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+) -> io::Result<Document> {
+    run_local_with(
+        state,
+        backend,
+        spec,
+        priority,
+        || measure_admission(state, Measurement::sample_cpu, |cpu| read_measurement(state, &cpu)),
+        || thread::sleep(RETRY),
+    )
+}
+
+pub(crate) fn run_local_with<'a>(
+    state: &'a State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+    measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
+    mut wait_retry: impl FnMut(),
+) -> io::Result<Document> {
+    let priority = priority.unwrap_or(5);
+    if priority > 9 || job_id_kind(&spec.job_id) != Some(spec.kind.as_str()) || spec.schema != "rounds.result/1" {
+        return Err(invalid("invalid local envelope or priority"));
+    }
+    validate_slot_request(&spec)?;
+    if !backend.supports(&spec.kind) {
+        return Err(invalid("no backend for this job kind"));
+    }
+    let started = Instant::now();
+    let mut seq = None;
+    let mut wait: Option<AdmissionWait> = None;
+    loop {
+        let ordered = !(spec.kind == "child" && spec.request["action"] == "stop") && serve_running(state)?;
+        let (scheduler, measured) = measure()?;
+        let recent = Recent::read(state)?.bounds();
+        let stopped =
+            read_json::<Value>(&state.path("state/host.json")?)?.is_some_and(|host| host["admission"] == "stopped");
+        if needs_slots(&spec) && !has_custody(state)? {
+            return Err(denied("slot custody has not been taken"));
+        }
+        let mut refused = None;
+        if let Some(measured) = measured.filter(|_| !stopped) {
+            let elapsed = if wait.is_some() {
+                started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            let (reason, admission) = measured.evaluate_with_reason(backend.planned(&spec.kind), &recent, elapsed);
+            if let Some(reason) = reason {
+                refused = Some((reason, format!("admission {reason}")));
+            } else if let Some(mut slots) = select_slots(state, backend.slots(), &spec)? {
+                if ordered {
+                    let mut reserved = Vec::new();
+                    let mut projected = Bounds { cpus: 0, mem_gib: 0 };
+                    let mut slot_blocked = false;
+                    for entry in waiting(state)?.into_iter().filter(|entry| {
+                        entry.priority > priority
+                            || (entry.priority == priority
+                                && seq.is_none_or(|seq| entry.queue_seq.is_none_or(|other| other <= seq)))
+                    }) {
+                        if !backend.supports(&entry.spec.kind) || (slot_blocked && needs_slots(&entry.spec)) {
+                            continue;
+                        }
+                        let planned = backend.planned(&entry.spec.kind);
+                        let (reason, _) = measured.evaluate_with_reason(add_bounds(projected, planned), &recent, 0);
+                        if let Some(reason) = reason {
+                            refused = Some((reason, format!("admission {reason}")));
+                            break;
+                        }
+                        let offered: Vec<_> = backend
+                            .slots()
+                            .iter()
+                            .copied()
+                            .filter(|slot| !reserved.contains(slot))
+                            .collect();
+                        match select_slots(state, &offered, &entry.spec)? {
+                            Some(earlier) => {
+                                reserved.extend(
+                                    earlier
+                                        .iter()
+                                        .filter_map(|record| SLOTS.into_iter().find(|slot| *slot == record.slot)),
+                                );
+                                let remaining: Vec<_> = backend
+                                    .slots()
+                                    .iter()
+                                    .copied()
+                                    .filter(|slot| !reserved.contains(slot))
+                                    .collect();
+                                let Some(new_selection) = select_slots(state, &remaining, &spec)? else {
+                                    let conflict = slots
+                                        .iter()
+                                        .find(|slot| reserved.contains(&slot.slot.as_str()))
+                                        .expect("earlier lease conflicts with local selection");
+                                    refused = Some((
+                                        "no-slot",
+                                        format!(
+                                            "slot {} is wanted by waiting job {}",
+                                            conflict.slot, entry.spec.job_id
+                                        ),
+                                    ));
+                                    break;
+                                };
+                                slots = new_selection;
+                                projected = add_bounds(projected, planned);
+                            }
+                            None => {
+                                slot_blocked = blocks_slots(state, &entry.spec)?;
+                                if slot_blocked && needs_slots(&spec) {
+                                    refused = Some((
+                                        "no-slot",
+                                        format!(
+                                            "slot {} is wanted by waiting job {}",
+                                            slots[0].slot, entry.spec.job_id
+                                        ),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if refused.is_none() {
+                        let planned = add_bounds(projected, backend.planned(&spec.kind));
+                        let (reason, _) = measured.evaluate_with_reason(planned, &recent, elapsed);
+                        refused = reason.map(|reason| (reason, format!("admission {reason}")));
+                    }
+                }
+                if refused.is_none() {
+                    let reset = resets_slot(&spec);
+                    let mut result = spec.result(admission);
+                    if let Some(wait) = &wait {
+                        result.infra_events.push(wait_event(serde_json::to_value(wait)?));
+                    }
+                    let job = admit(&scheduler, result, &mut slots)?;
+                    drop(scheduler);
+                    return run_leased(state, backend, job, slots, reset);
+                }
+            } else {
+                let slot = if spec.kind == "base" {
+                    let mut first = None;
+                    for slot in SLOTS {
+                        if !backend.slots().contains(&slot) || available_slot(state, slot)?.is_none() {
+                            first = Some(slot);
+                            break;
+                        }
+                    }
+                    first
+                } else {
+                    spec.request["slot"].as_str()
+                };
+                let message = if let Some(slot) = slot {
+                    let label = match readable_slot(state, slot)?.map(|record| record.state) {
+                        Some(SlotState::Leased) => "leased",
+                        Some(SlotState::Quarantined) => "quarantined",
+                        _ => "unleasable",
+                    };
+                    format!("slot {slot} is {label}")
+                } else {
+                    "admission no-slot".into()
+                };
+                refused = Some(("no-slot", message));
+            }
+        } else {
+            let reason = if stopped { "host-stopped" } else { "cpu" };
+            refused = Some((reason, format!("admission {reason}")));
+        }
+        let (reason, message) = refused.expect("unadmitted job has a refusal");
+        if !matches!(spec.kind.as_str(), "build" | "gate" | "run") {
+            return Err(denied(&message));
+        }
+        if seq.is_none() {
+            seq = Some(next_sequence(state)?);
+        }
+        let now = utc_now();
+        let wait = wait.get_or_insert_with(|| AdmissionWait {
+            first_utc: now.clone(),
+            last_utc: String::new(),
+            count: 0,
+            last_reason: String::new(),
+        });
+        wait.last_utc = now;
+        wait.last_reason = reason.into();
+        wait.count += 1;
+        drop(scheduler);
+        wait_retry();
+    }
+}
+
+fn add_bounds(first: Bounds, second: Bounds) -> Bounds {
+    Bounds {
+        cpus: first.cpus.saturating_add(second.cpus),
+        mem_gib: first.mem_gib.saturating_add(second.mem_gib),
+    }
+}
+
+fn blocks_slots(state: &State, spec: &Pending) -> io::Result<bool> {
+    if spec.kind == "base" {
+        base_blocks(state)
+    } else {
+        Ok(spec.request["slot"].is_null())
+    }
+}
+
 /// Poll the control plane while workers run. Completion wakes dispatch
 /// immediately, independently of the admission retry timer.
 pub fn schedule(
     state: &State,
     backend: &impl SlotBackend,
-    edi: &impl EdiAdmission,
     mut poll: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
-    schedule_with_sample(
+    dispatch(
         state,
         backend,
-        edi,
-        Measurement::sample_cpu,
-        |sample| {
-            (!sample.is_stale())
-                .then(|| Measurement::read(state.tmp(), &sample))
-                .transpose()
-        },
+        || measure_admission(state, Measurement::sample_cpu, |cpu| read_measurement(state, &cpu)),
         &mut poll,
     )
 }
@@ -561,19 +1043,49 @@ pub fn schedule(
 pub(crate) fn schedule_with(
     state: &State,
     backend: &impl SlotBackend,
-    edi: &impl EdiAdmission,
     measure: impl Fn() -> io::Result<Measurement>,
     poll: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
-    schedule_with_sample(state, backend, edi, || Ok(()), |()| measure().map(Some), poll)
+    schedule_with_sample(state, backend, || Ok(()), |()| measure().map(Some), poll)
 }
 
+pub(crate) fn read_measurement(state: &State, sample: &CpuSample) -> io::Result<Option<Measurement>> {
+    (!sample.is_stale())
+        .then(|| Measurement::read(state.tmp(), sample))
+        .transpose()
+}
+
+fn measure_admission<T>(
+    state: &State,
+    sample: impl Fn() -> io::Result<T>,
+    measure: impl Fn(T) -> io::Result<Option<Measurement>>,
+) -> io::Result<(Scheduler<'_>, Option<Measurement>)> {
+    for attempt in 0..3 {
+        let sample = sample()?;
+        let scheduler = state.scheduler()?;
+        let measured = measure(sample)?;
+        if measured.is_some() || attempt == 2 {
+            return Ok((scheduler, measured));
+        }
+    }
+    unreachable!()
+}
+
+#[cfg(test)]
 pub(crate) fn schedule_with_sample<T>(
     state: &State,
     backend: &impl SlotBackend,
-    edi: &impl EdiAdmission,
     sample: impl Fn() -> io::Result<T>,
     measure: impl Fn(T) -> io::Result<Option<Measurement>>,
+    poll: &mut impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    dispatch(state, backend, || measure_admission(state, &sample, &measure), poll)
+}
+
+fn dispatch<'a>(
+    state: &'a State,
+    backend: &impl SlotBackend,
+    measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     poll: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<()> {
     thread::scope(|scope| {
@@ -582,7 +1094,6 @@ pub(crate) fn schedule_with_sample<T>(
         let mut workers = Vec::new();
         let queue_path = state.path("state/queue")?;
         let mut queue_modified = None;
-        let mut stale_samples = 0;
         while poll()? {
             while let Ok(outcome) = receive.try_recv() {
                 outcome?;
@@ -595,109 +1106,63 @@ pub(crate) fn schedule_with_sample<T>(
                 Err(error) => return Err(error),
             };
             if modified != queue_modified || Instant::now() >= retry_at {
-                let custody = !backend.slots().is_empty() && has_custody(state)?;
-                // Sample CPU and preflight Edi before taking scheduler.
-                let mut snapshots = BTreeMap::new();
-                if custody {
-                    for &slot in backend.slots() {
-                        snapshots.insert(slot, edi.snapshot(slot)?);
-                    }
-                }
-                let sample = if custody && queue_modified.or(modified).is_some() {
-                    Some(sample()?)
-                } else {
-                    None
-                };
-                let scheduler = state.scheduler()?;
+                let (scheduler, measured) = measure()?;
                 for (id, err) in &scheduler.recovery_errors {
                     eprintln!("internal: recovery of {id}: {err}");
                 }
-                if custody && has_custody(state)? {
-                    let host: Option<Value> = read_json(&state.path("state/host.json")?)?;
-                    let stopped = host.is_some_and(|host| host["admission"] == "stopped");
-                    let mut pending = waiting(state)?
-                        .into_iter()
-                        .filter(|entry| entry.spec.kind == "run")
-                        .peekable();
-                    let measured = if !stopped && pending.peek().is_some() {
-                        sample.map(&measure).transpose()?.flatten()
-                    } else {
-                        None
-                    };
-                    if !stopped && pending.peek().is_some() && measured.is_none() {
-                        stale_samples += 1;
-                        if stale_samples < 3 {
-                            drop(scheduler);
-                            retry_at = Instant::now();
-                            continue;
-                        }
+                let host: Option<Value> = read_json(&state.path("state/host.json")?)?;
+                let stopped = host.is_some_and(|host| host["admission"] == "stopped");
+                let mut recent = Recent::read(state)?.bounds();
+                let mut slot_blocked = false;
+                for mut entry in waiting(state)? {
+                    if slot_blocked && needs_slots(&entry.spec) {
+                        continue;
                     }
-                    stale_samples = 0;
-                    for mut entry in pending {
-                        let Some(measured) = &measured else {
-                            entry.record_refusal(state, if stopped { "host-stopped" } else { "cpu" })?;
-                            if !stopped {
-                                break;
-                            }
-                            continue;
-                        };
-                        let elapsed = wait_time(&entry.queued_utc, SystemTime::now())?;
-                        let (reason, mut admission) = measured.evaluate_with_reason(
-                            guest_bounds(),
-                            &crate::admission::Recent::read(state)?.bounds(),
-                            elapsed,
+                    if !backend.supports(&entry.spec.kind) {
+                        eprintln!(
+                            "internal: no backend for waiting {} job {}",
+                            entry.spec.kind, entry.spec.job_id
                         );
-                        if let Some(reason) = reason {
-                            entry.record_refusal(state, reason)?;
-                            // All run jobs have the same planned host bounds (8.6).
-                            // A global refusal ends this pass (v7.4 D6).
-                            break;
-                        }
-                        let pin = entry.spec.request["slot"].as_str();
-                        let mut reason = "no-slot";
-                        let mut started = false;
-                        for &slot in backend
-                            .slots()
-                            .iter()
-                            .filter(|&&slot| pin.is_none_or(|pin| pin == slot))
-                        {
-                            let Some(mut lease) = Lease::try_take(state, slot)? else {
-                                continue;
-                            };
-                            let Some(Some(snapshot)) = snapshots.get(slot) else {
-                                reason = "edi";
-                                continue;
-                            };
-                            admission.edi = Some(snapshot.clone());
-                            let mut result = entry.spec.clone().result(admission);
-                            if let Some(wait) = &entry.wait {
-                                result.infra_events.push(wait_event(serde_json::to_value(wait)?));
-                            }
-                            let id = result.job_id.clone();
-                            let mut job = scheduler.create_admitted(result)?;
-                            // v7.4 D2: the offline backend has no artifact step.
-                            // Live execution must resolve 4.9/8.2 vs 8.6 before wiring it here.
-                            job.record_resource(Resource {
-                                kind: SLOT_LEASE.into(),
-                                slot: slot.into(),
-                                since_utc: utc_now(),
-                            })?;
-                            checkpoint("queue-resource-recorded");
-                            lease.record.set(SlotState::Leased, Some(&id));
-                            lease.record.save(state)?;
-                            checkpoint("queue-leased");
-                            let send = send.clone();
-                            workers.push(scope.spawn(move || {
-                                let outcome = run_slot(state, backend, slot, job, lease).map(|_| ());
-                                let _ = send.send(outcome);
-                            }));
-                            started = true;
-                            break;
-                        }
-                        if !started {
-                            entry.record_refusal(state, reason)?;
-                        }
+                        // DESIGN 16.11 D6: only an admission refusal blocks later jobs.
+                        continue;
                     }
+                    let (reason, admission) = match measured.as_ref().filter(|_| !stopped) {
+                        Some(measured) => measured.evaluate_with_reason(
+                            backend.planned(&entry.spec.kind),
+                            &recent,
+                            wait_time(&entry.queued_utc, SystemTime::now())?,
+                        ),
+                        None => {
+                            entry.record_refusal(state, if stopped { "host-stopped" } else { "cpu" })?;
+                            break;
+                        }
+                    };
+                    if let Some(reason) = reason {
+                        entry.record_refusal(state, reason)?;
+                        break;
+                    }
+                    if needs_slots(&entry.spec) && !has_custody(state)? {
+                        // No job result/error writer is available at this pre-start seam.
+                        entry.record_refusal(state, "no-slot")?;
+                        continue;
+                    }
+                    let Some(mut slots) = select_slots(state, backend.slots(), &entry.spec)? else {
+                        entry.record_refusal(state, "no-slot")?;
+                        slot_blocked = blocks_slots(state, &entry.spec)?;
+                        continue;
+                    };
+                    recent.push((entry.spec.job_id.clone(), admission.planned));
+                    let reset = resets_slot(&entry.spec);
+                    let mut result = entry.spec.result(admission);
+                    if let Some(wait) = &entry.wait {
+                        result.infra_events.push(wait_event(serde_json::to_value(wait)?));
+                    }
+                    let job = admit(&scheduler, result, &mut slots)?;
+                    let send = send.clone();
+                    workers.push(scope.spawn(move || {
+                        let outcome = run_leased(state, backend, job, slots, reset).map(|_| ());
+                        let _ = send.send(outcome);
+                    }));
                 }
                 queue_modified = fs::metadata(&queue_path).and_then(|metadata| metadata.modified()).ok();
                 retry_at = Instant::now() + RETRY;
@@ -724,68 +1189,99 @@ fn wait_event(detail: Value) -> InfraEvent {
     }
 }
 
-fn run_slot(
+fn run_leased(
     state: &State,
     backend: &impl SlotBackend,
-    slot: &str,
     mut job: Job<'_>,
-    mut lease: Lease,
+    mut records: Vec<SlotRecord>,
+    with_reset: bool,
 ) -> io::Result<Document> {
-    let id = job.result_mut().job_id.clone();
-    let ran = if job.cancellation_requested()? || cancelled(state, &id)? {
-        Ok((Status::Infra, "cancelled".into()))
-    } else {
-        backend.run(slot, lease.reset, &mut job)
-    };
-    let (mut status, mut summary) = ran.unwrap_or_else(|error| (Status::Infra, error.to_string()));
-    let marker = job.check_cancel("slot-lease")?;
-    // PT-22-4 writes the marker. Until it lands, keep consuming the queue's audit signal.
-    let audit = !marker && cancelled(state, &id)?;
-    if (marker || audit) && status != Status::Quarantined {
-        status = Status::Infra;
-        summary = "cancelled".into();
-    }
-    if audit
-        && !job
-            .result_mut()
-            .infra_events
-            .iter()
-            .any(|event| event.kind == "cancelled")
-    {
-        job.result_mut().infra_events.push(InfraEvent {
-            kind: "cancelled".into(),
-            at_utc: utc_now(),
-            step: "slot-lease".into(),
-            detail: "cancelled".into(),
-            evidence: None,
+    let mut locks = Vec::new();
+    let mut slots = Vec::new();
+    for record in &records {
+        locks.push(state.lock(&format!("slot-{}", record.slot), Duration::ZERO)?);
+        slots.push(LeasedSlot {
+            slot: record.slot.clone(),
+            reset: with_reset && job.admitted_slot_state(&record.slot) == AdmittedSlotState::NeedsReset,
         });
     }
-    job.release_resource(SLOT_LEASE, slot)?;
-    let mut slot_lock = Some(lease._lock);
-    job.finish_with_release(status, &summary, |result| {
-        if let Some(result) = result {
-            checkpoint("queue-before-slot-release");
-            match result.status {
-                Status::Quarantined => lease.record.quarantine(&result.summary, Some(&result.job_id)),
-                Status::Pass | Status::Fail => lease.record.set(SlotState::Free, None),
-                _ => lease.record.set(SlotState::NeedsReset, None),
-            }
-        } else if status == Status::Quarantined {
-            lease.record.quarantine(&summary, Some(&id));
+    let ran = if job.cancellation_requested()? {
+        Ok((Status::Infra, "cancelled".into()))
+    } else {
+        backend.execute(&slots, &mut job)
+    };
+    let (status, summary) = ran.unwrap_or_else(|error| (Status::Infra, error.to_string()));
+    let final_states: Vec<_> = slots
+        .iter()
+        .map(|slot| {
+            (
+                job.admitted_slot_state(&slot.slot),
+                job.completed_slot_reset(&slot.slot),
+            )
+        })
+        .collect();
+    for record in &records {
+        job.release_resource(SLOT_LEASE, &record.slot)?;
+    }
+    let base_host_refused = job.base_host_refused();
+    let id = job.result_mut().job_id.clone();
+    let xid = job
+        .result_mut()
+        .block
+        .get("run")
+        .and_then(|run| run["quarantine"]["xid"].as_u64());
+    let mut attempted = false;
+    let error_summary = summary.clone();
+    job.finish_with_release(status, &summary, move |result| {
+        // A failed write during the normal pass stays leased for recovery.
+        // Every other slot has already had its own write attempted.
+        if attempted {
+            return Ok(());
+        }
+        attempted = true;
+        checkpoint(if result.is_some() {
+            "queue-before-slot-release"
         } else {
-            lease.record.set(SlotState::NeedsReset, None);
+            "queue-error-before-slot-write"
+        });
+        let (status, summary, xid) = result.map_or((status, error_summary.as_str(), xid), |result| {
+            (
+                result.status,
+                result.summary.as_str(),
+                result
+                    .block
+                    .get("run")
+                    .and_then(|run| run["quarantine"]["xid"].as_u64()),
+            )
+        });
+        let base_refused =
+            result.is_some_and(|result| result.kind == "base" && status == Status::Infra && base_host_refused);
+        let mut first_error = None;
+        for (record, &(admitted, reset)) in records.iter_mut().zip(&final_states) {
+            match status {
+                Status::Quarantined => {
+                    record.quarantine(summary, Some(&id));
+                    if let Some(quarantine) = &mut record.quarantine {
+                        quarantine.xid = xid;
+                    }
+                }
+                Status::Pass | Status::Fail if result.is_some() && (admitted == AdmittedSlotState::Free || reset) => {
+                    record.set(SlotState::Free, None);
+                }
+                Status::Infra if base_refused && admitted == AdmittedSlotState::Free => {
+                    record.set(SlotState::Free, None);
+                }
+                _ => record.set(SlotState::NeedsReset, None),
+            }
+            if let Err(error) = record.save(state) {
+                first_error.get_or_insert(error);
+            }
         }
-        if result.is_none() {
-            checkpoint("queue-error-before-slot-write");
-        }
-        let saved = lease.record.save(state);
-        if saved.is_ok() || result.is_none() {
-            drop(slot_lock.take());
-        }
-        if result.is_none() && saved.is_ok() {
+        locks.clear();
+        if result.is_none() && first_error.is_none() {
             checkpoint("queue-error-slot-unlocked");
         }
-        saved
+        first_error.map_or(Ok(()), Err)
     })
 }
 
@@ -834,20 +1330,14 @@ mod tests {
         let mut caller = draft.caller.clone();
         caller.role = Role::Coordinator;
         let scheduler = state.scheduler().unwrap();
-        let mut lease = Lease::try_take(&state, "c01").unwrap().unwrap();
-        let mut job = scheduler.create_admitted(draft).unwrap();
-        job.record_resource(Resource {
-            kind: SLOT_LEASE.into(),
-            slot: "c01".into(),
-            since_utc: utc_now(),
-        })
-        .unwrap();
-        lease.record.set(SlotState::Leased, Some(&id));
-        lease.record.save(&state).unwrap();
+        let mut slots = select_slots(&state, NeverRun.slots(), &Pending::from(&draft))
+            .unwrap()
+            .unwrap();
+        let job = admit(&scheduler, draft, &mut slots).unwrap();
         scheduler.cancel(&caller, &id).unwrap();
         drop(scheduler);
 
-        run_slot(&state, &NeverRun, "c01", job, lease).unwrap();
+        run_leased(&state, &NeverRun, job, slots, true).unwrap();
         let path = state.path(format!("runs/{id}/result.json")).unwrap();
         let result = Document::decode(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(result.status, Status::Infra);

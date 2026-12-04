@@ -210,14 +210,6 @@ pub struct JobRecord {
         skip_serializing_if = "Option::is_none"
     )]
     completed: Option<Document>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    run_evidence: Option<RunEvidence>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct RunEvidence {
-    binding: serde_json::Value,
-    run: serde_json::Value,
 }
 
 fn read_job_spec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Pending, D::Error> {
@@ -228,7 +220,7 @@ fn read_job_spec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Pe
     Ok(pending)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AdmittedSlotState {
     Free,
@@ -302,6 +294,8 @@ pub struct Job<'a> {
     started: Instant,
     disk_limit: u64,
     tree_checked: bool,
+    reset_slots: std::collections::BTreeSet<String>,
+    base_host_refused: bool,
     _lock: crate::state::StateLock,
 }
 
@@ -337,16 +331,35 @@ impl<'a> Scheduler<'a> {
     }
 
     pub(crate) fn create_admitted(&self, spec: Document) -> io::Result<Job<'a>> {
-        self.create_admitted_inner(spec, None)
+        self.create_admitted_inner(spec, None, None)
     }
 
     /// Create a job whose admission has already been decided under scheduler.
     pub fn create_with_artifacts(&self, spec: Document, artifact_keys: Vec<String>) -> io::Result<Job<'a>> {
-        self.create_admitted_inner(spec, Some(artifact_keys))
+        self.create_admitted_inner(spec, Some(artifact_keys), None)
     }
 
-    fn create_admitted_inner(&self, mut spec: Document, artifact_keys: Option<Vec<String>>) -> io::Result<Job<'a>> {
+    pub(crate) fn create_with_slots(
+        &self,
+        spec: Document,
+        admitted_slot_states: std::collections::BTreeMap<String, AdmittedSlotState>,
+    ) -> io::Result<Job<'a>> {
+        if admitted_slot_states.is_empty() {
+            return self.create_admitted(spec);
+        }
+        self.create_admitted_inner(spec, None, Some(admitted_slot_states))
+    }
+
+    fn create_admitted_inner(
+        &self,
+        mut spec: Document,
+        artifact_keys: Option<Vec<String>>,
+        admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
+    ) -> io::Result<Job<'a>> {
         spec.initialize_unbound_run()?;
+        if let Some(slot) = admitted_slot_states.as_ref().and_then(|slots| slots.keys().next()) {
+            set_unbound_run_slot(&mut spec, slot);
+        }
         let id = &spec.job_id;
         let paths = JobPaths::new(self.state, id)?;
         if job_id_kind(id) != Some(spec.kind.as_str()) {
@@ -376,10 +389,9 @@ impl<'a> Scheduler<'a> {
             state: "admitted".into(),
             resources: Vec::new(),
             artifact_keys,
-            admitted_slot_states: None,
+            admitted_slot_states,
             recovery_events: std::mem::take(&mut spec.infra_events),
             completed: None,
-            run_evidence: None,
         };
         self.state.json(paths.job.join("job.json"), &record)?;
         checkpoint("admitted");
@@ -396,6 +408,8 @@ impl<'a> Scheduler<'a> {
             started: Instant::now(),
             disk_limit: DISK_LIMIT,
             tree_checked: false,
+            reset_slots: Default::default(),
+            base_host_refused: false,
             _lock: lock,
         })
     }
@@ -666,10 +680,7 @@ impl<'a> Scheduler<'a> {
                 Some(result) => result,
                 None => {
                     let mut result = result_from_pending(record.spec.clone())?;
-                    if let Some(evidence) = &record.run_evidence {
-                        result.binding = Some(evidence.binding.clone());
-                        result.block.insert("run".into(), evidence.run.clone());
-                    }
+                    restore_run_binding(&mut result, &record, &paths)?;
                     result
                 }
             };
@@ -826,6 +837,18 @@ pub fn stop_job_wine(state: &State, job_id: &str, digest: &str) -> io::Result<Wi
     stop_wine(state, &paths, digest, job_id, &paths.job.join("steps.jsonl"))
 }
 
+impl Attention {
+    pub(crate) fn internal(kind: &str, id: String, path: PathBuf, error: &dyn std::fmt::Display) -> Self {
+        Self {
+            kind: kind.into(),
+            id,
+            path: Some(path),
+            reason: "internal",
+            detail: Some(serde_json::json!({"message": error.to_string()})),
+        }
+    }
+}
+
 pub fn status(state: &State) -> io::Result<StatusReport> {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -837,7 +860,7 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
         }
         latest.insert((event.kind.clone(), event.id.clone()), event);
     }
-    let mut attention = Vec::new();
+    let mut attention = crate::queue::state_attention(state)?;
     if let Err(error) = crate::admission::Recent::load(state) {
         attention.push(Attention {
             kind: "state".into(),
@@ -876,7 +899,9 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
                     "run interrupted before binding was recorded".into()
                 }
                 Ok(DeadJob::Live(record))
-                    if record.spec.kind == "run" && record.completed.is_none() && record.run_evidence.is_none() =>
+                    if record.spec.kind == "run"
+                        && record.completed.is_none()
+                        && !paths.job.join("binding.json").try_exists()? =>
                 {
                     "run interrupted before binding was recorded".into()
                 }
@@ -1006,6 +1031,32 @@ fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
 }
 
 impl Job<'_> {
+    pub(crate) fn admitted_slot_state(&self, slot: &str) -> AdmittedSlotState {
+        self.record
+            .admitted_slot_states
+            .as_ref()
+            .and_then(|slots| slots.get(slot).copied())
+            .unwrap_or(AdmittedSlotState::NeedsReset)
+    }
+
+    pub fn record_slot_reset(&mut self, slot: &str) {
+        self.reset_slots.insert(slot.into());
+    }
+
+    pub(crate) fn completed_slot_reset(&self, slot: &str) -> bool {
+        self.reset_slots.contains(slot)
+    }
+
+    /// Record the host's exit-2 refusal, which leaves all base slots untouched.
+    pub fn record_base_host_refusal(&mut self, reason: &str) {
+        self.base_host_refused = true;
+        event_for(&mut self.result, "host-command-failed", "base-build", reason);
+    }
+
+    pub(crate) fn base_host_refused(&self) -> bool {
+        self.base_host_refused
+    }
+
     pub fn cancellation_requested(&self) -> io::Result<bool> {
         self.state.path(self.paths.job.join("cancel"))?.try_exists()
     }
@@ -1019,20 +1070,16 @@ impl Job<'_> {
         stop_job_wine(self.state, &self.record.spec.job_id, &self.record.spec.inputs.toolchain)
     }
 
-    /// Persist the observed run and binding before a worker can be interrupted.
-    /// The binding and run block are also used for a recovered result.
-    pub fn record_run_evidence(&mut self, binding: &Binding, run: &RunBlock) -> io::Result<()> {
+    /// Persist the binding before tests start, so recovery can copy it.
+    pub fn record_binding(&mut self, binding: &Binding) -> io::Result<()> {
         if self.result.kind != "run" {
-            return Err(invalid("run evidence requires a run job"));
+            return Err(invalid("binding requires a run job"));
         }
-        let evidence = RunEvidence {
-            binding: serde_json::to_value(binding)?,
-            run: serde_json::to_value(run)?,
-        };
-        self.result.binding = Some(evidence.binding.clone());
-        self.result.block.insert("run".into(), evidence.run.clone());
-        self.record.run_evidence = Some(evidence);
-        self.state.json(self.paths.job.join("job.json"), &self.record)
+        let value = serde_json::to_value(binding)?;
+        self.state.json(self.paths.job.join("binding.json"), &value)?;
+        checkpoint("binding");
+        self.result.binding = Some(value);
+        Ok(())
     }
 
     pub fn result_mut(&mut self) -> &mut Document {
@@ -1106,6 +1153,9 @@ impl Job<'_> {
     /// Run one local step after making its process identity durable.
     /// Call check_tree before acquiring mirror or artifact locks.
     pub fn run_step(&mut self, step: &LocalStep, gate: &Path) -> io::Result<StepOutcome> {
+        if self.cancellation_requested()? {
+            return Ok(StepOutcome::Cancelled);
+        }
         let name = &step.name;
         if self.check_cancel(name)? {
             return Ok(StepOutcome::Cancelled);
@@ -1470,12 +1520,13 @@ impl Job<'_> {
         if status != Status::Quarantined || self.record.completed.is_some() {
             return Ok(());
         }
-        let Some(evidence) = &self.record.run_evidence else {
-            return Ok(());
-        };
         let mut result = result_from_pending(self.record.spec.clone())?;
-        result.binding = Some(evidence.binding.clone());
-        result.block.insert("run".into(), evidence.run.clone());
+        restore_run_binding(&mut result, &self.record, &self.paths)?;
+        if let Some(quarantine) = self.result.block.get("run").and_then(|run| run.get("quarantine"))
+            && let Some(run) = result.block.get_mut("run")
+        {
+            run["quarantine"] = quarantine.clone();
+        }
         set_completion(
             &mut self.record,
             &mut result,
@@ -2095,6 +2146,46 @@ fn end_scheduler(state: &State, mut retry: impl FnMut() -> io::Result<()>) -> io
             Err(error) if error.kind() == io::ErrorKind::TimedOut => retry()?,
             acquired => return acquired,
         }
+    }
+}
+
+fn restore_run_binding(result: &mut Document, record: &JobRecord, paths: &JobPaths) -> io::Result<()> {
+    let slot = record
+        .admitted_slot_states
+        .as_ref()
+        .and_then(|slots| slots.keys().next().cloned())
+        .or_else(|| record.resources.first().map(|resource| resource.slot.clone()))
+        .or_else(|| record.spec.request["slot"].as_str().map(str::to_owned));
+    let Some(binding) = read_json::<Binding>(&paths.job.join("binding.json"))? else {
+        if let Some(slot) = &slot {
+            set_unbound_run_slot(result, slot);
+        }
+        return Ok(());
+    };
+    let run = RunBlock {
+        slot: slot.ok_or_else(|| invalid("bound run has no recorded slot"))?,
+        base_id: binding.base_id.clone(),
+        snapshot: None,
+        cold: result.request["cold"].as_bool().unwrap_or_default(),
+        tests: vec![],
+        collectors: vec![],
+        ring_log: None,
+        batch: None,
+        quarantine: None,
+    };
+    result.binding = Some(serde_json::to_value(binding)?);
+    result.block.insert("run".into(), serde_json::to_value(run)?);
+    Ok(())
+}
+
+/// An unpinned queued run has no request slot and no Edi admission; its
+/// unbound run block names the slot leased at admission.
+fn set_unbound_run_slot(result: &mut Document, slot: &str) {
+    if result.binding.is_none()
+        && let Some(run) = result.block.get_mut("run")
+        && run.get("slot").is_some_and(|value| value == "")
+    {
+        run["slot"] = slot.into();
     }
 }
 

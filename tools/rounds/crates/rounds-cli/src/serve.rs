@@ -1,12 +1,12 @@
 use crate::local::{error, json_output};
 use rounds_core::job::Job;
-use rounds_core::queue::{self, EdiAdmission, SlotBackend};
+use rounds_core::queue::{self, SlotBackend};
 use rounds_core::result::{Caller, Status};
 use rounds_core::state::State;
 use rounds_core::work::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
@@ -29,16 +29,27 @@ pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], j
                 json_output(&listing)
             } else {
                 let listing = serde_json::to_value(listing).map_err(|err| error(70, err.to_string()))?;
+                let field = |job: &Value, key: &str| job[key].as_str().unwrap_or("-").to_owned();
                 let mut summary = String::new();
                 for label in ["waiting", "running", "finished"] {
-                    if let Some(jobs) = listing[label].as_array() {
-                        summary.push_str(&format!("{label} ({})\n", jobs.len()));
-                        for job in jobs {
-                            let id = job["job_id"].as_str().or_else(|| job["spec"]["job_id"].as_str());
-                            if let Some(id) = id {
-                                summary.push_str(&format!("  {id}\n"));
-                            }
-                        }
+                    for job in listing[label].as_array().into_iter().flatten() {
+                        let id = field(job, "job_id");
+                        let line = match label {
+                            "waiting" => format!(
+                                "{id} waiting {} p{} {}\n",
+                                job["queue_position"],
+                                job["priority"],
+                                field(&job["wait"], "last_reason")
+                            ),
+                            "running" => format!(
+                                "{id} {} {} {}\n",
+                                field(job, "state"),
+                                field(job, "slot"),
+                                field(job, "step")
+                            ),
+                            _ => format!("{id} {} {}\n", field(job, "status"), field(job, "finished_utc")),
+                        };
+                        summary.push_str(&line);
                     }
                 }
                 Ok(summary)
@@ -59,6 +70,10 @@ pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], j
         }
         _ => Err(error(64, "invalid queue arguments")),
     }
+}
+
+pub(super) fn is_cancel(argv: &[impl AsRef<OsStr>]) -> bool {
+    matches!(argv, [queue, cancel, _] if queue.as_ref() == "queue" && cancel.as_ref() == "cancel")
 }
 
 fn queue_error(err: io::Error) -> Error {
@@ -82,12 +97,6 @@ impl SlotBackend for Offline {
 
     fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
         Err(io::Error::other("no native slot backend"))
-    }
-}
-
-impl EdiAdmission for Offline {
-    fn snapshot(&self, _: &str) -> io::Result<Option<Value>> {
-        Ok(None)
     }
 }
 
@@ -165,7 +174,12 @@ fn request(state: &State, mut socket: UnixStream, timeout: Duration) -> io::Resu
                 Err(error(64, "unsupported socket command"))
             };
             let code = outcome.as_ref().map_or_else(|err| err.code, |_| 0);
-            match state.audit(&request.caller, None, &request.argv, code) {
+            let audit = if code == 0 && is_cancel(&request.argv) {
+                Ok(())
+            } else {
+                state.audit(&request.caller, None, &request.argv, code)
+            };
+            match audit {
                 Ok(()) => outcome,
                 Err(err) => Err(err.into()),
             }
@@ -229,7 +243,7 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
     let result = std::thread::scope(|scope| {
         listener.set_nonblocking(true)?;
         let mut connections = Vec::new();
-        queue::schedule(state, &Offline, &Offline, || {
+        queue::schedule(state, &Offline, || {
             if shutdown() {
                 return Ok(false);
             }
@@ -302,6 +316,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
     #[test]
     fn private_single_socket_serves_queue_and_shuts_down() {
         let root = std::env::temp_dir().join(format!("rounds-socket-{}", std::process::id()));
@@ -313,8 +329,8 @@ mod tests {
         std::thread::scope(|scope| {
             let daemon = scope.spawn(|| serve_until(&state, || stop.load(Ordering::Acquire)));
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while !path.exists() && Instant::now() < deadline {
+                let deadline = Instant::now() + FIXTURE_TIMEOUT;
+                while !path.exists() && !daemon.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -323,7 +339,7 @@ mod tests {
                 let mut slow = UnixStream::connect(&address).unwrap();
                 slow.write_all(b"{").unwrap();
                 let mut socket = UnixStream::connect(address).unwrap();
-                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                socket.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
                 socket
                     .write_all(
                         br#"{"schema":"rounds.serve-request/1","json":false,"caller":{"role":"worker","agent":"fixture","card":null},"argv":["queue","list","--all"]}
@@ -363,7 +379,7 @@ mod tests {
             let timeout = if frame.is_none() {
                 Duration::from_millis(50)
             } else {
-                Duration::from_secs(3)
+                FIXTURE_TIMEOUT
             };
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| request(&state, server, timeout));
@@ -376,7 +392,7 @@ mod tests {
                     client.write_all(&line).unwrap();
                     client.shutdown(std::net::Shutdown::Write).unwrap();
                 }
-                client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
                 let mut reply = String::new();
                 let read = client.read_to_string(&mut reply);
                 drop(client);
@@ -414,8 +430,8 @@ mod tests {
         std::thread::scope(|scope| {
             let daemon = scope.spawn(|| serve_until(&state, || stop.load(Ordering::Acquire)));
             let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while !path.exists() && Instant::now() < deadline {
+                let deadline = Instant::now() + FIXTURE_TIMEOUT;
+                while !path.exists() && !daemon.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let (_directory, address) = socket_address(&path).unwrap();
@@ -434,7 +450,7 @@ mod tests {
                 let early = extra.read(&mut byte);
                 assert!(early.is_err(), "17th connection answered while 16 were busy: {early:?}");
                 drop(stalled.pop());
-                extra.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                extra.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
                 let mut reply = String::new();
                 extra.read_to_string(&mut reply).unwrap();
                 let reply: Value = serde_json::from_str(&reply).unwrap();
@@ -468,7 +484,7 @@ mod tests {
                 }
                 let _ = writer.shutdown(std::net::Shutdown::Write);
             });
-            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
             let mut reply = String::new();
             client.read_to_string(&mut reply).unwrap();
             let elapsed = started.elapsed();
@@ -505,6 +521,8 @@ mod tests {
     #[test]
     fn socket_usage_matches_cli() {
         let (root, state) = review2_state("usage");
+        assert!(crate::COMMAND_HELP.iter().any(|line| line.starts_with("rounds queue ")));
+        assert!(crate::COMMAND_HELP.contains(&"rounds serve"));
         for (argv, usage) in [
             (["result", "invalid"], crate::result::USAGE),
             (
@@ -520,7 +538,7 @@ mod tests {
                 "argv": argv,
             });
             writeln!(client, "{frame}").unwrap();
-            request(&state, server, Duration::from_secs(3)).unwrap();
+            request(&state, server, FIXTURE_TIMEOUT).unwrap();
             let reply: Value = serde_json::from_reader(client).unwrap();
             assert_eq!(reply["exit_code"], 64);
             assert_eq!(reply["document"]["usage"], usage);
