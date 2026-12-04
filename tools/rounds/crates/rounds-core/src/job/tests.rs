@@ -3392,6 +3392,62 @@ mod pt22 {
         }
     }
 
+    fn orphaned_slot_fixture(state: &State, slot: &str, index: u32) -> String {
+        let id = queued(index).job_id;
+        state
+            .json(
+                format!("state/slots/{slot}.json"),
+                &json!({"schema":"rounds.slot/1", "slot":slot, "state":"leased", "lease_job":id,
+                "leased_utc":utc_now(), "updated_utc":utc_now()}),
+            )
+            .unwrap();
+        format!("runs/{id}/result.json")
+    }
+
+    #[test]
+    fn orphaned_slot_status_reports_result_error_once() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let path = orphaned_slot_fixture(&state, "c01", 0);
+        state.write(&path, b"{").unwrap();
+
+        let error = Document::decode(b"{").unwrap_err();
+        let status = super::super::status(&state).unwrap();
+        let matching: Vec<_> = status
+            .attention
+            .iter()
+            .filter(|item| item.kind == "slot" && item.id == "c01")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(
+            matching[0].detail.as_ref().unwrap()["message"],
+            format!("{path}: {error}")
+        );
+        assert_eq!(slot_state(&state, "c01")["state"], "leased");
+    }
+
+    #[test]
+    fn released_slot_pass_reports_result_read_error_and_continues() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let broken = orphaned_slot_fixture(&state, "c01", 0);
+        fs::create_dir_all(state.path(&broken).unwrap()).unwrap();
+        let good = orphaned_slot_fixture(&state, "c02", 1);
+        let pending = queued(1);
+        let admission = spec(&pending.job_id).admission;
+        let mut result = pending.result(admission);
+        result.initialize_unbound_run().unwrap();
+        state.write(good, &result.encode().unwrap()).unwrap();
+
+        let scheduler = state.scheduler().unwrap();
+        assert_eq!(scheduler.recovery_errors.len(), 1);
+        let error = &scheduler.recovery_errors["c01"];
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(error.to_string().contains(&broken), "{error}");
+        assert_eq!(slot_state(&state, "c01")["lease_job"], queued(0).job_id);
+        assert_eq!(slot_state(&state, "c02")["state"], "needs-reset");
+    }
+
     #[test]
     fn incomplete_leased_slot_record_is_invalid_and_unleasable() {
         let fixture = Fixture::new();
@@ -3572,6 +3628,78 @@ mod pt22 {
                 "{stderr}"
             );
         }
+    }
+
+    #[test]
+    fn dispatch_forgets_reported_jobs_removed_from_queue() {
+        const CHILD: &str = "PT22_TEST_PRUNE_DISPATCH";
+        let job = prepared("build", 1, json!({}));
+        if let Some(root) = std::env::var_os(CHILD) {
+            let state = State::open(Path::new(&root)).unwrap();
+            let backend = Recording {
+                slots: vec!["c01"],
+                order: Mutex::new(Vec::new()),
+                checkpoint: None,
+            };
+            let queue = state.path("state/queue").unwrap();
+            let entry = queue.join(format!("{}.json", job.job_id));
+            let bytes = fs::read(&entry).unwrap();
+            let passes = std::cell::Cell::new(0);
+            let mut next_pass = 0;
+            schedule_with(
+                &state,
+                &backend,
+                || {
+                    passes.set(passes.get() + 1);
+                    Ok(measurement(110))
+                },
+                &mut || {
+                    assert_eq!(passes.get(), next_pass, "queue change did not wake dispatch");
+                    match next_pass {
+                        0 => {}
+                        1 => fs::remove_file(&entry)?,
+                        2 => fs::write(&entry, &bytes)?,
+                        _ => return Ok(false),
+                    }
+                    // Make the queue change visible even on filesystems with coarse timestamps.
+                    fs::File::open(&queue)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(next_pass))?;
+                    next_pass += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        state.scheduler().unwrap().submit(job.clone(), None).unwrap();
+        let broken = orphaned_slot_fixture(&state, "c01", 0);
+        state.write(&broken, b"{").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "job::tests::pt22::dispatch_forgets_reported_jobs_removed_from_queue",
+                "--nocapture",
+            ])
+            .env(CHILD, &fixture.0)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "{}
+{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            stderr
+                .matches(&format!("internal: no backend for waiting build job {}", job.job_id))
+                .count(),
+            2,
+            "{stderr}"
+        );
+        assert_eq!(stderr.matches("internal: recovery of c01:").count(), 1, "{stderr}");
     }
 
     #[test]
