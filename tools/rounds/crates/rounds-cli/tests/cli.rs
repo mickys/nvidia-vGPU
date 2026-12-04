@@ -57,6 +57,51 @@ mod work {
     use std::process::{Command, Output, Stdio};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn plain_status_reports_orphaned_slot_result_error() {
+        let fixture = Fixture::new("orphaned-slot-status");
+        let state = rounds_core::state::State::open(&fixture.0).unwrap();
+        let id = "run-20261204T000000Z-00000000";
+        state
+            .json(
+                "state/slots/c01.json",
+                &serde_json::json!({
+                    "schema": "rounds.slot/1",
+                    "slot": "c01",
+                    "state": "leased",
+                    "lease_job": id,
+                    "leased_utc": "2026-12-04T00:00:00Z",
+                    "updated_utc": "2026-12-04T00:00:00Z"
+                }),
+            )
+            .unwrap();
+        let path = format!("runs/{id}/result.json");
+        state.write(&path, b"{").unwrap();
+
+        let structured = fixture.command("test").args(["--json", "status"]).output().unwrap();
+        assert!(structured.status.success(), "{structured:?}");
+        let report: Value = serde_json::from_slice(&structured.stdout).unwrap();
+        let error = rounds_core::result::Document::decode(b"{").unwrap_err();
+        let message = format!("{path}: {error}");
+        assert_eq!(
+            report["attention"],
+            serde_json::json!([{
+                "kind": "slot",
+                "id": "c01",
+                "path": "state/slots/c01.json",
+                "reason": "internal",
+                "detail": { "message": message }
+            }])
+        );
+
+        let plain = fixture.command("test").arg("status").output().unwrap();
+        assert!(plain.status.success(), "{plain:?}");
+        assert_eq!(
+            String::from_utf8(plain.stdout).unwrap(),
+            format!("slot c01 internal: {message}\n")
+        );
+    }
+
     struct Fixture(PathBuf);
 
     impl Fixture {

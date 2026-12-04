@@ -628,7 +628,15 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
                 Ok(status
                     .attention
                     .iter()
-                    .map(|entry| format!("{} {} {}\n", entry.kind, entry.id, entry.reason))
+                    .map(|entry| {
+                        if entry.kind == "slot"
+                            && let Some(message) = entry.message()
+                        {
+                            format!("{} {} {}: {message}\n", entry.kind, entry.id, entry.reason)
+                        } else {
+                            format!("{} {} {}\n", entry.kind, entry.id, entry.reason)
+                        }
+                    })
                     .collect())
             }
         }

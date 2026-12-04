@@ -80,19 +80,25 @@ fn entries(state: &State, directory: &str) -> io::Result<Vec<PathBuf>> {
 }
 
 fn waiting(state: &State) -> io::Result<Vec<Waiting>> {
-    scan_waiting(state, |path, err| {
-        eprintln!("warning: skipping queue file {}: {err}", path.display())
-    })
+    scan_waiting(state, &entries(state, "state/queue")?, warn_queue_file)
 }
 
-fn scan_waiting(state: &State, mut report: impl FnMut(&std::path::Path, io::Error)) -> io::Result<Vec<Waiting>> {
+fn warn_queue_file(path: &std::path::Path, err: io::Error) {
+    eprintln!("warning: skipping queue file {}: {err}", path.display());
+}
+
+fn scan_waiting(
+    state: &State,
+    paths: &[PathBuf],
+    mut report: impl FnMut(&std::path::Path, io::Error),
+) -> io::Result<Vec<Waiting>> {
     let mut waiting = Vec::new();
-    for path in entries(state, "state/queue")? {
+    for path in paths {
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
         let entry = (|| {
-            let Some(entry) = read_json::<Waiting>(&state.path(&path)?)? else {
+            let Some(entry) = read_json::<Waiting>(&state.path(path)?)? else {
                 return Ok(None);
             };
             if queue_path(&entry.spec.job_id)?.file_name() != path.file_name()
@@ -109,7 +115,7 @@ fn scan_waiting(state: &State, mut report: impl FnMut(&std::path::Path, io::Erro
         match entry {
             Ok(Some(entry)) => waiting.push(entry),
             Ok(None) => (),
-            Err(err) => report(&path, err),
+            Err(err) => report(path, err),
         }
     }
     waiting.sort_by(|a, b| {
@@ -146,7 +152,7 @@ fn next_sequence(state: &State) -> io::Result<u64> {
 pub(crate) fn state_attention(state: &State) -> io::Result<Vec<crate::job::Attention>> {
     use crate::job::Attention;
     let mut attention = Vec::new();
-    scan_waiting(state, |path, error| {
+    scan_waiting(state, &entries(state, "state/queue")?, |path, error| {
         let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         attention.push(Attention::internal(
             "queue",
@@ -1349,8 +1355,14 @@ fn dispatch<'a>(
                 let stopped = host.is_some_and(|host| host["admission"] == "stopped");
                 let mut recent = Recent::read(state)?.bounds();
                 let mut slot_blocked = false;
-                let entries = waiting(state)?;
-                let waiting_ids: BTreeSet<_> = entries.iter().map(|entry| entry.spec.job_id.as_str()).collect();
+                let paths = entries(state, "state/queue")?;
+                let entries = scan_waiting(state, &paths, warn_queue_file)?;
+                // A failed read or decode does not remove a job from the queue.
+                let waiting_ids: BTreeSet<_> = paths
+                    .iter()
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .filter_map(|path| path.file_stem()?.to_str())
+                    .collect();
                 reported_unsupported.retain(|id: &String| waiting_ids.contains(id.as_str()));
                 for mut entry in entries {
                     if slot_blocked && needs_slots(&entry.spec) {
