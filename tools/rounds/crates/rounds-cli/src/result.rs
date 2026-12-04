@@ -578,14 +578,12 @@ fn post_locked(
         Err(err) => return Err(err.into()),
     };
     let body = comment(doc, bytes)?;
-    if record.attempts == 0 {
-        // Keep the first-attempt clock on the permanent, empty post lock.
-        // The atomic post record is replaced on every step.
-        fs::File::open(post_lock_path(state, &doc.job_id)?)?.set_modified(SystemTime::now())?;
-    }
     let name = format!("result-{}.json", doc.job_id);
     let mut outcomes = ["already-present"; 2];
-    if record.comment != PostState::Done || record.attachment != PostState::Done {
+    if !record.is_complete() {
+        if record.attempts == 0 {
+            record.save_first_attempt(state)?;
+        }
         record.attempts += 1;
     }
     let mut proved = false;
@@ -645,11 +643,6 @@ fn post_locked(
 }
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
-const RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
-
-fn post_lock_path(state: &State, id: &str) -> io::Result<PathBuf> {
-    state.path(format!("state/locks/post-{id}.lock"))
-}
 
 fn posts(state: &State) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(state.path("state/posts")?) {
@@ -684,14 +677,13 @@ fn retry_state(state: &State, id: &str, now: SystemTime) -> Result<(PostRecord, 
     if record.schema != "rounds.post/1" || record.job_id != id {
         return Err(error(70, "invalid post record identity"));
     }
-    let timing = if record.comment == PostState::Done && record.attachment == PostState::Done {
+    let timing = if record.is_complete() {
         Retry::Wait
     } else if record.attempts == 0 {
         Retry::Due
     } else {
         let latest = file.metadata()?.modified()?;
-        let first = fs::metadata(post_lock_path(state, id)?)?.modified()?;
-        if now.duration_since(first).unwrap_or_default() >= RETRY_WINDOW {
+        if record.retry_expired(state, now)? {
             Retry::Expired
         } else if now.duration_since(latest).unwrap_or_default() >= RETRY_INTERVAL {
             Retry::Due
@@ -1265,10 +1257,8 @@ mod tests {
         fs::remove_file(failure).unwrap();
 
         let now = SystemTime::now();
-        let first = fs::metadata(post_lock_path(&state, id).unwrap())
-            .unwrap()
-            .modified()
-            .unwrap();
+        // A missing lock entry must not reset the clock of an attempted post.
+        fs::remove_file(state.path(format!("state/locks/post-{id}.lock")).unwrap()).unwrap();
         let fake = board().unwrap();
         let attachment = fake.entry(&format!("result-{id}.json"));
         retry_post(&state, id, now, board).unwrap();
@@ -1281,7 +1271,7 @@ mod tests {
 
         // The attachment landed despite the first attempt reporting failure.
         fake.append(&format!("result-{id}.json"), RUN);
-        let expired_at = first + RETRY_WINDOW + Duration::from_secs(60 * 60);
+        let expired_at = now + Duration::from_secs(25 * 60 * 60);
         let (expired, timing) = retry_state(&state, id, expired_at).unwrap();
         assert!(timing == Retry::Expired);
         retry_post(&state, id, expired_at, || -> Result<FakeBoard, Error> {

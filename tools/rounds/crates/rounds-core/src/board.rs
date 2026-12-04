@@ -1,10 +1,13 @@
-use crate::{exchange::process, state::utc_now};
+use crate::{
+    exchange::process,
+    state::{State, invalid, parse_utc_seconds, utc_now},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use std::{fs, io};
 
 pub trait Board {
     fn card_column(&self, card: u32) -> Result<CardRead, BoardError>;
@@ -147,7 +150,45 @@ pub struct PostRecord {
     pub updated_utc: String,
 }
 
+const POST_RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn first_attempt_path(id: &str) -> String {
+    format!("state/posts/{id}.first-attempt")
+}
+
 impl PostRecord {
+    /// Called under the post lock before publishing the first started step.
+    pub fn save_first_attempt(&self, state: &State) -> io::Result<()> {
+        state.write(first_attempt_path(&self.job_id), utc_now().as_bytes())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.comment == PostState::Done && self.attachment == PostState::Done
+    }
+
+    pub fn retry_expired(&self, state: &State, now: SystemTime) -> io::Result<bool> {
+        if self.attempts == 0 {
+            return Ok(false);
+        }
+        let first = match fs::read_to_string(state.path(first_attempt_path(&self.job_id))?) {
+            Ok(raw) => {
+                SystemTime::UNIX_EPOCH
+                    + parse_utc_seconds(&raw).ok_or_else(|| invalid("invalid first post attempt timestamp"))?
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Older attempted posts stored the clock on the permanent lock.
+                let path = state.path(format!("state/locks/post-{}.lock", self.job_id))?;
+                match fs::metadata(path) {
+                    Ok(metadata) => metadata.modified()?,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(now.duration_since(first).unwrap_or_default() >= POST_RETRY_WINDOW)
+    }
+
     pub fn pending(doc: &crate::result::Document, card: u32, bytes: &[u8]) -> Self {
         Self {
             schema: "rounds.post/1".into(),

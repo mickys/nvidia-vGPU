@@ -744,18 +744,65 @@ fn host_runner_input_retention_counts_only_pending_builds() {
     assert!(crate::host::gc_runner_inputs(&root).unwrap().is_empty());
 }
 
+fn completed_post() -> PostRecord {
+    let mut post = PostRecord::pending(&job::tests::spec(OLD), 457, b"");
+    post.attempts = 1;
+    post.comment = crate::board::PostState::Done;
+    post.attachment = crate::board::PostState::Done;
+    post
+}
+
+#[test]
+fn pending_post_keeps_done_card_result_until_delivery_or_expiry() {
+    use crate::board::PostState;
+
+    for expires in [false, true] {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        let result = run(&state, OLD, None, "test").join("result.json");
+        let bytes = fs::read(&result).unwrap();
+        let mut post = PostRecord::pending(&job::tests::spec(OLD), 457, &bytes);
+        let path = format!("state/posts/{OLD}.json");
+        let collect = |apply| super::collect(&state, &board("done"), &References::default(), apply).unwrap();
+
+        state.json(&path, &post).unwrap();
+        assert!(collect(false).is_empty());
+        assert!(collect(true).is_empty());
+        assert_eq!(fs::read(&result).unwrap(), bytes);
+
+        post.save_first_attempt(&state).unwrap();
+        post.attempts = 1;
+        post.comment = PostState::Done;
+        post.attachment = PostState::Started;
+        state.json(&path, &post).unwrap();
+        assert!(collect(true).is_empty());
+        assert_eq!(fs::read(&result).unwrap(), bytes);
+
+        if expires {
+            let aged = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+            state
+                .write(
+                    format!("state/posts/{OLD}.first-attempt"),
+                    crate::state::utc_at(aged).as_bytes(),
+                )
+                .unwrap();
+        } else {
+            post.attachment = PostState::Done;
+            state.json(&path, &post).unwrap();
+        }
+        assert_eq!(collect(false).len(), 1);
+        assert_eq!(collect(true).len(), 1);
+        assert!(!result.exists());
+    }
+}
+
 #[test]
 fn post_record_holds_a_cardless_run() {
     let fixture = Fixture::new();
     let state = fixture.state();
     let path = run(&state, OLD, None, "test");
     state
-        .json(
-            format!("state/posts/{OLD}.json"),
-            &serde_json::json!({
-                "schema": "rounds.post/1", "job_id": OLD, "card": 457, "comment": "started",
-            }),
-        )
+        .json(format!("state/posts/{OLD}.json"), &completed_post())
         .unwrap();
     collect(&state, &board("in_progress"), &References::default(), true).unwrap();
     assert!(path.exists());
@@ -1142,12 +1189,7 @@ fn queue_and_posted_results_hold_distinct_cardless_runs() {
     event.git_ref = Some(reference.into());
     state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
     state
-        .json(
-            format!("state/posts/{OLD}.json"),
-            &serde_json::json!({
-                "schema": "rounds.post/1", "job_id": OLD, "card": 457,
-            }),
-        )
+        .json(format!("state/posts/{OLD}.json"), &completed_post())
         .unwrap();
     let config = fixture.0.join("absent.toml");
     let planned = collect_live(&state, &board("in_progress"), &config, false).unwrap();

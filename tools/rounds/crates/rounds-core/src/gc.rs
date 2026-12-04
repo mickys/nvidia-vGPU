@@ -1,6 +1,6 @@
 //! Ledger-based retention. Board reads precede scheduler acquisition.
 
-use crate::board::{Board, CardRead};
+use crate::board::{Board, CardRead, PostRecord};
 use crate::job::{self, JobRecord, read_json};
 use crate::result::{Document, Pending};
 use crate::state::{Event, Op, State, invalid};
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Serialize)]
 struct Observation {
@@ -26,6 +26,7 @@ struct Observation {
 pub struct References {
     /// PT-34: job ID to cards on which its result was posted.
     pub posted: BTreeMap<String, BTreeSet<u32>>,
+    pending_posts: BTreeSet<String>,
     /// D7-E1: current mirror main tree. Unknown main conservatively pins build results.
     pub main_tree: Option<String>,
     queue: Vec<crate::handoff::QueueHold>,
@@ -203,12 +204,8 @@ impl Inventory {
 }
 
 fn read_posted_cards(state: &State, refs: &mut References) -> io::Result<()> {
-    #[derive(serde::Deserialize)]
-    struct PostLink {
-        schema: String,
-        job_id: String,
-        card: u32,
-    }
+    refs.pending_posts.clear();
+    let now = SystemTime::now();
     let directory = state.path("state/posts")?;
     if !directory.try_exists()? {
         return Ok(());
@@ -218,7 +215,7 @@ fn read_posted_cards(state: &State, refs: &mut References) -> io::Result<()> {
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let Some(post) = read_json::<PostLink>(&path)? else {
+        let Some(post) = read_json::<PostRecord>(&path)? else {
             continue;
         };
         if post.schema != "rounds.post/1"
@@ -227,6 +224,9 @@ fn read_posted_cards(state: &State, refs: &mut References) -> io::Result<()> {
             || post.card == 0
         {
             return Err(invalid("invalid result post record"));
+        }
+        if !post.is_complete() && !post.retry_expired(state, now)? {
+            refs.pending_posts.insert(post.job_id.clone());
         }
         refs.posted.entry(post.job_id).or_default().insert(post.card);
     }
@@ -333,7 +333,7 @@ fn plan(
             .objects
             .as_ref()
             .is_some_and(|objects| objects.snapshot_runs.contains(id));
-        if open || held(entry) || build || snapshot || result.is_none() {
+        if open || held(entry) || build || snapshot || refs.pending_posts.contains(id) || result.is_none() {
             kept_runs.insert(id.clone());
             if let Some(doc) = result {
                 kept_trees.insert(doc.inputs.tree);
@@ -623,6 +623,11 @@ fn collect_report(
         }
     }
     read_posted_cards(state, &mut after_posts)?;
+    for removal in removals.iter().filter(|removal| removal.entry.kind == "run") {
+        if after_posts.pending_posts.contains(&removal.entry.id) {
+            blocked_runs.insert(removal.entry.id.clone());
+        }
+    }
     for (id, cards) in after_posts.posted {
         if refs.posted.get(&id).is_none_or(|before| !cards.is_subset(before)) {
             blocked_runs.insert(id);

@@ -1093,6 +1093,58 @@ fn wait_marker(child: &mut ChildCleanup, marker: &Path, what: &str) {
     }
 }
 
+#[test]
+fn first_post_attempt_child() {
+    let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+        return;
+    };
+    let id = std::env::var("ROUNDS_TEST_JOB_ID").unwrap();
+    let state = State::open(Path::new(&root)).unwrap();
+    let _lock = state.lock(&format!("post-{id}"), Duration::ZERO).unwrap();
+    let path = state.path(format!("state/posts/{id}.json")).unwrap();
+    let mut post: crate::board::PostRecord = read_json(&path).unwrap().unwrap();
+    post.save_first_attempt(&state).unwrap();
+    post.attempts = 1;
+    post.comment = crate::board::PostState::Started;
+    state.json(&path, &post).unwrap();
+}
+
+#[test]
+fn first_post_attempt_recovers_after_kill_before_sync() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = &fixture.1;
+    let path = state.path(format!("state/posts/{id}.json")).unwrap();
+    let clock = state.path(format!("state/posts/{id}.first-attempt")).unwrap();
+    let post = crate::board::PostRecord::pending(&spec(id), 457, b"result");
+    state.json(&path, &post).unwrap();
+
+    let marker = fixture.0.join("checkpoint");
+    let stage = "atomic-before-sync";
+    let mut child = checkpoint_child(&fixture, "first_post_attempt_child", stage, &marker);
+    wait_marker(&mut child, &marker, stage);
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+
+    assert!(!clock.exists(), "unsynced first-attempt clock was published");
+    let interrupted: crate::board::PostRecord = read_json(&path).unwrap().unwrap();
+    assert_eq!(interrupted.attempts, 0);
+
+    // Replay the same attempt, then simulate losing the separate lock entry.
+    let mut replay = checkpoint_child(&fixture, "first_post_attempt_child", "no-checkpoint", &marker);
+    assert!(replay.0.wait().unwrap().success());
+    fs::remove_file(state.path(format!("state/locks/post-{id}.lock")).unwrap()).unwrap();
+    let attempted: crate::board::PostRecord = read_json(&path).unwrap().unwrap();
+    assert_eq!(attempted.attempts, 1);
+    let now = SystemTime::now();
+    assert!(!attempted.retry_expired(&state, now).unwrap());
+    assert!(
+        attempted
+            .retry_expired(&state, now + Duration::from_secs(25 * 60 * 60))
+            .unwrap()
+    );
+}
+
 /// X4 (R1/N3): kill the *recovery* at each of its finish steps after a
 /// mid-step kill, then recover twice more.
 #[test]
