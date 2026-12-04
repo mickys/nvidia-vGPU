@@ -1,0 +1,19 @@
+{
+  "timing": {
+    "start": 1795979885.25,
+    "start_to_agent_s": 17.5,
+    "samples": [
+      {
+        "load": "1.25",
+        "running": "1",
+        "vgpu_gpu_percent": 12.0
+      },
+      {
+        "load": "1.50",
+        "running": "1",
+        "vgpu_gpu_percent": 37.0
+      }
+    ]
+  },
+  "offset_ms": -25
+}

@@ -1,0 +1,18 @@
+{"utc": 1795979749601, "event": "probe_start", "mode": "load"}
+{"attached": ["\\\\.\\DISPLAY1|Open Source vGPU WDDM Miniport (experimental)|primary=True"], "utc": 1795979750047, "event": "displays"}
+{"utc": 1795979750067, "edge": "begin", "event": "phase", "name": "idle", "frames": "1,2,100000000,1666660", "dwm_pid": [1172]}
+{"utc": 1795979780093, "edge": "end", "event": "phase", "name": "idle", "frames": "2,3,100000000,1666660", "dwm_pid": [1172]}
+{"utc": 1795979782461, "edge": "begin", "event": "phase", "name": "drag", "frames": "3,4,100000000,1666666", "dwm_pid": [1172]}
+{"utc": 1795979797483, "edge": "end", "event": "phase", "name": "drag", "frames": "4,5,100000000,1666660", "dwm_pid": [1172]}
+{"event": "drag", "moves": 823, "move_gap_ms_p50": 16.3, "move_gap_ms_max": 147.8, "move_gap_ms_p95": 32.3, "utc": 1795979797514, "seconds": 15.02}
+{"utc": 1795979799551, "edge": "begin", "event": "phase", "name": "start", "frames": "5,6,100000000,1666666", "dwm_pid": [1172]}
+{"event": "start_open", "utc": 1795979799893, "latency_ms": 305.8, "after": "SearchHost", "cycle": 0, "before": "powershell"}
+{"event": "start_open", "utc": 1795979803085, "latency_ms": 129.2, "after": "SearchHost", "cycle": 1, "before": "explorer"}
+{"event": "start_open", "utc": 1795979806203, "latency_ms": 34.2, "after": "SearchHost", "cycle": 2, "before": "explorer"}
+{"event": "start_open", "utc": 1795979809417, "latency_ms": 33.1, "after": "SearchHost", "cycle": 3, "before": "explorer"}
+{"event": "start_open", "utc": 1795979812620, "latency_ms": 174.4, "after": "SearchHost", "cycle": 4, "before": "explorer"}
+{"event": "start_open", "utc": 1795979815727, "latency_ms": 64.1, "after": "SearchHost", "cycle": 5, "before": "explorer"}
+{"event": "start_open", "utc": 1795979819022, "latency_ms": 159.3, "after": "SearchHost", "cycle": 6, "before": "explorer"}
+{"event": "start_open", "utc": 1795979822133, "latency_ms": 70.6, "after": "SearchHost", "cycle": 7, "before": "explorer"}
+{"utc": 1795979825170, "edge": "end", "event": "phase", "name": "start", "frames": "6,7,100000000,1666666", "dwm_pid": [1172]}
+{"event": "probe_end", "utc": 1795979825170}
