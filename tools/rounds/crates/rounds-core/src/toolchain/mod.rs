@@ -730,6 +730,11 @@ pub fn monitor_import_supervisor() {
 }
 
 fn terminate_step(child: &mut Child) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(error) = tests::fail_termination_if_armed(child.id()) {
+        return Err(error);
+    }
+
     let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
     crate::job::terminate_group(pgid)?;
     child.wait()?;
@@ -1174,6 +1179,102 @@ mod tests {
 
     fn injected_termination_failure() -> io::Error {
         io::Error::new(io::ErrorKind::PermissionDenied, "injected termination failure")
+    }
+
+    enum InjectedStop {
+        Armed,
+        Failed(u32),
+    }
+
+    thread_local! {
+        static INJECTED_STOP: std::cell::Cell<Option<InjectedStop>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn fail_termination_if_armed(pid: u32) -> Option<io::Error> {
+        INJECTED_STOP.with(|stop| {
+            let previous = stop.take();
+            if matches!(previous, Some(InjectedStop::Armed)) {
+                stop.set(Some(InjectedStop::Failed(pid)));
+                Some(injected_termination_failure())
+            } else {
+                stop.set(previous);
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn run_reaps_local_step_after_failed_stop() {
+        assert!(IMPORT_STEP.get().is_none());
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+
+        INJECTED_STOP.set(Some(InjectedStop::Armed));
+        let result = run(&mut command, Duration::ZERO);
+        let Some(InjectedStop::Failed(pid)) = INJECTED_STOP.take() else {
+            panic!("run did not attempt to terminate the step");
+        };
+
+        let reaped = !Path::new("/proc").join(pid.to_string()).exists();
+        if !reaped {
+            // Stop the child before reporting a regression. The unreaped leader
+            // still owns this process group ID.
+            crate::job::stop_empty_group(i32::try_from(pid).unwrap()).unwrap();
+        }
+        assert!(reaped, "run did not reap the leader after the failed stop");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected termination failure");
+    }
+
+    #[test]
+    fn import_worker_keeps_live_handle_after_failed_stop() {
+        const WORKER: &str = "ROUNDS_TEST_IMPORT_FAILED_STOP";
+        if std::env::var_os(WORKER).is_none() {
+            // IMPORT_STEP is process-wide and cannot be reset between tests.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "toolchain::tests::import_worker_keeps_live_handle_after_failed_stop",
+                ])
+                .env(WORKER, "1")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "import worker test failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let active = IMPORT_STEP.get_or_init(|| Mutex::new(None));
+        let local = Mutex::new(None);
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let result = run_with(&mut command, Duration::ZERO, &local, |_| {
+            Err(injected_termination_failure())
+        });
+        let mut child = active
+            .lock()
+            .unwrap()
+            .take()
+            .expect("import step lost its registered handle");
+        let alive = child.try_wait().unwrap().is_none();
+        if alive {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+
+        assert!(local.lock().unwrap().is_none(), "import step used the local slot");
+        assert!(
+            alive,
+            "forced cleanup reaped the import step before the supervisor could retry"
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected termination failure");
     }
 
     fn live_group_members(pgid: i32) -> Vec<i32> {
