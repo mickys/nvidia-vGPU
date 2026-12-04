@@ -3895,6 +3895,24 @@ mod pt22 {
     }
 
     #[test]
+    fn completion_status_uses_binding_for_verdicts_only() {
+        let mut result = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+        let binding = result.binding.as_mut().unwrap();
+        binding["binaries"][0]["match"] = json!(false);
+        for status in [Status::Pass, Status::Fail, Status::Invalid] {
+            assert_eq!(result.completion_status(status, "verdict").unwrap().0, Status::Invalid);
+        }
+        let binding = result.binding.as_mut().unwrap();
+        binding["base_recorded"] = json!(false);
+        for status in [Status::Infra, Status::Quarantined] {
+            assert_eq!(
+                result.completion_status(status, "job error").unwrap(),
+                (status, "job error")
+            );
+        }
+    }
+
+    #[test]
     fn result_encoding_failure_releases_slot_for_reset() {
         check_result_encoding_failure(Status::Pass, "needs-reset");
     }

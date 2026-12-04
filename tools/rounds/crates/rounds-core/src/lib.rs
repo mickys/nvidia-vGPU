@@ -1,3 +1,5 @@
+pub mod artifact;
+pub mod binding;
 #[cfg(target_os = "linux")]
 pub mod build;
 #[cfg(any(target_os = "linux", test))]

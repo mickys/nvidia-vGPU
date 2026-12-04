@@ -305,6 +305,17 @@ object!(Binding {
     tree_is_ancestor_of_candidate: Option<bool>,
     checked_utc: String,
 });
+impl Binding {
+    pub(crate) fn invalid_for(&self, requested_tree: &str) -> bool {
+        !self.base_recorded
+            || self.tree != requested_tree
+            || self
+                .binaries
+                .iter()
+                .any(|binary| !binary.r#match || binary.guest_path.is_none() || binary.sha256.is_none())
+    }
+}
+
 object!(BoundBinary {
     role: BinaryRole,
     #[serde(deserialize_with = "nullable")]
@@ -630,13 +641,7 @@ impl Document {
     fn validate_run(&self) -> io::Result<()> {
         let run = self.run_block()?;
         let invalid_binding = if self.binding.is_some() {
-            let binding = self.binding_block()?;
-            !binding.base_recorded
-                || binding.tree != self.inputs.tree
-                || binding
-                    .binaries
-                    .iter()
-                    .any(|binary| !binary.r#match || binary.guest_path.is_none() || binary.sha256.is_none())
+            self.binding_block()?.invalid_for(&self.inputs.tree)
         } else if run.allows_null_binding(self.status) {
             false
         } else {

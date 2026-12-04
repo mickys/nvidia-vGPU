@@ -578,19 +578,24 @@ impl Windows {
                 .ok_or_else(|| tool_failed(&packages))?
                 .to_string()
         };
-        let umd_names: Vec<_> = inf
-            .lines()
-            .filter(|line| line.to_ascii_lowercase().contains(",usermodedrivername"))
-            .flat_map(|line| line.split('"').skip(1).step_by(2))
-            .filter_map(|path| path.rsplit('\\').next())
-            .filter(|file| file.to_ascii_lowercase().ends_with(".dll"))
-            .collect();
+        let paths = rounds_core::binding::package::reported_paths(&inf, |relative| {
+            let path = files
+                .iter()
+                .find(|path| rounds_core::binding::matches_package_path(path, relative))
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "ICD manifest absent from inventory")
+                })?;
+            let allowed = self
+                .allowed_path(path, false)
+                .map_err(|_| std::io::Error::other("ICD path refused"))?;
+            fs::read_to_string(allowed)
+        })?;
         let umd_paths: Vec<_> = files
             .into_iter()
             .filter(|path| {
-                path.rsplit('\\')
-                    .next()
-                    .is_some_and(|file| umd_names.iter().any(|name| file.eq_ignore_ascii_case(name)))
+                paths
+                    .iter()
+                    .any(|relative| rounds_core::binding::matches_package_path(path, relative))
             })
             .collect();
         Ok(json!({"sys_path":sys_path,"umd_paths":umd_paths}))
