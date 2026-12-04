@@ -125,7 +125,8 @@ callers = ["make:test-active-display-paths"]
 dest_kind = "c-test"
 dest_detail = "test_active_display_paths"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-6.review.md and PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tests/test_allocation_etw_ingest.py"
@@ -304,7 +305,8 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_flip_contract"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tests/test_logon_ddi_trace.py"
@@ -326,7 +328,8 @@ callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
 dest_kind = "c-test"
 dest_detail = "test_preempt_recorder"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-6.review.md and PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tests/test_publish_nvos.py"
@@ -348,7 +351,8 @@ callers = ["doc:windrivers2/notes/make-test-hal-switch-20261201.md", "make:test"
 dest_kind = "c-test"
 dest_detail = "test_sampler_lod"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-6.review.md and PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tests/test_scissor_receipt.py"
@@ -370,7 +374,8 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_timeout_snapshot"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-6.review.md and PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tests/test_tutorial07_paired_frames.py"
@@ -700,7 +705,8 @@ callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
 dest_kind = "c-test"
 dest_detail = "test_compiler_bridge"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-7.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tools/check_desktop_browser.ps1"
@@ -810,7 +816,8 @@ callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
 dest_kind = "c-test"
 dest_detail = "test_shader_frontend"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-7.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tools/check_sm5_texture_compiler.py"
@@ -821,7 +828,8 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_sm5_texture_compiler"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-7.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tools/check_texture_compiler_windows.py"
@@ -832,7 +840,8 @@ callers = ["doc:windrivers2/PLAN.md"]
 dest_kind = "c-test"
 dest_detail = "test_texture_compiler_parity"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-7.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tools/check_umd_exports.py"
@@ -1242,7 +1251,8 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_shader_capture_replay"
 owner_card = "PT-39"
-status = "ported"
+status = "verified"
+evidence = "PT-39/PT-39-7.review2.md; windrivers2/tests/host/case-map.toml"
 
 [[script]]
 path = "windrivers2/tools/run-desktop-paint-probe.ps1"
