@@ -63,3 +63,44 @@ fn qualification_receipts() {
         assert_eq!(actual, receipt.expected, "{}", receipt.name);
     }
 }
+
+#[test]
+fn legacy_probe_receipts() {
+    #[derive(Deserialize)]
+    struct Receipt {
+        task_result: i64,
+        inventory: Vec<String>,
+        probe_pid: Option<i64>,
+        process_status: Option<i64>,
+        watchdog_expired: bool,
+        probe_error: Option<String>,
+        identity_matches: bool,
+        input: Option<String>,
+        expected: serde_json::Value,
+    }
+    let cases = include_str!("../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl");
+    for (index, receipt) in crate::collectors::tests::recordings::<Receipt>(cases).enumerate() {
+        let actual = judge_probe(
+            receipt.task_result,
+            ProbeStatus {
+                launched: receipt.probe_pid.is_some(),
+                process_status: receipt.process_status,
+                watchdog_expired: receipt.watchdog_expired,
+                probe_error: receipt.probe_error.is_some(),
+                identity_matches: receipt.identity_matches,
+            },
+            ProbeOutput {
+                frames: receipt.input.as_deref().map(str::as_bytes),
+                stdout_present: receipt.inventory.iter().any(|name| name == "stdout.log"),
+                stderr_present: receipt.inventory.iter().any(|name| name == "stderr.log"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            receipt.expected,
+            "receipt {}",
+            index + 1
+        );
+    }
+}
