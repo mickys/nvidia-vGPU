@@ -54,6 +54,8 @@ and
 `drill merge-success rounds-core clean_rebase_carries_review_and_pushes_only_after_exact_gate`.
 The first verifies staged handoff and review identity. The second verifies
 that an exact gate is required for publication to its private test remote.
+`drill scheduler-four rounds-core four_distinct_slots_then_fifth_on_release`
+is the offline control for four distinct leases and reuse after release.
 Keep the index, execution logs and rehearsal report together.
 
 ## Historical source replay
@@ -149,7 +151,8 @@ Use an initialized rehearsal root `R` under the installed binary's
 workspace `tmp/rehearsal/`, following DESIGN §§3.1, 4.0 and 13. Seed its
 independent mirror with the reviewed compatible baseline, without a remote
 push destination. Choose one `card`, approved `patch` (absolute path),
-and `label` per replay. Keep the historical #280 A/B order. Use the author,
+and `label` per replay. For a single rehearsal train, the recorded merge
+order was #29 r3, #280 A, #280 B, #436, #265, #147, #29 r4. Use the author,
 reviewer and coordinator identities required by DESIGN for their respective
 commands. The named `work`, `ref`, `base_tree` and `submitted_tree` below
 come from the corresponding JSON receipts. Record each command and both
@@ -162,6 +165,7 @@ git -C "$work" write-tree
 rounds --root "$R" --json submit --card "$card" --path "$work" --title "Rehearsal: $label"
 rounds --root "$R" --json gate "$submitted_tree" --base "$base_tree" --card "$card" --no-cache
 rounds --root "$R" --json review "$ref" --verdict accepted --findings "$E/$label-findings.md"
+# Complete any required native run from the native section before merging.
 rounds --root "$R" --json merge "$ref"
 git --git-dir="$R/tmp/mirror/vgpu-drivers.git" rev-parse 'main^{tree}'
 ```
