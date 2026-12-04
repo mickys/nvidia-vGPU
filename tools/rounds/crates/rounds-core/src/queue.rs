@@ -421,6 +421,8 @@ pub(crate) fn recover_cancellations(state: &State, errors: &mut BTreeMap<String,
 }
 
 pub trait SlotBackend: Sync {
+    fn after_background_run(&self, _: &Document) {}
+
     fn slots(&self) -> &[&str];
 
     fn planned(&self, kind: &str) -> Bounds {
@@ -1156,7 +1158,8 @@ fn dispatch<'a>(
                     let job = admit(&scheduler, result, &mut slots)?;
                     let send = send.clone();
                     workers.push(scope.spawn(move || {
-                        let outcome = run_leased(state, backend, job, slots, reset).map(|_| ());
+                        let outcome = run_leased(state, backend, job, slots, reset)
+                            .map(|result| backend.after_background_run(&result));
                         let _ = send.send(outcome);
                     }));
                 }

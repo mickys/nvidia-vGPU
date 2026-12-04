@@ -400,7 +400,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             tests,
             collectors: vec![],
             ring_log: None,
-            batch: None,
+            batch: result::batch_from_request(&job.result_mut().request)?,
             quarantine: None,
         };
         Ok(Self {

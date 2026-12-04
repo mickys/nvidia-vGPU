@@ -16,7 +16,7 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: b
         .iter()
         .map(|arg| arg.to_str().ok_or_else(bad))
         .collect::<Result<_, _>>()?;
-    let (tree, batch, mut options) = match args.as_slice() {
+    let (tree, refs, mut options) = match args.as_slice() {
         ["--batch", refs @ ..] => {
             let count = refs
                 .iter()
@@ -25,11 +25,12 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: b
             if count < 2 {
                 return Err(bad());
             }
-            ("", true, &refs[count..])
+            ("", &refs[..count], &refs[count..])
         }
-        [tree, tail @ ..] if !tree.starts_with('-') && !tree.is_empty() => (*tree, false, tail),
+        [tree, tail @ ..] if !tree.starts_with('-') && !tree.is_empty() => (*tree, &[][..], tail),
         _ => return Err(bad()),
     };
+    let batch = !refs.is_empty();
     let mut seen = BTreeSet::new();
     let mut values = std::collections::BTreeMap::new();
     while let [flag, tail @ ..] = options {
@@ -66,11 +67,16 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: b
     {
         return Err(error(2, "--slot and --no-post require the coordinator role"));
     }
+    #[cfg(target_os = "linux")]
+    if batch && seen.contains("--no-wait") && !rounds_core::queue::serve_running(state)? {
+        return Err(error(2, "no scheduler (rounds serve is not running)"));
+    }
     if !state.path("state/custody.json")?.try_exists()? {
         return Err(error(2, "custody not taken (10.2)"));
     }
+    #[cfg(target_os = "linux")]
     if batch {
-        return Err(error(2, "batch execution is pending PT-28"));
+        return deployed::batch::execute(state, caller, refs, &values, &seen, json);
     }
     #[cfg(target_os = "linux")]
     return deployed::execute(state, caller, tree, &values, &seen, json);

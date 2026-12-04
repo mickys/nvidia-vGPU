@@ -20,6 +20,7 @@ const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
     Pass,
+    Batch,
     BoardUnavailable,
     NoPost,
     Fail,
@@ -344,6 +345,17 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     if case == Case::NoPost {
         spec.request["no_post"] = json!(true);
     }
+    if case == Case::Batch {
+        spec.request["batch"] = json!({
+            "refs": ["refs/queue/470/1", "refs/queue/471/1"],
+            "attribution": [
+                {"test": TEST, "ref": "refs/queue/470/1"},
+                {"test": TEST, "ref": "refs/queue/471/1"}
+            ],
+            "bisect_steps": 0
+        });
+    }
+    let attribution = spec.request["batch"].clone();
     let result = queue::run_local_with(
         &state,
         &dispatcher,
@@ -367,7 +379,9 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert_eq!(fake.posts.load(Ordering::Relaxed), usize::from(case != Case::NoPost));
     assert_eq!(result.status, status);
     assert_eq!(result.exit_code, status.exit_code());
-    assert_eq!(result.run_block().unwrap().tests[0].status, test);
+    let run = result.run_block().unwrap();
+    assert_eq!(run.tests[0].status, test);
+    assert_eq!(serde_json::to_value(run.batch).unwrap(), attribution);
     if case == Case::BindingTimeout {
         assert!(result.binding.is_none());
         assert!(
@@ -425,6 +439,11 @@ const NORMAL: &[&str] = &[
     "Stop",
     "PullEvidence",
 ];
+
+#[test]
+fn batch_attribution_survives_the_guest_run() {
+    check(Case::Batch, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
 
 #[test]
 fn pass() {

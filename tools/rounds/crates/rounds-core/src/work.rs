@@ -687,7 +687,53 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    run_git(cwd, args, stdin, input, None)
+    run_git(cwd, args, stdin, input, None, GIT_WAIT)
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GitDeadline(Option<Instant>);
+
+impl GitDeadline {
+    pub(crate) fn after(budget: Duration) -> Self {
+        Self(Some(Instant::now() + budget))
+    }
+
+    pub(crate) fn remaining(self) -> Duration {
+        self.0
+            .map_or(GIT_WAIT, |deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn git<I, S>(self, repo: &Path, args: I) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.with_input(repo, args, None)
+    }
+
+    pub(crate) fn text<I, S>(self, repo: &Path, args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Ok(String::from_utf8(self.git(repo, args)?)
+            .map_err(io::Error::other)?
+            .trim_end()
+            .into())
+    }
+
+    pub(crate) fn with_input<I, S>(self, repo: &Path, args: I, input: Option<Vec<u8>>) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let timeout = self.remaining();
+        if timeout.is_zero() {
+            return Err(Error::external("--batch combine", "batch combine timed out", Some(300)));
+        }
+        let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+        run_git(repo, args, stdin, input, None, timeout)
+    }
 }
 
 pub(crate) fn git_ls_remote(cwd: &Path, url: &str, reference: &str) -> Result<Vec<u8>> {
@@ -697,6 +743,7 @@ pub(crate) fn git_ls_remote(cwd: &Path, url: &str, reference: &str) -> Result<Ve
         Stdio::null(),
         None,
         Some("git ls-remote"),
+        Duration::from_secs(120),
     )
 }
 
@@ -716,6 +763,7 @@ pub(crate) fn git_push(cwd: &Path, remote: &str, commit: &str, expected: &str, s
         stdin,
         None,
         Some("git push"),
+        Duration::from_secs(120),
     )
 }
 
@@ -725,13 +773,13 @@ fn run_git<I, S>(
     stdin: Stdio,
     input: Option<Vec<u8>>,
     network_step: Option<&str>,
+    timeout: Duration,
 ) -> Result<Vec<u8>>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
     let network = network_step.is_some();
-    let timeout = if network { Duration::from_secs(120) } else { GIT_WAIT };
     let args: Vec<_> = args.into_iter().collect();
     let step = network_step.map_or_else(
         || {

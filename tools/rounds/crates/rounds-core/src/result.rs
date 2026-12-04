@@ -3,6 +3,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(unix)]
+pub(crate) fn batch_from_request(request: &Value) -> std::io::Result<Option<Batch>> {
+    Ok(serde_json::from_value(request["batch"].clone())?)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -188,7 +193,7 @@ impl Document {
             tests: Vec::new(),
             collectors: Vec::new(),
             ring_log: None,
-            batch: None,
+            batch: batch_from_request(&self.request)?,
             quarantine: None,
         };
         self.block.insert("run".into(), serde_json::to_value(run)?);
