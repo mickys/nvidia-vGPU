@@ -8,9 +8,9 @@ use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 mod deployed;
 #[cfg(target_os = "linux")]
-pub(super) use deployed::{boot, managed};
-#[cfg(target_os = "linux")]
 pub(crate) use deployed::runner_check_journal;
+#[cfg(target_os = "linux")]
+pub(super) use deployed::{boot, managed};
 
 pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
     let bad = || error(64, "invalid run arguments");
