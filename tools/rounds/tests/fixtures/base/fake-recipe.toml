@@ -16,6 +16,6 @@ user = "micky"
 fast_startup = false
 [[registry]]
 hive = "HKLM"
-key = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-name = "NoAutoUpdate"
+key = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+name = "fDenyTSConnections"
 type = "REG_DWORD"

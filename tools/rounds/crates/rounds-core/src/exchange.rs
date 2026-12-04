@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 mod payload;
 pub use payload::Payload;
 #[cfg(unix)]
+pub(crate) use payload::decode as decode_qga_output;
+#[cfg(all(unix, test))]
+pub(crate) use payload::encode as encode_qga_output;
+#[cfg(unix)]
 pub(crate) use payload::{rewrite_pull, rewrite_push};
 use std::io::{self, BufRead};
 

@@ -5837,9 +5837,7 @@ v7.4 revision 1: the items each card gains are listed in 16.9 and belong to that
 **Open after v7.4 revision 8** (the Q1 and 16.10 D2 items unchanged from revision 3; the X01 order item added in
 revision 5 and extended in revision 8 for `build.artifact`; nothing added in revisions 6 and 7).
 
-- **Owner question Q1 (pending owner confirmation).** Windows Update registry pins are written as the coordinator
-  directed: recorded by the first recipe build, inherited and checked by later builds, never set (16.1 "Registry
-  pins"). PT-29 builds against this rule; an owner answer that differs is a contract change.
+- **Q1 (owner decision 2026-12-04).** Windows Update is disabled and never updates unless done manually (16.1).
 - **Coordinator action (16.10 D1, 16.12 F14).** X01 merge order: PT-34's reader patch accepting suite status
   `not-run` merges no later than PT-12's writer. v7.4 r8 (review PT-01-29 nit 2): PT-34's reader patch making
   `build.artifact` nullable (`Option<Artifact>`, 6.1 r7) merges no later than PT-09's first writer of
@@ -5886,8 +5884,7 @@ lock and ancestry (8.2, 16.10 D3); PT-12 F12, F14 (4.5, 16.12); review PT-01-26 
   `infra` (16.5).
 - **PT-12-4.** The gate worker and `Job::stop_wine` share PT-15's `stop_job_wine(state, job_id, digest)` (16.4 f);
   the four capture validators are native-only, outside the offline `python-tests` (16.4 g).
-- **Windows Update pins (owner question Q1, pending owner confirmation).** Recorded by the first build, inherited
-  and checked by later builds, never set (16.1 "Registry pins"); see the changelog and "Open after v7.4 revision 6".
+- **Windows Update pins (owner decision 2026-12-04).** Disabled, never updates unless done manually (16.1).
 
 **Coordinator decisions written in v7.4 revision 3** (2026-12-04):
 
@@ -6092,10 +6089,10 @@ user = "micky"                       # Winlogon AutoAdminLogon "1" and DefaultUs
 [power]
 fast_startup = false                 # Session Manager\Power HiberbootEnabled REG_DWORD 0
 
-[[registry]]                         # zero or more pins, never written by the build
+[[registry]]                         # zero or more additional check-only pins
 hive = "HKLM"                        # only HKLM
-key = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-name = "NoAutoUpdate"
+key = 'SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+name = "fDenyTSConnections"
 type = "REG_DWORD"                   # REG_DWORD | REG_SZ
 # value = 1                          # optional: check this literal
 # absent = true                      # optional: check that the value does not exist
@@ -6103,10 +6100,10 @@ type = "REG_DWORD"                   # REG_DWORD | REG_SZ
 ```
 
 - **What the build sets and what it only checks.** A recipe build starts from `parent`: Windows, test signing,
-  autologon and every `[[registry]]` value are inherited from it and only **checked**. The build **sets** three
-  things, through the QEMU guest agent (below): the runner (always), the balloon driver and `BalloonService` (when
-  the version differs) and `HiberbootEnabled = 0`. The deployed support build (`vgpu_rounds.py`
-  `_base_build_locked`, `:814`, with `BALLOON_PS`, `:476`) sets only the balloon; it never writes
+  autologon and every `[[registry]]` value are inherited from it and only **checked**. The build **sets**,
+  through the QEMU guest agent (below), the runner (always), the balloon driver and `BalloonService` (when
+  the version differs), `HiberbootEnabled = 0` and the fixed Windows Update values below. The deployed support
+  build (`vgpu_rounds.py` `_base_build_locked`, `:814`, with `BALLOON_PS`, `:476`) sets only the balloon; it never writes
   `HiberbootEnabled`, which the deployed tool writes only in the package install script (`INSTALL_PS`, `:523`).
   Writing it in a recipe build is therefore new, not a port.
 - **Parent.** `parent` must name a base whose Edi ledger entry `base/<id>` is live and has a `published` line;
@@ -6131,21 +6128,20 @@ type = "REG_DWORD"                   # REG_DWORD | REG_SZ
   with `windows.build`. `ubr` (`REG_DWORD`) is optional because no UBR has been recorded; when absent, the observed
   UBR is recorded in `components.windows_build` only. `components.windows_build` is the string
   `10.0.<CurrentBuild>.<UBR>`, the form 6.3 binds against.
-- **Registry pins (owner question Q1, pending owner confirmation; written as the coordinator directed:
-  record-then-check, never set; see 15.2 and the changelog).** A `[[registry]]`
-  entry with `value` checks that literal (`REG_DWORD`: integer; `REG_SZ`: string); with `absent = true` it checks
-  that the value does not exist; `value` and `absent` together are refused (2). An entry with neither is
-  **inherited**: when the parent's `base.json` `components.registry` has an entry with the same `hive`, `key` and
-  `name`, the gate checks that the observed `{type, value}` equals the parent's recorded one (absence included, with
-  `expected` the parent's record); otherwise the build only records it. No pin is ever written: the schema has no
-  `set` flag. So the first recipe build records the values its parent carries, and every later build from a recipe
-  base checks exactly what was recorded, without a recipe edit. No policy export exists (PT-29-1), so the first
-  recipe lists, under `SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`, the Microsoft-documented Windows
-  Update policy values `NoAutoUpdate`, `AUOptions` and `NoAutoRebootWithLoggedOnUsers` (all `REG_DWORD`), each
-  without `value` or `absent`. Recording uses `registry_get` (9.4.2): a missing value is recorded as
-  `{hive, key, name, type: null, value: null}`, and a missing key (`not-found`) records each of its listed values
-  that way. An observed type other than the recipe's `type` is recorded as observed and, for a checked pin, is a
-  mismatch.
+- **Registry pins.** Every build sets these fixed `REG_DWORD` values via QGA, creating missing keys, and checks
+  both type and value after the cold restart (or immediately after setting when there is no restart):
+  - `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`: `NoAutoUpdate = 1` and `AUOptions = 1`.
+  - `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate`: `DisableWindowsUpdateAccess = 1`.
+  - `HKLM\SYSTEM\CurrentControlSet\Services\{wuauserv,UsoSvc,WaaSMedicSvc}`: `Start = 4` in each service key.
+  A mismatch fails the build. An additional `[[registry]]` entry with `value` checks that literal
+  (`REG_DWORD`: integer; `REG_SZ`: string); with `absent = true` it checks that the value does not exist;
+  `value` and `absent` together are refused (2). An entry with neither is **inherited**: when the parent's
+  `base.json` `components.registry` has an entry with the same `hive`, `key` and `name`, the gate checks
+  that the observed `{type, value}` equals the parent's recorded one (absence included, with `expected` the parent's
+  record); otherwise the build only records it. Additional pins are never written. Recording uses
+  `registry_get` (9.4.2): a missing value is recorded as `{hive, key, name, type: null, value: null}`, and a missing
+  key (`not-found`) records each of its listed values that way. An observed type other than the recipe's `type` is
+  recorded as observed and, for a checked pin, is a mismatch.
 - **Runner tool ID.** Not an owner decision: the coordinator writes the tool ID installed on aiswarm when the first
   recipe is written (`tmp/tool/current`). `base build` refuses (2) when `tmp/tool/<tool-id>/rounds-runner.exe` does not
   exist.
