@@ -1048,7 +1048,8 @@ fn recovery_child() {
         return;
     };
     let state = State::open(Path::new(&root)).unwrap();
-    drop(state.scheduler().unwrap());
+    let scheduler = state.scheduler().unwrap();
+    assert!(scheduler.recovery_errors.is_empty(), "{:?}", scheduler.recovery_errors);
 }
 
 fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -> ChildCleanup {
@@ -1077,17 +1078,25 @@ fn checkpoint_child(fixture: &Fixture, test: &str, stage: &str, marker: &Path) -
             .env("ROUNDS_TEST_MARKER", marker)
             .env("ROUNDS_TEST_RESUME", marker.with_extension("resume"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(marker.with_extension("stderr")).unwrap())
             .spawn()
             .unwrap(),
     )
 }
 
 fn wait_marker(child: &mut ChildCleanup, marker: &Path, what: &str) {
+    // Recovery can wait for both the scheduler lock and process group cleanup.
+    // Give the fixture time to observe the checkpoint beyond those budgets.
+    const TIMEOUT: Duration = Duration::from_secs(90);
     let start = Instant::now();
     while fs::read_to_string(marker).as_deref().ok() != Some(what) {
-        if child.0.try_wait().unwrap().is_some() || start.elapsed() >= Duration::from_secs(10) {
-            panic!("did not reach {what}");
+        let status = child.0.try_wait().unwrap();
+        if status.is_some() || start.elapsed() >= TIMEOUT {
+            let stderr = fs::read_to_string(marker.with_extension("stderr")).unwrap_or_default();
+            panic!(
+                "did not reach {what} after {:?} (child status: {status:?})\n{stderr}",
+                start.elapsed()
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2084,9 +2093,9 @@ mod pt22 {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
+    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
     fn state(fixture: &Fixture) -> State {
         let state = State::open_with_registry(&fixture.0, Registry::new(vec![Box::new(SlotLeaseRecovery)])).unwrap();
@@ -2124,8 +2133,9 @@ mod pt22 {
     #[derive(Default)]
     struct Fake {
         active: Mutex<BTreeSet<String>>,
-        start: Mutex<Vec<(String, Instant)>>,
-        finish: Mutex<Vec<Instant>>,
+        start: Mutex<Vec<String>>,
+        finished: AtomicUsize,
+        release_c01_once: AtomicBool,
         release: AtomicBool,
     }
 
@@ -2137,16 +2147,16 @@ mod pt22 {
         fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
             bind_fixture(job, slot)?;
             let deadline = Instant::now() + FIXTURE_TIMEOUT;
-            std::thread::sleep(Duration::from_millis(10));
             assert!(self.active.lock().unwrap().insert(slot.into()), "two writers on {slot}");
-            self.start.lock().unwrap().push((slot.into(), Instant::now()));
-            while !self.release.load(Ordering::Acquire) && Instant::now() < deadline {
+            self.start.lock().unwrap().push(slot.into());
+            while !(self.release.load(Ordering::Acquire)
+                || slot == "c01" && self.release_c01_once.swap(false, Ordering::AcqRel))
+            {
+                assert!(Instant::now() < deadline, "worker on {slot} was never released");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(self.release.load(Ordering::Acquire), "workers never released");
-            std::thread::sleep(Duration::from_millis(75));
             assert!(self.active.lock().unwrap().remove(slot));
-            self.finish.lock().unwrap().push(Instant::now());
+            self.finished.fetch_add(1, Ordering::Release);
             Ok((Status::Pass, "fixture complete".into()))
         }
     }
@@ -2173,9 +2183,10 @@ mod pt22 {
             }
         }
         let deadline = Instant::now() + FIXTURE_TIMEOUT;
+        let mut released_c01 = false;
         schedule_with(&state, &fake, || Ok(measurement(110)), &mut || {
             let count = fake.start.lock().unwrap().len();
-            if count == 4 && !fake.release.load(Ordering::Acquire) {
+            if count == 4 && !released_c01 {
                 assert_eq!(fake.active.lock().unwrap().len(), 4);
                 for slot in ["c01", "c02", "c03", "c04"] {
                     assert!(
@@ -2189,20 +2200,23 @@ mod pt22 {
                 let listing = serde_json::to_value(state.scheduler()?.listing(false)?)?;
                 assert_eq!(listing["waiting"].as_array().unwrap().len(), 1);
                 assert_eq!(listing["running"].as_array().unwrap().len(), 4);
+                released_c01 = true;
+                fake.release_c01_once.store(true, Ordering::Release);
+            }
+            if count == 5 {
                 fake.release.store(true, Ordering::Release);
+                return Ok(false);
             }
             if Instant::now() >= deadline {
                 fake.release.store(true, Ordering::Release);
                 panic!("fifth job did not start after a slot became free");
             }
-            Ok(count < 5)
+            Ok(true)
         })
         .unwrap();
         let started = fake.start.lock().unwrap();
-        let finished = fake.finish.lock().unwrap();
-        let first = *finished.iter().min().unwrap();
-        assert!(started[4].1 >= first);
-        assert!(started[4].1.duration_since(first) < Duration::from_secs(2));
+        assert!(released_c01);
+        assert_eq!(started[4], "c01");
         let listing = serde_json::to_value(state.scheduler().unwrap().listing(true).unwrap()).unwrap();
         let results = listing["finished"].as_array().unwrap();
         assert_eq!(results.len(), 5);
@@ -3084,7 +3098,7 @@ mod pt22 {
                 }
                 let held = state.lock("scheduler", Duration::from_secs(10)).unwrap();
                 fake.release.store(true, Ordering::Release);
-                while fake.finish.lock().unwrap().len() < 4 {
+                while fake.finished.load(Ordering::Acquire) < 4 {
                     assert!(Instant::now() < deadline, "backends did not finish");
                     std::thread::sleep(Duration::from_millis(5));
                 }

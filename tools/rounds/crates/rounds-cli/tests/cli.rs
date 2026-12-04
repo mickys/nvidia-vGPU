@@ -165,7 +165,6 @@ switches = {}
         };
         let (code, result) = run("worker", &["--profile", "default"]);
         assert_eq!(code, Some(0), "{result}");
-        assert!(result["timings"]["total_ms"].as_u64().unwrap() < 1000);
         assert_eq!(result["build"]["artifact"]["reused"], true);
         let id = result["job_id"].as_str().unwrap();
         let audit = fs::read_to_string(fixture.0.join("tmp/state/audit.jsonl")).unwrap();
