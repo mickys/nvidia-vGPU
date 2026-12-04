@@ -1,0 +1,645 @@
+use super::*;
+use rounds_core::base::{
+    build::{BuildRequest, Host, HostReply},
+    recipe::Recipe,
+};
+use rounds_core::exchange::{Exchange, decode_qga_output};
+use rounds_core::runner_session::{Hello, SessionIds, WorkVolume, response as runner_response, runner_hello};
+use rounds_core::runner_wire::Frame;
+use std::collections::BTreeMap;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::AtomicU32;
+
+const INVENTORY: &str = include_str!("../../../tests/fixtures/host/edi-inventory.jsonl");
+const TOOL: &str = "0123456789abcdef0123456789abcdef01234567";
+const JOB: &str = "child-20261204T161500Z-12345678";
+const MDEV: &str = "8de4b9d9-50d8-413d-82e6-1562d3f03743";
+const RUNNER: &[u8] = b"offline runner";
+const VERSION: &str = "100.103.104.30200";
+const BASE_FIXTURE: &str = include_str!("../../../tests/fixtures/base/fake-recipe.toml");
+const DACL: &str = "D:(A;;CCLCSWRPLORC;;;AU)(A;;CCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPDTLOCRSDRCWDWO;;;SY)";
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "p29-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn captured(slot: &str) -> String {
+    INVENTORY
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find_map(|row| {
+            (row["argv"] == json!(["virsh", "dumpxml", "--inactive", format!("vgpu-round-{slot}")]))
+                .then(|| row["stdout"].as_str().unwrap().to_owned())
+        })
+        .unwrap()
+}
+
+fn reply(exit: i32, stdout: impl Into<String>) -> io::Result<Exchange> {
+    Ok(Exchange {
+        exit: Some(exit),
+        stdout: Some(stdout.into()),
+        ..Default::default()
+    })
+}
+
+fn guest_reply(data: Value) -> io::Result<Exchange> {
+    reply(0, json!({"return":data}).to_string())
+}
+
+struct Fake {
+    xml: String,
+    uuid: String,
+    live_xml: String,
+    running: bool,
+    boots: usize,
+    drift: bool,
+    drift_repaired: bool,
+    guest_failure: bool,
+    final_writes: usize,
+    balloon: bool,
+    balloon_installed: bool,
+    balloon_registered: bool,
+    gate_calls: usize,
+    converts: usize,
+    definitions: usize,
+    fail_if_converted: bool,
+    pending: Value,
+    registry: BTreeMap<String, u32>,
+}
+
+impl Fake {
+    fn new(slot: &str) -> Self {
+        let xml = captured(slot);
+        let uuid = xml
+            .split_once("<uuid>")
+            .unwrap()
+            .1
+            .split_once("</uuid>")
+            .unwrap()
+            .0
+            .to_owned();
+        Self {
+            xml,
+            uuid,
+            live_xml: String::new(),
+            running: false,
+            boots: 0,
+            drift: false,
+            drift_repaired: false,
+            guest_failure: false,
+            final_writes: 0,
+            balloon: false,
+            balloon_installed: false,
+            balloon_registered: false,
+            gate_calls: 0,
+            converts: 0,
+            definitions: 0,
+            fail_if_converted: false,
+            pending: Value::Null,
+            registry: BTreeMap::new(),
+        }
+    }
+
+    fn qga(&mut self, request: Value) -> io::Result<Exchange> {
+        let args = &request["arguments"];
+        match request["execute"].as_str().unwrap() {
+            "guest-ping" | "guest-file-close" => guest_reply(json!({})),
+            "guest-file-open" => {
+                let path = args["path"].as_str().unwrap();
+                if path.ends_with("balloon.inf") && path != r"E:\Balloon\w11\amd64\balloon.inf" {
+                    return reply(1, "");
+                }
+                guest_reply(json!(1))
+            }
+            "guest-file-write" => {
+                guest_reply(json!({"count":decode_qga_output(args["buf-b64"].as_str().unwrap())?.len()}))
+            }
+            "guest-file-read" => guest_reply(json!({"buf-b64":"b2ZmbGluZSBydW5uZXI=","count":RUNNER.len(),"eof":true})),
+            "guest-exec-status" => guest_reply(std::mem::take(&mut self.pending)),
+            "guest-exec" => {
+                let argv: Vec<_> = args["arg"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|arg| arg.as_str().unwrap())
+                    .collect();
+                let program = args["path"].as_str().unwrap().rsplit('\\').next().unwrap();
+                let mut exit = 0;
+                let output = match (program, argv.as_slice()) {
+                    ("sc.exe", ["sdshow", "wuauserv"]) => DACL.into(),
+                    ("sc.exe", ["sdset" | "stop" | "create", ..]) | ("schtasks.exe", ["/change", ..]) => {
+                        self.final_writes += usize::from(self.boots >= 2 + usize::from(self.balloon));
+                        String::new()
+                    }
+                    ("pnputil.exe", ["/add-driver", r"E:\Balloon\w11\amd64\balloon.inf", "/install"]) => {
+                        self.balloon_installed = true;
+                        exit = 3010;
+                        String::new()
+                    }
+                    ("blnsvr.exe", ["-i"]) => {
+                        self.balloon_registered = true;
+                        String::new()
+                    }
+                    ("sc.exe", ["config", "BalloonService", "start=", "auto"]) => {
+                        assert!(self.balloon_registered);
+                        String::new()
+                    }
+                    ("sc.exe", ["query", "RoundsRunner" | "BalloonService"]) => {
+                        exit = 1060;
+                        String::new()
+                    }
+                    ("sc.exe", ["query", "wuauserv" | "UsoSvc" | "WaaSMedicSvc"]) => "STATE : 1 STOPPED".into(),
+                    ("reg.exe", ["add", key, "/v", name, "/t", "REG_DWORD", "/d", data, "/f"]) => {
+                        self.final_writes += usize::from(self.boots >= 2 + usize::from(self.balloon));
+                        if self.boots >= 2 + usize::from(self.balloon) && key.ends_with("UsoSvc") {
+                            self.drift_repaired = true;
+                        }
+                        self.registry.insert(format!("{key}|{name}"), data.parse().unwrap());
+                        if self.guest_failure {
+                            exit = 5;
+                        }
+                        String::new()
+                    }
+                    ("reg.exe", ["query", key, "/v", name]) => {
+                        let value = if self.drift
+                            && !self.drift_repaired
+                            && self.boots >= 2 + usize::from(self.balloon)
+                            && key.ends_with("UsoSvc")
+                        {
+                            3
+                        } else {
+                            self.registry[&format!("{key}|{name}")]
+                        };
+                        format!("{name} REG_DWORD 0x{value:x}")
+                    }
+                    ("schtasks.exe", ["/query", "/fo", "CSV", "/nh"]) => [
+                        r"\Microsoft\Windows\UpdateOrchestrator\Update",
+                        r"\Microsoft\Windows\WindowsUpdate\Update",
+                        r"\Microsoft\Windows\InstallService\ScanForUpdates",
+                        r"\Microsoft\Windows\InstallService\ScanForUpdatesAsUser",
+                        r"\Microsoft\Windows\InstallService\SmartRetry",
+                    ]
+                    .map(|task| format!("\"{task}\",\"N/A\",\"Disabled\"\n"))
+                    .concat(),
+                    ("schtasks.exe", ["/query", "/tn", _, "/xml"]) => {
+                        "<Task><Settings><Enabled>false</Enabled></Settings></Task>".into()
+                    }
+                    ("robocopy.exe", _) => {
+                        exit = 1;
+                        String::new()
+                    }
+                    ("wevtutil.exe" | "defrag.exe", _) => String::new(),
+                    _ => panic!("unexpected Windows step {program} {argv:?}"),
+                };
+                // Recorded QGA guest-exec output is base64.
+                let out = base64(output.as_bytes());
+                assert!(self.pending.is_null());
+                self.pending = json!({"exited":true,"exitcode":exit,"out-data":out});
+                guest_reply(json!({"pid":17}))
+            }
+            other => panic!("unexpected QGA request {other}"),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let [a, b, c] = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        encoded.push(alphabet[(a >> 2) as usize] as char);
+        encoded.push(alphabet[((a << 4 | b >> 4) & 63) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            alphabet[((b << 2 | c >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            alphabet[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
+impl Commands for Fake {
+    fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+        match argv {
+            ["virsh", "qemu-agent-command", "vgpu-round-c00", "--timeout", _, request] => {
+                assert!(self.running);
+                self.qga(serde_json::from_str(request)?)
+            }
+            ["virsh", "list", "--all", "--name"] => {
+                reply(0, host::SLOTS.map(|slot| format!("vgpu-round-{slot}\n")).concat())
+            }
+            ["virsh", "domstate", domain] => reply(
+                0,
+                if *domain == "vgpu-round-c00" && self.running {
+                    "running\n"
+                } else {
+                    "shut off\n"
+                },
+            ),
+            ["mdevctl", "list", "-d"] => reply(0, format!("{MDEV} parent type\n")),
+            ["virsh", "dumpxml", "--inactive", _] => reply(0, self.xml.clone()),
+            ["virsh", "dumpxml", "vgpu-round-c00"] => {
+                self.gate_calls += 1;
+                reply(0, self.live_xml.clone())
+            }
+            ["virsh", "domuuid", _] => reply(0, format!("{}\n", self.uuid)),
+            ["virsh", "define", file] => {
+                self.xml = fs::read_to_string(file)?;
+                self.definitions += 1;
+                reply(0, "")
+            }
+            ["virsh", "start", "vgpu-round-c00"] => {
+                self.boots += 1;
+                if self.balloon {
+                    assert!(self.xml.contains("media/support.iso"));
+                    if self.boots > 1 {
+                        assert!(self.balloon_installed && self.balloon_registered);
+                    }
+                } else {
+                    assert!(!self.xml.contains("device='cdrom'"));
+                }
+                self.running = true;
+                reply(0, "")
+            }
+            ["virsh", "shutdown" | "destroy", "vgpu-round-c00"] => {
+                self.running = false;
+                reply(0, "")
+            }
+            ["systemctl", "is-active", "--quiet", _] => reply(0, ""),
+            ["systemctl", "is-active", _] => reply(3, ""),
+            ["systemctl", "stop" | "reset-failed", _] => reply(0, ""),
+            ["qemu-img", "create", .., file] | ["qemu-img", "convert", .., file] => {
+                fs::write(file, b"qcow fixture")?;
+                reply(0, "")
+            }
+            ["nice", .., file] => {
+                assert!(
+                    !self.fail_if_converted,
+                    "publication attempted after failed guest or gate"
+                );
+                assert!(!self.running);
+                assert_eq!(self.gate_calls, 1, "conversion bypassed the runner gate");
+                self.converts += 1;
+                fs::write(file, b"standalone qcow fixture")?;
+                reply(0, "")
+            }
+            ["chown", ..] => reply(0, ""),
+            _ => panic!("unexpected host command {argv:?}"),
+        }
+    }
+}
+
+fn fixture(root: &Path) {
+    for slot in host::SLOTS {
+        let directory = root.join("slots").join(slot);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("slot.json"), "{}").unwrap();
+    }
+    fs::write(root.join("ledger.lock"), "").unwrap();
+    fs::write(
+        root.join("ledger.jsonl"),
+        concat!(
+            "{\"id\":\"custody/rounds\",\"kind\":\"custody\",\"op\":\"created\",\"seq\":1}\n",
+            "{\"id\":\"base/b0003\",\"kind\":\"base\",\"op\":\"published\",\"seq\":2}\n",
+            "{\"id\":\"slot/c04\",\"kind\":\"slot\",\"op\":\"created\",\"seq\":3}\n"
+        ),
+    )
+    .unwrap();
+    let config = json!({"slots":{"c01":{"mdev":MDEV},"c04":{"mdev":MDEV}},
+        "swtpm_root":"/fake/swtpm","agent_timeout_s":10,"shutdown_timeout_s":10,
+        "base_reserve_gib":0,"overlay_reserve_gib":0,"budget_gib":50});
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    let base = root.join("bases/b0003");
+    fs::create_dir_all(base.join("tpm-state")).unwrap();
+    for file in ["disk.qcow2", "work.qcow2", "nvram.fd", "tpm-state/state"] {
+        fs::write(base.join(file), "fixture").unwrap();
+    }
+    fs::write(
+        base.join("base.json"),
+        json!({"id":"b0003","components":{"balloon_driver":VERSION}}).to_string(),
+    )
+    .unwrap();
+}
+
+struct ReplayHost<'a> {
+    root: &'a Path,
+    commands: &'a mut Fake,
+}
+
+fn wire_input(args: &[&str], contents: &[u8]) -> io::Result<std::io::Cursor<Vec<u8>>> {
+    let mut wire = serde_json::to_vec(args)?;
+    wire.push(b'\n');
+    wire.extend_from_slice(contents);
+    Ok(std::io::Cursor::new(wire))
+}
+
+impl Host for ReplayHost<'_> {
+    fn put_runner(&mut self, path: &str, contents: &[u8]) -> io::Result<HostReply> {
+        let digest = rounds_core::sha256(contents)?;
+        let mut wire = wire_input(&["put", path, &contents.len().to_string(), &digest], contents)?;
+        let args = operands(&["--stdin-argv".into()], &mut wire)?;
+        let result = transfer_put(self.root, &args[1], &args[2], &args[3], &mut wire);
+        Ok(serde_json::from_value(response(result).1)?)
+    }
+
+    fn build(&mut self, args: &[&str]) -> io::Result<HostReply> {
+        let args = operands(&["--stdin-argv".into()], &mut wire_input(args, &[])?)?;
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let result = dispatch(self.root, &args, self.commands, &|| false);
+        Ok(serde_json::from_value(response(result).1)?)
+    }
+}
+
+fn run_adapter(root: &Path, fake: &mut Fake, publish: bool) -> rounds_core::base::build::Completion {
+    let iso = root.join("support.iso");
+    fs::write(&iso, b"fake support").unwrap();
+    let toml = BASE_FIXTURE
+        .replace("/mnt/support/virtio-win-0.1.302.iso", iso.to_str().unwrap())
+        .replace(
+            "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
+            &rounds_core::sha256_file(&iso).unwrap(),
+        );
+    let recipe = Recipe::parse("replay", &toml).unwrap();
+    let args = ["base", "build", "--recipe", "replay", "--publish"].map(OsString::from);
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        crate::run::managed::parse(&args).unwrap(),
+        crate::run::managed::Action::Build {
+            name: "replay",
+            publish: true,
+            no_wait: false
+        }
+    ));
+    BuildRequest {
+        name: "replay",
+        recipe: &recipe,
+        runner: RUNNER,
+        publish,
+    }
+    .execute(&mut ReplayHost { root, commands: fake }, "2026-12-04T15:00:00Z")
+    .unwrap()
+}
+
+fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
+    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    assert!(runner_hello(
+        &mut socket,
+        &Hello {
+            protocol: 1,
+            runner_tool_id: TOOL.into(),
+            runner_sha256: if mismatch {
+                "7".repeat(64)
+            } else {
+                rounds_core::sha256(RUNNER)?
+            },
+            windows_build: "26300.8".into(),
+            boot_id: "0".repeat(32),
+            session_ids: SessionIds { console: Some(1) },
+            work_volume: WorkVolume::W,
+        }
+    )?);
+    while let Some(Frame::Request(frame)) = Frame::read(&mut socket)? {
+        let id = frame["id"].as_u64().unwrap();
+        let args = &frame["args"];
+        let result = if frame["op"] == "registry_get" {
+            let values: Vec<_> = args["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| {
+                    let (kind, value) = match name.as_str().unwrap() {
+                        "CurrentBuild" => ("REG_SZ", json!("26300")),
+                        "UBR" => ("REG_DWORD", json!(8)),
+                        "AutoAdminLogon" => ("REG_SZ", json!("1")),
+                        "DefaultUserName" => ("REG_SZ", json!("micky")),
+                        "HiberbootEnabled" => ("REG_DWORD", json!(0)),
+                        "Start" => ("REG_DWORD", json!(2)),
+                        "ImagePath" => ("REG_EXPAND_SZ", json!(r"C:\ProgramData\rounds\bin\rounds-runner.exe")),
+                        "Driver" => ("REG_SZ", json!("{fixture}\\0001")),
+                        "DriverVersion" => ("REG_SZ", json!(VERSION)),
+                        "fDenyTSConnections" => return json!({"name":name,"type":null,"value":null}),
+                        other => panic!("unexpected registry pin {other}"),
+                    };
+                    json!({"name":name,"type":kind,"value":value})
+                })
+                .collect();
+            json!({"values":values})
+        } else {
+            assert_eq!(frame["op"], "exec");
+            let stdout: &[u8] = match args["path"].as_str().unwrap() {
+                r"C:\Windows\System32\bcdedit.exe" => b"testsigning Yes\r\n",
+                r"C:\Windows\System32\pnputil.exe" => b"Instance ID: PCI\\VEN_1AF4&DEV_1045\\Fake\r\n",
+                other => panic!("unexpected runner exec {other}"),
+            };
+            for (stream, bytes, sequence) in [(1, stdout, 0), (1, &[][..], 1), (2, &[][..], 0)] {
+                Frame::Data {
+                    request_id: id,
+                    stream,
+                    sequence,
+                    bytes: bytes.into(),
+                }
+                .write(&mut socket)?;
+            }
+            json!({"exit_code":0,"stdout_bytes":stdout.len(),"stdout_sha256":rounds_core::sha256(stdout)?,
+                "stderr_bytes":0,"stderr_sha256":rounds_core::sha256(&b""[..])?})
+        };
+        runner_response(id, result).write(&mut socket)?;
+    }
+    Ok(())
+}
+
+fn with_runner(root: &Path, mismatch: bool) -> (Fake, std::thread::JoinHandle<io::Result<()>>) {
+    let path = root.join("s");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return fake_runner(stream, mismatch),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    let mut fake = Fake::new("c00");
+    fake.live_xml = format!(
+        "<domain><devices><channel type='unix'><source mode='bind' path='{}'/><target type='virtio' name='org.osvgpu.runner.0'/></channel></devices></domain>",
+        path.display()
+    );
+    (fake, thread)
+}
+
+#[test]
+fn base_adapter_replays_host_qga_runner_and_publication() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    let result = run_adapter(&root.0, &mut fake, true);
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    thread.join().unwrap().unwrap();
+    assert_eq!(fake.boots, 2);
+    assert_eq!(fake.final_writes, 0);
+    assert_eq!(fake.converts, 2);
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state["build/b0004"]["op"], "removed");
+    assert_eq!(state["base/b0004"]["op"], "published");
+    let record: Value = serde_json::from_slice(&fs::read(root.0.join("bases/b0004/base.json")).unwrap()).unwrap();
+    assert_eq!(record["recipe"], "replay");
+    assert_eq!(record["recipe_sha256"], result.block["recipe_sha256"]);
+    assert_eq!(record["components"]["windows_build"], "10.0.26300.8");
+    assert_eq!(record["components"], result.block["components"]);
+    assert!(root.0.join("evidence/build/b0004/runner-gate.json").is_file());
+    assert!(!root.0.join("slots/c00/media").exists());
+}
+
+#[test]
+fn balloon_media_build_converts_and_can_be_published_separately() {
+    let root = Temp::new();
+    fixture(&root.0);
+    fs::write(root.0.join("bases/b0003/base.json"), r#"{"id":"b0003"}"#).unwrap();
+    let (mut fake, thread) = with_runner(&root.0, false);
+    fake.balloon = true;
+    let result = run_adapter(&root.0, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    assert_eq!(fake.boots, 3);
+    assert_eq!(fake.final_writes, 0);
+    assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "created");
+    assert!(!root.0.join("slots/c00/media").exists());
+    let (exit, _) = dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "published");
+}
+
+#[test]
+fn runner_mismatch_fails_gate_without_creating_a_base() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, true);
+    fake.fail_if_converted = true;
+    let result = run_adapter(&root.0, &mut fake, true);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Fail, "{:?}", result.infra);
+    assert_eq!(result.block["gate"]["mismatches"][0]["pin"], "runner_sha256");
+    assert_eq!(fake.gate_calls, 1);
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state["build/b0004"]["keep"], true);
+    assert!(!state.contains_key("base/b0004"));
+    assert!(!root.0.join("bases/b0004").exists());
+}
+
+#[test]
+fn base_guest_failure_keeps_builder_and_blocks_publication() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c00");
+    fake.guest_failure = true;
+    fake.fail_if_converted = true;
+    let result = run_adapter(&root.0, &mut fake, true);
+    assert_failed(&root.0, &fake, result, "reg add");
+}
+
+#[test]
+fn final_cold_boot_policy_drift_is_read_only_and_blocks_publication() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c00");
+    fake.drift = true;
+    fake.fail_if_converted = true;
+    let result = run_adapter(&root.0, &mut fake, true);
+    assert_eq!(fake.boots, 2);
+    assert_eq!(fake.final_writes, 0, "final cold boot issued corrective writes");
+    assert_failed(
+        &root.0,
+        &fake,
+        result,
+        "UsoSvc Start: expected REG_DWORD 4, read back Some(3)",
+    );
+}
+
+fn assert_failed(root: &Path, fake: &Fake, result: rounds_core::base::build::Completion, detail: &str) {
+    assert_eq!(result.status, rounds_core::result::Status::Infra);
+    assert!(
+        result.infra.unwrap().detail["detail"]
+            .as_str()
+            .unwrap()
+            .contains(detail)
+    );
+    assert_eq!(fake.gate_calls, 0);
+    assert_eq!(fake.converts, 0);
+    assert!(!fake.running);
+    let state = lifecycle::read_state(root).unwrap();
+    assert_eq!(state["build/b0004"]["op"], "failed");
+    assert_eq!(state["build/b0004"]["keep"], true);
+    assert!(!state.contains_key("base/b0004"));
+    assert!(!root.join("bases/b0004").exists());
+    assert!(root.join("evidence/build/b0004/wuauserv-original.sddl").is_file());
+    assert!(root.join("slots/c00/disk.qcow2").is_file());
+}
+
+#[test]
+fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    let before = fake.xml.clone();
+    let (exit, result) = dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(exit, 0);
+    let ledger = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(ledger[&format!("evidence/jobs/{JOB}")]["op"], "created");
+    assert_eq!(fake.definitions, 1);
+    assert_eq!(result["uuid"], "e404aad2-0efe-42e8-ad0b-60e78f5ed3b8");
+    assert_eq!(
+        result["xml_sha256_before"],
+        "6d51aca0b5a294f4842fb4e65bd5fcd776bf0a6ddc9d4532266abbe09bd3eb88"
+    );
+    assert_eq!(
+        result["xml_sha256_after"],
+        "98fb8a5ad326cb6a5e66eeeeff3f8623d19a15349beb0b0e2dc6634f62d88579"
+    );
+    assert_eq!(fake.xml, host::runner_domain_xml(&before).unwrap());
+    for (side, expected) in [("before", before), ("after", fake.xml.clone())] {
+        let path = format!("/mnt/vgpu/evidence/jobs/{JOB}/c04/define/{side}.xml");
+        let (exit, evidence) = dispatch(&root.0, &["get", &path], &mut fake, &|| false).unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(evidence["contents"], expected);
+        assert_eq!(evidence["sha256"], result[format!("xml_sha256_{side}")]);
+    }
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        crate::run::managed::parse(&["slot", "define", "c04"].map(OsString::from)).unwrap(),
+        crate::run::managed::Action::Define("c04")
+    ));
+}

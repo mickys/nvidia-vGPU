@@ -39,6 +39,14 @@ const COMMAND_HELP: &[&str] = &[
     "rounds serve",
     "rounds recover --retry <job-id>",
     "rounds child runner-check <slot> [--package <artifact-key>] [--cycle]",
+    #[cfg(target_os = "linux")]
+    "rounds slot define <slot>",
+    #[cfg(target_os = "linux")]
+    "rounds base build --recipe <name> [--publish] [--no-wait]",
+    #[cfg(target_os = "linux")]
+    "rounds base publish <base-id>",
+    #[cfg(target_os = "linux")]
+    "rounds base list",
     "rounds host runner <slot>",
     "rounds host <status|custody check|child status <slot>>",
     #[cfg(target_os = "linux")]
@@ -189,6 +197,10 @@ fn main() -> ExitCode {
                 "nvos",
                 "queue",
                 "child",
+                #[cfg(target_os = "linux")]
+                "base",
+                #[cfg(target_os = "linux")]
+                "slot",
                 "serve",
                 "migration",
                 "gate",

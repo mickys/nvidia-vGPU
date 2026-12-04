@@ -149,7 +149,17 @@ pub mod process {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    pub fn run(mut command: Command, argv: Vec<String>, stdin: &[u8], timeout: Duration) -> io::Result<Exchange> {
+    pub fn run(command: Command, argv: Vec<String>, stdin: &[u8], timeout: Duration) -> io::Result<Exchange> {
+        run_with_input(command, argv, stdin, timeout, false)
+    }
+
+    pub fn run_with_input(
+        mut command: Command,
+        argv: Vec<String>,
+        stdin: &[u8],
+        timeout: Duration,
+        keep_open: bool,
+    ) -> io::Result<Exchange> {
         let start = Instant::now();
         let mut child = command
             .process_group(0)
@@ -169,13 +179,34 @@ pub mod process {
         };
         let stdout = read(Box::new(child.stdout.take().expect("piped stdout")));
         let stderr = read(Box::new(child.stderr.take().expect("piped stderr")));
-        let writer = thread::spawn(move || input.write_all(&bytes));
+        let writer = thread::spawn(move || {
+            input.write_all(&bytes)?;
+            Ok::<_, io::Error>(keep_open.then_some(input))
+        });
+        let mut writer = Some(writer);
+        let mut held_stdin = None;
         let status = loop {
+            if writer.as_ref().is_some_and(|thread| thread.is_finished()) {
+                held_stdin = match writer
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map_err(|_| io::Error::other("stdin worker panicked"))?
+                {
+                    Ok(input) => input,
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => None,
+                    Err(error) => {
+                        let _ = crate::sys_unix::kill_group(pid, libc::SIGKILL);
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                };
+            }
             let status = child.try_wait()?;
             if let Some(status) = status
                 && stdout.is_finished()
                 && stderr.is_finished()
-                && writer.is_finished()
+                && writer.is_none()
             {
                 break status;
             }
@@ -189,11 +220,7 @@ pub mod process {
             }
             thread::sleep(Duration::from_millis(10));
         };
-        match writer.join().map_err(|_| io::Error::other("stdin worker panicked"))? {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => (),
-            Err(err) => return Err(err),
-        }
+        drop(held_stdin);
         Ok(Exchange {
             argv,
             stdin_sha256: Some(stdin_digest(stdin)),

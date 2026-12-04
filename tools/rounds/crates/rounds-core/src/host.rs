@@ -18,7 +18,11 @@ pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_chi
 mod stop;
 pub use stop::stop_child;
 mod base_guest;
+mod define;
+pub use define::define_slot;
+mod recipe_build;
 pub use base_guest::{apply_update_policy, bootstrap_runner, configure_base_guest, verify_update_policy};
+pub use recipe_build::{build_recipe, publish_base};
 
 pub const SLOTS: [&str; 5] = ["c00", "c01", "c02", "c03", "c04"];
 const LEFTOVERS: [&str; 4] = ["disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2"];
@@ -1554,7 +1558,11 @@ fn builder_exec(
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<(i64, Value)> {
-    let path = if program.contains('\\') { program.into() } else { format!(r"C:\Windows\System32\{program}") };
+    let path = if program.contains('\\') {
+        program.into()
+    } else {
+        format!(r"C:\Windows\System32\{program}")
+    };
     let exec = builder_qga_call(
         commands,
         30,

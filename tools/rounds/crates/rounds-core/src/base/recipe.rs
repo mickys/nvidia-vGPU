@@ -9,21 +9,21 @@ const SCHEMA: &str = "rounds.base-recipe/1";
 pub struct Recipe {
     schema: String,
     parent: String,
-    windows: Windows,
-    virtio_win: VirtioWin,
+    pub(crate) windows: Windows,
+    pub(crate) virtio_win: VirtioWin,
     runner: Runner,
-    signing: Signing,
-    autologon: Autologon,
-    power: Power,
-    registry: Vec<Registry>,
+    pub(crate) signing: Signing,
+    pub(crate) autologon: Autologon,
+    pub(crate) power: Power,
+    pub(crate) registry: Vec<Registry>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Windows {
-    build: u32,
+pub(crate) struct Windows {
+    pub(crate) build: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ubr: Option<u32>,
+    pub(crate) ubr: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -31,49 +31,49 @@ struct Windows {
 pub struct VirtioWin {
     pub iso: String,
     pub sha256: String,
-    balloon_driver_version: String,
+    pub(crate) balloon_driver_version: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Runner {
+pub(crate) struct Runner {
     tool_id: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Signing {
-    testsigning: bool,
+pub(crate) struct Signing {
+    pub(crate) testsigning: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Autologon {
-    user: String,
+pub(crate) struct Autologon {
+    pub(crate) user: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Power {
+pub(crate) struct Power {
     fast_startup: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Registry {
-    hive: String,
-    key: String,
-    name: String,
+pub(crate) struct Registry {
+    pub(crate) hive: String,
+    pub(crate) key: String,
+    pub(crate) name: String,
     #[serde(rename = "type")]
-    kind: RegistryType,
+    pub(crate) kind: RegistryType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<Value>,
+    pub(crate) value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    absent: Option<bool>,
+    pub(crate) absent: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-enum RegistryType {
+pub(crate) enum RegistryType {
     #[serde(rename = "REG_DWORD")]
     Dword,
     #[serde(rename = "REG_SZ")]
@@ -113,14 +113,7 @@ fn hex(value: &str, digits: usize) -> bool {
 
 impl Recipe {
     pub fn parse(name: &str, contents: &str) -> io::Result<Self> {
-        if !(1..=40).contains(&name.len())
-            || name.starts_with('-')
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        {
-            return Err(refusal(name, "name: expected a lowercase recipe stem"));
-        }
+        Self::validate_name(name)?;
         let recipe: Self = toml::from_str(contents).map_err(|error| toml_refusal(name, error))?;
         recipe.validate(name)?;
         Ok(recipe)
@@ -147,7 +140,20 @@ impl Recipe {
         &self.runner.tool_id
     }
 
+    pub fn validate_name(name: &str) -> io::Result<()> {
+        if !(1..=40).contains(&name.len())
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(refusal(name, "name: expected a lowercase recipe stem"));
+        }
+        Ok(())
+    }
+
     fn validate(&self, name: &str) -> io::Result<()> {
+        Self::validate_name(name)?;
         for (valid, problem) in [
             (self.schema == SCHEMA, "schema: expected rounds.base-recipe/1"),
             (
@@ -202,6 +208,33 @@ mod tests {
     use super::*;
 
     const RECIPE: &str = include_str!("../../../../tests/fixtures/base/fake-recipe.toml");
+
+    #[test]
+    fn production_recipe_requires_installed_runner_tool_id() {
+        let source = include_str!("../../../../bases/b0009-runner.toml");
+        let placeholder = "<verified installed PT-19 tool ID>";
+        let error = Recipe::parse("b0009-runner", source).unwrap_err();
+        assert!(error.to_string().contains("runner.tool_id"));
+        let missing = source.replace(&format!("tool_id = \"{placeholder}\""), "");
+        assert!(
+            Recipe::parse("b0009-runner", &missing)
+                .unwrap_err()
+                .to_string()
+                .contains("runner.tool_id")
+        );
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let ready = Recipe::parse("b0009-runner", &source.replace(placeholder, id)).unwrap();
+        assert_eq!(ready.runner_tool_id(), id);
+        let wire = ready.canonical().unwrap();
+        assert!(Recipe::parse_canonical("../b0009-runner", &wire).is_err());
+        assert_eq!(
+            Recipe::parse_canonical("another-name", &wire)
+                .unwrap()
+                .canonical()
+                .unwrap(),
+            wire
+        );
+    }
 
     #[test]
     fn contradictory_windows_update_registry_pin_is_refused() {

@@ -380,7 +380,6 @@ pub fn configure_base_guest<C: Commands>(
         |code| code == 0,
     )?;
     final_restart(commands)?;
-    apply_update_policy(commands, |_| Ok(()))?;
     verify_update_policy(commands)
 }
 

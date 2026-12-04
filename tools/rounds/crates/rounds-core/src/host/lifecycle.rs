@@ -89,7 +89,7 @@ pub fn open_round(state: &Ledger) -> Option<&str> {
         .map(|(id, _)| id.as_str())
 }
 
-fn no_open_round(state: &Ledger, reason: &str) -> io::Result<()> {
+pub(super) fn no_open_round(state: &Ledger, reason: &str) -> io::Result<()> {
     if open_round(state).is_some() {
         Err(refuse(reason))
     } else {
@@ -139,7 +139,7 @@ fn current_base(state: &Ledger) -> io::Result<String> {
         .ok_or_else(|| refuse("no published base"))
 }
 
-fn base_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
+pub(super) fn base_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     let name = id
         .strip_prefix("base/")
         .filter(|name| crate::base::base_id(name))
@@ -154,14 +154,14 @@ pub fn slot_dir(root: &Path, slot: &str) -> io::Result<PathBuf> {
     fixed_dir(root, &root.join("slots").join(slot))
 }
 
-fn fixed_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
+pub(super) fn fixed_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
     if path.canonicalize()? != root.canonicalize()?.join(path.strip_prefix(root).unwrap()) {
         return Err(io::Error::other("unexpected symlink in host directory"));
     }
     Ok(path.to_owned())
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
@@ -170,7 +170,7 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn copy_tpm(source: &Path, dest: &Path) -> io::Result<()> {
+pub(super) fn copy_tpm(source: &Path, dest: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.is_dir() {
         fs::create_dir(dest)?;
@@ -639,13 +639,40 @@ pub fn prepare_support_build(
     socket_exists: impl FnMut(&Path) -> bool,
     wait: impl FnMut(Duration),
 ) -> io::Result<String> {
+    prepare_build(commands, journal, build, None, socket_exists, wait)
+}
+
+pub(super) struct RecipeBuild<'a> {
+    pub parent: &'a str,
+    pub media: bool,
+    pub iso_digest: &'a str,
+    pub fields: Value,
+}
+
+pub(super) fn prepare_build(
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    build: &SupportBuild<'_>,
+    recipe: Option<RecipeBuild<'_>>,
+    socket_exists: impl FnMut(&Path) -> bool,
+    wait: impl FnMut(Duration),
+) -> io::Result<String> {
     let root = build.start.root;
     let domain = "vgpu-round-c00";
     if build.start.slot != "c00" {
         return Err(io::Error::other("support builder must be c00"));
     }
     builder_preflight(&journal.state)?;
-    let parent = current_base(&journal.state)?;
+    let parent = match &recipe {
+        Some(recipe) => {
+            let id = format!("base/{}", recipe.parent);
+            if journal.state.get(&id).is_none_or(|entry| entry["op"] != "published") {
+                return Err(refuse(format!("parent {} is not a live published base", recipe.parent)));
+            }
+            id
+        }
+        None => current_base(&journal.state)?,
+    };
     let states = domains(commands)?;
     for slot in SLOTS {
         if states
@@ -671,7 +698,10 @@ pub fn prepare_support_build(
     let dir = slot_dir(root, "c00")?;
     let base = base_dir(root, &parent)?;
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    let iso = build.iso.canonicalize()?;
+    let iso = build
+        .iso
+        .canonicalize()
+        .map_err(|error| refuse(format!("support ISO: {error}")))?;
     let mut allowed = iso.starts_with(root.canonicalize()?);
     if !allowed {
         if let Some(paths) = config["input_roots"].as_array() {
@@ -686,6 +716,11 @@ pub fn prepare_support_build(
     }
     if !allowed || !iso.is_file() {
         return Err(refuse("support ISO is outside the configured input roots"));
+    }
+    if let Some(recipe) = &recipe
+        && crate::sha256_file(&iso)? != recipe.iso_digest
+    {
+        return Err(refuse("support ISO digest differs"));
     }
     let names = [
         "disk.qcow2",
@@ -726,6 +761,9 @@ pub fn prepare_support_build(
         .unwrap_or_default()
         .checked_add(1)
         .ok_or_else(|| io::Error::other("base number overflow"))?;
+    if number > 9999 {
+        return Err(io::Error::other("base number exceeds four digits"));
+    }
     let id = format!("build/b{number:04}");
     let xml = super::runner_domain_xml(build.domain_xml)?;
     let definition = roxmltree::Document::parse(&xml).map_err(io::Error::other)?;
@@ -739,12 +777,49 @@ pub fn prepare_support_build(
     if text("name") != Some(domain) {
         return Err(refuse("support builder XML does not define c00"));
     }
-    journal.append(
-        "build",
-        &id,
-        "intent",
-        json!({"parent":parent,"paths":names.map(|name| dir.join(name))}),
-    )?;
+    if recipe.is_some() {
+        let devices = definition
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name("devices"));
+        let attached = devices
+            .into_iter()
+            .flat_map(|node| node.children())
+            .filter(|node| node.has_tag_name("hostdev") && node.attribute("type") == Some("mdev"))
+            .flat_map(|node| node.descendants())
+            .filter_map(|node| node.attribute("uuid"))
+            .collect::<Vec<_>>();
+        let mut memory = definition
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("memory") || node.has_tag_name("currentMemory"))
+            .map(|node| (node.attribute("unit"), node.text().map(str::trim)));
+        if attached != [build.start.mdev] || memory.next().zip(memory.next()).is_none_or(|(a, b)| a != b) {
+            return Err(refuse("builder XML lacks the borrowed mdev or equal memory pins"));
+        }
+    }
+    let media = recipe.as_ref().is_none_or(|recipe| recipe.media);
+    let iso_digest = recipe.as_ref().map(|recipe| recipe.iso_digest);
+    let mut fields = recipe.map_or_else(|| json!({}), |recipe| recipe.fields);
+    fields["parent"] = json!(parent);
+    fields["paths"] = json!(
+        names
+            .iter()
+            .filter(|name| media || **name != "media")
+            .map(|name| dir.join(name))
+            .collect::<Vec<_>>()
+    );
+    let check_uuid = |commands: &mut _| {
+        let uuid = output(commands, &["virsh", "domuuid", domain])?;
+        if uuid.trim().is_empty() || text("uuid") != Some(uuid.trim()) {
+            return Err(refuse("support builder XML does not preserve the c00 UUID"));
+        }
+        Ok(())
+    };
+    if iso_digest.is_some() {
+        check_uuid(commands)?;
+    }
+    journal.append("build", &id, "intent", fields)?;
     let mut prepare = || -> io::Result<()> {
         make_child(commands, &base, &dir, false)?;
         let work = dir.join("work.qcow2");
@@ -763,12 +838,19 @@ pub fn prepare_support_build(
             commands,
             &["chown", "libvirt-qemu:libvirt-qemu", work.to_str().unwrap()],
         )?;
-        let media = dir.join("media");
-        fs::create_dir(&media)?;
-        fs::copy(&iso, media.join("support.iso"))?;
-        let uuid = output(commands, &["virsh", "domuuid", domain])?;
-        if text("uuid") != Some(uuid.trim()) {
-            return Err(refuse("support builder XML does not preserve the c00 UUID"));
+        if media {
+            let media = dir.join("media");
+            fs::create_dir(&media)?;
+            let staged = media.join("support.iso");
+            fs::copy(&iso, &staged)?;
+            if let Some(digest) = iso_digest
+                && crate::sha256_file(&staged)? != digest
+            {
+                return Err(io::Error::other("copied support ISO digest differs"));
+            }
+        }
+        if iso_digest.is_none() {
+            check_uuid(commands)?;
         }
         let path = dir.join("domain.xml.tmp");
         let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
@@ -779,7 +861,7 @@ pub fn prepare_support_build(
     };
     if let Err(error) = prepare() {
         journal.append("build", &id, "failed", json!({"keep":true}))?;
-        return Err(error);
+        return Err(io::Error::other(error));
     }
     journal.append("build", &id, "created", json!({}))?;
     match super::start::start_domain(commands, &build.start, socket_exists, wait) {

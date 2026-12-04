@@ -1,0 +1,437 @@
+mod gate;
+
+use super::define::write_new;
+use super::lifecycle::{self, Journal, RecipeBuild, SupportBuild, refuse};
+use super::{Commands, StartConfig, StartOutcome, builder_exec, checked_output, output};
+use crate::base::{Record, recipe::Recipe};
+use crate::state::utc_now;
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const DOMAIN: &str = "vgpu-round-c00";
+
+pub fn publish_base(root: &Path, journal: &mut Journal, id: &str) -> io::Result<()> {
+    lifecycle::no_open_round(&journal.state, "a round is open; close it before publishing")?;
+    if !crate::base::recorded(root, &journal.state, id)? {
+        return Err(refuse(format!("{id} is not a live base")));
+    }
+    let record = crate::base::read_record(root, id)?.ok_or_else(|| refuse("missing base record"))?;
+    if record["gate"]["result"] != "pass" {
+        return Err(refuse(format!("{id} has no passing gate")));
+    }
+    journal.append("base", &format!("base/{id}"), "published", json!({}))
+}
+
+pub fn build_recipe(
+    root: &Path,
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    name: &str,
+    recipe: &Recipe,
+    runner_digest: &str,
+    publish: bool,
+) -> io::Result<(u8, Value)> {
+    if !super::custody_taken(&journal.state) {
+        return Err(refuse("custody not taken (10.2)"));
+    }
+    lifecycle::builder_preflight(&journal.state)?;
+    let input_id = format!("input/runner/{}", recipe.runner_tool_id());
+    let runner_path = root
+        .join("inputs/runner")
+        .join(recipe.runner_tool_id())
+        .join("rounds-runner.exe");
+    if !journal
+        .state
+        .get(&input_id)
+        .is_some_and(|entry| entry["op"] == "created")
+        || runner_path.canonicalize().ok().as_deref()
+            != Some(&root.canonicalize()?.join(runner_path.strip_prefix(root).unwrap()))
+        || !runner_path.is_file()
+    {
+        return Err(refuse("staged runner is missing or is outside its input directory"));
+    }
+    let runner = fs::read(&runner_path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            refuse("staged runner is missing")
+        } else {
+            error
+        }
+    })?;
+    if crate::sha256(runner.as_slice())? != runner_digest {
+        return Err(refuse("staged runner digest differs"));
+    }
+    let iso = Path::new(&recipe.virtio_win.iso);
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let required = |value: &Value| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("missing builder configuration"))
+    };
+    let mdev = required(&config["slots"]["c01"]["mdev"])?;
+    if !output(commands, &["mdevctl", "list", "-d"])?
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(&mdev))
+    {
+        return Err(refuse("builder mdev is not defined"));
+    }
+    let swtpm = required(&config["swtpm_root"])?;
+    let parent = crate::base::read_record(root, recipe.parent())?.unwrap_or_default();
+    let media = parent["components"]["balloon_driver"] != recipe.virtio_win.balloon_driver_version;
+    let inactive = output(commands, &["virsh", "dumpxml", "--inactive", DOMAIN])?;
+    let dir = lifecycle::slot_dir(root, "c00")?;
+    let xml = builder_media_xml(&inactive, &dir, media)?;
+    let start = StartConfig {
+        slot: "c00",
+        root,
+        mdev: &mdev,
+        swtpm_root: Path::new(&swtpm),
+        agent_timeout: Duration::from_secs(config["agent_timeout_s"].as_u64().unwrap_or(900).min(900)),
+    };
+    let shutdown = Duration::from_secs(config["shutdown_timeout_s"].as_u64().unwrap_or(300).min(300));
+    let build = lifecycle::prepare_build(
+        commands,
+        journal,
+        &SupportBuild {
+            start,
+            iso,
+            domain_xml: &xml,
+        },
+        Some(RecipeBuild {
+            parent: recipe.parent(),
+            media,
+            iso_digest: &recipe.virtio_win.sha256,
+            fields: json!({
+                "tool":"rounds","recipe":name,"recipe_sha256":crate::sha256(recipe.canonical()?.as_slice())?,
+                "runner_input":input_id,
+            }),
+        }),
+        Path::exists,
+        std::thread::sleep,
+    )?;
+    let id = build.strip_prefix("build/").unwrap();
+    let evidence = root.join("evidence").join(&build);
+    let clean = |commands: &mut _| {
+        let began = Instant::now();
+        super::stop::clean_shutdown(commands, DOMAIN, shutdown, std::thread::sleep, || began.elapsed()).map(|_| ())
+    };
+    let restart = |commands: &mut _| {
+        clean(commands)?;
+        match super::start::start_domain(
+            commands,
+            &StartConfig {
+                slot: "c00",
+                root,
+                mdev: &mdev,
+                swtpm_root: Path::new(&swtpm),
+                agent_timeout: Duration::from_secs(config["agent_timeout_s"].as_u64().unwrap_or(900).min(900)),
+            },
+            Path::exists,
+            std::thread::sleep,
+        )? {
+            StartOutcome::Ready => Ok(()),
+            StartOutcome::EndedBeforeAgent => Err(io::Error::other("builder stopped before QGA was ready")),
+        }
+    };
+    let mut step = "guest-configuration";
+    let mut tidy = Vec::new();
+    let evidence_id = format!("evidence/{build}");
+    let result: io::Result<(u8, Value)> = (|| {
+        journal.append("evidence", &evidence_id, "intent", json!({"path":evidence}))?;
+        fs::create_dir_all(&evidence)?;
+        let mut guest = GuestEvidence::new(commands, &evidence)?;
+        super::configure_base_guest(
+            &mut guest,
+            &runner,
+            |sddl| write_new(&evidence.join("wuauserv-original.sddl"), sddl.as_bytes()),
+            media.then_some(|guest: &mut GuestEvidence<'_, _>| {
+                install_balloon(guest)?;
+                restart(guest.commands)
+            }),
+            |guest| {
+                tidy = tidy_guest(guest);
+                restart(guest.commands)
+            },
+        )?;
+        journal.append("evidence", &evidence_id, "created", json!({}))?;
+        step = "runner-lost";
+        let gate = gate::evaluate(commands, recipe, runner_digest, &parent)?;
+        let checked = json!({"pins":gate.pins,"mismatches":gate.mismatches});
+        write_new(
+            &evidence.join("runner-gate.json"),
+            &serde_json::to_vec_pretty(&checked)?,
+        )?;
+        if !gate.mismatches.is_empty() {
+            return Ok((1, json!({"build":checked})));
+        }
+        let record = Record::new(
+            id.into(),
+            name.into(),
+            recipe,
+            gate.components,
+            json!({"result":"pass","ts":utc_now(),"detail":{"pins":gate.pins}}),
+        )?;
+        step = "clean-shutdown";
+        clean(commands)?;
+        step = "convert";
+        finish(root, commands, journal, &build, &dir, &record)?;
+        step = "publish";
+        if publish {
+            publish_base(root, journal, id)?;
+        }
+        let mut block = record.result_block();
+        block["tidy"] = json!(tidy);
+        Ok((0, json!({"build":block})))
+    })();
+    let mut result = result;
+    let failed = !matches!(&result, Ok((0, _)));
+    if failed && super::pending_build(&journal.state[&build]) {
+        if journal.state[&build]["op"] != "removing" {
+            journal.append("build", &build, "failed", json!({"keep":true}))?;
+        }
+        if let Err(cleanup) = stop_failed_builder(commands) {
+            let cause = match &result {
+                Ok((_, data)) => data.to_string(),
+                Err(error) => error.to_string(),
+            };
+            result = Err(io::Error::other(format!(
+                "{cause}; builder cleanup failed: {cleanup}; files retained"
+            )));
+        }
+    }
+    if journal
+        .state
+        .get(&format!("evidence/{build}"))
+        .is_some_and(|entry| entry["op"] == "intent")
+        && evidence.is_dir()
+    {
+        journal.append("evidence", &format!("evidence/{build}"), "created", json!({}))?;
+    }
+    Ok(result.unwrap_or_else(|error: io::Error| {
+        (
+            1,
+            json!({"build":{
+                "step":step,"exit_code":null,"stderr_tail":[],"detail":error.to_string(),"tidy":tidy
+            }}),
+        )
+    }))
+}
+
+fn stop_failed_builder(commands: &mut impl Commands) -> io::Result<()> {
+    let run = |cmd: &mut _, argv: &[&str]| checked_output(Commands::cleanup(cmd, argv, Duration::from_secs(30))?, argv);
+    let query = ["virsh", "domstate", DOMAIN];
+    if run(commands, &query)?.trim() != "shut off" {
+        run(commands, &["virsh", "destroy", DOMAIN])?;
+        if run(commands, &query)?.trim() != "shut off" {
+            return Err(io::Error::other("builder remains active"));
+        }
+    }
+    super::stop::stop_tpm_after_failure(commands, DOMAIN)
+}
+
+struct GuestEvidence<'a, C> {
+    commands: &'a mut C,
+    log: File,
+}
+
+impl<'a, C> GuestEvidence<'a, C> {
+    fn new(commands: &'a mut C, evidence: &Path) -> io::Result<Self> {
+        let log = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(evidence.join("qga.jsonl"))?;
+        File::open(evidence)?.sync_all()?;
+        Ok(Self { commands, log })
+    }
+}
+
+impl<C: Commands> Commands for GuestEvidence<'_, C> {
+    fn run(&mut self, argv: &[&str]) -> io::Result<crate::exchange::Exchange> {
+        self.run_with_timeout(argv, Duration::from_secs(30))
+    }
+
+    fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<crate::exchange::Exchange> {
+        let reply = self.commands.run_with_timeout(argv, timeout);
+        let request: Value = serde_json::from_str(argv.last().copied().unwrap_or_default())?;
+        // Never duplicate the runner executable in the evidence log.
+        if !matches!(
+            request["execute"].as_str(),
+            Some("guest-file-write" | "guest-file-read")
+        ) {
+            let row = match &reply {
+                Ok(reply) => json!({"request":request,"exit":reply.exit,"stdout":reply.stdout,"stderr":reply.stderr}),
+                Err(error) => json!({"request":request,"error":error.to_string()}),
+            };
+            serde_json::to_writer(&mut self.log, &row)?;
+            self.log.write_all(b"\n")?;
+            self.log.sync_data()?;
+        }
+        reply
+    }
+}
+
+fn builder_media_xml(xml: &str, dir: &Path, media: bool) -> io::Result<String> {
+    let doc = roxmltree::Document::parse(xml).map_err(io::Error::other)?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|node| node.has_tag_name("devices"))
+        .ok_or_else(|| io::Error::other("builder XML lacks devices"))?;
+    let mut xml = xml.to_owned();
+    for cdrom in devices
+        .children()
+        .filter(|node| node.has_tag_name("disk") && node.attribute("device") == Some("cdrom"))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        xml.replace_range(cdrom.range(), "");
+    }
+    if media {
+        let position = xml
+            .find("</devices>")
+            .ok_or_else(|| io::Error::other("builder XML lacks device end"))?;
+        let source = dir
+            .join("media/support.iso")
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid media path"))?
+            .replace('&', "&amp;")
+            .replace('\'', "&apos;")
+            .replace('<', "&lt;");
+        xml.insert_str(position, &format!(
+            "<disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='{source}'/><target dev='sdb' bus='sata'/><readonly/><address type='drive' controller='0' bus='0' target='0' unit='1'/></disk>"
+        ));
+    }
+    Ok(xml)
+}
+
+fn install_balloon(commands: &mut impl Commands) -> io::Result<()> {
+    let source = super::balloon_locate(&mut super::BuilderBalloonProbe(commands))?;
+    let inf = format!(r"{}\balloon.inf", source.trim_end_matches('\\'));
+    let mut exec = |program, args: &[&str], seconds, accepted: &[i64]| {
+        let (exit, _) = builder_exec(commands, program, args, Duration::from_secs(seconds))?;
+        if accepted.contains(&exit) {
+            Ok(exit)
+        } else {
+            Err(io::Error::other(format!("{program} exited {exit}")))
+        }
+    };
+    const BIN: &str = r"C:\Program Files\VirtioBalloon\blnsvr.exe";
+    exec("pnputil.exe", &["/add-driver", &inf, "/install"], 300, &[0, 3010])?;
+    if exec("sc.exe", &["query", "BalloonService"], 60, &[0, 1060])? == 0 {
+        exec(BIN, &["-u"], 60, &[0])?;
+    }
+    exec(
+        "robocopy.exe",
+        &[
+            &source,
+            r"C:\Program Files\VirtioBalloon",
+            "blnsvr.exe",
+            "/IS",
+            "/R:3",
+            "/W:2",
+            "/NP",
+            "/NJH",
+            "/NJS",
+        ],
+        120,
+        &[1, 3, 5, 7],
+    )?;
+    exec(BIN, &["-i"], 60, &[0])?;
+    exec("sc.exe", &["config", "BalloonService", "start=", "auto"], 60, &[0])?;
+    Ok(())
+}
+
+fn tidy_guest(commands: &mut impl Commands) -> Vec<Value> {
+    let mut rows = Vec::new();
+    let mut run = |program, args: &[&str], seconds| {
+        let result = builder_exec(commands, program, args, Duration::from_secs(seconds));
+        rows.push(match result {
+            Ok((exit, _)) => json!({"program":program,"args":args,"exit_code":exit}),
+            Err(error) => json!({"program":program,"args":args,"error":error.to_string()}),
+        });
+    };
+    for log in [
+        "System",
+        "Application",
+        "Setup",
+        "Security",
+        "Microsoft-Windows-Kernel-PnP/Configuration",
+    ] {
+        run("wevtutil.exe", &["cl", log], 60);
+    }
+    run("defrag.exe", &["C:", "/L"], 600);
+    rows
+}
+
+fn finish(
+    root: &Path,
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    build: &str,
+    dir: &Path,
+    record: &Record,
+) -> io::Result<()> {
+    let bases = lifecycle::fixed_dir(root, &root.join("bases"))?;
+    let dest = bases.join(&record.id);
+    let id = format!("base/{}", record.id);
+    journal.append(
+        "base",
+        &id,
+        "intent",
+        json!({"path":dest,"parent":format!("base/{}",record.parent)}),
+    )?;
+    fs::create_dir(&dest)?;
+    for disk in ["disk.qcow2", "work.qcow2"] {
+        let source = dir.join(disk);
+        let target = dest.join(disk);
+        let argv = [
+            "nice",
+            "-n",
+            "19",
+            "ionice",
+            "-c2",
+            "-n7",
+            "qemu-img",
+            "convert",
+            "-O",
+            "qcow2",
+            source.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ];
+        checked_output(commands.run_with_timeout(&argv, Duration::from_secs(7200))?, &argv)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444))?;
+        File::open(target)?.sync_all()?;
+    }
+    fs::copy(dir.join("nvram.fd"), dest.join("nvram.fd"))?;
+    File::open(dest.join("nvram.fd"))?.sync_all()?;
+    lifecycle::copy_tpm(&dir.join("tpm-state"), &dest.join("tpm-state"))?;
+    output(
+        commands,
+        &["chown", "-R", "libvirt-qemu:libvirt-qemu", dest.to_str().unwrap()],
+    )?;
+    let temp = dest.join("base.json.tmp");
+    write_new(&temp, &serde_json::to_vec_pretty(record)?)?;
+    fs::rename(temp, dest.join("base.json"))?;
+    File::open(&dest)?.sync_all()?;
+    File::open(&bases)?.sync_all()?;
+    journal.append("base", &id, "created", json!({}))?;
+    let paths = journal.state[build]["paths"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| io::Error::other("build lacks cleanup paths"))?;
+    journal.append("build", build, "removing", json!({}))?;
+    for path in paths {
+        let path = Path::new(path.as_str().ok_or_else(|| io::Error::other("invalid build path"))?);
+        if path.parent() != Some(dir) {
+            return Err(io::Error::other("invalid build cleanup path"));
+        }
+        lifecycle::remove(path)?;
+    }
+    File::open(dir)?.sync_all()?;
+    journal.append("build", build, "removed", json!({}))
+}

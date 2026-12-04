@@ -59,6 +59,8 @@ impl BuildRequest<'_> {
                     &wire,
                     "--runner-sha256",
                     &runner_sha256,
+                    "--recipe-name",
+                    self.name,
                 ];
                 if self.publish {
                     operands.push("--publish");
@@ -132,6 +134,8 @@ impl BuildRequest<'_> {
                         block = candidate;
                         Value::Null
                     }
+                } else if build.is_null() {
+                    reply.error.map_or(reply.data, Value::String)
                 } else {
                     build.clone()
                 }
@@ -187,7 +191,13 @@ mod tests {
             assert_eq!(recipe.parent(), "b0003");
             assert_eq!(
                 operands[4..],
-                ["--runner-sha256", &crate::sha256(&b"runner"[..])?, "--publish"]
+                [
+                    "--runner-sha256",
+                    &crate::sha256(&b"runner"[..])?,
+                    "--recipe-name",
+                    "fake",
+                    "--publish"
+                ]
             );
             if self.refusal {
                 return Ok(HostReply {

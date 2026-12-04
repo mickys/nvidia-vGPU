@@ -39,6 +39,8 @@ enum Command<'a> {
     Queue(&'a [OsString]),
     Handoff(super::handoff::Command<'a>),
     Run(&'a [OsString]),
+    #[cfg(target_os = "linux")]
+    Managed(super::run::managed::Action<'a>),
     Serve,
     Which(&'a str),
     Retry(&'a str),
@@ -204,6 +206,8 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             }
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
+            #[cfg(target_os = "linux")]
+            Some(Command::Managed(action)) => super::run::managed::execute(&state, &caller, action, json),
             Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
             Some(Command::Gc(apply)) => execute_gc(&state, &caller, apply, json),
             Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
@@ -307,6 +311,11 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "base" || arg == "slot") {
+        return super::run::managed::parse(args).map(Command::Managed);
+    }
+
     if let [command, sub, tail @ ..] = args
         && command == "child"
         && sub == "runner-check"
@@ -547,6 +556,8 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
         Command::Retry(_) | Command::Result(_) | Command::RunnerCheck(_) => {
             unreachable!("command returns its own exit code")
         }
+        #[cfg(target_os = "linux")]
+        Command::Managed(_) => unreachable!("managed jobs use their own result envelope"),
         Command::Gc(_) => unreachable!("command returns its own exit code"),
         Command::UsageReport => {
             let bytes = state.usage_by_category()?;
