@@ -44,7 +44,7 @@ pub fn stop_child(
     Ok(message)
 }
 
-fn clean_shutdown(
+pub(super) fn clean_shutdown(
     commands: &mut impl Commands,
     domain: &str,
     budget: Duration,

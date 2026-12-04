@@ -1,0 +1,23 @@
+schema = "rounds.base-recipe/1"
+parent = "b0009"
+registry = []
+
+[windows]
+build = 26300
+
+[virtio_win]
+iso = "/mnt/support/virtio-win-0.1.302.iso"
+sha256 = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
+balloon_driver_version = "100.103.104.30200"
+
+[runner]
+tool_id = "<verified installed PT-19 tool ID>"
+
+[signing]
+testsigning = true
+
+[autologon]
+user = "micky"
+
+[power]
+fast_startup = false
