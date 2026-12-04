@@ -1,0 +1,18 @@
+{"utc": 1795980383510, "event": "probe_start", "mode": "load"}
+{"attached": ["\\\\.\\DISPLAY1|Open Source vGPU WDDM Miniport (experimental)|primary=True"], "utc": 1795980383883, "event": "displays"}
+{"utc": 1795980383900, "edge": "begin", "event": "phase", "name": "idle", "frames": "1,2,100000000,1666660", "dwm_pid": [1180]}
+{"utc": 1795980413908, "edge": "end", "event": "phase", "name": "idle", "frames": "2,3,100000000,1771470", "dwm_pid": [1180]}
+{"utc": 1795980416189, "edge": "begin", "event": "phase", "name": "drag", "frames": "3,4,100000000,1666660", "dwm_pid": [1180]}
+{"utc": 1795980431202, "edge": "end", "event": "phase", "name": "drag", "frames": "4,5,100000000,1666660", "dwm_pid": [1180]}
+{"event": "drag", "moves": 871, "move_gap_ms_p50": 16, "move_gap_ms_max": 57.8, "move_gap_ms_p95": 30.3, "utc": 1795980431247, "seconds": 15.03}
+{"utc": 1795980433276, "edge": "begin", "event": "phase", "name": "start", "frames": "5,6,100000000,1666660", "dwm_pid": [1180]}
+{"event": "start_open", "utc": 1795980433362, "latency_ms": 48, "after": "SearchHost", "cycle": 0, "before": "powershell"}
+{"event": "start_open", "utc": 1795980436538, "latency_ms": 32.7, "after": "SearchHost", "cycle": 1, "before": "explorer"}
+{"event": "start_open", "utc": 1795980439598, "latency_ms": 32.6, "after": "SearchHost", "cycle": 2, "before": "explorer"}
+{"event": "start_open", "utc": 1795980442630, "latency_ms": 16.1, "after": "SearchHost", "cycle": 3, "before": "explorer"}
+{"event": "start_open", "utc": 1795980445680, "latency_ms": 32.5, "after": "SearchHost", "cycle": 4, "before": "explorer"}
+{"event": "start_open", "utc": 1795980448735, "latency_ms": 32.1, "after": "SearchHost", "cycle": 5, "before": "explorer"}
+{"event": "start_open", "utc": 1795980451789, "latency_ms": 29.8, "after": "SearchHost", "cycle": 6, "before": "explorer"}
+{"event": "start_open", "utc": 1795980454848, "latency_ms": 27.3, "after": "SearchHost", "cycle": 7, "before": "explorer"}
+{"utc": 1795980457867, "edge": "end", "event": "phase", "name": "start", "frames": "6,7,100000000,1666660", "dwm_pid": [1180]}
+{"event": "probe_end", "utc": 1795980457870}
