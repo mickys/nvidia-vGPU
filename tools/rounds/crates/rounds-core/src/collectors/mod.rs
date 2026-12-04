@@ -5,6 +5,7 @@ pub mod desktop_baseline;
 pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
 pub mod firefox_gpu_activity;
+pub mod firefox_launch_boundary;
 pub mod flip_order;
 pub mod framebuffer_profile_pair;
 pub mod logon_ddi_trace;

@@ -158,8 +158,12 @@ macro_rules! object {
 pub(crate) use object;
 
 pub(crate) fn python_bytes(value: &impl Serialize) -> Vec<u8> {
-    use std::fmt::Write as _;
     let text = serde_json::to_string_pretty(value).expect("serializable replay values");
+    python_ascii_line(&text)
+}
+
+pub(crate) fn python_ascii_line(text: &str) -> Vec<u8> {
+    use std::fmt::Write as _;
     let mut ascii = String::new();
     for character in text.chars() {
         if (' '..='~').contains(&character) || character == '\n' {
