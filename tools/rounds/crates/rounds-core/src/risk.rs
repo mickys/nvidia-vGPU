@@ -4,13 +4,14 @@ use crate::handoff::{self, Verdict, oid};
 use crate::profile::RiskClass;
 use crate::result::{Caller, Role};
 use crate::state::{State, utc_now};
-use crate::work::{Error, MIRROR, git, git_text};
+use crate::work::{Error, MIRROR, git, git_text, git_with_input};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::LazyLock;
 
 use RiskClass::{KernelSubmit, MemoryManagement, Restart, TestOnly, UserMode};
@@ -97,8 +98,18 @@ impl Map {
 }
 
 fn tree(mirror: &Path, id: &str) -> Result<()> {
-    if !oid(id) || git_text(mirror, ["cat-file", "-t", id])? != "tree" {
-        return Err(Error::new(2, format!("expected an exact tree ID: {id}")));
+    let bad = || Error::new(2, format!("expected an exact tree ID: {id}"));
+    if !oid(id) {
+        return Err(bad());
+    }
+    let kind = git_with_input(
+        mirror,
+        ["cat-file", "--batch-check=%(objecttype)"],
+        Stdio::piped(),
+        Some(format!("{id}\n").into_bytes()),
+    )?;
+    if kind != b"tree\n" {
+        return Err(bad());
     }
     Ok(())
 }

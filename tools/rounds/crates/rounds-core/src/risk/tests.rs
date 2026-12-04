@@ -193,7 +193,14 @@ fn only_owner_can_record_an_exact_tree_override() {
     assert!(!fixture.state.path(override_path(&candidate)).unwrap().exists());
     caller.role = Role::Owner;
     assert!(record_override(&fixture.state, &caller, &candidate, " ").is_err());
-    assert!(record_override(&fixture.state, &caller, "../bad", "test").is_err());
+    for unknown in ["../bad", &"1".repeat(40)] {
+        assert_eq!(
+            record_override(&fixture.state, &caller, unknown, "test")
+                .unwrap_err()
+                .code,
+            2
+        );
+    }
     record_override(&fixture.state, &caller, &old, "old decision").unwrap();
     assert!(authorize(&fixture.state, &candidate, KernelSubmit).is_err());
     record_override(&fixture.state, &caller, &candidate, "native diagnosis").unwrap();
