@@ -112,6 +112,7 @@ names!(CaseDetail {
     CaseMissing,
     CaseDuplicate,
     ProtocolInvalid,
+    Infra,
     Timeout
 });
 

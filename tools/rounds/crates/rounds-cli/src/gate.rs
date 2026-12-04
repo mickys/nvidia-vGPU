@@ -288,7 +288,9 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
     }
     let exe = std::env::current_exe().map_err(infra)?;
     #[cfg(test)]
-    let exe = tests::EXECUTE_FIXTURE.with_borrow(|fixture| fixture.as_ref().map_or(exe, |fixture| fixture.exe.clone()));
+    let exe = tests::EXE_OVERRIDE
+        .with_borrow(|override_exe| override_exe.clone())
+        .unwrap_or(exe);
     let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
     let tool = installed_tool(&exe)?;
     let settings: Config = config(installed, "rounds.toml")?;
@@ -340,6 +342,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
         .flat_map(suite::Suite::make_goals)
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
+    let c_tests = suites.iter().find(|suite| suite.name == "c-tests").cloned();
     let full = request.suite.is_empty();
     suites.retain(|suite| full || request.suite.contains(&suite.name));
 
@@ -623,7 +626,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                     if let Some(decision) = tests::EXECUTE_FIXTURE.with_borrow_mut(|fixture| {
                         fixture
                             .as_mut()
-                            .map(|fixture| fixture.decisions.next().expect("bounded decisions"))
+                            .map(|fixture| fixture.next().expect("bounded decisions"))
                     }) {
                         return Ok(decision);
                     }
@@ -649,8 +652,12 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
             );
             if matches!(suite.name.as_str(), "fails-on-base" | "mutants") {
                 let report = match declaration.as_ref().unwrap() {
-                    Ok(declaration) => {
-                        change::evaluate(&work, base.as_deref().unwrap(), declaration, |trial, name| {
+                    Ok(declaration) => change::evaluate(
+                        &work,
+                        c_tests.as_ref(),
+                        base.as_deref().unwrap(),
+                        declaration,
+                        |trial, name| {
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
                             let admitted = admit_suite(
@@ -664,8 +671,8 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                                 return Ok(StepOutcome::Cancelled);
                             }
                             run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name)
-                        })?
-                    }
+                        },
+                    )?,
                     Err(reason) => change::Report {
                         rows: vec![],
                         failed_cases: vec![],
@@ -680,7 +687,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                     format!("evidence/gate/{}/log.txt", suite.name),
                     &report.log,
                 )?;
-                block[suite.name.replace('-', "_")] = json!(report.rows);
+                block[suite.name.replace('-', "_")] = report.verdicts(&suite.name);
                 return Ok(Some((
                     json!({
                         "name":suite.name,"needs":suite.needs,"status":report.status,"skip_reason":null,
@@ -1155,13 +1162,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    pub(super) struct ExecuteFixture {
-        pub(super) exe: PathBuf,
-        pub(super) decisions: std::vec::IntoIter<Decision>,
-    }
-
     thread_local! {
-        pub(super) static EXECUTE_FIXTURE: std::cell::RefCell<Option<ExecuteFixture>> =
+        pub(super) static EXE_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        pub(super) static EXECUTE_FIXTURE: std::cell::RefCell<Option<std::vec::IntoIter<Decision>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -1252,10 +1256,8 @@ results = "exit"
             Decision::Cancelled,
         ] {
             let disk = matches!(refusal, Decision::DiskLimit { .. });
-            EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
-                exe: exe.clone(),
-                decisions: vec![Decision::Wait("memory"), refusal].into_iter(),
-            }));
+            EXE_OVERRIDE.replace(Some(exe.clone()));
+            EXECUTE_FIXTURE.replace(Some(vec![Decision::Wait("memory"), refusal].into_iter()));
             let result = execute(
                 &state,
                 &sample_document().caller,
@@ -1263,6 +1265,7 @@ results = "exit"
                 true,
             );
             EXECUTE_FIXTURE.take();
+            EXE_OVERRIDE.take();
             let (output, exit) = result.unwrap_or_else(|error| panic!("{}", error.reason));
             let doc = Document::decode(output.as_bytes()).unwrap();
             assert_eq!(exit, 4);
