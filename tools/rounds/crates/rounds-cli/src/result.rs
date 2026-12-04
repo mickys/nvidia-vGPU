@@ -287,22 +287,7 @@ pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json:
         }
         Action::Post(id, card) => {
             authorize_post(role)?;
-            let executable = std::env::current_exe()?.canonicalize()?;
-            let config = post_config(root, &executable)?;
-            if job_state(state, id)?.is_some() {
-                return Err(error(2, format!("{id} has no result yet")));
-            }
-            let (path, bytes) = read(state, id)?;
-            let doc = Document::decode(&bytes).map_err(|err| {
-                if err.get_ref().is_some_and(|cause| cause.is::<MissingRunBinding>()) {
-                    error(2, err.to_string())
-                } else {
-                    invalid_result(&path, err)
-                }
-            })?;
-            let doc = check_id(id, &path, doc)?;
-            let board = T3Board::load(&config, state, id)?;
-            Ok((json_output(&post(state, &board, &doc, card, &bytes)?)?, 0))
+            Ok((json_output(&dispatch_post(state, root, id, card)?)?, 0))
         }
     }
 }
@@ -404,6 +389,36 @@ fn diff<'a>(a: &'a Document, b: &'a Document) -> ResultDiff<'a> {
     }
 }
 
+/// Post the immutable result after publication. An automatic caller checks
+/// `--no-post` and rehearsal mode before dispatch and handles any post error
+/// separately from the already determined job status.
+pub(crate) fn dispatch_post(state: &State, root: &Path, id: &str, card: Option<u32>) -> Result<Posted, Error> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let config = post_config(root, &executable)?;
+    dispatch_post_with_board(state, id, card, || T3Board::load(&config, state, id))
+}
+
+fn dispatch_post_with_board<B: Board>(
+    state: &State,
+    id: &str,
+    card: Option<u32>,
+    board: impl FnOnce() -> Result<B, Error>,
+) -> Result<Posted, Error> {
+    if job_state(state, id)?.is_some() {
+        return Err(error(2, format!("{id} has no result yet")));
+    }
+    let (path, bytes) = read(state, id)?;
+    let doc = Document::decode(&bytes).map_err(|err| {
+        if err.get_ref().is_some_and(|cause| cause.is::<MissingRunBinding>()) {
+            error(2, err.to_string())
+        } else {
+            invalid_result(&path, err)
+        }
+    })?;
+    let doc = check_id(id, &path, doc)?;
+    post(state, &board()?, &doc, card, &bytes)
+}
+
 fn authorize_post(role: Role) -> Result<(), Error> {
     if matches!(role, Role::Coordinator | Role::Owner) {
         Ok(())
@@ -494,9 +509,9 @@ impl PostRecord {
 }
 
 #[derive(Serialize)]
-struct Posted<'a> {
+pub(crate) struct Posted {
     schema: &'static str,
-    job_id: &'a str,
+    job_id: String,
     card: u32,
     comment: &'static str,
     attachment: &'static str,
@@ -522,24 +537,18 @@ fn post_lock(state: &State, id: &str, wait: Duration) -> Result<StateLock, Error
     })
 }
 
-fn post<'a>(
-    state: &State,
-    board: &impl Board,
-    doc: &'a Document,
-    card: Option<u32>,
-    bytes: &[u8],
-) -> Result<Posted<'a>, Error> {
+fn post(state: &State, board: &impl Board, doc: &Document, card: Option<u32>, bytes: &[u8]) -> Result<Posted, Error> {
     post_with_wait(state, board, doc, card, bytes, POST_LOCK_WAIT)
 }
 
-fn post_with_wait<'a>(
+fn post_with_wait(
     state: &State,
     board: &impl Board,
-    doc: &'a Document,
+    doc: &Document,
     card: Option<u32>,
     bytes: &[u8],
     wait: Duration,
-) -> Result<Posted<'a>, Error> {
+) -> Result<Posted, Error> {
     let path = state.path(format!("state/posts/{}.json", doc.job_id))?;
     let _lock = post_lock(state, &doc.job_id, wait)?;
     let hash = stdin_digest(bytes);
@@ -620,7 +629,7 @@ fn post_with_wait<'a>(
     }
     Ok(Posted {
         schema: "rounds.result-post/1",
-        job_id: &doc.job_id,
+        job_id: record.job_id,
         card: record.card,
         comment: outcomes[0],
         attachment: outcomes[1],
@@ -1064,6 +1073,47 @@ mod tests {
             (Done, Done) => checkpoint("attachment-done"),
             _ => {}
         }
+    }
+
+    #[test]
+    fn dispatch_posts_the_saved_result_and_retries_without_changing_it() {
+        let scratch = Scratch::new("dispatch-post");
+        let state = State::open(&scratch.0).unwrap();
+        let doc = Document::decode(RUN).unwrap();
+        let path = state.path(format!("runs/{}/result.json", doc.job_id)).unwrap();
+        state.write(&path, RUN).unwrap();
+        let dispatch = || dispatch_post_with_board(&state, &doc.job_id, None, || Ok(FakeBoard(scratch.0.clone())));
+
+        fs::write(scratch.0.join("fail-attachment"), "").unwrap();
+        let err = dispatch().err().unwrap();
+        assert_eq!(err.code, 4);
+        assert!(matches!(err.detail, Some(ErrorDetail::External { step, .. }) if step == "post-attachment"));
+
+        fs::remove_file(scratch.0.join("fail-attachment")).unwrap();
+        let retried = dispatch().unwrap();
+        assert_eq!(retried.comment, "already-present");
+        assert_eq!(retried.attachment, "posted");
+        assert_eq!(retried.attempts, 2);
+        FakeBoard(scratch.0.clone()).check(&doc);
+        assert_eq!(fs::read(path).unwrap(), RUN);
+    }
+
+    #[test]
+    fn dispatch_rejects_a_mismatched_result_before_loading_the_board() {
+        let scratch = Scratch::new("dispatch-wrong-id");
+        let state = State::open(&scratch.0).unwrap();
+        let id = "run-20261203T233000Z-00000002";
+        let path = state.path(format!("runs/{id}/result.json")).unwrap();
+        state.write(path, RUN).unwrap();
+
+        let err = dispatch_post_with_board(&state, id, None, || -> Result<FakeBoard, Error> {
+            panic!("board loaded for the wrong result")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.code, 3);
+        assert_eq!(err.reason, "result job ID disagrees with its directory");
+        assert!(!state.tmp().join("state/posts").exists());
     }
 
     #[test]
