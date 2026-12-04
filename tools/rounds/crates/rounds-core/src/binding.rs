@@ -98,6 +98,12 @@ pub fn check(input: Inputs<'_>) -> io::Result<Check> {
             "unsupported artifact schema",
         ));
     }
+    if input.package_paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact INF registers no package files",
+        ));
+    }
     let profile = input.artifact.profile["name"]
         .as_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "artifact has no profile name"))?;

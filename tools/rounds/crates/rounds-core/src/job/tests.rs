@@ -4299,6 +4299,46 @@ mod pt22 {
         }
     }
 
+    fn publish_timeout_with_swapped_binary(job_status: Status) -> Document {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let spec = queued(0);
+        let id = spec.job_id.clone();
+        let mut job = state
+            .scheduler()
+            .unwrap()
+            .create_admitted(spec.clone().result(super::spec(&id).admission))
+            .unwrap();
+        bind_fixture(&mut job, "c01").unwrap();
+        let mut binding = job.result_mut().binding_block().unwrap();
+        binding.binaries[0].sha256 = Some("b".repeat(64));
+        binding.binaries[0].r#match = false;
+        job.record_binding(&binding).unwrap();
+        let mut run = job.result_mut().run_block().unwrap();
+        run.tests[0].status = crate::result::TestStatus::Infra;
+        run.tests[0].exit_code = None;
+        job.result_mut()
+            .block
+            .insert("run".into(), serde_json::to_value(run).unwrap());
+        job.finish(job_status, "test timed out").unwrap();
+        let published = verified_run(&state, &id);
+        assert_eq!(published.run_block().unwrap().verdict_status(), Status::Infra);
+        published
+    }
+
+    #[test]
+    fn timed_out_test_with_swapped_binary_publishes_invalid() {
+        let result = publish_timeout_with_swapped_binary(Status::Pass);
+        assert_eq!(result.status, Status::Invalid);
+        assert_eq!(result.summary, "binary binding mismatch");
+    }
+
+    #[test]
+    fn quarantined_job_with_swapped_binary_stays_quarantined() {
+        let result = publish_timeout_with_swapped_binary(Status::Quarantined);
+        assert_eq!(result.status, Status::Quarantined);
+    }
+
     #[test]
     fn result_encoding_failure_releases_slot_for_reset() {
         check_result_encoding_failure(Status::Pass, "needs-reset");

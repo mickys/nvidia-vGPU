@@ -16,6 +16,7 @@ const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
 const EVENT_LOG_PAYLOAD: &[u8] = b"recorded event data";
 const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
+const UMD: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\display.dll";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -28,6 +29,8 @@ enum Case {
     Boot,
     InstallFailed,
     Binding,
+    InfBinding,
+    EmptyInf,
     BindingTimeout,
     Cancel,
     LateCancel,
@@ -227,7 +230,11 @@ impl<'a> Backend for &'a Fake<'a> {
         let directory = job.scratch().join("package");
         self.state.write(
             directory.join("osvgpu-wddm.inf"),
-            b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\n",
+            if self.case == Case::EmptyInf {
+                b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\n".as_slice()
+            } else {
+                b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\nAddReg=Drivers\n[Drivers]\nHKR,,UserModeDriverName,0,%13%\\display.dll\n".as_slice()
+            },
         )?;
         let test = format!("tests/{PROGRAM}");
         Ok(Package {
@@ -236,6 +243,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 "commit":null,"profile":{"name":"default"},"toolchain":DIGEST,"recipe":1,"source_date_epoch":0,
                 "versions":{"driver_ver":"1.0.0.0"},"build_log":null,"built_utc":utc_now(),"duration_ms":0,
                 "files":[{"path":"package/osvgpu.sys","sha256":DIGEST,"bytes":1,"role":"sys"},
+                         {"path":"package/display.dll","sha256":DIGEST,"bytes":1,"role":"umd"},
                          {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]
             }))?,
             directory,
@@ -389,7 +397,11 @@ impl<'a> Backend for &'a Fake<'a> {
         } else {
             let mut id = 1;
             if boot != 2 {
-                reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
+                reply(
+                    &mut wire,
+                    1,
+                    json!({"sys_path":SYS,"umd_paths": if self.case == Case::InfBinding { vec![] } else { vec![UMD] }}),
+                );
                 let sys_digest = if self.case == Case::Binding {
                     "b".repeat(64)
                 } else {
@@ -398,18 +410,24 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(
                     &mut wire,
                     2,
-                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST}]}),
+                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":UMD,"bytes":1,"sha256":DIGEST}]}),
                 );
                 id = 3;
             }
-            if !matches!(self.case, Case::Binding | Case::BindingTimeout) {
+            if !matches!(
+                self.case,
+                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
+            ) {
                 reply(&mut wire, id, json!({"problem_code":0}));
                 id += 1;
             }
             if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
-            } else if !matches!(self.case, Case::Binding | Case::BindingTimeout) {
+            } else if !matches!(
+                self.case,
+                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
+            ) {
                 let recording = include_str!("../../../../tests/fixtures/pt24/bgra-legacy.txt");
                 let (_, stdout) = recording.split_once("--stdout--\n").unwrap();
                 let (stdout, _) = stdout.split_once("--stderr--").unwrap();
@@ -581,6 +599,20 @@ fn check_run(
                 .iter()
                 .any(|event| event.kind == "timeout" && event.step == "binding")
         );
+    }
+    if case == Case::InfBinding {
+        let binding = result.binding_block().unwrap();
+        let umd = binding
+            .binaries
+            .iter()
+            .find(|row| row.role == result::BinaryRole::Umd)
+            .unwrap();
+        assert_eq!(umd.guest_path, None);
+        assert!(!umd.r#match);
+    }
+    if case == Case::EmptyInf {
+        assert!(result.binding.is_none());
+        assert_eq!(result.summary, "binding: artifact INF registers no package files");
     }
     for kind in events {
         assert!(result.infra_events.iter().any(|event| event.kind == *kind));
@@ -793,6 +825,26 @@ fn invalid_binding() {
         .filter(|op| !matches!(*op, "exec" | "device"))
         .collect();
     check(Case::Binding, Status::Invalid, TestStatus::NotRun, &[], &calls);
+}
+
+#[test]
+fn binding_requires_the_umd_registered_in_the_artifact_inf() {
+    let calls: Vec<_> = NORMAL
+        .iter()
+        .copied()
+        .filter(|op| !matches!(*op, "exec" | "device"))
+        .collect();
+    check(Case::InfBinding, Status::Invalid, TestStatus::NotRun, &[], &calls);
+}
+
+#[test]
+fn binding_refuses_an_artifact_inf_with_no_registered_files() {
+    let calls: Vec<_> = NORMAL
+        .iter()
+        .copied()
+        .filter(|op| !matches!(*op, "exec" | "device"))
+        .collect();
+    check(Case::EmptyInf, Status::Infra, TestStatus::NotRun, &[], &calls);
 }
 
 #[test]
