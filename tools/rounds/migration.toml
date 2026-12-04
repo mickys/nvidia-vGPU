@@ -598,7 +598,8 @@ callers = []
 dest_kind = "collector"
 dest_detail = "bc_decode"
 owner_card = "PT-35"
-status = "open"
+status = "verified"
+evidence = "tools/rounds/tests/fixtures/collectors/bc_decode/cases.jsonl"
 
 [[script]]
 path = "windrivers2/tools/browser_capture_artifacts.py"
@@ -686,7 +687,8 @@ callers = ["doc:windrivers2/tests/browser/module-identity.md", "doc:windrivers2/
 dest_kind = "collector"
 dest_detail = "browser_module_identity"
 owner_card = "PT-35"
-status = "open"
+status = "verified"
+evidence = "tools/rounds/tests/fixtures/collectors/browser_module_identity/cases.jsonl"
 
 [[script]]
 path = "windrivers2/tools/check_compiler_bridge.py"
@@ -796,7 +798,8 @@ callers = ["script:windrivers2/tests/test_allocation_etw_ingest.py"]
 dest_kind = "collector"
 dest_detail = "present_operands"
 owner_card = "PT-35"
-status = "open"
+status = "verified"
+evidence = "tools/rounds/tests/fixtures/collectors/present_operands/cases.jsonl"
 
 [[script]]
 path = "windrivers2/tools/check_shader_frontend.py"
@@ -1106,7 +1109,8 @@ callers = ["doc:windrivers2/tests/browser/README.md", "doc:windrivers2/tests/bro
 dest_kind = "collector"
 dest_detail = "browser_etw"
 owner_card = "PT-35"
-status = "open"
+status = "verified"
+evidence = "tools/rounds/tests/fixtures/collectors/browser_etw/cases.jsonl"
 
 [[script]]
 path = "windrivers2/tools/logon_ddi_trace.py"
@@ -1161,7 +1165,8 @@ callers = ["script:windrivers2/tests/test_wddm_debug_snapshot.py"]
 dest_kind = "collector"
 dest_detail = "wddm_debug_snapshot"
 owner_card = "PT-35"
-status = "open"
+status = "verified"
+evidence = "tools/rounds/tests/fixtures/collectors/wddm_debug_snapshot/recording.txt"
 
 [[script]]
 path = "windrivers2/tools/reason14_launch.ps1"
