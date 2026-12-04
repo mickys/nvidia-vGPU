@@ -687,7 +687,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                     format!("evidence/gate/{}/log.txt", suite.name),
                     &report.log,
                 )?;
-                block[suite.name.replace('-', "_")] = report.verdicts(&suite.name);
+                block[suite.name.replace('-', "_")] = report.verdicts();
                 return Ok(Some((
                     json!({
                         "name":suite.name,"needs":suite.needs,"status":report.status,"skip_reason":null,
@@ -908,14 +908,14 @@ fn run_change_trial(
             },
             exe,
         )
-        .map_err(infra)?;
+        .map_err(infra);
     let mut log = read_log(&trial.suite_dir.join("stdout"))?;
     log.extend(read_log(&trial.suite_dir.join("stderr"))?);
     gate_log(state, job, run, format!("evidence/gate/{suite}/{name}.log"), &log)?;
     // Remove the private checkout and build outputs before admitting the next trial.
     state.remove(trial.suite_dir.join("src")).map_err(infra)?;
     state.remove(trial.suite_dir.join("build")).map_err(infra)?;
-    Ok(outcome)
+    outcome
 }
 
 fn gate_log(state: &State, job: &mut Job<'_>, run: &str, path: String, log: &[u8]) -> Result<Value, Error> {

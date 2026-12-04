@@ -321,9 +321,6 @@ fn run_trial(work: &Work, trial: &change::Trial, stdout: &File, stderr: &File) -
     if !trial.apply(work, git, stdout, stderr)? {
         return Ok(change::PATCH_REJECTED);
     }
-    if matches!(trial, change::Trial::Mutant { .. }) {
-        File::create(work.suite_dir.join(change::PATCH_APPLIED))?;
-    }
     run_checked_out(work, &work.suite_dir.join("src"), stdout, stderr, &RealProcess).map(|pass| u8::from(!pass))
 }
 

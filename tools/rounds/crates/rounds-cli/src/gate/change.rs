@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
@@ -154,7 +155,6 @@ impl Trial {
 }
 
 pub(super) const PATCH_REJECTED: u8 = 2;
-pub(super) const PATCH_APPLIED: &str = "patch-applied";
 
 fn pathspec(path: &str) -> String {
     if path.contains(['*', '?', '[']) {
@@ -252,11 +252,11 @@ fn base_row(case: &str, result: Verdict) -> (Value, bool) {
     )
 }
 
-fn mutant_row(mutant: &Mutant, result: Option<Verdict>, infra: bool) -> (Value, bool) {
+fn mutant_row(mutant: &Mutant, result: Option<Verdict>) -> (Value, bool) {
     let caught = result == Some(Verdict::Fail);
     (
         json!({"name": mutant.name, "test": mutant.test, "applied": result.is_some(), "caught": caught,
-            "test_status": result.map(Verdict::status), "detail": if infra { Some("infra") } else { result.and_then(Verdict::detail) }}),
+            "test_status": result.map(Verdict::status), "detail": result.and_then(Verdict::detail)}),
         caught,
     )
 }
@@ -269,8 +269,8 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub fn verdicts(&self, suite: &str) -> Value {
-        if suite == "fails-on-base" && self.status == "infra" {
+    pub fn verdicts(&self) -> Value {
+        if self.status == "infra" {
             Value::Null
         } else {
             json!(self.rows)
@@ -281,9 +281,7 @@ impl Report {
         let (row, accepted) = row;
         self.log.extend_from_slice(format!("{trial}: {row}\n").as_bytes());
         if !accepted {
-            if self.status != "infra" {
-                self.status = "fail";
-            }
+            self.status = "fail";
             if !self.failed_cases.iter().any(|id| id == case) {
                 self.failed_cases.push(case.into());
             }
@@ -313,7 +311,7 @@ pub(super) fn evaluate(
             candidate: work.tree.clone(),
             paths: declaration.test_paths.clone(),
         });
-        let Some(result) = trial_result(&trial, &mut run, &mut report)? else {
+        let ControlFlow::Continue(result) = report.trial_result(&trial, &mut run)? else {
             return Ok(report);
         };
         for case in &declaration.new_tests {
@@ -334,18 +332,14 @@ pub(super) fn evaluate(
             let path = format!("changes/{}/{}", declaration.card, mutant.patch);
             let mut trial = prepare(work, c_tests, &name).map_err(infra)?;
             trial.trial = Some(Trial::Mutant { path });
-            let outcome = trial_result(&trial, &mut run, &mut report)?;
-            let result = match &outcome {
-                Some(outcome) => outcome.verdict(&mutant.test),
-                None if trial.suite_dir.join(PATCH_APPLIED).try_exists().map_err(infra)? => {
-                    Some(Verdict::NoResult("infra"))
-                }
-                None => None,
+            let ControlFlow::Continue(result) = report.trial_result(&trial, &mut run)? else {
+                return Ok(report);
             };
+            let result = result.verdict(&mutant.test);
             if let Some(Verdict::Pass) = result {
                 eprintln!("uncaught mutant {}", mutant.name);
             }
-            report.record(&mutant.test, &name, mutant_row(mutant, result, outcome.is_none()));
+            report.record(&mutant.test, &name, mutant_row(mutant, result));
         }
     }
     Ok(report)
@@ -377,28 +371,41 @@ impl TrialResult {
     }
 }
 
-fn trial_result(
-    trial: &suite::Work,
-    run: &mut impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
-    report: &mut Report,
-) -> Result<Option<TrialResult>, Error> {
-    let name = trial.suite_dir.file_name().unwrap().to_str().unwrap();
-    match run(trial, name)? {
-        StepOutcome::Exited(exit) if matches!(exit.code(), Some(0 | 1)) => Ok(Some(TrialResult::Make(
-            exit.success(),
-            read_log(&trial.suite_dir.join("stdout"))?,
-        ))),
-        StepOutcome::Exited(exit) if exit.code() == Some(i32::from(PATCH_REJECTED)) => {
-            Ok(Some(TrialResult::PatchRejected))
-        }
-        StepOutcome::Timeout => Ok(Some(TrialResult::Timeout)),
-        outcome => {
-            report.status = "infra";
-            report
-                .log
-                .extend_from_slice(format!("{name}: {outcome:?}\n").as_bytes());
-            Ok(None)
-        }
+#[derive(Debug)]
+enum TrialStop {
+    Step(StepOutcome),
+    Worker(String),
+}
+
+impl Report {
+    fn trial_result(
+        &mut self,
+        trial: &suite::Work,
+        run: &mut impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
+    ) -> Result<ControlFlow<TrialStop, TrialResult>, Error> {
+        let name = trial.suite_dir.file_name().unwrap().to_str().unwrap();
+        let stop = match run(trial, name) {
+            Ok(StepOutcome::Exited(exit)) if matches!(exit.code(), Some(0 | 1)) => {
+                return Ok(ControlFlow::Continue(TrialResult::Make(
+                    exit.success(),
+                    read_log(&trial.suite_dir.join("stdout"))?,
+                )));
+            }
+            Ok(StepOutcome::Exited(exit)) if exit.code() == Some(i32::from(PATCH_REJECTED)) => {
+                return Ok(ControlFlow::Continue(TrialResult::PatchRejected));
+            }
+            Ok(StepOutcome::Timeout) => return Ok(ControlFlow::Continue(TrialResult::Timeout)),
+            Ok(outcome) => TrialStop::Step(outcome),
+            Err(error) => TrialStop::Worker(error.reason),
+        };
+        self.status = "infra";
+        let reason = match &stop {
+            TrialStop::Step(StepOutcome::Exited(exit)) => format!("worker infrastructure failure: {exit}"),
+            TrialStop::Step(outcome) => format!("{outcome:?}"),
+            TrialStop::Worker(reason) => reason.clone(),
+        };
+        self.log.extend_from_slice(format!("{name}: {reason}\n").as_bytes());
+        Ok(ControlFlow::Break(stop))
     }
 }
 
@@ -480,15 +487,15 @@ patch = "mutants/drop-check.patch"
         })
         .unwrap();
         assert_eq!(report.status, "infra");
-        assert_eq!(report.verdicts("fails-on-base"), Value::Null);
+        assert_eq!(report.verdicts(), Value::Null);
         assert!(report.rows.is_empty());
     }
 
     #[test]
-    fn records_mixed_mutant_results_including_infra_and_build_failure() {
+    fn records_mixed_mutant_results_including_build_failure() {
         let (_fixture, mut work, base, mut declaration) = Fixture::new("mixed", "new", "old");
         work.suite = suite::Suite::builtin("mutants");
-        declaration.mutants = ["infra", "unstarted", "build", "caught", "survives", "rejected"]
+        declaration.mutants = ["build", "caught", "survives", "rejected"]
             .map(|name| Mutant {
                 name: name.into(),
                 patch: "fixture.patch".into(),
@@ -497,11 +504,6 @@ patch = "mutants/drop-check.patch"
             .into();
         let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
             let code = match name {
-                "mutant-infra" => {
-                    File::create(trial.suite_dir.join(PATCH_APPLIED)).unwrap();
-                    4
-                }
-                "mutant-unstarted" => return Ok(StepOutcome::Cancelled),
                 "mutant-build" => 1,
                 "mutant-caught" => {
                     fs::write(
@@ -525,12 +527,10 @@ patch = "mutants/drop-check.patch"
             Ok(StepOutcome::Exited(ExitStatus::from_raw(code << 8)))
         })
         .unwrap();
-        assert_eq!(report.status, "infra");
+        assert_eq!(report.status, "fail");
         assert_eq!(
-            report.verdicts("mutants"),
+            report.verdicts(),
             json!([
-                {"name":"infra","test":CASE,"applied":true,"caught":false,"test_status":"no-result","detail":"infra"},
-                {"name":"unstarted","test":CASE,"applied":false,"caught":false,"test_status":null,"detail":"infra"},
                 {"name":"build","test":CASE,"applied":true,"caught":false,"test_status":"fail-build","detail":null},
                 {"name":"caught","test":CASE,"applied":true,"caught":true,"test_status":"fail","detail":null},
                 {"name":"survives","test":CASE,"applied":true,"caught":false,"test_status":"pass","detail":null},
@@ -540,7 +540,55 @@ patch = "mutants/drop-check.patch"
     }
 
     #[test]
-    fn gate_json_publishes_all_mutants_after_an_infra_trial() {
+    fn stops_mutants_after_disk_limit() {
+        assert_terminal_mutant_stop(
+            Ok(StepOutcome::DiskLimit {
+                bytes: 42,
+                free_bytes: 0,
+            }),
+            "DiskLimit { bytes: 42, free_bytes: 0 }",
+        );
+    }
+
+    #[test]
+    fn stops_mutants_after_worker_error() {
+        assert_terminal_mutant_stop(Err(infra("could not run worker")), "could not run worker");
+    }
+
+    fn assert_terminal_mutant_stop(outcome: Result<StepOutcome, Error>, reason: &str) {
+        let (_fixture, mut work, base, mut declaration) = Fixture::new("terminal", "new", "old");
+        work.suite = suite::Suite::builtin("mutants");
+        declaration.mutants = ["rejected", "interrupted", "later"]
+            .map(|name| Mutant {
+                name: name.into(),
+                patch: "fixture.patch".into(),
+                test: CASE.into(),
+            })
+            .into();
+        let mut outcome = Some(outcome);
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
+            match name {
+                "mutant-rejected" => Ok(StepOutcome::Exited(ExitStatus::from_raw(
+                    i32::from(PATCH_REJECTED) << 8,
+                ))),
+                "mutant-interrupted" => {
+                    // Simulate interruption while the worker is loading the patch, before make.
+                    fs::write(trial.suite_dir.join("stderr"), b"loading patch\n").unwrap();
+                    outcome.take().unwrap()
+                }
+                _ => panic!("a new trial was started after {reason}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(report.status, "infra");
+        assert_eq!(report.verdicts(), Value::Null);
+        let log = String::from_utf8(report.log).unwrap();
+        assert!(log.contains("mutant-rejected: "));
+        assert!(log.contains(&format!("mutant-interrupted: {reason}")));
+    }
+
+    #[test]
+    fn gate_json_publishes_null_and_stops_after_an_infra_trial() {
         use std::os::unix::fs::PermissionsExt;
 
         let (fixture, work, _, _) = Fixture::new("mixed-gate", "new", "old");
@@ -600,7 +648,12 @@ case $2 in
         printf '%s\n' '{"driver":{"digest":null,"status":"verified","failures":[]},"rust":{"digest":null,"status":"not-needed","failures":[]},"rust_digest":null,"diagnostics":[]}' > "${2%.json}.result"
         ;;
     */mutant-drop-check/request.json)
-        : > "${2%/*}/patch-applied"
+        if [[ -f ${BASH_SOURCE[0]%/*}/cancel-during-patch-load ]]; then
+            printf 'loading patch\n' > "${2%/*}/stderr"
+            : > "$HOME/../../cancel"
+            exec /usr/bin/sleep 20
+        fi
+        printf 'worker isolation failed\n' > "${2%/*}/stderr"
         exit 4
         ;;
     */mutant-later/request.json)
@@ -614,7 +667,10 @@ esac
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
         super::super::tests::EXE_OVERRIDE.replace(Some(exe));
         let state = super::super::State::open(&work.workspace).unwrap();
-        for suite in ["mutants", "fails-on-base"] {
+        for (suite, cancel) in [("mutants", false), ("fails-on-base", false), ("mutants", true)] {
+            if cancel {
+                fs::write(installed.join("cancel-during-patch-load"), b"").unwrap();
+            }
             let (output, exit) = super::super::execute(
                 &state,
                 &super::super::tests::sample_document().caller,
@@ -626,6 +682,8 @@ esac
                     "455".into(),
                     "--suite".into(),
                     suite.into(),
+                    "--suite".into(),
+                    "default-unchanged".into(),
                     "--no-cache".into(),
                 ],
                 true,
@@ -635,19 +693,38 @@ esac
             let result = rounds_core::result::Document::decode(output.as_bytes()).unwrap();
             let gate = &result.block["gate"];
             assert_eq!(gate["suites"][0]["status"], "infra");
+            assert_eq!(gate["suites"][1]["status"], "not-run");
             if suite == "mutants" {
-                assert_eq!(gate["mutants"].as_array().unwrap().len(), 2);
-                assert_eq!(gate["mutants"][0]["detail"], "infra");
-                assert_eq!(gate["mutants"][1]["name"], "later");
-                assert_eq!(gate["mutants"][1]["caught"], true);
-                for name in ["mutant-drop-check", "mutant-later"] {
-                    assert!(
-                        result
-                            .evidence
-                            .iter()
-                            .any(|entry| entry.path == format!("evidence/gate/mutants/{name}.log"))
-                    );
-                }
+                assert_eq!(gate["mutants"], Value::Null);
+                assert!(!output.contains(r#""detail":"infra""#));
+                let log_path = |path| {
+                    let log = result.evidence.iter().find(|entry| entry.path == path).unwrap();
+                    state.path(format!("runs/{}/{}", result.job_id, log.path)).unwrap()
+                };
+                assert_eq!(
+                    fs::read_to_string(log_path("evidence/gate/mutants/mutant-drop-check.log")).unwrap(),
+                    if cancel {
+                        "loading patch\n"
+                    } else {
+                        "worker isolation failed\n"
+                    }
+                );
+                let suite_log = fs::read_to_string(log_path("evidence/gate/mutants/log.txt")).unwrap();
+                let reason = if cancel {
+                    "Cancelled"
+                } else {
+                    "worker infrastructure failure"
+                };
+                assert!(
+                    suite_log.contains(&format!("mutant-drop-check: {reason}")),
+                    "{suite_log}"
+                );
+                assert!(
+                    !result
+                        .evidence
+                        .iter()
+                        .any(|entry| entry.path.ends_with("/mutant-later.log"))
+                );
             } else {
                 assert_eq!(gate["fails_on_base"], Value::Null);
             }
@@ -715,7 +792,7 @@ exit 1
                 .iter()
                 .any(|event| event.kind == "timeout")
         );
-        job.result_mut().block.get_mut("gate").unwrap()["fails_on_base"] = report.verdicts("fails-on-base");
+        job.result_mut().block.get_mut("gate").unwrap()["fails_on_base"] = report.verdicts();
         job.finish(Status::Fail, "trial timed out").unwrap();
     }
 
