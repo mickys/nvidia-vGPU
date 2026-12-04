@@ -70,6 +70,4 @@ A clean run ends with `SUITE run_umd_sweep total=40 passed=40 failed=0`. Exit st
 | 2 | the sweep could not run: wrong usage, a missing input, a compiler, test or fixture build that failed, or a runner error |
 
 Calling `make umd-sweep` directly gives make's status, which is 2 for both kinds
-of failure. C replay logs are in `<work>/build/umd-sweep/run/logs/` and
-legacy Python logs are in `<work>/build/umd-sweep/run-python/logs/`. The
-toolchain directories are shared and must be kept.
+of failure. Replay logs are in `<work>/build/umd-sweep/run/logs/`.

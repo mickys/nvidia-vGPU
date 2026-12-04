@@ -20,6 +20,9 @@
     X(test_umd_tessellation) \
     X(test_umd_spirv)
 
+#define UMD_CAPTURE(X) \
+    X(test_capture_program_compile)
+
 #define UMD_MODES(X) \
     X(shared_format_parity, "--shared-format-parity", plain) \
     X(texture1d, "--texture1d", plain) \

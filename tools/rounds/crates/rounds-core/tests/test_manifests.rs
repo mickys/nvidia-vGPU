@@ -425,23 +425,31 @@ mod live_inventory {
     fn recipe_runs(goal: &str, rule: &Rule<'_>, program: &str, build: &str, sweep: &str) -> bool {
         let file = format!("{build}/{program}");
         let build_operand = format!("$(BUILD)/{program}");
-        let stem = program.strip_suffix(".exe").unwrap();
+        if goal == "umd-sweep" {
+            return rule.prerequisites.contains(&file.as_str())
+                && rule
+                    .recipe
+                    .iter()
+                    .any(|line| line.starts_with("\"$(BUILD)/c_run_umd_sweep\" "))
+                && rule
+                    .recipe
+                    .iter()
+                    .any(|line| line.trim_end().ends_with(" $(WINDOWS_TEST_RUNNER)"))
+                && program.strip_suffix(".exe").is_some_and(|stem| {
+                    sweep.lines().any(|line| {
+                        line.trim_start()
+                            .strip_prefix("X(")
+                            .and_then(|entry| entry.split_once(')'))
+                            .is_some_and(|(entry, _)| entry == stem)
+                    })
+                });
+        }
         rule.recipe.iter().any(|command| {
             command.contains("$(WINDOWS_TEST_RUNNER)")
                 && (command.contains(&build_operand)
                     || (rule.prerequisites.first() == Some(&file.as_str())
                         && (command.contains("$<") || command.contains("$(<F)"))))
-        }) || (goal == "umd-sweep"
-            && rule.prerequisites.contains(&file.as_str())
-            && rule
-                .recipe
-                .iter()
-                .any(|line| line.starts_with("python3 tests/run_umd_sweep.py "))
-            && rule
-                .recipe
-                .iter()
-                .any(|line| line.contains("--runner \"$(WINDOWS_TEST_RUNNER)\""))
-            && sweep.contains(&format!("\"{stem}\"")))
+        })
     }
 
     fn make_output(command: &mut Command, scratch: &Path) -> std::io::Result<Output> {
@@ -534,7 +542,7 @@ mod live_inventory {
             sources.iter().map(String::as_str).collect(),
         );
 
-        let sweep = fs::read_to_string(root.join("tests/run_umd_sweep.py")).unwrap();
+        let sweep = fs::read_to_string(root.join("tests/host/test_umd_sweep_cases.h")).unwrap();
         for (program, disposition, reason) in inventory_rows() {
             if disposition == "offline" {
                 let (goal, _) = reason
