@@ -8,7 +8,7 @@
 #       UMD_SWEEP_D3DCOMPILER=<Microsoft's d3dcompiler_47.dll, from the SDK>
 #
 # The shader fixtures are built from tests/shaders/ during the run.
-# The Python sweep runs alongside the bounded C sweep until PT-43. Missing
+# The bounded C sweep writes run/result. Missing
 # inputs leave the verdict absent. tools/umd_sweep.sh reads run/result to
 # distinguish a failed replay from a sweep that could not run.
 UMD_SWEEP_DIR ?= $(BUILD)/umd-sweep
@@ -53,14 +53,6 @@ umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd
 	  mkdir -p "$(UMD_SWEEP_DIR)/run" && \
 	  printf 'failed\n' > "$(UMD_SWEEP_DIR)/run/result.tmp" && \
 	  mv -f "$(UMD_SWEEP_DIR)/run/result.tmp" "$(UMD_SWEEP_DIR)/run/result"; exit 1; }
-	python3 tests/run_umd_sweep.py --build "$(BUILD)" \
-	  --msaa4x-umd "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll" --work "$(UMD_SWEEP_DIR)/run-python" \
-	  --compiler "$(UMD_SWEEP_COMPILER)" --tess-compiler "$(UMD_SWEEP_TESS_COMPILER)" \
-	  --d3dcompiler "$(UMD_SWEEP_D3DCOMPILER)" --runner "$(WINDOWS_TEST_RUNNER)" || { \
-	    if test -f "$(UMD_SWEEP_DIR)/run-python/result"; then \
-	      mkdir -p "$(UMD_SWEEP_DIR)/run" && \
-	      cp "$(UMD_SWEEP_DIR)/run-python/result" "$(UMD_SWEEP_DIR)/run/result"; \
-	    fi; exit 1; }
 	mkdir -p "$(UMD_SWEEP_DIR)/run"
 	"$(BUILD)/c_run_umd_sweep" "$(BUILD)" "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll" \
 	  "$(UMD_SWEEP_DIR)/run" "$(UMD_SWEEP_COMPILER)" "$(UMD_SWEEP_TESS_COMPILER)" \

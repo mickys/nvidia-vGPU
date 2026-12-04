@@ -1094,8 +1094,9 @@ callers = []
 dest_kind = "obsolete"
 dest_detail = "no caller; filter of a registry sweep whose generator is not in the tree; its output windrivers2/tests/vulkan_unsupported_commands.inc is maintained as source"
 owner_card = "PT-39"
-status = "open"
+status = "verified"
 reason = "no caller; filter of a registry sweep whose generator is not in the tree; its output windrivers2/tests/vulkan_unsupported_commands.inc is maintained as source"
+evidence = "PT-39/PT-39-2.review.md (obsolete row disposition, §12.2)"
 
 [[script]]
 path = "windrivers2/tools/ingest-browser-etw.py"

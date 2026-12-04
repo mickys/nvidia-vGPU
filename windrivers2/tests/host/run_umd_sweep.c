@@ -252,7 +252,7 @@ static void prepare(void)
 #define STAGE(binary) copy(join(build, #binary ".exe"), join(stage, #binary ".exe"), fd);
     UMD_PLAIN(STAGE)
     UMD_SPECIAL(STAGE)
-    STAGE(test_capture_program_compile)
+    UMD_CAPTURE(STAGE)
 #undef STAGE
 
     build_fixtures(fd);
@@ -377,7 +377,7 @@ UMD_MODES(DRAW_FUNCTION)
 static const ctest_case replays[] = {
     UMD_PLAIN(CASE)
     UMD_SPECIAL(CASE)
-    CASE(test_capture_program_compile)
+    UMD_CAPTURE(CASE)
     UMD_MODES(DRAW_CASE)
 };
 #undef CASE
