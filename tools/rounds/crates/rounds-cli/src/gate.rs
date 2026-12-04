@@ -643,7 +643,9 @@ pub(super) fn run_until(
                 },
                 |delay| {
                     #[cfg(test)]
-                    if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                    if tests::EXECUTE_FIXTURE
+                        .with_borrow(|fixture| fixture.as_ref().is_some_and(|fixture| !fixture.wait_for_deadline))
+                    {
                         return;
                     }
                     std::thread::sleep(delay);
@@ -1171,6 +1173,7 @@ mod tests {
     pub(super) struct ExecuteFixture {
         pub(super) exe: PathBuf,
         pub(super) decisions: std::vec::IntoIter<Decision>,
+        pub(super) wait_for_deadline: bool,
     }
 
     thread_local! {
@@ -1211,7 +1214,7 @@ mod tests {
 name = "manifests"
 needs = ["host"]
 builtin = "manifests"
-timeout_s = 90
+timeout_s = 1
 results = "exit"
 [[suite]]
 name = "script-ban"
@@ -1257,17 +1260,22 @@ results = "exit"
         ]);
 
         let state = State::open(&root).unwrap();
-        for refusal in [
-            Decision::DiskLimit {
-                bytes: 42,
-                free_bytes: 17,
-            },
-            Decision::Cancelled,
+        for (refusal, expected_event) in [
+            (
+                Some(Decision::DiskLimit {
+                    bytes: 42,
+                    free_bytes: 17,
+                }),
+                Some(("disk-limit", json!({"bytes":42,"free_bytes":17}))),
+            ),
+            (Some(Decision::Cancelled), None),
+            (None, Some(("timeout", json!("step admission deadline exceeded")))),
         ] {
-            let disk = matches!(refusal, Decision::DiskLimit { .. });
+            let wait_for_deadline = refusal.is_none();
             EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
                 exe: exe.clone(),
-                decisions: vec![Decision::Wait("memory"), refusal].into_iter(),
+                decisions: vec![Decision::Wait("memory"), refusal.unwrap_or(Decision::Wait("memory"))].into_iter(),
+                wait_for_deadline,
             }));
             let result = execute(
                 &state,
@@ -1289,15 +1297,15 @@ results = "exit"
                 assert!(doc.timings.steps.iter().all(|step| step.name != name));
             }
             let events = &doc.infra_events;
-            assert_eq!(events.len(), if disk { 2 } else { 1 });
+            assert_eq!(events.len(), 1 + usize::from(expected_event.is_some()));
             assert!(events.iter().all(|event| event.step == "manifests"));
             let wait = events.last().unwrap();
             assert_eq!(wait.kind, "admission-wait");
-            assert_eq!(wait.detail["count"], 1);
+            assert_eq!(wait.detail["count"], if wait_for_deadline { 2 } else { 1 });
             assert_eq!(wait.detail["last_reason"], "memory");
-            if disk {
-                assert_eq!(events[0].kind, "disk-limit");
-                assert_eq!(events[0].detail, json!({"bytes":42,"free_bytes":17}));
+            if let Some((kind, detail)) = expected_event {
+                assert_eq!(events[0].kind, kind);
+                assert_eq!(events[0].detail, detail);
             }
         }
     }
