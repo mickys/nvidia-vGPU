@@ -1,0 +1,54 @@
+[
+  6,
+  1,
+  [
+    {
+      "bytes": 32768,
+      "flags": 0,
+      "newest_fence": 0,
+      "oldest_fence": 0,
+      "operation": 1,
+      "queued": 0,
+      "reserved": 0,
+      "serial": 3,
+      "time_100ns": 30000000,
+      "va": 4361093120
+    },
+    {
+      "bytes": 32768,
+      "flags": 0,
+      "newest_fence": 0,
+      "oldest_fence": 0,
+      "operation": 1,
+      "queued": 0,
+      "reserved": 0,
+      "serial": 4,
+      "time_100ns": 40000000,
+      "va": 8589934592
+    },
+    {
+      "bytes": 32768,
+      "flags": 0,
+      "newest_fence": 7801,
+      "oldest_fence": 7799,
+      "operation": 2,
+      "queued": 3,
+      "reserved": 0,
+      "serial": 5,
+      "time_100ns": 50000000,
+      "va": 4361093120
+    },
+    {
+      "bytes": 32768,
+      "flags": 0,
+      "newest_fence": 0,
+      "oldest_fence": 0,
+      "operation": 1,
+      "queued": 0,
+      "reserved": 0,
+      "serial": 6,
+      "time_100ns": 60000000,
+      "va": 4361093120
+    }
+  ]
+]

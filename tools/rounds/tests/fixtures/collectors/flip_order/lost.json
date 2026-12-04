@@ -1,0 +1,13 @@
+[
+  1,
+  {
+    "flip_packet_retired_before_completion": 0,
+    "flip_packets": 3,
+    "flip_presents": 0,
+    "flips_unprogrammed_at_capture_end": 3,
+    "pairing_unsound": 1,
+    "programmed_events": 0,
+    "programming_events_left_over": 0
+  },
+  []
+]

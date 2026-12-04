@@ -1,0 +1,3 @@
+qpc=5094359341 qpc_hz=100000000 pid=7 tid=8 frame=0 phase=run edge=begin hr=0x0
+qpc=5094359347 qpc_hz=100000000 pid=7 tid=8 frame=1 phase=present edge=begin hr=0x0
+qpc=5094359354 qpc_hz=100000000 pid=7 tid=8 frame=1 phase=present edge=end hr=0x0

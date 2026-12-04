@@ -1,0 +1,4 @@
+6 records written, 4 kept, 1 free requests made with packets queued
+     3.0000000s mapped va 0x103f10000..0x103f18000 serial 3 flags 0 queued 0
+     5.0000000s free   va 0x103f10000..0x103f18000 serial 5 flags 0 queued 3 (fences 7799..7801)
+     6.0000000s mapped va 0x103f10000..0x103f18000 serial 6 flags 0 queued 0
