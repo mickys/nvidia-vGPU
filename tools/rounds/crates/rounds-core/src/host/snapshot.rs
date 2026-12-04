@@ -1,8 +1,10 @@
 use super::{Commands, LEFTOVERS, lifecycle, live, output};
 use lifecycle::{Journal, base_dir, child_id, fixed_dir, refuse, remove, slot_dir};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,13 +71,13 @@ pub fn apply(
     if output(commands, &["virsh", "domstate", &domain])?.trim() != "shut off" {
         return Err(refuse("snapshot requires a shut-off child"));
     }
-    super::stop::stop_tpm(commands, &domain)?;
 
     match action {
         Action::Create if !exists => {
             if journal.state[&child]["resetting"] == true {
                 return Err(refuse("child reset is incomplete"));
             }
+            super::stop::stop_tpm(commands, &domain)?;
             if !parent.try_exists()? {
                 fs::create_dir(&parent)?;
                 File::open(parent.parent().unwrap())?.sync_all()?;
@@ -90,21 +92,59 @@ pub fn apply(
             journal.append("snapshot", &id, "intent", json!({"base":base, "path":path}))?;
             fs::create_dir(&path)?;
             copy(commands, &dir, &path)?;
+            let bytes = serde_json::to_vec(&inventory(&path)?)?;
+            let mut manifest = File::create(path.join("manifest.json"))?;
+            manifest.write_all(&bytes)?;
+            manifest.sync_all()?;
+            File::open(&path)?.sync_all()?;
             File::open(&parent)?.sync_all()?;
-            journal.append("snapshot", &id, "created", json!({}))?;
+            journal.append(
+                "snapshot",
+                &id,
+                "created",
+                json!({"manifest_sha256":crate::sha256(bytes.as_slice())?}),
+            )?;
         }
         Action::Restore => {
             fixed_dir(root, &path)?;
+            let manifest = read_manifest(&path, &record)?;
+            verify(&path, &manifest)?;
+            let stage = stage_path(&dir);
+            remove(&stage)?;
+            fs::create_dir(&stage)?;
+            let prepared = prepare_restore(commands, &dir, &path, &stage, &manifest)
+                .and_then(|()| super::stop::stop_tpm(commands, &domain));
+            if let Err(error) = prepared {
+                remove(&stage)?;
+                return Err(error);
+            }
             journal.append(
                 "child",
                 &child,
                 "created",
                 json!({"resetting":true,"restoring_snapshot":true}),
             )?;
-            for name in LEFTOVERS {
-                remove(&dir.join(name))?;
+            let exchange = commands.run_with_timeout(
+                &[
+                    "mv",
+                    "--exchange",
+                    "--no-copy",
+                    "-T",
+                    "--",
+                    stage.to_str().ok_or_else(|| refuse("invalid restore staging path"))?,
+                    dir.to_str().ok_or_else(|| refuse("invalid slot path"))?,
+                ],
+                Duration::from_secs(30),
+            )?;
+            if super::command_exit(&exchange, &["mv"])? != 0 {
+                let detail = exchange.stderr.as_deref().unwrap_or_default();
+                return Err(io::Error::other(format!(
+                    "snapshot directory exchange failed: {}",
+                    detail.trim()
+                )));
             }
-            copy(commands, &path, &dir)?;
+            File::open(dir.parent().unwrap())?.sync_all()?;
+            discard_stage(&dir)?;
             journal.append(
                 "child",
                 &child,
@@ -115,6 +155,107 @@ pub fn apply(
         Action::Create | Action::Remove => {}
     }
     Ok(true)
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Member {
+    bytes: u64,
+    sha256: String,
+}
+
+type Manifest = BTreeMap<String, Member>;
+
+fn inventory(dir: &Path) -> io::Result<Manifest> {
+    fn visit(root: &Path, path: &Path, files: &mut Manifest) -> io::Result<()> {
+        let metadata = path.symlink_metadata()?;
+        if metadata.is_dir() {
+            for entry in path.read_dir()? {
+                visit(root, &entry?.path(), files)?;
+            }
+        } else if metadata.is_file() {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .ok_or_else(|| refuse("invalid snapshot member name"))?;
+            files.insert(
+                name.to_owned(),
+                Member {
+                    bytes: metadata.len(),
+                    sha256: crate::sha256_file(path)?,
+                },
+            );
+        } else {
+            return Err(refuse("unexpected snapshot file type"));
+        }
+        Ok(())
+    }
+
+    let mut files = Manifest::new();
+    for name in LEFTOVERS {
+        let path = dir.join(name);
+        let kind = path.symlink_metadata()?.file_type();
+        if !(if name == "tpm-state" {
+            kind.is_dir()
+        } else {
+            kind.is_file()
+        }) {
+            return Err(refuse(format!("unexpected snapshot member type: {name}")));
+        }
+        visit(dir, &path, &mut files)?;
+    }
+    Ok(files)
+}
+
+fn read_manifest(path: &Path, record: &Value) -> io::Result<Manifest> {
+    let path = path.join("manifest.json");
+    if !path.symlink_metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(refuse("snapshot manifest is missing or invalid"));
+    }
+    let bytes = fs::read(path)?;
+    if record["manifest_sha256"].as_str() != Some(crate::sha256(bytes.as_slice())?.as_str()) {
+        return Err(refuse("snapshot manifest checksum mismatch"));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| refuse(format!("invalid snapshot manifest: {error}")))
+}
+
+fn verify(path: &Path, manifest: &Manifest) -> io::Result<()> {
+    let actual = inventory(path).map_err(|error| refuse(format!("cannot verify snapshot files: {error}")))?;
+    if actual != *manifest {
+        return Err(refuse("snapshot file size or checksum mismatch"));
+    }
+    Ok(())
+}
+
+fn stage_path(dir: &Path) -> std::path::PathBuf {
+    dir.with_extension("snapshot-restore")
+}
+
+pub(super) fn discard_stage(dir: &Path) -> io::Result<()> {
+    remove(&stage_path(dir))?;
+    File::open(dir.parent().unwrap())?.sync_all()
+}
+
+fn prepare_restore(
+    commands: &mut impl Commands,
+    dir: &Path,
+    snapshot: &Path,
+    stage: &Path,
+    manifest: &Manifest,
+) -> io::Result<()> {
+    copy(commands, snapshot, stage)?;
+    verify(stage, manifest)?;
+    // Keep the slot lock on the same inode across the directory exchange.
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !LEFTOVERS.iter().any(|member| name == *member) {
+            fs::hard_link(entry.path(), stage.join(name))?;
+        }
+    }
+    fs::set_permissions(stage, dir.metadata()?.permissions())?;
+    File::open(stage)?.sync_all()?;
+    File::open(dir.parent().unwrap())?.sync_all()
 }
 
 /// Host-local GC handles interrupted writes and snapshots whose base has retired.
@@ -168,12 +309,15 @@ fn sync(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::exchange::Exchange;
 
-    struct Fake;
+    #[derive(Default)]
+    struct Fake {
+        corrupt_copy: bool,
+    }
 
     impl Commands for Fake {
         fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
@@ -191,6 +335,18 @@ mod tests {
                         lifecycle::copy_tpm(source, target)?;
                     } else {
                         fs::copy(source, target)?;
+                        if self.corrupt_copy {
+                            fs::write(target, b"bad copy")?;
+                        }
+                    }
+                    ""
+                }
+                ["mv", "--exchange", "--no-copy", "-T", "--", stage, slot] => {
+                    let status = std::process::Command::new("mv")
+                        .args(["--exchange", "--no-copy", "-T", "--", stage, slot])
+                        .status()?;
+                    if !status.success() {
+                        return Err(io::Error::other("test directory exchange failed"));
                     }
                     ""
                 }
@@ -217,6 +373,7 @@ mod tests {
         let _temp = Temp(root.clone());
         let slot = root.join("slots/c01");
         fs::create_dir_all(slot.join("tpm-state")).unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
         fs::create_dir_all(root.join("bases/b0003")).unwrap();
         fs::write(root.join("ledger.jsonl"), "").unwrap();
         let mut journal = Journal::open(&root).unwrap();
@@ -231,19 +388,55 @@ mod tests {
         }
         journal.append("base", "base/b0003", "published", json!({})).unwrap();
         let key = crate::run::snapshot_key(&"a".repeat(64), "b0003").unwrap();
-        let mut act = |action| apply(&mut Fake, &root, &mut journal, action, "c01", &key).unwrap();
-        assert!(!act(Action::Restore));
-        assert!(act(Action::Create));
+        let act = |journal: &mut Journal, action| apply(&mut Fake::default(), &root, journal, action, "c01", &key);
+        assert!(!act(&mut journal, Action::Restore).unwrap());
+        assert!(act(&mut journal, Action::Create).unwrap());
         let snapshot = root.join("bases/b0003/snapshots").join(&key);
         fs::write(slot.join("disk.qcow2"), "test mutation").unwrap();
-        assert!(act(Action::Restore));
-        assert_eq!(fs::read(slot.join("disk.qcow2")).unwrap(), b"installed");
+        let current = inventory(&slot).unwrap();
+        let ledger = fs::read(root.join("ledger.jsonl")).unwrap();
+        for (name, replacement) in [
+            ("work.qcow2", Some(&b"short"[..])),
+            ("tpm-state/state", Some(&b"new-state"[..])),
+            ("nvram.fd", None),
+        ] {
+            let member = snapshot.join(name);
+            if let Some(bytes) = replacement {
+                fs::write(&member, bytes).unwrap();
+            } else {
+                fs::remove_file(&member).unwrap();
+            }
+            let error = act(&mut journal, Action::Restore).unwrap_err();
+            assert!(error.to_string().contains("snapshot"), "{error}");
+            assert_eq!(inventory(&slot).unwrap(), current, "{name}");
+            assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
+            fs::write(member, "installed").unwrap();
+        }
+        let error = apply(
+            &mut Fake { corrupt_copy: true },
+            &root,
+            &mut journal,
+            Action::Restore,
+            "c01",
+            &key,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("checksum"), "{error}");
+        assert_eq!(inventory(&slot).unwrap(), current);
+        assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
+        assert!(!stage_path(&slot).exists());
+        let lock = lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).unwrap();
+        assert!(act(&mut journal, Action::Restore).unwrap());
+        assert_eq!(inventory(&slot).unwrap(), inventory(&snapshot).unwrap());
+        assert!(lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).is_err());
+        drop(lock);
+        assert!(!stage_path(&slot).exists());
         assert!(gc_keys(&journal.state).is_empty());
         journal.append("base", "base/b0003", "removed", json!({})).unwrap();
         assert_eq!(gc_keys(&journal.state), std::slice::from_ref(&key));
-        assert!(apply(&mut Fake, &root, &mut journal, Action::Remove, "c01", &key).unwrap());
+        assert!(apply(&mut Fake::default(), &root, &mut journal, Action::Remove, "c01", &key).unwrap());
         assert!(!snapshot.exists());
-        assert!(!apply(&mut Fake, &root, &mut journal, Action::Restore, "c01", &key).unwrap());
+        assert!(!apply(&mut Fake::default(), &root, &mut journal, Action::Restore, "c01", &key).unwrap());
         assert_eq!(journal.state[&format!("snapshot/{key}")]["op"], "removed");
         assert_eq!(fs::read(slot.join("disk.qcow2")).unwrap(), b"installed");
     }

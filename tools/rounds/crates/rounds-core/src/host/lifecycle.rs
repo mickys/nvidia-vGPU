@@ -249,6 +249,7 @@ pub fn discard_boot(commands: &mut impl Commands, slot: &str) -> io::Result<()> 
 
 pub fn reset(commands: &mut impl Commands, root: &Path, journal: &mut Journal, slot: &str) -> io::Result<String> {
     let dir = slot_dir(root, slot)?;
+    super::snapshot::discard_stage(&dir)?;
     let held = child_id(&journal.state, slot);
     if super::custody_taken(&journal.state) && held.is_err() {
         let id = format!("child/rounds/{slot}");
@@ -306,7 +307,12 @@ fn create_child(
         "paths": LEFTOVERS.map(|name| dir.join(name))}),
     )?;
     match make_child(commands, template, dir, true) {
-        Ok(()) => journal.append("child", id, "created", json!({})),
+        Ok(()) => journal.append(
+            "child",
+            id,
+            "created",
+            json!({"resetting":false,"restoring_snapshot":false}),
+        ),
         Err(error) => {
             journal.append("child", id, "failed", json!({"keep":true}))?;
             Err(error)
@@ -370,6 +376,7 @@ pub fn release(
         }
         journal.append("evidence", &key, "created", json!({}))?;
     }
+    super::snapshot::discard_stage(&dir)?;
     journal.append("child", &id, "removing", json!({"failed":failed}))?;
     for name in LEFTOVERS {
         remove(&dir.join(name))?;

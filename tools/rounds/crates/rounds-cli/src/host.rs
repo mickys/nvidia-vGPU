@@ -586,6 +586,9 @@ fn child(
         lifecycle::check_cancel(cancelled)?;
         return Ok((0, json!({"child":id})));
     }
+    if journal.state[&id]["restoring_snapshot"] == true {
+        return Err(lifecycle::refuse("child snapshot restore is incomplete"));
+    }
     let (admitted, admission) = host::admission::check(&mut commands, root, &config["admission"], slot)?;
     if !admitted {
         return Ok((
@@ -699,6 +702,28 @@ mod tests {
                 ..Exchange::default()
             })
         }
+    }
+
+    #[test]
+    fn host_start_refuses_interrupted_snapshot_restore() {
+        let (root, _) = gc_fixture("interrupted-restore");
+        let slot = root.join("slots/c01");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
+        lifecycle::Journal::open(&root)
+            .unwrap()
+            .append(
+                "child",
+                "child/rounds/c01",
+                "created",
+                json!({"restoring_snapshot": true}),
+            )
+            .unwrap();
+        let result = dispatch(&root, &["child", "start", "c01"], &mut NoDomains, &|| false);
+        fs::remove_dir_all(&root).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "child snapshot restore is incomplete");
+        assert_eq!(response(Err(error)).0, 2);
     }
 
     #[test]
