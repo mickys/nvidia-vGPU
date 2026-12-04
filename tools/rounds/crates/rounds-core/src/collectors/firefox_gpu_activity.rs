@@ -1,6 +1,6 @@
 //! Replay Firefox GPU Engine attribution against process and DXGI observations.
 
-use super::{flip_order::csv_row, split_lines};
+use super::{flip_order::csv_row_preserving_whitespace, split_lines};
 use crate::utc::parse_utc_seconds;
 use regex::Regex;
 use serde::Deserialize;
@@ -174,13 +174,14 @@ fn desktop(text: &str) -> Result<Desktop<'_>> {
 }
 
 fn csv<const N: usize>(text: &str, wanted: [&str; N]) -> Result<Vec<[String; N]>> {
-    let mut text = text.trim_start_matches('\u{feff}');
-    let headers = csv_row(&mut text).map_err(|_| "invalid CSV header")?;
+    let mut text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let headers = csv_row_preserving_whitespace(&mut text).map_err(|_| "invalid CSV header")?;
     let columns = wanted.map(|header| headers.iter().rposition(|key| key == header));
     let mut rows = Vec::new();
     while !text.is_empty() {
-        let row = csv_row(&mut text).map_err(|_| "invalid CSV row")?;
-        if row.as_slice() == [""] {
+        let blank = text.starts_with(['\r', '\n']);
+        let row = csv_row_preserving_whitespace(&mut text).map_err(|_| "invalid CSV row")?;
+        if blank {
             continue;
         }
         let mut selected = std::array::from_fn(|_| String::new());
@@ -312,7 +313,8 @@ pub fn collect(input: &Input<'_>) -> std::result::Result<Vec<Activity>, String> 
             continue;
         }
         let stamp = utc(&stamp)?;
-        let value: f64 = value.parse().map_err(|_| "invalid cooked engine value")?;
+        // Python float() accepts surrounding whitespace in the cooked value.
+        let value: f64 = value.trim().parse().map_err(|_| "invalid cooked engine value")?;
         let valid = matches!(status.as_str(), "0" | "1") && value.is_finite() && value >= 0.0;
         if let Some((earlier, valid_before)) = previous.insert(instance.clone(), (stamp, valid)) {
             require(earlier < stamp, "unordered or duplicate engine samples")?;
@@ -351,9 +353,7 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
-    #[test]
-    fn legacy_recordings() {
-        let cases = include_str!("../../../../tests/fixtures/collectors/firefox_gpu_activity/cases.jsonl");
+    fn assert_legacy_recording(recording: &str) {
         #[derive(Deserialize)]
         struct Case<'a> {
             name: &'a str,
@@ -364,41 +364,61 @@ mod tests {
             stderr: String,
         }
         // CSV and JSON contain escapes, so deserialize into owned JSON strings first.
-        for line in cases.lines() {
-            let case: serde_json::Value = serde_json::from_str(line).unwrap();
-            let case = Case::deserialize(&case).unwrap();
-            let (exit, stdout, stderr) = match collect(&case.args) {
-                Ok(activity) => {
-                    let mut stdout = String::new();
-                    for entry in &activity {
-                        writeln!(
-                            stdout,
-                            "pid={} role={} luid={} pci={} dxgi_software={} samples={} description={}",
-                            case.args.worker,
-                            case.args.role,
-                            entry.luid,
-                            entry.pci,
-                            u8::from(entry.software),
-                            entry.samples,
-                            entry.description
-                        )
-                        .unwrap();
-                    }
-                    if activity.is_empty() {
-                        stdout.push_str("evidence=no_positive_observation\n");
-                    } else {
-                        stdout.push_str("evidence=process_engine_activity\n");
-                    }
-                    (u8::from(activity.is_empty()), stdout, String::new())
+        let case: serde_json::Value = serde_json::from_str(recording).unwrap();
+        let case = Case::deserialize(&case).unwrap();
+        let (exit, stdout, stderr) = match collect(&case.args) {
+            Ok(activity) => {
+                let mut stdout = String::new();
+                for entry in &activity {
+                    writeln!(
+                        stdout,
+                        "pid={} role={} luid={} pci={} dxgi_software={} samples={} description={}",
+                        case.args.worker,
+                        case.args.role,
+                        entry.luid,
+                        entry.pci,
+                        u8::from(entry.software),
+                        entry.samples,
+                        entry.description
+                    )
+                    .unwrap();
                 }
-                Err(reason) => (1, String::new(), format!("evidence=incomplete: {reason}\n")),
-            };
-            assert_eq!(
-                (exit, stdout, stderr),
-                (case.exit_code, case.stdout, case.stderr),
-                "{}",
-                case.name
-            );
+                if activity.is_empty() {
+                    stdout.push_str("evidence=no_positive_observation\n");
+                } else {
+                    stdout.push_str("evidence=process_engine_activity\n");
+                }
+                (u8::from(activity.is_empty()), stdout, String::new())
+            }
+            Err(reason) => (1, String::new(), format!("evidence=incomplete: {reason}\n")),
+        };
+        assert_eq!(
+            (exit, stdout, stderr),
+            (case.exit_code, case.stdout, case.stderr),
+            "{}",
+            case.name
+        );
+    }
+
+    #[test]
+    fn legacy_recordings() {
+        let cases = include_str!("../../../../tests/fixtures/collectors/firefox_gpu_activity/cases.jsonl");
+        for line in cases.lines() {
+            assert_legacy_recording(line);
         }
+    }
+
+    #[test]
+    fn quoted_status_padding() {
+        assert_legacy_recording(include_str!(
+            "../../../../tests/fixtures/collectors/firefox_gpu_activity/quoted_status_padding.json"
+        ));
+    }
+
+    #[test]
+    fn quoted_command_line_padding() {
+        assert_legacy_recording(include_str!(
+            "../../../../tests/fixtures/collectors/firefox_gpu_activity/quoted_command_line_padding.json"
+        ));
     }
 }
