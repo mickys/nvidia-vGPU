@@ -35,6 +35,7 @@ enum Case {
     XidOnRestartDrop,
     XidOnFinalDrop,
     XidOnFinalDropWithEventlogTimeout,
+    XidOnFinalDropWithTransportTimeout,
     XidAfterFinalStop,
     Timeout,
 }
@@ -44,6 +45,7 @@ struct Replay<'a> {
     calls: &'a Mutex<Vec<String>>,
     binding_elapsed: Option<&'a AtomicUsize>,
     incident: Option<(&'a State, &'a str)>,
+    transport_timeout: bool,
     fault_on_drop: Option<Arc<AtomicBool>>,
     connected: &'a AtomicBool,
 }
@@ -91,6 +93,9 @@ impl xid::Feed for DelayedFeed {
 
 impl Read for Replay<'_> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        if self.transport_timeout && self.input.position() as usize == self.input.get_ref().len() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "transport timed out"));
+        }
         self.input.read(data)
     }
 }
@@ -201,6 +206,7 @@ impl<'a> Backend for &'a Fake<'a> {
             Case::XidOnRestartDrop
                 | Case::XidOnFinalDrop
                 | Case::XidOnFinalDropWithEventlogTimeout
+                | Case::XidOnFinalDropWithTransportTimeout
                 | Case::XidAfterFinalStop
         ) {
             return Ok(None);
@@ -432,7 +438,7 @@ impl<'a> Backend for &'a Fake<'a> {
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
             if self.case == Case::XidOnFinalDropWithEventlogTimeout {
                 refusal(id + 1, ErrorCode::Timeout, "eventlog timed out", Value::Null).write(&mut wire)?;
-            } else {
+            } else if self.case != Case::XidOnFinalDropWithTransportTimeout {
                 let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
                 reply(
                     &mut wire,
@@ -452,11 +458,17 @@ impl<'a> Backend for &'a Fake<'a> {
                 connected: &self.connected,
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
                 incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
+                transport_timeout: !reconnect && boot == 1 && self.case == Case::XidOnFinalDropWithTransportTimeout,
                 fault_on_drop: (!reconnect
                     && matches!(
                         (self.case, boot),
                         (Case::XidOnRestartDrop, 0)
-                            | (Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout, 1)
+                            | (
+                                Case::XidOnFinalDrop
+                                    | Case::XidOnFinalDropWithEventlogTimeout
+                                    | Case::XidOnFinalDropWithTransportTimeout,
+                                1
+                            )
                     ))
                 .then(|| self.published.clone()),
             },
@@ -605,6 +617,7 @@ fn check_run(
         Case::XidOnRestartDrop
             | Case::XidOnFinalDrop
             | Case::XidOnFinalDropWithEventlogTimeout
+            | Case::XidOnFinalDropWithTransportTimeout
             | Case::XidAfterFinalStop
     ) {
         assert_eq!(result.block["run"]["quarantine"]["reason"], "xid");
@@ -624,13 +637,20 @@ fn check_run(
     }
     if matches!(
         case,
-        Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+        Case::XidOnRestartDrop
+            | Case::XidOnFinalDrop
+            | Case::XidOnFinalDropWithEventlogTimeout
+            | Case::XidOnFinalDropWithTransportTimeout
     ) {
         assert_eq!(fs::read(path.join("evidence/guest/dump-0.dmp")).unwrap(), b"fake dump");
     }
     if matches!(
         case,
-        Case::XidAtRestart | Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+        Case::XidAtRestart
+            | Case::XidOnRestartDrop
+            | Case::XidOnFinalDrop
+            | Case::XidOnFinalDropWithEventlogTimeout
+            | Case::XidOnFinalDropWithTransportTimeout
     ) {
         assert_eq!(
             fs::read(path.join("evidence/guest/eventlog/System.evtx")).unwrap(),
@@ -907,6 +927,30 @@ fn xid_on_final_runner_drop_retries_failed_eventlog() {
     .concat();
     check(
         Case::XidOnFinalDropWithEventlogTimeout,
+        Status::Quarantined,
+        TestStatus::Pass,
+        &["timeout"],
+        &calls,
+    );
+}
+
+#[test]
+fn xid_on_final_transport_timeout_reconnects_for_capture() {
+    let calls = [
+        &NORMAL[..NORMAL.len() - 2],
+        &[
+            "incident-reconnect",
+            "hello",
+            "ringlog",
+            "eventlog",
+            "dumps",
+            "get",
+            "PullEvidence",
+        ],
+    ]
+    .concat();
+    check(
+        Case::XidOnFinalDropWithTransportTimeout,
         Status::Quarantined,
         TestStatus::Pass,
         &["timeout"],
