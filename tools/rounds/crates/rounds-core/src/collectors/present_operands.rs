@@ -821,8 +821,8 @@ fn decode_text(raw: &[u8]) -> Result<String, InvalidExport> {
 pub fn collect(input: Input<'_>) -> Result<Output, InvalidExport> {
     let marker_text = decode_text(input.markers)?;
     let records_text = decode_text(input.records)?;
-    let marker_lines: Vec<_> = marker_text.lines().collect();
-    let lines: Vec<_> = records_text.lines().collect();
+    let marker_lines: Vec<_> = super::split_lines(&marker_text).collect();
+    let lines: Vec<_> = super::split_lines(&records_text).collect();
     let marker = Regex::new(
         r"\ATutorial07 Present phase=([0-9]+) pid=([0-9]+) tid=([0-9]+) qpc=([0-9]+),([0-9]+) valid=([01])\z",
     )

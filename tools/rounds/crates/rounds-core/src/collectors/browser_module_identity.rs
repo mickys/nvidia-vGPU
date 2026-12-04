@@ -184,14 +184,26 @@ struct CiRecord {
     data: Json,
 }
 
+// Python's str.strip also treats U+001F as whitespace.
+fn ci_line_is_blank(line: &str) -> bool {
+    line.trim_matches(|ch: char| ch.is_whitespace() || ch == '\x1f')
+        .is_empty()
+}
+
 fn ci_records(lines: &[&str]) -> Result<Vec<CiRecord>, InvalidEvidence> {
     let mut records = Vec::new();
     let mut seen = BTreeSet::new();
     for (index, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
+        if ci_line_is_blank(line) {
             continue;
         }
-        let doc = Document::parse(line).map_err(|error| invalid(error.to_string()))?;
+        let doc = Document::parse(line).map_err(|error| match error {
+            // ElementTree reports the end of the input for an unclosed root.
+            roxmltree::Error::UnclosedRootNode => {
+                invalid(format!("no element found: line 1, column {}", line.chars().count()))
+            }
+            _ => invalid(error.to_string()),
+        })?;
         let root = doc.root_element();
         let system = child(root, "System")
             .filter(|_| root.has_tag_name((NS, "Event")))
@@ -352,7 +364,7 @@ fn capture_identity(
     };
     if !valid_hash(export.get("sha256"))
         || str_field(export, "sha256")?.to_ascii_lowercase() != format!("{:x}", Sha256::digest(lines.join("\n")))
-        || num_field(export, "records")? != lines.iter().filter(|line| !line.trim().is_empty()).count() as u64
+        || num_field(export, "records")? != lines.iter().filter(|line| !ci_line_is_blank(line)).count() as u64
         || str_field(export, "computer")?.to_lowercase() != computer
         || time(export, "start")? != start
         || time(export, "end")? != end
@@ -500,11 +512,11 @@ struct Observations<'a> {
 }
 
 pub fn collect(input: Input<'_>) -> Result<Output, InvalidEvidence> {
-    let bundle: Json = serde_json::from_str(input.bundle.trim_start_matches('\u{feff}'))
+    let bundle: Json = serde_json::from_str(input.bundle.strip_prefix('\u{feff}').unwrap_or(input.bundle))
         .map_err(|error| invalid(error.to_string()))?;
     let raw: Option<Vec<_>> = input
         .ci_xml_lines
-        .map(|text| text.trim_start_matches('\u{feff}').lines().collect());
+        .map(|text| super::split_lines(text.strip_prefix('\u{feff}').unwrap_or(text)).collect());
     let ci = ci_records(raw.as_deref().unwrap_or(&[]))?;
     let (start, end) = (time(&bundle, "start")?, time(&bundle, "end")?);
     let computer = str_field(&bundle, "computer")?.to_lowercase();

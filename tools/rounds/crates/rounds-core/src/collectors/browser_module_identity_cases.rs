@@ -50,3 +50,61 @@ named_cases!(replay;
     test_traced_boundary_tick_and_birth_key,
     test_ci_activity_collision_and_known_loss,
 );
+
+#[derive(Deserialize)]
+struct CliCase {
+    case: String,
+    bundle_text: String,
+    ci_text: String,
+    rc: u8,
+    stdout: String,
+    stderr: String,
+}
+
+fn replay_cli_fixture(cases: &str, name: &str) {
+    replay_named(
+        cases,
+        name,
+        |case: &CliCase| &case.case,
+        |case| match collect(Input {
+            bundle: &case.bundle_text,
+            ci_xml_lines: Some(&case.ci_text),
+        }) {
+            Ok(output) => {
+                assert_eq!(case.rc, 0, "legacy stderr: {}", case.stderr);
+                assert_eq!(output.legacy_bytes(), case.stdout.into_bytes());
+                assert!(case.stderr.is_empty());
+            }
+            Err(error) => {
+                assert_eq!(case.rc, 2, "{error:?}");
+                assert!(case.stdout.is_empty());
+                assert_eq!(error.legacy_stderr(), case.stderr.into_bytes());
+            }
+        },
+    );
+}
+
+named_cases!(replay_pt35_3;
+    ci_xml_unicode_line_separator,
+    module_load_at_process_end,
+);
+
+fn replay_pt35_3(name: &str) {
+    replay_cli_fixture(
+        include_str!("../../../../tests/fixtures/collectors/browser_module_identity/pt35-3-cases.jsonl"),
+        name,
+    );
+}
+
+fn replay_pt35_4(name: &str) {
+    replay_cli_fixture(
+        include_str!("../../../../tests/fixtures/collectors/browser_module_identity/pt35-4-cases.jsonl"),
+        name,
+    );
+}
+
+named_cases!(replay_pt35_4;
+    ci_unit_separator_blank_line,
+    ci_xml_character_column,
+    ci_xml_nel_boundary,
+);

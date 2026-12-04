@@ -15,6 +15,8 @@ struct CliResult {
     rc: u8,
     stdout: String,
     stderr: String,
+    #[serde(default)]
+    status_only: bool,
 }
 
 impl CliResult {
@@ -26,7 +28,11 @@ impl CliResult {
             }
             Err(error) => {
                 assert_eq!(self.rc, 2, "{error:?}");
-                assert_eq!(error.legacy_stderr(), self.stderr.into_bytes());
+                // Invalid JSON diagnostics come from different parser libraries.
+                assert!(self.stdout.is_empty());
+                if !self.status_only {
+                    assert_eq!(error.legacy_stderr(), self.stderr.into_bytes());
+                }
             }
         }
     }
@@ -74,9 +80,38 @@ fn decode_hex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-fn replay(name: &str) {
-    replay_named(
+#[test]
+fn kernel_record_count_mismatch() {
+    replay(
+        include_str!("../../../../tests/fixtures/collectors/browser_etw/pt35-3-cases.jsonl"),
+        "kernel_record_count_mismatch",
+    );
+}
+
+fn replay_bom(name: &str) {
+    replay(
+        include_str!("../../../../tests/fixtures/collectors/browser_etw/pt35-4-cases.jsonl"),
+        name,
+    );
+}
+
+named_cases!(replay_bom;
+    capture_json_doubled_bom,
+    ci_xml_doubled_bom,
+    native_headers_doubled_bom,
+    native_payload_doubled_bom,
+);
+
+fn replay_existing(name: &str) {
+    replay(
         include_str!("../../../../tests/fixtures/collectors/browser_etw/cases.jsonl"),
+        name,
+    );
+}
+
+fn replay(cases: &str, name: &str) {
+    replay_named(
+        cases,
         name,
         |case: &Case| &case.case,
         |case| match case.input {
@@ -183,7 +218,7 @@ fn replay(name: &str) {
     );
 }
 
-named_cases!(replay;
+named_cases!(replay_existing;
     test_short_lived_reused_pid_in_unordered_export,
     test_image_birth_evidence,
     test_partial_boundary_blocks_pid_attribution,

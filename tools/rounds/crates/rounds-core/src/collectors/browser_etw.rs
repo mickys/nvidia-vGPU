@@ -74,15 +74,12 @@ fn required<'a>(row: &'a Json, key: &str) -> Result<&'a Json, InvalidTrace> {
 }
 
 fn json_input(value: &str) -> Result<Json, InvalidTrace> {
-    serde_json::from_str(value.trim_start_matches('\u{feff}')).map_err(|error| invalid(error.to_string()))
+    serde_json::from_str(value.strip_prefix('\u{feff}').unwrap_or(value)).map_err(|error| invalid(error.to_string()))
 }
 
 fn lines(bytes: &[u8]) -> Result<Vec<&str>, InvalidTrace> {
-    Ok(std::str::from_utf8(bytes)
-        .map_err(|error| invalid(error.to_string()))?
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .collect())
+    let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
+    Ok(super::split_lines(text.strip_prefix('\u{feff}').unwrap_or(text)).collect())
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -372,7 +369,7 @@ fn verify_native(events: &[Event], lines: &[&str], payload: bool, provider_recor
     let mut summary = None;
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
-        let row = json_input(line)?;
+        let row: Json = serde_json::from_str(line).map_err(|error| invalid(error.to_string()))?;
         if row.object().is_none() {
             return Err(invalid(format!("expected native object on line {number}")));
         }

@@ -30,9 +30,24 @@ enum RecordedInput {
     },
 }
 
-fn replay(name: &str) {
-    replay_named(
+#[test]
+fn cr_only_export() {
+    replay(
+        include_str!("../../../../tests/fixtures/collectors/present_operands/pt35-3-cases.jsonl"),
+        "cr_only_export",
+    );
+}
+
+fn replay_existing(name: &str) {
+    replay(
         include_str!("../../../../tests/fixtures/collectors/present_operands/cases.jsonl"),
+        name,
+    );
+}
+
+fn replay(cases: &str, name: &str) {
+    replay_named(
+        cases,
         name,
         |case: &Case| &case.case,
         |case| match case.input {
@@ -74,7 +89,7 @@ fn replay(name: &str) {
     );
 }
 
-named_cases!(replay;
+named_cases!(replay_existing;
     test_cli_decodes_bom_inputs_and_rejects_bad_or_incomplete_exports,
     test_historical_v1_is_unscoped_and_excluded_from_ledger,
     test_version_discrimination_fails_closed,
