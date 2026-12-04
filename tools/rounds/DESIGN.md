@@ -1,6 +1,7 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.2, 2026-12-03 (v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
+Status: contract v7.3 revision 11, 2026-12-04, draft for review (v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
 requests 1–5 and its three §9 questions of PT-19-2, PT-07's byte-identity, Clang and build-path findings (#449),
@@ -181,10 +182,17 @@ W/tmp/toolchain/rust-1.100.0/MANIFEST.sha256  one line: the SHA-256 of MANIFEST 
     tool needs both, for disk limits (8.6, 8.7) and for killing a whole step (8.3, 8.4). `libc` is already vendored
     and locked as a transitive dependency, so adding it adds only a `Cargo.lock` edge;
   - `regex-syntax` 0.8 and `regex` 1.x (v7, PT-20-1 review finding 9c), with `regex`'s dependency tree
-    (`regex-automata`, `aho-corasick`, `memchr`): the test-manifest patterns (6.9) are validated with `regex-syntax`
-    and matched with `regex::bytes`, so validation and verdict share one dialect; a hand-written engine would be a
-    second, untested dialect. Both are declared in `[workspace.dependencies]` of `tools/Cargo.toml` with default
-    features, and `Cargo.lock` holds one `regex-syntax` (the one `regex` uses). `#![forbid(unsafe_code)]` holds in
+    (`regex-automata`, `aho-corasick`, `memchr`): the test-manifest patterns (6.9) are validated and matched with
+    the same `regex::bytes` builder (`verdict::compile`; `regex` parses them with its own `regex-syntax`), so
+    validation and verdict share one dialect; a hand-written engine would be a
+    second, untested dialect. **`regex-syntax` is allowed only as a transitive dependency of `regex`** (v7.3
+    revision 6, review PT-23-4 finding 2): since PT-23-4 (`cfdf400e1`) the validator and the judge share
+    `verdict::compile`, which uses `regex` alone, so no member depends on `regex-syntax` directly and it is not
+    declared in `[workspace.dependencies]` (a declaration without a direct user makes cargo warn
+    `unused workspace dependency`, against "warnings are errors"). `regex` is declared there with default features.
+    `Cargo.lock` holds one `regex-syntax`, the one `regex` uses, vendored with it. A member that needs
+    `regex-syntax` directly again needs a changelog line here first. PT-23's follow-up removes the
+    `regex-syntax` line from `tools/Cargo.toml` (no `Cargo.lock` change; measured by the PT-23-4 review). `#![forbid(unsafe_code)]` holds in
     `regex-syntax`; the other three contain `unsafe` internally, which the workspace rule (no `unsafe` in our own
     code) does not cover.
   - `roxmltree` 0.20.0, default features (v7.2, PT-39): the Vulkan generators (4.18) read the 3.3 MB `vk.xml` and its
@@ -373,6 +381,24 @@ every rebuild of that key.
 - **Registry.** `W/tmp/state/versions.jsonl` has one line per allocation, with fields `seq`, `date`, `n`, `key`,
   `tree`, `profile` and `allocated_utc`. Allocation happens under the lock `versions`. A key already in the registry
   reuses its line.
+- **Allocation failures (v7.3 revision 8, PT-06-3 review F1).** Two failures are distinct, and nothing else is
+  classified as either of them. Other allocation failures keep their own mapping: an exhausted counter is refused
+  (2, below), a host clock outside the registry's date range and a record that cannot be serialized are `infra` (4),
+  and an I/O error on the append is `internal` (70), as main and PT-06-4 do (v7.3 revision 9, review PT-01-19 N1).
+  The two:
+  - **Registry corruption** is `infra` (4): `versions.jsonl` that the registry reader rejects (main's `Registry::read`:
+    a complete line that is not valid JSON or lacks a field; an invalid date, key, tree or profile; a date earlier
+    than the line before; `seq` not consecutive from 1; an `n` that does not continue its date's counter from
+    `N0` or exceeds 65534; a duplicate key). An incomplete last line (no newline) is not corruption: it is ignored
+    and truncated before the next append, as main does. Nothing is appended.
+  - **A key already registered with a different `tree` or `profile`** is `internal` (70), a broken invariant: the
+    registry reads cleanly, but the key (2.1), which is derived from the tree and the profile, names a line with
+    another tree or profile. This is a tool bug or a key collision, never a refusal (2) and never `infra` (4).
+    Nothing is appended, and the error names the key and both pairs. Main (`4385e9f46`) still returns this case as
+    `InvalidData`, which maps to `infra`; queued PT-06-4 gives it its own error, which maps to 70.
+
+  Tests (PT-06): a corrupt registry gives exit 4; a key registered under another tree, and one under another
+  profile, each give exit 70 and leave `versions.jsonl` unchanged. Mutant: the mismatch mapped to `infra` (4).
 - **Retention.** `versions.jsonl` is never compacted, rewritten or removed, by `gc` or otherwise. It is the only record
   that lets a key be rebuilt to the same bytes after its artifact is gone.
 - **Rule.** `date` is the later of the current UTC date and the greatest `date` already in `versions.jsonl`
@@ -428,6 +454,8 @@ tmp/
                                   (it is a file beside a ledgered directory and is removed with it)
   toolchain/<digest>.partial.<job>/  import staging (ledger kind `toolchain-partial`), renamed when complete
   toolchain/rust-1.100.0/         Rust toolchain (1.3)
+  nvos-inputs/<digest>/           NVOS catalogue input snapshot, verified by MANIFEST (PT-40, 4.17; v7.3, PT-40-1)
+  nvos-inputs/<digest>.partial.<id>/  its import staging (ledger kind `nvos-inputs-partial`), renamed when complete
   tool/<tool-id>/, tool/current   installed tool (1.5, 1.6)
   cache/cc/<toolchain-digest>/    ccache directory for driver builds (PT-07, decision D8)
   jobs/<job-id>/                  live job state and scratch (3.3). Created at admission, removed when the job ends.
@@ -449,11 +477,11 @@ tmp/
 
 | File | Content | Writer |
 |---|---|---|
-| `ledger.jsonl` | Append-only record of every directory and ref the tool creates or removes under `tmp/`. Events (`op`): `intent`, `created`, `removing`, `removed`, `failed`, `card-done`. Fields: `seq` (int), `ts`, `op`, `kind`, `id`, then `path` or `ref`, then the optional `spec` (object, on `intent` of kind `job`: the **pending result envelope**, below), `keep` (bool, on `failed`: true means recovery leaves the path for the coordinator, 8.3 a), `bytes` (int, on `created` and `removed`, for `gc --report`) and `card` (on `card-done`). `kind` is one of `job`, `run`, `artifact`, `artifact-partial`, `toolchain-partial`, `reference`, `work`, `wip-ref`, `queue-ref`, `tool`, `toolchain`, `mirror`, `cache`. Temporary files are not ledgered (8.1). `gc` acts only on paths and refs named here. | every command, under lock `ledger` |
+| `ledger.jsonl` | Append-only record of every directory and ref the tool creates or removes under `tmp/`. Events (`op`): `intent`, `created`, `removing`, `removed`, `failed`, `card-done`. Fields: `seq` (int), `ts`, `op`, `kind`, `id`, then `path` or `ref`, then the optional `spec` (object, on `intent` of kind `job`: the **pending result envelope**, below), `keep` (bool, on `failed`: true means recovery leaves the path for the coordinator, 8.3 a), `detail` (object, on a `failed` of kind `job` with `keep = true` only: the failed Wine stop of 8.3 b, `{reason: "wine-stop", cause, digest, processes, message, retries}`; v7.3 revision 4, PT-15-5 review F1; `retries` (int: 0 on recovery's line, `n` on the line of the `n`-th failed `rounds recover --retry`, 4.16) since v7.3 revision 5), `bytes` (int, on `created` and `removed`, for `gc --report`), `card` (int, on `card-done`) and `boundary` (int, on `card-done`; v7.3 revision 10, review PT-01-20 F1). A `card-done` line (v7.3 revision 9, PT-33-1 question 2) is `{seq, ts, op: "card-done", kind: "card", id: "<card number in decimal>", card: <same number>, boundary: <int>}` with `ts` the `read_utc` of the board read that saw the card Done (4.14); `boundary` is the highest ledger `seq` that `gc --apply` had read before it started that board read (4.14); and no `path` or `ref`; `kind` `card` occurs on no other op. `kind` is one of `card`, `job`, `run`, `artifact`, `artifact-partial`, `toolchain-partial`, `reference`, `work`, `wip-ref`, `queue-ref`, `tool`, `toolchain`, `mirror`, `cache`, and (v7.3, PT-40-1) `nvos-inputs`, `nvos-inputs-partial` (4.17). Temporary files are not ledgered (8.1). `gc` acts only on paths and refs named here. | every command, under lock `ledger` |
 | (definition) | **Pending result envelope** (v4, PT-15 request 2). The `spec` of a job `intent`, and the content of `state/queue/<job-id>.json`, is a `rounds.result/1` object (6.1) holding every envelope field known at admission or submission: `schema`, `kind`, `job_id`, `created_utc`, `tool`, `caller`, `request` (the parsed argv), `inputs` and `admission` (null while queued), plus `priority` and `submitter` for queued jobs. The fields fixed at the end (`status`, `exit_code`, `summary`, `started_utc`, `finished_utc`, `timings`, `infra_events`, `evidence`, `binding`, the kind block) are absent. Recovery writes a result by adding them, so a pre-start result needs nothing else. | `run`, `queue`, `serve`, every job command |
 | `versions.jsonl` | Version registry (2.3). Never removed. | `build` |
-| `queue/<job-id>.json` | One file per waiting job (4.9): the pending result envelope (above) plus `queued_utc`. Removed at admission. | `run`, `queue`, `serve` |
-| `slots/<slot>.json` | Slot record: `state` (`free`, `leased`, `needs-reset`, `quarantined`), lease job, base, last driver key, `edi_fingerprint` (10.2), quarantine record | scheduler |
+| `queue/<job-id>.json` | One file per waiting job (4.9): the pending result envelope (above) plus `queued_utc` and (v7.3 revision 3, PT-22-1) `wait: {first_utc, last_utc, count: int, last_reason} \| null`, the durable admission-wait record (8.6). Removed at admission. | `run`, `queue`, `serve` |
+| `slots/<slot>.json` | Slot record (keys fixed v7.3 revision 3, PT-22-1): `{schema:"rounds.slot/1", slot, state: "free\|leased\|needs-reset\|quarantined", lease_job: str\|null, leased_utc: str\|null, base_id: str\|null, last_driver_key: str\|null, edi_fingerprint: str\|null (10.2), quarantine: {reason, at_utc, job_id, xid: int\|null, released_utc: str\|null, released_by: str\|null, release_reason: str\|null} \| null, updated_utc}`. A pinned slot is `request.slot` in the pending envelope (`--slot`, 4.9). | scheduler |
 | `custody.json` | `rounds.custody/1`: `{schema, taken_utc, agent, reason, edi_seq, slots: [..], builder: "c00"}`, written once by `custody take` (10.2). Guest commands are refused (2) while it is absent. | `custody take` |
 | `host.json` | Host-wide state: `admission` (`open`, `stopped`), the stop record (8.8) | scheduler |
 | `gate/<cache-key>.json` | Pointer to a gate pass: `{tree, key_text, job_id, status}`. Only `pass` entries are written. | `gate` |
@@ -461,7 +489,8 @@ tmp/
 | `queue-refs/<card>/<n>.json` | `rounds.queue-ref/1`: `{schema, ref, card, n, commit, tree, base_commit, submitter, state, state_reason (nullable), gate_job, reviews: [review_id,...], native_jobs: [job_id,...], merge_job (nullable)}`. `state` is the lifecycle only: `submitting`, `gated`, `merging`, `merged`, `returned`, `withdrawn` (4.6–4.8). Reviews and native runs are separate fields and never change `state`, except a `changes` verdict (→ `returned`). | `submit`, `review`, `run`, `merge` |
 | `overrides/<tree-id>.json` | Owner risk override record (PT-14) | `review override` |
 | `merge/<merge-job-id>.json` | Merge intent record (4.8, 8.3 e) | `merge` |
-| `cards/<card>.json` | Last read board state of a card: `{card, column, read_utc}` (4.14) | `gc`, `result post` |
+| `cards/<card>.json` | Last read board state of a card: `{card, column, read_utc}` (4.14) | `gc --apply` (v7.3 revision 10, review PT-01-20 F3), `result post` |
+| `posts/<job-id>.json` | `rounds.post/1` post record (4.13, v7.3 revision 3, PT-34-1): the state of each board call of `result post`, for a retry without duplicates. Not ledgered and never removed (under 1 KiB each, like `audit.jsonl` lines). | `result post`, `serve` |
 | `audit.jsonl` | One line per command: time, role, agent, card, job ID, argv, exit code | every command |
 | `locks/<name>.lock` | `flock` targets (8.2) | every command |
 | `rounds.sock` | `serve` request socket, mode 0600 (4.16) | `serve` |
@@ -486,12 +515,40 @@ job.lock          flock held by the owning process for the job's lifetime
 job.json          the pending result envelope, the state machine (8.3) and `resources` (8.3 f), rewritten atomically
 steps.jsonl       one line per step start and end, appended and fsynced. A start line for a step that runs a local
                   process carries {pgid, pid, starttime}: starttime is field 22 of /proc/<pid>/stat, read right
-                  after spawn (8.3 b). Before the spawn, a `spawning` line {step, marker} is appended and fsynced;
+                  after spawn (8.3 b). The end line of the `wineserver -k` step also carries `exit_code` (int, or
+                  null for a signal; v7.3 revision 4, 8.3 b "Wine stop"). Before the spawn, a `spawning` line
+                  {step, marker} is appended and fsynced;
                   the child gets ROUNDS_STEP=<marker> (= <job-id>:<step index>) in its environment, which its
-                  descendants inherit. A host step also carries {edi_slot_lock: true|false} (10.1).
-scratch/          TMPDIR=TMP=TEMP=scratch/tmp, WINEPREFIX=scratch/wine, CARGO_HOME, CARGO_TARGET_DIR,
-                  build dirs, clones; logs/multicall.jsonl of a build (6.2, v7.2). Removed when the job ends,
-                  whatever its status.
+                  descendants inherit. The Wine stop of end step 3 (8.3 b) has the step name
+                  `wineserver -k` at a job end and in recovery, and `wine-stop-retry` in `rounds recover --retry`
+                  (4.16); both carry `exit_code` on their end line. Its lines go to the job's **current journal**:
+                  tmp/runs/<job-id>/logs/steps.jsonl when it exists and tmp/runs/<job-id>/result.json does not
+                  (end step 2 has moved the journal: a normal end, recovery cases 2–4), otherwise
+                  tmp/jobs/<job-id>/steps.jsonl (case 1: the published run is never changed). This is main's
+                  `stop_wine` behaviour (`job.rs:576`, `:1487`; v7.3 revision 6, review PT-01-16 F1).
+                  The stop after a build (4.3 "Wine stop after a build") or after a gate Wine suite (6.4)
+                  has the step name `wineserver -k` too (v7.3 revision 10, review PT-01-20 N1).
+                  A host step also carries {edi_slot_lock: true|false} (10.1).
+scratch/          TMPDIR=TMP=TEMP=scratch/tmp and WINEPREFIX=scratch/wine: the job's only Wine TMPDIR and
+                  prefix (8.5), shared by every build side and gate suite of the job; CARGO_HOME,
+                  CARGO_TARGET_DIR, build dirs, clones; logs/multicall.jsonl of a build (6.2, v7.2).
+                  Build sides (v7.3 revision 8, review PT-01-18 F1; scoped in revision 9, review PT-01-19
+                  F2): a plain rounds build and the first build of --verify-repro use scratch/ itself; the
+                  second build of --verify-repro uses scratch/verify/; in a --compare job and in a gate job's
+                  default-unchanged every build is a compare side, scratch/compare/base/ (a base key built in
+                  the job) or scratch/compare/candidate/ (the compare build), even when it is the job's first
+                  or only build. A path that 4.3, 4.4 or 8.5 writes as <scratch>/... for a build (src/,
+                  build/, stage/, bin/, home/, logs/, cargo-home/, cargo-target/, iso-root/, out.iso, and the
+                  6.2 proof directory repro/) is <side>/... for a side. Only wine/ and tmp/ (WINEPREFIX,
+                  TMPDIR=TMP=TEMP, CCACHE_TEMPDIR) and the view's bind (4.4) are always the job's scratch/; a
+                  side never has a wine/ or tmp/ of its own. Compared profiles run one at a time: once a
+                  profile's file lists, logs (7.1) and any 6.2 proof result are recorded, the tool removes
+                  scratch/compare/base/ and scratch/compare/candidate/ (those exact paths) before the next
+                  profile's build.
+                  scratch/repro/ is only the 6.2 item 5 proof directory of the first side, never a build side.
+                  The builds of one job run one after another, with the 8.3 b Wine stop after each build
+                  (a failed stop: 4.3 "Wine stop after a build").
+                  Removed when the job ends, whatever its status.
 ```
 
 At the end of the job (v5, review PT-01-4 R1), the tool first stops every step process group that is still running
@@ -505,9 +562,13 @@ directory any more. Then it:
    `logs/job.json` therefore exists only when step 1 is complete and `steps.jsonl` has moved. Step 2 is idempotent
    (v6, review PT-01-5 N6): a source that is already gone while its destination exists is skipped; a source that is
    gone with no destination is `internal` (70);
-3. stops Wine (`<toolchain>/bin/wineserver -k` with the job's `WINEPREFIX`, waited for up to 30 s, 8.3 b step 1) if
-   the job had a `scratch/wine` copy, and removes `scratch/`. The tool may also stop Wine earlier (for example after a
-   Wine step), but this stop at step 3 is never skipped (v6, review PT-15-2 conformance item 3);
+3. stops Wine if the job had a `scratch/wine` copy (a gate job too: its Wine suites share that one prefix
+   and `TMPDIR`, 6.4; v7.3 revisions 6 and 7), and removes `scratch/`. The stop is the procedure "Wine stop"
+   of 8.3 b (v7.3 revision 4, PT-15-5 review F1): it succeeds when no process carries the job's `WINEPREFIX` any
+   more, and it runs `<toolchain>/bin/wineserver -k` only while such a process exists. The tool may also stop Wine
+   earlier (for example after a Wine step), but this stop at step 3 is never skipped (v6, review PT-15-2 conformance
+   item 3). If the stop fails, `scratch/` and `tmp/jobs/<job-id>/` stay, the process exits `internal` (70) and
+   reports it in `status`; recovery then makes one more attempt (8.3 b);
 4. writes `tmp/runs/<job-id>/result.json` (7.2) by **reading `logs/job.json` back from disk**, never from memory;
    if that file is missing or not in state `done:*`, the process exits `internal` (70), leaves `tmp/jobs/<job-id>/`
    in place and reports it in `status` (recovery then finds it, 8.3 b) (v6, review PT-15-2 conformance item 2);
@@ -516,7 +577,7 @@ directory any more. Then it:
 Each move and removal is ledgered. Recovery (8.3 b) classifies a dead job by which of these steps completed, so a
 kill at any point never rewrites a valid `result.json`. Recovered jobs end through the same steps 1–5.
 
-**Ledger sequences of a job entry (v6, review PT-15-2 A4).** A job's ledger entry ends in exactly one of two ways:
+**Ledger sequences of a job entry (v6, review PT-15-2 A4).** A job's ledger entry ends in exactly one of three ways (the third since v7.3 revision 4):
 
 - `intent, created, …, removing, removed`: the job started (`job.json` was written);
 - `intent, failed`: the job never started (8.3 b case 5, or case 1 for a job without `created`). This includes a
@@ -524,13 +585,21 @@ kill at any point never rewrites a valid `result.json`. Recovered jobs end throu
   `job.json` (case 5), and its result carries `tool-recovered` with detail `before-start` (v7.1, reviews PT-01-7 F1
   and PT-15-3 finding 1). The removal of such a directory is covered by the open `intent` (8.3 a) and gets no
   `removing`/`removed` lines.
+- `intent, created, …, failed` with `keep = true` and a `detail` (v7.3 revision 4, PT-15-5 review F1): the job
+  started, and recovery could not stop its Wine (8.3 b "Wine stop"). `scratch/` and `tmp/jobs/<job-id>/` stay, a
+  missing `result.json` is not written (one written before, 8.3 b case 1, stays as it is), and `status` lists the
+  entry until the coordinator releases it with `rounds recover --retry <job-id>` (4.16; v7.3 revision 5, coordinator
+  decision on 15.2 O3). Recovery never acts on such a job again. Each failed retry appends one more such `failed`
+  line (with `retries` counted up); a successful retry appends `removing, removed`, so the entry then ends
+  `intent, created, …, failed, [failed, …,] removing, removed`. Such an entry, ending in `removing` without `removed`
+  after a kill, is finished by rule (a) of 8.3 like any other.
 
 **One `removed` per entry (v7.1, review PT-15-3 finding 3).** Whoever removes a job directory (the owner's end step
 5 or recovery) appends `removed` only if, under the same `ledger` acquisition, the entry's latest line is still
 `removing`; otherwise it appends nothing. A removal that finds the path already gone counts as done. No entry
 therefore has two `removed` lines.
 
-`status` and `gc` accept both and nothing else; any other sequence is reported as `internal` in `status`.
+`status` and `gc` accept these sequences and nothing else; any other sequence is reported as `internal` in `status`.
 
 ### 3.4 On Edi
 
@@ -604,12 +673,17 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
   - the command's listed output object, for non-job commands (each prefixed `rounds.<command>/1` in its `schema`
     field). Every such object carries `exit_code` (int) as its last field. This covers the non-zero exits of non-job
     commands that are verdicts rather than refusals: `migration check` 1 (with `failures: [{check, path, detail}]`),
-    `result verify` 3 (with `bad: [{path, expected, actual}]`), `toolchain verify` 2 or 4 (with `mismatches: [..]`) and
-    `gc` 4 (with `board_error`).
+    `result verify` 3 (with `bad: [{path, expected, actual}]`), `toolchain verify` 2 or 4 (with `mismatches: [..]`),
+    `gc` 4 (with `board_error`), and (v7.3 revision 3, review PT-01-13 N1) `nvos inputs verify` 2 (with
+    `mismatches: [..]`) and `nvos catalog generate` 1 (4.17 c), and (v7.3 revision 5) `recover --retry` 4 (with
+    `outcome: "kept"`, 4.16).
 
   Invariant: when the document has an `exit_code` field, the process exit code equals it. A job that reaches an end
   status always prints a result document, never an error document. A job refused before it was created prints an error
-  document.
+  document. Exception (v7.3 revision 4; stated in revision 6, review PT-01-16 F3): a job whose end-step-3 Wine stop
+  fails (3.3) exits `internal` (70) with an error document (`detail: null`, `reason` naming the cause, `job_id`
+  the job's ID, never null; v7.3 revision 7, review PT-01-17 N3), although
+  `logs/job.json` holds its end status; its `result.json` is written later by recovery or `rounds recover --retry`.
 - Without `--json`, stdout is a short human summary. stderr carries progress, then one `refused: <reason>`,
   `usage: <usage line>`, `internal: <reason>` or `error: <reason>` line before a non-zero exit.
 - **Caller identity.** Before PT-32, the caller sets the environment variables `ROUNDS_ROLE`
@@ -620,8 +694,19 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
   - Every command appends to `state/audit.jsonl`.
 - **Waiting.** Job commands wait for the job to end by default.
   - `--no-wait` hands the job to the scheduler of `rounds serve` (4.16), prints the pending document and exits 7.
-  - If `serve` is not running (no listener on `state/rounds.sock`), `--no-wait` is refused (2):
-    `refused: no scheduler (rounds serve is not running)`. Nothing is queued in that case.
+  - If `serve` is not running (no listener on `state/rounds.sock`: the socket file is missing, or `connect`
+    fails), `--no-wait` is refused (2): `refused: no scheduler (rounds serve is not running)`. Nothing is queued in
+    that case, and nothing runs in-process (v7.3 revision 7, review PT-09-1 finding 4). The check is the first step
+    of every job command given `--no-wait` after argument parsing (64) and the role check (2) (v7.3 revision 8,
+    review PT-01-18 N4), before tree resolution, the key lookup, admission or job creation. So
+    it applies equally to a `build` cache hit (4.3): without `serve`, `rounds build <tree> --profile <name>
+    --no-wait` is refused (2) even when the key is published, and never answers with the reused result. With
+    `--json` the refusal is an error document (`exit_code: 2`, `name: "refused"`, `job_id: null`,
+    `detail: null`). When `serve` is running, every `--no-wait` job, a cache hit included, is queued and the
+    command exits 7 with the pending document; `serve` makes the lookup when the job is admitted. Tests (PT-22,
+    with PT-09 for the cache hit): `--no-wait` with no socket file, and with a stale socket file and no listener,
+    exits 2 with no entry in `state/queue/` and no `tmp/jobs/` directory, for a plain build, a cache hit and a gate.
+    Mutant: falling back to an in-process run when the connect fails (caught by the exit code).
   - `rounds result show <job>` gives the result later.
 - **Resolving `<tree>`.** Wherever a tree is accepted, the argument may be:
   - a 40-hex tree ID;
@@ -638,15 +723,15 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
 | Code | Name | Meaning |
 |---:|---|---|
 | 0 | `ok`/`pass` | Done; for a job, status `pass`. Also `--help` and `--version`. |
-| 1 | `fail` | The job ran and its verdict is `fail` (a test or suite failed, a mutant survived, a test passed on base), or a non-job check's verdict is negative (`migration check`, `rounds gen` `differs`/`error`; v7.2). |
+| 1 | `fail` | The job ran and its verdict is `fail` (a test or suite failed, a mutant survived, a test passed on base), or a non-job check's verdict is negative (`migration check`, `rounds gen` `differs`/`error`; v7.2; `nvos catalog generate` `differs`/`error`, v7.3). |
 | 2 | `refused` | A rule, role, precondition or limit forbade it. Nothing was changed. |
 | 3 | `invalid` | The job ran, but its result cannot be trusted: binding mismatch, unrecorded base, stale tree. |
-| 4 | `infra` | Infrastructure failure: timeout of an external step, boot failure after retries, host command failure, lost guest, disk limit, tool crash recovery, push failure. |
+| 4 | `infra` | Infrastructure failure: timeout of an external step, boot failure after retries, host command failure, lost guest, disk limit, tool crash recovery, push failure, a corrupt version registry (2.3, v7.3 revision 8). |
 | 5 | `quarantined` | The slot was quarantined during the job (Xid, foreign change, or uncertain guest state, 8.8). |
 | 6 | `conflict` | `merge`: the rebase conflicted or changed the diff. `work drop`: unsubmitted work. |
 | 7 | `pending` | Accepted and queued with `--no-wait`, or the job is still running (`result show`). |
 | 64 | `usage` | Bad arguments, or no command. The usage line for the command is printed to stderr. |
-| 70 | `internal` | A tool bug: a broken invariant or panic. Recorded with a backtrace in the job log when a job exists. |
+| 70 | `internal` | A tool bug: a broken invariant or panic (for example a registry key whose line has a different tree or profile, 2.3, v7.3 revision 8). Recorded with a backtrace in the job log when a job exists. |
 
 The old `vgpu-rounds` exit 3 ("domain ended before the agent answered") becomes a retried boot event under PT-27
 (4.11). It ends as `infra` (4) only after the retries.
@@ -696,7 +781,7 @@ prints the error document of 4.0 with the change lists in `detail`.
 
 ```
 rounds build <tree> --profile <name> [--verify-repro] [--no-wait]
-rounds build --compare <base-tree> <tree> [--profile <name>]...    (default: every profile in <tree>)
+rounds build --compare <base-tree> <tree> [--profile <name>]...    (default: every profile both trees define, "Profiles compared" below)
 rounds build --which <version>                                      -> {schema:"rounds.which/1", version, key, registry: {..}}
 ```
 
@@ -710,6 +795,34 @@ rounds build --which <version>                                      -> {schema:"
   - A registry line in `versions.jsonl`, on the first build of a key.
 - **Reuse.** A reuse also writes a `build` result, with `artifact.reused = true` and no compile. It MUST return within
   1 s. A reuse does not verify the toolchain, because nothing is compiled.
+- **Admission only when a build runs (v7.3 revision 6, coordinator decision on PT-09-1; scope narrowed in
+  revision 7, coordinator decision on review PT-01-17 R2).** A **cache hit** is exactly a plain
+  `rounds build <tree> --profile <name>` job, **without** `--verify-repro`, whose key is already published as
+  `tmp/artifacts/<key>/` when the job looks it up, and which therefore compiles nothing. Only a cache hit is exempt:
+  it is not a heavy step, and it takes no 8.6 heavy-step admission, no 1 s CPU sample and no `artifact-<key>`.
+  A `--verify-repro` job and a `--compare` job are **never** cache hits, whatever the state of their keys, because
+  they always compile (`--verify-repro` builds both sides in the job's scratch, 6.2 item 1; `--compare` always runs
+  its compare build). Every path that compiles, in any `build` form, passes the 8.6 heavy-step admission (with its
+  1 s sample) under `scheduler` before each compile (for a build that publishes, before it takes `artifact-<key>`);
+  a compile that takes no `artifact-<key>` (the second `--verify-repro` build, a compare build) passes it after
+  any `artifact-<key>` of the job is released, so no holder waits for `scheduler` (8.2; v7.3 revision 8, review
+  PT-01-18 N5); the job's start admission
+  of such a job measures as for any job. A reused `--compare` base side compiles nothing and takes no heavy-step
+  admission of its own. When the key is not published, the build passes that admission under
+  `scheduler`, then releases `scheduler` and takes `artifact-<key>`. If the key was published meanwhile (found
+  again under `artifact-<key>`), the job reuses it, and the admission it already passed is not undone. The job's own
+  start admission (8.6 "Before a job starts") follows the same rule: the lookup is made first, under `scheduler`,
+  and only a cache-hit job is admitted without a measurement, with `admission` =
+  `{checked_utc, cpu_percent: null, mem_percent: null, mem_available_gib: null, free_gib: null, job_dir_gib_max,
+  waited_ms, planned: {cpus: 0, mem_gib: 0}, recent_admitted: [], edi: null}` (6.1). Host admission `stopped` (8.8)
+  and the queue order still apply to a cache hit; only the measurement is skipped. The scheduled
+  `repro-main-default` job (5.1, `--verify-repro`) is therefore always measured and admitted like any other job
+  submitted to `serve` (4.16). Tests (PT-09): a reuse records no heavy-step admission line in `steps.jsonl` and
+  returns within 1 s; a `--verify-repro` job whose key is published records a measured `admission` and two
+  heavy-step admission lines, one per compile; a `--compare` job whose base key is published records a measured
+  `admission` and a heavy-step admission line for the compare build. Mutants: admission before the lookup (the 1 s
+  sample alone breaks the 1 s limit); the cache-hit test without the `--verify-repro` exclusion (caught by the
+  second test).
 - **What is built.** Two `make -C windrivers2` invocations, in this order, with the arguments golden-pinned by
   `BUILD_RECIPE` (2.1):
   1. the package: goal `wddm-trial-package` *alone*, because `Makefile:13–14` rejects any other goal when
@@ -732,6 +845,11 @@ rounds build --which <version>                                      -> {schema:"
   genisoimage -quiet -J -joliet-long -V <iso label> -creation-date <SOURCE_DATE_EPOCH> -o <scratch>/out.iso iso-root
   ```
 
+  `genisoimage` is the path `Verified::program("genisoimage")` of the driver toolchain verified (`Verified::open`)
+  in this job, never a raw `<toolchain>/bin/...` string or a `PATH` lookup; the same holds for every toolchain
+  program the 6.2 replay runs (v7.3 revision 6, coordinator decision on review PT-08-2 F3). The `-o` argument is
+  spelled `<scratch>/out.iso` (absolute), as in the golden argv.
+
   - **Joliet only, no Rock Ridge** (`-r`/`-R` are not passed). Rock Ridge records each file's access and
     status-change times, which the tool cannot fix (the build reads the files, and `ctime` cannot be set). Measured
     on 2026-12-03 (`tmp/runs/PT-01/r6-20261203T1615Z/logs/iso.log`): with fixed times and `-creation-date`, `-J`
@@ -741,23 +859,59 @@ rounds build --which <version>                                      -> {schema:"
     (Debian addition) sets the creation, modification and effective dates of every volume descriptor; without it,
     those dates are the current time (measured: 6 bytes differ).
   - The arguments are part of `BUILD_RECIPE`'s golden argv (2.1).
-- **`--verify-repro`.** Builds the key a second time in a separate scratch directory with a different absolute path,
+- **`--verify-repro`.** Builds the key a second time in `scratch/verify/` (3.3), a different absolute path, on the
+  job's one Wine prefix and Wine `TMPDIR` (8.5) after the first build and its Wine stop (v7.3 revision 8, review
+  PT-01-18 F1),
   with the same identity (2.1) and the same relative `BUILD=../../build` (8.5, v7), and compares every output under
   the rule in 6.2: every file byte-identical. The
   result is `pass` when the outputs are identical and `fail` otherwise.
-- **`--compare` (v6, review PT-01-5 R1; PT-10).** For each profile:
+  **Side A and `artifact-<key>` (v7.3 revision 9, review PT-01-19 F4, coordinator decision).** Side A (`scratch/`)
+  is built as a plain build. When the key is not published, side A passes its heavy-step admission, takes
+  `artifact-<key>`, publishes (or removes its own partial on failure) and releases `artifact-<key>`, all before
+  side B passes its heavy-step admission. The publication never waits for side B and does not depend on the repro
+  outcome. A `fail` result leaves the published artifact in place; it reports that the key did not rebuild to the
+  same bytes. When the key is already published at lookup, side A compiles without taking `artifact-<key>`. The
+  8.2 re-check ("found published once `artifact-<key>` is held, reuse it") does not apply to `--verify-repro`:
+  when the key turns out to be published only once side A holds `artifact-<key>`, the job releases the lock
+  without publishing and still compiles side A, under the admission it already passed. In every case both sides
+  are compiled in the job (6.2 item 1), and the comparison uses side A's outputs, never the published artifact's
+  files. Side A's publish and the release of `artifact-<key>` precede its Wine stop (below, "Wine stop after a
+  build"), as for a plain build, whose publish precedes end step 3; the same holds for a `--compare` base side that
+  publishes (v7.3 revision 10, review PT-01-20 N1). Test (PT-09): for an unpublished key, `steps.jsonl` shows the
+  publish and the `artifact-<key>` release
+  before side B's heavy-step admission line; for a published key, two compile steps and two heavy-step admission
+  lines. Mutant: holding `artifact-<key>` until the comparison.
+- **`--compare` (v6, review PT-01-5 R1; PT-10).** **Profiles compared (v7.3 revision 7, PT-10-1).** Only profiles
+  whose name is in both the base tree's and the candidate tree's `windrivers2/profiles.toml` are compared. Without
+  `--profile`, that is every profile of `<tree>` that the base tree also defines. A named `--profile` that the
+  candidate does not define is refused (2) as an unknown profile (as above). A profile defined only in the candidate
+  (added by the change), or only in the base (removed by the change), is neither built nor compared. It is reported
+  in the build block's `compare_unmatched` (6.1) and never changes the result status. When no profile is in both
+  sides, `compare` is `[]` and the result is `pass`. A new profile is not gated, because only `default` ships
+  binaries (6.8 `default-unchanged`). For each compared profile:
   1. the base side is the base tree's key, built or reused as usual (its own identity, allocated if new);
   2. the candidate side is a **compare build**: the candidate tree with the same profile, toolchain and
      `BUILD_RECIPE`, built with the **base key's identity** (2.1: its `WDDM_DRIVER_VER`, `SOURCE_DATE_EPOCH`,
-     catalogue GUID and signing time, ISO label). A compare build runs in its own scratch directory, allocates no
+     catalogue GUID and signing time, ISO label). A compare build runs in `scratch/compare/candidate/` (3.3; a base side built in the job uses
+     `scratch/compare/base/`), on the job's one Wine prefix and Wine `TMPDIR` (8.5), one build at a time with the
+     8.3 b Wine stop after each (v7.3 revision 8, review PT-01-18 F1); it allocates no
      version, is never published as an artifact and is never reused (it uses the same relative `BUILD=../../build`,
      8.5, so its scratch path is in no output); only its file list (`path`, `sha256`, `bytes`, `role`) is kept, in the `compare` block of the result (6.1) and in the evidence file
-     `evidence/build/compare-<profile>.json` (7.1);
+     `evidence/build/compare-<profile>.json` (7.1); the build log of each side built in the job is kept as
+     `evidence/build/compare-<profile>-base.log` or `evidence/build/compare-<profile>-candidate.log` (7.1; a reused
+     base side has none; v7.3 revision 10, review PT-01-20 N5);
   3. every shipped file (6.2 `files[]`, the ISO included) is compared byte for byte; no normalisation applies.
      The **gated set** (v7, review PT-01-6 R3) is every file whose `role` is not `test` or `iso`, that is, the
      driver package. `test` files and the ISO are compared and listed too, but each `differs` entry carries `gated`
      (bool), and only `gated: true` entries can fail `default-unchanged` (6.8). The ISO is not gated because it
      contains the test programs; the package files inside it are gated as files.
+
+  **Where each build goes (v7.3 revision 9, review PT-01-19 F2).** With an unpublished base key, the base side is
+  built first, in `scratch/compare/base/`, and the compare build follows in `scratch/compare/candidate/`. With a
+  published base key, the base side is reused and the compare build in `scratch/compare/candidate/` is the
+  profile's only build. No `--compare` build and no `default-unchanged` build uses `scratch/` itself (3.3). Before
+  each compared profile's first build, the tool removes the previous profile's side directories (3.3), so no
+  profile's `build/` holds another profile's files.
 
   A difference is listed per path with both digests and `gated`. The result is `pass`, carrying the `compare` block.
   The gate (6.8 `default-unchanged`) turns a `gated: true` difference in a `gated = true` change into `fail`. Because a change that does not touch
@@ -769,6 +923,22 @@ rounds build --which <version>                                      -> {schema:"
   `default-unchanged` pass (v7). The candidate's own artifact (with its own identity) is built separately when something needs it,
   never by `--compare`. The artifacts of the current `main` tree are kept as the usual compare base under the named
   retention exception D7-E1 (4.14).
+- **Wine stop after a build (v7.3 revision 9, review PT-01-19 F3, coordinator decision).** After each build of a
+  job (3.3 build sides) and before the next one starts, the tool runs the procedure "Wine stop" of 8.3 b
+  unchanged. No `-k` runs when `S(P)` is empty; otherwise at most one runs, and its exit status is recorded, never
+  judged. A failed stop (cause `toolchain-unverified`, `kill-timeout`, `server-alive` or `scan-error`) ends the
+  job `infra` (4; the result's status; the process exit follows 3.3 step 3, so a job-end stop that also fails
+  exits `internal` (70) and keeps the job; v7.3 revision 10, review PT-01-20 N2), and its `summary` names the
+  cause. No further build of the job starts, and nothing more is compared. The `compare` block keeps the entries
+  of the profiles whose comparison was recorded before the failed stop and has none for the profile being built.
+  A `--verify-repro` job whose stop after side A fails has `repro` null (v7.3 revision 11, review PT-01-21 N4).
+  In a gate job, the `default-unchanged` suite ends `infra` with the cause in its suite log, and the
+  gate ends there, exactly as after a failed Wine suite stop (6.4). `P` is not removed or re-copied: the prefix
+  stays for the job-end stop (end step 3, 3.3), which runs its own stop as always and keeps the job for recovery
+  if `P` still cannot be stopped (8.3 b, 8.4), and then for `rounds recover --retry` (4.16; coordinator decision
+  on 15.2 O3, opened in revision 4). An artifact that the job already published stays published. Test (PT-09):
+  with a stubbed `S(P)` that never empties after `--verify-repro` side A, the job ends `infra` and has no step
+  line for side B. Mutant: continuing to side B after the failed stop.
 - **Environment and toolchain.** The tool sets the build environment entirely (8.5). Before every compile, the driver
   toolchain is verified (4.4). A mismatch is refused (2): `refused: toolchain <digest> modified: <path>`.
 
@@ -779,6 +949,17 @@ rounds toolchain import <staging-dir> --system-list <file>   (coordinator) -> {s
 rounds toolchain verify [<digest>|rust-1.100.0]                            -> 0 if it matches, 2 otherwise
 rounds toolchain list                                                      -> {schema:"rounds.toolchain-list/1", toolchains:[..]}
 ```
+
+**`toolchain verify` without a name (v7.3 revision 6, coordinator decision on review PT-08-2 F5).** It verifies
+the driver toolchain named by `[toolchain] driver` of `config/rounds.toml` (1.6, 5.1). The minimum `[toolchain]`
+keys are `driver` (64 lowercase hex, a published `tmp/toolchain/<digest>/`) and `rust` (`"rust-1.100.0"`, 1.3);
+builds and driver gate suites need `driver`, the tool suites need `rust`, and nothing else in `[toolchain]` is
+read. Without a name, a missing `rounds.toml` is refused (2) `refused: missing tools/rounds/config/rounds.toml`, and
+a file without `[toolchain]` or without a string `driver` is refused (2) `refused: missing [toolchain].driver` (the
+message main prints, `rounds-cli/src/toolchain.rs`); a `driver` value that is not 64 lowercase hex is refused (2)
+`refused: invalid [toolchain].driver`. Each refusal is an error document (4.0) and verifies nothing. Until PT-12's
+`self install` provides the installed `config/`, the development binary reads
+`W/src/tools/rounds/config/rounds.toml`, as main does; from the first `self install` on, only 1.6 applies.
 
 The driver toolchain has a copied part and a system part. Both are listed in its `MANIFEST`. `MANIFEST` uses the
 format of 1.3, with a first field naming the line kind:
@@ -817,6 +998,29 @@ system list expands to one `system` line per regular file below it.
   Measured on 2026-12-03 (`tmp/runs/PT-01/r4-20261203T1300Z`): a `wddm-trial-package` build of base `26ec255bb`
   with exactly this layout produced an `osvgpu-compiler-notices.txt` byte-identical to trial 2800's
   (`2fbf3b09…`, which used the full Mesa tree).
+- `d3dcompiler/d3dcompiler_47.dll` (v7.3, PT-20-4 review finding 2): Microsoft's x64 `d3dcompiler_47.dll`, the
+  `UMD_SWEEP_D3DCOMPILER` input of the `umd-sweep` goal (6.4 `offline-goals`). The import takes the same bytes as the
+  retained F368 copy below (the kit staging `tmp/toolchains/windows-10.0.26100.0/sdk` has no `Redist/`, so the
+  redistributable path could not be confirmed; v7.3 revision 3, review PT-01-13 N11). The copy that `tools/umd_sweep.sh` runs used, retained read-only
+  in `tmp/runs/F368/20261203T0850Z/default/umd-sweep/run/generate/`, is 4,691,496 bytes with SHA-256
+  `9489124759292316d11eae5ffb67b74bfaf0e1853b968137b047567f31c76232`. The first import with this entry uses that
+  digest unless `--shader-compiler-note` records why it differs. A missing file is a refusal (required content, below).
+  No build reads it and no package ships it. It changes the toolchain digest, so it arrives with the coordinator's
+  next `toolchain import`.
+
+  **Sequencing rule** (v7.3 revision 3, review PT-01-13 R3). Verification checks the required content of the
+  running tool (4.4 "Required content", 4.5) on every open, not only at import. A toolchain imported without a path
+  that is later made required therefore fails verification, which under 4.5 makes every gate `infra` and refuses
+  every build. So:
+  - PT-07's patch that adds `d3dcompiler/` to the required content lands **before** the coordinator's first driver
+    `toolchain import` (today `tmp/toolchain/` holds only the Rust toolchain, so no driver toolchain exists yet);
+  - PT-40's snapshot import and its legacy recording depend on that first driver import (4.17 "First snapshot and
+    recording");
+  - any later addition to the required content ships together with a re-import.
+
+  Before PT-07's patch, a toolchain without the file is valid, and `offline-goals` records goal `umd-sweep` as
+  `cannot-run` (exit null) without running `make` when `d3dcompiler/d3dcompiler_47.dll` is not a `file` line of the
+  verified toolchain.
 - `wine-base/`, the read-only Wine base prefix that `toolchain import` creates itself (below).
 - `SYSTEM-VERSIONS` (below).
 - **Not in the toolchain:** `extra.mk` and the `windres` wrapper. `extra.mk` held two switch registrations
@@ -882,11 +1086,28 @@ not exist in the view; the Wine measurement below passes without them.
   programs other goals and the tool suites need):
   - build: `make`, `dash` and `sh` (`/bin/sh` → `dash`; v5, needed by every recipe and by Wine's wrapper scripts),
     `bash`, `basename`, `cat`, `cmp`, `cp`, `cut`, `dirname`, `env`, `getopt`,
-    `mkdir`, `mv`, `rm`, `sed`, `sha1sum`, `sha256sum`, `sort`, `tee`, `tr`, `wc`, `test`, `printf`, `true`, `false`;
+    `mkdir`, `mv`, `rm`, `sed`, `sha1sum`, `sha256sum`, `sort`, `tee`, `tr`, `wc`, `test`, `printf`, `true`, `false`,
+    and (v7.3 revision 6, coordinator decision on review PT-12-2 F5) `grep` and `tail` (the host-test guard,
+    `windrivers2/mk/check-host-test.mk:25-26`) and `realpath` (`Makefile:126-133` `native-etw-collector` and
+    `:1807-1815` `opencl-discovery-*`; opt-in goals outside the gate, pinned so that no recipe of the tree needs a
+    program outside the list), and `timeout` (`/usr/bin/timeout`; `windrivers2/mk/tests/d3d11-clear-test.mk:16`,
+    `d3d11-default-sampler-test.mk:23`, `d3d11-picture-probe-cli.mk:10`: the probe CLI goals, outside the gate
+    today; v7.3 revision 7, review PT-01-17 R4);
   - compilers: `clang`, `clang++`, `lld-link` (`/usr/lib/llvm-21/bin/{clang,lld,llvm-readobj}` resolved), host `gcc`,
-    `g++`, `cc` and `ld` (`/usr/bin/x86_64-linux-gnu-gcc-16` and `/usr/bin/x86_64-linux-gnu-ld.bfd` resolved);
+    `g++`, `cc` and `ld` (`/usr/bin/x86_64-linux-gnu-gcc-16` and `/usr/bin/x86_64-linux-gnu-ld.bfd` resolved),
+    and host `as` (`/usr/bin/x86_64-linux-gnu-as`; v7.3 revision 6, PT-12-2 F5: host `gcc`/`cc` run it by name
+    and fail with `cannot execute 'as'` without it);
+  - `spirv-as` (`/usr/bin/spirv-as`, `SPIRV_AS ?= spirv-as`, `Makefile:1425`; goal `vulkan-raster-state-replay`;
+    v7.3 revision 6, PT-12-2 F5) and `spirv-val` (`/usr/bin/spirv-val`, `SPIRV_VAL ?= spirv-val`,
+    `mk/tests/vulkan-storage-images-test.mk:12`, run at `:32`; goal `vulkan-storage-images-shaders`; v7.3 revision
+    7, review PT-01-17 R4);
     `x86_64-w64-mingw32-{gcc,g++,gcc-posix,g++-posix,as,ld,ld.bfd,objdump,strip,windres}` and the same set for
-    `i686-w64-mingw32-`;
+    `i686-w64-mingw32-`; `x86_64-w64-mingw32-ar` (v7.3 revision 4, PT-07-4 review finding 5: PT-07-3 pins it for
+    the native harness library, `inputs.rs` `PROGRAMS`; it changes the toolchain digest; there is no `i686` `ar`) and `x86_64-w64-mingw32-dlltool` (v7.3 revision 7, review PT-01-17 R4: the
+    loader import libraries of
+    `mk/tests/vulkan-{allocation-churn,storage-images,maintenance3-execution,memory-allocation-boundary}-test.mk`,
+    literal at `vulkan-allocation-churn-test.mk:14` and `$(subst -gcc,-dlltool,$(WINCC))` in the other three;
+    needed by `rounds build` once a manifest names one of those programs; there is no `i686` `dlltool`);
   - signing and packaging: `openssl`, `osslsigncode`, `genisoimage`, `isoinfo`, `isovfy`;
   - `python3` (`/usr/bin/python3.14`) until PT-43; `ccache`;
   - Wine (v5, review PT-01-4 S3, measured below): `wine`, `wineserver`, `wineboot`, and the names Debian's wrapper
@@ -900,6 +1121,31 @@ not exist in the view; the Wine measurement below passes without them.
   - `cc` and `ld` are also what Rust's musl target links through (1.2). The reviewer measured `linker 'cc' not
     found`, then `cannot find 'ld'`; with `cc` and `ld` alone next to the Rust `bin/`, a musl build links (measured
     again in this run). The tool suites therefore use this toolchain's `bin/` (8.5).
+  - **Recipe scan (v7.3 revision 6, PT-12-2 F5; scope corrected in revision 7, review PT-01-17 R4).** The recipes
+    of `windrivers2/Makefile` and every file it includes (`mk/*.mk`, `mk/trial-switches/*.mk` (`Makefile:156`; none
+    exist today), `mk/host-tests/*.mk`, and the `-include`d `tests/gl_rules/*.mk` and `mk/tests/*.mk`,
+    `Makefile:1900-1902`) at `cfdf400e1` were scanned for every program they run under
+    `PATH=<scratch>/bin:<toolchain>/bin`: recipe first words, `$$(...)` and `$(shell ...)` substitutions, pipeline
+    stages and the `?=` tool variables (`CC`, `WINDOWS_TEST_RUNNER`, `WINAR`, `CLANG`, `CLANGXX`, `LLD_LINK`,
+    `WINRC`, `OSVGPU_SIGN`, `OPENSSL`, `WIN32CC`, `WIN32RC`, `WIN32CXX`, `SPIRV_AS`, `SPIRV_VAL`, `OPENCL_CC`,
+    `OPENCL_WINCC`), plus `$(subst -gcc,-dlltool,$(WINCC))`. Outside the list above they call only `grep`, `tail`,
+    `realpath`, `timeout`, `spirv-as`, `spirv-val` and `x86_64-w64-mingw32-dlltool`, plus `as` through host `gcc`;
+    shell builtins (`echo`, `case`, `set`, `exit`, `cd`) need no program. A `make -nB` dry run of
+    `wddm-trial-package`, the manifest programs, `test`, `test-c`, the gate suites' goals and the 19 offline goals
+    reaches none outside the list (review PT-01-17). The recipe changes between `cfdf400e1` and `a51f420c2`
+    (`mk/host-tests/305-c_test_umd_sweep_list.mk`, `mk/tests/umd-sweep.mk`) add only `mkdir`, `printf`, `mv`,
+    `cp` and `test`, all in the list (revision 7). **Scan method:** tokenize every included file and keep each
+    token that names an executable in `/usr/bin` or `/bin`, take away the listed programs and the multicall names,
+    and read each remaining hit in context; then confirm with the dry run above (`WINDOWS_TEST_RUNNER=/bin/false`,
+    and `BUILD`, `HOME`, `TMPDIR` and `WINEPREFIX` in a run directory). A later change that adds a recipe program
+    repeats this scan for the files it touches and names the program in its handoff. The list (`inputs.rs`
+    `PROGRAMS`) therefore gains exactly these eight (`grep`, `tail`, `realpath`, `timeout`, `spirv-as`,
+    `spirv-val`, `x86_64-w64-mingw32-dlltool`, host `as`), PT-07-6 (`a32272b5b`) pinned the first five (`grep`, `tail`, `realpath`, `spirv-as`, host `as`); the next PT-07
+    patch (PT-07-7) adds `timeout`, `spirv-val` and `x86_64-w64-mingw32-dlltool` and lands before the coordinator's
+    driver `toolchain import`, so **one** import still covers all eight (v7.3 revision 8, review PT-01-18 F2); this changes the driver toolchain digest, so PT-07 imports a new toolchain
+    and the gate and `rounds.toml` `[toolchain] driver` move to it. Programs that the recipes' Python scripts start
+    (until PT-43) are not visible to this scan; a missing one fails closed in the view with `not found`, and the
+    builder reports it as a contract request.
 - **Directory roots** (hashed file by file): `/usr/lib/gcc/x86_64-w64-mingw32/16-posix/`,
   `/usr/lib/gcc/i686-w64-mingw32/16-posix/`, `/usr/x86_64-w64-mingw32/`, `/usr/i686-w64-mingw32/`,
   `/usr/share/mingw-w64/` (the mingw headers the `include/` symlinks point to), `/usr/lib/llvm-21/lib/clang/`
@@ -944,7 +1190,7 @@ not exist in the view; the Wine measurement below passes without them.
 
 `toolchain import` refuses (2) a staging directory or system list that lacks any of: the copied paths above (the
 `shader-compiler/` table exactly, with the listed digests unless `--shader-compiler-note <text>` records why they
-differ), every program in the list above, `cc`, `ld`, both mingw copyright files, both Vulkan header roots, `vk.xml`,
+differ), `d3dcompiler/d3dcompiler_47.dll` (v7.3), every program in the list above, `cc`, `ld`, both mingw copyright files, both Vulkan header roots, `vk.xml`,
 `/etc/ssl/openssl.cnf` and `/usr/lib/wine/wine-prefix`, or whose library closure has an unresolved name. The refusal
 names each missing path. This catches a missing *file*, not only a missing
 program.
@@ -965,13 +1211,23 @@ bwrap --die-with-parent --unshare-net --unshare-ipc --unshare-uts --proc /proc -
       --ro-bind <toolchain> <toolchain>
       --ro-bind <rounds-exe> <rounds-exe>   the running `rounds` binary (v5, R2)
       --bind <scratch> <scratch> --bind <tmp/cache/cc/<digest>> <same>
-      --chdir <scratch>/src/windrivers2 -- <command>
+      --chdir <side>/src/windrivers2 -- <command>
 ```
 
 - `bwrap` is `/usr/bin/bwrap` from `bubblewrap` 0.13.1 (installed). It is itself a `system` line, run outside the
   view. The argument list is generated by `rounds-core::toolchain::view_args`, passed on a file descriptor
   (`--args <fd>`), and golden-tested. No `--new-session`: the step's process group (3.3, 8.3 b) contains `bwrap`
   and everything below it.
+- **Build sides (v7.3 revision 9, review PT-01-19 F1).** `<scratch>` in the `--bind` line is always the job's
+  `tmp/jobs/<job-id>/scratch/`, also for a build side of 3.3 (`scratch/verify/`, `scratch/compare/base/`,
+  `scratch/compare/candidate/`). Only `--chdir` names the side; `<side>` is `<scratch>` for a build that uses
+  `scratch/` itself. Since every side lies below the job's scratch, the one bind makes the side's own paths
+  (3.3) visible too. So `WINEPREFIX=<scratch>/wine`, `TMPDIR=<scratch>/tmp` and the 8.3 b `P` are the same paths
+  inside and outside the view for every build of the job. `view_args` already takes `scratch` and `cwd`
+  separately; `Build::make` passes the job's scratch as `scratch` and `<side>/src/windrivers2` as `cwd`. Test
+  (PT-07): a make in `scratch/verify/` inside the view reads `$WINEPREFIX/system.reg` and creates a file in
+  `$TMPDIR`, both under the job's `scratch/`. Mutant: binding the side directory instead of the job's scratch
+  (caught by that test).
 - **The `rounds` binary in the view (v5, review PT-01-4 R2).** The multicall links in `<scratch>/bin`
   (`x86_64-w64-mingw32-gcc-posix`, `osvgpu-catgen`, `osvgpu-sign` (v6), `osvgpu-gen` (v7.2, 4.18); `deny-bin/` for `make-test`, 6.4) point to
   the running `rounds` binary, so `view_args` takes its path as an argument (`rounds_exe: &Path`) and binds it read-only at the same path.
@@ -1056,6 +1312,85 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
     ctime_ns, inode, sha256)`. A file whose stat tuple is unchanged is not rehashed. `ctime` cannot be set by a user,
     so any write is noticed.
   - Before every compile, the build runs this verification.
+- **Toolchain executables (v7.3, PT-12-1 note on PT-15 `stop_wine`).** The tool runs toolchain programs by the
+  path `<toolchain>/bin/<name>`. Examples are `wineserver -k` (3.3 step 3, 8.3 b), `wine` as `WINDOWS_TEST_RUNNER`
+  and `osslsigncode` in `osvgpu-sign`. Each `bin/` entry is a symlink by design (above). Such a path is validated
+  **through the verified toolchain**, never through the state-path guard (`State::path`, PT-15). That guard is
+  for tool-owned paths under `tmp/state/`, `tmp/jobs/` and `tmp/runs/`, and it refuses symlinks. The rule:
+  1. `<toolchain>` is the published directory `tmp/toolchain/<digest>/` of a toolchain whose inventory verified in
+     this job or command (`rounds-core::toolchain::Verified`: every line, no extra file). Job finish and recovery
+     (3.3 step 3, 8.3 b) use the inventory check alone (`Verified::open_inventory`), without the required-content
+     check, so that a job started on an older toolchain can still be cleaned up (v7.3 revision 3, review PT-01-13
+     R5). `<name>` is one path component.
+     **Inventory-only verification (v7.3 revision 4, PT-15-5 review F4), as built on main `2b7c2cdee`.**
+     `Verified::open_inventory(toolchains: &Path, name: &str) -> io::Result<Verified>` (crate-visible) canonicalises
+     `<toolchains>/<name>`, checks the manifest digest, rehashes every `file` and `system` line through the stat
+     cache, checks every `link` target and walks the copied part and every included system root for extra files:
+     every check of `toolchain verify` (8.4). It does **not** run the import requirements check
+     (`provision::check_manifest_requirements`: required staging content, every `PROGRAMS` link ending at a `system`
+     line). `Verified::open(toolchains, name) -> io::Result<Verified>` is `open_inventory` followed by that check for
+     a driver toolchain; builds, gate suites and `toolchain verify` use `open`. Wine cleanup (8.3 b "Wine stop") uses
+     `open_inventory`, and only while a process of the job's prefix is alive. `program()` proves the one chain
+     cleanup needs, so the requirements check adds nothing there. `open_inventory` stops with `TimedOut` once it has
+     spent 600 s (checked before each manifest line); the job-start verification normally warms the stat cache.
+  2. `bin/<name>` is resolved one link at a time. Every link met (the `bin/` entry itself and each later link) must
+     be a symlink that the manifest records as a `link` line: for the `bin/` entry the relative path `bin/<name>`,
+     as PT-07 records it; outside the root, its absolute path. The chain ends at a regular file that is a `file` line below `<toolchain>` or a `system` line. Any
+     other target is a failed verification (4.5 for the gate; refused (2) elsewhere, as 8.4 `toolchain verify`).
+     Examples are a missing entry, a link that is not in the manifest, a target that differs from its `link` line,
+     a cycle, or a `..` that leaves the allowed roots (below).
+     **Normalization and `..` targets (v7.3 revision 4, PT-07-4 review finding 4, replacing the r3 refusal of every
+     `..`).** On this host the chains of `clang`, `clang++`, `lld-link` and `wineboot` go through relative `..`
+     targets (for example `/usr/bin/clang-21 → ../lib/llvm-21/bin/clang`, `/usr/bin/wineboot-stable →
+     ../libexec/wine/apploader`); PT-07's manifest records 3,468 such `link` lines. They are accepted under this
+     rule, which is the kernel's own resolution written out:
+     - The resolver walks a path one component at a time from `/`, keeping `P`, the **physical prefix**: every
+       component of `P` has been checked with `lstat` and is a directory that is not a symlink (or `P` is `/`).
+       - `Normal(c)`: `lstat(P/c)`. A symlink is a hop (below); anything else is appended to `P`.
+       - `CurDir` (`.`): skipped.
+       - `ParentDir` (`..`): removes the last component of `P`; at `/` it stays `/`. Because `P` is physical, this
+         equals the kernel's `..` (no bind mounts are involved; the view binds every path at its own place).
+       - `RootDir`: `P` becomes `/`.
+     - **A hop** at `P/c`: the link is looked up in the manifest by its key, `P/c` relative to `<toolchain>` when it is
+       below it and absolute otherwise. It must be a `link` line whose recorded target is byte-equal to
+       `readlink(P/c)`, `..` and `.` included. The walk then restarts on the path `target` (absolute) or `P/target`
+       (relative), followed by the components not yet walked, with `P` = `/`. At most 40 hops per program (the
+       kernel's limit); the 41st is a failed verification.
+     - **Allowed roots.** After the components of each hop's target are walked, the resolved destination `D` (the
+       physical path the hop's target reaches before any further hop it triggers; each further hop is checked in its
+       own right; v7.3 revision 6, review PT-01-16 N5) must be
+       below `<toolchain>`, or be a manifest `link` or `system` path, or be a directory that is a proper ancestor of a
+       manifest `system` path (for directory links such as `/bin → usr/bin`). A link below `<toolchain>` whose
+       target walks above `<toolchain>` (for example `bin/x → ../../x`) is refused, whatever `D` is: a link below the
+       root leaves it only through an absolute target. PT-07 writes the `bin/` program links absolute
+       (`provision.rs` `versions`) and the catalogue-tool links as `../<path>`, which stay in the root. The end of the chain is a `file` or `system` line,
+       as above.
+     - Keys are always formed from the normalized `P`, never from a string that still holds `..`, so a `link` key, a
+       `file` key (by `strip_prefix(<toolchain>)`) and a `system` key are looked up exactly as import recorded them
+       (`provision.rs` `System::resolve` builds them the same way).
+     Tests (PT-07, with the import check below): the recorded `/usr/bin/clang-21 → ../lib/llvm-21/bin/clang` shape is
+     accepted; the same link with a different target string, a `..` link that is not in the manifest, a root link
+     `bin/x → ../../x`, and `..` at `/` (`/../usr/bin/x` resolves as `/usr/bin/x`) are each tested; mutants: lexical
+     `..` on the unresolved string (`a/link/..`), the target compare removed.
+  3. The program is then executed by its `bin/` path, and the kernel follows the same links. Verification already
+     checked the target's bytes (hash or stat cache). The stat cache is kept per final target, not per link.
+
+  `Verified::program(&self, name: &str) -> io::Result<PathBuf>` (a mismatch is `InvalidData`, `refused: toolchain
+  <digest> modified: bin/<name>`; v7.3 revision 3, review PT-01-13 R5) is the only way the tool names a toolchain program.
+  It returns the unresolved `<toolchain>/bin/<name>` path (rule 3); the link chain is resolved only to check it, at
+  most 40 links (the kernel's limit), restarting from `/` at each link with relative targets taken against the
+  link's physical parent (v7.3 revision 4, as built and reviewed in PT-15-5).
+  **Import checks the same rule (v7.3 revision 4, PT-15-5 review F5 as corrected by the PT-07-4 review finding 4;
+  PT-07).** One resolver implements rule 2, as a function of `(root, manifest entries, name)`; `program()` calls it
+  on a verified toolchain, and PT-07's `check_manifest_requirements` calls it on the staged manifest for every
+  `PROGRAMS` name, refusing the import (2) with `refused: toolchain program <name> does not resolve: <reason>`. A
+  chain that would fail at use therefore fails at import. Import's `System::resolve` already resolves `..` against
+  the physical prefix, so every `PROGRAMS` chain of this host is expected to pass; PT-07's handoff shows it on a real
+  import. PT-07 lands the resolver change and the import check in one patch, with the tests and mutants above and an import test whose `bin/<name>` chain is refused
+  (expected refusal at import).
+  PT-15's `stop_wine` uses `program("wineserver")` and is unchanged by the `..` rule. Its test builds a PT-07-shaped
+  toolchain in a temporary directory, with `bin/wineserver` a symlink to a `system`-line file through one `link`
+  line. The test expects that path to be accepted, and a symlink outside the manifest to be refused.
 - **Current toolchain.** Named in 5.1 (`[toolchain] driver = "<digest>"`).
 - **Import staging.** `toolchain import` writes `tmp/toolchain/<digest>.partial.<job>/` (ledger kind
   `toolchain-partial`), then renames it to `tmp/toolchain/<digest>/` (kind `toolchain`).
@@ -1164,7 +1499,9 @@ rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cac
 ```
 
 - Runs every suite in `gate.toml` (6.4), or only the named suites. A run restricted with `--suite` is never cached and
-  cannot satisfy `submit`, `merge` or `run`. Bounded parallelism follows 8.6.
+  cannot satisfy `submit`, `merge` or `run`. Bounded parallelism follows 8.6, except that suites whose `needs`
+  include `wine`, `offline-goals` goals and the builds of `default-unchanged` run one at a time on the job's one
+  prefix (6.4 "Wine stop after a gate suite", v7.3 revisions 7 and 8).
 - **Cache key.** The SHA-256 of this text:
 
   ```
@@ -1182,26 +1519,68 @@ rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cac
     There is no separate gate recipe number.
   - The card and base are in the key because the change-dependent suites read `changes/<card>/` and compare against
     the base.
-- A cached `pass` returns at once with `cache.hit = true`. Failures are never cached.
+- A cached `pass` returns with `cache.hit = true` once every toolchain that the selected suites need is `verified`
+  by the `toolchain-verify` step below (v7.3 revision 3, review PT-01-13 N2: an `absent` toolchain also yields no
+  hit, and the cache key has no digest to name it). With the stat
+  cache (4.4) that step is fast. Failures are never cached. (v7.3, PT-12-1: v7.2 returned a cached pass before
+  verification.)
 - **Change-dependent suites** run when `--card` is given and `changes/<card>/change.toml` exists in the tree:
   `fails-on-base`, `mutants` and `default-unchanged` (6.8). They need `--base`. `submit` and `merge` always pass
   `--card` and `--base`.
-- A suite whose `needs` are not available is `skipped-missing`, which makes the gate `fail`. Availability is decided
-  once per gate job, before any suite runs, from the current driver toolchain (5.1) after it verifies (4.4):
+- **Toolchains are verified as units (v7.3, PT-12-1; coordinator decision 2026-12-03).** The gate job's first step
+  after admission is `toolchain-verify`. It runs before the cache lookup and before any suite.
+  - The step checks the driver toolchain named in 5.1 with the full PT-07 verification (4.4: every line, the
+    required content and no extra file). It checks the Rust toolchain with `rounds toolchain verify rust-1.100.0`.
+    It covers only toolchains that some selected suite needs (table below). Each toolchain gets one status:
+    - `verified`: the toolchain passed;
+    - `absent`: the toolchain cannot be used. For the driver toolchain, 5.1 names no digest or
+      `tmp/toolchain/<digest>/` does not exist. For Rust, `tmp/toolchain/rust-1.100.0/` does not exist;
+    - `failed`: the directory exists but does not verify. Examples are a missing Wine, `wine-base/system.reg`, MinGW
+      program or kit file, a changed byte, an extra file or a `bin/` link outside the manifest (4.4 "Toolchain
+      executables"). It is also `failed` when the check cannot finish (an I/O error, or the 600 s limit of 8.4).
+  - **`failed` is an infra refusal of the gate.** No suite runs. The job ends with status `infra` and exit 4 (4.1).
+    This reading is confirmed (v7.3, coordinator answer to 15.2 item 5): never a pre-job refusal (exit 2).
+    It writes a result document with `gate.suites = []` and `gate.toolchain_check` (6.1), plus an `infra_events`
+    entry of kind `toolchain-unverified` whose `detail` names the toolchain. Nothing is cached. A failed toolchain is
+    never `skipped-missing`. The job does not try to decide which suites could have run without the missing part.
+  - **`skipped-missing` covers only prerequisites outside a verified toolchain.** These are an `absent` toolchain
+    that a suite needs, and `compare-unavailable` (below). Each such suite gets status `skipped-missing` with a
+    `skip_reason` (6.1). The other suites run. The gate is `fail`.
 
-  | `needs` | Available when |
-  |---|---|
-  | `host` | always |
-  | `wdk` | the copied part has `sdk/` and `wdk/` with at least one file each |
-  | `wine` | the system part lists `wine` and `wineserver`, and the copied part has `wine-base/system.reg` |
-  | `mingw` | the toolchain `bin/` has `x86_64-w64-mingw32-gcc` and `x86_64-w64-mingw32-windres` |
-  | `rust` | `rounds toolchain verify rust-1.100.0` passes |
+  Today every host program that a suite runs is a `system` line of the driver toolchain (4.4). So a "host tool
+  absent" cannot be a separate case: a missing one is a failed verification. A suite that needs a program outside
+  both toolchains would need a contract change first.
 
-  A toolchain that fails to verify is a refusal (2) of the whole gate, not `skipped-missing`.
-- **Writes.** `tmp/runs/<job>/result.json` (kind `gate`), the per-suite logs under `evidence/gate/<suite>/`, and
-  `state/gate/<key>.json` on pass.
-- **Exit codes.** 0 pass, 1 fail, 2 refused (unknown suite or tree, toolchain modified), 4 infra (disk limit, a
-  toolchain that cannot be read, or a recovered crash).
+  | `needs` | Toolchain the suite needs | `skip_reason` when that toolchain is `absent` |
+  |---|---|---|
+  | `host` | the driver toolchain, if the suite runs `make` or is the builtin `generated`, `gen-parity`, `offline-goals` or `inventory-live` (6.4); otherwise none | `no-driver-toolchain` |
+  | `wdk`, `wine`, `mingw` | the driver toolchain (a verified driver toolchain always contains all three, 4.4 required content) | `no-driver-toolchain` |
+  | `rust` | the Rust toolchain and the driver toolchain (8.5: the tool-suite `PATH` takes `cc` and `ld` from the driver toolchain's `bin/`; v7.3 revision 3, review PT-01-13 R2) | `no-driver-toolchain` when the driver toolchain is `absent` (also when both are, 6.1); `no-rust-toolchain` when only the Rust toolchain is `absent` |
+
+  So `wdk`, `wine` and `mingw` no longer test parts of the toolchain one by one. They stay in `gate.toml` as
+  documentation and for the Wine prefix copy (8.5: the job makes its one copy only when a selected suite has `wine`; all such suites share it, 6.4, v7.3 revision 7).
+- **`default-unchanged` until PT-10 lands (v7.3, PT-12-1 note).** PT-12 implements the suite as a call to the hook
+  `rounds_core::gate::default_unchanged(job, base_tree, tree) -> Result<DefaultUnchanged, Unavailable>`. Until PT-10
+  provides the hook's body, the hook returns `Unavailable`. The suite is then `skipped-missing` with
+  `skip_reason: "compare-unavailable"`, `gate.default_unchanged` is `null`, and the gate is `fail`. This affects
+  only runs where the change-dependent suites run (`--card` with a `change.toml`). Gates without them are not
+  affected. No status lets such a gate pass without the comparison (brief rule 6).
+
+  **What PT-10 provides:** the hook's body. It runs 4.3 `--compare` for profile `default`: the base key built or
+  reused, then the compare build under the base key's identity. It is the same code path as `rounds build --compare`,
+  inside the gate job, with no separate job; its builds use the 3.3 build sides `scratch/compare/base/` and
+  `scratch/compare/candidate/` on the gate job's one Wine prefix and `TMPDIR`, one after another and never
+  beside a Wine suite, with the 8.3 b Wine stop after each build (v7.3 revision 8, review PT-01-18 F1). It returns the `compare[]` entry of 6.1 for `default`. The gate maps
+  that entry to `default_unchanged` (6.1, 6.8): `declared_gated` from `change.toml`, `differs` copied,
+  `candidate_only_profiles` from the two `profiles.toml` files (6.8, v7.3 revision 7), `accepted` by the 6.1 rule. A build failure on either side is suite status `fail`, and the build log is the suite log.
+  `compare-unavailable` is not used after that. PT-10's test runs a gate on its three 4.3 trees and expects
+  `default-unchanged` to be `pass`, `fail` and `pass` in turn.
+- **Writes.** `tmp/runs/<job>/result.json` (kind `gate`), the per-suite logs under `evidence/gate/<suite>/`, the
+  `toolchain-verify` report `evidence/gate/toolchain-verify.json` (v7.3: the `toolchain_check` object with every
+  failure), and `state/gate/<key>.json` on pass.
+- **Exit codes.** 0 pass, 1 fail (`skipped-missing` included), 2 refused (unknown suite or tree; nothing was
+  created), 4 infra (a `failed` toolchain (v7.3; v7.2 made a modified toolchain a refusal (2)), disk limit, or a
+  recovered crash).
 
 ### 4.6 `rounds submit` (PT-16)
 
@@ -1215,8 +1594,24 @@ characters, a single line.
 
 1. Refused (2) if the clone has unstaged changes to tracked files or untracked non-ignored files. It lists them. The
    agent stages or deletes them; the submission is exactly the index.
-2. Writes the index tree, then creates one commit on the clone's base. The message is in the fixed format (4.8),
-   with the trailers `Rounds-Card`, `Rounds-Base` and `Rounds-Submitted-By`.
+2. Writes the index tree. If it equals the base commit's tree, the submission is refused (2) `refused: nothing to
+   submit (the index tree equals the base tree)` (v7.3 revision 5, PT-16-1 question 4: every submission has a
+   non-empty diff, so its patch ID is defined, 6.5). Then creates one commit on the clone's base. The message is
+   this fixed format (v7.3 revision 5, PT-16-1 question 3; the queue, review, gate and native lines of 4.8 belong
+   to the merge commit only, because none of them exists yet at submit):
+
+   ```
+   <title> (#<card>)
+
+   Rounds-Card: <card>
+   Rounds-Base: <base commit, 40 hex>
+   Rounds-Submitted-By: <ROUNDS_AGENT, or the token subject after PT-32>
+   ```
+
+   `<title>` is the `--title` text as given; it must contain `: ` (refused (2) otherwise, 4.8 step 3). The subject
+   line, one empty line and the three trailers in this order, each line ending in `\n`, with no other body. Author
+   and committer are `[git] user_name` and the email that 5.1 `user_email_from` names; the dates are the clock's
+   (the commit ID is not a reproducibility claim; the tree is the binding).
 3. Runs `rounds gate <tree> --base <base-tree> --card <card>`. If the gate does not pass, the exit code is the gate's
    and no ref is written.
 4. Under the lock `mirror`:
@@ -1228,6 +1623,24 @@ characters, a single line.
    Recovery for a kill between these steps is in 8.3 (e).
 
 The commit is the handoff. No patch file is made.
+
+**Legacy queue close-out (v7.3 revision 5, PT-16-1 question 1; PT-16 scope item "imported or closed out").** The
+tool never reads or writes `tmp/qualification-queue/` (nor `tmp/lanes/`); there is no importer. A legacy handoff is
+a patch, a recorded tree and a Markdown note whose gate evidence and review were not produced by the tool, so
+nothing in it can be bound to a `rounds.review/1` or gate record without trusting free text. The close-out rule is:
+
+1. **Freeze point.** The first live `rounds merge` (PT-17) is the freeze point. Before it, the coordinator resolves
+   every legacy handoff that is not yet merged on the legacy route (X01 applying a reviewed patch to `W/src`):
+   merge it there, or mark it superseded or abandoned on its card. After it, X01 applies no legacy patch (no
+   coexistence on `main`, like D9 for slots).
+2. **Resubmission.** A legacy change still wanted after the freeze point is resubmitted by an agent of its card:
+   `rounds work start`, `git apply --index` of the legacy patch in the work clone (after checking its recorded
+   SHA-256), resolving any conflict as ordinary work, then `rounds submit`. The gate runs fresh and the change needs
+   a new `rounds review` on its new tree; the reviewer may cite the legacy review in the findings. A legacy review
+   never counts for 4.8.
+3. **Record.** The coordinator lists each legacy queue directory with its outcome (`merged <commit>`,
+   `resubmitted refs/queue/<card>/<n>`, `superseded by …`, `abandoned`) in a card comment on the PT-16 card. The
+   directories themselves stay untouched until PT-43 archives or removes them with owner review (13, wave 7).
 
 ### 4.7 `rounds review` (PT-16, PT-14)
 
@@ -1270,6 +1683,7 @@ For each ref in order:
      - A binary file whose pre-image changed on `main` gets a different binary delta, and so a different patch ID.
        That case is treated as `changed diff`.
      - Different patch IDs exit 6 with `changed diff`, and the ref is returned.
+     - A rebased diff that is empty has no patch ID and is `changed diff` too (v7.3 revision 5, 6.5).
    - A rebase with an identical patch ID keeps its `accepted` review. A new review record is written for the new tree
      with `carried_from` set to the old review ID.
 2. **Gate** the exact merged tree (cached). Any status other than `pass` stops the train. The failing ref stays
@@ -1360,10 +1774,30 @@ rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]
 rounds queue [list] [--all]                -> {schema:"rounds.queue/1", waiting:[..], running:[..], finished:[..] (with --all)}
 rounds queue priority <job> <0-9>          (coordinator)   9 runs first; default 5; FIFO within a priority
 rounds queue cancel <job>                  (coordinator; or the submitting agent while the job is waiting)
+rounds queue refs [--card <card>] [--all]  -> {schema:"rounds.queue-refs/1", refs:[..], exit_code: 0}   (PT-16; v7.3 revision 5)
 ```
 
+- **`queue refs` (v7.3 revision 5, PT-16-1 question 2; corrects PT-16-1, which used `queue list` and a bare
+  `queue`).** `queue` and `queue list` are the scheduler's job queue (PT-22, `rounds.queue/1`) and do not list
+  queue refs. `queue refs` lists the handoffs of 4.6. It reads `state/queue-refs/`, `state/reviews/` and the
+  `tmp/runs/<job>/result.json` of the listed jobs under no lock (each file is written atomically, 8.1), works
+  without `serve`, and may be called by every role (5.2). Each element of `refs` is
+
+  `{record: <rounds.queue-ref/1, 3.2, verbatim>, latest_review: {review_id, verdict, reviewer_agent} | null,
+  native: [{job_id, status: str | null}], merge_status: str | null}`
+
+  `latest_review` is the highest-numbered review record for exactly `record.tree` (a review of another tree is
+  never shown as this ref's); `native` follows `record.native_jobs` in order, with each job's result `status`, or
+  null while it has no result; `merge_status` is the status of `record.merge_job`'s result, or null. Refs are
+  ordered by card, then `n`, ascending. Without `--all`, refs in the states `merged` and `withdrawn` are omitted.
+  `--card` keeps one card's refs; an unknown card gives an empty list. The text form prints one line per ref:
+  `<ref> <state> gate <gate_job> review <verdict|-> native <status,...|-> merge <status|->`. Exit 0, or 64 for bad
+  arguments.
+
 - A cancelled waiting job is removed. Its `state/queue/<job>.json` is replaced by a `cancelled` line in `audit.jsonl`,
-  and no result is written.
+  and no result is written. Under `scheduler`, the audit line is appended (and synced) first and is the commit
+  point; the queue file is removed after it. Recovery removes a queue file whose job has such a line (v7.3
+  revision 3, PT-22-1, as implemented).
 - A cancelled running job stops at the next step boundary. It ends as `infra` with the infra event `cancelled`, after
   evidence collection.
 
@@ -1440,6 +1874,50 @@ rounds result verify <job>                -> schema check plus every evidence di
   for a run result without a binding block.
 - `show` of an unfinished job prints the pending document and exits 7.
 
+**`result diff` fields (v7.3 revision 3, PT-34-1).**
+
+```
+{schema:"rounds.result-diff/1",
+ a: {job_id, kind, status}, b: {job_id, kind, status},
+ tests:   [{name, a: str|null, b: str|null}],
+ binding: {a: object|null, b: object|null} | null,
+ judged:  [{name, a: [judged_line..]|null, b: [judged_line..]|null}],
+ exit_code: 0}
+```
+
+- The compared items are `run.tests` for `run` results and `gate.suites` for `gate` results, matched by `name`;
+  other kinds compare no items (`tests: []`, `judged: []`). Two results of different kinds are refused (2).
+- `tests` lists every name whose `status` differs, in code-point order of `name`; a side without the item is `null`.
+- `judged` lists every run test whose `judged_lines` array (6.1) differs, with both whole arrays (`null` for a missing
+  test); gate suites have none.
+- `binding` is `null` when both binding blocks are equal (both null included), otherwise the two blocks in full.
+- The verdict is informational: `diff` exits 0 whenever both results read and validate, and 3 (as `verify`) when
+  either fails schema validation.
+
+**`result post` (v7.3 revision 3, PT-34-1).**
+
+- The card is `--card`, else the result's `caller.card`; with neither it is refused (2) `refused: result has no
+  card`. `serve`'s retry uses the card recorded in the post record (below).
+- Two board calls, in this order: the comment (7.3), then the attachment `result-<job-id>.json` (kind `text`, the
+  exact bytes of `result.json`). Each has the 60 s limit of 8.4.
+- **Post record** `tmp/state/posts/<job-id>.json` (3.2), written atomically (8.1) before and after each call:
+  `{schema:"rounds.post/1", job_id, card, result_sha256, comment: "pending|started|done", attachment:
+  "pending|started|done", attempts: int, last_error: str|null, updated_utc}`. A step is set `started` before its call
+  and `done` after it returns success.
+- **Retry without duplicates.** A step recorded `done` is never repeated. A step recorded `started` (a timeout or a
+  kill during the call, which may have landed) is first checked by reading the card (`t3-kb` card read, 60 s): the
+  comment counts as done when a comment on the card has the same first line (`rounds <kind> <job-id>: …`); the
+  attachment counts as done when an asset named `result-<job-id>.json` exists. Only otherwise is the call repeated.
+  `result_sha256` must equal the current `result.json` digest; a mismatch is `internal` (70), since results are
+  never rewritten.
+- **Output.** Success prints `{schema:"rounds.result-post/1", job_id, card, comment: "posted|already-present",
+  attachment: "posted|already-present", attempts, exit_code: 0}` (`already-present`: found by the check above,
+  or recorded `done` before this call). A board failure or timeout exits 4 with an error document (4.0, `detail:
+  {step: "post-comment"|"post-attachment", timeout_s}`); the post record keeps the state for the retry.
+- **Retry by `serve` (PT-34, after PT-22).** `serve` retries every post record that is not `done` in both steps, every
+  10 minutes, for at most 24 hours from the first attempt; then it leaves the record with `last_error` and reports it
+  in `rounds status`. The run status never changes (8.4). A job finished with `--no-post` has no post record.
+
 ### 4.14 `rounds gc` (PT-33): retention by reference (decision D7)
 
 ```
@@ -1447,6 +1925,33 @@ rounds gc [--apply] [--report]
 ```
 
 - Without `--apply`, `gc` prints the removals it would make and the reason for each. With `--apply`, it removes them.
+  `--report` with `--apply` is refused as a usage error (64) (v7.3 revision 10, review PT-01-20 N4).
+- **Locks and writes (v7.3 revision 9, PT-33-1 question 3; locks qualified in revision 10, review PT-01-20 F3).**
+  `gc` without `--apply` (the dry run) and `gc --report` are read-only: they take no lock except `ledger` around
+  their one `audit.jsonl` append (8.1), and never `scheduler`, `mirror` or `toolchain`; they read `ledger.jsonl`
+  without a lock (8.1); they run no recovery (8.3), read the board but write nothing under `tmp/` except the
+  command's `audit.jsonl` line (no `state/cards/` file, no `card-done` line), and report a card whose column reads
+  `done` as Done for the plan. Their output is advisory; `--apply` computes its own plan. Test: a dry run beside a
+  dead job leaves `ledger.jsonl` and `tmp/jobs/` byte-identical and does not wait for a held `scheduler`. Mutant:
+  the dry run taking `scheduler` (it then waits on a held lock).
+- **`gc --apply` and `scheduler` (v7.3 revision 10, review PT-01-20 F1, coordinator decision).** `gc --apply` reads
+  the board first, holding no lock. Before each card's read it notes the highest ledger `seq` (read without a lock,
+  8.1); that number becomes the card's `boundary` if the read sees `done`. Then it takes `scheduler` (8.2, 30 s)
+  and runs recovery, as every `scheduler` user does. While still holding `scheduler`, it computes the plan from the
+  ledger, `tmp/jobs/` and the board reads, appends its `card-done` lines and, for each planned removal of a path
+  under `tmp/` other than a toolchain (run directories, artifacts, clean work clones, gate pointers), appends the
+  `removing` line and removes the path. Then it releases `scheduler`. Every later removal appends its `removing`
+  line only under the lock that guards it, right before it acts: a WIP ref under `mirror`, after reading
+  `tmp/jobs/`, `state/queue/` and `state/gate/` again and keeping any ref whose tree a job directory, a queued job
+  or a gate pointer now names; a toolchain under `toolchain`, after the item 8 read of `tmp/jobs/` ("Toolchain
+  removal"; with `toolchain` held, no toolchain `removing` line is written); a snapshot through `rounds host`,
+  which records it in the Edi ledger. No `removing` line is therefore left for a removal the run did not make, and
+  rule (a) of 8.3 completes only removals that were decided under their own lock (v7.3 revision 11, review
+  PT-01-21 F1). It never holds `scheduler` across a board read, a git command or an Edi call (8.2). Test: with
+  `toolchain` held by a stub import, `gc --apply` writes no toolchain `removing` line, and the next recovery pass
+  removes no toolchain. Test: a job admitted after `gc --apply` releases `scheduler` and before its ref removals,
+  naming a planned WIP ref's tree, keeps that ref. Mutants: toolchain `removing` lines appended under `scheduler`
+  (the recovery then removes the toolchain); no re-read under `mirror` (the ref is removed).
 - Only paths and refs named in `state/ledger.jsonl` are touched. It acts on exact paths only, with no globs.
 - There is **no age-based retention**. Retention follows references only.
 
@@ -1460,10 +1965,13 @@ clones. Each is kept while at least one *live reference* holds it. A live refere
 
 1. a non-Done card, held through any of:
    - a result posted to that card (7.3);
-   - the caller card of an open or recent job (`caller.card`);
+   - the caller card (`caller.card`) of an open job (item 2) or of a finished job whose `tmp/runs/<job>/` still
+     exists; there is no time window, so "recent" means no more than that (v7.3 revision 9, PT-33-1 question 1);
    - a queue ref of that card that is not `merged` or `withdrawn`;
    - a review record of a tree of such a queue ref;
-2. an open job: queued, admitted or running;
+2. an open job: queued, admitted or running, or any job whose `tmp/jobs/<job>/` still exists (dead and not yet
+   recovered, finishing, or kept after a failed Wine stop, 8.3 b; v7.3 revision 6, review PT-01-16 F2): its
+   `tmp/runs/<job>/` is never removed while that directory exists;
 3. for an artifact: a kept run that used it; or a live snapshot;
 4. for a snapshot: its artifact being kept *and* its base being live in the Edi ledger;
 5. for a reference capture: a kept run that used it;
@@ -1473,6 +1981,14 @@ clones. Each is kept while at least one *live reference* holds it. A live refere
    being named in 5.1, or having been imported by a `toolchain import` job whose `caller.card` is not Done (its
    result names the digest; v7.2 revision 3, F6, PT-33). An import with `caller.card` null has no such reference, so
    the coordinator imports with `ROUNDS_CARD` set to the card that will name the digest in 5.1.
+   **An uncleaned job (v7.3 revision 4, PT-15-5 review F3).** Every directory `tmp/jobs/<job>/` that still exists,
+   in any state (running, dead and not yet recovered, finishing, or kept after a failed Wine stop), references the
+   toolchain named in its `inputs.toolchain`: read from `tmp/jobs/<job>/job.json`, else from
+   `tmp/runs/<job>/logs/job.json` (end steps 2–3), else from the pending envelope in the job's ledger `intent`. A job
+   directory whose digest cannot be read that way references every toolchain, so that `gc --apply` removes no
+   toolchain in that run (it reports why). `gc` reads `tmp/jobs/` after it has taken `toolchain` (4.14 "Toolchain
+   removal"). Cleanup needs the toolchain only while a Wine process of the job lives (8.3 b "Wine stop"); this
+   reference keeps it for that case.
 
 **Toolchain removal (v7.2).** `gc --apply` removes toolchain directories in one batch. It takes `toolchain` with
 `LOCK_NB` before the first removal and releases it after the last one. It releases `toolchain` before it takes any
@@ -1495,11 +2011,31 @@ then it is a coordinator duty after each card moves to Done.
 **How `gc` learns that a card is Done.**
 
 - At `gc` time it reads each referenced card's column from the board, with `t3-kb kb_get_card card=<n>` (argv and
-  board from 5.1 `[board]`). It records `{card, column, read_utc}` in `state/cards/<card>.json`.
-- The card is Done when its column is `done`. On that first observation, `gc` appends a ledger line `card-done`
-  (`{card, read_utc}`).
-- A card with a `card-done` ledger line counts as Done from then on, even if it is later reopened. A reopened card
-  creates fresh references through new jobs.
+  board from 5.1 `[board]`). `gc --apply` records `{card, column, read_utc}` in `state/cards/<card>.json`; the dry
+  run and `--report` record nothing (above; v7.3 revision 10, review PT-01-20 F3).
+- The card is Done when its column is `done`. On that first observation, `gc --apply` appends a ledger line
+  `card-done` (3.2: `kind` `card`, `id` the card number, `ts` = the read's `read_utc`, `boundary`).
+- A card with a `card-done` ledger line counts as Done from then on for every entry at or below its boundary
+  (below), even if it is later reopened. A reopened card creates fresh references through new jobs.
+- **Reopening and later Done cycles (v7.3 revision 9, PT-33-1 question 1).** Reopening is not recorded; it shows only
+  as new references. The `boundary` field of the card's latest `card-done` line (3.2) is its **boundary**: the
+  highest ledger `seq` before the board read that saw it Done, so an entry appended during or after that read is
+  never below it (v7.3 revision 10, review PT-01-20 F1). Whatever the card holds
+  through ledger entries at or below the boundary (a job by its `intent` `seq`, every other entry by its `created`
+  `seq`; results, reviews and queue refs through the job or ref they belong to) is released for good and is never
+  held by that card again. Whatever it holds through entries above the boundary is held as by a non-Done card until
+  `gc --apply` reads the column `done` again, appends a new `card-done` line and so moves the boundary. A new
+  `card-done` line is appended only when the card holds at least one entry above its boundary; otherwise a further
+  read of `done` appends nothing. Test: card done (line 1), a new job for it, `gc --apply` keeps that job's run,
+  card done again, `gc --apply` appends line 2 and removes it; a third `done` read appends nothing. A `created`
+  line appended for the card between the board read and the `card-done` append is above the boundary and is kept
+  (v7.3 revision 10, review PT-01-20 F1). A `created` line appended while the board read is in progress (a stub
+  `kb_get_card` that appends one before replying) is above the boundary and is kept (v7.3 revision 11, review
+  PT-01-21 N1). Mutants: the boundary kept at the first `card-done` line (the new run is
+  never removed); the card treated as Done for every entry once it has any `card-done` line (the new run is
+  removed while the card is open); the boundary taken as the `card-done` line's own `seq` (the entry created
+  between the read and the append is then removed); the `seq` noted after the board read (the entry created
+  during the read is then removed).
 - If the board cannot be read (non-zero exit, a timeout of 60 s, or unparsable output), `gc` treats every card as not
   Done, removes nothing that a card holds, and exits 4. It never guesses.
 
@@ -1520,7 +2056,7 @@ attached `result.json` for every posted run. For merged work there is also the m
 
 **Never removed by `gc`:** `state/versions.jsonl`, `state/ledger.jsonl`, `state/audit.jsonl`, `state/reviews/`,
 `state/queue-refs/`, `state/custody.json`, the installed tool referenced by `tool/current` and the previous one, and
-toolchains named in 5.1. `tmp/migration-helpers/` is not in the ledger, so `gc` cannot see it (3.1).
+toolchains named in 5.1, and every `nvos-inputs` snapshot (v7.3, 4.17). `tmp/migration-helpers/` is not in the ledger, so `gc` cannot see it (3.1).
 
 **Mirror maintenance.** After removing refs, `gc --apply` runs `git -C tmp/mirror/vgpu-drivers.git gc --prune=now`
 under the lock `mirror`. Nothing else runs `git gc` on the mirror (`gc.auto=0`).
@@ -1544,18 +2080,21 @@ rounds migration list [--open] [--tree <tree>]       -> {schema:"rounds.migratio
 | Command | Role | Purpose |
 |---|---|---|
 | `rounds version` | any | Same as `--version`. |
-| `rounds status` | any | Slots (state and custody), queue summary, admission numbers and disk. |
+| `rounds status` | any | Slots (state and custody), queue summary, admission numbers and disk (PT-22), and `attention` (PT-15, v7.3 revision 6, review PT-01-16 F3): with `--json`, `{schema:"rounds.status/1", …, attention: [{kind, id, path, reason, detail: object\|null}], exit_code: 0}`, one element per ledger entry that ends in `failed` with `keep = true` (`reason` `"kept"`, `detail` the ledger `detail`, which is null for kinds other than `job`) and per job that recovery left with `internal` (`reason` `"internal"`, `detail` `{message}`), ordered by `kind`, then `id`. Recovery records nothing durable for such a job, so `status` finds it itself (v7.3 revision 7, review PT-01-17 N6): it classifies, read only and without taking any lock but a `LOCK_NB` test, each `tmp/jobs/<job>/` whose `job.lock` is free by the rules of 8.3 b, and lists those that classify as `internal`; `message` is the classification's reason text. The `LOCK_NB` test takes `job.lock` for a moment and releases it at once (v7.3 revision 8, review PT-01-18 N3). Other commands can see that moment, and each effect is transient and fail-safe: a concurrent recovery treats the held lock as a live owner and skips that job for this pass only (8.3 b); a concurrent `rounds recover --retry` may be refused (2) once with `job lock held` (4.16), and can be repeated; a concurrent `result show` may report the job pending (7) once (7.2). `status` never changes a job's files and never keeps `job.lock`, so the test is harmless. `path` is the entry's ledger path. PT-22 adds the other members; until then the document has only `schema`, `attention` and `exit_code`. |
 | `rounds self install <commit>` | coordinator | **PT-12.** A job of kind `self`: builds the tool from the commit (both targets), copies the configuration (1.6) into `tmp/tool/<tool-id>/`, and switches `current`. It writes a `self` result. |
 | `rounds self deploy-host` | coordinator | Copies the current Linux binary to Edi (`/usr/local/libexec/rounds/<tool-id>/`), verifies its digest there, and switches the Edi `current` link. |
 | `rounds serve` | system | The daemon (see the split below). Listens on `tmp/state/rounds.sock` (mode 0600). One instance; it holds the lock `serve`. |
-| `rounds mcp` | system | MCP stdio adapter (decision D2). It exposes every command of section 4 except `host`, `serve` and `mcp` as an MCP tool named `<command>_<sub>` (for example `work_start`, `build`, `result_show`), with a JSON Schema per tool generated from the grammar here, and returns the same JSON documents. It forwards to `serve` and is refused (2) when `serve` is not running. |
+| `rounds serve stop` | coordinator | Drains and stops `serve` (v7.3 revision 3, below). Refused (2) when `serve` is not running. |
+| `rounds recover --retry <job-id>` | coordinator, owner | **PT-15** (v7.3 revision 5, coordinator decision on 15.2 O3). Releases a job kept after a failed Wine stop (8.3 b): one more Wine stop and, on success, the remaining end steps. Below. |
+| `rounds mcp` | system | MCP stdio adapter (decision D2). It exposes every command of section 4 except `host`, `serve` (including `serve stop`), `mcp` and `recover` (v7.3 revision 6, review PT-01-16 F7: run by hand in the CLI) as an MCP tool named `<command>_<sub>` (for example `work_start`, `build`, `result_show`), with a JSON Schema per tool generated from the grammar here, and returns the same JSON documents. It forwards to `serve` and is refused (2) when `serve` is not running. |
 | `rounds host <...>` | Edi only | 10.1 |
 
 **`serve` is delivered in parts:**
 
 - **PT-22** delivers `serve`: the socket, the scheduler (queue, admission, slot leases), recovery at start (8.3), and
   the `[[schedule]]` runner. `[[schedule]]` entries in 5.1 are commands that `serve` runs daily at a fixed UTC time,
-  as the coordinator role.
+  as the coordinator role. A scheduled job enters the same queue and passes the same admission (8.6) as a job
+  submitted with `--no-wait`; `repro-main-default` is never a cache hit (4.3, v7.3 revision 7).
 - **PT-08** adds the schedule entry for the repro check, `rounds build main --profile default --verify-repro`.
 - **PT-33** adds the schedule entry `gc-daily` (`rounds gc --apply`).
 - **PT-30** adds the Xid watcher (8.8), which runs inside `serve` while any job holds a slot.
@@ -1563,13 +2102,136 @@ rounds migration list [--open] [--tree <tree>]       -> {schema:"rounds.migratio
 - **PT-32** adds credentials (the Edi SSH key), role tokens and their authentication on the socket.
 - Before PT-32, `serve` runs as root like the CLI, and the socket accepts the caller's environment identity.
 
+**`serve` protocol and lifecycle (v7.3 revision 3, PT-22-1).**
+
+- **Socket framing.** One request per connection on `tmp/state/rounds.sock` (mode 0600). The client writes one
+  JSON object on one line, UTF-8, ending with `\n`, at most 1 MiB including the newline:
+  `{"schema":"rounds.serve-request/1","caller":{"role","agent","card"},"argv":[str,...],"json":bool}`.
+  `caller` follows 4.0 "Caller identity" (from the client's environment before PT-32; PT-32 replaces it with a
+  token field). `argv` is the command's arguments after the global options, as given (for example
+  `["queue","cancel","<job>"]`). `serve` reads it with a 10 s deadline, parses `argv` with the same parser as the
+  CLI (`rounds-core::args`), and answers with one line, then closes:
+  `{"schema":"rounds.serve-response/1","exit_code":int,"document":object|null,"stderr":str}`. `document` is exactly
+  the object the CLI prints with `--json` (4.0), `stderr` the human stderr text (at most 64 KiB). The client prints
+  `document` (or the summary without `--json`), writes `stderr` and exits with `exit_code`. A request that is not
+  valid JSON, is too long, or times out gets `exit_code` 64 with an error document and is not audited as a command;
+  every parsed request is audited (`audit.jsonl`) by `serve` with the caller it carried. `serve` handles at most 16
+  connections at a time; further connections wait in the listen backlog.
+- **Commands over the socket** (PT-22): `queue list|priority|cancel`, job submission with `--no-wait` (4.0; refused (2)
+  when `serve` is not running, a cache hit included, v7.3 revision 7), and `status`. Others are added by their cards (PT-32 `mcp` forwarding, PT-34 none: post retries are internal).
+- **Start.** `serve` takes the `serve` lock (`LOCK_NB`; held → refused (2)), takes `scheduler`, runs recovery (8.3),
+  releases `scheduler`, removes a leftover `rounds.sock` (the lock proves no other `serve` owns it), binds, then
+  sets mode 0600 before accepting.
+- **Stop.** `rounds serve stop` (coordinator) sends a request with `argv` `["serve","stop"]`: `serve` stops admitting (waiting
+  jobs stay in `state/queue/` with their order), waits until no job it runs is running, removes `rounds.sock`,
+  releases `serve` and exits 0. The client waits for that answer without a deadline; it prints
+  `{schema:"rounds.serve-stop/1", drained_jobs: int, exit_code: 0}`. An interactive `serve` also stops this way
+  on stdin EOF.
+- **SIGTERM and other signals (1.4 forbids `sigaction`/`signalfd`, and none is added).** `serve` installs no
+  handler, so SIGTERM from a service manager terminates it at once with the default action. This is a designed
+  path, not an error: every state `serve` keeps is written atomically and recoverable (brief rule 7). The
+  consequences are fixed: jobs `serve` was running end at the next `serve` (or any `scheduler` user) start through
+  recovery, 8.3 b, as `infra` with `tool-recovered`, and their step process groups are killed there
+  (`orphan-killed`); waiting jobs keep their `state/queue/` files and order; slot leases are released by recovery's
+  `slot-lease` hook (8.3 f); the socket file is replaced at the next start. Planned stops use `rounds serve stop`
+  first; SIGTERM is for when draining is not wanted.
+
+**`rounds recover --retry` (PT-15; v7.3 revision 5, coordinator decision on 15.2 O3).**
+
+```
+rounds recover --retry <job-id>     (coordinator, owner)
+   -> {schema:"rounds.recover/1", job_id, outcome: "released"|"kept", case: 1|2,
+       wine_stop: {ran_wineserver: bool, exit_code: int|null, cause: str|null, processes: [{pid, comm}]},
+       result: {path, sha256} | null, retries: int, exit_code}
+```
+
+It releases a job whose ledger entry ends in `failed` with `keep = true` and `detail.reason = "wine-stop"` (3.2,
+3.3, 8.3 b). It is a non-job command: it creates no job, it runs in the CLI process (not over the `serve` socket),
+and it is audited like every command. It is the only command that acts on such an entry; recovery never does.
+
+1. **Arguments.** A `<job-id>` that does not match the job ID regex of 2 is a usage error (64).
+2. **Locks (8.2).** Take `scheduler` (30 s, then 4) and run recovery (8.3) as every `scheduler` user does; recovery
+   skips the kept entry. Keep `scheduler` for the whole command, as recovery does for its own Wine stop. Then open
+   `tmp/jobs/<job-id>/job.lock` **without `O_CREAT`** and take it with `LOCK_NB`: held is refused (2) `refused: job
+   lock held`; `ENOENT` is allowed (a job killed in end step 5 has none). `job.lock` is taken only with `LOCK_NB`,
+   so it closes no wait cycle (8.2). `ledger` is taken only around each append. No other lock is taken: not
+   `mirror`, not `toolchain` (the toolchain is only opened and verified, and `gc` keeps the toolchain of every
+   uncleaned job, 4.14 item 8), and no `artifact-<key>` or `slot-<slot>`.
+3. **Refusals (2), nothing changed.** The ledger's latest line for the job's entry (kind `job`) is not such a
+   `failed` line (`refused: <job-id> is not a job kept after a failed Wine stop`; this covers an unknown ID, a
+   finished job, a kept entry of another kind or reason, and an entry already released); `tmp/jobs/<job-id>/`
+   does not exist (`refused: tmp/jobs/<job-id> is missing`; the entry stays listed in `status`, and the
+   coordinator reports it on the card); the role is not coordinator or owner.
+4. **Classify** the job by 8.3 b: case 1 (`tmp/runs/<job-id>/result.json` exists) or case 2
+   (`tmp/runs/<job-id>/logs/job.json` exists in state `done:*`). A kept job is always one of the two, because the
+   Wine stop is end step 3 (3.3). Anything else, or an unreadable `job.json`, is `internal` (70) with nothing
+   changed.
+5. **Unfinished stop step.** If the job's current journal (3.3) ends with a `spawning` or start line of a step named
+   `wineserver -k` or `wine-stop-retry` without its end line (a job end, recovery or retry killed during the `-k`;
+   v7.3 revision 6, review PT-01-16 F1), stop that group first,
+   with the group rules of 8.3 b case 4 step 1 (proof by `ROUNDS_STEP` marker; no proof is `internal` (70),
+   nothing else changed).
+6. **Wine stop.** Run the procedure "Wine stop" of 8.3 b once, unchanged: `P` is `tmp/jobs/<job-id>/scratch/wine`;
+   the `-k` step, if it runs, gets the job's `WINEPREFIX=<P>`, `HOME=<scratch>/home` and `TMPDIR=<scratch>/tmp`
+   (8.5) and the toolchain `inputs.toolchain` of the job's pending result envelope; its `spawning`, start and end
+   lines go to the job's current journal (3.3) with the step name `wine-stop-retry`, so that step 5 of a later
+   retry finds an interrupted one.
+7. **Done.** Remove `scratch/`. Case 2: write `tmp/runs/<job-id>/result.json` from `logs/job.json` (3.3 end step 4,
+   read back from disk; the result is the job's own, with no event added, because `logs/job.json` is final). Case 1:
+   the existing `result.json` is never rewritten. Then append `removing`, remove `tmp/jobs/<job-id>/` and append
+   `removed` under the 3.3 "One `removed` per entry" check. `outcome` is `released`, `result` names the result file
+   and its SHA-256, exit 0. `status` no longer lists the entry.
+8. **Failed** (cause `toolchain-unverified`, `kill-timeout`, `server-alive` or `scan-error`): nothing under
+   `scratch/` or `tmp/jobs/<job-id>/` is removed. Append one more `failed` line with `keep = true` and the new
+   `detail` (cause, digest, processes and message of this attempt; `retries` = the previous line's `retries` + 1).
+   `outcome` is `kept`, `result` is null, exit 4 (4.0: the command's output object, not an error document). The
+   entry stays kept and listed in `status`; recovery still skips it.
+
+A kill at any point is safe: before step 7's `removing`, the entry still ends in a kept `failed` line and the job is
+in case 1 or 2 again (step 5 handles a killed `-k`; a removed `scratch/` makes the next stop a no-op at its
+step 1); after `removing`, rule (a) of 8.3 finishes the removal (a missing `result.json` in case 2 cannot occur
+there, because step 7 writes it before `removing`). Hand action is limited to what the tool may not do: stopping a
+Wine server reached only through another `TMPDIR` (cause `server-alive`), or restoring the toolchain by importing
+the same digest again (cause `toolchain-unverified`); the coordinator then runs the retry. The coordinator never
+removes `tmp/jobs/<job-id>/` by hand (the interim procedure of revision 4 is withdrawn).
+
+*Tests PT-15 adds* (offline, in `rounds-core` and `rounds-cli`, with the fixtures and `/usr/bin/wineserver`
+conditions of the 8.3 b Wine stop tests; the kept job is made by that section's `server-alive` test):
+
+- **released from case 2:** stop the test's server with its own `TMPDIR`, then retry: exit 0, `outcome`
+  `released`, `wine_stop.ran_wineserver` false (the prefix scan is empty), `result.json` byte-equal to the one a
+  case 2 recovery writes from the same `logs/job.json`, `tmp/jobs/<job-id>/` gone, the entry ends `failed, removing,
+  removed`, `status` no longer lists it, and the next recovery pass appends nothing;
+- **released from case 1:** a kept job whose `result.json` existed: its SHA-256 is the same before and after, and
+  no `result.json` write happens;
+- **still failing:** retry with the server still alive through the other `TMPDIR`: exit 4, `outcome` `kept`,
+  `wine_stop.cause` `server-alive`, one new `failed` line with `retries` 1 (a second retry gives 2), directory and
+  `scratch/` untouched, and a recovery pass still skips the entry;
+- **refusals:** an unknown job ID, a finished job, a `keep = true` entry of kind `work`, a kept entry whose
+  directory is missing, a held `job.lock`, role `worker`: each exit 2 with the ledger unchanged; a malformed ID
+  exit 64;
+- **kill points** (`SIGKILL` at each boundary, as the kill tests of 13.1): after the `-k` spawn (the next
+  retry stops the group in step 5 and completes), after the `-k` spawn **in a case 2 job** (the interrupted group
+  is found in `logs/steps.jsonl`; v7.3 revision 6, review PT-01-16 F1), after the `scratch/` removal (the next retry finds no
+  `scratch/wine` and completes), after `result.json` (the next retry is case 1), after `removing` (recovery appends
+  exactly one `removed`).
+
+Mutants: a retry that acts on an entry that is not a kept Wine-stop entry (caught by the refusal tests); a retry
+that rewrites an existing `result.json` (case 1 test); a retry that treats `wineserver -k` exit 1 as done without
+the prefix scan (still-failing test); a retry that appends `removed` without `removing`, or a second `removed`
+(kill-point tests); a retry that reads only `tmp/jobs/<job-id>/steps.jsonl` (the case 2 kill-point test; v7.3
+revision 6).
+
 ### 4.17 `nvos` (PT-40, PT-41)
 
 This is a separate binary in the same workspace. It uses the same global options, the same exit-code table (4.1) and
 the same caller identity rules.
 
 ```
-nvos catalog generate [--check] [--path <work-clone>]   -> regenerates windrivers2/nvos/catalog.json in the work clone; --check compares bytes (PT-40)
+nvos catalog generate [--check | --adopt] [--path <work-clone>]   -> {schema:"nvos.catalog/1", ...} (PT-40; v7.3, below)
+nvos inputs import <staging-dir>          (coordinator) -> {schema:"nvos.inputs/1", ...} (PT-40; v7.3)
+nvos inputs verify [<digest>] [--path <work-clone>]     -> {schema:"nvos.inputs-verify/1", ...} (PT-40; v7.3)
+nvos inputs list                                        -> {schema:"nvos.inputs-list/1", ...} (PT-40; v7.3)
 nvos release prepare --artifact <key> --card <card>... --description <file>   -> {schema:"nvos.preview-ref/1", preview_id}
 nvos release preview <preview-id>                       -> shows the exact entry and files to publish
 nvos release approve <preview-id>                       (owner or coordinator) -> {schema:"nvos.approval/1", approval_id}
@@ -1588,6 +2250,246 @@ nvos assets prune --dry-run
   `tmp/state/nvos/approvals/<approval-id>.json`. Publishing is outward-facing.
 - `assets prune` has no non-dry-run form until the owner decides on the unreferenced assets.
 - PT-41 may add fields to the preview document as an amendment to this note.
+
+#### `nvos catalog generate` (PT-40; v7.3, PT-40-1)
+
+The catalogue is made in three stages. Each stage has fixed, checked-in or digest-pinned inputs:
+
+1. **Base catalogue.** A port of `windrivers2/nvos/catalog.py`. It has the same row extraction, the same fixed rows
+   and edits written in the script, and the same `accepted-row-evidence.json` overlay. The script at the PT-40 base
+   commit is the specification of the base catalogue's content, as 4.18 makes the legacy script the specification
+   of a generator. Python `re` semantics are kept. Lookarounds such as the `words()` split
+   `(?<=[a-z0-9])(?=[A-Z])` are written as code, because the Rust regex engine has none. `sorted()` is code-point
+   order. The inputs are the snapshot below and the clone's `windrivers2/nvos/accepted-row-evidence.json`.
+2. **Overrides.** The entries of `windrivers2/nvos/catalog-overrides.json` (below) are applied in file order.
+3. **Serialisation.** The legacy form `json.dumps(dict(sorted(catalog.items())), ensure_ascii=False,
+   separators=(',',':'))`, exactly:
+   - API keys in code-point order, each `{"scope":<str>,"rows":[[7 strings],...]}` with rows in catalogue order;
+   - no spaces, no trailing newline;
+   - in strings, `"` and `\` escaped, `\b \f \n \r \t` as such, other code points below `0x20` as `\u00xx`
+     (lowercase hex), and everything else (non-ASCII, `0x7F`, U+2028) raw UTF-8.
+
+   The writer is code in `nvos`, not a generic JSON serialiser. It is pinned by a golden test.
+
+A row is the legacy seven-element array. Its fields are named, in this order, `name`, `description`, `status`,
+`scope`, `layer`, `label` and `url` (the order of the legacy row list, `catalog.py:16`; `add()` takes `status` last;
+v7.3 revision 3, review PT-01-13 N3).
+
+**(a) Input snapshot.** The legacy script reads a registry directory (its argument `inputs`), the Windows SDK
+headers (its argument `sdk`) and a file beside itself.
+
+- **Content.** The registry directory holds these files, flat, with these exact names: `gl.xml`, `wgl.xml`,
+  `vk.xml`, `cl.xml`, `egl.xml`, `xr.xml`, `nvenc.h`, `nvdec.h`, `nvapi.h`, `webgpu.idl`, `webgl.idl`,
+  `webgl2.idl`, `group__CUDA__TYPES.html`, at least one other `group__CUDA*.html` (driver API) and at least one
+  `group__CUDART*.html` (runtime API). The SDK headers are the files that the legacy `families` globs
+  (`sdk.glob('*/<pattern>')`) match in the driver toolchain's copied `sdk/` (4.4). The snapshot's `vk.xml` is its
+  own pinned copy. It is never the toolchain's `/usr/share/vulkan/registry/vk.xml`, so a host package upgrade cannot
+  change the catalogue.
+- **Why not vendored in Git.** The two Khronos XML registries alone are about 6 MB (Mesa's `gl.xml` is 2,760,519
+  bytes and the system `vk.xml` 1.4.363 is 3,312,019 bytes, measured 2026-12-03). The CUDA documentation pages,
+  `nvapi.h` and the Video Codec SDK headers come on top. They are NVIDIA material that the project does not
+  redistribute in the repository. Git therefore pins every byte through a checked-in manifest, and the bytes live
+  under `tmp/`, as for the driver toolchain (4.4). Data is vendored in Git only when it is small and freely
+  redistributable, like `windrivers2/tests/vulkan_registry_supplement.xml`.
+- **Location.** `tmp/nvos-inputs/<digest>/` (3.1) holds:
+  - `MANIFEST`;
+  - `PROVENANCE.toml`;
+  - `inputs/<name>` for each registry file above.
+
+  `<digest>` is the SHA-256 of `MANIFEST`. The checked-in `windrivers2/nvos/inputs.manifest` is byte-identical to
+  that `MANIFEST`. **The tree names its snapshot:** the command looks for
+  `tmp/nvos-inputs/<sha256 of the clone's inputs.manifest>/`. A change of snapshot is a source change. It changes
+  `inputs.manifest` and the regenerated `catalog.json` in the same submitted tree.
+- **`MANIFEST`** uses the 4.4 line format, sorted by kind, then path:
+
+  ```
+  file  <sha256>  <mode>  inputs/<name>          a registry file of the snapshot (mode 444)
+  file  <sha256>  <mode>  PROVENANCE.toml
+  sdk   <sha256>  -       sdk/<dir>/<file>       an SDK header read from the driver toolchain's copied part
+  ```
+
+  The `sdk` lines pin the SDK bytes and the matched set. Re-importing the driver toolchain with the same SDK leaves
+  them valid.
+- **`PROVENANCE.toml`**: `schema = 1`, then one `[[file]]` per `inputs/` file, with `path`, `source` (upstream
+  project or product, for example `https://github.com/KhronosGroup/OpenGL-Registry` or `CUDA 13.0.0 documentation`),
+  `version` (commit, tag or release) and `retrieved` (the URL or retained path it was copied from). Each field is a
+  non-empty string. Import refuses an `inputs/` file without an entry, and an entry without a file.
+- **Import:** `nvos inputs import <staging-dir>` (coordinator). The staging directory holds `inputs/` and
+  `PROVENANCE.toml`. The import:
+  1. refuses (2), naming each path, if a required file is missing, there is an extra file, a subdirectory or a
+     symlink in `inputs/`, or the provenance does not match;
+  2. verifies the current driver toolchain (5.1, 4.4) and refuses (2) if it does not verify. It then computes the
+     `sdk` lines from that toolchain's `file` lines below `sdk/`;
+  3. takes `scheduler` (8.2) and runs recovery (8.3), then, still holding `scheduler`, takes `toolchain` with
+     `LOCK_NB` and releases `scheduler`, exactly as 4.4 "Import lock" steps 1–3. If `toolchain` is held, it releases
+     `scheduler` and is refused (2) with `refused: toolchain lock held (another import or gc)`; nothing has been
+     created. Holding `toolchain` and taking `ledger` only around each append, it appends `intent` (kind
+     `nvos-inputs-partial`, path `tmp/nvos-inputs/<digest>.partial.<id>/`, `<id>` = `<yyyymmddThhmmssZ>-<8 hex>`),
+     copies and writes `MANIFEST`, appends `intent` (kind `nvos-inputs`, path `tmp/nvos-inputs/<digest>/`),
+     publishes by `rename` (8.1 directory publish; an existing `<digest>/` wins, and the import then removes its
+     partial), appends `created` for `nvos-inputs`, then `removed` for the partial (as `toolchain import`, PT-07)
+     (v7.3 revision 3, review PT-01-13 R4);
+  4. prints `{schema:"nvos.inputs/1", digest, files: int, bytes: int, exit_code: 0}`. The coordinator copies
+     `MANIFEST` to `windrivers2/nvos/inputs.manifest` in a work clone and submits it.
+
+  The 600 s timeout of 8.4 applies. A partial directory left by a killed import is removed by recovery, like a
+  `toolchain-partial` (8.3 a). `gc` never removes `nvos-inputs` (4.14).
+- **Verify:** `nvos inputs verify [<digest>]` rehashes every `file` line and checks that no extra file exists. It
+  checks each `sdk` line against the current driver toolchain's `file` line of the same path. It also checks that
+  the `families` globs match no file of that toolchain's `sdk/` beyond the `sdk` lines. The default `<digest>` is
+  the SHA-256 of `windrivers2/nvos/inputs.manifest` in the work clone (current directory or `--path`) or in `W/src`.
+  A missing snapshot directory is refused (2), `refused: nvos inputs <digest> not imported`, as for `catalog
+  generate`; 5.1 naming no driver toolchain, or a current driver toolchain that does not verify, is refused (2)
+  (v7.3 revision 3, review PT-01-13 N4). It prints `{schema:"nvos.inputs-verify/1", digest, mismatches: [{path, expected, actual}], exit_code}`: exit 0
+  when there is no mismatch, 2 otherwise (`actual` is null for a missing file). `nvos inputs list` prints
+  `{schema:"nvos.inputs-list/1", snapshots: [{digest, files, bytes, imported_utc}], exit_code: 0}`.
+- **Before stage 1, `catalog generate`** runs this verification. A missing snapshot directory is refused (2):
+  `refused: nvos inputs <digest> not imported`. A mismatch is refused (2): `refused: nvos inputs <digest>
+  modified: <path>` (an `sdk` line counts too). It reads the registry files from the snapshot and the SDK headers
+  from `<driver toolchain>/sdk/`.
+- **First snapshot and recording.** The files that produced today's `catalog.json` are not retained. The PT-40 builder
+  chooses the upstream versions: the candidate for which `--adopt` (below) gives the fewest override entries. It
+  assembles that staging directory in its run directory and records the choice (each file's `source` and `version`)
+  and the entry count in its handoff; the coordinator imports it (`nvos inputs import`) (v7.3, coordinator answer to
+  15.2 item 1, 2026-12-03 23:05Z). PT-40 then records the legacy output (testing rule 3):
+  `LC_ALL=C.UTF-8 python3 -I -B windrivers2/nvos/catalog.py <snapshot>/inputs <driver toolchain>/sdk <run>/legacy.json`
+  (the locale is pinned because `catalog.py:426` writes with the locale encoding and `-I` ignores `PYTHONUTF8`;
+  v7.3 revision 3, review PT-01-13 N5), with the
+  script and the clone's `accepted-row-evidence.json` at the base commit. The recording goes in
+  `tools/nvos/tests/fixtures/catalog/` with `RECORDING.txt` (command, base, snapshot digest and SHA-256 of the
+  output). Only digests and a reduced input set are recorded in Git, not the NVIDIA files. Stage 1 must reproduce
+  `legacy.json` byte for byte (result field `base_sha256`).
+
+  **Sequencing** (v7.3 revision 3, review PT-01-13 R3). Import and recording need an imported driver toolchain
+  (5.1): import step 2 verifies it, and the recording reads `<driver toolchain>/sdk`. They therefore follow the
+  coordinator's first driver `toolchain import` (4.4), which itself follows PT-07's `d3dcompiler/` change. PT-40 may
+  build and test the code with fixtures before then. `nvos inputs import` is used only after PT-15's recovery
+  handles `nvos-inputs-partial` (8.3 a, §14).
+
+**(b) Parity target and overrides (coordinator decision 2026-12-03: the checked-in catalogue governs).** The
+checked-in `windrivers2/nvos/catalog.json` carries release edits that the legacy script cannot produce. For
+example, `vkCmdDrawIndirectCountKHR` is `Native pass`, with label `Native integrated trial (c04)`, in the file,
+while `catalog.py:421–424` writes `Offline pass`. Those edits move into a checked-in input:
+`windrivers2/nvos/catalog-overrides.json`. Stages 1–3 must then reproduce the checked-in `catalog.json` byte for
+byte.
+
+- **Format** (JSON, two-space indentation, trailing newline; a reader refuses another `schema`):
+
+  ```json
+  { "schema": "nvos.catalog-overrides/1",
+    "entries": [
+      { "op": "set", "api": "Vulkan", "name": "vkCmdDrawIndirectCountKHR",
+        "fields": { "description": "...", "status": "Native pass", "label": "Native integrated trial (c04)",
+                    "url": "./evidence.html#vulkan-integrated-native-9a579e49" },
+        "card": 123, "reason": "..." },
+      { "op": "add", "api": "Direct3D 11", "after": "<row name> or null", "row": ["<name>", "...", "...", "...", "...", "...", "..."],
+        "card": 123, "reason": "..." },
+      { "op": "move", "api": "OpenGL", "name": "<row name>", "after": "<row name> or null", "card": 123, "reason": "..." },
+      { "op": "remove", "api": "OpenGL", "name": "<row name>", "card": 123, "reason": "..." },
+      { "op": "scope", "api": "Vulkan", "scope": "...", "card": 123, "reason": "..." } ] }
+  ```
+
+  - `set` replaces the named fields of one row. The keys of `fields` are row field names other than `name`; a
+    rename is a `remove` plus an `add`.
+  - `add` inserts a row after the row named by `after`, or first when `after` is `null`.
+  - `move` (`{"op":"move","api","name","after"}`) moves an existing row to just after `after`, or first when `after`
+    is `null` (v7.3 revision 3, review PT-01-13 R1).
+  - `remove` deletes one row. An API left with no rows is omitted from the output.
+  - `scope` sets an API's scope text. A `scope` for an API that does not exist creates it with no rows. This is the
+    only way to create an API; an `add`, `set`, `move` or `remove` for an API that does not exist is `unknown-row`
+    (v7.3 revision 3, review PT-01-13 R1).
+  - The op `scope` (the API's scope text) is distinct from the row field `scope` (the fourth row element), which a
+    `set` may name (v7.3 revision 3, review PT-01-13 N3).
+  - `card` (int) and `reason` (a non-empty single line of at most 500 characters) are required on every entry.
+  - Entries apply in file order. `api`, `name` and `after` resolve against the catalogue as it is when the entry is
+    applied.
+- **Validation.** Every problem is reported in `errors[]` (kinds in brackets). Any error is status `error` (exit 1),
+  and nothing is written.
+  - Schema: an unknown or missing key, a wrong type, an `add` whose `row` is not seven strings, a `set` naming
+    `name` or no field (`schema`).
+  - **Unknown entries** (v7.3 revision 3, review PT-01-13 R1): a `set`, `move` or `remove` naming a row that does
+    not exist at that point, or any entry but `scope` naming an API that does not exist (`unknown-row`); an `add` or
+    `move` whose `after` row does not exist, or names the moved row itself (`unknown-anchor`); an `add` of an
+    existing name (`exists`; use `set` or `move`).
+  - **Stale entries:** a `set` in which any named field already has the given value; a `scope` equal to the current
+    scope; a `move` that leaves the row where it is (`stale`). Such an entry describes no release edit, for example
+    after the base catalogue caught up.
+  - **Redundant entries:** two entries with the same `op` for the same row, or two `scope` entries for one API
+    (`duplicate`; merge them); an entry whose effect a later entry undoes or overwrites, for example a `set` or
+    `move` of a row that a later entry removes, or a `remove` followed by an `add` of the same name (`superseded`;
+    use `set` and `move`).
+
+  Errors of stage 1 are kind `generator`, with the comparable legacy message (4.18 rule). Examples are a duplicate
+  or missing `accepted-row-evidence.json` row, and a `KeyError` in a fixed edit.
+- **Who edits it.** Release edits are made only in `catalog-overrides.json`, by a worker or fixer in a work clone
+  under their card. They then run `nvos catalog generate` and submit both files. Review and merge treat it like any
+  change. The reviewer checks that a `Native pass` entry's `reason` names the native evidence (a job ID, or an old-route
+  run before cutover). Entries whose `reason` is exactly `"adopted from catalog.json at <commit>"` (written by
+  `--adopt`) are exempt from that rule; their evidence is the adopted file itself (v7.3 revision 3, review PT-01-13
+  N6). `catalog.json` is never edited by hand. A hand edit shows up as `differs` under `--check`.
+- **Bootstrap: `--adopt`.** This is a one-time conversion. It computes stages 1 and 3 without overrides, compares
+  the result with the clone's current `catalog.json`, and writes `catalog-overrides.json` with the fewest entries
+  that reproduce it. Entry order (v7.3 revision 3, review PT-01-13 R1): per API, in code-point order of API names:
+  the `scope` entry, then the `remove` entries in base order, then `add`, `move` and `set` entries in output row
+  order. Each `add` and `move` anchors on the preceding output row, which earlier entries have already placed. The
+  moves are the fewest that make the remaining rows' order match (rows outside one longest common subsequence). The
+  same inputs always give the same bytes, which a test checks. Every entry has `card` = the caller's
+  `ROUNDS_CARD` and `reason` = `"adopted from catalog.json at <commit>"`. `--adopt` is refused (2) when
+  `catalog-overrides.json` already exists, when `ROUNDS_CARD` is unset, and with `--check`. It writes
+  `catalog.json` first and `catalog-overrides.json` last, each atomically (8.1), so a crash between the two leaves no
+  overrides file and `--adopt` can simply be rerun (v7.3 revision 3, review PT-01-13 N7). After `--adopt`,
+  `--check` passes on the same clone. PT-40's patch carries the adopted file. The coordinator reviews its entry
+  counts (output `inputs.overrides`).
+- **Canonical form of the checked-in file.** The checked-in `catalog.json` is not exactly in the legacy
+  serialisation (3). Hand edits left 12 extra bytes of whitespace; the first difference is at byte 523,203, after
+  `["Flip discard",`, measured 2026-12-03. `--adopt` therefore compares parsed values and writes stage 3's bytes,
+  so PT-40's patch rewrites `catalog.json` once to the canonical bytes. The JSON value is unchanged, so the
+  catalogue sweep (4.18) and the site read the same data. This rewrite is accepted (v7.3, coordinator answer to 15.2
+  item 2): `catalog.json` is a source file in Git, and the rewrite is a source change, not a publish. PT-40's handoff
+  shows a semantic JSON equality check of the old and the new file (equal parsed values) and the whitespace-only
+  diff. From then on the parity is byte for byte.
+
+**(c) Output and exit codes.** `catalog generate` is not a job. It writes no ledger entry, appends to `audit.jsonl`
+(4.0), and works in a work clone, like `rounds gen` (4.18). Its output object:
+
+```
+{schema:"nvos.catalog/1", mode: "write"|"check"|"adopt", path, output: "windrivers2/nvos/catalog.json",
+ inputs: {digest, manifest: "windrivers2/nvos/inputs.manifest", driver_toolchain, sdk_files: int,
+          accepted_evidence_sha256,
+          overrides: {path: "windrivers2/nvos/catalog-overrides.json", sha256 (null if absent), entries: int,
+                      set: int, add: int, move: int, remove: int, scope: int}},
+ base_sha256, sha256, bytes, expected_sha256, status,
+ first_difference: {offset: int, api: str|null, name: str|null} | null,
+ errors: [{entry: int|null, kind, detail}], exit_code}
+```
+
+- `base_sha256` is the stage 1 bytes before overrides, serialised as in stage 3. PT-40's parity test compares it
+  with `legacy.json`.
+- `sha256` and `bytes` describe the generated catalogue. They are null when `status` is `error`.
+- `expected_sha256` is the file's digest before the command. It is null when the file is missing.
+- `entry` is the index of the override entry, or null for a stage 1 error.
+- `first_difference` is set for `differs`. `offset` is the first differing byte (the shorter length when one is a
+  prefix of the other). `api` and `name` give the first row, in output order, whose serialised bytes differ, when
+  the file parses as a catalogue; otherwise they are null.
+- `status` uses the 4.18 values plus one:
+  - `written`, `unchanged` (write);
+  - `matches`, `differs` (check; a missing file is `differs`);
+  - `adopted` (adopt: the overrides file was written, and `catalog.json` was rewritten in canonical bytes);
+  - `error`.
+
+| Exit | When |
+|---:|---|
+| 0 | `written`, `unchanged`, `matches`, `adopted` |
+| 1 | `differs`, `error` (verdicts; the output object is printed, 4.0) |
+| 2 | refused: `W/src` or not a work clone; snapshot not imported or modified; driver toolchain modified; `--adopt` refusals above; role |
+| 4 | an I/O error on an input or the output, or the 300 s timeout of 8.4 (error document, `detail: {step: "nvos-catalog", timeout_s}`) |
+| 64 | usage, for example `--check` with `--adopt` |
+| 70 | internal |
+
+The output is written atomically (8.1). On any error nothing is written. Running it twice from two clones gives the
+same bytes (PT-40's determinism test). The gate does not run `catalog generate` in v7.3. Once PT-40 is Done and the snapshot is
+imported, a contract amendment adds `nvos catalog generate --check` as a gate suite, with the snapshot as a declared
+gate prerequisite (`skipped-missing` while it is not imported, 4.5) (v7.3, coordinator answer to 15.2 item 3).
 
 ### 4.18 `rounds gen`: source generators (PT-39; v7.2)
 
@@ -1875,13 +2777,14 @@ argv = ["gc", "--apply"]
 | `review show` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `review override` | | | | | | ✓ |
 | `merge`, `merge --push` | | | | ✓ | | ✓ |
-| `queue list`, `result show/diff/verify`, `status`, `version`, `slot status`, `custody show`, `base list`, `toolchain verify/list`, `gc` (dry run), `gc --report`, `migration *` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `queue list`, `queue refs` (v7.3 revision 5), `result show/diff/verify`, `status`, `version`, `slot status`, `custody show`, `base list`, `toolchain verify/list`, `gc` (dry run), `gc --report`, `migration *` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `queue cancel` of the caller's own waiting job | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | `queue priority`, `queue cancel` (any job), `run --slot/--no-post`, `result post` | | | | ✓ | | ✓ |
-| `child *`, `slot quarantine-release`, `custody take`, `host-admission resume`, `base build/publish`, `self *`, `gc --apply`, `toolchain import` | | | | ✓ | | ✓ |
+| `child *`, `slot quarantine-release`, `custody take`, `host-admission resume`, `base build/publish`, `self *`, `gc --apply`, `toolchain import`, `nvos inputs import` (v7.3), `recover --retry` (v7.3 revision 5) | | | | ✓ | | ✓ |
+| `nvos inputs verify/list` (v7.3) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `gen <name>` (with or without `--check`; writes only in a work clone, 4.18, v7.2) | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | `gen list` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `nvos catalog generate`, `nvos changelog add` (both write only in a work clone; the result is submitted like any change) | ✓ | ✓ | ✓ | ✓ | | ✓ |
+| `nvos catalog generate` (with or without `--check`; `--adopt` once, 4.17, v7.3), `nvos changelog add` (both write only in a work clone; the result is submitted like any change) | ✓ | ✓ | ✓ | ✓ | | ✓ |
 | `nvos release prepare/preview`, `nvos assets list`, `nvos assets prune --dry-run` | | | | ✓ | ✓ | ✓ |
 | `nvos release approve` | | | | ✓ | | ✓ |
 | `nvos release publish` | | | | | ✓ after an approved preview | ✓ |
@@ -1929,9 +2832,9 @@ The common envelope is used for every kind:
 | `caller` | object | `{role, agent, card}`. `card` may be null. |
 | `request` | object | Parsed arguments, as given |
 | `inputs` | object | `{tree, commit (nullable), base_tree (nullable), profile (nullable), toolchain}` |
-| `admission` | object | `{checked_utc, cpu_percent, mem_percent, mem_available_gib, free_gib, job_dir_gib_max, waited_ms, planned: {cpus, mem_gib}, recent_admitted: [job_id,...], edi: object or null}` (8.6) |
+| `admission` | object | `{checked_utc, cpu_percent, mem_percent, mem_available_gib, free_gib, job_dir_gib_max, waited_ms, planned: {cpus, mem_gib}, recent_admitted: [job_id,...], edi: object or null}` (8.6). The four measured numbers are null only for a `build` cache hit, which takes no sample (4.3, v7.3 revision 6; never for `--verify-repro` or `--compare`, revision 7) |
 | `timings` | object | `{total_ms, steps: [{name, started_utc, duration_ms, status}]}` |
-| `infra_events` | array | `[{kind, at_utc, step, detail, evidence (nullable path)}]`. `kind` is one of `boot-retry`, `first-boot-failed`, `timeout`, `host-command-failed`, `runner-lost`, `cancelled`, `tool-recovered`, `admission-wait`, `xid-known`, `disk-limit`, `push-failed`, `foreign-change`, `host-instability`, `install-error`, `orphan-killed`, `clock-behind-registry` (v6, 2.3; informational, it never changes the status). |
+| `infra_events` | array | `[{kind, at_utc, step, detail, evidence (nullable path)}]`. `kind` is one of `boot-retry`, `first-boot-failed`, `timeout`, `host-command-failed`, `runner-lost`, `cancelled`, `tool-recovered`, `admission-wait`, `xid-known`, `disk-limit`, `push-failed`, `foreign-change`, `host-instability`, `install-error`, `orphan-killed`, `clock-behind-registry` (v6, 2.3; informational, it never changes the status), `toolchain-unverified` (v7.3, 4.5: a gate toolchain `failed`), `ringlog-failed` (v7.3 revision 3, 9.4.4; informational, it never changes the status). |
 | `evidence` | array | `[{path, sha256, bytes, kind}]`. `path` is relative to `tmp/runs/<job>/`. `kind` is one of `log`, `capture`, `eventlog`, `dump`, `ringlog`, `screenshot`, `collector`, `journal`, `report`, `trace`, `other`. |
 | `binding` | object or null | Required non-null for `run`; null for the others (6.3) |
 | kind-specific block | object | Exactly one of `gate`, `build`, `run`, `merge`, `base`, `child`, `self`, named after the kind |
@@ -1943,14 +2846,23 @@ planned_vcpus_total, planned_mem_gib_total, gpu_free_mib, disk_free_gib}`, or nu
 
 ```
 { "cache": {"key", "key_text", "hit": bool, "source_job"},
+  "toolchain_check": {"driver": {"digest": str|null, "status": "verified|absent|failed|not-needed",
+                                 "failures": [{"path", "expected": str|null, "actual": str|null}]},
+                      "rust": {"digest": "rust-1.100.0", "status": "verified|absent|failed|not-needed",
+                               "failures": [..]}},
   "suites": [{ "name", "needs": [..], "status": "pass|fail|skipped-missing|timeout",
+               "skip_reason": "no-driver-toolchain|no-rust-toolchain|compare-unavailable" | null,
                "duration_ms", "log": {"path","sha256"},
                "cases": {"total","passed","failed"} | null,
                "failed_cases": ["<suite>::<case>", ...] }],
-  "fails_on_base": [{"case", "status_on_base": "fail|fail-build|pass", "accepted": bool}] | null,
-  "mutants": [{"name", "test", "applied": bool, "caught": bool}] | null,
+  "fails_on_base": [{"case", "status_on_base": "fail|fail-build|pass|no-result", "accepted": bool,
+                     "detail": "suite-missing|case-missing|case-duplicate|protocol-invalid|timeout" | null}] | null,
+  "mutants": [{"name", "test", "applied": bool, "caught": bool,
+               "test_status": "fail|pass|fail-build|no-result" | null,
+               "detail": "suite-missing|case-missing|case-duplicate|protocol-invalid|timeout" | null}] | null,
   "default_unchanged": {"declared_gated": bool,
                         "differs": [{"path","base_sha256","candidate_sha256","gated": bool}],
+                        "candidate_only_profiles": [str],
                         "accepted": bool} | null,
   "case_compare": {"python_only": [..], "c_only": [..], "disagree": [..],
                    "mutants": [{"mutant", "python_case", "c_cases": [..],
@@ -1959,22 +2871,50 @@ planned_vcpus_total, planned_mem_gib_total, gpu_free_mib, disk_free_gib}`, or nu
 
 A gate `pass` requires every suite to be `pass`. A `timeout` suite is `fail`, and so is a `skipped-missing` suite.
 
+v7.3 (PT-12-1, 4.5): `toolchain_check` records the `toolchain-verify` step. `not-needed` means no selected suite
+needs that toolchain. `failures` is empty unless the status is `failed`. It lists every failing path, with `actual`
+null for a missing path and both values null for a check that could not finish (the reason is in the step log).
+`skip_reason` is non-null exactly when `status` is `skipped-missing`. With a `failed` toolchain, `suites` is `[]` and
+the job status is `infra`. For `offline-goals` (6.4), `cases` counts goals and `failed_cases` uses
+`offline-goals::<goal>`. When both toolchains a suite needs are `absent`, `skip_reason` is `no-driver-toolchain`
+(v7.3 revision 3, review PT-01-13 R2). "Every failing path" needs a verifier that collects every mismatch instead
+of returning at the first one (main's `Verified::open_inventory` returns at the first); PT-12 owns that collection
+for `toolchain_check`, through a PT-07 verifier entry point that returns the full list (as 4.0's `toolchain verify`
+`mismatches: [..]` already requires) (v7.3 revision 3, review PT-01-13 N10).
+
 `build` block:
 
 ```
 { "artifact": {"key","key_text","path","manifest_sha256","reused": bool,
                "versions": {"driver_ver","file_version","iso_label"}},
   "repro": {"checked": bool, "identical": bool, "outcome": "identical|masked-codeview|different",
+            "reason": "rsds|multicall-log|replay-mismatch|replay-failed|scratch|toolchain"|null,
+            "reason_detail": str|null,
             "differences": [{"path","sha256_a","sha256_b","unsigned_sha256_a","unsigned_sha256_b",
                              "masked": bool, "masked_sha256_a","masked_sha256_b"}]} | null,
   "compare": [{"profile","base_key","base_identity": {"seq","driver_ver","source_date_epoch"},
                "candidate_tree","files": [{"path","sha256","bytes","role"}],
-               "differs": [{"path","base_sha256","candidate_sha256","gated": bool, "masked": bool}]}] | null }
+               "differs": [{"path","base_sha256","candidate_sha256","gated": bool, "masked": bool}],
+               "reason": str|null, "reason_detail": str|null}] | null,
+  "compare_unmatched": {"candidate_only": [str], "base_only": [str]} | null }
 ```
 
 v7.2 (PT-08-1): `repro.outcome`, and `masked` on every `differences` and `differs` entry (`false` except under the
 CodeView mask of 6.2); `masked_sha256_*` are `null` except on the signed SYS entry under 6.2's mask, where they are
-the masked digests of the two unsigned images (6.2 step 1). `outcome` is `identical` when
+the masked digests of the two unsigned images (6.2 step 1). v7.3 revision 6 (review PT-08-2 F2; made to agree with 6.2 item 5 in
+revision 7, review PT-01-17 R3): `reason` and `reason_detail` are non-null exactly when the 6.2 CodeView proof ran
+for a symbol-enabled profile and failed (6.2 item 5). The proof runs only when every differing file is in the
+masked set (signed SYS, PDB, `cat`, `SHA256SUMS`, ISO) **and present on both sides** (v7.3 revision 8, review
+PT-01-18 N2: a masked-set file present on one side only is a plain difference, with no proof). When any other file differs, or the profile sets no
+symbols, or (in `--compare`) the base side was reused (6.2 item 1), the outcome is `different` without a proof and
+both fields are null. A byte of the unsigned SYS that differs outside the 16 GUID bytes is a failed proof:
+`reason` = `rsds`, not a plain difference. The value set of `reason` is unchanged from revision 6:
+`rsds`, `multicall-log`, `replay-mismatch`, `replay-failed`, `scratch`, `toolchain`, or null.
+`compare[].reason` and `reason_detail` carry the same values for that profile's file pairs in `--compare`.
+v7.3 revision 7 (PT-10-1): `compare_unmatched` is non-null exactly when `compare` is non-null. It lists the profile
+names, in code-point order, that only one side's `profiles.toml` defines (4.3 `--compare` "Profiles compared");
+both lists are empty when the two sides define the same names. It is informational and never changes the status.
+`outcome` is `identical` when
 `identical` is true, `masked-codeview` under 6.2's mask, otherwise `different`.
 
 v6 (review PT-01-5 R1): `repro.differences` and `compare[].differs` are objects (v5 had paths only), so a
@@ -2060,7 +3000,17 @@ accepts exactly this difference (v7.2 revision 2, review PT-01-9 R1):
      glob order;
    - the 4.3 ISO step with its fixed times.
 
-   Each re-made file MUST be byte-identical to that side's file. Together with step 1 and item 4, this proves that
+   Each re-made file MUST be byte-identical to that side's file. The replay runs toolchain programs only through
+   the verified toolchain (v7.3 revision 6, coordinator decision on review PT-08-2 F3): PT-08's `ScratchBuild`
+   carries the job's `Verified` handle (4.4 "Toolchain executables"), not a raw toolchain path; `osslsigncode`
+   and `genisoimage` are named by `Verified::program`. The replay runs in the tool's own process and does not
+   execute the multicall binaries or read `ROUNDS_DRIVER_TOOLCHAIN`: it calls the library entry points that the
+   `osvgpu-sign` and `osvgpu-catgen` multicalls call (`toolchain::sign_arguments` followed by the verified
+   `osslsigncode`; `catgen::generate_at`, of which the multicall's `generate` is the `"."` case) with the
+   verified handle, so a replayed step makes the same argv as the recorded multicall step, with paths below the
+   side's `stage/` moved to `repro/stage/` (v7.3 revision 9, review PT-08-3 nit 4; path wording v7.3 revision 10,
+   review PT-01-20 N3). PT-09 passes the handle of the toolchain it
+   verified before the compile; no second verification is needed in the same job. Together with step 1 and item 4, this proves that
    the two sides' derived files differ only through the SYS and the PDB, without parsing a signature, a catalogue or
    an ISO. For this purpose the `osvgpu-catgen` and `osvgpu-sign` multicalls append their exact argv and working
    directory (relative to `<scratch>/src/windrivers2`) to `<scratch>/logs/multicall.jsonl` during every build (PT-07
@@ -2069,6 +3019,32 @@ accepts exactly this difference (v7.2 revision 2, review PT-01-9 R1):
    paths).
 4. **Everything else** is compared exactly as above. Any other difference makes the files different. So does a
    missing, second or differently placed `RSDS` record, or a failure of step 1 or 2.
+5. **Proof failures and the proof scratch (v7.3 revision 6, coordinator decision on review PT-08-2 F2).** Steps 1
+   and 2 work in `<scratch-x>/repro/` of each side, where `<scratch-x>` is that side's build directory of 3.3
+   (`scratch/` for a plain build and the first `--verify-repro` build, `scratch/verify/` for the second,
+   `scratch/compare/base/` or `scratch/compare/candidate/` in `--compare` and `default-unchanged`; v7.3 revisions 8
+   and 9, reviews PT-01-18 F1 and PT-01-19 F2). No build side is ever placed at
+   `scratch/repro/`, which is the first side's proof directory. At the start of every comparison the tool removes an existing
+   `<scratch-x>/repro/` (that exact path, which belongs to this job's scratch; a directory left by a killed run is
+   not a difference) and creates it fresh. Any failure inside the proof (timeout, a missing or unreadable
+   `logs/multicall.jsonl`, a replay or signer failure, a `repro/` that cannot be recreated) gives `different`, never
+   an error, and is recorded in `repro.reason` (6.1) with one of: `rsds` (step 1: record missing, repeated,
+   misplaced, or bytes outside the GUID differ), `multicall-log` (missing, unreadable, unmatched or duplicate rows),
+   `replay-mismatch` (the replay's inputs or its result disagree: the two sides' signing keys or build identities
+   differ, checked before any step is replayed; the two sides' replay recipes differ, compared after both sides are
+   replayed; or a re-made file differs from that side's file; a replay step that fails before the recipes are
+   compared is `replay-failed`; `reason_detail` says which, v7.3 revision 9, review PT-08-3 nit 4; order v7.3
+   revision 10, review PT-01-20 F2), `replay-failed` (a replay step exited non-zero
+   or timed out), `scratch` (`repro/` could not be removed or created), `toolchain` (`Verified::program` failed).
+   `repro.reason_detail` holds the error text (at most 4 KiB), and the same line goes to the job's stderr log.
+   Tests (PT-08): a leftover `repro/` from a killed run gives the same outcome as a clean run; each reason above
+   from a fixture; mutant: `create_dir` without the removal (the leftover test then reports `different`).
+   The proof is attempted only under the condition of the paragraph below (every differing file is in the masked
+   set and present on both sides; v7.3 revision 8, review PT-01-18 N2); otherwise the outcome is `different` with `reason` null (v7.3 revision 7, review PT-01-17 R3). The third
+   mask mutant below (one extra differing byte of the unsigned SYS outside the GUID) gives `different` with `reason`
+   `rsds`; a test fixture in which a file outside the masked set (for example `select.exe`) also differs gives
+   `different` with `reason` null; so does a fixture in which a masked-set file (for example `cat`) exists on one
+   side only (`sha256_a` or `sha256_b` null), matching PT-08-3's `check_paths`.
 
 When the only differing files are the signed SYS, the PDB, the catalogue, `SHA256SUMS` and the ISO, and steps 1 and
 2 hold, `repro.outcome` is `"masked-codeview"` (6.1) and the verdict is `pass`. `identical` stays `false`. Those
@@ -2127,11 +3103,35 @@ These suite names are fixed:
 - `manifests`, which validates every `*.test.toml` and `profiles.toml`, checks each manifest's make target (6.9), and
   checks switch names (6.6);
 - `migration-ledger`, which is `rounds migration check` (12.3);
+- `inventory-live` and `offline-goals` (v7.3, PT-20-4 review findings 1 and 2), both `builtin`, entries below;
 - `case-compare` (PT-38), `fails-on-base`, `mutants` and `default-unchanged`;
 - `script-ban`, after PT-43.
 
 `builtin` suites are implemented in the tool. The tool sets `BUILD`, `TMPDIR`, `WINEPREFIX` and the toolchain
 variables (8.5). A suite cannot set its own environment, and no suite command passes through a shell.
+
+**Wine stop after a gate suite (v7.3 revision 6, coordinator decision on review PT-12-2 F1; one prefix per job,
+v7.3 revision 7, coordinator decision on review PT-01-17 R1).** A gate job has exactly one Wine prefix,
+`P` = `<scratch>/wine`, and one Wine `TMPDIR`, `<scratch>/tmp` (8.5). Its Wine suites and `offline-goals` goals
+share them and run **sequentially**, never two at once. So do the builds of `default-unchanged` (4.5 "What PT-10
+provides", 3.3 build sides `scratch/compare/{base,candidate}/`), with the stop after each build (v7.3 revision 8,
+review PT-01-18 F1). Every step that may run Wine, in every suite, gets
+`WINEPREFIX=<P>` and `TMPDIR=TMP=TEMP=<scratch>/tmp`. A suite may keep its own checkout, `HOME`, Cargo and build
+directories, but a suite whose `needs` include `wine` never gets a private prefix or a private `TMPDIR`, so one `-k`
+with the job's `TMPDIR` reaches any server of the job (8.3 b step 4). After each such suite's `make` exits, and after
+each `offline-goals` goal, the tool runs the procedure "Wine stop" of 8.3 b unchanged. No `wineserver -k` runs when
+`S(P)` is empty: this is the normal case, because the server exits by itself, and a view run with `--unshare-pid`, as
+PT-12-2 builds the gate make commands, takes it down with the PID namespace. Otherwise one `-k` runs through
+`Verified::program`, and its exit status is recorded (`exit_code` on its end line, 3.3) and never judged. An
+unconditional `wineserver -k`, or judging its exit status, is a contract violation. A failed stop (cause
+`toolchain-unverified`, `kill-timeout`, `server-alive` or `scan-error`) ends the suite `infra` with that cause in
+the suite log, and the gate ends there (`infra`, 4.5). `P` is never removed or re-copied (for example, to give the
+next suite a fresh prefix) until its stop has succeeded. The job's end step 3 (3.3) runs the same procedure for `P`
+once more and keeps the job (8.3 b outcomes) if it cannot be stopped. Recovery (8.3 b cases 1 and 4) and
+`rounds recover --retry` (4.16 step 6) use the same `P` and `TMPDIR`, so no list of prefixes is recorded. Tests
+(PT-12): a Wine suite whose server already exited passes with no `-k` step line; a Wine suite's `make` sees
+`WINEPREFIX=<scratch>/wine` and `TMPDIR=<scratch>/tmp`. Mutants: an unconditional `-k` whose exit 1 is judged (the
+suite turns `infra`); a suite-private `TMPDIR` for a Wine suite (caught by the environment test).
 
 **Generator suites (v7.2, 4.18).**
 
@@ -2162,6 +3162,113 @@ results = "exit"
   fails. Its log has the same shape with `expected_sha256` = legacy, `actual_sha256` = Rust.
 - Both run without `make`, so `OSVGPU_GEN` does not apply. PT-12 adds the entries; PT-39 implements the builtins
   (`rounds-core::gen`) and PT-12 wires them, in whichever order they land (as for `c-tests`, 13).
+
+**Native test inventory suites (v7.3, PT-20-4 review findings 1 and 2; owner card PT-12).** The inventory
+`tools/rounds/crates/rounds-core/tests/test-manifest-inventory.txt` lists one row per program,
+`<program><TAB><disposition>; <reason>`. Its snapshots `test-manifest-make-targets.txt` and
+`test-manifest-source-only.txt` sit beside it, and all three are on main since `c3eda5e6e`. 6.9 defines `offline` as
+"run on aiswarm by a gate suite". These two suites make that true and make Makefile drift fail the gate.
+
+```toml
+[[suite]]
+name = "inventory-live"
+needs = ["host", "rust"]
+builtin = "inventory-live"
+timeout_s = 900
+results = "cargo-test"
+[[suite]]
+name = "offline-goals"
+needs = ["host", "wdk", "wine", "mingw"]
+builtin = "offline-goals"
+timeout_s = 5400
+results = "exit"
+```
+
+- **`inventory-live`** runs the tree's own live check against the tree's own Makefile. The check is the `#[ignore]`d
+  test `live_inventory::live_make_inventory_matches_snapshots` of `rounds-core`'s `test_manifests`. `tool-tests`
+  (1.1) never runs ignored tests, and a builtin compiled into the installed tool would check the tool's own copy of
+  the snapshots instead of the gated tree's. The suite runs, from `<scratch>/src/tools`:
+
+  ```
+  cargo test --offline --locked --target x86_64-unknown-linux-musl -p rounds-core --test test_manifests
+        -- --ignored --exact live_inventory::live_make_inventory_matches_snapshots
+  ```
+
+  - It runs with the tool-suite environment of 8.5 (Rust `bin/` then the driver toolchain's `bin/`, no build view)
+    and `CARGO_TARGET_DIR` and `CARGO_HOME` under `scratch/`.
+  - It adds the `make-test` host-only isolation (below): `deny-bin` first in `PATH`, no `WINEPREFIX`, and
+    `TMPDIR=<scratch>/tmp` (absolute and private; the test panics without it).
+  - The test itself passes `WINDOWS_TEST_RUNNER=/bin/false` and runs `make -pq` on a probe goal, so no recipe runs.
+  - The suite passes only when cargo exits 0 and its summary reports exactly `1 passed; 0 failed`. A renamed or
+    filtered-out test (`0 passed`) is `fail`.
+  - The test calls `timeout 30s make`. PT-12 changes the test (kept in revision 7 although `timeout` is now pinned
+    in 4.4 for the probe CLI goals, so that the test does not depend on the toolchain's program list), which is a `rounds-core` test and not an old-route file, to enforce the 30 s
+    itself: spawn `make`, wait with a deadline, kill the child and fail on expiry. It does not add a program to the
+    toolchain.
+- **`offline-goals`** runs every `offline` row's goal, derived from the inventory, not from a hand list:
+  1. It reads the gated tree's inventory. For each `offline` row it takes `<goal>` from the reason's required phrase
+     `<goal> runs this program.` (the PT-20 rule that `inventory-live` enforces). It collects the distinct goals in
+     code-point order.
+  2. It drops every goal that another suite of `gate.toml` already runs as its `make` goal. Today the only one is
+     `test-wddm-present-pitch` (suite `present-pitch`). `test_umd_draw.exe` names `umd-sweep`, so it runs here as
+     well as in `test-umd`.
+  3. For each remaining goal, it runs `make -C windrivers2 <goal>` once
+     as a driver gate suite: inside the build view (4.4), with the 8.5 variables (`OSVGPU_GEN`, kit variables,
+     `CCACHE_DISABLE=1`, `WINDOWS_TEST_RUNNER` = the toolchain's `wine`), and with the job's private Wine prefix copy.
+     Goals run one after another. Each goal's limit is 1,800 s or the time left in the suite's `timeout_s`,
+     whichever is less. A goal that fails or times out does not stop the others. A direct-runner goal is `pass`
+     when make exits 0, `fail` otherwise, and `timeout` when killed. When the suite's time is used up, the running
+     goal is `timeout`, every goal not started is `cannot-run`, the suite status is `timeout`, and the suite log is
+     still written (v7.3 revision 3, review PT-01-13 R7). Measured on `c3eda5e6e`: the 40 `offline` rows name 19 distinct goals, and 18 remain after step 2.
+     These are 17 direct-runner goals for 21 programs (`test-gl-*`, `test-wddm-*`, `test-active-display-paths`,
+     `test-desktop-adapter-identity`, `vulkan-raster-state-replay`) plus `umd-sweep`, which runs 18 rows'
+     programs. The suite log `evidence/gate/offline-goals/offline-goals.json` is
+     `{schema:"rounds.offline-goals/1", inventory_sha256, goals: [{goal, programs: [..], status: "pass|fail|timeout|cannot-run", exit, duration_ms, log}], exit_code}`.
+  4. For goal `umd-sweep`, the suite supplies the compiler inputs that `tools/umd_sweep.sh` supplied, from the
+     verified driver toolchain:
+     - it copies `<tc>/shader-compiler/build/mesa-nak-windows/src/nouveau/compiler/osvgpu-shader-compiler.dll`,
+       `<tc>/shader-compiler/libvkd3d-shader-1.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` into
+       `<scratch>/umd-sweep-compiler/`;
+     - it passes these make arguments: `UMD_SWEEP_COMPILER=<scratch>/umd-sweep-compiler`,
+       `UMD_SWEEP_TESS_COMPILER=<scratch>/umd-sweep-compiler/osvgpu-shader-compiler.dll` (the pinned DLL exports
+       ordinal 13, `osvgpu_compile_tessellation_pair`, 4.4), `UMD_SWEEP_D3DCOMPILER=<tc>/d3dcompiler/d3dcompiler_47.dll`
+       (4.4, v7.3), `WINCC=x86_64-w64-mingw32-gcc-posix`, `WINCXX=x86_64-w64-mingw32-g++-posix` and the 8.5 `WINRC`
+       (the script's posix compilers and windres wrapper);
+     - it passes no `CC`. The sweep's host programs (PT-39-1: `c_test_umd_sweep_list`, `c_run_umd_sweep`) build
+       with `$(CC)`, which is make's built-in `cc` (`CC ?= gcc` at `Makefile:1` does not override a default).
+       `cc` and `gcc` are driver toolchain programs (4.4 program list) and exist in the build view, so the goal needs
+       no addition to the toolchain (v7.3 revision 3, PT-39-1 review note);
+     - before running `make` it removes `$(BUILD)/umd-sweep/run/result` if present (v7.3 revision 3, review
+       PT-01-13 R7);
+     - the goal's verdict is read the way the script read it: `$(BUILD)/umd-sweep/run/result` equal to `passed`
+       with make exit 0 is `pass`, `failed` is `fail`, and anything else is `cannot-run`. Every status other than
+       `pass` fails the suite.
+
+     **Difference from the old route, accepted:** `umd_sweep.sh` relinked the tree's own compiler
+     (`tools/replay_compiler_build.py`, from Mesa build objects). The gate uses the toolchain's pinned compiler, as
+     the package build does (4.4 "Shader compiler DLL and the tree"). A tree that changes the compiler is swept
+     against the pinned DLL until the coordinator imports a toolchain with a rebuilt one. Building the compiler
+     stays outside the round loop (4.4).
+  5. **Who supplies what before PT-43.**
+     - PT-07 adds `d3dcompiler/` to the toolchain's required content. The coordinator's next `toolchain import`
+       delivers it.
+     - PT-12 implements both builtins, including the umd-sweep input staging in Rust. It owns the ledger row of
+       `tools/umd_sweep.sh` (dest "rounds gate UMD sweep and isolated Wine setup").
+     - PT-39 has ported the sweep runner (`c_run_umd_sweep`, PT-39-1). The `umd-sweep` recipe still calls
+       `tests/run_umd_sweep.py`. Switching the recipe and the live check's sweep-list rule (the
+       `--runner "$(WINDOWS_TEST_RUNNER)"` line and the `PLAIN` list) to the C runner is PT-39's, before PT-43.
+       That switch is one patch with the matching change to PT-20's live check (`recipe_runs` in
+       `tools/rounds/crates/rounds-core/tests/test_manifests.rs`): the C line passes `$(WINDOWS_TEST_RUNNER)`
+       unquoted, and the sweep's program names come from the `X(test_umd_…)` entries of
+       `windrivers2/tests/host/test_umd_sweep_cases.h`, not from quoted names in `run_umd_sweep.py`. `inventory-live` must pass
+       on that tree, and a mutant that drops one `X(...)` entry must fail it (v7.3 revision 3, PT-39-1 review note).
+       The recipe guarantees a verdict file on every path once PT-39-1 finding 1 is fixed (a failed list check writes
+       `failed`); `offline-goals` keeps reading a missing verdict as `cannot-run`, which fails the suite either way.
+     - PT-39 also owns `tools/replay_compiler_build.py`. With this rule the round loop never relinks the compiler.
+       The PT-39 builder checks whether any Makefile recipe or test still runs it: if none does, the row becomes
+       `obsolete` (12.2); if one does, it stays a PT-39 row with a C or Rust replacement. No new card (v7.3,
+       coordinator answer to 15.2 item 4).
+  6. With no `offline` row left after step 2, the suite passes with `cases.total = 0`.
 
 **Host-only isolation for `make-test` (PT-12, from the PT-04-2 review).** The static `check-host-test` guard can be
 evaded, so the `make-test` suite also runs with `PATH=<scratch>/deny-bin:<toolchain>/bin` and no `WINEPREFIX`.
@@ -2211,8 +3318,16 @@ Other lines are ignored. A missing `SUITE` line makes the suite fail. Case names
   `c-tests` runs under the same host-only isolation as `make-test` (deny stubs, no `WINEPREFIX`, above), and
   PT-37 adds `test-c` to the goals that `mk/check-host-test.mk` audits.
 - **Several binaries (request 2).** Every binary prints its own `CASE` lines and then exactly one `SUITE` line. The
-  `SUITE` name is the binary's Python module name without `c_` (`test_wddm_resource_handles` for
-  `c_test_wddm_resource_handles`), unique within `c-tests`. The gate parses the output and fails the suite unless:
+  `SUITE` name is the name of the Python module the binary ports (`test_wddm_resource_handles` for
+  `c_test_wddm_resource_handles`), unique within `c-tests`. **Suite naming rule (v7.3 revision 3, PT-39-1 review
+  item 7):** the suite is the Python module, not the binary. For a binary that ports a whole module and is named
+  `c_<module>`, the two coincide. A binary that ports a part of a module or a script-style module keeps a
+  descriptive `c_` name and prints that module's name, which is also the `<suite>` of its case IDs and of its
+  `case-map.toml` entries; for example `c_test_umd_sweep_list` (the `--check-list` part of `run_umd_sweep.py`)
+  prints `SUITE run_umd_sweep`, and no rename is needed. Because `SUITE` names are unique within `c-tests`, at most
+  one `test-c` binary ports a given module; a binary outside `test-c` (for example `c_run_umd_sweep`, run by the
+  `umd-sweep` goal) is not counted. A suite with no Python counterpart (runner self-tests and `[[c_only]]` suites,
+  below) is named after its binary without `c_`. The gate parses the output and fails the suite unless:
   the `SUITES <n>` line is present; exactly `n` `SUITE` lines with distinct names follow it; each has
   `total = passed + failed` and `total` equal to the number of `CASE` lines since the previous `SUITE` line; the
   sum of `failed` is 0; and make exits 0. The gate result carries the summed counts and one entry per suite.
@@ -2270,6 +3385,12 @@ Other lines are ignored. A missing `SUITE` line makes the suite fail. Case names
 ### 6.5 Review record `rounds.review/1`
 
 `{schema, review_id, tree, ref, commit, patch_id, verdict: "accepted|changes", reviewer: {role, agent}, submitter, findings_sha256, findings (text), gate_job, native_jobs: [..], created_utc, carried_from: review_id|null}`
+
+`patch_id` (v7.3 revision 5, PT-16-1 question 4) is the first field of `git diff --binary <parent> <commit> | git
+patch-id --verbatim` for the queue commit and its parent (the 4.8 diff identity): 40 lowercase hex, never empty.
+`submit` refuses an empty diff (4.6 step 2), so a review never sees one. In `merge`, a rebase whose diff becomes
+empty (the change is already on `main`) has no patch ID and is `changed diff` (exit 6, the ref `returned`, 4.8
+step 1).
 
 ### 6.6 Profiles, `windrivers2/profiles.toml` (PT-05)
 
@@ -2348,9 +3469,49 @@ patch = "mutants/drop-wrap-check.patch"    # relative to changes/<card>/; applie
 test = "c-tests::test_fence::test_fence_wrap"          # must fail with the mutant applied
 ```
 
-- **`fails-on-base`.** Applies `test_paths` from the candidate on top of the base tree and runs each named test. It
-  accepts `fail` and `fail-build` and rejects `pass`.
+- **`fails-on-base`.** Applies `test_paths` from the candidate on top of the base tree and reads each named case
+  from the base trial (below). It accepts `fail` and `fail-build` and rejects `pass` (and `no-result`).
+  `test_paths` must include everything the declared tests need to build on the base, in particular, for a test in a
+  new C binary, that binary's `windrivers2/mk/host-tests/<nnn>-*.mk`; otherwise the base trial has no `SUITE` block
+  and gives `no-result`/`suite-missing` (v7.3 revision 6, review PT-01-16 N8). Because `fail-build` is any make
+  failure before `SUITES` (no binary-name check, which make `-j` makes unreliable), the reviewer of a
+  `change.toml` reads `evidence/gate/<suite>/base.log` whenever `status_on_base` is `fail-build`.
 - **`mutants`.** Every mutant must apply cleanly and its test must fail. A surviving mutant is reported by name.
+- **Selecting a declared C case (v7.3 revision 5, PT-13-1 question 1).** `new_tests` entries and mutant `test`
+  values are C case IDs `c-tests::<suite>::<case>` (6.4). Any other form, a duplicate `new_tests` entry, or a
+  mutant `name` that is not unique, fails the suite at declaration validation, before any trial, with the reason
+  in the suite log. There is no single-case selector: each **trial** runs the complete `c-tests` command (6.4,
+  `make -C windrivers2 test-c` with the `c-tests` isolation and `build_jobs`) once in its private scratch checkout,
+  and reads the declared cases from its `rounds-ctest` output. One trial serves every `new_tests` entry on the base
+  (one base trial), and each mutant has its own trial on its own copy of the candidate. This is sufficient because
+  the `test-c` recipe runs every binary whatever an earlier one returned (`… || status=1;` in
+  `windrivers2/mk/host-tests/000-c-tests.mk`), so one run prints every case, and a per-case selector would need a
+  suite-to-binary map that the suite naming rule (6.4) does not give. Each trial has the `c-tests` entry's
+  `timeout_s` (600 s). Its stdout and stderr are the trial log
+  `evidence/gate/<suite>/<trial>.log`, with `<trial>` `base` or `mutant-<name>`.
+- **Reading a trial (v7.3 revision 5, PT-13-1 question 2).** For a declared case `c-tests::<suite>::<case>`:
+  - `timeout` is decided first: a trial killed at its limit is `no-result` with `detail` `timeout`, even without
+    a `SUITES` line, never `fail-build` (v7.3 revision 6, review PT-01-16 N7);
+  - the trial's make exited non-zero and printed no `SUITES` line (a prerequisite of `test-c` did not build):
+    `fail-build`. On the base trial this is accepted (the new test does not build against the base sources;
+    the candidate's own `c-tests` suite in the same gate shows that it builds there). On a mutant trial it is not
+    a catch: a mutant must build, and its test must fail (`caught: false`);
+  - otherwise the case's status comes from the block that ends with the `SUITE <suite> …` line: exactly one
+    `CASE <case> PASS` line is `pass`, exactly one `CASE <case> FAIL …` line is `fail`. A non-zero make exit after
+    the `SUITES` line is expected (the declared test fails) and does not by itself change the status; a failure of
+    any other case or suite of the trial is ignored, so an unrelated failure neither qualifies a new test nor
+    kills a mutant;
+  - every other outcome is **`no-result`**, with `detail`: `suite-missing` (no `SUITE <suite>` line, for example
+    its binary crashed or is not in `test-c`), `case-missing` (the block has no line for the case),
+    `case-duplicate` (more than one), `protocol-invalid` (make exited 0 without a `SUITES` line, or the block's
+    `SUITE` counts do not match its `CASE` lines, 6.4), or `timeout` (the trial exceeded its timeout; its process
+    group is stopped). `no-result` is never accepted and never a catch: in `fails_on_base` it gives
+    `accepted: false`, in `mutants` `caught: false`, and the suite fails. The suite log names the case, the trial
+    and the reason. (PT-13-1 recorded such a case as `fail` with `accepted: false`; that is corrected, because
+    `fail` is always accepted.)
+  - `detail` is non-null exactly when the status is `no-result`. In `mutants`, `test_status` is null exactly when
+    `applied` is false (the mutant patch did not apply; the suite fails), and `caught` is true exactly when
+    `test_status` is `fail`.
 - **`default-unchanged`.** Runs `build --compare <base> <tree> --profile default` (4.3: the candidate is built with
   the base key's identity, so different version allocations never cause a difference). With `gated = true`, any
   entry in `compare[].differs` with `gated: true` (the driver package, 4.3 `--compare` step 3; v7, review PT-01-6
@@ -2360,6 +3521,17 @@ test = "c-tests::test_fence::test_fence_wrap"          # must fail with the muta
   the gate block `default_unchanged`; PT-12's gate runs the check like any other (v6, review PT-01-5 R1). The
   `default` profile sets no symbols, so 6.2's CodeView mask never applies here; an entry with `masked: true` (another
   profile's `--compare`) never fails the check (v7.2).
+  - **Profiles without a counterpart (v7.3 revision 7, PT-10-1).** The check compares `default` only, and only
+    `default` ships binaries (it is the "Shipped configuration" of 6.6; other profiles are trial builds and never
+    ship). A profile that the candidate adds, or that it removes, is not built and never gates. The check lists
+    the candidate's added profiles in `default_unchanged.candidate_only_profiles` (6.1, code-point order) and in the
+    suite log; a removed profile is named in the suite log only. If `default` is missing from either side's
+    `profiles.toml`, no comparison is possible: the suite is `fail`, the suite log names the side, and
+    `default_unchanged` is null (brief rule 6: no gate passes without the comparison). Tests (PT-10): a candidate
+    that adds profile `x` passes with `candidate_only_profiles: ["x"]` and builds no `x`; `rounds build --compare`
+    on the same pair lists `x` in `compare_unmatched.candidate_only` and has no `compare[]` entry for it; a
+    candidate without `default` fails the suite. Mutant: comparing a candidate-only profile against an empty base
+    (it then reports every file as a difference).
 
 ### 6.9 Test manifest, `windrivers2/tests/<name>.test.toml` (PT-20)
 
@@ -2445,7 +3617,9 @@ any other field. Rules:
   `(?-u:\xFF)` is accepted by both). Until `regex` is vendored, the `manifests` suite validates with
   `regex_syntax::Parser::new()`, which accepts a subset of that dialect and never accepts a pattern the matcher
   would refuse except by size; the card that vendors `regex` (PT-23-3) adds `compile` and switches the validator to
-  it in the same patch, with a test for `(?-u:\xFF)` (valid) and an over-size pattern (invalid). Patterns
+  it in the same patch, with a test for `(?-u:\xFF)` (valid) and an over-size pattern (invalid) (done in
+  PT-23-3/-4, `cfdf400e1`; since then no member uses `regex_syntax` directly, 1.4; v7.3 revision 7, review PT-01-17
+  N1). Patterns
   are unanchored unless they use `^`/`$`. **Lines:** stdout is split on `\n`; one trailing `\r` is removed from each
   line; a final segment without `\n` is a line; an empty segment after the last `\n` is not. Each line is matched
   on its own, so `^` and `$` mean line start and end. "Non-empty" (rule 2) means at least one byte after the `\r`
@@ -2477,6 +3651,12 @@ or 2); its dispositions are `host` or `source-only`.
 
 1. `exit_code == expected_exit`;
 2. the last non-empty stdout line is exactly `EXIT <expected_exit>` (`exit_line_ok`). The PT-23 harness prints it.
+   `exit_line_ok` is decided by that line **alone**, never by the process exit code, which rule 1 and the
+   `exit_code` field cover (v7.3 revision 6, review PT-23-4 finding 3: `verdict.rs:60-64` also folds in rule 1;
+   the pass/fail status is the same either way, but the field must not blame a correct line). PT-23's follow-up
+   drops `expected_exit_ok &&` from `verdict.rs:62` and inverts `tests/verdict.rs:50` (stdout ending `EXIT 2`,
+   expected 2, process exit 0: `exit_line_ok` true, status `fail` by rule 1). With `legacy_exit_line = true` the
+   field is `true`, as now.
    Probes that are not ported yet, and have no such line, set `judged` without `^EXIT ` and
    `legacy_exit_line = true`. The check is then skipped.
 3. every pattern in `judged` matched at least one stdout line. Unmatched patterns are listed in `unmatched_patterns`;
@@ -2537,6 +3717,8 @@ result.json                 6.1
 logs/job.json, logs/steps.jsonl, logs/tool.log
 evidence/
   build/build.log  build/compare-<profile>.json (v6, 4.3 `--compare`)
+  build/compare-<profile>-base.log  build/compare-<profile>-candidate.log   (v7.3 revision 10, review PT-01-20 N5:
+                                    the build log of each compare side built in the job, 3.3, 4.3)
   gate/<suite>/log.txt
   host/domain.xml  host/qemu.log  host/journal.txt  host/commands.jsonl
   guest/runner.jsonl  guest/setupapi.dev.log  guest/eventlog/<channel>.evtx  guest/dumps/<name>.dmp
@@ -2547,13 +3729,18 @@ evidence/
 ```
 
 - Every file under `evidence/` has an entry in the `evidence` array of `result.json`.
-- The job directory (`tmp/jobs/<job>/` and `tmp/runs/<job>/` together) must stay at or under 10 GiB. 8.7 enforces this
+- The job directory (`tmp/jobs/<job>/` and `tmp/runs/<job>/` together) must stay at or under 10 GiB of allocated
+  space (8.7, v7.3 revision 6). 8.7 enforces this
   during the job. Evidence beyond the cap is not pulled.
 
 ### 7.2 Atomic finish
 
 `result.json` is written last, atomically (8.1). A `runs/<job>/` without `result.json` is an unfinished job.
 `result show` reports it as pending (exit 7) while its job lock is held, and recovery (8.3) finishes it otherwise.
+A job kept after a failed Wine stop (8.3 b) whose `result.json` is not written (case 2) is not pending:
+`result show` of it is refused (2), `refused: <job-id> is kept after a failed Wine stop (rounds recover --retry)`
+(v7.3 revision 6, review PT-01-16 F3). A case-1 kept job has its `result.json`, and `result show` returns it
+(v7.3 revision 7, review PT-01-17 N2).
 
 ### 7.3 Card comment template (`result post`)
 
@@ -2566,6 +3753,14 @@ evidence: tmp/runs/<job-id>/ (result.json sha256 <short>); removed by gc when th
 ```
 
 The comment attaches `result.json`, which is the permanent record (4.14). It is generated, and nobody edits it.
+
+**Formatting (v7.3 revision 3, PT-34-1).** `<STATUS>` is the result status in upper case. `<short>` is the first 8
+characters of a digest, tree ID or key. A null exit is written `null`. The second line and the per-test lines are
+written only for `run` results; other kinds have the first line, the `infra` line and the `evidence` line only.
+The `, reference …` part is omitted when the reference kind is `none`. The `infra` line lists the distinct event
+kinds in code-point order, comma-separated; with no events it is `infra: 0 events`. Judged-line text is not in
+the comment; it is in the attachment and in `result diff`. Every line ends with `\n`, including the last. The
+golden test `tools/rounds/tests/fixtures/results/run-comment.txt` pins the bytes.
 
 ## 8. Atomicity, recovery, timeouts and failure statuses
 
@@ -2598,7 +3793,7 @@ never leaves a stale lock.
 | `work-<card>-<n>` | one `work start` reservation from `intent` to `created` (4.2, v7.1) | not waited (`LOCK_NB`) |
 | `src-main` | fast-forward of `W/src` | 300 s, then 4 |
 | `serve` | one `serve` instance | not waited; a second `serve` is refused (2) |
-| `toolchain` | one `toolchain import` at a time, its partial directories against recovery, and its publish against `gc --apply` (4.4, v7.2) | not waited (`LOCK_NB`): an import is refused (2) when it is held; recovery skips `toolchain-partial` entries; `gc` removes no toolchain in that run |
+| `toolchain` | one `toolchain import` or `nvos inputs import` (v7.3, 4.17) at a time, its partial directories against recovery, and its publish against `gc --apply` (4.4, v7.2) | not waited (`LOCK_NB`): an import is refused (2) when it is held; recovery skips `toolchain-partial` and `nvos-inputs-partial` entries (v7.3 revision 3); `gc` removes no toolchain in that run |
 
 **Lock order (v7.1, review PT-01-7 F2; completed in v7.2).** A process that holds more than one of these locks takes
 them in the order
@@ -2622,18 +3817,29 @@ wait cycle; its place in the order says which locks its holder may still wait fo
   under `scheduler` (8.3 a). The build releases `artifact-<key>` after the publish rename (or after removing its own
   partial on failure) and before the job's end steps (3.3). A requester that waits for `artifact-<key>` holds no
   other lock while it waits. A build passes its admission, including 8.6's heavy-step check before the compile,
-  under `scheduler` before it takes `artifact-<key>`, and never waits for `scheduler` while holding it. Once it holds
-  `artifact-<key>`, it checks again whether the key is published and, if so, reuses it (4.3). A run job does its
+  under `scheduler` before it takes `artifact-<key>`, and never waits for `scheduler` while holding it; a cache hit
+  takes neither (4.3 "Admission only when a build runs", v7.3 revision 6; `--verify-repro` and `--compare` are never
+  cache hits, revision 7). A compile that takes no `artifact-<key>` (the second `--verify-repro` build, a compare
+  build) passes its heavy-step admission after any `artifact-<key>` of the job is released, so no holder of
+  `artifact-<key>` waits for `scheduler` (v7.3 revision 8, review PT-01-18 N5). Once it holds
+  `artifact-<key>`, it checks again whether the key is published and, if so, reuses it (4.3); `--verify-repro` side A instead
+  releases it and compiles anyway (4.3 "Side A and `artifact-<key>`", v7.3 revision 9, review PT-01-19 F4). A
+  run job does its
   artifact step (4.9 step 2) before its slot lease (step 3), so it holds no lock while it waits for
   `artifact-<key>`; in particular a holder of `slot-<slot>` never waits for `artifact-<key>`, although `slot-<slot>`
   comes earlier in the order. The same holds for the base side of `--compare` (4.3) (v7.2 revision 3, N6, nit 4).
-- `toolchain import` takes `toolchain` while it still holds `scheduler`, and afterwards holds only `toolchain` and
+- `toolchain import` and `nvos inputs import` (v7.3; revision 3, review PT-01-13 R4) take `toolchain` while they still hold `scheduler`, and afterwards hold only `toolchain` and
   `ledger`. Recovery and `gc --apply` hold `toolchain` only around their `toolchain-partial` or toolchain removals,
   and take no lock but `ledger` while holding it.
 - `ledger` is innermost and held only around an append, or an append with its 3.3 `removed` check (8.1); no command
   holds it across a git command or a removal.
 
-`work start` (4.2), recovery (8.3), merge (4.8 step 4, 8.3 e), builds (4.3, PT-09) and `gc` (4.14) follow it.
+`work start` (4.2), recovery (8.3), merge (4.8 step 4, 8.3 e), builds (4.3, PT-09), `gc` (4.14) and `recover --retry`
+(4.16, v7.3 revision 5: `scheduler`, then the job's `job.lock` with `LOCK_NB`, then `ledger` around appends) follow it.
+`queue refs` (4.10) takes no lock. The `serve stop` client takes no lock; `serve`, holding only `serve`, stops
+admitting (taking `scheduler` only for that state change, as for any admission decision) and waits for its running
+jobs **without** holding `scheduler`, then releases `serve` (v7.3 revision 6, review PT-01-16 F6: waiting under
+`scheduler` would deadlock with a job's heavy-step admission, 8.6).
 
 On Edi, the tool uses the existing `/mnt/vgpu/ledger.lock` and a per-slot lock on `slots/<slot>/slot.json` (10.1).
 
@@ -2648,20 +3854,47 @@ the `scheduler` lock for the whole recovery and takes the `ledger` lock **only a
 across a kill wait, `wineserver -k` or a recovery hook (v5, review PT-01-4 S7). Commands that only append to the
 ledger therefore keep working during a long recovery; commands that need `scheduler` wait for it under its 30 s
 limit (8.2). Recovery takes the `mirror` lock only inside rule (e), around each mirror read or ref update, never for
-the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and driven from the ledger:
+the whole pass (v6, review PT-15-2 A5).
+
+**The `mirror` rule PT-15 must meet** (v7.3 revision 3; the routing item "PT-15 `recover()` holds `mirror`" of reviews
+PT-01-9 and PT-01-10). Recovery holds `mirror` only around one ref entry at a time:
+
+- a rule (a) entry that names a `ref` (kinds `wip-ref`, `queue-ref`; `intent` or `removing`): the ref read or update
+  in the mirror and that entry's ledger append (`ledger` nests inside `mirror`, 8.2);
+- a rule (e) mirror read or ref update.
+
+It takes `mirror` with the 300 s wait of 8.2 (allowed: it holds only `scheduler`, which is earlier in the order) and
+releases it before the next entry. It never holds `mirror` across rule (b) (a dead job, its kill waits, `wineserver
+-k` or a recovery hook), across a path removal, across a `toolchain` or `artifact-<key>` test, or for the whole
+pass. Taking `mirror` once at the top of `recover()` (as base `0baec4d00` did, `job.rs:338`) violates the rule.
+Main `9670c2e4b` conforms: `job.rs:448` takes it only in the ref branch, and `job/tests.rs:637` checks that a
+recovery hook runs without `mirror`. No further PT-15 change is owed for this item.
+
+Every rule (a)–(f) is idempotent and driven from the ledger:
 
 - **(a) Unfinished ledger records.**
   - Kind `work` without `created` (path present or not): first the reservation lock test of 4.2; held means skip (v7.1).
+  - Kind `mirror` `intent` without `created` (path present or not; v7.3, review PT-15-4 note 3, as PT-15-4
+    implements and tests it): only `work start` initialises the mirror, and only while it holds its reservation
+    (4.2). Recovery skips the entry in this pass while **any** `work` `intent` without `created` whose path is directly
+    below `tmp/work/` (its parent is `tmp/work`; v7.3 revision 3, N8) has its reservation lock `work-<card>-<n>` held (the same `LOCK_NB` test without `O_CREAT`; a
+    missing lock file is not held), or when the ledger's latest record for the entry, read again after that test, is
+    no longer this `intent`. Otherwise the entry falls to the rules below (no path: `failed`; path present: "any
+    other kind", `failed` with `keep = true`). Recovery takes no `mirror` lock for this test (rule (e) stays the only
+    place it takes `mirror`). Test: a live reservation keeps a `mirror` `intent` unfinished across a recovery pass;
+    mutant: ignoring live starts during the mirror check.
   - An `intent` without `created`, for a path that does not exist: append `failed`.
   - An `intent` without `created`, for a path that exists:
     - kind `job` is handled by (b);
-    - kind `artifact-partial` or `toolchain-partial`: remove the path, then append `failed`. For kind
+    - kind `artifact-partial`, `toolchain-partial` or `nvos-inputs-partial` (v7.3, 4.17; handled exactly as
+      `toolchain-partial`, under the same `toolchain` test): remove the path, then append `failed`. For kind
       `toolchain-partial`, recovery takes `toolchain` with `LOCK_NB` before the first such entry of the pass. It
       holds it until it has handled every `toolchain-partial` entry, and releases it before any other rule. Recovery
-      handles all `toolchain-partial` entries of the pass together, after the other rule (a) entries, so no
-      `artifact-partial` test or other rule (a) entry falls inside the hold (v7.2 revision 3, F7). If it is
-      held (a live import, or `gc --apply` removing toolchains), every `toolchain-partial` entry is skipped in this
-      pass (v7.2; v7.1 had no liveness test). For kind `artifact-partial` (`tmp/artifacts/<key>.partial.<job>/`),
+      handles all `toolchain-partial` entries (and, v7.3, `nvos-inputs-partial`) of the pass together, after the
+      other rule (a) entries, so no `artifact-partial` test or other rule (a) entry falls inside the hold (v7.2
+      revision 3, F7). If it is held (a live import, or `gc --apply` removing toolchains), every `toolchain-partial`
+      and `nvos-inputs-partial` entry is skipped in this pass (v7.2; v7.1 had no liveness test; v7.3 revision 3,
+      review PT-01-13 R4). For kind `artifact-partial` (`tmp/artifacts/<key>.partial.<job>/`),
       recovery likewise tries `artifact-<key>` with `LOCK_NB` for that entry and releases it right after the entry;
       held means a live build of that key, and the entry is skipped in this pass (v7.2 revision 2, F1: v7.1 had the
       same gap for a live build's partial);
@@ -2669,7 +3902,9 @@ the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and d
       is guessed.
   - A `removing` without `removed`: remove the path again (exact path), then append `removed` under the 3.3 "One
     `removed` per entry" check, so a recovery racing a live end step 5 never doubles it (v7.1, review PT-01-7 N3).
-- **(b) Dead jobs.** A `tmp/jobs/<job>` whose `job.lock` is free (no live owner). Recovery opens an existing
+- **(b) Dead jobs.** A `tmp/jobs/<job>` whose `job.lock` is free (no live owner). A job whose ledger entry ends in
+  `failed` with `keep = true` (a failed Wine stop, below) is not a dead job to recover: it is listed in `status` and
+  skipped (v7.3 revision 4). Recovery opens an existing
   `job.lock` **without `O_CREAT`** and tries `flock(LOCK_EX | LOCK_NB)`: held means a live owner (skip); `ENOENT`
   is read with the ledger (v7, review PT-01-6 R2). If the ledger has a `created` line for the job, the owner is in
   end step 5 (its removal unlinked `job.lock`) or died there: skip it in this pass; rule (a)'s `removing` rule
@@ -2682,8 +3917,9 @@ the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and d
   (70) in `status` (v6, review PT-15-2 conformance item 6).
   1. **`tmp/runs/<job>/result.json` exists** (killed after end step 4): the result is final and is never rewritten.
      Do exactly this and nothing else (no other case, no events, `logs/` untouched; v6, review PT-15-2 conformance
-     item 4): if `scratch/` still exists, stop an unfinished Wine retry step recorded in `tmp/jobs/<job>/steps.jsonl`
-     (group rules of case 4 step 1; v7.1, review PT-15-3 finding 7), run `wineserver -k` (if `scratch/wine` exists)
+     item 4): if `scratch/` still exists, stop an unfinished `wineserver -k` or `wine-stop-retry` step recorded in
+     the current journal (3.3; v7.3 revision 6, review PT-01-16 F1; in case 1 only `tmp/jobs/<job>/steps.jsonl`
+     can end so, revision 7, review PT-01-17 N5) (group rules of case 4 step 1; v7.1, review PT-15-3 finding 7), run the Wine stop below (if `scratch/wine` exists; v7.3 revision 4)
      and remove `scratch/`; then
      remove `tmp/jobs/<job>/`. The removal is ledgered with `removing`/`removed` when the ledger has a `created` line
      for the job; otherwise (a job killed during case 5) it gets no `removing`/`removed` lines, and `failed` is
@@ -2737,8 +3973,9 @@ the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and d
          still alive after 30 s, stop recovery of this job, leave its directory untouched and report `internal` (70) in
          `status`; the coordinator resolves it.
        - **Wine.** `wineserver` detaches into its own session, so the group kill misses it. For a job that had a
-         `scratch/wine` copy, recovery (and every normal job end) then runs `<toolchain>/bin/wineserver -k` with
-         `WINEPREFIX=<scratch>/wine` and waits for it (30 s, else `internal` as above) before removing `scratch/`.
+         `scratch/wine` copy, recovery (and every normal job end) then runs the **Wine stop** (after step 5 of this list) before removing
+         `scratch/`.
+
     2. **Orphaned host steps.** A host step's local process is the `ssh` client, which step 1 kills. On Edi,
        `rounds host` treats EOF on its stdin as cancellation (10.1) and releases its locks. The next host step for
        that slot waits on the Edi per-slot lock (10.1) within its own timeout (8.4), so it never overlaps the dying
@@ -2751,6 +3988,104 @@ the whole pass (v6, review PT-15-2 A5). Every rule (a)–(f) is idempotent and d
        the events above; move the logs; stop Wine and remove `scratch/`; write `result.json`; remove the directory.
        The order is the same for normal and recovered jobs, so a kill during recovery is itself recovered by cases
        1–3.
+
+  **Wine stop (3.3 step 3; recovery cases 1, 2 and 4; v7.3 revision 4, PT-15-5 review findings 1 and 3; placed after case 4 step 5 in revision 6, review PT-01-16 F5).** The stop
+  is judged by an observable post-condition, never by the `wineserver -k` exit status alone.
+
+  *Measured on aiswarm, Wine `wine-11.0 (debian 11.0~repack-1)`, 2026-12-03* (`env -i`, private empty prefix and
+  `TMPDIR` in the run dir; `tmp/runs/PT-01/r15-20261204T0225Z/logs/wineserver-k-measure3.log`; the review's
+  `logs/host-wineserver-k-exit.log` agrees):
+  - `wineserver -k` with no server exits **1** in about 4 ms: prefix never started, server already gone (it exits on
+    its own about 3 s after its last client, per the review), prefix directory missing, and also **while a server is
+    alive** when `-k` runs with another `TMPDIR`. Wine 11 puts the server socket in
+    `$TMPDIR/wine-XXXXXX/server-<dev>-<ino>/` (there is no `/run/user/<uid>` on aiswarm) and records `wine-XXXXXX`
+    in `<prefix>/wineserver`; a client with another `TMPDIR` does not find it. Exit 1 therefore does not prove that no
+    server runs.
+  - With a server alive and the same `TMPDIR`, `-k` exits **0** after about 2.26 s, once the server is gone.
+  - The server process has `comm` `wineserver64`, `exe` `/usr/lib/x86_64-linux-gnu/wine/wineserver`, is its own
+    session and group leader with parent 1, and carries its starting client's environment, including
+    `WINEPREFIX=<prefix>`. Its working directory is the socket directory.
+
+  *Prefix scan `S(P)`*, with `P` the absolute `scratch/wine` path the tool set in `WINEPREFIX` (8.5; the build view
+  binds the job's `<scratch>` at the same path, for every build side too (4.4), so `P` is the same string inside and outside the view): for every numeric
+  `/proc/<pid>` except the tool's own PID, read `/proc/<pid>/environ` and split it on NUL. The process matches when
+  one entry is byte-equal to `WINEPREFIX=<P>` and field 3 of `/proc/<pid>/stat` is not `Z` (zombies hold no files;
+  field 3 is the first field after the **last** `)`, because a `comm` may contain spaces or parentheses; the same
+  parsing applies to fields 5 and 22 in case 4 step 1; v7.3 revision 6, review PT-01-16 N3).
+  Any matching process counts, not only `wineserver64`: a Wine client that escaped its group keeps the server and
+  the prefix in use too. A read that fails with `ENOENT` or `ESRCH` means the process has exited and is skipped;
+  `EACCES` is skipped when the `Uid` line of `/proc/<pid>/status` (real uid) differs from the tool's real uid, read
+  from `/proc/self/status` (1.4 allows no `getuid`), since Wine
+  runs as the job's user; any other read error is the cause `scan-error`. No signal is used for the test (no
+  `kill(pid, 0)`, 1.4). `S(P)` returns `{pid, comm}` of each match.
+
+  *Procedure* (all of it under the job's existing locks; at most one `wineserver -k` per attempt):
+  1. If `scratch/wine` does not exist, the stop is done.
+  2. `S(P)` empty: the post-condition already holds. No `wineserver -k` runs, the toolchain is not opened and no step
+     line is written. This is the normal case at job end, when the server has exited on its own or never started.
+  3. `S(P)` not empty: open the job's toolchain `inputs.toolchain` with `Verified::open_inventory` and name the
+     program with `program("wineserver")` (4.4). If either fails (`NotFound`: removed; `InvalidData`/`refused …
+     modified`: changed by a host upgrade; `TimedOut`), no program is executed: poll `S(P)` every 100 ms for up to
+     30 s, because the server may still be exiting on its own. Empty within that time: the stop is done. Otherwise
+     the cause is `toolchain-unverified`.
+  4. Run `<toolchain>/bin/wineserver -k` as built (the `spawning` and start lines, the `ROUNDS_STEP` marker,
+     `env_clear`, `WINEPREFIX=<P>`, `HOME=<scratch>/home`, and `TMPDIR=<scratch>/tmp`, which must be the `TMPDIR`
+     every Wine step of the job had (8.5), so that `-k` finds the socket). Wait up to 30 s for it to exit; on timeout
+     stop its group as in step 1 of case 4 and the cause is `kill-timeout`.
+  5. The exit status is recorded, not judged: 0 (a server was stopped) and 1 (none reachable) are the documented
+     outcomes, and any other status (another code, or a signal) is recorded the same way. Then poll `S(P)` every
+     100 ms for up to 30 s from the exit. Empty: the stop is done; append the step's end line with `exit_code` (the
+     integer, or null for a signal; a new optional field of `steps.jsonl` end lines, written only by the steps `wineserver -k` and
+     `wine-stop-retry`, in the job's current journal, 3.3).
+     Not empty: the cause is `server-alive` (for example a server reached through another `TMPDIR`).
+
+  *Outcomes.*
+  - **Done:** remove `scratch/` and continue with the next end step. `scratch/tmp/wine-XXXXXX/` (the lock file
+    Wine leaves) goes with it.
+  - **Failed** (a cause from `toolchain-unverified`, `kill-timeout`, `server-alive`, `scan-error`): nothing under
+    `scratch/` or `tmp/jobs/<job>/` is touched.
+    - At a normal job end (3.3 step 3) the owner exits `internal` (70), reports the cause in `status` and leaves the
+      directory; recovery finds it at the next pass (case 2, or case 1 if `result.json` was already written).
+    - In recovery, after one attempt, recovery appends to the job's ledger entry `failed` with `keep = true` and
+      `detail {reason: "wine-stop", cause, digest: inputs.toolchain, processes: [{pid, comm}], message, retries: 0}` (3.2) under
+      the `ledger` lock, and reports the entry in `status` with that detail. A job whose ledger entry ends in such a
+      `failed` line is skipped by every later pass of rules (a) and (b) and listed in `status` only, so recovery
+      neither loops nor re-verifies a toolchain under `scheduler` on every pass (the 3.3 third ledger sequence).
+      This is the same principle as rule (a)'s "any other kind": the coordinator decides, nothing is guessed, and no
+      process is killed without the group proof of case 4 step 1 (a Wine server is never killed by signal; it is
+      stopped only by `wineserver -k` from a verified toolchain). The coordinator releases the job with
+      `rounds recover --retry <job-id>` (4.16, v7.3 revision 5); that command is the only way such an entry is
+      acted on again.
+  - A toolchain that cannot verify does not block the stop when no process of the prefix lives (step 2), which is
+    the usual state of a dead job, so a host upgrade or a removed toolchain blocks only a job whose Wine is really
+    still running. `gc` keeps the toolchain of every uncleaned job anyway (4.14 item 8).
+
+  *Tests PT-15 adds* (offline, in `rounds-core`; `env_clear`, `HOME`, `TMPDIR` and `WINEPREFIX` inside the test's
+  temporary directory; `/root/.wine` is never used; they run only where `/usr/bin/wineserver` exists and are
+  reported `ignored` with the reason elsewhere):
+  - **real `-k` on an empty private prefix** (about 0.1 s): a PT-07-shaped toolchain whose `bin/wineserver` chain
+    ends at the host's real `wineserver` (`system` and `link` lines from the host) and an empty `scratch/wine`. To
+    reach step 4 without a server, the test spawns `/usr/bin/sleep 1` with `WINEPREFIX=<P>` in its environment (a
+    matching non-Wine process that exits by itself). Expects one real `-k` with `exit_code` 1 on the end line, the
+    post-condition met within the poll, `scratch/` removed and the job `done:<status>` with its result;
+  - **real `-k` with a running server**: start `wineserver -p 30` with the job's `WINEPREFIX` and `TMPDIR`, then
+    finish the job; expects one `-k` with exit 0, `S(P)` empty after it, and `scratch/` removed (about 2.3 s);
+  - **no process, no toolchain**: `scratch/wine` exists, `S(P)` is empty and the toolchain directory is removed;
+    expects the stop done without opening the toolchain;
+  - **server alive, `-k` through another `TMPDIR`**: start a real server with `TMPDIR=A` and finish with the job's
+    `TMPDIR=B`; expects exit 1, cause `server-alive` after 30 s (the test shortens the wait through a
+    `#[cfg(test)]` constant), `scratch/` kept, exit 70 at job end, one recovery attempt that appends the `failed`
+    `keep = true` line, and a second pass that does nothing; the test then stops the server with the right
+    `TMPDIR`;
+  - **toolchain modified with a live server**: expects cause `toolchain-unverified` and the same kept outcome.
+  - **server started inside the build view** (v7.3 revision 6, review PT-01-16 N4; delivered by PT-12 with its Wine
+    suites, or PT-07 with the view): start `wineserver -p` inside the `bwrap` view of a gate suite (no PID namespace
+    for this test, a new `/dev`, IPC unshared) and stop it with the job's `-k` outside the view; expects `S(P)` empty
+    after the `-k`. The post-condition is fail-safe either way: a server the `-k` cannot reach keeps the job.
+  Mutants: trusting exit status 1 as success without the scan (caught by the `server-alive` test); treating any
+  non-zero exit as failure, as main does (caught by the empty-prefix test); opening the toolchain before the scan (caught by
+  the no-toolchain test); a recovery that retries a kept job (caught by the second pass).
+
 - **(c) Orphan temporary files.** In each directory the ledger names, remove files matching
   `^.+\.tmp\.([0-9]+)\.[0-9a-f]{8}$` whose `<pid>` is not a live process. Remove `tmp/artifacts/<key>.partial.<job>/`
   whose job is not live (it is ledgered as `artifact-partial`).
@@ -2809,9 +4144,16 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | artifact build (one key) | 3600 s | infra on timeout; fail on a compile error |
 | repro second build | 3600 s | infra |
 | toolchain verify | 600 s | infra on timeout; refused (2) on a mismatch |
+| Wine stop (3.3 step 3, 8.3 b, `recover --retry`; v7.3 revision 6, review PT-01-16 F6): `wineserver -k` exit wait; `S(P)` poll after it, or without a verified toolchain; `open_inventory` | 30 s; 30 s; 600 s | cause `kill-timeout`; cause `server-alive` or `toolchain-unverified`; cause `toolchain-unverified` (`TimedOut`). At a job end: `internal` (70) and the job is kept for recovery; after a build or a gate Wine suite: `infra` (4) (the result's status; the process exit follows 3.3 step 3, 4.3; v7.3 revision 11, review PT-01-21 N3), and no later build or Wine suite of the job starts (4.3 "Wine stop after a build", 6.4; v7.3 revision 9); in recovery: `failed` `keep = true`; in `recover --retry`: exit 4 `outcome: "kept"` |
+| `recover --retry` (whole command, v7.3 revision 6) | `scheduler` 30 s + the recovery pass of step 2 (8.3) + the Wine-stop row (v7.3 revision 7, review PT-01-17 N7) | 4 (error document) for the `scheduler` wait; otherwise as the Wine-stop row |
 | `gen` (whole command, 4.18; also each generator inside `generated` and `gen-parity`) | 120 s | infra (4) for `rounds gen`; the suite fails |
 | `toolchain import` (copy and hash, whole command) | 3600 s | infra; the partial `tmp/toolchain/<digest>.partial.<job>/` (kind `toolchain-partial`) is removed by recovery (8.3 a) |
 | `toolchain import` Wine base (`wineboot --init` + `wineserver --wait`) | 600 s | infra |
+| `nvos inputs import` (whole command, v7.3) | 600 s | infra (4); the partial (kind `nvos-inputs-partial`) is removed by recovery (8.3 a) |
+| `nvos catalog generate` (whole command, v7.3) | 300 s | infra (4), error document |
+| gate `toolchain-verify` step (v7.3, 4.5) | 600 s | infra (4): toolchain `failed`, no suite runs |
+| gate `offline-goals`, each goal (v7.3, 6.4) | 1800 s | goal `timeout`; the suite fails |
+| gate `inventory-live` `make -pq` probe (v7.3, 6.4; enforced by the test) | 30 s | the test fails; the suite fails |
 | `self install` tool build (both targets) | 1800 s | infra on timeout; fail on a compile error |
 | `--batch` combine (all rebases) | 300 s | infra |
 | gate suite | per `gate.toml` (default 1800 s) | suite `timeout`, so the gate fails |
@@ -2863,9 +4205,9 @@ For every job, the environment is built from scratch rather than inherited:
 | Variable | Value |
 |---|---|
 | `PATH` | Driver builds and driver gate suites: `<scratch>/bin:<driver toolchain>/bin`, inside the build view (4.4). `<scratch>/bin` holds only the multicall links `osvgpu-catgen`, `osvgpu-sign` (v6), `osvgpu-gen` (v7.2, 4.18) and `x86_64-w64-mingw32-gcc-posix`, which point to the running `rounds` binary bound read-only in the view (4.4, v5). Tool suites and `self install`: `<rust toolchain>/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin:<driver toolchain>/bin`, without the view; the driver toolchain's `bin/` supplies `cc` and `ld`, which the musl link needs (1.2, 4.4). `make-test` adds `deny-bin` first (6.4). |
-| `HOME` | `scratch/home` |
-| `TMPDIR`, `TMP`, `TEMP` | `scratch/tmp` |
-| `WINEPREFIX` | `scratch/wine`. Before the first step that may run Wine (driver build, gate suites with `needs` `wine`), the tool copies `<driver toolchain>/wine-base/` to `scratch/wine/` in full: regular files with their mode and mtime, symlinks as symlinks, no hard links. The copy counts against the job's 10 GiB limit (8.7) and is removed with `scratch/`. Jobs that never run Wine get no copy. A job never uses `/root/.wine`. Also `WINEDEBUG=-all` and `WINEDLLOVERRIDES=mscoree,mshtml=d`. |
+| `HOME` | `scratch/home`; a build side of 3.3 gets `<side>/home` (v7.3 revision 8) |
+| `TMPDIR`, `TMP`, `TEMP` | `scratch/tmp`, for every step of the job, every build side of 3.3 included (v7.3 revision 8, review PT-01-18 F1) |
+| `WINEPREFIX` | `scratch/wine`. Before the first step that may run Wine (driver build, gate suites with `needs` `wine`), the tool copies `<driver toolchain>/wine-base/` to `scratch/wine/` in full, once per job: regular files with their mode and mtime, symlinks as symlinks, no hard links. Every Wine step of the job, each gate Wine suite and `offline-goals` goal included, uses this one prefix and `TMPDIR=<scratch>/tmp`; it is never re-copied while the job runs (6.4, v7.3 revision 7). This includes every build side of 3.3 (`scratch/verify/`, `scratch/compare/base/`, `scratch/compare/candidate/`, and `default-unchanged`'s builds in a gate job): each make of a side gets `WINEPREFIX=<scratch>/wine` and `TMPDIR=TMP=TEMP=<scratch>/tmp` of the job, never `<side>/wine` or `<side>/tmp` (every other `<scratch>` path in this table, `HOME`, `PATH`'s `<scratch>/bin`, `OSVGPU_GEN`, `CARGO_HOME`, `CARGO_TARGET_DIR`, `CCACHE_BASEDIR`, `ROUNDS_BUILD_SCRATCH` and `BUILD` included, is the side's; `CCACHE_TEMPDIR` is the job's `scratch/tmp`, 3.3; v7.3 revision 9, review PT-01-19 F2). The builds of one job run one after another, and the 8.3 b Wine stop runs after each build. PT-07 changes `toolchain::recipe` (main `recipe.rs:108-112` copies `<side>/wine`; `:200-205` sets `TMPDIR=<side>/tmp`) to take both paths from the job; PT-09 and PT-10 drop their extra prefixes (`scratch/repro/wine`, `scratch/compare/{base,candidate}/wine`) and their extra stops (v7.3 revision 8, review PT-01-18 F1). The copy counts against the job's 10 GiB limit (8.7) and is removed with `scratch/`. Jobs that never run Wine get no copy. A job never uses `/root/.wine`. Also `WINEDEBUG=-all` and `WINEDLLOVERRIDES=mscoree,mshtml=d`. |
 | `WINDOWS_TEST_RUNNER` | the toolchain's `wine` symlink, passed explicitly to make |
 | `CCACHE_DIR` | `tmp/cache/cc/<driver toolchain digest>` (decision D8). The cache key therefore includes the toolchain. ccache's own file locking makes concurrent jobs safe. Also `CCACHE_BASEDIR=<scratch>` and `CCACHE_NOHASHDIR=1`, so clones in different scratch paths share hits, and `CCACHE_COMPILERCHECK=content`. `ccache` is in the system part (4.4). Used by `rounds build` only: its make invocations get the compiler variables as command-line arguments `CC=ccache gcc`, `CLANG=ccache clang`, `CLANGXX=ccache clang++ --sysroot=/usr` (v6, PT-07 #449 13:52Z: with `PATH=<scratch>/bin:<toolchain>/bin`, Clang's MinGW driver finds `x86_64-w64-mingw32-gcc` in `<toolchain>/bin` and takes `<toolchain>` as the MinGW sysroot, so `windows.h` is not found; `--sysroot=/usr` names the sysroot the unrestricted build infers from `/usr/bin/x86_64-w64-mingw32-gcc`. All 18 `$(CLANGXX)` calls on the base pass `--target=x86_64-w64-windows-gnu`; `CLANG` is used only with `-target x86_64-pc-windows-msvc` and gets no `--sysroot`. PT-07 shows once, in its handoff, that the unrestricted test programs built with and without `--sysroot=/usr` are byte-identical; if they are not, it reports to the coordinator before continuing), `WINCC=ccache x86_64-w64-mingw32-gcc`, `WINCXX=ccache x86_64-w64-mingw32-g++`, `WIN32CC=ccache i686-w64-mingw32-gcc`, `WIN32CXX=ccache i686-w64-mingw32-g++` (all resolved through the restricted `PATH`; none of these variables is quoted in the Makefile). Gate suites pass none of them and set `CCACHE_DISABLE=1`, so `check-host-test` sees the Makefile's own values. The argument list is part of the `BUILD_RECIPE` golden test. |
 | `WINRC` | `<toolchain>/bin/x86_64-w64-mingw32-windres --preprocessor=<toolchain>/bin/x86_64-w64-mingw32-gcc-posix --preprocessor-arg=-E --preprocessor-arg=-xc-header --preprocessor-arg=-DRC_INVOKED`, one make argument (it replaces the old `windres` wrapper script). `Makefile:347` expands it word by word. `Makefile:518` passes `"$(WINRC)"` to `check_wddm_version.py` as a single argv word, so PT-07 changes that line to `--windres "$(firstword $(WINRC))"`. The `-J coff -O rc` read there needs no preprocessor, and the default (one-word) `WINRC` gives identical default output. |
@@ -2874,6 +4216,7 @@ For every job, the environment is built from scratch rather than inherited:
 | `OSVGPU_COMPILER_STAGE_ARGS` | `--standalone <toolchain>/shader-compiler/build <toolchain>/shader-compiler/vkd3d <toolchain>/shader-compiler/libvkd3d-shader-1.dll <toolchain>/shader-compiler/libgcc_s_seh-1.dll`, one make argument. `libwinpthread-1.dll` comes from the `pthread-query` multicall (4.4). Part of PT-09's golden argv. |
 | `OSVGPU_GEN` | `<scratch>/bin/osvgpu-gen` (v7.2, 4.18), passed as a make argument to every make invocation of `rounds build` and of every `make` gate suite, so that no generator recipe runs `python3` in the round loop |
 | `ROUNDS_DRIVER_TOOLCHAIN` | `tmp/toolchain/<digest>` (absolute), for driver builds and driver gate suites: the multicalls `osvgpu-catgen`, `osvgpu-sign` and `x86_64-w64-mingw32-gcc-posix` find the toolchain through it and exit 127 without it. `osvgpu-gen` does not read it (4.18) (v7.2, review PT-07-1r N1; r2, review PT-01-9 R3) |
+| `ROUNDS_BUILD_SCRATCH` | `<scratch>`, or for a build side of 3.3 that side's directory (`scratch/verify/`, `scratch/compare/base/`, `scratch/compare/candidate/`; v7.3 revision 8) (absolute; v7.3 revision 6, review PT-07-5 nit 5, replacing PT-07-4's use of `CCACHE_BASEDIR`). Set by the tool (`rounds-core::toolchain::recipe` `Build::make`, PT-07) for every make invocation of a driver build, in both views, and part of the `BUILD_RECIPE` golden environment (2.1); never by a recipe, a gate suite or the 6.2 replay. Meaning: the multicalls `osvgpu-catgen` and `osvgpu-sign` append their argv and working directory to `$ROUNDS_BUILD_SCRATCH/logs/multicall.jsonl` (6.2 step 2). The tool always sets an absolute path; the multicall does not check that itself. Set, but `<value>/logs/multicall.jsonl` cannot be opened for append (relative to the working directory when the value is relative): the multicall exits 127 before doing its work, so the build fails (v7.3 revision 7, review PT-01-17 N4, as main's multicall behaves). Unset: the multicall writes no log (the 6.2 replay and unit tests run it so). Inside a build, logging therefore fails when it is unset: the build has no `logs/multicall.jsonl`, and the CodeView proof of that side fails (`different`, `repro.reason` `multicall-log`, 6.2). |
 | `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR` | `/dev/null` (no host ccache configuration is read) and `scratch/tmp` (v7.2, review PT-07-1r N1) |
 | `PYTHONDONTWRITEBYTECODE` | `1`, until PT-43: the Makefile's remaining `python3` steps write no `__pycache__` into the tree (v7.2, review PT-07-1r N1) |
 | `CARGO_HOME`, `CARGO_TARGET_DIR` | under `scratch/` |
@@ -2891,7 +4234,10 @@ Before the job starts, the tool resolves every output path, prints it, and refus
 ### 8.6 Admission (aiswarm: PT-15 runtime; Edi: PT-22 and PT-18)
 
 **aiswarm.** Before a job starts, and before each heavy step (build, gate suite batch, guest start; for a build:
-before `artifact-<key>`, 8.2, v7.2 revision 3, N6), the tool measures,
+before `artifact-<key>`, 8.2, v7.2 revision 3, N6; a build cache hit (4.3: a plain build without `--verify-repro` whose key is
+published) is not a heavy step and takes no sample, neither at job start nor before the step; `--verify-repro` and
+`--compare` are never cache hits and measure before each compile, 4.3, v7.3 revisions 6 and 7; a compile that takes
+no `artifact-<key>` measures after the job has released any `artifact-<key>`, v7.3 revision 8), the tool measures,
 under the `scheduler` lock:
 
 - CPU busy % over 1 s, from `/proc/stat`;
@@ -2924,6 +4270,24 @@ The numbers, `planned` and `recent_admitted`, are recorded in `admission`. A job
 the infra event `admission-wait` and is retried when a job ends, or after 30 s. When host admission is `stopped`
 (8.8), nothing is admitted.
 
+**Durable admission waits (v7.3 revision 3, PT-22-1).** A waiting envelope has no `infra_events` (3.2), so the wait
+is kept in the queue file's `wait` field: on each refused attempt the scheduler rewrites `queue/<job>.json`
+atomically with `wait.first_utc` (set once), `last_utc`, `count` and `last_reason` (`cpu`, `memory`, `disk`,
+`host-stopped`, `no-slot`, `edi`). At admission the job gets exactly one infra event `admission-wait`
+(`step: "admission"`, `detail: {first_utc, last_utc, count, last_reason}`), and `admission.waited_ms` is admission
+time minus `queued_utc`. Both survive a `serve` restart. A job admitted at its first attempt has `wait: null` and
+no event.
+
+**Heavy-step admission (v7.3 revision 3, PT-22-1).** Before each heavy step (above), the job calls the same check
+under `scheduler` with that step's workload as `planned`, holding no lock later than `scheduler` in the 8.2 order
+except its own `slot-<slot>` (allowed, 8.2) — for a build, before `artifact-<key>` (8.2). Admitted: the step is
+recorded in `recent` (with its job ID and `at_utc`) for `admitted_grace_s`, `scheduler` is released and the step
+starts. Refused: the job releases `scheduler`, keeps its slot lease, and retries when a job ends or after 30 s; the
+step's waits are summarised in one `admission-wait` infra event with `step` = the step name and the same `detail`
+shape. A heavy-step wait counts against the job's own timeout; when the job's deadline passes while waiting, the
+step ends with infra event `timeout` and the job is `infra`. The job's `admission` block keeps its start
+admission; step admissions are lines in the job's `steps.jsonl` (archived to `logs/`). The job's cancellation (4.10) is checked at every retry.
+
 **Edi.** Before every `child start` on any slot, `rounds host child start` runs the capacity check ported from the c04
 broker (`vgpu_c04_broker.py` `effective_limits` and `capacity`) for that slot:
 
@@ -2945,7 +4309,14 @@ there with `rounds host init`/`adopt`.
 
 While a job runs, a monitor thread checks every `disk_poll_s` (10 s):
 
-- the size of `tmp/jobs/<job>/` plus `tmp/runs/<job>/`. It uses an incremental walk of only those two directories;
+- the size of `tmp/jobs/<job>/` plus `tmp/runs/<job>/`. It uses an incremental walk of only those two directories.
+  The size is **allocated** space, `st_blocks` × 512 summed over every file, directory and symlink met (the `du`
+  semantics; a hard-linked inode counts once per walk), not the apparent size (`st_size`): a sparse file counts only
+  its allocated blocks (v7.3 revision 6, coordinator decision on review PT-12-2 F4). The limit is
+  `[budget] job_dir_gib_max` (5.1); the runtime takes it as a byte count, so tests that need to trip it pass a small
+  limit (for example 1 MiB) to the monitor instead of writing a sparse or real 10 GiB file. Test: a 1 GiB sparse
+  file with 4 KiB written does not trip a 1 MiB limit; 2 MiB written does; mutant: `st_size` instead of
+  `st_blocks`;
 - free space on `W/tmp` (`statvfs`).
 
 On a breach (size > 10 GiB, or free < 100 GiB):
@@ -3252,6 +4623,48 @@ complete; its stdout carries one line `EVENTS <n>`. The runner streams the file 
 program does not exist, the response is `no-provider`, and the tool records `ring_log: null`. Any other exit is
 `tool-failed`. PT-31 defines the file format.
 
+**Provider exits and runner responses (v7.3 revision 3, PT-31-2).** The provider has two exit classes and no finer
+codes: 0 (success) and non-zero (failure; PT-31's provider uses the C runtime's `EXIT_FAILURE` for every error,
+including a missing adapter, a refused escape or missing `SeTcbPrivilege`, a bad snapshot header and a file-create
+error). The host takes the same action for every failure, so per-code granularity would add no behaviour; a later
+provider may print a reason on stderr, which reaches `message`. The runner maps:
+
+| Provider outcome | Runner response |
+|---|---|
+| `<package_guest_dir>\osvgpu-ringlog.exe` does not exist (`GetFileAttributesW` → `ERROR_FILE_NOT_FOUND` or `ERROR_PATH_NOT_FOUND`) | error `no-provider` |
+| any other lookup error (access denied, I/O) | error `io` |
+| exit 0, stdout exactly one line `EVENTS <n>` (`n` decimal, no sign, no leading zero except `0`, ≤ `u32::MAX`, optional CRLF), the file exists, its size is at most the format's maximum (`rounds_core::ringlog::MAX_BYTES`, header plus ring capacity, PT-31) and it validates as PT-31's snapshot with exactly `n` records | success, stream 0, `{sha256, bytes, events: n}` |
+| exit 0 with any other stdout, a missing or oversized file, or a snapshot that fails validation or whose record count is not `n` | error `tool-failed`, `detail.exit_code: 0`, `message` naming the check |
+| non-zero exit | error `tool-failed`, `detail.exit_code` = the exit, `message` = the first 4 KiB of stderr, then stdout |
+| the op's runner-side deadline | error `timeout` |
+
+**Host collection and its infra classification.** The hook is `rounds_core::ringlog::collect` (PT-31-2). It sends
+the request with the 300,000 ms limit of 8.4 ("ring log and event log collection"), verifies stream 0 through the
+9.2 client, writes `evidence/guest/ringlog.bin` (the raw snapshot) and `evidence/guest/ringlog.txt` (the decoded
+text) atomically, adds both to `evidence` with kind `ringlog`, and sets `run.ring_log = {path:
+"evidence/guest/ringlog.bin", sha256, events}`. Collection never changes the run status (8.4). Outcomes:
+
+| Outcome | `ring_log` | Infra event (`step: "ringlog"`) |
+|---|---|---|
+| success | the object | none |
+| `no-provider` | `null` | none (expected for a package built before PT-31) |
+| host deadline (300 s) or runner error `timeout` | `null` | `timeout` |
+| session lost (9.1: port closed, no frame within the deadline of a live session) | `null` | `runner-lost` |
+| runner error `tool-failed`, `io`, `access-denied`, `too-large`, `digest-mismatch`; a 9.2 protocol error; host-side decode failure; an evidence write error | `null` | `ringlog-failed`, `detail: {code, exit_code: int|null, message}` (`code` is the runner error code, or `protocol`, `decode` or `write` for host-side failures) |
+
+`ringlog-failed` (6.1) is the narrower kind PT-31-2 asked for; it replaces PT-31-2's use of `host-command-failed`,
+which stays reserved for commands run on Edi (10.1). A raw file already written when decoding fails is kept as
+evidence, with `ring_log` still `null`.
+
+**Who calls the hook.** Every dispatcher that collects guest evidence after a driver image ran:
+
+- PT-21's native run dispatcher (4.9 step 10, "Ring log and event log collection"), after the tests and before
+  child stop, and in the evidence collection that precedes quarantine (8.8). Infra events as in the table above;
+- the install check, `child runner-check --package` case `install` (9.7, PT-19's dispatcher): after
+  `device restart`. There, `no-provider` is
+  accepted only when the artifact's package has no `osvgpu-ringlog.exe` (packages built before PT-31). When the
+  package has it, anything but success makes the case `fail`, with the runner error in its `detail`.
+
 #### 9.4.5 `desktop`
 
 Result `{console_session: u32|null, user: str|null, explorer: bool, dwm: [{pid, session_id, umd_loaded: bool}],
@@ -3500,7 +4913,7 @@ guest uncertain (8.8).
 | `screenshot` | after `desktop` is `ready`: a PNG whose `IHDR` size equals the primary display size and whose length equals the 9.4.8 formula; `skipped` without a console user, and then `no-interactive-session` is required instead |
 | `dumps` | the list is returned (may be empty) |
 | `cycle` (with `--cycle`) | `power shutdown`, domain shut off, `child start`, new `hello` with a different `boot_id` |
-| `install` (with `--package`) | `put` the artifact's package, `install`, `published_name` non-null, `driver_files` hashes match the artifact, `device restart`, `verifier query`, `trace start`/`stop`, `ringlog` (`no-provider` accepted before PT-31) |
+| `install` (with `--package`) | `put` the artifact's package, `install`, `published_name` non-null, `driver_files` hashes match the artifact, `device restart`, `verifier query`, `trace start`/`stop`, `ringlog` (`no-provider` accepted only when the package has no `osvgpu-ringlog.exe`; otherwise success is required, v7.3 revision 3, 9.4.4) |
 | `cleanup` | `cleanup {keep_job_id: null}` leaves `media\` and `tests\` empty |
 
 PT-11's live binding check is the `install` case's `driver_files`/`hash` comparison. Exit-code and session tests in
@@ -3583,7 +4996,18 @@ PT-11's live binding check is the `install` case's `driver_files`/`hash` compari
   4. `R` exits 0 on `D`. On end of file without `D` (`W` died, however), `R` scans `/proc/*/environ` for processes
      whose `ROUNDS_RECORD_TOKEN` has `<t>` as a `:`-separated component, reads each one's process group from field 5
      of `/proc/<pid>/stat` (no `getpgid`, 1.4), and sends `SIGTERM` to each such group. It rescans every 100 ms for
-     10 s and signals newly found groups the same way. Then it sends `SIGKILL` to the group of every process that a
+     the full 10 s and signals newly found groups the same way. **The first phase always lasts the full 10 s**
+     (v7.3 revision 8, PT-18-4 review F4): it never ends early, not when a scan finds no carrier, and not when a
+     process's `/proc/<pid>/environ` reads empty or cannot be read. An empty or unreadable environ (a process
+     still starting under `execve`, a zombie, a kernel thread, a process that exited mid-read) is never taken to
+     mean "no token" for the window: that process is scanned again on every later pass of the 10 s, and only a
+     read that shows its environment counts. Tests (PT-18): a scan sequence (stubbed scan source) in which the carrier's
+     environ reads empty for the first scans and shows the token after 2 s signals that group; a first scan with no
+     carrier still scans until 10 s.
+     Mutants: ending the phase at the first empty scan (caught by the second test); a process whose environ read
+     empty is not scanned again (caught by the first test; v7.3 revision 9, review PT-01-19 N4). A scan failure
+     (for example `/proc` unreadable) that persists to the end of the `SIGKILL` phase is not an error return: `R`
+     appends the line with `survivors` listing the last known carriers, and the session stops even when that list is empty. Then it sends `SIGKILL` to the group of every process that a
      fresh scan still finds carrying the token, and rescans for up to 10 s more. A group is signalled only while a
      scan shows a member carrying the token (the proof rule of 8.3 b). The `pgid` from `P` is recorded, never
      signalled on its own. This also covers a kill between the spawn and `P`, and nested wrappers' groups below it.
@@ -4001,6 +5425,7 @@ kind `test` (section 2):
 - the pending result envelope as the job intent's `spec` (3.2) and the finish order of 3.3;
 - the `work drop` document and the non-job error documents for exits 4 and 6 (4.0, 4.2);
 - the output path guard (8.5, last paragraph), and the Wine end-of-job `wineserver -k` (8.3 b);
+- `rounds recover --retry` for a job kept after a failed Wine stop (4.16; v7.3 revision 5);
 - aiswarm admission (8.6, aiswarm part) and the disk monitor (8.7);
 - the caller identity and role check (4.0, 5.2) and `audit.jsonl`.
 
@@ -4011,29 +5436,29 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 
 | Card | Contract sections |
 |---|---|
-| PT-01 | This note; `card-consistency-7.md` in the queue |
+| PT-01 | This note; the latest `card-consistency-<n>.md` in `tmp/qualification-queue/PT-01/` |
 | PT-02 | 1 (all), D1 |
 | PT-03 | 12 |
 | PT-04 | 6.4 suites `make-test`, `wddm-check` and `test-umd` unchanged; 6.9 make targets; the fragment layout `windrivers2/mk/**` is PT-04's own |
 | PT-05 | 6.6, 4.3 `--profile` |
-| PT-06 | 2.3 (v6: `n` ≤ 65534, clock-regression rule with infra event `clock-behind-registry`), 2.1 build identity fields, 8.5 `SOURCE_DATE_EPOCH` |
-| PT-07 | 1.3 verify, 3.1 `toolchain/` and `cache/cc/`, 4.4 (manifest kinds `file`/`system`/`link`/`host`, `shader-compiler/` layout, `pthread-query` multicall, required content, all-ELF library closure, Wine wrapper chain, build view with the bound `rounds` binary, root masks and the argument limit, completeness proof with Wine in the view, exact identity with the unrestricted build and its six mutants made through `view_args` (v6 adds (f)), `verify` of root extras, host packages, Wine base, the `osvgpu-catgen` multicall with the derived `-G`/`-T` before and after the `gencat.sh` port, the `osvgpu-sign` multicall with `-time`, the rule-6 comparison set with the same relative `BUILD` on both sides; v7: `-G` from `rounds-cat-guid v2` with the `-o` basename), 8.5 (`PATH`, kit values with `BUILD=../../build` (v7), `OSVGPU_COMPILER_STAGE_ARGS`, `WINEPREFIX` copy, `WINRC`, `CCACHE_*` with `CLANGXX --sysroot=/usr`, `OSVGPU_CATGEN`, `OSVGPU_SIGN`), 8.3 a `toolchain-partial`, D8; v7.2: import takes the `toolchain` lock (`LOCK_NB`) while still holding `scheduler`, refused (2) with `refused: toolchain lock held (another import or gc)` if held, never `mirror` (4.4 "Import lock", 8.2; PT-07-3), the 8.5 rows `ROUNDS_DRIVER_TOOLCHAIN` (not read by `osvgpu-gen`), `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR`, `PYTHONDONTWRITEBYTECODE`; the `osvgpu-catgen`/`osvgpu-sign` multicalls record argv and cwd in `logs/multicall.jsonl` (6.2); the `osvgpu-gen` link in `<scratch>/bin` (4.4, 4.18) |
-| PT-08 | 4.3 `--verify-repro` (same identity, exact bytes for every role, the same relative `BUILD=../../build` in two scratch paths, v7), 6.2 repro rule (v6: no normalisation, `unsigned_sha256` diagnostic only) and its two mutants, 6.1 `repro` block, 4.16 `[[schedule]]`; v7.2: the CodeView mask for symbol-enabled profiles (6.2: masked unsigned images, per-side re-make of signed SYS, catalogue, `SHA256SUMS` and ISO from `logs/multicall.jsonl`, PDB recorded only, `repro.outcome`, the three mask mutants) |
-| PT-09 | 2.1 (key and build identity), 3.1 `artifacts/`, 4.3 (two make invocations, distinct programs, the ISO step with its fixed times and `genisoimage` argv; the golden argv asserts the explicit `OSVGPU_CATGEN` and `OSVGPU_SIGN`; v7: it asserts `BUILD=../../build` and goals `../../build/<program>`, ISO inputs are copies never hard links, `program` subdirectory paths), 6.1 `build` block, 6.2; uses the job runtime (13.1); v7.2: the golden argv asserts `OSVGPU_GEN` (4.18; whichever of PT-09 and PT-39 lands second adds it); 8.2 lock order: `mirror` work before `artifact-<key>`, which nests only `versions` and `ledger`, released before the end steps; v7.2 r3 (N6): admission, including the heavy-step check before the compile, under `scheduler` before `artifact-<key>`, never waiting for `scheduler` while holding it; re-check published after taking it |
-| PT-10 | 4.3 `--compare` (v6: compare build with the base key's identity, never an artifact; v7: the gated set, `differs[].gated`, and the three tests named there), 6.1 `compare` block, 6.8 `gated` and `default-unchanged` (v7: only `gated: true` entries fail), gate block `default_unchanged` (v7 entry shape); v7.2: `differs[].masked` under 6.2's mask, never failing `default-unchanged`; v7.2 r3 (N7): a reused base side keeps `masked: false` entries (no unsigned SYS, no `multicall.jsonl`); the mask applies only to a base side built in the same job |
+| PT-06 | 2.3 (v6: `n` ≤ 65534, clock-regression rule with infra event `clock-behind-registry`), 2.1 build identity fields, 8.5 `SOURCE_DATE_EPOCH`; v7.3 r8 (PT-06-3 review F1): a key already registered with a different tree or profile is `internal` (70), only registry corruption rejected by the reader is `infra` (4) (2.3 "Allocation failures", 4.1); PT-06-4 adds the distinct error, its tests and mutant |
+| PT-07 | 1.3 verify, 3.1 `toolchain/` and `cache/cc/`, 4.4 (manifest kinds `file`/`system`/`link`/`host`, `shader-compiler/` layout, `pthread-query` multicall, required content, all-ELF library closure, Wine wrapper chain, build view with the bound `rounds` binary, root masks and the argument limit, completeness proof with Wine in the view, exact identity with the unrestricted build and its six mutants made through `view_args` (v6 adds (f)), `verify` of root extras, host packages, Wine base, the `osvgpu-catgen` multicall with the derived `-G`/`-T` before and after the `gencat.sh` port, the `osvgpu-sign` multicall with `-time`, the rule-6 comparison set with the same relative `BUILD` on both sides; v7: `-G` from `rounds-cat-guid v2` with the `-o` basename), 8.5 (`PATH`, kit values with `BUILD=../../build` (v7), `OSVGPU_COMPILER_STAGE_ARGS`, `WINEPREFIX` copy, `WINRC`, `CCACHE_*` with `CLANGXX --sysroot=/usr`, `OSVGPU_CATGEN`, `OSVGPU_SIGN`), 8.3 a `toolchain-partial`, D8; v7.2: import takes the `toolchain` lock (`LOCK_NB`) while still holding `scheduler`, refused (2) with `refused: toolchain lock held (another import or gc)` if held, never `mirror` (4.4 "Import lock", 8.2; PT-07-3), the 8.5 rows `ROUNDS_DRIVER_TOOLCHAIN` (not read by `osvgpu-gen`), `CCACHE_CONFIGPATH`, `CCACHE_TEMPDIR`, `PYTHONDONTWRITEBYTECODE`; the `osvgpu-catgen`/`osvgpu-sign` multicalls record argv and cwd in `logs/multicall.jsonl` (6.2); the `osvgpu-gen` link in `<scratch>/bin` (4.4, 4.18); v7.3: `d3dcompiler/d3dcompiler_47.dll` in the copied part and its required content; toolchain executables through `Verified::program` (4.4); v7.3 r3: the `d3dcompiler/` required-content patch lands before the coordinator's first driver `toolchain import` (4.4 sequencing rule, R3); a verifier entry point that returns every mismatch, for PT-12's `toolchain_check.failures` (6.1, N10); `nvos inputs import` copies the import lock and ledger sequence (4.17 step 3, R4); v7.3 r4: the rule-2 resolver with physical-prefix `..` normalization, byte-equal recorded targets and allowed roots, shared by `program()` and `check_manifest_requirements`, which refuses (2) an import whose `PROGRAMS` chain does not resolve, in one patch with its tests and mutants (4.4, PT-15-5 review F5 as corrected by PT-07-4 review finding 4); `x86_64-w64-mingw32-ar` in the 4.4 program list (PT-07-4 review finding 5, already in `inputs.rs`); v7.3 r6: `grep`, `tail`, `realpath`, `spirv-as` and host `as` in the 4.4 program list after the recipe scan (PT-12-2 F5; a new toolchain digest); v7.3 r7 (review PT-01-17 R4): also `timeout`, `spirv-val` and `x86_64-w64-mingw32-dlltool`, added by the PT-07 patch after PT-07-6 (PT-07-7; PT-07-6 `a32272b5b` pinned the first five), before the one driver toolchain import (wording corrected in v7.3 r8, review PT-01-18 F2); `ROUNDS_BUILD_SCRATCH` set by `Build::make` (8.5 row, PT-07-5 nit 5); v7.3 r8 (review PT-01-18 F1): `Build::make` takes the job's `WINEPREFIX` (`<scratch>/wine`) and Wine `TMPDIR` (`<scratch>/tmp`) instead of copying a per-build `<side>/wine` and setting `<side>/tmp` (main `recipe.rs:108-112`, `:200-205`); `HOME`, `CCACHE_BASEDIR`, `ROUNDS_BUILD_SCRATCH` and `BUILD` stay per side (3.3, 8.5); test: two builds in one job see the same `WINEPREFIX` and `TMPDIR` and no `<side>/wine` exists; mutant: the per-side copy restored; v7.3 r9 (review PT-01-19 F1): the build view binds the job's scratch for every side and only `--chdir` names the side (4.4), its test and mutant |
+| PT-08 | 4.3 `--verify-repro` (same identity, exact bytes for every role, the same relative `BUILD=../../build` in two scratch paths, v7), 6.2 repro rule (v6: no normalisation, `unsigned_sha256` diagnostic only) and its two mutants, 6.1 `repro` block, 4.16 `[[schedule]]`; v7.2: the CodeView mask for symbol-enabled profiles (6.2: masked unsigned images, per-side re-make of signed SYS, catalogue, `SHA256SUMS` and ISO from `logs/multicall.jsonl`, PDB recorded only, `repro.outcome`, the three mask mutants); v7.3 r6: replay and ISO run toolchain programs only through `Verified::program` (4.3, 6.2 step 2; PT-08-2 F3); a failed proof gives `different` with `repro.reason`/`reason_detail` and a stale `repro/` is removed and recreated (6.1, 6.2 item 5; PT-08-2 F2); `-o <scratch>/out.iso` spelled absolute (PT-08-2 nit 4); v7.3 r7 (review PT-01-17 R3): the proof runs only when every differing file is in the masked set, otherwise `reason` null; an unsigned-SYS byte outside the GUID is `rsds`; the `reason` value set is unchanged (6.1, 6.2 item 5); v7.3 r8 (review PT-01-18 N2, F1): the proof runs only when every differing file is in the masked set and present on both sides (6.1, 6.2 item 5), its one-sided `cat` fixture; `<scratch-x>` is the side directory of 3.3, never `scratch/repro/`; v7.3 r9 (review PT-08-3 nit 4, wording only): `replay-mismatch` also covers keys, recipes or build identities that differ between the sides; the replay calls the multicalls' library entry points in-process with the `Verified` handle (6.2 items 2 and 5); the `reason` values are unchanged; v7.3 r10 (review PT-01-20 F2, N3, wording only): keys or build identities that differ (checked before the replay) or recipes that differ (compared after it), and a replay step that fails before the recipe comparison is `replay-failed`; a replayed argv equals the recorded one with paths below the side's `stage/` moved to `repro/stage/` (6.2 items 2 and 5) |
+| PT-09 | 2.1 (key and build identity), 3.1 `artifacts/`, 4.3 (two make invocations, distinct programs, the ISO step with its fixed times and `genisoimage` argv; the golden argv asserts the explicit `OSVGPU_CATGEN` and `OSVGPU_SIGN`; v7: it asserts `BUILD=../../build` and goals `../../build/<program>`, ISO inputs are copies never hard links, `program` subdirectory paths), 6.1 `build` block, 6.2; uses the job runtime (13.1); v7.2: the golden argv asserts `OSVGPU_GEN` (4.18; whichever of PT-09 and PT-39 lands second adds it); 8.2 lock order: `mirror` work before `artifact-<key>`, which nests only `versions` and `ledger`, released before the end steps; v7.2 r3 (N6): admission, including the heavy-step check before the compile, under `scheduler` before `artifact-<key>`, never waiting for `scheduler` while holding it; re-check published after taking it; v7.3 r6: a cache hit takes no admission sample and no `artifact-<key>`; `admission` with null measurements (4.3 "Admission only when a build runs", 6.1, 8.6; PT-09-1); its test and mutant; v7.3 r7 (review PT-01-17 R2): only a plain build without `--verify-repro` is a cache hit; a published key with `--verify-repro` still measures, and every compile (including the `--compare` build) passes the heavy-step admission; its two further tests and mutant; v7.3 r8 (review PT-01-18 F1, N5): `--verify-repro` side B in `scratch/verify/` (3.3) on the job's one prefix and `TMPDIR`, built after side A, with the 8.3 b Wine stop of that one prefix after each build and no second prefix or stop path (drop `scratch/repro/wine` and its stop); a compile that takes no `artifact-<key>` passes its heavy-step admission after the job released `artifact-<key>`; test: a symbol-profile `--verify-repro` job whose sides differ only in the GUID gives `masked-codeview`, and `scratch/verify/wine` and `scratch/verify/tmp` never exist; mutant: side B in `scratch/repro/` (the proof removes it, so `rsds`); v7.3 r9 (review PT-01-19 F3, F4): side A publishes and releases `artifact-<key>` before side B's admission; a published key still compiles side A, and the comparison never uses the published files; a failed Wine stop after a build ends the job `infra` (4) with no further build (4.3); their tests and mutants; v7.3 r10 (review PT-01-20 N1, N2): side A's publish and `artifact-<key>` release precede its Wine stop, whose step name is `wineserver -k`; `infra` (4) is the result's status and the process exit follows 3.3 step 3 (3.3, 4.3) |
+| PT-10 | 4.3 `--compare` (v6: compare build with the base key's identity, never an artifact; v7: the gated set, `differs[].gated`, and the three tests named there), 6.1 `compare` block, 6.8 `gated` and `default-unchanged` (v7: only `gated: true` entries fail), gate block `default_unchanged` (v7 entry shape); v7.2: `differs[].masked` under 6.2's mask, never failing `default-unchanged`; v7.2 r3 (N7): a reused base side keeps `masked: false` entries (no unsigned SYS, no `multicall.jsonl`); the mask applies only to a base side built in the same job; v7.3: the body of the gate hook `default_unchanged` (4.5 "What PT-10 provides"); v7.3 r7 (PT-10-1): only profiles on both sides are compared, `compare_unmatched` and `default_unchanged.candidate_only_profiles` (4.3, 6.1, 6.8), a missing `default` fails the suite, the compare build passes the heavy-step admission (4.3; review PT-01-17 R2), its tests and mutant; v7.3 r8 (review PT-01-18 F1): sides in `scratch/compare/base/` and `scratch/compare/candidate/` (3.3) on the job's one prefix and `TMPDIR`, run one after another and, in a gate job, sequentially with the Wine suites, with the 8.3 b Wine stop after each build (drop `stop_compare_wine` and the per-side prefixes); test: a gate job with `default-unchanged` and a Wine suite sees one `WINEPREFIX` and `TMPDIR` in every step and no `scratch/compare/*/wine`; mutant: a per-side prefix (caught by that test); v7.3 r9 (review PT-01-19 F2, F3): a compare side is `scratch/compare/*` even as the job's first or only build; the side directories are removed between profiles; test: a two-profile `--compare` whose second profile's `build/` holds none of the first profile's files; mutant: no removal between profiles; a failed Wine stop after a compare build ends `default-unchanged` `infra` and the gate (4.3, 6.4); v7.3 r10 (review PT-01-20 N1, N2, N5): a publishing base side publishes before its Wine stop; after a failed stop the `compare` block keeps the profiles already recorded; each side built in the job keeps its build log as `evidence/build/compare-<profile>-{base,candidate}.log` (4.3, 7.1) |
 | PT-11 | 6.3 (block, comparison, writer rule), 9.4 `hash`/`driver_files`; live: 9.7 `install` case |
-| PT-12 | 4.5 (`needs` detection), 4.15 and 12.3 `rounds migration check` as the `migration-ledger` suite (v6: key order, special targets; PT-03 is Done), 6.8 `default-unchanged` run as a gate check, 6.4 (`make-test` isolation, the `c-tests` suite entry, its `SUITES`/`SUITE` summing and three-part case IDs, rule in 13), 6.1 gate and `self` blocks, 4.16 `self install`, 8.5 tool-suite `PATH`; uses the job runtime (13.1) and the toolchain (PT-07); v7.2: suites `generated` and `gen-parity` (6.4) and `OSVGPU_GEN` for every make suite (8.5) |
-| PT-13 | 6.8, gate block `fails_on_base`/`mutants` |
+| PT-12 | 4.5 (`needs` detection), 4.15 and 12.3 `rounds migration check` as the `migration-ledger` suite (v6: key order, special targets; PT-03 is Done), 6.8 `default-unchanged` run as a gate check, 6.4 (`make-test` isolation, the `c-tests` suite entry, its `SUITES`/`SUITE` summing and three-part case IDs, rule in 13), 6.1 gate and `self` blocks, 4.16 `self install`, 8.5 tool-suite `PATH`; uses the job runtime (13.1) and the toolchain (PT-07); v7.2: suites `generated` and `gen-parity` (6.4) and `OSVGPU_GEN` for every make suite (8.5); v7.3: toolchains verified as units in step `toolchain-verify` (`verified|absent|failed|not-needed`, a `failed` toolchain = infra (4) with no suites, `skip_reason` values, 4.5, 6.1); `default-unchanged` reported `skipped-missing`/`compare-unavailable` until PT-10; builtins `inventory-live` and `offline-goals`, including the umd-sweep inputs from the toolchain (6.4); v7.3 r3: `rust` suites also need the driver toolchain (4.5 table, R2), cache hit only when every needed toolchain is `verified` (N2), `toolchain_check.failures` lists every mismatch (N10), `offline-goals` goal and suite deadline, direct-goal statuses, stale-verdict removal (6.4, R7); v7.3 r6: the 8.3 b Wine stop after each Wine suite, never an unconditional `wineserver -k` (6.4; PT-12-2 F1): v7.3 r7 (review PT-01-17 R1): one job prefix `<scratch>/wine` and `TMPDIR=<scratch>/tmp` for every Wine suite and goal, run sequentially, no re-copy before a successful stop, its tests and mutants; 8.7 allocated-space limit with a small test limit (PT-12-2 F4); `toolchain verify` without a name and the minimum `[toolchain]` keys (4.4, 5.1; PT-08-2 F5); the in-view `wineserver -p` test (8.3 b, review PT-01-16 N4, with PT-07) |
+| PT-13 | 6.8, gate block `fails_on_base`/`mutants`; v7.3 r5 (PT-13-1): declared cases are `c-tests` case IDs validated before any trial, one full `test-c` trial on the base and one per mutant (no single-case selector), case status read from its `SUITE` block, `fail-build` only without a `SUITES` line (accepted on base, never a catch), `no-result` with `detail` (`suite-missing`, `case-missing`, `case-duplicate`, `protocol-invalid`, `timeout`) never accepted or caught, `mutants[].test_status`, trial logs `evidence/gate/<suite>/<trial>.log` (6.1, 6.8); v7.3 r6 (review PT-01-16 N7, N8): `timeout` decided before `fail-build`; `test_paths` includes a new C binary's `mk/host-tests` file; reviewers read `base.log` on `fail-build` (6.8) |
 | PT-14 | 6.7, 4.7 `override`, `check_run_allowed` (13); PT-21 wires it into 4.9 |
-| PT-15 | 3.1 `mirror/`, `work/`; 4.0 error document (exits 4, 6); 4.2 (`work drop` document); the job runtime 13.1 (2 `test` kind, 3.2 ledger and pending envelope, 3.3 five-step finish order with the full `done:<status>` `job.json` and `spawning` marker (v6: groups stopped first, idempotent step 2, Wine stop at step 3, result read back from `logs/job.json`, the two ledger sequences), 6.1 envelope, 8.1–8.3 a–d with evidence-ordered dead-job classification (v6: case 5 result first, case 1 literal, unparseable `job.json` is 70, `job.lock` never created by recovery, `mirror` only in rule e; v7: `ENOENT` read with the ledger, creation under `scheduler`, `work start` reservation under `scheduler` (4.2); v7.1: `admitted` without `created` is case 5, one `removed` per entry (3.3), case 1 stops a Wine retry step, reservation lock `work-<card>-<n>` with `scheduler` released before the clone, `work drop` holds `ledger` only per append), marker-proven leader-absent kill, `ledger` lock per append, group identity, zombies and `wineserver -k`, 8.3 f hook registry, 8.5 guard, 8.6 aiswarm one-shot, 8.7); v7.2: 8.3 a holds `toolchain` (`LOCK_NB`) across its `toolchain-partial` entries and skips them while it is held, and skips an `artifact-partial` while its `artifact-<key>` is held; v7.2 r3 (F7): all `toolchain-partial` entries of a pass handled together after the other rule (a) entries; 8.6 heavy-step admission for a build before `artifact-<key>` (N6) |
-| PT-16 | 4.6, 4.7, 6.5, 3.2 `queue-refs/` (lifecycle state plus `reviews`/`native_jobs`), 8.3 e (submit) |
-| PT-17 | 4.8 (precondition `gated` + accepted review; `merging` at step 4; gate failure keeps `gated`), 8.3 e (merge), D3 |
-| PT-18 | 10.1 (locks, cancellation), 10.2 (custody check/take with idempotence, c00 leftovers, trigger check; foreign-change check; v7: owner approval of evidence preservation before closing a round with retained children), 9.6 guest recordings, 9.8 (v7: wrappers `systemd-run`, `chown`, `sha256sum`, `nice`, `ionice`, `depth`, the `systemd-run` swtpm argv, the owner-approved recorder install path; v7.2: `signal`/`cancelled` line fields, the reaper `rounds record-reaper` and its cancellation guarantee, tests and mutants, `raise_self`; guest header `helpers` and `transport_adapter`; digest-backed payloads; 9.6 transport adapter), 3.4 (evidence path), 4.11, 4.12, 8.6 Edi; 8.3 f hook `host-step`; v7.2 r3: reaper started without `ROUNDS_RECORD_TOKEN` (N3), group kills only with a token-carrying member found via `/proc/<pid>/stat` field 5, no signal 0 (N4), line field `call` and the duplicate check, test (e) (N5), `SIGPIPE` exception and `EPIPE` forwarding (F5), the recorder rewrites payloads at record time into `payloads/` beside the log (F8), recorder mode defined (nit 3), daemon effects outside the guarantee (nit 5), fourth mutant |
-| PT-19 | 9 (all of 9.1–9.7: framing with the stream byte and direction rule, messages, `hello` with the fixed `schema`, `boot_id`, `upload_streams` and the drain in every outcome, ops including the LUID join (9.4.7; v7: `STATUS_BUFFER_TOO_SMALL` retry) and the console screenshot helper (9.4.8), the interactive worker and session-local job objects (9.4.1, v7; v7.1: the worker exits when `PeekNamedPipe` or a frame write reports its pipe closed, never opens the service process; 9.7 `exec-service-kill`; v7.2: registered from task XML, no `/tr`, offline length test), paths, `child runner-check`), 1.2 allowlist; live: 9.7 in wave 3; 8.3 f hook `runner-session` (with PT-21) |
-| PT-20 | 6.9 (v6: several manifests per program, duplicate-invocation refusal, coverage by any manifest; v7: `steps` in the duplicate tuple, `run:<name>` checks, `risk` ≥ profile, `program` subpaths, regex dialect validated with `regex-syntax`, the inventory groups 1–3 and dispositions), 1.4 `regex-syntax`; v7.2: the validator switches to `verdict::compile` when PT-23-3 vendors `regex` |
-| PT-21 | 4.9, 6.1 `run`, 8.4, 6.9 `run:<name>` prerequisite (v7); calls PT-11's binding check and PT-14's `check_run_allowed`; v7.2: calls PT-23-3's `rounds-core::verdict::judge` (6.9), never reimplements the verdict |
-| PT-22 | 4.10, 4.16 `serve`, 8.6 (scheduler, Edi), 3.2 `queue/`, `slots/`; extends 13.1; 8.3 f hook `slot-lease` |
-| PT-23 | PT-23-2 (merged): the probe side of 6.9 (`EXIT <code>` last, `--reference <kind>`, `ROUNDS_OUT_DIR`, `ROUNDS_REFERENCE_DIR`). PT-23-3 (v7.2): the tool-side verdict `rounds-core::verdict::judge` (6.9 rules 1–4, line splitting, `regex::bytes`, 1.4 `regex`; 6.1 `exit_line_ok`, `judged`, `unmatched_patterns`) with offline tests on recorded stdout; `verdict::compile` shared with the `manifests` validator (6.9, v7.2) |
+| PT-15 | 3.1 `mirror/`, `work/`; 4.0 error document (exits 4, 6); 4.2 (`work drop` document); the job runtime 13.1 (2 `test` kind, 3.2 ledger and pending envelope, 3.3 five-step finish order with the full `done:<status>` `job.json` and `spawning` marker (v6: groups stopped first, idempotent step 2, Wine stop at step 3, result read back from `logs/job.json`, the two ledger sequences), 6.1 envelope, 8.1–8.3 a–d with evidence-ordered dead-job classification (v6: case 5 result first, case 1 literal, unparseable `job.json` is 70, `job.lock` never created by recovery, `mirror` only in rule e; v7: `ENOENT` read with the ledger, creation under `scheduler`, `work start` reservation under `scheduler` (4.2); v7.1: `admitted` without `created` is case 5, one `removed` per entry (3.3), case 1 stops a Wine retry step, reservation lock `work-<card>-<n>` with `scheduler` released before the clone, `work drop` holds `ledger` only per append), marker-proven leader-absent kill, `ledger` lock per append, group identity, zombies and `wineserver -k`, 8.3 f hook registry, 8.5 guard, 8.6 aiswarm one-shot, 8.7); v7.2: 8.3 a holds `toolchain` (`LOCK_NB`) across its `toolchain-partial` entries and skips them while it is held, and skips an `artifact-partial` while its `artifact-<key>` is held; v7.2 r3 (F7): all `toolchain-partial` entries of a pass handled together after the other rule (a) entries; 8.6 heavy-step admission for a build before `artifact-<key>` (N6); v7.3: `stop_wine` names `wineserver` through `Verified::program`, never `State::path` (4.4 "Toolchain executables"); v7.3 r2: 8.3 a skips a `mirror` `intent` while any `work start` reservation is live (review PT-15-4 note 3); v7.3 r3: `nvos-inputs-partial` in the 8.3 a `toolchain` batch (removed like `toolchain-partial`, R6); `Verified::program(&self, &str) -> io::Result<PathBuf>` with finish and recovery on `open_inventory` (4.4, R5; PT-15-5 as built); the 8.3 `mirror` rule is met by main `9670c2e4b` (no change owed); v7.3 r4: the 8.3 b "Wine stop" (prefix scan `S(P)` on `/proc` environ, no `-k` and no toolchain when it is empty, exit status recorded as `exit_code` and never judged, 30 s polls, causes `toolchain-unverified`/`kill-timeout`/`server-alive`/`scan-error`, exit 70 at job end, one recovery attempt then `failed` `keep = true` with `detail`, kept jobs skipped by rules (a)/(b)), its five tests and four mutants (PT-15-5 review F1, F3); the review's ready resolver tests (PT-15-5 finding 2) land with the PT-07 resolver patch (4.4); v7.3 r5 (coordinator decision on O3): `rounds recover --retry <job-id>` (4.16: coordinator role, `scheduler` plus `job.lock` `LOCK_NB`, cases 1 and 2 only, the unchanged 8.3 b Wine stop with step name `wine-stop-retry`, released → `removing, removed` and exit 0, kept → another `failed` with `retries` and exit 4, `rounds.recover/1`), the extended 3.3 ledger sequence and 3.2 `detail.retries`, its five test groups and four mutants (4.16), 13.1; v7.3 r6 (review PT-01-16): the Wine-stop step lines go to the job's current journal and a retry looks for `wineserver -k` or `wine-stop-retry` there (3.3, 4.16 steps 5–6, 8.3 b case 1; F1) with the case 2 kill-point test and mutant; `rounds.status/1` `attention` (4.16; F3); the 4.0 exit-70 exception and `result show` refusal of a kept job (4.0, 7.2; F3); Wine-stop and `recover --retry` rows in 8.4 (F6); 8.7 counts allocated space (`st_blocks` × 512) with a configurable byte limit for tests (PT-12-2 F4); `/proc/self/status` uid and last-`)` stat parsing (8.3 b; N3) |
+| PT-16 | 4.6, 4.7, 6.5, 3.2 `queue-refs/` (lifecycle state plus `reviews`/`native_jobs`), 8.3 e (submit); v7.3 r5 (PT-16-1): the submit commit message and identity (4.6 step 2), empty diff refused (2) and `patch_id` always 40 hex (6.5), `rounds queue refs` with `rounds.queue-refs/1` instead of `queue list` (4.10, 5.2), the legacy queue close-out rule with no importer (4.6; "imported or closed out" maps to the freeze point, resubmission and the card record) |
+| PT-17 | 4.8 (precondition `gated` + accepted review; `merging` at step 4; gate failure keeps `gated`), 8.3 e (merge), D3; v7.3 r5: an empty rebased diff is `changed diff` (4.8, 6.5); the first live `rounds merge` is the legacy queue freeze point (4.6) |
+| PT-18 | 10.1 (locks, cancellation), 10.2 (custody check/take with idempotence, c00 leftovers, trigger check; foreign-change check; v7: owner approval of evidence preservation before closing a round with retained children), 9.6 guest recordings, 9.8 (v7: wrappers `systemd-run`, `chown`, `sha256sum`, `nice`, `ionice`, `depth`, the `systemd-run` swtpm argv, the owner-approved recorder install path; v7.2: `signal`/`cancelled` line fields, the reaper `rounds record-reaper` and its cancellation guarantee, tests and mutants, `raise_self`; guest header `helpers` and `transport_adapter`; digest-backed payloads; 9.6 transport adapter), 3.4 (evidence path), 4.11, 4.12, 8.6 Edi; 8.3 f hook `host-step`; v7.2 r3: reaper started without `ROUNDS_RECORD_TOKEN` (N3), group kills only with a token-carrying member found via `/proc/<pid>/stat` field 5, no signal 0 (N4), line field `call` and the duplicate check, test (e) (N5), `SIGPIPE` exception and `EPIPE` forwarding (F5), the recorder rewrites payloads at record time into `payloads/` beside the log (F8), recorder mode defined (nit 3), daemon effects outside the guarantee (nit 5), fourth mutant; v7.3 r8 (PT-18-4 review F4): the reaper's first phase scans every 100 ms for the full 10 s, and an empty or unreadable environ is never taken as "absent" within it (9.8 step 4), its tests and mutant; v7.3 r9 (review PT-01-19 N4): second mutant (an empty environ not rescanned); a scan failure persisting to the end of the `SIGKILL` phase appends the line and stops the session (9.8 step 4) |
+| PT-19 | 9 (all of 9.1–9.7: framing with the stream byte and direction rule, messages, `hello` with the fixed `schema`, `boot_id`, `upload_streams` and the drain in every outcome, ops including the LUID join (9.4.7; v7: `STATUS_BUFFER_TOO_SMALL` retry) and the console screenshot helper (9.4.8), the interactive worker and session-local job objects (9.4.1, v7; v7.1: the worker exits when `PeekNamedPipe` or a frame write reports its pipe closed, never opens the service process; 9.7 `exec-service-kill`; v7.2: registered from task XML, no `/tr`, offline length test), paths, `child runner-check`), 1.2 allowlist; live: 9.7 in wave 3; 8.3 f hook `runner-session` (with PT-21); v7.3 r3: the 9.7 `install` case calls `rounds_core::ringlog::collect` and accepts `no-provider` only for a package without `osvgpu-ringlog.exe` (9.4.4) |
+| PT-20 | 6.9 (v6: several manifests per program, duplicate-invocation refusal, coverage by any manifest; v7: `steps` in the duplicate tuple, `run:<name>` checks, `risk` ≥ profile, `program` subpaths, regex dialect validated with `regex-syntax` (v7.2: by `verdict::compile`), the inventory groups 1–3 and dispositions), 1.4 `regex-syntax`; v7.2: the validator switches to `verdict::compile` when PT-23-3 vendors `regex`; v7.3: the inventory and its live test are gate inputs (6.4 `inventory-live`, `offline-goals`); no PT-20 change is required; v7.3 r3: the `recipe_runs` matcher for the C umd-sweep line is changed in PT-39's recipe-switch patch (6.4 step 5); PT-20 reviews it |
+| PT-21 | 4.9, 6.1 `run`, 8.4, 6.9 `run:<name>` prerequisite (v7); calls PT-11's binding check and PT-14's `check_run_allowed`; v7.2: calls PT-23-3's `rounds-core::verdict::judge` (6.9), never reimplements the verdict; v7.3 r3: run step 10 and the pre-quarantine collection call the ringlog hook `rounds_core::ringlog::collect` with the 9.4.4 infra classification (`timeout`, `runner-lost`, `ringlog-failed`) |
+| PT-22 | 4.10, 4.16 `serve`, 8.6 (scheduler, Edi), 3.2 `queue/`, `slots/`; extends 13.1; 8.3 f hook `slot-lease`; v7.3 r3 (PT-22-1): socket framing `rounds.serve-request/1`/`rounds.serve-response/1`, `rounds serve stop`, SIGTERM = default action with recovery at next start (4.16), slot record keys `rounds.slot/1` and queue `wait` (3.2), durable `admission-wait` and heavy-step admission (8.6), cancel commit point (4.10); v7.3 r6: `serve stop` waits for its jobs without holding `scheduler`; `queue refs` takes no lock (8.2; review PT-01-16 F6); `rounds.status/1` other members on top of PT-15's `attention` (4.16); v7.3 r7: `--no-wait` without `serve` refused (2) before any lookup, a cache hit included, its tests and mutant (4.0; review PT-09-1 finding 4); scheduled jobs pass the same queue and admission (4.16, R2); `status` classifies `internal` jobs itself (4.16; review PT-01-17 N6) |
+| PT-23 | PT-23-2 (merged): the probe side of 6.9 (`EXIT <code>` last, `--reference <kind>`, `ROUNDS_OUT_DIR`, `ROUNDS_REFERENCE_DIR`). PT-23-3 (v7.2): the tool-side verdict `rounds-core::verdict::judge` (6.9 rules 1–4, line splitting, `regex::bytes`, 1.4 `regex`; 6.1 `exit_line_ok`, `judged`, `unmatched_patterns`) with offline tests on recorded stdout; `verdict::compile` shared with the `manifests` validator (6.9, v7.2); v7.3 r6 (review PT-23-4 findings 2, 3): `regex-syntax` only as `regex`'s transitive dependency, follow-up removes its `[workspace.dependencies]` line (1.4); `exit_line_ok` is the EXIT line alone, follow-up drops `expected_exit_ok &&` and inverts `tests/verdict.rs:50` (6.9 rule 2) |
 | PT-24 | 6.9 |
 | PT-25 | 2 snapshot key, 3.4 snapshots, 6.1 `snapshot`, 4.9 `--cold` |
 | PT-26 | 2.2, 6.9 reference pass, 3.1 `artifacts/references/` |
@@ -4041,19 +5466,19 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 | PT-28 | 4.9 `--batch`, 6.1 `batch` |
 | PT-29 | 4.12, 3.4 channel (D5) and `slot define` (4.11), 6.3 `base_recorded`; wave 3 (13), including the named c00-on-c01 exception of 10.2 step 4 |
 | PT-30 | 8.8, 4.11 quarantine, 6.1 `quarantine`, 10.1 `journal follow`; 8.3 f hook `xid` |
-| PT-31 | 9.4.4 `osvgpu-ringlog.exe` provider, 6.1 `ring_log`; v7.2: may make the PDB and its GUID deterministic, then removes 6.2's CodeView mask by contract change |
+| PT-31 | 9.4.4 `osvgpu-ringlog.exe` provider, 6.1 `ring_log`; v7.2: may make the PDB and its GUID deterministic, then removes 6.2's CodeView mask by contract change; v7.3 r3: provider exit classes and runner mapping (9.4.4); PT-31-2's hook uses `ringlog-failed` instead of `host-command-failed` |
 | PT-32 | 5.2, 5.3, 4.16 `serve` credentials/`mcp`; D2, D4 |
-| PT-33 | 4.14 (D7, D7-E1, `gc-daily`), `gc --report`; extends 13.1; v7.2: toolchain removal only under the `toolchain` lock (4.14 "Toolchain removal": `LOCK_NB` around the batch, released before the mirror maintenance); v7.2 r3: a toolchain imported by a job whose `caller.card` is not Done is kept (4.14 item 8, F6) |
-| PT-34 | 6.1, 7, 4.13, 5.1 `[board]` |
+| PT-33 | 4.14 (D7, D7-E1, `gc-daily`), `gc --report`; extends 13.1; v7.2: toolchain removal only under the `toolchain` lock (4.14 "Toolchain removal": `LOCK_NB` around the batch, released before the mirror maintenance); v7.2 r3: a toolchain imported by a job whose `caller.card` is not Done is kept (4.14 item 8, F6); v7.3: never removes `nvos-inputs` (4.14) (r3, N9); v7.3 r4: every existing `tmp/jobs/<job>/` references the toolchain in its `inputs.toolchain` (job.json, else `logs/job.json`, else the ledger envelope; unreadable means every toolchain), read after taking `toolchain` (4.14 item 8, PT-15-5 review F3); test: a dead job's toolchain survives `gc --apply`, mutant: the job-directory reference ignored; v7.3 r6: a job directory that still exists holds its `tmp/runs/<job>/` (4.14 item 2, review PT-01-16 F2); test: a kept job of a Done card keeps `logs/job.json` across `gc --apply`; mutant: item 2 limited to queued/admitted/running; v7.3 r9 (PT-33-1 questions 1–3): "recent" caller jobs are those whose `tmp/runs/<job>/` exists; the `card-done` line shape (3.2: `kind` `card`, `id`, `ts` = `read_utc`, `card`); the per-card boundary and later Done cycles; the dry run and `--report` take no lock but `ledger` for the audit line, run no recovery and write nothing but the audit line (4.14); their tests and mutants; v7.3 r10 (review PT-01-20 F1, F3, N4): `card-done` carries `boundary`, the highest ledger `seq` noted before the board read that saw the card Done; `gc --apply` reads the board without a lock, then holds `scheduler` for recovery, the plan, its `card-done` lines and the `removing` lines and removals of the local paths under `tmp/`; ref and toolchain `removing` lines only under `mirror` (after a re-read of jobs, queue and gate pointers) and `toolchain`, and releases it before ref, snapshot and toolchain removals and the mirror maintenance; only `gc --apply` writes `state/cards/`; `--report` with `--apply` is refused (64); test: an entry created between the board read and the `card-done` append is kept; mutant: the boundary taken as the `card-done` line's own `seq` (3.2, 4.14); v7.3 r11 (review PT-01-21 F1, N1): tests: with `toolchain` held no toolchain `removing` line is written and the next recovery removes no toolchain; a job admitted after `scheduler` is released that names a planned WIP ref's tree keeps that ref; an entry created during the board read is kept; mutants: toolchain `removing` lines under `scheduler`; no re-read under `mirror`; the `seq` noted after the board read (4.14) |
+| PT-34 | 6.1, 7, 4.13, 5.1 `[board]`; v7.3: gate `toolchain_check`, `skip_reason`, infra event `toolchain-unverified` (6.1) (r3, N9); v7.3 r3 (PT-34-1): `result diff` shape, `result post` output, post record `posts/<job-id>.json` with retry without duplicates, attachment name `result-<job-id>.json`, comment formatting (4.13, 7.3) |
 | PT-35 | 6.9 `collectors`, 6.1 `collectors`, 12 |
 | PT-36 | 6.9, 9.4 `exec` interactive, `screenshot`, `trace` |
 | PT-37 | 6.4 `rounds-ctest`, the `test-c` target with `C_HOST_TEST_CASES` and `SUITES <n>`, one `SUITE` line per binary, case IDs `c-tests::<suite>::<case>`; the `c-tests` entry rule (13). PT-37 designs the fake WDK header set itself and submits the design with its first patch for architect review; there is no separate note |
 | PT-38 | 6.4 `case-compare`, case IDs and `windrivers2/tests/host/case-map.toml` for script-style Python suites; the v6 direction rule (`agree`/`c-stricter`/`c-weaker`, owner decision D13; v7: `survived-both` and the gate block's `case_compare.mutants`); v7.2: `[[c_only]]` infrastructure suites in `case-map.toml` (6.4) |
-| PT-39 | 12 destinations, 6.4; v7.2: 4.18 (`rounds-core::gen`, `rounds gen`, multicall `osvgpu-gen`, the generator table with `gl-fragment` and `vulkan-icd-argv`, canonical bytes, the comparable legacy message, the five Makefile recipe lines, the `BUILD_RECIPE` rule, fixtures, determinism, mutants, ledger moves), 1.4 `roxmltree` 0.20.0 vendored, 6.4 builtins `generated`/`gen-parity`, 12.2 (`gen_wsi_profile_table.py` obsolete); v7.2 r3: `gl-fragment` escapes every code point outside `0x20..0x7E` (N1); the generator lead-in names the other recipe scripts and their owners (N2) |
-| PT-40 | 1.1 `nvos` crate, 4.17 |
+| PT-39 | 12 destinations, 6.4; v7.2: 4.18 (`rounds-core::gen`, `rounds gen`, multicall `osvgpu-gen`, the generator table with `gl-fragment` and `vulkan-icd-argv`, canonical bytes, the comparable legacy message, the five Makefile recipe lines, the `BUILD_RECIPE` rule, fixtures, determinism, mutants, ledger moves), 1.4 `roxmltree` 0.20.0 vendored, 6.4 builtins `generated`/`gen-parity`, 12.2 (`gen_wsi_profile_table.py` obsolete); v7.2 r3: `gl-fragment` escapes every code point outside `0x20..0x7E` (N1); the generator lead-in names the other recipe scripts and their owners (N2); v7.3: before PT-43, the `umd-sweep` recipe and the live check's sweep-list rule move to the C runner (6.4 `offline-goals` step 5); v7.3 r2: the `replay_compiler_build.py` row becomes `obsolete` if no recipe or test runs it, else stays a PT-39 row with a C or Rust replacement (15.2 item 4); v7.3 r3: suite naming rule (SUITE = the ported Python module; `c_test_umd_sweep_list` keeps SUITE `run_umd_sweep`, 6.4); the recipe switch carries the PT-20 matcher change; the build view already has `cc` (6.4 step 4) |
+| PT-40 | 1.1 `nvos` crate, 4.17; v7.3: 4.17 `nvos catalog generate` stages, input snapshot (`nvos inputs import/verify/list`, `windrivers2/nvos/inputs.manifest`), `catalog-overrides.json` with its validation, `--adopt`, canonical rewrite of `catalog.json`, output `nvos.catalog/1` and its exit table; 3.1, 8.3 a, 8.4, 4.14; v7.3 r2: the builder picks the first snapshot (fewest `--adopt` entries, recorded in the handoff), the canonical rewrite is accepted with a semantic JSON equality check, no gate suite until PT-40 is Done (15.2 items 1–3); `nvos inputs import` is used only after PT-15's recovery handles `nvos-inputs-partial` (R6); v7.3 r3: overrides `move` and `scope`-creates-API, adopt entry order, file write order, adopt-reason exemption, import under `scheduler` with the PT-07 ledger sequence, `inputs verify --path`, pinned locale for the recording, sequencing after the first driver toolchain import (4.17; R1, R3, R4, N3–N7) |
 | PT-41 | 4.17, 5.2 publisher rows; the NVOS interface contract is PT-41's own addendum to this note |
 | PT-42 | 13 (rehearsal root, recorded old-route times), 8.3 drills, 10.2 foreign-change drill |
-| PT-43 | 12.3 `--cutover`, 6.4 `script-ban`; v7.2: 4.18 deletes the `python3` branches, the `$(if …)`, the two `tools/*.py` prerequisites of `$(VULKAN_CATALOG_TABLE)` and the `tools/extract_gl_fragment.py` prerequisite of `$(BUILD)/production_gl_fragment.h` |
+| PT-43 | 12.3 `--cutover`, 6.4 `script-ban`; v7.2: 4.18 deletes the `python3` branches, the `$(if …)`, the two `tools/*.py` prerequisites of `$(VULKAN_CATALOG_TABLE)` and the `tools/extract_gl_fragment.py` prerequisite of `$(BUILD)/production_gl_fragment.h`; v7.3: deleting `tools/umd_sweep.sh`, `tests/run_umd_sweep.py` and `tools/replay_compiler_build.py` needs `offline-goals` passing on main with the C sweep runner and toolchain-supplied inputs (6.4); `windrivers2/nvos/catalog.py` is deleted only after PT-40's parity on the imported snapshot |
 | PT-44 | 5.2, 11, 3.1 shared cache deviation, 10.2 (AGENTS.md lane rules replaced) |
 
 ## 15. Decisions
@@ -4128,7 +5553,146 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 
 ### 15.2 Open
 
-None.
+**Open after v7.3 revision 11:** none for v7.3. Deferred to v7.4: review PT-01-21 N2 (a monotonic boundary under
+concurrent `gc --apply` runs) and N5 (a)–(c) (artifact removal against the 8.2 reuse re-check, the `--verify-repro`
+side B build log path, PT-18-6's recorder-refusal exit).
+
+**Coordinator decisions written in revision 11** (review PT-01-21):
+
+- **F1.** Under `scheduler`, `gc --apply` writes `removing` lines only for the local paths under `tmp/` it removes
+  there (no toolchains); a WIP ref's `removing` line is written under `mirror` after `tmp/jobs/`, `state/queue/` and
+  `state/gate/` are read again, a toolchain's under `toolchain` after the item 8 read, and none while `toolchain` is
+  held; rule (a) of 8.3 completes only removals decided under their own lock; two tests and two mutants (4.14).
+- **F2.** The revision 9 PT-33-1 decision below names the `boundary` field as the boundary (15.2).
+- **N1, N3, N4.** A test and mutant for an entry created during the board read (4.14); the 8.4 Wine-stop row names
+  `infra` (4) as the result's status (8.4); a `--verify-repro` job whose stop after side A fails has `repro` null
+  (4.3).
+
+**Coordinator decisions written in revision 10** (review PT-01-20):
+
+- **F1.** `card-done` carries `boundary`, the highest ledger `seq` noted before the board read that saw the card
+  Done; `gc --apply` reads the board holding no lock, then holds `scheduler` for recovery, the plan, its `card-done`
+  lines and the `removing` lines and removals of the local paths under `tmp/`; ref and toolchain `removing` lines
+  only under `mirror` (after a re-read of jobs, queue and gate pointers) and `toolchain` (revision 11, review
+  PT-01-21 F1); it releases `scheduler` before ref, snapshot and toolchain removals and the mirror maintenance; an
+  entry appended after the boundary is never removed in that pass (3.2, 4.14).
+- **F2, F3, N1–N5.** Wording that follows the code and the reviewer's proposals: keys and identities are checked
+  before the replay, recipes after it (6.2 item 5); the dry run and `--report` take only `ledger`, for the audit
+  line, and only `gc --apply` writes `state/cards/` (3.2, 4.14); publish before the Wine stop (4.3); `infra` (4)
+  status versus exit 70 (4.3); the replayed argv (6.2 item 2); `--report` with `--apply` refused (64) (4.14); the
+  side build logs (4.3, 7.1).
+
+**Coordinator decisions written in revision 9** (review PT-01-19, review PT-08-3 nit 4, PT-33-1):
+
+- **F1.** The build view binds the job's `scratch/` for every build side; only `--chdir` names the side (4.4, 8.3 b).
+- **F2.** A plain build and the first `--verify-repro` build use `scratch/`; every `--compare` and `default-unchanged`
+  build is a compare side, also as the job's first or only build; the side directories are removed between
+  compared profiles; only `wine/` and `tmp/` are always the job's (3.3, 4.3, 6.2 item 5, 8.5).
+- **F3.** A failed Wine stop after a build ends the job `infra` (4); no further build starts; the prefix is kept for
+  the job-end stop and `rounds recover --retry`; in a gate it acts like a failed Wine suite stop (4.3, 8.4).
+- **F4.** `--verify-repro` side A publishes (or abandons its partial) and releases `artifact-<key>` before side B is
+  admitted; publication does not depend on the repro outcome; the 8.2 "found published, reuse it" re-check does not
+  apply, and both sides always compile (4.3, 8.2).
+- **PT-33-1.** "Recent" caller jobs are those whose run directory exists (no time window); the `card-done` line is
+  `kind` `card`, `id` the card number, `ts` the board read time, `card`; the card's latest `card-done` line sets its
+  boundary for later Done cycles (its `seq` in revision 9; its `boundary` field since revision 10, review PT-01-20
+  F1); `gc` without `--apply` and `gc --report` take no lock but `ledger` for the audit
+  line and run no recovery (3.2,
+  4.14).
+
+**Coordinator decisions written in revision 8** (review PT-01-18 and the PT-06-3 and PT-18-4 questions):
+
+- **F1.** Fixed build sides `scratch/verify/` and `scratch/compare/{base,candidate}/` on the job's one Wine prefix
+  and `TMPDIR`, built sequentially with the 8.3 b stop after each (3.3, 4.3, 8.5).
+- **F2.** The import wording: PT-07-6 pinned five programs, PT-07-7 adds the other three (4.4, 15.2 R4 below).
+- **PT-06-3.** A key registered with another tree or profile is `internal` (70); registry corruption is `infra` (4)
+  (2.3).
+- **PT-18-4.** The reaper's first phase lasts the full 10 s (9.8 step 4).
+
+**Coordinator decisions written in revision 7** (review PT-01-17 and the pending contract questions):
+
+- **R1.** A job has one Wine prefix `<scratch>/wine` and one Wine `TMPDIR` `<scratch>/tmp`. Gate Wine suites and
+  `offline-goals` goals share them, run sequentially, and each runs the 8.3 b stop at its end; the job-end stop,
+  recovery and `recover --retry` use the same paths (3.3, 4.5, 6.4). This closes the revision-6 handoff's open
+  question 3 (per-suite prefix layout).
+- **R2.** Only a plain `rounds build` whose key is already published, and which compiles nothing, is exempt from
+  admission. `--verify-repro`, `--compare` and every path that compiles take admission before `artifact-<key>`; the
+  scheduled `repro-main-default` job is admitted (4.3, 4.16, 6.1, 8.2, 8.6).
+- **R3.** 6.1 and 6.2 item 5 agree: an unsigned-SYS byte that differs outside the GUID is `repro.reason` `rsds`;
+  when a file outside the masked set differs, no proof runs and `reason` is null. The value set is unchanged.
+- **R4.** `x86_64-w64-mingw32-dlltool`, `spirv-val` and `timeout` are pinned now with the scan method in 4.4, PT-07-6 (`a32272b5b`)
+  pinned five; the next PT-07 patch (PT-07-7) adds these three before the one driver toolchain import, which
+  covers all eight additions (wording corrected in v7.3 revision 8, review PT-01-18 F2).
+- **PT-10-1 (architect, on the coordinator's suggestion).** `--compare` and `default-unchanged` compare only
+  profiles that both sides define; added and removed profiles are reported and never gated, because only `default`
+  ships (4.3, 6.1, 6.8).
+- **PT-09-1 review finding 4.** `--no-wait` with no `serve` is refused (2) before any lookup, a cache hit included;
+  nothing is queued or run in-process (4.0, 4.16).
+
+**Answered by the coordinator (2026-12-04 01:40Z; written in revision 6, review PT-01-16 F4).**
+
+- **O1. How `serve` is supervised on aiswarm (PT-22).** No service-manager unit for now: a unit file is outside the
+  project paths and needs owner authorization (AGENTS.md). The coordinator starts `serve` by hand and stops it with
+  `rounds serve stop` (4.16); SIGTERM remains the designed fallback with recovery at the next start. The coordinator
+  asks the owner when `serve` first runs for real; the contract works either way, and a unit, if approved, runs
+  `rounds serve stop` before SIGTERM.
+- **O2. Post retry window (PT-34).** Accepted: `serve` retries an unfinished post every 10 minutes for 24 hours
+  (4.13).
+
+**Coordinator decisions written in revision 6** (from PT-12-2, PT-09-1, PT-08-2 and PT-23-4): the 8.7 job directory
+limit counts allocated space (`st_blocks` × 512) and tests use a configurable small limit; the driver toolchain's
+program list gains `grep`, `tail`, `as`, `spirv-as` and `realpath` (4.4); gate make suites use the 8.3 b Wine-stop
+post-condition, never an unconditional `wineserver -k` (6.4); a `rounds build` cache hit takes no admission sample
+(4.3, 8.2, 8.6); replay and ISO steps run toolchain programs only through `Verified::program` (4.3, 6.2); the minimum
+`[toolchain]` keys of `rounds.toml` and the refusal of `toolchain verify` without them (4.4, 5.1); a failed CodeView
+proof records `repro.reason` and a stale `repro/` scratch is recreated (6.1, 6.2); `regex-syntax` only as a
+transitive dependency of `regex` (1.4); `exit_line_ok` is the EXIT line alone (6.9); `ROUNDS_BUILD_SCRATCH` (8.5,
+PT-07-5).
+
+**Closed in revision 5.** O3 (resolving a job kept after a failed Wine stop, opened in revision 4): the coordinator
+decided that PT-15 adds `rounds recover --retry <job-id>` (coordinator role). It is defined in 4.16: one more Wine
+stop of 8.3 b with the job's `WINEPREFIX` and `TMPDIR`; on success the remaining end steps (3.3) and the ledger
+lines `removing, removed`; on failure the job stays kept with an updated `detail` (3.2 `retries`). The interim
+procedure of revision 4 (removing `tmp/jobs/<job>/` by hand) is withdrawn.
+
+**Decided by the architect in revision 5** (no owner decision needed): the exits, output document `rounds.recover/1`,
+locks and tests of `recover --retry` (4.16, 3.3, 8.2); for PT-13-1, the full-target trial without a single-case
+selector and the `no-result` status with its `detail` values (6.1, 6.8); for PT-16-1, the legacy queue close-out
+rule instead of an importer (4.6), the submit commit message (4.6 step 2), the refusal of an empty diff and the
+always-defined `patch_id` (4.6, 4.8, 6.5), and `rounds queue refs` with `rounds.queue-refs/1` (4.10, 5.2).
+
+**Decided by the architect in revision 4** (no owner decision needed): the Wine stop post-condition and its
+outcomes (8.3 b), the uncleaned-job toolchain reference (4.14 item 8), the ledger field `detail` (3.2), the
+`steps.jsonl` end-line field `exit_code` for `wineserver -k`, and the `..` resolution rule shared by `program()` and
+import (4.4).
+
+**Decided by the architect in revision 3** (no owner decision needed): the c-tests suite naming rule (6.4,
+PT-39-1 item 7), the ring-log provider exit classes and the infra kind `ringlog-failed` (9.4.4, 6.1, PT-31-2), the
+`result diff`/`result post` shapes and the post record (4.13, 7.3, PT-34-1), the `serve` framing, slot record keys,
+durable admission waits, heavy-step admission and SIGTERM behaviour (3.2, 4.10, 4.16, 8.6, PT-22-1), and the
+recovery `mirror` rule PT-15 must meet (8.3).
+
+**Closed in revision 2.** The five questions raised by v7.3 (PT-01-11) were answered by the coordinator on 2026-12-03 at 23:05Z. The
+answers are written into the sections named (v7.3 revision 2):
+
+1. **First NVOS input snapshot (PT-40-1).** The PT-40 builder picks the upstream versions that give the fewest
+   `--adopt` entries, and records the choice and the entry count in its handoff. The coordinator imports the
+   snapshot (4.17 "First snapshot and recording").
+2. **One canonical rewrite of `catalog.json` (PT-40-1).** Accepted: the one-time `--adopt` rewrite in the
+   generator's own format, with the same data and 12 fewer whitespace bytes. `catalog.json` is a source file in Git,
+   so this is not a publish. PT-40 shows a semantic JSON equality check of the old and new files (4.17 "Canonical
+   form of the checked-in file").
+3. **A gate suite for the catalogue.** None in v7.3. Once PT-40 is Done and the snapshot is imported, an amendment
+   adds `nvos catalog generate --check` as a gate suite. The snapshot is then a declared gate prerequisite, and the
+   suite is `skipped-missing` while the snapshot is absent (4.17 (c)).
+4. **`tools/replay_compiler_build.py` (PT-39 row).** The PT-39 builder checks whether any recipe or test still
+   runs it. If none does, the row becomes `obsolete`. If one does, it stays a PT-39 row with a C or Rust
+   replacement. There is no new card (6.4 `offline-goals` step 5).
+5. **"Infra refusal" (PT-12-1).** Confirmed: a `failed` toolchain makes the gate job end `infra`, with exit 4, a
+   result document and no suites run (4.5).
+
+The umd-sweep row count (16 in the review, 18 `offline` rows on `c3eda5e6e`) is informational only. No rule depends
+on it, because `offline-goals` derives its goals from the inventory.
 
 ## Changelog
 
@@ -4334,3 +5898,125 @@ None.
   `call` with the duplicate check, `SIGPIPE`/`EPIPE` rules, recorder-time payload rewrite, recorder mode, daemon
   effects; 8.2/8.6 build admission before `artifact-<key>`; 6.2 mask only on scratch-built sides; 4.14 item 8 keeps
   a toolchain imported for a non-Done card; 8.3 a `toolchain-partial` batch last; `Makefile:478`; 14 rows.
+- 2026-12-03, v7.3 (PT-01-11; revision 2 PT-01-13, on v7.2 revision 3): **PT-40-1:** 4.17 `nvos catalog generate`
+  in three stages, a pinned input snapshot `tmp/nvos-inputs/<digest>/` named by the checked-in `windrivers2/nvos/inputs.manifest` (`nvos inputs
+  import/verify/list`), the checked-in `catalog-overrides.json` with unknown, stale and redundant-entry validation,
+  `--adopt`, a one-time canonical rewrite of `catalog.json`, the output `nvos.catalog/1` and its exit table (3.1, 3.2,
+  4.14, 5.2, 8.2, 8.3 a, 8.4). **PT-12-1:** toolchains verified as units in the gate step `toolchain-verify`; a
+  `failed` toolchain is infra (4) with no suites run; `skipped-missing` only with `skip_reason` (4.5, 6.1);
+  `default-unchanged` is `compare-unavailable` until PT-10 fills the hook. **PT-15:** toolchain executables are
+  validated through `Verified::program` (4.4). **PT-20-4 review:** gate suites `inventory-live` and
+  `offline-goals`, the umd-sweep inputs from the toolchain, and `d3dcompiler_47.dll` in the toolchain (4.4, 6.4).
+  **Revision 2:** 8.3 a `mirror` `intent` skipped while a `work start` reservation is live (review PT-15-4 note 3);
+  the coordinator answers to the five v7.3 questions written into 4.5, 4.17, 6.4 and 15.2 (none open). 14 updated.
+- 2026-12-04, v7.3 revision 3 (PT-01-14, on v7.3 revision 2 rebased onto main `1663736a7`): review PT-01-13 R1–R7
+  and N1–N11 (4.17 overrides `move` and API creation by `scope`, adopt entry order and write order, import under
+  `scheduler` with the PT-07 ledger sequence; 4.5 `rust` suites need the driver toolchain; 4.4 d3dcompiler sequencing
+  before the first driver toolchain import and `Verified::program`/`open_inventory` as built; 6.4 `offline-goals`
+  deadlines and statuses; 8.2/8.3 a `nvos-inputs-partial`), plus PT-31-2 (9.4.4 provider exits, infra kind
+  `ringlog-failed`, hook callers), PT-39-1 item 7 (suite naming) and notes, PT-34-1 (`result diff`, `result post`
+  output, post record and retry, comment formatting), PT-22-1 (`serve` framing, `serve stop`, SIGTERM, slot record
+  keys, durable `admission-wait`, heavy-step admission, cancel commit point) and the 8.3 recovery `mirror` rule for
+  PT-15 (3.2, 4.0, 4.1, 4.10, 4.13, 4.16, 6.1, 7.3, 8.6, 9.7); 14 rows; 15.2 O1–O2.
+- 2026-12-04, v7.3 revision 4: after review PT-15-5. F1: the Wine stop of 3.3 step 3 and 8.3 b is judged by an
+  observable post-condition (no process carries the job's `WINEPREFIX`, found by a `/proc` scan), not by the
+  `wineserver -k` exit status; on Wine 11.0 exit 1 means "no server reachable" (measured: never started, already
+  exited, or reached through another `TMPDIR`); no live process means no `-k` and no toolchain; a failed stop ends
+  the job entry with `failed`, `keep = true` and a `detail` (new ledger field) after one recovery attempt, so recovery
+  never loops (8.3 b "Wine stop", 3.2, 3.3). F3: an uncleaned job directory is a toolchain reference for `gc` (4.14
+  item 8); a toolchain that no longer verifies is the `toolchain-unverified` cause of that outcome. F4: 4.4 rule 1
+  names inventory-only verification and both signatures as built. F5, as corrected by the coordinator from review
+  PT-07-4 finding 4: `program()` accepts a recorded `..` target (byte-equal to its `link` line) resolved against the
+  physical prefix, within the allowed roots, and PT-07's import checks every `PROGRAMS` chain with that same resolver
+  (4.4 rule 2). PT-07-4 review finding 5: `x86_64-w64-mingw32-ar` in the 4.4 program list. `steps.jsonl` end line
+  field `exit_code` (3.3). 14 rows PT-07, PT-15, PT-33; 15.2 O3.
+- 2026-12-04, v7.3 revision 5 (PT-01-16): coordinator decision on 15.2 O3: `rounds recover --retry <job-id>` (4.16,
+  5.2, 4.0, 3.2 `detail.retries`, 3.3 ledger sequence, 8.3 b, 13.1); PT-13-1: declared cases are `c-tests` IDs run
+  by full `test-c` trials, `no-result` with `detail` and `mutants[].test_status` (6.1, 6.8); PT-16-1: legacy queue
+  close-out rule without an importer and the submit commit format (4.6), empty diff refused and `patch_id` defined
+  (4.6, 4.8, 6.5), `rounds queue refs` (4.10, 5.2); 14 rows PT-13, PT-15, PT-16, PT-17; 15.2 O3 closed.
+- 2026-12-04, v7.3 revision 6 (PT-01-17): review PT-01-16 F1–F7 and N1–N10: the Wine-stop step names and the job's
+  current journal (3.3, 4.16 steps 5–6, 8.3 b case 1 and step 5) with the case 2 kill-point test; `gc` keeps the run
+  directory of every existing job directory (4.14 item 2); `rounds.status/1` `attention`, the 4.0 exit-70 exception
+  and the `result show` refusal of a kept job (4.16, 4.0, 7.2); 15.2 O1 and O2 recorded as answered by the
+  coordinator (01:40Z); the 8.3 b Wine-stop block moved after case 4 step 5; Wine-stop and `recover --retry` rows in
+  8.4 and the `serve stop`/`queue refs` lock statements (8.2); `recover` not exposed over MCP and its role
+  "coordinator, owner" (4.16); nits in 3.3, 4.4, 4.6, 6.8, 8.3 b, 8.6, 14. Coordinator decisions: allocated-space job
+  limit (7.1, 8.7; PT-12-2 F4), `grep`, `tail`, `realpath`, `spirv-as` and host `as` pinned after a recipe scan
+  (4.4; PT-12-2 F5), the 8.3 b Wine stop after gate Wine suites (3.3, 6.4; PT-12-2 F1), no admission for a build
+  cache hit (4.3, 6.1, 8.2, 8.6; PT-09-1), verified toolchain programs in the replay and ISO steps (4.3, 6.2;
+  PT-08-2 F3), the minimum `[toolchain]` keys and the refusals of `toolchain verify` without a name (4.4; PT-08-2 F5),
+  `repro.reason`/`reason_detail` and the stale `repro/` rule (6.1, 6.2 item 5; PT-08-2 F2), `regex-syntax` only as a
+  transitive dependency of `regex` (1.4; PT-23-4 finding 2), `exit_line_ok` by the EXIT line alone (6.9; PT-23-4
+  finding 3), `ROUNDS_BUILD_SCRATCH` (8.5; PT-07-5 nit 5). 14 rows PT-07, PT-08, PT-09, PT-12, PT-13, PT-15, PT-22,
+  PT-23, PT-33; 15.2 has nothing open.
+- 2026-12-04, v7.3 revision 7 (PT-01-18): review PT-01-17 R1–R4 with the coordinator decisions: one Wine prefix
+  and `TMPDIR` per job, gate Wine suites sequential with the 8.3 b stop after each (3.3, 4.5, 6.4; R1); the build
+  cache hit narrowed to a plain build without `--verify-repro`, `--compare` and every compile admitted,
+  `repro-main-default` admitted (4.3, 4.16, 6.1, 8.2, 8.6; R2); `repro.reason` when the proof runs and `rsds` for an
+  unsigned-SYS byte outside the GUID, value set unchanged (6.1, 6.2 item 5; R3); `timeout`, `spirv-val` and
+  `x86_64-w64-mingw32-dlltool` pinned, recipe scan scope and method (4.4, 6.4; R4). Nits N1–N7 (6.9, 14 PT-20, 7.2,
+  4.0, 8.5, 8.3 b, 4.16 `status`, 8.4). PT-10-1: profiles compared only on both sides, `compare_unmatched` and
+  `default_unchanged.candidate_only_profiles` (4.3, 4.5, 6.1, 6.8). PT-09-1 review finding 4: `--no-wait` without
+  `serve` refused (2), a cache hit included (4.0, 4.16). The revision-6 entries above keep their wording; revision
+  7 supersedes them where they differ. 14 rows PT-07, PT-08, PT-09, PT-10, PT-12, PT-20, PT-22; 15.2 has nothing
+  open.
+- 2026-12-04, v7.3 revision 8 (PT-01-19): review PT-01-18 F1, F2 and N1–N5 with the coordinator decisions, and two
+  pending contract questions. F1: fixed build-side directories `scratch/verify/` (second `--verify-repro` build) and
+  `scratch/compare/{base,candidate}/` (compare and `default-unchanged` builds), distinct from the 6.2 proof
+  directory `scratch/repro/`; every build of a job uses the job's one Wine prefix and Wine `TMPDIR`, runs
+  sequentially with the 8.3 b Wine stop after each build; job-end stop, recovery and `recover --retry` stay
+  single-path (3.3, 4.3, 4.5, 6.2 item 5, 6.4, 8.5 `HOME`, `TMPDIR`, `WINEPREFIX`, `ROUNDS_BUILD_SCRATCH`). F2:
+  PT-07-6 (`a32272b5b`) pinned five programs, PT-07-7 adds `timeout`, `spirv-val` and
+  `x86_64-w64-mingw32-dlltool` before the one driver toolchain import (4.4, 14 PT-07, 15.2). N1 `--compare` usage
+  default (4.3); N2 masked-set files present on both sides (6.1, 6.2 item 5); N3 the `status` `LOCK_NB` test is
+  transient and harmless (4.16); N4 the `--no-wait` check follows argument parsing and the role check (4.0); N5
+  heavy-step admission of a compile without `artifact-<key>` (4.3, 8.2, 8.6). PT-06-3 review F1: a key registered
+  with a different tree or profile is `internal` (70), registry corruption read by the reader is `infra` (4) (2.3,
+  4.1). PT-18-4 review F4: the reaper's first phase scans for the full 10 s, and an empty environ is never
+  "absent" within it (9.8 step 4). 14 rows PT-06, PT-07, PT-08, PT-09, PT-10, PT-18; 15.2 has nothing open.
+- 2026-12-04, v7.3 revision 9 (PT-01-20): review PT-01-19 F1–F4 and N1–N4 with the coordinator decisions, review
+  PT-08-3 nit 4 and the PT-33-1 contract questions. F1: the build view binds the job's `scratch/` for every build
+  side and `--chdir <side>/src/windrivers2` names the side (4.4, 8.3 b). F2: a plain build and the first
+  `--verify-repro` build use `scratch/`; every `--compare` and `default-unchanged` build is a compare side, also
+  as the job's first or only build (unpublished base key: base side first; published: candidate side only); the
+  full list of side paths; side directories removed between compared profiles; `CCACHE_TEMPDIR` is the job's
+  (3.3, 4.3, 6.2 item 5, 8.5). F3: a failed Wine stop after a build ends the job `infra` (4), no further build
+  starts, the prefix stays for the job-end stop and `recover --retry`; in a gate as after a failed Wine suite stop
+  (3.3, 4.3, 8.4). F4: `--verify-repro` side A publishes or abandons its partial and releases `artifact-<key>`
+  before side B's admission, independent of the repro outcome; the 8.2 re-check does not apply and both sides
+  always compile (4.3, 8.2). N1 wording of the allocation failures (2.3); N2 main `4385e9f46` (2.3); N3 15.2
+  heading and the revision 8 and 9 decision lists; N4 the reaper's second mutant and a persisting scan failure
+  (9.8 step 4). PT-08-3 nit 4: `replay-mismatch` covers differing keys, recipes and build identities, and the replay
+  calls the multicalls' library entry points in-process with the `Verified` handle (6.2 items 2 and 5); reason
+  values unchanged. PT-33-1: "recent" caller jobs, the `card-done` line shape, the per-card boundary for later Done
+  cycles, and a lock-free (but `ledger` for the audit line), recovery-free, write-free dry run and `--report` (3.2,
+  4.14). 14 rows PT-07, PT-08, PT-09, PT-10, PT-18, PT-33; 15.2 has nothing open.
+- 2026-12-04, v7.3 revision 10 (PT-01-21): review PT-01-20 F1–F3 and N1–N5. F1 (coordinator decision: the
+  reviewer's proposal): the `card-done` line gets the field `boundary`, the highest ledger `seq` noted before the
+  board read that saw the card Done; `gc --apply` reads the board holding no lock, then takes `scheduler` for
+  recovery, the plan, its `card-done` lines and the `removing` lines and removals of the local paths under `tmp/`
+  (ref and toolchain `removing` lines only under `mirror`, after a re-read of jobs, queue and gate pointers, and
+  `toolchain`; revision 11, review PT-01-21 F1), and releases it before
+  ref removals, snapshot removals through `rounds host`, the toolchain batch and the mirror maintenance; an entry
+  appended after the boundary is never removed in that pass; new test and mutant (3.2, 4.14). F2: keys and build
+  identities are checked before any step is replayed, recipes are compared after both sides have replayed, and a
+  replay step that fails before that comparison is `replay-failed` (6.2 item 5). F3: the dry run and `--report`
+  take no lock but `ledger` for their `audit.jsonl` line and never `scheduler`; only `gc --apply` writes
+  `state/cards/` (3.2, 4.14). N1: side A's publish and `artifact-<key>` release precede its Wine stop; the
+  after-build and gate-suite stops are named `wineserver -k` (3.3, 4.3). N2: `infra` (4) is the result's status
+  and the process exit follows 3.3 step 3; the `compare` block keeps the profiles recorded before a failed stop
+  (4.3). N3: the replayed argv has paths below the side's `stage/` moved to `repro/stage/` (6.2 item 2). N4:
+  `gc --apply --report` is refused (64) (4.14). N5: `evidence/build/compare-<profile>-{base,candidate}.log` (4.3,
+  7.1). No command, field, exit code or reason is renamed; `boundary` is the only new field. 14 rows PT-08,
+  PT-09, PT-10, PT-33; 15.2 has nothing open.
+- 2026-12-04, v7.3 revision 11 (PT-01-22): review PT-01-21 F1, F2, N1, N3 and N4. F1: under `scheduler`,
+  `gc --apply` appends `removing` lines only for the local paths under `tmp/` it removes there, never for a
+  toolchain; a WIP ref's `removing` line is appended under `mirror` after `tmp/jobs/`, `state/queue/` and
+  `state/gate/` are read again (a ref whose tree a job, a queued job or a gate pointer now names is kept), a
+  toolchain's under `toolchain` after the item 8 read, and none while `toolchain` is held, so rule (a) of 8.3 completes
+  only removals decided under their own lock; two tests and two mutants (4.14). F2: the 15.2 revision 9 PT-33-1
+  bullet names the `boundary` field, not the `card-done` line's `seq` (15.2). N1: test and mutant for an entry
+  created during the board read (4.14). N3: the 8.4 Wine-stop row names `infra` (4) as the result's status (8.4). N4: a
+  `--verify-repro` job whose stop after side A fails has `repro` null (4.3). N2 and N5 deferred to v7.4 (15.2). No
+  command, field, exit code or reason is added or renamed. 14 row PT-33; 15.2 has nothing open for v7.3.
