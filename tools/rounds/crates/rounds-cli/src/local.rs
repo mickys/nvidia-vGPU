@@ -205,7 +205,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
             Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
-            Some(Command::Gc(apply)) => execute_gc(&state, &caller, apply, json),
+            Some(Command::Gc(apply)) => execute_gc(&state, &root, &caller, apply, json),
             Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
@@ -721,11 +721,17 @@ impl GcDocument {
     }
 }
 
-fn execute_gc(state: &State, caller: &Caller, apply: bool, json: bool) -> Result<(String, u8), Error> {
+fn execute_gc(state: &State, root: &Path, caller: &Caller, apply: bool, json: bool) -> Result<(String, u8), Error> {
     if apply && !matches!(caller.role, Role::Coordinator | Role::Owner) {
         return Err(error(2, "role may not call gc --apply"));
     }
-    let report = match gc::collect_report(state, &ConfiguredBoard, &gc::References::default(), apply) {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let config = if installed_root(&exe).is_some() {
+        exe.with_file_name("config").join("rounds.toml")
+    } else {
+        root.join("src/tools/rounds/config/rounds.toml")
+    };
+    let report = match gc::collect_live(state, &ConfiguredBoard, &config, apply) {
         Ok(report) => report,
         Err(error) => {
             if json && let Some(work::ErrorDetail::Board { board_error }) = error.detail {

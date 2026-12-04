@@ -3,6 +3,7 @@ use crate::result::{Caller, Document, Role, Status, job_id_kind};
 use crate::state::{Event, Op, State, utc_now};
 use crate::work::{Error, git, git_text, git_with_input, parse_card};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -200,6 +201,40 @@ pub(crate) fn state_attention(state: &State) -> io::Result<Vec<crate::job::Atten
         }
     }
     Ok(attention)
+}
+
+#[derive(Clone)]
+pub(crate) struct QueueHold {
+    pub reference: String,
+    pub card: u32,
+    pub tree: String,
+    pub jobs: BTreeSet<String>,
+}
+
+/// Retention holds of every queue entry that is neither merged nor withdrawn.
+/// Any invalid queue or review record fails the read, so gc keeps everything.
+pub(crate) fn live_queue_entries(state: &State) -> io::Result<Vec<QueueHold>> {
+    let mut holds = Vec::new();
+    for (card, n, path) in queue_paths(state)? {
+        let entry = read_entry(state, &path, card, n)?;
+        if matches!(entry.state, Lifecycle::Merged | Lifecycle::Withdrawn) {
+            continue;
+        }
+        let mut jobs = BTreeSet::from([entry.gate_job]);
+        jobs.extend(entry.native_jobs);
+        jobs.extend(entry.merge_job);
+        for (_, review) in reviews(state, &entry.tree)? {
+            jobs.insert(review.gate_job);
+            jobs.extend(review.native_jobs);
+        }
+        holds.push(QueueHold {
+            reference: entry.reference,
+            card: entry.card,
+            tree: entry.tree,
+            jobs,
+        });
+    }
+    Ok(holds)
 }
 
 fn save(state: &State, entry: &Entry) -> io::Result<()> {

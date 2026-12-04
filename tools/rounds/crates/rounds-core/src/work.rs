@@ -487,6 +487,44 @@ fn inspect(path: &Path) -> Result<WorkStatus> {
     Ok(status)
 }
 
+/// Only inspect ledger-owned clones with a PT-15 reservation. Keep local
+/// commits, stash and index changes unless the existing checkout has no work
+/// to lose. Done-card eligibility and the removal journal belong to GC.
+pub(crate) fn gc_clean(state: &State, entry: &Event) -> bool {
+    let inspect_clean = || -> Result<bool> {
+        let path = crate::gc::checked_path(state, entry)?;
+        let card = entry.id.split_once('-').and_then(|(card, _)| parse_card(card));
+        if card.is_none()
+            || entry.card != card
+            || entry.owner.as_deref().is_none_or(str::is_empty)
+            || !fs::symlink_metadata(reservation_path(state, &entry.id)?)?.is_file()
+        {
+            return Ok(false);
+        }
+        checkout(state, &path)?;
+        let status = inspect(&path)?;
+        let origin = git_text(&path, ["rev-parse", "refs/remotes/origin/main"])?;
+        let local = git_text(
+            &path,
+            [
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/stash",
+                "refs/heads",
+                "refs/tags",
+            ],
+        )?;
+        Ok(status.head == status.base_commit
+            && status.staged.is_empty()
+            && status.unstaged.is_empty()
+            && status.untracked.is_empty()
+            && local
+                .lines()
+                .all(|line| line.strip_prefix("refs/heads/main ") == Some(&origin)))
+    };
+    inspect_clean().unwrap_or(false)
+}
+
 pub fn list(state: &State, caller: &Caller) -> Result<Listed> {
     authorize(caller, "list")?;
     let ledger = state.ledger()?;

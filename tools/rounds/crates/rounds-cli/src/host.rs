@@ -190,6 +190,15 @@ fn dispatch(
                 start_lock: None,
             };
             let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, apply)?;
+            // PT-33-6: the dry run also lists the runner inputs `gc --apply` would retire.
+            let removals: Vec<_> = if apply {
+                Vec::new()
+            } else {
+                host::plan_runner_inputs(root)?
+                    .into_iter()
+                    .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
+                    .collect()
+            };
             drop(ledger_lock);
             let removed = if apply {
                 lifecycle::check_cancel(cancelled)?;
@@ -204,7 +213,7 @@ fn dispatch(
                 .collect();
             Ok((
                 0,
-                json!({"actions":actions,"removed":removed,"orphans":orphans,
+                json!({"actions":actions,"removed":removed,"removals":removals,"orphans":orphans,
                 "dry_run":!apply && !actions.is_empty()}),
             ))
         }
@@ -453,6 +462,46 @@ mod tests {
                 ..Exchange::default()
             })
         }
+    }
+
+    #[test]
+    fn host_gc_dry_run_dispatches_without_writes() {
+        let root = std::env::temp_dir().join(format!("pt33-host-gc-cli-{}", std::process::id()));
+        let runner = root.join("inputs/runner/tool-1/rounds-runner.exe");
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        fs::write(&runner, b"runner").unwrap();
+        let ledger = root.join("ledger.jsonl");
+        let body = format!(
+            "{}\n{}\n",
+            json!({"seq": 1, "id": "custody/rounds", "kind": "custody", "op": "created"}),
+            json!({"seq": 2, "id": "input/runner/tool-1", "kind": "input", "op": "created", "paths": [runner]}),
+        );
+        fs::write(&ledger, &body).unwrap();
+        // batch/5: PT-18-9's dry run reads the ledger under the existing ledger.lock and
+        // audits libvirt and the host root, which needs its config.json.
+        let lock = root.join("ledger.lock");
+        fs::write(&lock, b"").unwrap();
+        fs::write(root.join("config.json"), br#"{"budget_gib": 100}"#).unwrap();
+        struct NoDomains;
+        impl host::Commands for NoDomains {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                assert_eq!(argv, ["virsh", "list", "--all", "--name"], "unexpected command");
+                Ok(Exchange {
+                    argv: argv.iter().map(|arg| (*arg).into()).collect(),
+                    exit: Some(0),
+                    stdout: Some(String::new()),
+                    ..Exchange::default()
+                })
+            }
+        }
+        let (exit, plan) = dispatch(&root, &["gc"], &mut NoDomains, &|| false).unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(plan["removals"][0]["id"], "input/runner/tool-1");
+        assert!(plan["removals"][0]["reason"].is_string());
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), body);
+        assert_eq!(fs::read(&lock).unwrap(), b"");
+        assert!(runner.exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

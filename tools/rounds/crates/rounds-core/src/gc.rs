@@ -20,7 +20,7 @@ struct Observation {
     boundary: u64,
 }
 
-/// References from integrations that are not present in the base checkout.
+/// Reference inventories used by the planner.
 /// Optional inventories enable collection only when their provider is available.
 #[derive(Clone, Default)]
 pub struct References {
@@ -28,6 +28,7 @@ pub struct References {
     pub posted: BTreeMap<String, BTreeSet<u32>>,
     /// D7-E1: current mirror main tree. Unknown main conservatively pins build results.
     pub main_tree: Option<String>,
+    queue: Vec<crate::handoff::QueueHold>,
     /// PT-09/PT-25: complete artifact and reference-capture inventory and edges.
     pub objects: Option<Objects>,
     /// PT-07/config: digests pinned by configuration, artifacts or import jobs.
@@ -39,6 +40,12 @@ pub struct References {
 
 #[derive(Clone, Default)]
 pub struct Objects {
+    incomplete_manifests: bool,
+    snapshot_runs: BTreeSet<String>,
+    artifact_toolchains: BTreeMap<String, String>,
+    unknown_artifact_runs: BTreeSet<String>,
+    unknown_capture_runs: BTreeSet<String>,
+    hold_captures: bool,
     pub artifacts_by_run: BTreeMap<String, BTreeSet<String>>,
     pub captures_by_run: BTreeMap<String, BTreeSet<String>>,
     pub artifacts_by_live_snapshot: BTreeSet<String>,
@@ -62,10 +69,44 @@ impl Removal {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ToolchainImports {
+    cards: BTreeMap<String, BTreeMap<u32, u64>>,
+    legacy: BTreeSet<String>,
+}
+
+impl ToolchainImports {
+    pub(crate) fn observe(&mut self, entry: &Event) {
+        if entry.kind != "toolchain" || !digest(&entry.id) {
+            return;
+        }
+        match entry.op {
+            Op::Created => {
+                if let Some(card) = entry.card {
+                    self.cards.entry(entry.id.clone()).or_default().insert(card, entry.seq);
+                } else if entry.owner.is_none() {
+                    // New cardless imports still record the importing agent.
+                    self.legacy.insert(entry.id.clone());
+                }
+            }
+            Op::Removed => {
+                self.cards.remove(&entry.id);
+                self.legacy.remove(&entry.id);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn missing_provenance(&self, entry: &Event) -> bool {
+        entry.kind == "toolchain" && entry.op == Op::Created && self.legacy.contains(&entry.id)
+    }
+}
+
 struct Inventory {
     latest: BTreeMap<(String, String), Event>,
     jobs: BTreeMap<String, (u64, Pending)>,
     boundaries: BTreeMap<u32, u64>,
+    toolchain_imports: ToolchainImports,
 }
 
 impl Inventory {
@@ -74,8 +115,10 @@ impl Inventory {
             latest: BTreeMap::new(),
             jobs: BTreeMap::new(),
             boundaries: BTreeMap::new(),
+            toolchain_imports: ToolchainImports::default(),
         };
         for mut entry in state.ledger_snapshot()? {
+            inventory.toolchain_imports.observe(&entry);
             if entry.kind == "job"
                 && entry.op == Op::Intent
                 && let Some(spec) = entry.spec.take()
@@ -108,19 +151,54 @@ impl Inventory {
         Ok(inventory)
     }
 
-    fn cards(&self, entry: &Event, refs: &References) -> (u64, BTreeSet<u32>) {
-        let mut cards = entry.card.into_iter().collect::<BTreeSet<_>>();
-        let mut seq = entry.seq;
+    fn queue_seq(&self, queue: &crate::handoff::QueueHold) -> Option<u64> {
+        self.latest
+            .get(&("queue-ref".into(), queue.reference.clone()))
+            .filter(|entry| entry.op == Op::Created)
+            .map(|entry| entry.seq)
+    }
+
+    fn cards(&self, entry: &Event, refs: &References) -> Vec<(u32, u64)> {
+        if entry.kind == "toolchain" {
+            return self
+                .toolchain_imports
+                .cards
+                .get(&entry.id)
+                .into_iter()
+                .flatten()
+                .map(|(&card, &seq)| (card, seq))
+                .collect();
+        }
+        let job = (entry.kind == "run").then(|| self.jobs.get(&entry.id)).flatten();
+        let seq = job.map_or(entry.seq, |(seq, _)| *seq);
+        let mut cards = entry.card.into_iter().map(|card| (card, seq)).collect::<Vec<_>>();
+        if entry.kind == "queue-ref" {
+            cards.extend(
+                refs.queue
+                    .iter()
+                    .filter(|queue| queue.reference == entry.id)
+                    .map(|queue| (queue.card, seq)),
+            );
+        }
         if entry.kind == "run" {
-            if let Some((intent, job)) = self.jobs.get(&entry.id) {
-                seq = *intent;
-                cards.extend(job.caller.card);
-            }
-            if let Some(posted) = refs.posted.get(&entry.id) {
-                cards.extend(posted);
+            cards.extend(job.and_then(|(_, job)| job.caller.card).map(|card| (card, seq)));
+            cards.extend(
+                refs.posted
+                    .get(&entry.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|&card| (card, seq)),
+            );
+            for queue in &refs.queue {
+                if queue.jobs.contains(&entry.id) {
+                    cards.push((
+                        queue.card,
+                        self.queue_seq(queue).map_or(u64::MAX, |seq| seq.max(entry.seq)),
+                    ));
+                }
             }
         }
-        (seq, cards)
+        cards
     }
 }
 
@@ -167,7 +245,8 @@ fn read_board(state: &State, board: &impl Board, refs: &References) -> Result<Ve
                     "run" | "artifact" | "reference" | "work" | "wip-ref" | "queue-ref" | "toolchain"
                 )
         })
-        .flat_map(|entry| inventory.cards(entry, refs).1)
+        .flat_map(|entry| inventory.cards(entry, refs).into_iter().map(|(card, _)| card))
+        .chain(refs.queue.iter().map(|queue| queue.card))
         .collect::<BTreeSet<_>>();
     cards
         .into_iter()
@@ -210,8 +289,11 @@ fn plan(
         let previous = inventory.boundaries.get(&read.read.card).copied().unwrap_or(0);
         if read.boundary > previous
             && inventory.latest.values().any(|entry| {
-                let (seq, cards) = inventory.cards(entry, refs);
-                entry.op == Op::Created && seq > previous && seq <= read.boundary && cards.contains(&read.read.card)
+                entry.op == Op::Created
+                    && inventory
+                        .cards(entry, refs)
+                        .iter()
+                        .any(|&(card, seq)| card == read.read.card && seq > previous && seq <= read.boundary)
             })
         {
             let mut event = Event::path("card", &read.read.card.to_string(), Path::new(""));
@@ -224,10 +306,10 @@ fn plan(
         }
     }
     let held = |entry: &Event| {
-        let (seq, cards) = inventory.cards(entry, refs);
-        cards
+        inventory
+            .cards(entry, refs)
             .iter()
-            .any(|card| seq > inventory.boundaries.get(card).copied().unwrap_or(0))
+            .any(|(card, seq)| *seq > inventory.boundaries.get(card).copied().unwrap_or(0))
     };
 
     let mut removals = Vec::new();
@@ -247,7 +329,11 @@ fn plan(
         let build = result.as_ref().is_some_and(|doc| {
             doc.kind == "build" && refs.main_tree.as_ref().is_none_or(|tree| tree == &doc.inputs.tree)
         });
-        if open || held(entry) || build || result.is_none() {
+        let snapshot = refs
+            .objects
+            .as_ref()
+            .is_some_and(|objects| objects.snapshot_runs.contains(id));
+        if open || held(entry) || build || snapshot || result.is_none() {
             kept_runs.insert(id.clone());
             if let Some(doc) = result {
                 kept_trees.insert(doc.inputs.tree);
@@ -262,6 +348,15 @@ fn plan(
             });
         }
     }
+    for queue in &refs.queue {
+        if inventory
+            .queue_seq(queue)
+            .is_none_or(|seq| seq > inventory.boundaries.get(&queue.card).copied().unwrap_or(0))
+        {
+            kept_trees.insert(queue.tree.clone());
+        }
+    }
+
     let removed_jobs = removals
         .iter()
         .map(|removal| removal.entry.id.clone())
@@ -271,7 +366,7 @@ fn plan(
         .values()
         .filter(|e| e.op == Op::Created && e.kind != "run")
     {
-        if held(entry) {
+        if held(entry) || inventory.toolchain_imports.missing_provenance(entry) {
             continue;
         }
         let reason = match entry.kind.as_str() {
@@ -285,7 +380,8 @@ fn plan(
             }
             "artifact"
                 if refs.objects.as_ref().is_some_and(|objects| {
-                    !objects.main_artifacts.contains(&entry.id)
+                    objects.unknown_artifact_runs.is_disjoint(&kept_runs)
+                        && !objects.main_artifacts.contains(&entry.id)
                         && !objects.artifacts_by_live_snapshot.contains(&entry.id)
                         && !kept_runs.iter().any(|id| {
                             objects
@@ -302,12 +398,14 @@ fn plan(
             }
             "reference"
                 if refs.objects.as_ref().is_some_and(|objects| {
-                    !kept_runs.iter().any(|id| {
-                        objects
-                            .captures_by_run
-                            .get(id)
-                            .is_some_and(|keys| keys.contains(&entry.id))
-                    })
+                    !objects.hold_captures
+                        && objects.unknown_capture_runs.is_disjoint(&kept_runs)
+                        && !kept_runs.iter().any(|id| {
+                            objects
+                                .captures_by_run
+                                .get(id)
+                                .is_some_and(|keys| keys.contains(&entry.id))
+                        })
                 }) =>
             {
                 "no live capture reference"
@@ -329,6 +427,10 @@ fn plan(
             }
             _ => continue,
         };
+        if entry.kind == "toolchain" && !digest(&entry.id) {
+            // The project-local Rust installation is named rust-<version>.
+            continue;
+        }
         if is_path_kind(&entry.kind) {
             checked_path(state, entry)?;
         }
@@ -435,17 +537,45 @@ pub struct Report {
 
 #[cfg(test)]
 fn collect(state: &State, board: &impl Board, refs: &References, apply: bool) -> Result<Vec<Removal>, Error> {
-    Ok(collect_report(state, board, refs, apply)?.removals)
+    Ok(collect_report(state, board, refs, None, apply)?.removals)
 }
 
-pub fn collect_report(state: &State, board: &impl Board, refs: &References, apply: bool) -> Result<Report, Error> {
+pub fn collect_live(state: &State, board: &impl Board, config: &Path, apply: bool) -> Result<Report, Error> {
+    let refs = References {
+        toolchains: live::configured_toolchains(state, config)?,
+        ..References::default()
+    };
+    collect_report(state, board, &refs, Some(config), apply)
+}
+
+fn collect_report(
+    state: &State,
+    board: &impl Board,
+    injected: &References,
+    config: Option<&Path>,
+    apply: bool,
+) -> Result<Report, Error> {
     let main = crate::work::gc_main(state)?;
-    let mut refs = refs.clone();
+    let mut refs = injected.clone();
+    if config.is_some() {
+        refs.queue = crate::handoff::live_queue_entries(state)?;
+        refs.clean_work = live::clean_work(state)?;
+    }
     read_posted_cards(state, &mut refs)?;
     let reads = read_board(state, board, &refs)?;
     job::checkpoint("gc-board-read");
     let scheduler = apply.then(|| state.gc_scheduler()).transpose()?;
     job::checkpoint("gc-recovered");
+    // Queue publication is protected by mirror. Use a nonblocking acquisition
+    // under scheduler, as submit may already hold mirror.
+    let mirror = if apply && config.is_some() {
+        Some(try_lock(state, "mirror")?.ok_or_else(|| Error::new(4, "GC inventory: mirror is busy"))?)
+    } else {
+        None
+    };
+    if config.is_some() {
+        refs.queue = crate::handoff::live_queue_entries(state)?;
+    }
     read_posted_cards(state, &mut refs)?;
     let main_moved = if let Some((before, tree)) = main {
         let after = crate::work::gc_main_from_files(state)?;
@@ -460,7 +590,23 @@ pub fn collect_report(state: &State, board: &impl Board, refs: &References, appl
     } else {
         None
     };
-    let (done, mut removals) = plan(state, &mut Inventory::read(state)?, &reads, &refs)?;
+    let mut inventory = Inventory::read(state)?;
+    if config.is_some() {
+        refs.objects = Some(live::objects(state, &inventory, refs.main_tree.as_deref())?);
+    }
+    let (done, mut removals) = plan(state, &mut inventory, &reads, &refs)?;
+    if config.is_some() {
+        let planned_artifacts = removals
+            .iter()
+            .filter(|item| item.entry.kind == "artifact")
+            .map(|item| item.entry.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let inputs = open_inputs(state, true)?;
+        let pinned = live::artifact_toolchains(refs.objects.as_ref(), &planned_artifacts);
+        let retained_toolchains =
+            |id: &str| pinned.as_ref().is_none_or(|pins| pins.contains(id)) || toolchain_is_held(&inputs, id);
+        removals.retain(|item| item.entry.kind != "toolchain" || !retained_toolchains(&item.entry.id));
+    }
     if !apply {
         return Ok(Report { removals, main_moved });
     }
@@ -511,7 +657,7 @@ pub fn collect_report(state: &State, board: &impl Board, refs: &References, appl
         if !matches!(event.kind.as_str(), "run" | "cache") {
             post_locks.clear();
         }
-        if event.git_ref.is_none() && event.kind != "toolchain" {
+        if event.git_ref.is_none() && event.kind != "toolchain" && (config.is_none() || event.kind != "work") {
             let _artifact_lock = if event.kind == "artifact" {
                 let Some(lock) = try_lock(state, &format!("artifact-{}", event.id))? else {
                     continue;
@@ -527,11 +673,15 @@ pub fn collect_report(state: &State, board: &impl Board, refs: &References, appl
         }
     }
     drop(post_locks);
+    drop(mirror);
     drop(scheduler);
+    if config.is_some() {
+        live::finish_work(state, &mut removals)?;
+    }
     job::checkpoint("gc-scheduler-released");
     include_deferred_removals(state, &mut removals)?;
     finish_refs(state, &mut removals)?;
-    finish_toolchains(state, &mut removals)?;
+    finish_toolchains_with_config(state, &mut removals, config)?;
     job::checkpoint("gc-mirror-maintained");
     removals.retain(|removal| removal.entry.op == Op::Removed);
     Ok(Report { removals, main_moved })
@@ -621,7 +771,12 @@ fn artifact_is_held(state: &State, key: &str) -> io::Result<bool> {
     Ok(false)
 }
 
+#[cfg(test)]
 fn finish_toolchains(state: &State, removals: &mut [Removal]) -> io::Result<()> {
+    finish_toolchains_with_config(state, removals, None)
+}
+
+fn finish_toolchains_with_config(state: &State, removals: &mut [Removal], config: Option<&Path>) -> io::Result<()> {
     if !removals.iter().any(|removal| removal.entry.kind == "toolchain") {
         return Ok(());
     }
@@ -629,10 +784,26 @@ fn finish_toolchains(state: &State, removals: &mut [Removal]) -> io::Result<()> 
     let Some(_toolchain) = state.try_toolchain_lock()? else {
         return Ok(());
     };
-    let inputs = open_inputs(state, false)?;
+    let inputs = open_inputs(state, config.is_some())?;
+    let pins = if let Some(config) = config {
+        let Some(mut pins) = live::configured_toolchains(state, config)? else {
+            return Ok(());
+        };
+        let inventory = Inventory::read(state)?;
+        let Some(artifacts) = live::manifest_toolchains(state, &inventory)? else {
+            return Ok(());
+        };
+        pins.extend(artifacts.into_values());
+        pins
+    } else {
+        BTreeSet::new()
+    };
     let mut renamed = Vec::new();
     for removal in removals.iter_mut().filter(|removal| removal.entry.kind == "toolchain") {
         let event = &mut removal.entry;
+        if config.is_some() && (pins.contains(&event.id) || !digest(&event.id)) {
+            continue;
+        }
         let path = checked_path(state, event)?;
         let target = toolchain_removed_path(state, &path)?;
         if path.try_exists()? && toolchain_is_held(&inputs, &event.id) {
@@ -728,7 +899,7 @@ fn finish_refs(state: &State, removals: &mut [Removal]) -> Result<(), Error> {
     for removal in removals.iter_mut().filter(|removal| removal.entry.kind == "wip-ref") {
         let event = &mut removal.entry;
         let tree = wip_tree(event).ok_or_else(|| invalid("invalid WIP ref"))?;
-        if ref_is_held(state, tree)? {
+        if ref_is_held(state, tree)? || live::queue_holds_tree(state, tree)? {
             continue;
         }
         validate_wip_ref(event)?;
@@ -772,6 +943,8 @@ fn include_deferred_removals(state: &State, removals: &mut Vec<Removal>) -> io::
     );
     Ok(())
 }
+
+mod live;
 
 #[cfg(test)]
 mod tests;

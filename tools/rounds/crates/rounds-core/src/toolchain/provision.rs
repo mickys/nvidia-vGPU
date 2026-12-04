@@ -1,4 +1,5 @@
 use super::*;
+use crate::result::Caller;
 use crate::state::{Event, Op, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -12,17 +13,28 @@ pub struct Import<'a> {
     pub system_list: &'a Path,
     pub state: &'a State,
     pub shader_compiler_note: Option<&'a str>,
+    pub caller: &'a Caller,
 }
 
 pub fn import(request: Import<'_>) -> io::Result<String> {
-    import_with(request.state, |scratch| {
-        let root = scratch.join("toolchain-import");
-        let digest = prepare(request, scratch, &root)?;
-        Ok((root, digest))
-    })
+    import_with(
+        request.state,
+        request.caller,
+        |scratch| {
+            let root = scratch.join("toolchain-import");
+            let digest = prepare(request, scratch, &root)?;
+            Ok((root, digest))
+        },
+        |toolchains, digest| Verified::open(toolchains, digest).map(|_| ()),
+    )
 }
 
-fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf, String)>) -> io::Result<String> {
+fn import_with(
+    state: &State,
+    caller: &Caller,
+    prepare: impl FnOnce(&Path) -> io::Result<(PathBuf, String)>,
+    verify_existing: impl FnOnce(&Path, &str) -> io::Result<()>,
+) -> io::Result<String> {
     let scheduler = state.scheduler()?;
     // DESIGN §4.4 step 2: acquire toolchain before releasing scheduler.
     let publication_lock = state
@@ -44,8 +56,20 @@ fn import_with(state: &State, prepare: impl FnOnce(&Path) -> io::Result<(PathBuf
     );
     fs::create_dir(&scratch)?;
     checkpoint("after-mkdir");
-    let result = prepare(&scratch)
-        .and_then(|(root, digest)| publish(state, &scratch, &toolchains, &publication_lock, &root, digest));
+    let result = prepare(&scratch).and_then(|(root, digest)| {
+        let destination = state.path(toolchains.join(&digest))?;
+        let mut published = Event::path("toolchain", &digest, &destination);
+        published.card = caller.card;
+        published.owner = Some(caller.agent.clone());
+        if destination.try_exists()? {
+            verify_existing(&toolchains, &digest)?;
+            published.bytes = Some(crate::job::directory_size(&destination)?);
+            state.ledger()?.record(&mut published, Op::Created)?;
+        } else {
+            publish(state, &scratch, &publication_lock, &root, &mut published)?;
+        }
+        Ok(digest)
+    });
     state.ledger()?.record(&mut scratch_event, Op::Removing)?;
     checkpoint("scratch-removing");
     remove_partial(state, &scratch)?;
@@ -149,22 +173,21 @@ fn record_staged_entries(root: &Path, entries: &mut Entries) -> io::Result<()> {
 fn publish(
     state: &State,
     scratch: &Path,
-    toolchains: &Path,
     lock: &crate::state::StateLock,
     root: &Path,
-    digest: String,
-) -> io::Result<String> {
-    let destination = state.path(toolchains.join(&digest))?;
-    if destination.exists() {
-        Verified::open(toolchains, &digest)?;
-        return Ok(digest);
-    }
+    published: &mut Event,
+) -> io::Result<()> {
+    let destination = published
+        .path
+        .clone()
+        .ok_or_else(|| invalid("missing publication path"))?;
+    let digest = &published.id;
     let id = scratch
         .file_name()
         .and_then(OsStr::to_str)
         .and_then(|name| name.strip_prefix('.'))
         .ok_or_else(|| invalid("missing import ID"))?;
-    let partial = state.path(toolchains.join(format!("{digest}.partial.{id}")))?;
+    let partial = state.path(format!("toolchain/{digest}.partial.{id}"))?;
     let mut staged = Event::path("toolchain-partial", &format!("{digest}.{id}"), &partial);
     state.ledger()?.record(&mut staged, Op::Intent)?;
     checkpoint("before-stage-rename");
@@ -173,18 +196,17 @@ fn publish(
     // A cross-directory rename on Linux requires write permission on the
     // moved directory to update its parent entry. Seal it in the final parent.
     set_mode(&partial, mode(&fs::metadata(&partial)?) & !0o222)?;
-    let mut published = Event::path("toolchain", &digest, &destination);
-    state.ledger()?.record(&mut published, Op::Intent)?;
+    state.ledger()?.record(published, Op::Intent)?;
     checkpoint("before-publish-rename");
     state.publish(&partial, &destination, lock)?;
     checkpoint("after-publish-rename");
     published.bytes = Some(crate::job::directory_size(&destination)?);
-    state.ledger()?.record(&mut published, Op::Created)?;
+    state.ledger()?.record(published, Op::Created)?;
     checkpoint("after-created");
     staged.bytes = published.bytes;
     state.ledger()?.record(&mut staged, Op::Removed)?;
     checkpoint("after-staged-removed");
-    Ok(digest)
+    Ok(())
 }
 
 pub(crate) fn remove_partial(state: &State, path: &Path) -> io::Result<()> {
@@ -620,22 +642,127 @@ mod tests {
     use super::super::tests::Temporary;
     use super::*;
 
+    fn caller(card: Option<u32>) -> Caller {
+        Caller {
+            role: crate::result::Role::Coordinator,
+            agent: "import-fixture".into(),
+            card,
+        }
+    }
+
+    #[test]
+    fn gc_keeps_new_and_reused_imports_until_all_caller_cards_are_done() {
+        use crate::board::{Board, BoardError, CardRead};
+
+        struct ClosedCards<'a>(&'a [u32]);
+        impl Board for ClosedCards<'_> {
+            fn card_column(&self, card: u32) -> Result<CardRead, BoardError> {
+                Ok(CardRead {
+                    card,
+                    column: if self.0.contains(&card) { "done" } else { "in_progress" }.into(),
+                    read_utc: crate::state::utc_now(),
+                })
+            }
+        }
+
+        let temp = Temporary::new();
+        fs::create_dir_all(temp.0.join("src/.git")).unwrap();
+        fs::create_dir(temp.0.join("tmp")).unwrap();
+        let state = State::open(&temp.0).unwrap();
+        let config = temp.0.join("src/rounds.toml");
+        fs::write(
+            &config,
+            format!(
+                "[toolchain]\ndriver = \"{}\"\nrust = \"rust-1.100.0\"\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+
+        // Substitute a small manifest for system provisioning; keep the real
+        // import transaction, digest verification, ledger and GC provider.
+        let import = |card| {
+            import_with(
+                &state,
+                &caller(Some(card)),
+                |scratch| {
+                    let root = scratch.join("toolchain-import");
+                    fs::create_dir(&root)?;
+                    let payload = b"fixture compiler";
+                    write_read_only(&root.join("compiler"), payload)?;
+                    set_mode(&root.join("compiler"), 0o444)?;
+                    let entries = Entries::from([(
+                        ("file", PathBuf::from("compiler")),
+                        format!("{}  444", sha256(payload.as_slice())?),
+                    )]);
+                    let manifest = manifest_text(&entries)?;
+                    let digest = sha256(manifest.as_bytes())?;
+                    write_read_only(&root.join(MANIFEST), manifest.as_bytes())?;
+                    write_read_only(&root.join(DIGEST), digest.as_bytes())?;
+                    Ok((root, digest))
+                },
+                |toolchains, digest| Verified::open_inventory(toolchains, digest).map(|_| ()),
+            )
+            .unwrap()
+        };
+        let collect = |closed, apply| {
+            crate::gc::collect_live(&state, &ClosedCards(closed), &config, apply)
+                .unwrap()
+                .removals
+        };
+        let digest = import(475);
+        let path = state.path(format!("toolchain/{digest}")).unwrap();
+        assert!(
+            collect(&[], true).is_empty() && path.exists(),
+            "new import lost its open caller card"
+        );
+
+        assert_eq!(import(476), digest);
+        assert!(
+            collect(&[476], false).is_empty(),
+            "reuse discarded the original open caller card"
+        );
+        assert!(
+            collect(&[475], true).is_empty() && path.exists(),
+            "reused import lost its open caller card"
+        );
+
+        assert_eq!(collect(&[475, 476], true).len(), 1);
+        assert!(!path.exists());
+        let ledger = state.ledger().unwrap();
+        let operations: Vec<_> = ledger
+            .events()
+            .iter()
+            .filter(|event| event.id == digest)
+            .map(|event| event.op)
+            .collect();
+        assert_eq!(
+            operations,
+            [Op::Intent, Op::Created, Op::Created, Op::Removing, Op::Removed]
+        );
+    }
+
     #[test]
     fn import_checkpoint_worker() {
         let Some(workspace) = std::env::var_os("ROUNDS_TEST_IMPORT_WORKSPACE") else {
             return;
         };
         let state = State::open(Path::new(&workspace)).unwrap();
-        import_with(&state, |scratch| {
-            let input = Path::new(&workspace).join("input");
-            let root = scratch.join("toolchain-import");
-            fs::create_dir(&root)?;
-            copy_file(&input, &root.join("payload"), false)?;
-            checkpoint("during-copy");
-            write_read_only(&root.join(MANIFEST), b"manifest fixture")?;
-            seal(&root, false)?;
-            Ok((root, sha256(b"manifest fixture".as_slice())?))
-        })
+        import_with(
+            &state,
+            &caller(None),
+            |scratch| {
+                let input = Path::new(&workspace).join("input");
+                let root = scratch.join("toolchain-import");
+                fs::create_dir(&root)?;
+                copy_file(&input, &root.join("payload"), false)?;
+                checkpoint("during-copy");
+                write_read_only(&root.join(MANIFEST), b"manifest fixture")?;
+                seal(&root, false)?;
+                Ok((root, sha256(b"manifest fixture".as_slice())?))
+            },
+            |_, _| unreachable!(),
+        )
         .unwrap();
     }
 
@@ -671,6 +798,7 @@ mod tests {
             system_list: &workspace.join("unused-system-list"),
             state,
             shader_compiler_note: None,
+            caller: &caller(None),
         });
         if !matches!(refused, Err(ref error) if error.kind() == io::ErrorKind::InvalidData
             && error.to_string() == "refused: toolchain lock held (another import or gc)")
@@ -929,8 +1057,14 @@ mod requirements {
         }
         let system_list = root.join("system-list");
         fs::write(&system_list, "").unwrap();
+        let caller = Caller {
+            role: crate::result::Role::Coordinator,
+            agent: "import-fixture".into(),
+            card: None,
+        };
         let request = |shader_compiler_note| Import {
             state: &state,
+            caller: &caller,
             staging: &staging,
             system_list: &system_list,
             shader_compiler_note,
