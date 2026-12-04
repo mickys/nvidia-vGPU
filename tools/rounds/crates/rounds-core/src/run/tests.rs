@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
 const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
+const EVENT_LOG_PAYLOAD: &[u8] = b"recorded event data";
+const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -22,6 +24,7 @@ enum Case {
     NoPost,
     Fail,
     Boot,
+    InstallFailed,
     Binding,
     BindingTimeout,
     Cancel,
@@ -59,6 +62,12 @@ impl Write for Replay<'_> {
                     }
                     _ => {}
                 }
+            }
+            if request["op"] == "install" {
+                assert_eq!(
+                    request["args"],
+                    json!({"package_guest_dir":GUEST_PACKAGE,"driver_ver":"1.0.0.0"})
+                );
             }
             if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
@@ -148,7 +157,7 @@ impl<'a> Backend for &'a Fake<'a> {
                          {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]
             }))?,
             directory,
-            guest_directory: r"W:\package".into(),
+            guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, PROBE.into())].into(),
         })
     }
@@ -217,8 +226,17 @@ impl<'a> Backend for &'a Fake<'a> {
             reply(
                 &mut wire,
                 1,
-                json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"}),
+                if self.case == Case::InstallFailed {
+                    json!({"installer_exit":1})
+                } else {
+                    json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"})
+                },
             );
+            if self.case == Case::InstallFailed {
+                refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+                let capture = send_stream(&mut wire, 3, 0, EVENT_LOG_PAYLOAD)?;
+                reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
+            }
         } else {
             reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
             let sys_digest = if self.case == Case::Binding {
@@ -260,7 +278,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-            let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+            let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
             reply(
                 &mut wire,
                 id + 1,
@@ -367,6 +385,14 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert_eq!(written.status, status);
     assert!(written.verify_evidence(&path).is_empty());
     assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    if case == Case::InstallFailed {
+        let event_log = "evidence/guest/eventlog/System.evtx";
+        assert!(
+            written.evidence.iter().any(|entry| entry.path == event_log),
+            "completed result missing {event_log}"
+        );
+        assert_eq!(fs::read(path.join(event_log)).unwrap(), EVENT_LOG_PAYLOAD);
+    }
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
@@ -428,6 +454,28 @@ fn boot_failure() {
         TestStatus::NotRun,
         &["host-command-failed"],
         &["artifact", "prepare", "Start", "Stop", "PullEvidence"],
+    );
+}
+
+#[test]
+fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
+    check(
+        Case::InstallFailed,
+        Status::Infra,
+        TestStatus::NotRun,
+        &[],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "ringlog",
+            "eventlog",
+            "Stop",
+            "PullEvidence",
+        ],
     );
 }
 
