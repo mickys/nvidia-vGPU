@@ -449,12 +449,29 @@ pub fn gc_builds(
     journal: &mut Journal,
     apply: bool,
 ) -> io::Result<Vec<String>> {
-    let builds: Vec<_> = journal
-        .state
+    let builds = pending_builds(&journal.state);
+    collect_builds(commands, root, builds, apply.then_some(journal))
+}
+
+pub fn plan_gc_builds(commands: &mut impl Commands, root: &Path) -> io::Result<Vec<String>> {
+    let state = ledger(&fs::read_to_string(root.join("ledger.jsonl"))?)?;
+    collect_builds(commands, root, pending_builds(&state), None)
+}
+
+fn pending_builds(state: &Ledger) -> Vec<(String, Value)> {
+    state
         .iter()
         .filter(|(_, row)| super::pending_build(row))
         .map(|(id, row)| (id.clone(), row.clone()))
-        .collect();
+        .collect()
+}
+
+fn collect_builds(
+    commands: &mut impl Commands,
+    root: &Path,
+    builds: Vec<(String, Value)>,
+    mut journal: Option<&mut Journal>,
+) -> io::Result<Vec<String>> {
     if builds.is_empty() {
         return Ok(Vec::new());
     }
@@ -472,7 +489,7 @@ pub fn gc_builds(
         "media",
     ];
     let mut actions = Vec::new();
-    if apply {
+    if journal.is_some() {
         stop_tpm(commands, domain)?;
     }
     for (id, row) in builds {
@@ -500,7 +517,7 @@ pub fn gc_builds(
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
-        if apply {
+        if let Some(journal) = journal.as_deref_mut() {
             for path in existing {
                 remove(path)?;
             }

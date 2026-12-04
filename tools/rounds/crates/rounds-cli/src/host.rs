@@ -60,15 +60,8 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
     } else if let Some(reason) = data["refused_reason"].as_str() {
         eprintln!("refused: {reason}");
     } else if let Some(actions) = data["actions"].as_array() {
-        for line in actions
-            .iter()
-            .chain(data["orphans"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-        {
+        for line in gc_text(data, actions) {
             println!("{line}");
-        }
-        if data["dry_run"] == true {
-            println!("dry run; pass --apply to act");
         }
     } else if let Some(findings) = data["findings"].as_array() {
         for finding in findings.iter().filter_map(Value::as_str) {
@@ -83,6 +76,35 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         println!("{data}");
     }
     exit
+}
+
+fn gc_text(data: &Value, actions: &[Value]) -> Vec<String> {
+    let mut lines: Vec<_> = actions.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    for removal in data["removals"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(reason)) = (removal["id"].as_str(), removal["reason"].as_str()) {
+            lines.push(format!("remove {id}: {reason}"));
+        }
+    }
+    for id in data["removed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        lines.push(format!("removed {id}"));
+    }
+    lines.extend(
+        data["orphans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned),
+    );
+    if data["dry_run"] == true {
+        lines.push("dry run; pass --apply to act".into());
+    }
+    lines
 }
 
 fn run_relay(root: &Path, slot: &str) -> io::Result<()> {
@@ -176,35 +198,31 @@ fn dispatch(
                 return Ok(refusal);
             }
             let timeout = Duration::from_secs(600);
-            let slot_path = root.join("slots/c01/slot.json");
             let _slot = if apply {
-                Some(lifecycle::lock(&slot_path, timeout, cancelled)?)
+                Some(lifecycle::lock(&root.join("slots/c01/slot.json"), timeout, cancelled)?)
             } else {
                 None
             };
-            let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
-            let mut journal = lifecycle::Journal::open(root)?;
             let mut commands = Cancellable {
                 commands,
                 cancelled,
                 start_lock: None,
             };
-            let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, apply)?;
-            // PT-33-6: the dry run also lists the runner inputs `gc --apply` would retire.
-            let removals: Vec<_> = if apply {
-                Vec::new()
+            let (actions, removed, removals) = if apply {
+                let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
+                let mut journal = lifecycle::Journal::open(root)?;
+                let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, true)?;
+                drop(ledger_lock);
+                lifecycle::check_cancel(cancelled)?;
+                (actions, host::gc_runner_inputs(root)?, Vec::new())
             } else {
-                host::plan_runner_inputs(root)?
+                // Both plans are advisory. Apply recomputes eligibility under its locks.
+                let actions = lifecycle::plan_gc_builds(&mut commands, root)?;
+                let removals: Vec<_> = host::plan_runner_inputs(root)?
                     .into_iter()
                     .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
-                    .collect()
-            };
-            drop(ledger_lock);
-            let removed = if apply {
-                lifecycle::check_cancel(cancelled)?;
-                host::gc_runner_inputs(root)?
-            } else {
-                Vec::new()
+                    .collect();
+                (actions, Vec::new(), removals)
             };
             let orphans: Vec<_> = lifecycle::audit(root, &mut commands)?
                 .into_iter()
@@ -214,7 +232,7 @@ fn dispatch(
             Ok((
                 0,
                 json!({"actions":actions,"removed":removed,"removals":removals,"orphans":orphans,
-                "dry_run":!apply && !actions.is_empty()}),
+                "dry_run":!apply && (!actions.is_empty() || !removals.is_empty())}),
             ))
         }
         ["custody", "check"] => host::custody_check(root, commands)
@@ -464,9 +482,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_gc_dry_run_dispatches_without_writes() {
-        let root = std::env::temp_dir().join(format!("pt33-host-gc-cli-{}", std::process::id()));
+    fn gc_fixture(name: &str) -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("pt33-host-gc-{name}-{}", std::process::id()));
         let runner = root.join("inputs/runner/tool-1/rounds-runner.exe");
         fs::create_dir_all(runner.parent().unwrap()).unwrap();
         fs::write(&runner, b"runner").unwrap();
@@ -477,31 +494,97 @@ mod tests {
             json!({"seq": 2, "id": "input/runner/tool-1", "kind": "input", "op": "created", "paths": [runner]}),
         );
         fs::write(&ledger, &body).unwrap();
-        // batch/5: PT-18-9's dry run reads the ledger under the existing ledger.lock and
-        // audits libvirt and the host root, which needs its config.json.
-        let lock = root.join("ledger.lock");
-        fs::write(&lock, b"").unwrap();
+        fs::write(root.join("ledger.lock"), b"").unwrap();
         fs::write(root.join("config.json"), br#"{"budget_gib": 100}"#).unwrap();
-        struct NoDomains;
-        impl host::Commands for NoDomains {
-            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
-                assert_eq!(argv, ["virsh", "list", "--all", "--name"], "unexpected command");
-                Ok(Exchange {
-                    argv: argv.iter().map(|arg| (*arg).into()).collect(),
-                    exit: Some(0),
-                    stdout: Some(String::new()),
-                    ..Exchange::default()
-                })
-            }
+        (root, body)
+    }
+
+    struct NoDomains;
+    impl host::Commands for NoDomains {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            assert_eq!(argv, ["virsh", "list", "--all", "--name"], "unexpected command");
+            Ok(Exchange {
+                argv: argv.iter().map(|arg| (*arg).into()).collect(),
+                exit: Some(0),
+                stdout: Some(String::new()),
+                ..Exchange::default()
+            })
         }
-        let (exit, plan) = dispatch(&root, &["gc"], &mut NoDomains, &|| false).unwrap();
+    }
+
+    #[test]
+    fn host_gc_text_lists_runner_only_json_plan() {
+        let (root, _) = gc_fixture("text");
+        let (exit, reply) = response(dispatch(&root, &["gc"], &mut NoDomains, &|| false));
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(exit, 0);
+        let wire: Value = serde_json::from_str(&reply.to_string()).unwrap();
+        let data = &wire["data"];
+        assert_eq!(
+            data["removals"],
+            json!([{
+                "id": "input/runner/tool-1",
+                "reason": "no pending build names runner input",
+            }])
+        );
+        let actions = data["actions"].as_array().unwrap();
+        assert!(actions.is_empty());
+        assert_eq!(data["dry_run"], true);
+        let removal = &data["removals"][0];
+        let id = removal["id"].as_str().unwrap();
+        let reason = removal["reason"].as_str().unwrap();
+        assert_eq!(
+            gc_text(data, actions),
+            [format!("remove {id}: {reason}"), "dry run; pass --apply to act".into()]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a private mount namespace"]
+    fn host_gc_dry_run_on_read_only_bind() {
+        use std::process::Command;
+
+        let outer = std::env::var_os("ROUNDS_TEST_OUTER_MNT_NS").expect("record the outer mount namespace");
+        assert_ne!(fs::read_link("/proc/self/ns/mnt").unwrap(), PathBuf::from(outer));
+        let (root, body) = gc_fixture("read-only");
+        assert!(
+            Command::new("/usr/bin/mount")
+                .arg("--bind")
+                .arg(&root)
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let remount = Command::new("/usr/bin/mount")
+            .args(["-o", "remount,bind,ro"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        let result = remount.success().then(|| {
+            // A read-only filesystem may still support an exclusive flock.
+            let reader = fs::File::open(root.join("ledger.lock")).unwrap();
+            reader.try_lock_shared().unwrap();
+            let start = std::time::Instant::now();
+            dispatch(&root, &["gc"], &mut NoDomains, &|| {
+                start.elapsed() > Duration::from_secs(1)
+            })
+        });
+        assert!(Command::new("/usr/bin/umount").arg(&root).status().unwrap().success());
+        let ledger = fs::read_to_string(root.join("ledger.jsonl")).unwrap();
+        let lock = fs::read(root.join("ledger.lock")).unwrap();
+        let runner = fs::read(root.join("inputs/runner/tool-1/rounds-runner.exe")).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        let (exit, plan) = result
+            .expect("read-only remount failed")
+            .expect("dry run must work on a read-only host root");
         assert_eq!(exit, 0);
         assert_eq!(plan["removals"][0]["id"], "input/runner/tool-1");
-        assert!(plan["removals"][0]["reason"].is_string());
-        assert_eq!(fs::read_to_string(&ledger).unwrap(), body);
-        assert_eq!(fs::read(&lock).unwrap(), b"");
-        assert!(runner.exists());
-        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(ledger, body);
+        assert_eq!(lock, b"");
+        assert_eq!(runner, b"runner");
     }
 
     #[test]
