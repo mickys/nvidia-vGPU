@@ -1,11 +1,11 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.4 revision 9, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
+Status: contract v7.4 revision 10, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
 PT-33-2, the review PT-01-22 gap and the deferred N2 and N5, the PT-12-3 review items a–f, PT-10-2, PT-11-1, PT-18-6, PT-09-2,
 PT-07-8, PT-35-1 and PT-23-6; revision 2 after review PT-01-23 and PT-12-4; revision 3 after review PT-01-24 (A1–A3,
 S1–S7, nits 1–8), the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11; revision 4 after review
 PT-01-25 (B1–B4, S1–S5, nits 1–7), PT-38-10 F1/F5, PT-34-2 (lock `post-<job-id>`, ancestry) and PT-12-5 (F12, F14); revision 5 after review PT-01-26 (B1, B2,
-S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; revision 8 after review PT-01-29 (S1, nits 1–5); revision 9 after review PT-01-30 (nits 1–4) and PT-34-4 review F4; v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; revision 8 after review PT-01-29 (S1, nits 1–5); revision 9 after review PT-01-30 (nits 1–4) and PT-34-4 review F4; revision 10 after review PT-01-31 (S1, S2, nits 1–4) and the PT-01-32 ruling (job-end lock order, gc keep rules, queue `artifact_keys`, PT-33-4 nits), revised after review PT-01-33 (B1, B2, S1, nits 1–6) and again after review PT-01-34 (F1, F2, nits 1–4); v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
 after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
@@ -523,7 +523,8 @@ Steps 1–5 run while the process holds the `scheduler` lock (admission, 8.6) (v
 ```
 job.lock          flock held by the owning process for the job's lifetime
 job.json          the pending result envelope, the state machine (8.3), `resources` (8.3 f) and `artifact_keys`
-                  ([key], written at creation step 4 and never changed; v7.4 r2, 16.3), rewritten atomically
+                  ([key], written at creation step 4 and never changed; absent when creation has not resolved the
+                  keys, 16.3; v7.4 r2, r10), rewritten atomically
 steps.jsonl       one line per step start and end, appended and fsynced. A start line for a step that runs a local
                   process carries {pgid, pid, starttime}: starttime is field 22 of /proc/<pid>/stat, read right
                   after spawn (8.3 b). The end line of the `wineserver -k` step also carries `exit_code` (int, or
@@ -595,7 +596,39 @@ directory any more. Then it:
 4. writes `tmp/runs/<job-id>/result.json` (7.2) by **reading `logs/job.json` back from disk**, never from memory;
    if that file is missing or not in state `done:*`, the process exits `internal` (70), leaves `tmp/jobs/<job-id>/`
    in place and reports it in `status` (recovery then finds it, 8.3 b) (v6, review PT-15-2 conformance item 2);
-5. removes `tmp/jobs/<job-id>/`.
+5. waits for `scheduler` (no limit, as in step 1), holding only its own `slot-<slot>` locks, `job.lock` and, in a
+   `serve` worker, `serve`. Under that one hold, in this order, it writes each leased slot's record (16.11 D9,
+   D12), closes its `slot-<slot>` locks, removes `tmp/jobs/<job-id>/` (with the removal checks of 16.3 "Removals
+   and mounts"), and then releases `scheduler` (v7.4 r10, review PT-01-33 B2: records, then locks, then removal).
+   A slotless job does the removal only. The job takes this hold once. No end-5 action takes `scheduler` a second
+   time: a second `flock` from the same process on a new open file description would wait for itself (v7.4 r10,
+   PT-01-32 Q2). A job that recovery (8.3 b) or `rounds recover --retry` (4.16) ends runs step 5 inside that
+   command's own `scheduler` hold, which the command keeps for its whole pass, and takes no hold of its own (review
+   PT-01-33 nit 4).
+
+**Finish error with leased slots (v7.4 r10, review PT-01-33 B1; PT-29-4; relaxed in r10 PT-01-35, review PT-01-34
+F1).** A live job process whose finish fails after its slots were leased and before step 5 has written their records
+(for example a result that cannot be encoded or published at step 1 or 4, or a failed Wine stop at step 3) still
+writes those records under `scheduler`, in one hold. It never waits for `scheduler` while it holds it (a second
+`flock` from the same process would wait for itself, 8.2): a failure inside step 1 or step 5 either writes the
+records and closes the locks inside the hold it already has, or releases that hold first and then takes exactly one
+new hold for that write. A failure outside any hold (step 2, 3 or 4) waits for `scheduler` (no limit, as in step 1)
+and takes one hold. Either form is safe: until the write, the slot reads `leased`, its `lease_job` names a live job
+(`job.lock` held) and `slot-<slot>` is still locked, so the scheduler does not lease it and recovery's D8 sweep does
+not touch it. Inside that hold, in this order, it writes each leased slot's record with `lease_job` cleared, closes
+its `slot-<slot>` locks, and then releases `scheduler`. The record is `quarantined` (the 16.11 D9 object) when the
+job's status is `quarantined`, and `needs-reset` otherwise (an error document, D9). `tmp/jobs/<job-id>/` stays for
+recovery (8.3 b), and the process exits `internal` (70) as the failing step says. A failure inside step 5 after the
+records were written (for example a removal refused by 16.3 "Removals and mounts") keeps the records as written and
+closes the locks in the same hold. If a slot-record write itself fails (an I/O error on `state/slots/<slot>.json`),
+the job writes the other slots' records, closes all its `slot-<slot>` locks, releases `scheduler` and exits
+`internal` (70); that record stays `leased`, which the scheduler never leases, and once the process has exited its
+`lease_job` is no longer live and recovery's D8 sweep releases it to `needs-reset` (review PT-01-34 nit 3). So a
+slot record is left `leased` after its job only by a job process that dies (is killed) before step 5 or by a failed
+slot-record write; recovery's `slot-lease` hook then releases it (16.11 D8). Test hooks on this path (test-only
+names, the ones PT-15-11 uses): `queue-error-before-slot-write`, after the path holds `scheduler` (the hold it kept
+or its new one) and before its first slot-record write; `queue-error-slot-unlocked`, after the lock close with
+`scheduler` still held (16.9 r10 PT-15 row).
 
 Each move and removal is ledgered. Recovery (8.3 b) classifies a dead job by which of these steps completed, so a
 kill at any point never rewrites a valid `result.json`. Recovered jobs end through the same steps 1–5.
@@ -1954,7 +1987,9 @@ rounds result verify <job>                -> schema check plus every evidence di
 - `post` writes one generated comment through `t3-kb` on the card (7.3) and attaches `result.json`. It is refused (2)
   for a run result without a binding block, unless its status is `infra` or `quarantined` with every test `not-run`
   (6.1 "Run status" check 2, 6.3, 16.6; v7.4 r9, review PT-01-30 nit 1).
-- v7.4 r9 (PT-34-4 review F4): `--candidate` names a commit (16.6 "Ancestry"), never a work-clone path.
+- v7.4 r9 (PT-34-4 review F4): `--candidate` names a commit (16.6 "Ancestry"), never a work-clone path. v7.4 r10
+  (review PT-01-31 S2): `diff` compares the two stored binding blocks first and then annotates both sides against the
+  same candidate (16.6).
 - v7.4 r3 (PT-34-1 review D1–D9): reader strictness, the board argv and target, exit codes for unknown, pending,
   kept and removed jobs, rehearsal roots and the ancestry candidate are in 16.10.
 - `show` of an unfinished job prints the pending document and exits 7.
@@ -2067,7 +2102,11 @@ clones. Each is kept while at least one *live reference* holds it. A live refere
 3. for an artifact: a kept run that used it; or a live snapshot;
 4. for a snapshot: its artifact being kept *and* its base being live in the Edi ledger;
 5. for a reference capture: a kept run that used it;
-6. for a WIP ref: a kept run or a gate pointer naming its tree;
+6. for a WIP ref: a kept run or a gate pointer naming its tree. A kept run names its result's `inputs.tree` and its
+   non-null `inputs.base_tree`, as a live or queued job does (16.3), so a kept `--compare` or `default-unchanged`
+   result can be re-run (v7.4 r10, PT-01-32 Q1). Kept runs are read by the plan only. The `gc --apply` re-read
+   under `scheduler` and `mirror` reads live and queued jobs and gate pointers (16.3), not `tmp/runs/` (review
+   PT-01-33 S1);
 7. for a work clone: its card not being Done, or the clone holding unsubmitted changes;
 8. for a driver toolchain: a kept artifact built with it (a rebuild and `--verify-repro` of that key need it),
    being named in 5.1, or having been imported by a `toolchain import` job whose `caller.card` is not Done (its
@@ -3013,8 +3052,9 @@ its key, for example a `fail` from a side A or plain-build compile error, or a `
 `windrivers2/profiles.toml` (6.6) or its build inputs are missing, are not regular files, or could not be parsed or
 validated once the job existed (nothing built; v7.4 r8, review PT-01-29 nit 3: PT-09-5's "candidate validation").
 v7.4 r9 (review PT-01-30 nit 4, PT-09-5 review N2): an I/O error while reading such a file that exists as a regular
-file in the extracted tree is an environment failure, not candidate validation: the job ends `infra` (4), with no
-new infra event kind. `repro`, `compare` and
+file in the extracted tree is an environment failure, not candidate validation: the job ends `infra` (4) and adds
+no infra event, as a side B compile error (4.3); its `summary` is the generated line naming the file and the error,
+with no fixed prefix (v7.4 r10, review PT-01-31 nit 1). `repro`, `compare` and
 `compare_unmatched` are then null unless 4.3 already recorded them. In a `--compare` job (v7.4 r8, nit 3; PT-10)
 the compare build is never an artifact (4.3), so `artifact` is the base side's artifact of the first `compare[]`
 entry, published or reused in the job; it is null when `compare` is `[]` or that base side published and reused
@@ -3228,8 +3268,14 @@ v7.4 r1 (PT-11-1, 16.6): the one exception is a run that ends `infra` or `quaran
 example recovered before binding); null values within `binaries[]`, the bound-file set, `binding.json` and
 `--candidate` are in 16.6.
 
-`tree_is_ancestor_of_candidate` is computed when the result is shown or diffed against a later candidate. It is false
-when the result's tree is no longer an ancestor of, or equal to, that candidate.
+`tree_is_ancestor_of_candidate` is computed when the result is shown or diffed against a candidate commit. Despite its
+name it compares commits, not trees (v7.4 r9, r10; review PT-01-31 S1): it is true when the result's `inputs.commit`
+is the candidate or an ancestor of it (`git merge-base --is-ancestor`), and false otherwise, even when a different
+commit with the same tree is in the candidate's history. A submitted ref's commit is never an ancestor of `main`,
+because `rounds merge` rebases it (4.8 step 1) and commits the result anew with parent `main` and a generated message
+(4.8 step 3), even when the rebase changes nothing; so `false` against `main` does not mean that its change is absent
+(review PT-01-33 nit 1).
+16.6 "Ancestry" has the forms, the null cases and the warning.
 
 ### 6.4 Gate suites, `tools/rounds/gate.toml` (PT-12)
 
@@ -3912,6 +3958,8 @@ The comment attaches `result.json`, which is the permanent record (4.14). It is 
 **Formatting (v7.3 revision 3, PT-34-1).** `<STATUS>` is the result status in upper case. `<short>` is the first 8
 characters of a digest, tree ID or key. A null exit is written `null`. The second line and the per-test lines are
 written only for `run` results; other kinds have the first line, the `infra` line and the `evidence` line only.
+For a `run` result whose `binding` is null (6.1 check 2) the second line is omitted, and the per-test lines are
+written (v7.4 r10, PT-34-5 review N4).
 The `, reference …` part is omitted when the reference kind is `none`. The `infra` line lists the distinct event
 kinds in code-point order, comma-separated; with no events it is `infra: 0 events`. Judged-line text is not in
 the comment; it is in the attachment and in `result diff`. Every line ends with `\n`, including the last. The
@@ -3968,7 +4016,14 @@ wait cycle; its place in the order says which locks its holder may still wait fo
   for that job: the process that runs the job (a `serve` worker thread or the CLI) opens the file itself, with its own
   open file description, after `scheduler` is released and before the job's next step; `EWOULDBLOCK` there is
   `internal` (70) (v7.4 r3, 16.11 D2). A run job holding it may later wait for `scheduler` for a slot state transition: this is allowed
-  because `slot-<slot>` is never waited for (v7.2).
+  because `slot-<slot>` is never waited for (v7.2). A live job releases `slot-<slot>` only inside a `scheduler`
+  hold, after writing that slot's record and before releasing `scheduler`: its end-step-5 hold, or the one hold of a
+  failed finish (3.3 "Finish error with leased slots"; review PT-01-33 B1). So a slot the scheduler can lease again
+  is never still locked by its previous job, whose lock would make the next lessee's `LOCK_NB` fail with `internal`
+  (70). Only a job process that dies (is killed) before end step 5, or whose slot-record write fails (3.3; the
+  record then stays `leased`, which is never leased again, so closing the lock is harmless), leaves the record
+  `leased`, and recovery's `slot-lease` hook releases it once the job is no longer live (16.11 D8) (v7.4 r10,
+  PT-01-32 Q2; review PT-01-34 nit 3).
 - `artifact-<key>` and `versions` (v7.2 revision 2, F1; PT-06-2 review finding 4). A build job takes
   `artifact-<key>` after admission has released `scheduler`, and does whatever it needs under `mirror` (for example
   reading the tree into `<scratch>/src`) before it takes `artifact-<key>`. A holder of `artifact-<key>` may take
@@ -4068,13 +4123,18 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
       is guessed.
   - A `removing` without `removed`: remove the path again (exact path), then append `removed` under the 3.3 "One
     `removed` per entry" check, so a recovery racing a live end step 5 never doubles it (v7.1, review PT-01-7 N3).
+    Since v7.4 r10 a live end step 5 removes `tmp/jobs/<job>/` under `scheduler`, which recovery holds for its whole
+    pass, so that race cannot happen for a job entry. The check stays as a guard and keeps its existing tests;
+    builders add no test for a live end step 5 overlapping recovery (review PT-01-33 nit 3).
 - **(b) Dead jobs.** A `tmp/jobs/<job>` whose `job.lock` is free (no live owner). A job whose ledger entry ends in
   `failed` with `keep = true` (a failed Wine stop, below) is not a dead job to recover: it is listed in `status` and
   skipped (v7.3 revision 4). Recovery opens an existing
   `job.lock` **without `O_CREAT`** and tries `flock(LOCK_EX | LOCK_NB)`: held means a live owner (skip); `ENOENT`
   is read with the ledger (v7, review PT-01-6 R2). If the ledger has a `created` line for the job, the owner is in
   end step 5 (its removal unlinked `job.lock`) or died there: skip it in this pass; rule (a)'s `removing` rule
-  finishes a dead removal. With no `created` line, the creator died between `mkdir` and `job.lock` (3.3 steps 2–3),
+  finishes a dead removal. Since v7.4 r10 an owner cannot be inside a live end step 5 while recovery runs (that step
+  runs under `scheduler`, 3.3), so only the "died there" case occurs; the rule is unchanged and builders add no test
+  for the live case (review PT-01-33 nit 3). With no `created` line, the creator died between `mkdir` and `job.lock` (3.3 steps 2–3),
   or a recovery died while removing the directory in case 1 or 5. No live process can own it, because 3.3 creation
   runs under the `scheduler` lock, which recovery holds. Classify it by cases 1–6 as for a free lock: case 1 when
   `result.json` exists, otherwise case 5. Recovery never creates `job.lock`. Recovery classifies a dead job by evidence, in this order (v5, review PT-01-4 R1; the end steps are
@@ -6365,7 +6425,11 @@ is `infra` (`runner-lost`).
   boundary (caught when the lower line is appended second).
 - **Artifacts against reuse (N5 (a)).** Every job records, at creation under `scheduler` (3.3), the artifact keys
   its request names in `job.json` field `artifact_keys: [key]` (3.3 creation step 4; a build: its key; `--compare`,
-  `default-unchanged`: also the base key; a run: the artifact of 4.9 step 3 (step 2 before v7.4 r3); a job naming no artifact: `[]`). The writer
+  `default-unchanged`: also the base key; a run: the artifact of 4.9 step 3 (step 2 before v7.4 r3); a job naming no artifact: `[]`). A writer
+  records `[]` only when it knows that the job names no artifact. A job whose creation path has not resolved its keys
+  writes no `artifact_keys` field: unknown (16.10 D1), so it holds every artifact while its job directory exists.
+  Until 4.9 step 3 is wired, this covers every job created from the queue (`Scheduler::create_admitted`; PT-15-11 makes the change, 16.9 r10). The
+  card that wires the step passes the resolved key and removes this exception (v7.4 r10, PT-01-32 Q3). The writer
   is PT-15's `JobRecord` (`job.rs`), filled by PT-09 for build jobs and by PT-22 for run jobs. An open job (4.14 item 2) holds those artifacts. `gc --apply`,
   under `scheduler`, removes an artifact only after reading every `tmp/jobs/*/job.json` `artifact_keys` again and
   only while it holds `artifact-<key>` taken `LOCK_NB` (allowed under `scheduler`: a `LOCK_NB` lock never waits,
@@ -6400,8 +6464,14 @@ is `infra` (`runner-lost`).
     `infra` (4) with the new infra event `tree-removed` (`detail: {tree}`), never a partial build.
     A job whose `inputs.base_tree` is non-null (`--compare`, a gate's `default-unchanged`) checks it in the same step
     and `mirror` hold, after `inputs.tree`; `detail.tree` names the first missing tree (v7.4 r7, PT-15-9 question:
-    a base tree can be a removable WIP ref too, and the check is the same one `cat-file`). The `gc --apply` re-read
-    under `mirror` counts a job's `base_tree` as a tree it names.
+    a base tree can be a removable WIP ref too, and the check is the same one `cat-file`). A missing mirror directory
+    counts as a missing tree. `detail` has no other field (v7.4 r10, PT-01-32: PT-33-4's `mirror_missing` is dropped
+    with its duplicate check). The `gc --apply` re-read under `mirror` counts a job's `base_tree` as a tree it names,
+    and so does the plan for a kept run (4.14 item 6, v7.4 r10). The re-read does not read kept runs (`tmp/runs/`):
+    kept runs are read by the plan only (review PT-01-33 S1). A job created after the plan and ended before the
+    re-read is therefore not counted for a ref that the plan chose to remove, for its `inputs.tree` as for its
+    `base_tree`. A later re-run of that result ends `infra` with `tree-removed`, never with a wrong result. The window
+    is the time between the plan and the re-read, and the result itself stays readable.
   - **Toolchains.** `gc --apply` takes `scheduler`, then `toolchain` `LOCK_NB` (held: no toolchain removed in this
     pass). Holding both, it reads `tmp/jobs/` again (4.14 item 8), and for each toolchain to remove appends
     `removing` and renames `tmp/toolchain/<digest>/` to `tmp/toolchain/.removing-<digest>/` (one `rename`). It then
@@ -6414,6 +6484,22 @@ is `infra` (`runner-lost`).
   - Tests: a job created between the re-read and the deletion (stub `scheduler` waiter) keeps its ref and its
     toolchain; a job created after the deletion ends `infra` with `tree-removed`. Mutants: the r11 order (re-read
     under `mirror` only; caught by the first test); no `tree-check` (caught by the second).
+- **Removals and mounts (v7.4 r10, review PT-33-4 caveat, N4, N5).** Every removal under `tmp/` checks its target
+  twice: before its `removing` line, and again immediately before deleting. This covers `gc` removals, recovery rule
+  (a), job end step 5, `work drop`, the cleanup of a partial, and a toolchain's `.removing-<digest>/`. The check walks
+  the target without following symlinks. It refuses the removal if any entry's `st_dev` differs from `tmp/`'s, if
+  `/proc/self/mountinfo` lists a mount point at or under the target, or if it lists one strictly between `tmp/` and
+  the target. The last case means a `tmp/runs` mounted on its own disk makes every run removal refuse. An unreadable
+  `/proc/self/mountinfo` also refuses. A refusal before the `removing` line journals nothing for that path: `gc` exits
+  4, and job end step 5 is `internal` (70) with `tmp/jobs/<job>/` kept. When recovery (or `recover --retry`) ends a
+  dead job whose end-step-5 check refuses before the `removing` line, that job is left `internal`, listed in
+  `status.attention`, and the pass continues (4.16); the next pass meets the same job again and does not fail on it
+  (review PT-01-33 nit 5). When recovery meets such a mount on a
+  journaled `removing` line, it deletes nothing, and the `scheduler` open fails until the mount is gone. The deletion
+  itself is not re-checked per directory. The design assumes that no process mounts into `tmp/` from the host
+  namespace while a removal runs; the tool's own sandboxes mount only in private namespaces. A mount that appears
+  inside that window is outside the contract. A card that mounts into `tmp/` from the host namespace must first
+  replace the deletion with a walk that compares each directory's mount ID (a `sys_unix.rs` change; owner decision).
 - **Board reader interface.** `rounds-core::board`:
 
 ```rust
@@ -6556,14 +6642,32 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   status `infra` or `quarantined` with no test run. `result post` posts such a result (it carries no verdict).
 - **Ancestry.** `result show <job> [--candidate <commit>]` and `result diff <job-a> <job-b> [--candidate <commit>]`
   compute `tree_is_ancestor_of_candidate` against `--candidate` or, by default, the mirror's `main` at the time of
-  the command; null when the result has no tree. v7.4 r9 (PT-34-4 review F4): ancestry is defined between commits
+  the command. It is computed only when the result's `binding` is non-null; a null-binding result (6.1 check 2)
+  carries no binding block, so nothing is computed and no warning is printed (v7.4 r10, review PT-01-31 nit 3,
+  replacing r9's "null when the result has no tree": `inputs.tree` is required). v7.4 r9 (PT-34-4 review F4): ancestry is defined between commits
   (`git merge-base --is-ancestor <inputs.commit> <candidate>` in the mirror), so `--candidate` is not resolved as
   4.0. It accepts only a 40-hex ID, `main` or a queue ref, read in the mirror; `.`, a work-clone path or any other
   form is a usage error (64), so a display command never writes a tree or pushes a WIP ref. A 40-hex ID that is not
   a commit in the mirror (a tree ID, a missing object) is a failed read: null plus `warning: ancestry unavailable:
   <reason>`, exit unchanged (16.10 D3). A result whose `inputs.commit` is null (a work-clone tree) gives null plus
-  `warning: ancestry unavailable: result has no commit`, exit unchanged. To compare against work in progress, submit
-  it and name its queue ref.
+  `warning: ancestry unavailable: result has no commit`, exit unchanged; this warning, like the others, applies only
+  when `binding` is non-null. To compare against work in progress, submit it and name its queue ref.
+  - **Meaning (v7.4 r10, review PT-01-31 S1).** The value says whether this exact tested commit is in the
+    candidate's history (equal counts as an ancestor), not whether its change is. `rounds merge` rebases a queue
+    commit (4.8 step 1) and commits anew with parent `main` and a generated message (4.8 step 3), even when the
+    rebase changes nothing, so a result whose `inputs.commit` is a queue-ref commit shows `false` against `main`,
+    before and after its merge. Only results of commits on `main`'s own history show `true` there. The link from a
+    merged change to its runs is the queue-ref record (`native_jobs`, `merge_job`, 3.2) and the merge commit message
+    (4.8 step 3), not this field. Against `--candidate <its queue ref>` the value is `true` while that ref exists in
+    the mirror; once it is gone, the candidate is a failed read (null plus the warning, 16.10 D3) (review PT-01-33
+    nit 1). No tree
+    comparison or patch-ID mapping is defined: it would need fields that v7.4 does not have.
+  - **`diff` (v7.4 r10, review PT-01-31 S2).** `result diff` resolves the candidate once. It first compares the two
+    stored binding blocks, ignoring the stored `tree_is_ancestor_of_candidate` of each, and prints `binding: null`
+    when they are equal (4.13), with nothing computed and no warning. Otherwise it computes the value for both
+    sides against that one candidate, each from its own result's `inputs.commit`, and writes it into `binding.a`
+    and `binding.b`. Each side whose value is null prints its own warning line, a's before b's. A side whose binding
+    is null keeps null in the `{a, b}` pair and gets no value and no warning.
 
 ### 16.7 Recorder (PT-18-6, review Q1, Q2 and the 9.8 N4 ruling)
 
@@ -6638,7 +6742,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | PT-15 | Export `stop_job_wine(state, job_id, digest)` and route `Job::stop_wine` through it (16.4 f; as in PT-12-4); `JobRecord.artifact_keys` written at creation step 4 (3.3, 16.3); `S(P)` bounded re-read of empty environments, PF_KTHREAD skip, its test and mutant (8.3 b); `tree-check` first step for jobs naming a tree and infra event `tree-removed`; recovery rule (a) `.removing-<digest>/`. |
 | PT-18 | Recorder exits 125/127, `scan_failed`, full-window `SIGKILL` phase, 9.8 step 4 deadline-scan wording; `host-step` hook reads `boot.json`; host `child start --job --attempt` with `data.start.cleanup`, the `agent_timeout_s` > 900 refusal, `start-<a>/` evidence and screenshot MIME naming; `slot define --slot --job` with the mdev refusal; `evidence` ledger lines on first write (10.1 "Job IDs"); `put` to `inputs/runner/<tool-id>/` and ledger kind `input`; `base list`; `base build --recipe-json --runner-sha256`. r3: host exit 64 for malformed argv incl. `--attempt` outside `1..3`; capacity refusal `data.admission` (exit 2) and `data.admission` on success (10.1); `base build` refuses when any slot domain is not shut off and keeps `ledger.lock` for the whole build (16.1); empty `inputs/…` and `evidence/jobs/` directories removed under `ledger.lock` (3.4, 16.1). |
 | PT-21 | Writes `binding.json`; recovered run without it is `infra`; bound-file set from the INF (16.6); collectors stay unwired; capture validators only where a manifest wires them (16.4 g). |
-| PT-22 | Scheduler records `artifact_keys` at creation for run jobs. r3 (16.11): lease at admission in one `scheduler` decision (run, child, slot define, `base` with all four slots); `queue_seq` and `host.json` `queue_seq_next`; strict head of line with the pinned-slot exception; one CPU sample per pass outside `scheduler`; shared `recent-admissions.json`; custody read in every lease decision; per-item malformed state in `status.attention`; slot states after a job; `queue_position`; `rounds.queue/1` element shapes and text form; cancellation audit line `cancelled` plus `tmp/jobs/<job>/cancel` marker; connection threads separate from dispatch; the A1 test (run job not admitted during a base build). |
+| PT-22 | Scheduler records `artifact_keys` at creation for run jobs (superseded until 4.9 step 3 is wired: a queue-created job writes no `artifact_keys`, 16.3 and the r10 PT-15 row; v7.4 r10, review PT-01-33 nit 6). r3 (16.11): lease at admission in one `scheduler` decision (run, child, slot define, `base` with all four slots); `queue_seq` and `host.json` `queue_seq_next`; strict head of line with the pinned-slot exception; one CPU sample per pass outside `scheduler`; shared `recent-admissions.json`; custody read in every lease decision; per-item malformed state in `status.attention`; slot states after a job; `queue_position`; `rounds.queue/1` element shapes and text form; cancellation audit line `cancelled` plus `tmp/jobs/<job>/cancel` marker; connection threads separate from dispatch; the A1 test (run job not admitted during a base build). |
 | PT-27 | r3: capacity-refusal row (not an attempt, wait in place, `admission-wait` step `child-start`), host 64 → `internal`, `virsh start`/TPM-check failure classified by `cleanup` (16.2). 16.2 classification keyed on `(exit, cleanup, reason)`, 1,080 s step limit, timeout row with session close, status check and hard stop, evidence names, `boot.json`, tests and mutants. |
 | PT-29 | r3: all four slots leased and shut off for `base build`; `balloon-locate` miss rule with `guest-ping`; aiswarm `base` block (nullable `base_id`/`components`, `gate.result` `fail` with `mismatches`, exit-1 mapping); argv quotes not part of elements (16.1). 16.1 recipe parser (`absent`, inherited pins), canonical JSON, parent rule, runner staging and the QGA build sequence (step table, failure statuses), base gate through the c00 runner channel, `base.json` incl. `gate`, `base list`, `slot define`, tests and mutants. |
 | PT-33 | r3: `T3KbBoard` without `board=`, board kind/id check (16.10 D2); `mirror` released before the toolchain phase takes `scheduler` (16.3). 16.3: largest boundary, artifact `LOCK_NB` + `artifact_keys`, `main-moved` line and `main_moved` field, ref phase under `scheduler`+`mirror` with `mirror` held through the prune, toolchain rename, `T3KbBoard`; host `gc --apply` removes unreferenced `input/runner/*` entries (16.1). |
@@ -6670,11 +6774,16 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | **r7** PT-22 | D2 wording only: the waiter defers in D4 dispatch order (priority first); the D2 ordering test frees memory for one build only (16.11 D2). |
 | **r8** PT-34 | `validate_run` per 6.1 "Run status": `pass`/`fail`/`invalid` equal the verdict status; `infra` and `quarantined` accepted with any test statuses and any binding match; null binding only for `infra`/`quarantined` with every test `not-run`; evidence and type checks unchanged. Tests: a cancelled run (`infra`, event `cancelled`, every test `pass`) decodes and `show` exits as for any readable `infra` result (16.10 D5); a recovered run (`infra`, `tool-recovered`, a `pass` test, binding present) decodes; a cancelled run with a binding mismatch (`infra`, a `match: false`) decodes; a `pass` run with a `fail` test is still refused (exit 3). Mutant: the old rule (status equals the worst test status for every status), caught by the cancelled-with-pass test. **Ownership:** PT-29-4 is making this shared validation change now (`tmp/qualification-queue/PT-29/`, in progress); whichever of PT-29-4 and PT-34 lands first owns it, and the other drops its copy. v7.4 r9 (review PT-01-30 nit 2): "it" is check 1 (the status-equals-verdict relaxation) with this row's four tests and mutant; "lands" means merged on main by X01. Check 2 (null binding only for `infra`/`quarantined` with every test `not-run`; the r1 PT-34 row, PT-34-4 review F1) stays with PT-34 (PT-34-5) whichever lands first. |
 | **r8** PT-10 | `--compare` `build.artifact` is the first `compare[]` entry's base-side artifact, null when `compare` is `[]` or that side published and reused nothing (6.1); no change if PT-10-2's writer already does this. |
-| **r8** PT-09 | None: "candidate validation" is now defined in 6.1 (profiles or build inputs unreadable after the job exists, `fail`, `artifact: null`). |
+| **r8** PT-09 | None: "candidate validation" is now defined in 6.1 (profiles or build inputs unreadable after the job exists, `fail`, `artifact: null`). Superseded in part by the r9 PT-09 row: an I/O error reading an existing regular file is `infra` (4), not `fail` (v7.4 r10, review PT-01-31 nit 2). |
 | **r8** PT-33 | The ref keep rule of 4.14 also counts a queued job's `inputs.base_tree` (as 16.3 r7 for live jobs); no change if the re-read already reads both fields of queue files. |
 | **r8** PT-22 | `queue list` `step` skips note lines when it reads the journal (3.3); no change while it does not read the journal. |
 | **r9** PT-34 | `result post`'s binding refusal (4.13) lets through a run result that check 2 accepts (`infra`/`quarantined`, every test `not-run`, binding null); no change once PT-34-5 reads it so. `--candidate` on `show` and `diff` per 16.6 "Ancestry" (PT-34-4's subset): 40-hex, `main` or a queue ref; `.`, a path or another form → 64; a non-commit 40-hex ID → null plus the warning; a result with null `inputs.commit` → null plus `warning: ancestry unavailable: result has no commit` (today a silent null). Tests: `show --candidate .` exits 64 and leaves `refs/wip/` unchanged; a tree ID as candidate gives null, the warning and exit 0; a result with null `inputs.commit` gives null, the warning and exit 0. Mutant: no warning for a null `inputs.commit` (caught by the last test). |
-| **r9** PT-09 | Candidate validation (6.1) counts a missing file, a non-regular file and a parse or validation error as `fail`; an I/O error reading an existing regular file is `infra` (4), no new infra event kind (PT-09-5 review N2). Test: an injected read error on `windrivers2/profiles.toml` after the job exists ends `infra` (4); a malformed `profiles.toml` still ends `fail` with `artifact: null`. Mutant: every read error classified `fail` (caught by the first test). In PT-09-5 if X01 returns it, else the next PT-09 patch. |
+| **r9** PT-09 | Candidate validation (6.1) counts a missing file, a non-regular file and a parse or validation error as `fail`; an I/O error reading an existing regular file is `infra` (4), no new infra event kind (PT-09-5 review N2). Test: an injected read error on `windrivers2/profiles.toml` after the job exists ends `infra` (4); a malformed `profiles.toml` still ends `fail` with `artifact: null`. Mutant: every read error classified `fail` (caught by the first test). In PT-09-5 if X01 returns it, else the next PT-09 patch. v7.4 r10 (review PT-01-31 nit 2): PT-09-6 (cumulative, queued) routes every `Profiles::load` / `load_plan_inputs` error through `candidate_failure`, which is this row's mutant, so this row is open against the next PT-09 patch after PT-09-6; X01 and the PT-09-6 reviewer treat it as an open r9 item. No infra event is added (6.1, r10 nit 1). |
+| **r10** order | Coordinator merge order for the r10 rows: PT-15-11 lands first, PT-22-5 rebases onto it, PT-33-5 rebases after both. A later patch keeps the earlier one's helpers and tests and drops its own copies. |
+| **r10** PT-15 | PT-15-11 (lands first). End step 5 (3.3, 8.2, 16.11 D5): one helper takes `scheduler` once (no limit) and, inside that hold and in this order, writes the slot records, closes the job's `slot-<slot>` locks, removes `tmp/jobs/<job>/`, then releases `scheduler`. The `end-5-locked` hook moves from right after the acquisition (PT-15-10) to after the lock close and before the removal's first check, with `scheduler` held. Kill points (review PT-01-34 nit 1): `killed_jobs_recover_at_transaction_boundaries` (slotless, `job_child`) is unchanged; add the row `("lease", "end-5-locked")` to the pt22 kill table `recovers_atomic_queue_and_dead_lease`, expecting the slot `free` with `lease_job` null after recovery (the record end step 5 wrote before the kill; recovery leaves it alone, 16.11 D9) and `tmp/jobs/<job>/` handled as recovery case 1; its `queue-before-slot-release` row keeps `needs-reset` (that hook is before the record write). Mutant: recovery resetting the ended job's slot to `needs-reset` (caught by the new row). No second `scheduler` acquisition anywhere in end step 5; recovery and `recover --retry` keep their whole-pass hold. The D5 r10 tests and mutants (16.11 D5); they replace `review_workers_finish_while_scheduler_is_held`. **Finish error (3.3 "Finish error with leased slots", review PT-01-33 B1):** `run_slot`'s error path (PT-29-4) writes the slot record (`quarantined` for a `quarantined` status, else `needs-reset`; `lease_job` cleared) and closes `slot-<slot>` inside one `scheduler` hold: the hold the job already has when the failure is inside end step 1 or 5, or one new hold (no limit) taken after releasing it or when the failure is outside any hold; it never waits for `scheduler` while holding it (review PT-01-34 F1; PT-15-11's release-then-retake in `run_slot` conforms). PT-29-5's `check_result_encoding_failure` / `quarantined_result_encoding_failure_quarantines_slot` stay valid and are kept. Hooks (test-only names, as PT-15-11 uses them; review PT-01-34 F2): `queue-error-before-slot-write`, after the error path holds `scheduler` and before its first slot-record write; `queue-error-slot-unlocked`, after the lock close with `scheduler` still held (this replaces the r10 PT-01-34 name `finish-error-locked`). Test 1 (end step 1 failure): at `queue-error-slot-unlocked`, with a result that cannot be encoded, the slot record already reads its error state with `lease_job` null, `slot-<slot>` can be taken `LOCK_NB`, and `scheduler` cannot. Test 2 (end step 4 failure, outside any hold): pause between end steps 3 and 4 and delete an evidence file listed in the result, so that `write_result`'s `verify_evidence` fails ("result evidence failed verification"; no fault hook; a directory or symlink at `result.json` does not fail on main and is not used; if the fixture's result lists no evidence file, the builder adds one to the fixture); at `queue-error-before-slot-write`, from another open file description, `scheduler` cannot be taken `LOCK_NB`, the slot record still reads `leased` with `lease_job` set, and `slot-<slot>` cannot be taken `LOCK_NB`; after the finish returns its error (70), the record reads `needs-reset` with `lease_job` null, the lock can be taken, no `result.json` exists and `tmp/jobs/<job>/` remains. No holder thread and no timing. Mutants: the record written after `scheduler` is released (caught by test 1); `slot-<slot>` closed after `scheduler` is released (test 1); the record written before the hold, as PT-29-4 does today (test 2: the record is not `leased` at the hook); `slot-<slot>` closed before the hold (test 2: `LOCK_NB` succeeds at the hook); no `scheduler` hold on the error path (test 2: `scheduler` takeable at the hook). The F1 relaxation needs no test: release-then-retake and reuse of the held hold are both conforming. `rounds-core::admission::Recent` is the single reader and writer of `state/recent-admissions.json` (16.11 D7); `admission::check` uses it. `Scheduler::create_admitted` writes no `artifact_keys` field (16.3, PT-01-32 Q3); test: a job created through it has no `artifact_keys` key in `job.json`; mutant: `Some(vec![])`. |
+| **r10** PT-22 | PT-22-5 (rebased onto PT-15-11). Uses PT-15-11's end-5 helper and hook; drops `finish_releasing`, `lock_scheduler_for_finish` and `workers_wait_for_scheduler_before_finishing`, and does not restore `review_workers_finish_while_scheduler_is_held`. It keeps PT-15-11's finish-error path (3.3 "Finish error with leased slots") and PT-29-5's slot tests, and writes no slot record of its own outside `scheduler` (review PT-01-33 B1; PT-22-4 review F6). The scheduler's admission append goes through `admission::Recent` (16.11 D7), with no file code of its own. Test: D7's (a CLI build admitted right after a `serve` admission sees that job in `recent_admitted`). Mutant: the scheduler appending through its own writer that skips `recent-admissions.json`. `job::tests::pt22` and `serve::tests` three times each on GNU and musl. |
+| **r10** PT-33 | PT-33-5 (after PT-15-11 and PT-22-5). No `scheduler` acquisition of its own at job end: delete `wait_end_scheduler`; `remove_job`'s removal checks run inside the single end-5 hold (3.3 step 5), after the slot locks are closed and the `end-5-locked` hook has run. Kept-run `base_tree` keeps its WIP ref (4.14 item 6). Kept runs are read by the plan only; the re-read under `scheduler` and `mirror` adds no `tmp/runs/` scan, and ruling test 7 covers the dry run and the `--apply` plan only (4.14 item 6, 16.3; review PT-01-33 S1). Use PT-15-11's `artifact_keys` field and creation path; delete PT-33-4's duplicate field and `create_admitted_with_artifacts`. Drop PT-33's `tree-check` copy and `mirror_missing` (PT-15 owns `tree-check`, r7; 16.3). Removals and mounts (16.3). Tests 1–11 and gates as in `tmp/qualification-queue/PT-01/PT-01-32-ruling.md` "Builder rows for PT-33-5"; for test 8 the `job.json` part is PT-15-11's, and PT-33-5 keeps the `gc --apply` part (an unreferenced artifact is kept while the queue-created job lives, removed after). |
+| **r10** PT-34 | `result diff --candidate` per 16.6 "Ancestry" r10: compare the stored binding blocks first (ignoring the stored field), then annotate both sides against one candidate; nothing computed and no warning for a null binding, on `show` and `diff`. The usage string and the golden ordered help table (16.10 D9) say `[--candidate <commit>]`, not `<tree>` (review PT-01-31 nit 4). Tests: `diff --candidate C` of two runs with different bindings, where a's commit is an ancestor of C and b's is not, gives `true` in `binding.a` and `false` in `binding.b`; two runs whose stored blocks differ only in the stored `tree_is_ancestor_of_candidate` give `binding: null` and no warning; `show --candidate main` of a null-binding `infra` run with `inputs.commit` null prints no warning and exits 0 (review PT-01-33 nit 2). 7.3: the comment's second line is omitted for a null binding; no code change, PT-34-5 already omits it (PT-34-5 review N4). Test (owner PT-34, its next patch; review PT-01-34 nit 4): `rounds-cli/tests/result_post_env.rs` (harness-free `main`; since PT-34-6 it posts an `infra` run with null binding and every test `not-run`) also asserts that the posted comment has no line starting `tree ` and has the per-test line `  <name>: not-run (exit null, expected <e>)` for each test. Mutants: left-only annotation (caught by the first); the equality check including the stored field (caught by the second); the null-commit warning printed for a null binding (caught by the third); the second line written for a null binding with null fields (caught by `result_post_env.rs`); the per-test loop inside the binding guard (caught by `result_post_env.rs`). |
 
 ### 16.10 Result readers, the board and `result` exit codes (PT-34-1 review D1–D9)
 
@@ -6919,6 +7028,8 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   gates, heavy steps) and PT-22's scheduler both read and append it under `scheduler`. The disk/cpu/memory
   classification of a refusal is `admission::check`'s, and gives `last_reason`. Test: a build admitted by the CLI
   right after a `serve` admission sees that job in `recent_admitted`. Mutant: `admission::check` passing `&[]`.
+  v7.4 r10 (coordinator merge order, 16.9 r10): the file's single reader and writer is
+  `rounds-core::admission::Recent` (PT-15-11); PT-22's scheduler appends through it and has no file code of its own.
 - **Custody check placement (S7).** Submission refuses guest jobs without `state/custody.json` (4.9, 4.11). The
   scheduler also reads `custody.json` in every lease decision (D2) and never leases without it; a queued guest job
   that meets an absent custody record (it cannot be removed, so this is a broken invariant) ends `internal` (70)
@@ -6957,8 +7068,23 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     (6.1 "Run status", v7.4 r8). A cancel line therefore describes a job that ended with `cancelled`, for every job
     that reaches end step 1; a job killed after the marker and before end step 1 is ended by recovery (8.3 b case
     4), unchanged, without the event.
-  - **Job end step 5** keeps its own `scheduler` hold for the slot release (D9) and the removal of
-    `tmp/jobs/<job>/`, a slotless job for the removal only (PT-15).
+  - **Job end step 5** waits for `scheduler` without a limit, holding only its own `slot-<slot>` locks, `job.lock`
+    and, in a `serve` worker, `serve`. Under that one hold, in this order, it writes the slot records (D9, D12),
+    closes its `slot-<slot>` locks, removes `tmp/jobs/<job>/`, and releases `scheduler`. A slotless job does the
+    removal only. A slot therefore stays `leased` while another process holds `scheduler`, and a live job's slot
+    leaves `leased` only inside a `scheduler` hold: this one, or the one hold of a failed finish (3.3 "Finish error
+    with leased slots"); only a killed job's slot, or one whose record write failed, waits for recovery (D8) (v7.4
+    r10, PT-01-32 Q2, review PT-01-33 B1, review PT-01-34 nit 3; 3.3 step 5, 8.2). The `end-5-locked` hook sits after the lock close and before the removal's first check,
+    with `scheduler` held (review PT-01-33 B2). Test 1 (PT-15-11, 16.9 r10; replaces PT-22-1's
+    `review_workers_finish_while_scheduler_is_held`, which asserted the opposite), a behaviour test: four workers
+    whose backends have returned while another process holds `scheduler`. While it holds `scheduler`, every slot
+    reads `leased` and no `result.json` exists. After it releases, all four slots read `free` and four results
+    exist. It claims no mutant: end step 1 already waits for `scheduler`, so the workers are blocked before
+    `result.json` whatever end step 5 does. Test 2: at the `end-5-locked` hook, each slot record already reads its D9
+    state (`free` in the fixture), `slot-<slot>` can be taken `LOCK_NB`, `scheduler` cannot, and `tmp/jobs/<job>/`
+    exists. Mutants: the slot record written after `scheduler` is released (caught by test 2: the record is not
+    final at the hook); `slot-<slot>` closed after `scheduler` is released (caught by test 2: `LOCK_NB` fails). The
+    finish-error path's tests and mutants are in the r10 PT-15 row (16.9).
   - **No wait limit at end steps 1 and 5 (v7.4 r6, review PT-01-27 S1).** A job's end steps 1 and 5 wait for
     `scheduler` without the 30 s limit of 8.2: they retry the wait (each 30 s attempt), and end step 1 logs each
     retry as a `retry` note line `{step: "end-1-scheduler", op: "retry", ts}` in `steps.jsonl` (3.3; v7.4 r7, review
@@ -6994,7 +7120,9 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   reset it).** `pass`, `fail` → `free` when the slot was `free` at admission (`admitted_slot_states`, D2) or the job
   completed a child reset of it; otherwise (`needs-reset` at admission and not reset: `child stop`, `slot define`,
   `base`, or a job that failed before its reset) → `needs-reset`. `invalid`, `infra` (cancellation included), a job
-  ended by recovery, or an error document (`internal`) → `needs-reset`, except a `base` job ended `infra` by a host
+  ended by recovery (for a slot still leased to that job; a slot whose record the job's end step 5 wrote before the
+  kill keeps that record, and recovery leaves it alone: v7.4 r10, review PT-01-34 nit 2), or an error document
+  (`internal`) → `needs-reset`, except a `base` job ended `infra` by a host
   exit 2 of `base build`, whose slots return to their admission states (D12, v7.4 r5). `quarantined` → `quarantined` with
   `quarantine: {reason, at_utc, job_id: <the job>, xid: run.quarantine.xid or null, released_utc: null, released_by:
   null, release_reason: null}` (the same object whether PT-30 or the backend quarantines). So a `base` job returns
@@ -7531,3 +7659,52 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   non-commit ID and a result without `inputs.commit` give null plus the warning (16.6); 4.13's grammar lists
   `--candidate`. Builder rows in 16.9 r9. No new field, enum, command, exit code or file names. Q1 stays pending owner
   confirmation.
+- 2026-12-04, v7.4 revision 10 (PT-01-33, card #443, on base `4293b9f54`): the PT-01-32 ruling and review PT-01-31
+  (S1, S2, nits 1–4). **Ruling Q2:** job end step 5 takes `scheduler` once (no limit) and, inside that hold, writes the
+  slot records, closes the job's `slot-<slot>` locks and removes `tmp/jobs/<job>/` (3.3 step 5, 8.2 `slot-<slot>`,
+  16.11 D5 with two tests and mutants). **Q1:** a kept run's non-null `inputs.base_tree` keeps its WIP ref (4.14 item
+  6, 16.3). **Q3:** a job whose creation has not resolved its artifact keys writes no `artifact_keys` (unknown); queue-
+  created jobs until 4.9 step 3 is wired (3.3 `job.json`, 16.3). **N3:** `mirror_missing` rejected; a missing mirror
+  counts as a missing tree (16.3). **Mounts/N4/N5:** 16.3 "Removals and mounts" (fail-closed checks before `removing`
+  and before deleting, stated host-namespace assumption). **S1:** 6.3 defines `tree_is_ancestor_of_candidate` by
+  commit ancestry, as 16.6; 16.6 states that a rebased queue-ref commit is never an ancestor of `main`. **S2:** `diff`
+  compares the stored blocks first, then annotates both sides against one candidate (4.13, 16.6). **Nit 1:** the 6.1
+  I/O-error case adds no infra event, as a 4.3 side B compile error. **Nit 2:** the r9 PT-09 row targets the patch
+  after PT-09-6; the r8 PT-09 row is annotated. **Nit 3:** 16.6 ancestry is not computed, and warns nothing, for a
+  null binding. **Nit 4:** PT-34 usage and help golden say `<commit>`. 16.11 D7 names `admission::Recent` as the
+  single reader and writer of `recent-admissions.json`. Builder rows in 16.9 r10 with the coordinator merge order
+  (PT-15-11, then PT-22-5, then PT-33-5). No new field, enum, command, exit code or file names. Q1 stays pending owner
+  confirmation.
+- 2026-12-04, v7.4 revision 10, revised (PT-01-34, card #443, on base `4293b9f54`, cumulative with PT-01-33): review
+  PT-01-33 and the coordinator decisions for PT-15-11. **B2:** end step 5's order inside its one `scheduler` hold is
+  slot records, then the `slot-<slot>` close, then the removal of `tmp/jobs/<job>/`, then the release; the
+  `end-5-locked` hook sits after the close and before the removal; D5 test 2 asserts the final records, the free
+  `slot-<slot>`, the held `scheduler` and the job directory, and catches both mutants; D5 test 1 stays as a behaviour
+  test with no mutant (3.3 step 5, 16.11 D5, 16.9 r10 PT-15). **B1:** 3.3 "Finish error with leased slots": a live
+  job whose finish fails writes its slot records (`quarantined` or `needs-reset`, `lease_job` cleared) and closes its
+  locks inside one `scheduler` hold, the one it holds already when the failure is inside end step 1 or 5; only a
+  killed job leaves its records to recovery (3.3, 8.2, 16.11 D5); PT-29-5's tests stay; the r10 PT-15 row has two
+  tests and four mutants and the PT-22 row keeps the path. **S1:** kept runs are read by the gc plan only; the
+  re-read under `scheduler` and `mirror` reads no `tmp/runs/`, with the window stated (4.14 item 6, 16.3, r10 PT-33
+  row). **Nits:** 6.3 and 16.6 cite 4.8 steps 1 and 3, and a queue-ref candidate is `true` only while the ref exists
+  (1); the third r10 PT-34 test has `inputs.commit` null (2); 8.3 (a) and (b) note that a live end step 5 cannot
+  overlap recovery (3); 3.3 step 5 says that recovered jobs run it inside the recovery hold (4); 16.3 says that a
+  recovered job whose step-5 check refuses is left `internal` and the pass continues (5); the base PT-22 row's
+  `artifact_keys` item is marked superseded (6). **r11 item (PT-34-5 review N4):** 7.3 omits the comment's second
+  line for a null binding (no code change; noted in the r10 PT-34 row). No new field, enum, command, exit code or
+  file names; `finish-error-locked` is a test hook name like `end-5-locked`. Q1 stays pending owner confirmation.
+- 2026-12-04, v7.4 revision 10, revised again (PT-01-35, card #443, on base `4293b9f54`, cumulative with PT-01-34):
+  review PT-01-34 and the coordinator decisions. **F1:** 3.3 "Finish error with leased slots" is relaxed: the job
+  never waits for `scheduler` while holding it; a failure inside end step 1 or 5 writes the records and closes the
+  locks inside the hold it has, or releases it and takes exactly one new hold for that write; the safety argument is
+  stated (r10 PT-15 row; PT-15-11's release-then-retake conforms; no test distinguishes the two forms and none is
+  needed). **F2:** the finish-error path has a wait-point hook `queue-error-before-slot-write` (after `scheduler` is
+  held, before the first slot-record write) and keeps the after-close hook, renamed `queue-error-slot-unlocked`
+  (formerly `finish-error-locked`), both test-only names taken from PT-15-11; test 2 forces the end step 4 failure by
+  deleting a listed evidence file at the 3/4 pause and asserts at the wait point (`scheduler` held, slot `leased`,
+  `slot-<slot>` held), with a fifth mutant (no hold). **Nits:** the pt22 kill table gains `("lease",
+  "end-5-locked")` expecting `free`, and `killed_jobs_recover_at_transaction_boundaries` is unchanged (1); D9's
+  "ended by recovery" → `needs-reset` applies only to a slot still leased to that job (2); a failed slot-record write
+  leaves that record `leased` for the D8 sweep after the process exits (3.3, 8.2, 16.11 D5) (3); the 7.3 null-binding
+  rule is tested by PT-34's `result_post_env.rs` with two mutants (4). No new field, enum, command, exit code or file
+  names. Q1 stays pending owner confirmation.
