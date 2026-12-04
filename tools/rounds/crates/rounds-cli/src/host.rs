@@ -393,11 +393,15 @@ fn dispatch(
             if !real.starts_with(root.canonicalize()?.join("evidence")) || !real.is_file() {
                 return Err(lifecycle::refuse("invalid evidence path"));
             }
-            let data = fs::read_to_string(real)?;
-            Ok((
-                0,
-                json!({"sha256":rounds_core::sha256(data.as_bytes())?,"contents":data}),
-            ))
+            let data = fs::read(real)?;
+            let digest = rounds_core::sha256(data.as_slice())?;
+            let payload = match String::from_utf8(data) {
+                Ok(text) => json!({"sha256":digest,"contents":text}),
+                Err(error) => {
+                    json!({"sha256":digest,"base64":rounds_core::exchange::encode_qga_output(error.as_bytes())})
+                }
+            };
+            Ok((0, payload))
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported host command")),
     }
@@ -619,7 +623,135 @@ fn child(
         Path::exists,
         std::thread::sleep,
     );
-    start_response(outcome, &id, admission, cancelled)
+    drop(commands.start_lock.take());
+    if let ["--job", job, "--attempt", attempt] = options {
+        start_response_with_capture(outcome, &id, admission, cancelled, |start| {
+            capture_start(root, &mut commands, job, slot, attempt, start)
+        })
+    } else {
+        start_response(outcome, &id, admission, cancelled)
+    }
+}
+
+fn start_response_with_capture(
+    outcome: io::Result<host::StartOutcome>,
+    id: &str,
+    admission: Value,
+    cancelled: &impl Fn() -> bool,
+    capture: impl FnOnce(&mut Value) -> io::Result<()>,
+) -> io::Result<(u8, Value)> {
+    let (exit, mut reply) = start_response(outcome, id, admission, cancelled)?;
+    if exit != 0 {
+        lifecycle::check_cancel(cancelled)?;
+        capture(&mut reply["start"])?;
+    }
+    Ok((exit, reply))
+}
+
+fn capture_start(
+    root: &Path,
+    commands: &mut impl Commands,
+    job: &str,
+    slot: &str,
+    attempt: &str,
+    start: &mut Value,
+) -> io::Result<()> {
+    let relative = format!("evidence/jobs/{job}");
+    let job_dir = root.join(&relative);
+    let dir = job_dir.join(slot).join(format!("start-{attempt}"));
+    {
+        let _lock = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(30), &|| false)?;
+        let mut journal = lifecycle::Journal::open(root)?;
+        if journal
+            .state
+            .get(&relative)
+            .is_none_or(|entry| entry["op"] != "created")
+        {
+            journal.append("evidence", &relative, "intent", json!({"paths":[job_dir]}))?;
+            if let Err(error) = fs::create_dir_all(&dir) {
+                journal.append("evidence", &relative, "failed", json!({}))?;
+                return Err(error);
+            }
+            journal.append("evidence", &relative, "created", json!({}))?;
+        } else {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+
+    let domain = format!("vgpu-round-{slot}");
+    let reason = match start["reason"].as_str() {
+        Some(reason) => reason.to_owned(),
+        None => commands
+            .run_with_timeout(&["virsh", "domstate", &domain, "--reason"], Duration::from_secs(10))
+            .ok()
+            .filter(|reply| reply.exit == Some(0))
+            .and_then(|reply| reply.stdout)
+            .unwrap_or_else(|| "unreadable".into()),
+    };
+    fs::write(dir.join("domstate.txt"), format!("{}\n", reason.trim()))?;
+    let log_path = format!("/var/log/libvirt/qemu/{domain}.log");
+    let tail = match fs::read(&log_path) {
+        Ok(bytes) => {
+            let log = String::from_utf8_lossy(&bytes);
+            let latest = log.rfind("starting up libvirt").map_or(log.as_ref(), |offset| {
+                let beginning = log[..offset].rfind('\n').map_or(0, |line| line + 1);
+                &log[beginning..]
+            });
+            let lines: Vec<_> = latest.lines().rev().take(12).collect();
+            lines
+                .iter()
+                .rev()
+                .map(|line| line.chars().take(300).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Err(error) => format!("(QEMU log unreadable: {error})"),
+    };
+    fs::write(dir.join("qemu-tail.txt"), tail)?;
+    if start["cleanup"] == "kept-running" {
+        let pending = dir.join("screenshot.pending");
+        let result = (|| {
+            let shot = commands.run_with_timeout(
+                &["virsh", "screenshot", &domain, pending.to_str().ok_or_else(usage_path)?],
+                Duration::from_secs(30),
+            )?;
+            if shot.exit != Some(0) || !pending.is_file() {
+                return Err(io::Error::other(
+                    shot.stderr.unwrap_or_else(|| "no screenshot produced".into()),
+                ));
+            }
+            let mime = shot
+                .stdout
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .find(|word| word.starts_with("image/"));
+            let name = match mime {
+                Some("image/x-portable-pixmap") => "screenshot.ppm",
+                Some("image/png") => "screenshot.png",
+                _ => "screenshot.bin",
+            };
+            fs::rename(&pending, dir.join(name))
+                .map_err(|error| io::Error::other(format!("rename screenshot: {error}")))?;
+            start["screenshot_mime"] = json!(mime);
+            start["screenshot"] = json!(name);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut detail = error.to_string();
+            if let Err(error) = fs::remove_file(pending)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                detail.push_str(&format!(", remove partial screenshot: {error}"));
+            }
+            start["screenshot_error"] = json!(detail);
+        }
+    }
+    Ok(())
+}
+
+fn usage_path() -> io::Error {
+    io::Error::other("evidence path must be UTF-8")
 }
 
 fn start_response(
@@ -644,7 +776,9 @@ fn start_response(
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<host::StartFailure>())
             {
-                Ok((1, json!({"start":failure.outcome,"error":error.to_string()})))
+                let mut start = serde_json::to_value(&failure.outcome)?;
+                start["failure_kind"] = json!(failure.kind);
+                Ok((1, json!({"start":start,"error":error.to_string()})))
             } else {
                 Err(error)
             }
@@ -675,7 +809,7 @@ mod tests {
         }
     }
 
-    fn gc_fixture(name: &str) -> (PathBuf, String) {
+    pub(super) fn gc_fixture(name: &str) -> (PathBuf, String) {
         let root = std::env::temp_dir().join(format!("pt33-host-gc-{name}-{}", std::process::id()));
         let runner = root.join("inputs/runner/tool-1/rounds-runner.exe");
         fs::create_dir_all(runner.parent().unwrap()).unwrap();
@@ -1187,29 +1321,79 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) fn start_wire_fixture(outcome: io::Result<host::StartOutcome>) -> rounds_core::base::build::HostReply {
+    let (exit, reply) = response(start_response(outcome, "child/rounds/c04", Value::Null, &|| false));
+    let decoded: rounds_core::base::build::HostReply =
+        serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+    assert_eq!(decoded.exit, exit);
+    decoded
+}
+
+#[cfg(test)]
 mod start_tests {
     use super::*;
     use rounds_core::exchange::Exchange;
 
+    #[derive(Default)]
     struct Boot {
         started: bool,
         state: &'static str,
+        reason: &'static str,
+        fault: &'static str,
+        destroyed: bool,
+        confirmed_off: bool,
         stopped_tpm: bool,
+        pings: usize,
     }
 
     impl Commands for Boot {
+        fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+            if self.fault == "ready" && argv[1] == "qemu-agent-command" {
+                assert_eq!(argv[4], "1");
+                assert!(timeout > Duration::ZERO && timeout <= Duration::from_secs(1));
+            }
+            self.run(argv)
+        }
+
         fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
             let (exit, stdout) = match argv {
                 ["virsh", "list", ..] => (0, ""),
-                ["virsh", "domstate", _, "--reason"] => (0, "shut off (crashed)"),
+                ["virsh", "domstate", _, "--reason"] => (0, self.reason),
+                ["virsh", "domstate", _] if self.destroyed && self.fault != "confirm" => {
+                    self.confirmed_off = true;
+                    (0, "shut off")
+                }
                 ["virsh", "domstate", _] if self.started => (0, self.state),
                 ["virsh", "domstate", _] => (0, "shut off"),
                 ["virsh", "start", _] => {
                     self.started = true;
-                    (0, "")
+                    (i32::from(matches!(self.fault, "rename" | "remove")), "")
                 }
-                ["virsh", "qemu-agent-command", ..] => (1, ""),
+                ["virsh", "qemu-agent-command", ..] => {
+                    self.pings += 1;
+                    if self.fault == "ready" {
+                        (0, r#"{"return":{}}"#)
+                    } else {
+                        (1, "")
+                    }
+                }
+                ["virsh", "destroy", _] => {
+                    self.destroyed = self.fault != "destroy";
+                    (i32::from(!self.destroyed), "")
+                }
+                ["virsh", "screenshot", _, pending] => {
+                    let pending = Path::new(pending);
+                    if self.fault == "rename" {
+                        fs::write(pending, b"shot")?;
+                        fs::create_dir(pending.with_file_name("screenshot.png"))?;
+                        (0, "image/png")
+                    } else {
+                        fs::create_dir(pending)?;
+                        (1, "")
+                    }
+                }
                 ["systemctl", "stop", _] => {
+                    assert!(self.state == "shut off" || self.confirmed_off);
                     self.stopped_tpm = true;
                     (0, "")
                 }
@@ -1221,6 +1405,94 @@ mod start_tests {
                 stdout: Some(stdout.into()),
                 ..Exchange::default()
             })
+        }
+    }
+
+    fn boot(commands: &mut Boot, root: &Path, timeout: Duration) -> io::Result<host::StartOutcome> {
+        host::start_child(
+            commands,
+            &host::StartConfig {
+                slot: "c04",
+                root,
+                mdev: "unused",
+                swtpm_root: root,
+                agent_timeout: timeout,
+            },
+            |_| panic!("TPM is already active"),
+            |_| panic!("no wait is needed"),
+        )
+    }
+
+    #[test]
+    fn one_second_readiness_budget_pings_the_agent() {
+        let mut commands = Boot {
+            state: "running",
+            fault: "ready",
+            ..Boot::default()
+        };
+        let reply = start_wire_fixture(boot(&mut commands, Path::new("/fixture"), Duration::from_secs(1)));
+        assert_eq!(commands.pings, 1);
+        assert_eq!(reply.exit, 0);
+    }
+
+    #[test]
+    fn expected_pause_cleanup_is_reported_by_host() {
+        for (state, reason, fault, cleanup) in [
+            ("paused", "paused (I/O error)", "", "destroyed"),
+            ("paused", "paused (crashed)", "", "destroyed"),
+            ("paused", "paused (unknown)", "", "destroyed"),
+            ("crashed", "crashed (panicked)", "", "destroyed"),
+            ("paused", "paused (user)", "", "left"),
+            ("paused", "paused (crashed)", "destroy", "failed"),
+            ("paused", "paused (crashed)", "confirm", "failed"),
+        ] {
+            let mut commands = Boot {
+                state,
+                reason,
+                fault,
+                ..Boot::default()
+            };
+            let reply = start_wire_fixture(boot(&mut commands, Path::new("/fixture"), Duration::from_secs(5)));
+            assert_eq!(reply.exit, 1);
+            assert_eq!(reply.data["start"]["cleanup"], cleanup, "{reason}, {fault}");
+            assert_eq!(reply.data["start"]["reason"], reason);
+            assert_eq!(commands.stopped_tpm, cleanup == "destroyed");
+            if cleanup == "destroyed" {
+                assert_eq!(reply.data["start"]["settled_state"], "shut off");
+            }
+        }
+    }
+
+    #[test]
+    fn screenshot_filesystem_errors_preserve_failed_start_reply() {
+        for (fault, detail) in [("rename", "rename screenshot"), ("remove", "remove partial screenshot")] {
+            let (root, _) = super::tests::gc_fixture(fault);
+            let mut commands = Boot {
+                state: "running",
+                reason: "running (booted)",
+                fault,
+                ..Boot::default()
+            };
+            let outcome = boot(&mut commands, &root, Duration::from_secs(5));
+            let (exit, reply) = response(start_response_with_capture(
+                outcome,
+                "child/rounds/c04",
+                Value::Null,
+                &|| false,
+                |start| capture_start(&root, &mut commands, "job", "c04", "1", start),
+            ));
+            fs::remove_dir_all(&root).unwrap();
+            assert_eq!(exit, 1);
+            assert_eq!(reply["data"]["start"]["cleanup"], "kept-running");
+            assert_eq!(reply["data"]["start"]["failure_kind"], "command");
+            assert!(reply["error"].as_str().unwrap().contains(r#""virsh", "start""#));
+            assert!(
+                reply["data"]["start"]["screenshot_error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(detail)
+            );
+            assert!(reply["data"]["start"]["screenshot"].is_null());
         }
     }
 
@@ -1236,27 +1508,24 @@ mod start_tests {
             ),
         ] {
             let mut commands = Boot {
-                started: false,
                 state,
-                stopped_tpm: false,
+                reason: "shut off (crashed)",
+                ..Boot::default()
             };
-            let outcome = host::start_child(
-                &mut commands,
-                &host::StartConfig {
-                    slot: "c04",
-                    root: Path::new("/fixture"),
-                    mdev: "unused",
-                    swtpm_root: Path::new("/fixture"),
-                    agent_timeout: timeout,
-                },
-                |_| panic!("TPM is already active"),
-                |_| panic!("no wait is needed"),
-            );
+            let outcome = boot(&mut commands, Path::new("/fixture"), timeout);
             let (exit, reply) = response(start_response(outcome, "child/rounds/c04", Value::Null, &|| false));
             let reply: Value = serde_json::from_str(&reply.to_string()).unwrap();
             assert_eq!(exit, 1);
             assert_eq!(reply["exit"], 1);
             assert_eq!(reply["data"]["start"]["cleanup"], cleanup);
+            assert_eq!(
+                reply["data"]["start"]["failure_kind"],
+                if timeout.is_zero() {
+                    "readiness-deadline"
+                } else {
+                    "command"
+                }
+            );
             assert_eq!(reply["data"]["start"]["settled_state"], state);
             assert_eq!(reply["data"]["start"]["reason"], reason);
             assert_eq!(commands.stopped_tpm, state == "shut off");

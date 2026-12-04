@@ -40,6 +40,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds gc [--apply | --report]",
     "rounds serve",
     "rounds recover --retry <job-id>",
+    "rounds child start <slot>",
     "rounds child runner-check <slot> [--package <artifact-key>] [--cycle]",
     #[cfg(target_os = "linux")]
     "rounds slot define <slot>",

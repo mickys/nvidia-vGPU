@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub(super) mod batch;
+pub(crate) mod boot;
 mod host;
 pub(crate) mod managed;
 
@@ -355,8 +356,10 @@ impl SlotBackend for Deployment<'_> {
     }
 
     fn execute(&self, slots: &[queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
-        match job.result_mut().kind.as_str() {
+        let result = job.result_mut();
+        match result.kind.as_str() {
             "base" => self.execute_base(slots, job),
+            "child" if result.request["action"] == "start" => self.execute_start(slots, job),
             "child" => self.execute_define(slots, job),
             _ => {
                 let [slot] = slots else {

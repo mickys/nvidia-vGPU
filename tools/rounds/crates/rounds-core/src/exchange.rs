@@ -8,7 +8,7 @@ pub use payload::Payload;
 #[cfg(unix)]
 pub use payload::decode as decode_qga_output;
 #[cfg(unix)]
-pub(crate) use payload::encode as encode_qga_output;
+pub use payload::encode as encode_qga_output;
 #[cfg(unix)]
 pub(crate) use payload::{rewrite_pull, rewrite_push};
 use std::io::{self, BufRead};

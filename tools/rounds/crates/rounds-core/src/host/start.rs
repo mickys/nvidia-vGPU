@@ -18,9 +18,17 @@ pub struct StartCleanup {
     pub waited_s: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartFailureKind {
+    Command,
+    ReadinessDeadline,
+}
+
 #[derive(Debug)]
 pub struct StartFailure {
     cause: io::Error,
+    pub kind: StartFailureKind,
     pub outcome: StartCleanup,
 }
 
@@ -42,14 +50,22 @@ fn cleanup_output(commands: &mut impl Commands, argv: &[&str]) -> io::Result<Str
 
 fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) -> StartCleanup {
     let now = Instant::now();
-    let mut settled_state = state.filter(|state| matches!(state.as_str(), "shut off" | "running" | "idle" | "paused"));
-    let reason = if settled_state.as_deref() == Some("shut off") {
-        cleanup_output(commands, &["virsh", "domstate", domain, "--reason"])
+    let mut settled_state = state;
+    let reason = match settled_state.as_deref() {
+        Some("running" | "idle") | None => None,
+        Some(_) => cleanup_output(commands, &["virsh", "domstate", domain, "--reason"])
             .ok()
-            .map(|text| text.trim().to_owned())
-    } else {
-        None
+            .map(|text| text.trim().to_owned()),
     };
+    let query = ["virsh", "domstate", domain];
+    if settled_state.as_deref() != Some("shut off")
+        && reason
+            .as_deref()
+            .is_some_and(|text| text.starts_with("shut off (") && text.ends_with(')'))
+        && cleanup_output(commands, &query).is_ok_and(|text| text.trim() == "shut off")
+    {
+        settled_state = Some("shut off".into());
+    }
     if settled_state.as_deref() == Some("shut off")
         && !reason
             .as_deref()
@@ -57,14 +73,37 @@ fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) 
     {
         settled_state = None;
     }
-    let (cleanup, done) = match settled_state.as_deref() {
-        Some("shut off") => match super::stop::stop_tpm_after_failure(commands, domain) {
-            Ok(()) => ("tpm-stopped", "TPM unit stopped"),
-            Err(_) => ("failed", "could not stop TPM unit"),
-        },
-        Some("running" | "idle") => ("kept-running", "TPM unit kept for the running guest"),
-        _ => ("left", "TPM unit left in place because domain state is uncertain"),
+    let destroy = match (settled_state.as_deref(), reason.as_deref()) {
+        (Some("paused"), Some("paused (I/O error)" | "paused (crashed)" | "paused (unknown)")) => true,
+        (Some("paused" | "shut off" | "running" | "idle"), _) | (None, _) => false,
+        (Some(state), Some(reason)) => reason.starts_with(&format!("{state} (")) && reason.ends_with(')'),
+        _ => false,
     };
+    let (cleanup, done) = if destroy {
+        if cleanup_output(commands, &["virsh", "destroy", domain]).is_err() {
+            ("failed", "could not destroy domain")
+        } else {
+            settled_state = cleanup_output(commands, &query).ok().map(|text| text.trim().to_owned());
+            if settled_state.as_deref() != Some("shut off") {
+                ("failed", "could not confirm domain is shut off after destroy")
+            } else if super::stop::stop_tpm_after_failure(commands, domain).is_err() {
+                ("failed", "could not stop TPM unit")
+            } else {
+                ("destroyed", "domain destroyed and TPM unit stopped")
+            }
+        }
+    } else {
+        match settled_state.as_deref() {
+            Some("shut off") => match super::stop::stop_tpm_after_failure(commands, domain) {
+                Ok(()) => ("tpm-stopped", "TPM unit stopped"),
+                Err(_) => ("failed", "could not stop TPM unit"),
+            },
+            Some("running" | "idle") => ("kept-running", "TPM unit kept for the running guest"),
+            _ => ("left", "TPM unit left in place because domain state is uncertain"),
+        }
+    };
+    let settled_state =
+        settled_state.filter(|state| matches!(state.as_str(), "shut off" | "running" | "idle" | "paused"));
     StartCleanup {
         settled_state,
         reason,
@@ -74,15 +113,15 @@ fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) 
     }
 }
 
-fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error) -> io::Error {
+fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error, kind: StartFailureKind) -> io::Error {
     let state = cleanup_output(commands, &["virsh", "domstate", domain])
         .ok()
         .map(|state| state.trim().to_owned());
-    start_failure(cause, reconcile(commands, domain, state))
+    start_failure(cause, kind, reconcile(commands, domain, state))
 }
 
-fn start_failure(cause: io::Error, outcome: StartCleanup) -> io::Error {
-    io::Error::other(StartFailure { cause, outcome })
+fn start_failure(cause: io::Error, kind: StartFailureKind, outcome: StartCleanup) -> io::Error {
+    io::Error::other(StartFailure { cause, kind, outcome })
 }
 
 /// Start parameters from the managed slot and host configuration.
@@ -191,13 +230,13 @@ pub(super) fn start_domain(
     }
 
     if let Err(cause) = output(commands, &["virsh", "start", &domain]) {
-        return Err(failed_start(commands, &domain, cause));
+        return Err(failed_start(commands, &domain, cause, StartFailureKind::Command));
     }
     await_agent(commands, &domain, config.agent_timeout, &mut wait).map_err(|error| {
         if error.get_ref().is_some_and(|cause| cause.is::<StartFailure>()) {
             error
         } else {
-            failed_start(commands, &domain, error)
+            failed_start(commands, &domain, error, StartFailureKind::Command)
         }
     })
 }
@@ -210,12 +249,15 @@ fn await_agent(
 ) -> io::Result<StartOutcome> {
     let domstate = ["virsh", "domstate", domain];
     let deadline = Instant::now() + timeout;
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let seconds = remaining.as_secs().min(5);
-        if seconds == 0 {
+    while Instant::now() < deadline {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(5));
+        if remaining.is_zero() {
             break;
         }
-        let budget = seconds.to_string();
+        // virsh takes whole seconds. The command runner enforces the finer deadline.
+        let budget = remaining.as_millis().div_ceil(1000).max(1).to_string();
         let ping = [
             "virsh",
             "qemu-agent-command",
@@ -224,7 +266,7 @@ fn await_agent(
             &budget,
             r#"{"execute": "guest-ping"}"#,
         ];
-        match commands.run_with_timeout(&ping, Duration::from_secs(seconds)) {
+        match commands.run_with_timeout(&ping, remaining) {
             Ok(reply) if command_exit(&reply, &ping)? == 0 => {
                 let body: serde_json::Value = serde_json::from_str(reply.stdout.as_deref().unwrap_or_default())?;
                 if body.get("return").is_some() && Instant::now() <= deadline {
@@ -252,7 +294,16 @@ fn await_agent(
             return Ok(StartOutcome::EndedBeforeAgent);
         }
         let detail = outcome.reason.as_deref().unwrap_or(state);
-        return Err(start_failure(io::Error::other(format!("{domain}: {detail}")), outcome));
+        return Err(start_failure(
+            io::Error::other(format!("{domain}: {detail}")),
+            StartFailureKind::Command,
+            outcome,
+        ));
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"))
+    Err(failed_start(
+        commands,
+        domain,
+        io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"),
+        StartFailureKind::ReadinessDeadline,
+    ))
 }

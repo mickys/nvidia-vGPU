@@ -57,7 +57,7 @@ pub fn decode(text: &str) -> io::Result<Vec<u8>> {
     Ok(decoded)
 }
 
-pub(crate) fn encode(bytes: &[u8]) -> String {
+pub fn encode(bytes: &[u8]) -> String {
     let mut text = String::new();
     for chunk in bytes.chunks(3) {
         let a = chunk[0];

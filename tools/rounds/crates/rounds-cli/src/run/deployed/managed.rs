@@ -22,6 +22,7 @@ pub(crate) enum Action<'a> {
         no_wait: bool,
     },
     Define(&'a str),
+    Start(&'a str),
     Publish(&'a str),
     List,
 }
@@ -46,6 +47,7 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, Error> {
             })
         }
         ["slot", "define", slot] if SLOTS.contains(slot) => Ok(Action::Define(slot)),
+        ["child", "start", slot] if SLOTS.contains(slot) => Ok(Action::Start(slot)),
         ["base", "publish", id] => Ok(Action::Publish(id)),
         ["base", "list"] => Ok(Action::List),
         _ => Err(bad()),
@@ -89,6 +91,7 @@ pub(crate) fn execute(
             )
         }
         Action::Define(slot) => ("child", json!({"slot":slot,"action":"define"}), false),
+        Action::Start(slot) => ("child", json!({"slot":slot,"action":"start"}), false),
         Action::Publish(id) => {
             let reply = deployment
                 .settings
