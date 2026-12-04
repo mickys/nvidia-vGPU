@@ -1,0 +1,1 @@
+{"failures": {"DrawIndexed submit 0x88760870": 1, "SetErrorCb status 0x8876086c": 1}, "lines": 13, "refused": {"Refused size osvgpu_umd_pipeline.inc line 363": 2, "ResourceCalc rejected format": 1}, "rejected_srv_formats": {"34": 1}}

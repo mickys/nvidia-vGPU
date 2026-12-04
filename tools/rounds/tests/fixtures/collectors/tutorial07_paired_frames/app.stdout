@@ -1,0 +1,24 @@
+Owner PCI=fixture
+Adapter=fixture
+Pair begin phase=0 HWND=ab elapsed_tick_ms=1
+Staging.GetBuffer=0x00000000
+Staging phase=0 identity=cd size=734x501 format=28 samples=1
+Staging.Write ok=1 elapsedMs=1
+Present=0x00000000
+Pair.DwmFlush=0x00000000
+Placement pass=1 HWND=ab HMONITOR=1 client=33,59 734x501 rect=fixture inside=1 visible=1 foreground=1 owned=9/9
+Enter Pair.DesktopCapture
+Placement pass=1 HWND=ab HMONITOR=1 client=33,59 734x501 rect=fixture inside=1 visible=1 foreground=1 owned=9/9
+Pair complete phase=0 HWND=ab
+WindowResize=1 Client=634x451 Frame=42
+Pair begin phase=1 HWND=ab elapsed_tick_ms=1
+Staging.GetBuffer=0x00000000
+Staging phase=1 identity=cd size=734x501 format=28 samples=1
+Staging.Write ok=1 elapsedMs=1
+Present=0x00000000
+Pair.DwmFlush=0x00000000
+Placement pass=1 HWND=ab HMONITOR=1 client=33,59 634x451 rect=fixture inside=1 visible=1 foreground=1 owned=9/9
+Enter Pair.DesktopCapture
+Placement pass=1 HWND=ab HMONITOR=1 client=33,59 634x451 rect=fixture inside=1 visible=1 foreground=1 owned=9/9
+Pair complete phase=1 HWND=ab
+FinalDeviceRemovedReason=0x00000000
