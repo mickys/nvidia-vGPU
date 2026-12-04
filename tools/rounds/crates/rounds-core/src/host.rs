@@ -96,13 +96,7 @@ pub fn gc_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
     }
     let path = root.join("ledger.jsonl");
     let source = fs::read_to_string(&path)?;
-    let records = ledger(&source)?;
-    if !custody_taken(&records) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "custody not taken (10.2)",
-        ));
-    }
+    let candidates = runner_input_candidates(root, &source)?;
     let mut seq = source
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -113,7 +107,7 @@ pub fn gc_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
         .max()
         .unwrap_or(0);
     let mut file = OpenOptions::new().append(true).open(path)?;
-    let mut append = |op, id| -> io::Result<()> {
+    let mut append = |op: &str, id: &str| -> io::Result<()> {
         seq = seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("host ledger sequence overflow"))?;
@@ -125,6 +119,55 @@ pub fn gc_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
         file.sync_all()
     };
     let mut removed = Vec::new();
+    for RunnerInput { id, removing, dirs } in candidates {
+        let runner = dirs[2].join("rounds-runner.exe");
+        if !removing {
+            append("removing", &id)?;
+        }
+        match fs::remove_file(&runner) {
+            Ok(()) => File::open(&dirs[2])?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        for directory in dirs.iter().rev() {
+            match fs::remove_dir(directory) {
+                Ok(()) => File::open(directory.parent().unwrap())?.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => break,
+                Err(error) => return Err(error),
+            }
+        }
+        append("removed", &id)?;
+        removed.push(id);
+    }
+    Ok(removed)
+}
+
+/// Read-only advisory plan over the Edi ledger. Snapshot and job-evidence
+/// entries stay held until their reference providers can prove eligibility.
+pub fn plan_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
+    let source = fs::read_to_string(root.join("ledger.jsonl"))?;
+    Ok(runner_input_candidates(root, &source)?
+        .into_iter()
+        .map(|input| input.id)
+        .collect())
+}
+
+struct RunnerInput {
+    id: String,
+    removing: bool,
+    dirs: [PathBuf; 3],
+}
+
+fn runner_input_candidates(root: &Path, source: &str) -> io::Result<Vec<RunnerInput>> {
+    let records = ledger(source)?;
+    if !custody_taken(&records) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "custody not taken (10.2)",
+        ));
+    }
+    let mut candidates = Vec::new();
     for (id, event) in &records {
         let Some(tool) = id.strip_prefix("input/runner/") else {
             continue;
@@ -160,26 +203,13 @@ pub fn gc_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
                 Err(error) => return Err(error),
             }
         }
-        if event["op"] != "removing" {
-            append("removing", id)?;
-        }
-        match fs::remove_file(&runner) {
-            Ok(()) => File::open(&dirs[2])?.sync_all()?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        for directory in dirs.iter().rev() {
-            match fs::remove_dir(directory) {
-                Ok(()) => File::open(directory.parent().unwrap())?.sync_all()?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => break,
-                Err(error) => return Err(error),
-            }
-        }
-        append("removed", id)?;
-        removed.push(id.clone());
+        candidates.push(RunnerInput {
+            id: id.clone(),
+            removing: event["op"] == "removing",
+            dirs,
+        });
     }
-    Ok(removed)
+    Ok(candidates)
 }
 
 pub fn ledger_findings(state: &Ledger) -> BTreeSet<String> {

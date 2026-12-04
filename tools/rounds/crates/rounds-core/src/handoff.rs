@@ -3,6 +3,7 @@ use crate::result::{Caller, Document, Role, Status, job_id_kind};
 use crate::state::{Event, Op, State, utc_now};
 use crate::work::{Error, git, git_text, git_with_input, parse_card};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -140,6 +141,36 @@ fn entries(state: &State) -> io::Result<Vec<Entry>> {
     }
     entries.sort_by_key(|entry| (entry.card, entry.n));
     Ok(entries)
+}
+
+#[derive(Clone)]
+pub(crate) struct QueueHold {
+    pub reference: String,
+    pub card: u32,
+    pub tree: String,
+    pub jobs: BTreeSet<String>,
+}
+
+pub(crate) fn live_queue_entries(state: &State) -> io::Result<Vec<QueueHold>> {
+    entries(state)?
+        .into_iter()
+        .filter(|entry| !matches!(entry.state, Lifecycle::Merged | Lifecycle::Withdrawn))
+        .map(|entry| {
+            let mut jobs = BTreeSet::from([entry.gate_job]);
+            jobs.extend(entry.native_jobs);
+            jobs.extend(entry.merge_job);
+            for (_, review) in reviews(state, &entry.tree)? {
+                jobs.insert(review.gate_job);
+                jobs.extend(review.native_jobs);
+            }
+            Ok(QueueHold {
+                reference: entry.reference,
+                card: entry.card,
+                tree: entry.tree,
+                jobs,
+            })
+        })
+        .collect()
 }
 
 fn reviews(state: &State, tree: &str) -> io::Result<Vec<(u32, Review)>> {

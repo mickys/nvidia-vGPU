@@ -34,8 +34,18 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
 
 fn dispatch(root: &Path, args: &[&str], commands: &mut impl host::Commands) -> io::Result<(u8, Value)> {
     match args {
-        ["gc", "--apply"] => match host::gc_runner_inputs(root) {
-            Ok(removed) => Ok((0, json!({ "removed": removed }))),
+        ["gc"] | ["gc", "--apply"] => match if args.len() == 1 {
+            host::plan_runner_inputs(root).map(|ids| {
+                let removals = ids
+                    .into_iter()
+                    .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
+                    .collect::<Vec<_>>();
+                json!({ "removals": removals })
+            })
+        } else {
+            host::gc_runner_inputs(root).map(|removed| json!({ "removed": removed }))
+        } {
+            Ok(data) => Ok((0, data)),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 Ok((2, json!({ "refused_reason": error.to_string() })))
             }
@@ -91,6 +101,29 @@ mod tests {
                 ..Exchange::default()
             })
         }
+    }
+
+    #[test]
+    fn host_gc_dry_run_dispatches_without_writes() {
+        let root = std::env::temp_dir().join(format!("pt33-host-gc-cli-{}", std::process::id()));
+        let runner = root.join("inputs/runner/tool-1/rounds-runner.exe");
+        fs::create_dir_all(runner.parent().unwrap()).unwrap();
+        fs::write(&runner, b"runner").unwrap();
+        let ledger = root.join("ledger.jsonl");
+        let body = format!(
+            "{}\n{}\n",
+            json!({"seq": 1, "id": "custody/rounds", "kind": "custody", "op": "created"}),
+            json!({"seq": 2, "id": "input/runner/tool-1", "kind": "input", "op": "created", "paths": [runner]}),
+        );
+        fs::write(&ledger, &body).unwrap();
+        let (exit, plan) = dispatch(&root, &["gc"], &mut Domains).unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(plan["removals"][0]["id"], "input/runner/tool-1");
+        assert!(plan["removals"][0]["reason"].is_string());
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), body);
+        assert!(!root.join("ledger.lock").exists());
+        assert!(runner.exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
