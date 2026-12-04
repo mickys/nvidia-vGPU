@@ -69,10 +69,44 @@ impl Removal {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ToolchainImports {
+    cards: BTreeMap<String, BTreeMap<u32, u64>>,
+    legacy: BTreeSet<String>,
+}
+
+impl ToolchainImports {
+    pub(crate) fn observe(&mut self, entry: &Event) {
+        if entry.kind != "toolchain" || !digest(&entry.id) {
+            return;
+        }
+        match entry.op {
+            Op::Created => {
+                if let Some(card) = entry.card {
+                    self.cards.entry(entry.id.clone()).or_default().insert(card, entry.seq);
+                } else if entry.owner.is_none() {
+                    // New cardless imports still record the importing agent.
+                    self.legacy.insert(entry.id.clone());
+                }
+            }
+            Op::Removed => {
+                self.cards.remove(&entry.id);
+                self.legacy.remove(&entry.id);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn missing_provenance(&self, entry: &Event) -> bool {
+        entry.kind == "toolchain" && entry.op == Op::Created && self.legacy.contains(&entry.id)
+    }
+}
+
 struct Inventory {
     latest: BTreeMap<(String, String), Event>,
     jobs: BTreeMap<String, (u64, Pending)>,
     boundaries: BTreeMap<u32, u64>,
+    toolchain_imports: ToolchainImports,
 }
 
 impl Inventory {
@@ -81,8 +115,10 @@ impl Inventory {
             latest: BTreeMap::new(),
             jobs: BTreeMap::new(),
             boundaries: BTreeMap::new(),
+            toolchain_imports: ToolchainImports::default(),
         };
         for mut entry in state.ledger_snapshot()? {
+            inventory.toolchain_imports.observe(&entry);
             if entry.kind == "job"
                 && entry.op == Op::Intent
                 && let Some(spec) = entry.spec.take()
@@ -123,6 +159,16 @@ impl Inventory {
     }
 
     fn cards(&self, entry: &Event, refs: &References) -> Vec<(u32, u64)> {
+        if entry.kind == "toolchain" {
+            return self
+                .toolchain_imports
+                .cards
+                .get(&entry.id)
+                .into_iter()
+                .flatten()
+                .map(|(&card, &seq)| (card, seq))
+                .collect();
+        }
         let job = (entry.kind == "run").then(|| self.jobs.get(&entry.id)).flatten();
         let seq = job.map_or(entry.seq, |(seq, _)| *seq);
         let mut cards = entry.card.into_iter().map(|card| (card, seq)).collect::<Vec<_>>();
@@ -320,7 +366,7 @@ fn plan(
         .values()
         .filter(|e| e.op == Op::Created && e.kind != "run")
     {
-        if held(entry) {
+        if held(entry) || inventory.toolchain_imports.missing_provenance(entry) {
             continue;
         }
         let reason = match entry.kind.as_str() {

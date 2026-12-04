@@ -222,6 +222,7 @@ fn execute_command(state: &State, root: &Path, caller: &Caller, args: &[OsString
                 system_list: Path::new(list),
                 state,
                 shader_compiler_note: note.as_deref(),
+                caller,
             })?;
             Ok((
                 digest.clone(),

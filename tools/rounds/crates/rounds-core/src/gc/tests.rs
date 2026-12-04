@@ -212,19 +212,38 @@ fn toolchain(state: &State) -> PathBuf {
         .path("toolchain/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
         .unwrap();
     fs::create_dir_all(&target).unwrap();
+    let mut event = Event::path(
+        "toolchain",
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        &target,
+    );
+    event.owner = Some("fixture".into());
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+    target
+}
+
+#[test]
+fn legacy_toolchain_without_provenance_is_kept_and_needs_attention() {
+    let fixture = Fixture::new();
+    let state = fixture.state();
+    let digest = "d".repeat(64);
+    let path = state.path(format!("toolchain/{digest}")).unwrap();
+    fs::create_dir_all(&path).unwrap();
     state
         .ledger()
         .unwrap()
-        .record(
-            &mut Event::path(
-                "toolchain",
-                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-                &target,
-            ),
-            Op::Created,
-        )
+        .record(&mut Event::path("toolchain", &digest, &path), Op::Created)
         .unwrap();
-    target
+
+    let refs = References {
+        toolchains: Some(BTreeSet::new()),
+        ..References::default()
+    };
+    assert!(collect(&state, &board("done"), &refs, true).unwrap().is_empty());
+    assert!(path.exists());
+    assert!(job::status(&state).unwrap().attention.iter().any(|entry| {
+        entry.kind == "toolchain" && entry.id == digest && entry.reason == "missing import provenance"
+    }));
 }
 
 #[test]
@@ -1202,11 +1221,9 @@ fn live_job_inventory_holds_artifact_key_and_toolchain() {
         .unwrap();
     let tool_path = state.path(format!("toolchain/{toolchain}")).unwrap();
     fs::create_dir_all(&tool_path).unwrap();
-    state
-        .ledger()
-        .unwrap()
-        .record(&mut Event::path("toolchain", &toolchain, &tool_path), Op::Created)
-        .unwrap();
+    let mut event = Event::path("toolchain", &toolchain, &tool_path);
+    event.owner = Some("fixture".into());
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
     let config = fixture.0.join("config.toml");
     fs::write(
         &config,
@@ -1322,11 +1339,11 @@ fn injected_inventory_keeps_snapshot_artifact_capture_and_toolchain() {
         ("toolchain", &pinned_toolchain, &toolchain),
     ] {
         fs::create_dir_all(path).unwrap();
-        state
-            .ledger()
-            .unwrap()
-            .record(&mut Event::path(kind, key, path), Op::Created)
-            .unwrap();
+        let mut event = Event::path(kind, key, path);
+        if kind == "toolchain" {
+            event.owner = Some("fixture".into());
+        }
+        state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
     }
     let orphan = artifact(&state, &orphan_key, &format!("artifacts/{orphan_key}"));
     let refs = References {

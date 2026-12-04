@@ -957,7 +957,9 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
 
     let mut created = BTreeSet::new();
     let mut latest = BTreeMap::new();
+    let mut toolchain_imports = crate::gc::ToolchainImports::default();
     for event in state.ledger_snapshot()? {
+        toolchain_imports.observe(&event);
         if event.kind == "job" && event.op == Op::Created {
             created.insert(event.id.clone());
         }
@@ -984,6 +986,8 @@ pub fn status(state: &State) -> io::Result<StatusReport> {
                     None
                 },
             )
+        } else if toolchain_imports.missing_provenance(&event) {
+            ("missing import provenance", None)
         } else if event.kind == "job" && matches!(event.op, Op::Intent | Op::Created) {
             let paths = JobPaths::new(state, &event.id)?;
             if !paths.job.is_dir() {

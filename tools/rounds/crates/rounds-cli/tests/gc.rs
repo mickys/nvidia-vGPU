@@ -58,11 +58,11 @@ fn cli_gc_respects_inventories_and_converges() {
     let create = |kind: &str, id: &str, relative: String| {
         let path = state.path(relative).unwrap();
         fs::create_dir_all(&path).unwrap();
-        state
-            .ledger()
-            .unwrap()
-            .record(&mut Event::path(kind, id, &path), Op::Created)
-            .unwrap();
+        let mut event = Event::path(kind, id, &path);
+        if kind == "toolchain" {
+            event.owner = Some("fixture".into());
+        }
+        state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
         path
     };
     let run = create("run", run_id, format!("runs/{run_id}"));
