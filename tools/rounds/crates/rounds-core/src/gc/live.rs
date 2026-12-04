@@ -160,7 +160,21 @@ pub(super) fn objects(state: &State, inventory: &Inventory, main: Option<&str>) 
                 // Recovery can finish a build before it has populated its result block.
                 if result.status != crate::result::Status::Infra || build.as_object().is_none_or(|b| !b.is_empty()) {
                     let build: crate::result::BuildBlock = serde_json::from_value(build.clone())?;
-                    keys.extend(build.artifact.map(|artifact| artifact.key));
+                    if let Some(artifact) = build.artifact {
+                        if !artifact.reused && result.schema == "rounds.result/1" && digest(&artifact.key) {
+                            let path = state.path(format!("artifacts/{}", artifact.key))?;
+                            if path.try_exists()?
+                                && !state
+                                    .path(path.join(crate::artifact::BuildProvenance::FILE))?
+                                    .try_exists()?
+                            {
+                                objects
+                                    .legacy_artifacts_by_original_run
+                                    .insert(entry.id.clone(), artifact.key.clone());
+                            }
+                        }
+                        keys.insert(artifact.key);
+                    }
                     keys.extend(build.compare.into_iter().flatten().map(|side| side.base_key));
                 }
             }
