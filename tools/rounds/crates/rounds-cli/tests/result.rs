@@ -771,6 +771,7 @@ fn help_lists_commands_in_design_order() {
             "rounds review <ref> --verdict accepted|changes --findings <file>\n",
             "rounds review show <ref|tree>\n",
             "rounds review override <tree> --reason <text>\n",
+            "rounds merge <ref> [<ref>...] | --push\n",
             "rounds run <tree> (--tests <names> | --card <card>) [--profile <name>] [--slot c0N] [--cold] [--priority <0-9>] [--no-post] [--no-wait]\n",
             "rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]\n",
             "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\n",
