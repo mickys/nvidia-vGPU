@@ -226,7 +226,7 @@ fn check_run_allowed_uses_installed_map_and_exact_review() {
         fs::create_dir_all(installed.join("config")).unwrap();
         fs::write(installed.join("config/risk.toml"), MAP).unwrap();
         let executable = installed.join("rounds-test");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        crate::tests::copy_executable(&std::env::current_exe().unwrap(), &executable);
         let output = std::process::Command::new(executable)
             .env(CHILD, "1")
             .args([

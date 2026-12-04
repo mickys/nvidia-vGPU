@@ -860,7 +860,15 @@ fn install_wine_toolchain(state: &State, manifest: &str, target: &Path, script: 
     fs::create_dir_all(root.join("bin")).unwrap();
     if let Some(script) = script {
         let target = root.join("bin/wineserver-stable");
-        fs::write(&target, script).unwrap();
+        // Open the script for writing in the shell, outside the parallel test harness.
+        assert!(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-fixture", script])
+                .arg(&target)
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::set_permissions(target, fs::Permissions::from_mode(0o555)).unwrap();
     }
     symlink(target, root.join("bin/wineserver")).unwrap();

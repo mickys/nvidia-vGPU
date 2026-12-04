@@ -47,6 +47,20 @@ pub fn sha256(mut reader: impl Read) -> io::Result<String> {
 mod tests {
     use super::sha256;
 
+    #[cfg(unix)]
+    pub(crate) fn copy_executable(source: &std::path::Path, destination: &std::path::Path) {
+        // Keep the writable descriptor inside cp so sibling forks cannot inherit it.
+        assert!(
+            std::process::Command::new("/usr/bin/cp")
+                .args(["--remove-destination", "--"])
+                .arg(source)
+                .arg(destination)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     #[test]
     fn hashes_empty_input() {
         assert_eq!(
