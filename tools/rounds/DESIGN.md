@@ -1,11 +1,11 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.4 revision 7, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
+Status: contract v7.4 revision 8, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
 PT-33-2, the review PT-01-22 gap and the deferred N2 and N5, the PT-12-3 review items a–f, PT-10-2, PT-11-1, PT-18-6, PT-09-2,
 PT-07-8, PT-35-1 and PT-23-6; revision 2 after review PT-01-23 and PT-12-4; revision 3 after review PT-01-24 (A1–A3,
 S1–S7, nits 1–8), the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11; revision 4 after review
 PT-01-25 (B1–B4, S1–S5, nits 1–7), PT-38-10 F1/F5, PT-34-2 (lock `post-<job-id>`, ancestry) and PT-12-5 (F12, F14); revision 5 after review PT-01-26 (B1, B2,
-S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; revision 8 after review PT-01-29 (S1, nits 1–5); v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
 after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
@@ -547,7 +547,8 @@ steps.jsonl       one line per step start and end, appended and fsynced. A start
                   PT-09-5's form), and `retry`, {step: "end-1-scheduler", op: "retry", ts}, one per timed-out
                   30 s `scheduler` attempt of end step 1 (PT-15-9's form). Every rule that reads steps from
                   the journal (8.3 b case 4 step 1, the `tool-recovered` step, a new step's "previous step
-                  ended" check) skips note lines.
+                  ended" check, 16.11 D1's `queue list` `step`; v7.4 r8, review PT-01-29 nit 4) skips note
+                  lines.
 scratch/          TMPDIR=TMP=TEMP=scratch/tmp and WINEPREFIX=scratch/wine: the job's only Wine TMPDIR and
                   prefix (8.5), shared by every build side and gate suite of the job; CARGO_HOME,
                   CARGO_TARGET_DIR, build dirs, clones; logs/multicall.jsonl of a build (6.2, v7.2).
@@ -2027,7 +2028,8 @@ rounds gc [--apply] [--report]
   `removing` line and removes the path. Then it releases `scheduler`. Every later removal appends its `removing`
   line only under the lock that guards it, right before it acts: a WIP ref under `mirror`, after reading
   `tmp/jobs/`, `state/queue/` and `state/gate/` again and keeping any ref whose tree a job directory, a queued job
-  or a gate pointer now names; a toolchain under `toolchain`, after the item 8 read of `tmp/jobs/` ("Toolchain
+  or a gate pointer now names (for a job directory or a queued job, its `inputs.tree` or its non-null
+  `inputs.base_tree`, so a queued `--compare` naming a WIP base keeps that ref; v7.4 r8, review PT-01-29 nit 5, 16.3); a toolchain under `toolchain`, after the item 8 read of `tmp/jobs/` ("Toolchain
   removal"; with `toolchain` held, no toolchain `removing` line is written); a snapshot through `rounds host`,
   which records it in the Edi ledger. No `removing` line is therefore left for a removal the run did not make, and
   rule (a) of 8.3 completes only removals that were decided under their own lock (v7.3 revision 11, review
@@ -2991,7 +2993,7 @@ for `toolchain_check`, through a PT-07 verifier entry point that returns the ful
 
 ```
 { "artifact": {"key","key_text","path","manifest_sha256","reused": bool,
-               "versions": {"driver_ver","file_version","iso_label"}},
+               "versions": {"driver_ver","file_version","iso_label"}} | null,
   "repro": {"checked": bool, "identical": bool, "outcome": "identical|masked-codeview|different",
             "reason": "rsds|multicall-log|replay-mismatch|replay-failed|scratch|toolchain"|null,
             "reason_detail": str|null,
@@ -3005,8 +3007,13 @@ for `toolchain_check`, through a PT-07 verifier entry point that returns the ful
 ```
 
 v7.4 r7 (PT-09-5 review F2): `artifact` is nullable. It is null when the job published and reused no artifact for
-its key, for example a `fail` from a side A or plain-build compile error or a failed candidate validation (nothing
-built). `repro`, `compare` and `compare_unmatched` are then null unless 4.3 already recorded them. A failed compile
+its key, for example a `fail` from a side A or plain-build compile error, or a `fail` because the candidate tree's
+`windrivers2/profiles.toml` (6.6) or its build inputs could not be read or parsed once the job existed (nothing
+built; v7.4 r8, review PT-01-29 nit 3: PT-09-5's "candidate validation"). `repro`, `compare` and
+`compare_unmatched` are then null unless 4.3 already recorded them. In a `--compare` job (v7.4 r8, nit 3; PT-10)
+the compare build is never an artifact (4.3), so `artifact` is the base side's artifact of the first `compare[]`
+entry, published or reused in the job; it is null when `compare` is `[]` or that base side published and reused
+nothing. Every compared base key is in `compare[].base_key`. A failed compile
 therefore writes `{"artifact": null, "compare": null, "compare_unmatched": null, "repro": null}`, never `{}`. A
 `build` job has no `invalid` path in 4.3; the same rule would apply. The reader accepts `{}` only for `infra`
 (recovery before the producer wrote a block), as before. No result with a null `artifact` was written before r7, so
@@ -3057,8 +3064,28 @@ run by `case-compare`, with the outcome of 6.4 "Direction".
   "quarantine": {"reason": "xid|xid-unattributed|foreign-change|uncertain-guest", "xid": int|null, "pid": int|null, "mdev": str|null, "journal": path|null} | null }
 ```
 
-The run status is the worst test status, ordered `quarantined > invalid > infra > fail > pass`. A test that did not run
+The **verdict status** is the worst test status, ordered `quarantined > invalid > infra > fail > pass` (`pass` when
+no test ran), raised to `invalid` when the binding is bad (6.3) unless it is `quarantined`. A test that did not run
 because of an earlier status is `not-run` and does not change the order.
+
+Run status (v7.4 r8, review PT-01-29 S1, coordinator decision; replaces "the run status is the worst test status"):
+
+- A run status of `pass`, `fail` or `invalid` **equals** the verdict status.
+- `infra` and `quarantined` are set by the job and may carry tests with **any** recorded status, `pass` included:
+  a cancel (end step 1 of 3.3 turns `pass`, `fail` or `invalid` into `infra` with `cancelled`; 16.11 D5), a
+  recovery (`tool-recovered`, 8.3 b case 4, after `binding.json` existed; or `quarantined` set by a recovery
+  hook), or any other infra event after tests ran. Tests keep the statuses they recorded (3.3 step 1; r5 PT-15
+  row of 16.9); the job's status is never written back into its tests.
+- The reader (`validate_run`) keeps exactly these consistency checks for a `run` result:
+  1. a status of `pass`, `fail` or `invalid` equals the verdict status (so a `pass` with a non-`pass` test, or with
+     a bad binding, is refused);
+  2. `binding` is null only for `infra` or `quarantined` with every test `not-run` (6.3, 16.6);
+  3. the block and binding types, and every evidence path (tests, collectors, `ring_log`, `quarantine.journal`),
+     as before.
+  It makes no check between an `infra` or `quarantined` status and the test statuses or the binding.
+- Other kinds follow the same rule: `infra` and `quarantined` may carry suites or sides with any recorded status. The
+  `gate` check ("a passing gate contains only passing suites") constrains only `pass`; the `build` block has no
+  status check.
 
 `merge` block: `{refs: [{ref, old_tree, new_tree, patch_id, review_id, carried_review: bool, gate_job, commit}], main_before, main_after, pushed: bool}`.
 
@@ -4114,7 +4141,8 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
        `rounds host` treats EOF on its stdin as cancellation (10.1) and releases its locks. The next host step for
        that slot waits on the Edi per-slot lock (10.1) within its own timeout (8.4), so it never overlaps the dying
        one; if the lock is not free in time, it ends `infra`.
-    3. Append the infra event `tool-recovered` with the last step.
+    3. Append the infra event `tool-recovered` with the last step (note lines skipped, 3.3; v7.4 r8, review
+       PT-01-29 nit 4).
     4. **Native resources** (rule f): run the registered recovery hook of each resource in `job.json.resources`, in
        the order of (f). A hook may add infra events and evidence and may set the status to `quarantined`.
     5. Finish through the end steps 1–5 of 3.3: rewrite `job.json` as `done:infra` (or `done:quarantined` if a hook
@@ -5734,14 +5762,16 @@ v7.4 revision 1: the items each card gains are listed in 16.9 and belong to that
 
 ### 15.2 Open
 
-**Open after v7.4 revision 6** (the Q1 and 16.10 D2 items unchanged from revision 3; the X01 order item added in
-revision 5; nothing added in revision 6).
+**Open after v7.4 revision 8** (the Q1 and 16.10 D2 items unchanged from revision 3; the X01 order item added in
+revision 5 and extended in revision 8 for `build.artifact`; nothing added in revisions 6 and 7).
 
 - **Owner question Q1 (pending owner confirmation).** Windows Update registry pins are written as the coordinator
   directed: recorded by the first recipe build, inherited and checked by later builds, never set (16.1 "Registry
   pins"). PT-29 builds against this rule; an owner answer that differs is a contract change.
 - **Coordinator action (16.10 D1, 16.12 F14).** X01 merge order: PT-34's reader patch accepting suite status
-  `not-run` merges no later than PT-12's writer.
+  `not-run` merges no later than PT-12's writer. v7.4 r8 (review PT-01-29 nit 2): PT-34's reader patch making
+  `build.artifact` nullable (`Option<Artifact>`, 6.1 r7) merges no later than PT-09's first writer of
+  `artifact: null`.
 - **Coordinator action (16.10 D2).** Create the scratch card `PT-34 board recordings (scratch)` on the thread board
   and name it on PT-34; PT-34's write recordings wait for it.
 - **Deferred to PT-21 (interim decision written, 16.8).** Collector input bindings, output names and status
@@ -6626,6 +6656,11 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | **r7** PT-15 | `retry` note line form `{step: "end-1-scheduler", op: "retry", ts}` adopted as in PT-15-9 (3.3); `tree-check` also checks a non-null `inputs.base_tree` after `inputs.tree` in the same `mirror` hold (16.3); test: a `--compare` job whose base tree is missing ends `infra` `tree-removed` with `detail.tree` the base tree; mutant: base tree unchecked. Whichever of PT-09 and PT-15 lands second keeps both note ops in one `StepOp` and skips both wherever steps are read (3.3). |
 | **r7** PT-33 | The `gc --apply` ref re-read under `mirror` keeps a ref whose tree is a job's `inputs.base_tree` (16.3); no change if it already reads both. |
 | **r7** PT-22 | D2 wording only: the waiter defers in D4 dispatch order (priority first); the D2 ordering test frees memory for one build only (16.11 D2). |
+| **r8** PT-34 | `validate_run` per 6.1 "Run status": `pass`/`fail`/`invalid` equal the verdict status; `infra` and `quarantined` accepted with any test statuses and any binding match; null binding only for `infra`/`quarantined` with every test `not-run`; evidence and type checks unchanged. Tests: a cancelled run (`infra`, event `cancelled`, every test `pass`) decodes and `show` exits as for any readable `infra` result (16.10 D5); a recovered run (`infra`, `tool-recovered`, a `pass` test, binding present) decodes; a cancelled run with a binding mismatch (`infra`, a `match: false`) decodes; a `pass` run with a `fail` test is still refused (exit 3). Mutant: the old rule (status equals the worst test status for every status), caught by the cancelled-with-pass test. **Ownership:** PT-29-4 is making this shared validation change now (`tmp/qualification-queue/PT-29/`, in progress); whichever of PT-29-4 and PT-34 lands first owns it, and the other drops its copy. |
+| **r8** PT-10 | `--compare` `build.artifact` is the first `compare[]` entry's base-side artifact, null when `compare` is `[]` or that side published and reused nothing (6.1); no change if PT-10-2's writer already does this. |
+| **r8** PT-09 | None: "candidate validation" is now defined in 6.1 (profiles or build inputs unreadable after the job exists, `fail`, `artifact: null`). |
+| **r8** PT-33 | The ref keep rule of 4.14 also counts a queued job's `inputs.base_tree` (as 16.3 r7 for live jobs); no change if the re-read already reads both fields of queue files. |
+| **r8** PT-22 | `queue list` `step` skips note lines when it reads the journal (3.3); no change while it does not read the journal. |
 
 ### 16.10 Result readers, the board and `result` exit codes (PT-34-1 review D1–D9)
 
@@ -6663,10 +6698,11 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
       as held by a non-Done card, and the next `gc --apply` that reads the card Done appends a new `card-done` line
       with a real boundary (4.14: the card then holds entries above its boundary);
     - `admission` numbers: nullable, not optional (16.10 D7); a writer always writes them.
-  - **Enum values added within a major** (for example the suite status `not-run`, 16.12 F14): the readers'
-    acceptance merges **no later than** the first writer (v7.4 r5, nit 2; for `not-run`, PT-34's reader patch is
-    merged before or together with PT-12's writer, an X01 order note), so only a rolled-back tool can meet one; it
-    refuses it (D5's "invalid" row).
+  - **Enum values or nullability added within a major** (for example the suite status `not-run`, 16.12 F14, or the
+    nullable `build.artifact`, 6.1 r7): the readers' acceptance merges **no later than** the first writer (v7.4
+    r5, nit 2; extended to nullability in v7.4 r8, review PT-01-29 nit 2; for `not-run`, PT-34's reader patch is
+    merged before or together with PT-12's writer, and for `artifact: null` before or together with PT-09's, X01
+    order notes in 15.2), so only a rolled-back tool can meet one; it refuses it (D5's "invalid" row).
   - Two reader classes stay **lenient** without defaults (unknown fields ignored; every field the reader uses must be
     present with its type): Edi `rounds.host/1` replies (the Edi binary is deployed separately by `self deploy-host`
     and may be newer), and `t3-kb` replies (external).
@@ -6903,7 +6939,8 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     marker exists, a status of `pass`, `fail` or `invalid` becomes `infra` (4) with infra event `cancelled`; an
     `infra` status keeps `infra` and gains `cancelled` unless it already has one (a marker seen at a step boundary);
     `quarantined` stays `quarantined` (a quarantine outranks a cancel) and gains `cancelled` (v7.4 r6, nit 1: at
-    most one `cancelled` event). A cancel line therefore describes a job that ended with `cancelled`, for every job
+    most one `cancelled` event). Tests keep their recorded statuses, so an `infra` result may carry `pass` tests
+    (6.1 "Run status", v7.4 r8). A cancel line therefore describes a job that ended with `cancelled`, for every job
     that reaches end step 1; a job killed after the marker and before end step 1 is ended by recovery (8.3 b case
     4), unchanged, without the event.
   - **Job end step 5** keeps its own `scheduler` hold for the slot release (D9) and the removal of
@@ -7458,3 +7495,15 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   outside `infra`; **F1:** build logs are evidence `kind` `log` (6.1). **PT-15-9:** `tree-check` also checks a
   non-null `inputs.base_tree` (16.3). Builder rows in 16.9 r7. New names: note ops `admission`, `retry`; step
   `end-1-scheduler`. Q1 stays pending owner confirmation.
+- 2026-12-04, v7.4 revision 8 (PT-01-30, card #443, on base `ab4cf6552`): review PT-01-29 S1 and nits 1–5. **S1**
+  (coordinator decision): 6.1 "Run status" replaces "the run status is the worst test status": `pass`, `fail` and
+  `invalid` equal the verdict status (worst test, raised to `invalid` by a bad binding); `infra` and `quarantined`
+  are set by the job (cancel, recovery, other infra events after tests ran) and may carry tests with any recorded
+  status, `pass` included; the reader keeps exactly the listed checks; the same holds for other kinds (6.1, D5).
+  **Nit 1:** `artifact` is `{…} | null` in the 6.1 block. **Nit 2:** reader-before-writer extended to nullability,
+  with the X01 order note for `build.artifact` (15.2, 16.10 D1). **Nit 3:** "candidate validation" defined, and
+  `artifact` in a `--compare` job is the first `compare[]` entry's base-side artifact or null (6.1). **Nit 4:** the
+  3.3 journal reader list names 16.11 D1's `queue list` `step`; 8.3 b case 4 step 3 skips note lines. **Nit 5:**
+  4.14's ref keep rule counts a queued or live job's `inputs.base_tree`. Builder rows in 16.9 r8 (PT-34 owns the
+  `validate_run` change unless PT-29-4 lands it first). No new field, enum, command or file names ("verdict status" is a
+  prose term). Q1 stays pending owner confirmation.
