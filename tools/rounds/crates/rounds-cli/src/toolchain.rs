@@ -159,14 +159,15 @@ fn execute_command(state: &State, root: &Path, caller: &Caller, args: &[OsString
     match args {
         [verify, name] if verify == "verify" => verify_toolchain(&toolchains, &name.to_string_lossy()),
         [verify] if verify == "verify" => {
-            let config = fs::read_to_string(root.join("src/tools/rounds/config/rounds.toml"))?;
-            let config: toml::Value = config.parse().map_err(io::Error::other)?;
-            let digest = config
-                .get("toolchain")
-                .and_then(|table| table.get("driver"))
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| refusal("missing [toolchain].driver"))?;
-            verify_toolchain(&toolchains, digest)
+            let config = fs::read_to_string(root.join("src/tools/rounds/config/rounds.toml")).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    refusal("missing tools/rounds/config/rounds.toml")
+                } else {
+                    error
+                }
+            })?;
+            let digest = configured_driver(&config)?;
+            verify_toolchain(&toolchains, &digest)
         }
         [list] if list == "list" => {
             let mut rows = Vec::new();
@@ -233,6 +234,50 @@ fn execute_command(state: &State, root: &Path, caller: &Caller, args: &[OsString
             ))
         }
         _ => Err(usage()),
+    }
+}
+
+fn configured_driver(config: &str) -> io::Result<String> {
+    let config: toml::Table = toml::from_str(config).map_err(io::Error::other)?;
+    let digest = config
+        .get("toolchain")
+        .and_then(|table| table.get("driver"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| refusal("missing [toolchain].driver"))?;
+    if digest.len() != 64 || !digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(refusal("invalid [toolchain].driver"));
+    }
+    Ok(digest.into())
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn digestless_verify_reads_standard_toolchain_table() {
+        let digest = "a".repeat(64);
+        let config = format!(
+            r#"[toolchain]
+driver = "{digest}"
+rust = "rust-1.100.0"
+[budget]
+build_jobs = 4
+"#
+        );
+        assert_eq!(configured_driver(&config).unwrap(), digest);
+        assert!(
+            configured_driver("[toolchain]\ndriver = 1")
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+        assert!(
+            configured_driver("[toolchain]\ndriver = \"no\"")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid")
+        );
     }
 }
 

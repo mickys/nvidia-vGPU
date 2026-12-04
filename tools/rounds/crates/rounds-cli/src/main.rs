@@ -4,6 +4,8 @@ use std::process::ExitCode;
 const VERSION: &str = concat!("rounds ", env!("CARGO_PKG_VERSION"), " (dev)");
 const USAGE: &str = "Usage: rounds [--help | --version]";
 
+#[cfg(target_os = "linux")]
+mod gate;
 #[cfg(unix)]
 const COMMAND_HELP: &[&str] = &[
     "rounds work start <card> [--ref <queue-ref>]",
@@ -13,11 +15,14 @@ const COMMAND_HELP: &[&str] = &[
     "rounds build --which <version>",
     #[cfg(target_os = "linux")]
     "rounds toolchain <import|verify|list>",
+    #[cfg(target_os = "linux")]
+    "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]",
     "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
     "rounds result show <job> [--candidate <commit>]",
     "rounds result diff <job-a> <job-b> [--candidate <commit>]",
     "rounds result post <job> [--card <card>]",
     "rounds result verify <job>",
+    "rounds migration check [--cutover] [--tree <tree>]",
     "rounds --version",
     "rounds status",
     "rounds serve",
@@ -32,6 +37,8 @@ mod r#gen;
 mod host;
 #[cfg(unix)]
 mod local;
+#[cfg(unix)]
+mod migration;
 #[cfg(unix)]
 use rounds_core::record;
 #[cfg(unix)]
@@ -55,10 +62,13 @@ fn main() -> ExitCode {
         return ExitCode::from(r#gen::multicall(&args));
     }
     #[cfg(target_os = "linux")]
-    if let Some(code) = executable
-        .as_deref()
-        .and_then(|program| toolchain::multicall(program, &args))
-    {
+    if let Some(code) = name.and_then(|name| {
+        gate::deny_stub(name, &args).or_else(|| {
+            executable
+                .as_deref()
+                .and_then(|program| toolchain::multicall(program, &args))
+        })
+    }) {
         return code;
     }
     #[cfg(unix)]
@@ -82,6 +92,14 @@ fn main() -> ExitCode {
         return ExitCode::from(record::reaper_entry(rest));
     }
     match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [arg, request] if arg == gate::VERIFY_WORKER => {
+            return ExitCode::from(gate::verify_worker(std::path::Path::new(request)));
+        }
+        #[cfg(target_os = "linux")]
+        [arg, request] if arg == gate::SUITE_WORKER => {
+            return ExitCode::from(gate::worker(std::path::Path::new(request)));
+        }
         [arg] if arg == OsStr::new("--version") => println!("{VERSION}"),
         [arg] if arg == OsStr::new("--help") => {
             println!("{USAGE}");
@@ -139,6 +157,8 @@ fn main() -> ExitCode {
                 "gen",
                 "queue",
                 "serve",
+                "migration",
+                "gate",
             ]
             .contains(&first.to_str().unwrap_or_default()) =>
         {

@@ -1,0 +1,85 @@
+schema = 1
+
+[[suite]]
+name = "make-test"
+needs = ["host"]
+make = ["-C", "windrivers2", "test"]
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "wddm-check"
+needs = ["wdk"]
+make = ["-C", "windrivers2", "wddm-check"]
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "test-umd"
+needs = ["mingw", "wine"]
+make = ["-C", "windrivers2", "test-umd"]
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "present-pitch"
+needs = ["wdk", "mingw", "wine"]
+make = ["-C", "windrivers2", "test-wddm-present-pitch"]
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "python-tests"
+needs = ["host", "mingw", "wine"]
+builtin = "python-tests"
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "c-tests"
+needs = ["host"]
+make = ["-C", "windrivers2", "test-c"]
+timeout_s = 600
+results = "rounds-ctest"
+
+[[suite]]
+name = "tool-lint"
+needs = ["rust", "mingw"]
+builtin = "tool-lint"
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "tool-tests"
+needs = ["rust"]
+builtin = "tool-tests"
+timeout_s = 1800
+results = "cargo-test"
+
+[[suite]]
+name = "manifests"
+needs = ["host", "mingw"]
+builtin = "manifests"
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "migration-ledger"
+needs = ["host"]
+builtin = "migration-ledger"
+timeout_s = 1800
+results = "exit"
+
+[[suite]]
+name = "inventory-live"
+needs = ["host", "rust"]
+builtin = "inventory-live"
+timeout_s = 900
+results = "cargo-test"
+
+[[suite]]
+name = "offline-goals"
+needs = ["host", "wdk", "wine", "mingw"]
+builtin = "offline-goals"
+timeout_s = 5400
+results = "exit"

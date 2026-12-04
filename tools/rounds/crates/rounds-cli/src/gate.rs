@@ -1,0 +1,1014 @@
+mod ctest;
+mod suite;
+
+use crate::local::{error, json_output};
+use rounds_core::admission::{AdmissionWait, Decision};
+use rounds_core::job::{LocalStep, Measurement, StepOutcome};
+use rounds_core::result::{Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Role, Status, Tool};
+use rounds_core::state::{State, utc_now};
+use rounds_core::toolchain::Verified;
+use rounds_core::work::{Error, git, parse_card};
+use rounds_core::{sha256, sha256_file};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub use suite::{SUITE_WORKER, deny_stub, worker};
+pub const VERIFY_WORKER: &str = "__rounds-gate-verify";
+
+const RUST: &str = "rust-1.100.0";
+const CHANGE_CHECKS: &[&str] = &["fails-on-base", "mutants", "default-unchanged"];
+
+#[derive(Default, Serialize)]
+struct Request {
+    tree: String,
+    base: Option<String>,
+    card: Option<u32>,
+    suite: Vec<String>,
+    no_cache: bool,
+    no_wait: bool,
+}
+
+impl Request {
+    fn parse(args: &[OsString]) -> Result<Self, Error> {
+        let bad = || error(64, "invalid gate arguments");
+        let value = |arg: &OsString| {
+            arg.to_str()
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .map(str::to_owned)
+                .ok_or_else(bad)
+        };
+        let [tree, tail @ ..] = args else {
+            return Err(bad());
+        };
+        let mut args = tail;
+        let mut request = Self {
+            tree: value(tree)?,
+            ..Self::default()
+        };
+        loop {
+            args = match args {
+                [] => return Ok(request),
+                [flag, tail @ ..] if flag == "--no-cache" && !request.no_cache => {
+                    request.no_cache = true;
+                    tail
+                }
+                [flag, tail @ ..] if flag == "--no-wait" && !request.no_wait => {
+                    request.no_wait = true;
+                    tail
+                }
+                [flag, arg, tail @ ..] if flag == "--base" && request.base.is_none() => {
+                    request.base = Some(value(arg)?);
+                    tail
+                }
+                [flag, arg, tail @ ..] if flag == "--card" && request.card.is_none() => {
+                    request.card = Some(parse_card(&value(arg)?).ok_or_else(bad)?);
+                    tail
+                }
+                [flag, arg, tail @ ..] if flag == "--suite" => {
+                    request.suite.push(value(arg)?);
+                    tail
+                }
+                _ => return Err(bad()),
+            };
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Registry {
+    schema: u32,
+    suite: Vec<suite::Suite>,
+}
+
+#[derive(Deserialize)]
+struct Identity {
+    schema: String,
+    tool_id: String,
+    commit: String,
+}
+
+#[derive(Deserialize)]
+struct Config {
+    toolchain: Toolchains,
+    budget: Budget,
+}
+
+#[derive(Deserialize)]
+struct Toolchains {
+    driver: Option<String>,
+    rust: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Budget {
+    build_jobs: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachePointer {
+    tree: String,
+    key_text: String,
+    job_id: String,
+    status: Status,
+}
+
+fn infra(err: impl std::fmt::Display) -> Error {
+    error(4, err.to_string())
+}
+
+fn config<T: serde::de::DeserializeOwned>(dir: &Path, file: &str) -> Result<T, Error> {
+    let text = fs::read_to_string(dir.join("config").join(file)).map_err(infra)?;
+    toml::from_str(&text).map_err(infra)
+}
+
+#[derive(Serialize, Deserialize)]
+struct VerifyRequest {
+    toolchains: PathBuf,
+    driver: Option<String>,
+    needs_driver: bool,
+    needs_rust: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Check {
+    digest: Option<String>,
+    status: String,
+    failures: Vec<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Verification {
+    driver: Check,
+    rust: Check,
+    rust_digest: Option<String>,
+    diagnostics: Vec<String>,
+}
+
+fn check_toolchain(
+    root: &Path,
+    name: Option<&str>,
+    needed: bool,
+    diagnostics: &mut Vec<String>,
+) -> (Check, Option<Verified>) {
+    let mut check = Check {
+        digest: name.map(str::to_owned),
+        status: "not-needed".into(),
+        failures: vec![],
+    };
+    if !needed {
+        return (check, None);
+    }
+    let result = match name {
+        Some(name)
+            if name == RUST
+                || (name.len() == 64 && name.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))) =>
+        {
+            root.join(name)
+                .try_exists()
+                .and_then(|exists| exists.then(|| Verified::open(root, name)).transpose())
+        }
+        Some(_) => Err(io::Error::other("invalid toolchain digest")),
+        None => Ok(None),
+    };
+    match result {
+        Ok(Some(verified)) => {
+            check.status = "verified".into();
+            (check, Some(verified))
+        }
+        Ok(None) => {
+            check.status = "absent".into();
+            (check, None)
+        }
+        Err(err) => {
+            check.status = "failed".into();
+            diagnostics.push(format!("{name:?}: {err}"));
+            let reason = err.to_string();
+            let path = reason
+                .split_once(" modified: ")
+                .map_or_else(|| name.unwrap_or("toolchain").to_owned(), |(_, path)| path.to_owned());
+            check.failures.push(json!({"path":path,"expected":null,"actual":null}));
+            (check, None)
+        }
+    }
+}
+
+pub fn verify_worker(request: &Path) -> u8 {
+    let result = (|| -> io::Result<bool> {
+        let config: VerifyRequest = serde_json::from_slice(&fs::read(request)?)?;
+        let mut diagnostics = Vec::new();
+        let (driver, _) = check_toolchain(
+            &config.toolchains,
+            config.driver.as_deref(),
+            config.needs_driver,
+            &mut diagnostics,
+        );
+        let (rust, verified) = check_toolchain(&config.toolchains, Some(RUST), config.needs_rust, &mut diagnostics);
+        let report = Verification {
+            driver,
+            rust,
+            rust_digest: verified.as_ref().map(|rust| rust.digest().to_owned()),
+            diagnostics,
+        };
+        fs::write(request.with_extension("result"), serde_json::to_vec(&report)?)?;
+        Ok(report.driver.status != "failed" && report.rust.status != "failed")
+    })();
+    result.map_or_else(
+        |err| {
+            eprintln!("toolchain-verify: {err}");
+            4
+        },
+        |passed| if passed { 0 } else { 4 },
+    )
+}
+
+fn key_text(tree: &str, base: Option<&str>, card: Option<u32>, tool: &Tool, driver: &str) -> String {
+    format!(
+        "rounds-gate v2\ntree {tree}\ntool {}\nrust-toolchain {}\ntoolchain {driver}\nbase {}\ncard {}\n",
+        tool.tool_id,
+        tool.rust_toolchain,
+        base.unwrap_or("none"),
+        card.map_or_else(|| "none".into(), |card| card.to_string())
+    )
+}
+
+fn outcome(statuses: &[Value]) -> Status {
+    if statuses.iter().all(|row| row["status"] == "pass") {
+        Status::Pass
+    } else {
+        Status::Fail
+    }
+}
+
+fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> {
+    let text = if json {
+        json_output(doc)?
+    } else {
+        format!(
+            "{} {} {} {}\n",
+            doc.job_id, doc.inputs.tree, doc.summary, doc.block["gate"]["cache"]["hit"]
+        )
+    };
+    Ok((text, doc.exit_code))
+}
+
+pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
+    let request = Request::parse(args)?;
+    if caller.role == Role::Publisher {
+        return Err(error(2, "role publisher may not call gate"));
+    }
+    if request.no_wait {
+        return Err(error(2, "no scheduler (rounds serve is not running)"));
+    }
+    let exe = std::env::current_exe().map_err(infra)?;
+    let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
+    let manifest: Identity =
+        serde_json::from_slice(&fs::read(installed.join("MANIFEST.json")).map_err(infra)?).map_err(infra)?;
+    if manifest.schema != "rounds.tool/1" {
+        return Err(infra("invalid installed tool manifest schema"));
+    }
+    let settings: Config = config(installed, "rounds.toml")?;
+    let jobs = settings.budget.build_jobs;
+    if !(1..=4).contains(&jobs) {
+        return Err(infra("invalid gate build_jobs"));
+    }
+    let registry: Registry = config(installed, "gate.toml")?;
+    let mut suites = registry.suite;
+    suite::validate_registry(registry.schema, &suites)?;
+
+    let mirror = state.path("mirror/vgpu-drivers.git").map_err(infra)?;
+    let tree = crate::migration::resolve(&mirror, &request.tree)?;
+    let base = request
+        .base
+        .as_deref()
+        .map(|base| crate::migration::resolve(&mirror, base))
+        .transpose()?;
+    if let Some(card) = request.card {
+        let path = format!("changes/{card}/change.toml");
+        if !git(&mirror, ["ls-tree", "-r", &tree, "--", &path])?.is_empty() {
+            if base.is_none() {
+                return Err(error(2, "change-dependent checks require --base"));
+            }
+            for name in CHANGE_CHECKS {
+                suites.push(suite::Suite::builtin(name));
+            }
+        }
+    }
+    for name in &request.suite {
+        if !suites.iter().any(|suite| &suite.name == name) {
+            return Err(error(2, format!("unknown suite {name}")));
+        }
+    }
+    let covered_goals = suites
+        .iter()
+        .flat_map(suite::Suite::make_goals)
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    let full = request.suite.is_empty();
+    suites.retain(|suite| full || request.suite.contains(&suite.name));
+
+    let toolchains = state.path("toolchain").map_err(infra)?;
+    if settings.toolchain.rust.as_deref().is_some_and(|name| name != RUST) {
+        return Err(error(2, "invalid Rust toolchain name"));
+    }
+    let verify = VerifyRequest {
+        toolchains,
+        driver: settings.toolchain.driver,
+        needs_driver: suites.iter().any(suite::Suite::needs_driver),
+        needs_rust: suites.iter().any(|suite| suite.needs.iter().any(|need| need == "rust")),
+    };
+    let driver_digest = verify.driver.as_deref().unwrap_or("none");
+    let tool = Tool {
+        binary_sha256: sha256_file(&exe).map_err(infra)?,
+        rust_toolchain: "none".into(),
+        tool_id: manifest.tool_id,
+        commit: manifest.commit,
+    };
+    let mut bytes = [0; 4];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(infra)?;
+    let now = utc_now();
+    let stamp = now.replace(['-', ':'], "");
+    let job_id = format!("gate-{stamp}-{:08x}", u32::from_be_bytes(bytes));
+    let bounds = Bounds { cpus: jobs, mem_gib: 4 };
+    let request_json = serde_json::to_value(&request).map_err(infra)?;
+    let mut job = admit_gate(
+        state,
+        |admission| Document {
+            schema: "rounds.result/1".into(),
+            kind: "gate".into(),
+            job_id: job_id.clone(),
+            status: Status::Infra,
+            exit_code: 4,
+            summary: String::new(),
+            created_utc: now.clone(),
+            started_utc: now.clone(),
+            finished_utc: String::new(),
+            tool: tool.clone(),
+            caller: caller.clone(),
+            request: request_json.clone(),
+            inputs: Inputs {
+                tree: tree.clone(),
+                commit: None,
+                base_tree: base.clone(),
+                profile: None,
+                toolchain: driver_digest.into(),
+            },
+            admission,
+            timings: rounds_core::result::Timings {
+                total_ms: 0,
+                steps: vec![],
+            },
+            infra_events: vec![],
+            evidence: vec![],
+            binding: None,
+            block: BTreeMap::from([("gate".into(), json!({}))]),
+        },
+        Measurement::sample_cpu,
+        |scheduler, sample, waited_ms| scheduler.measure_admission(bounds, &sample, waited_ms),
+        std::thread::sleep,
+    )?;
+    let run = format!("runs/{job_id}");
+    let verification_request = job.scratch().join("toolchain-verify.json");
+    state.json(&verification_request, &verify).map_err(infra)?;
+    let verification_step = LocalStep {
+        wine: false,
+        name: "toolchain-verify".into(),
+        program: exe.clone(),
+        args: vec![VERIFY_WORKER.into(), verification_request.clone().into()],
+        env: vec![],
+        timeout: Duration::from_secs(600),
+        failure: Status::Infra,
+    };
+    let step = job.run_step(&verification_step, &exe).map_err(infra)?;
+    let verification = if matches!(step, StepOutcome::Exited(_))
+        && let Some(report) = optional_read(&verification_request.with_extension("result"))?
+    {
+        serde_json::from_slice::<Verification>(&report).map_err(infra)?
+    } else {
+        let incomplete = |digest: Option<String>, needed| Check {
+            digest,
+            status: if needed { "failed" } else { "not-needed" }.into(),
+            failures: if needed {
+                vec![json!({"path":"MANIFEST","expected":null,"actual":null})]
+            } else {
+                vec![]
+            },
+        };
+        Verification {
+            driver: incomplete(verify.driver.clone(), verify.needs_driver),
+            rust: incomplete(Some(RUST.into()), verify.needs_rust),
+            rust_digest: None,
+            diagnostics: vec![format!("toolchain-verify did not complete: {step:?}")],
+        }
+    };
+    if !verification.diagnostics.is_empty() {
+        let path = "logs/tool.log";
+        let log = verification.diagnostics.join("\n") + "\n";
+        state.write(format!("{run}/{path}"), log.as_bytes()).map_err(infra)?;
+        job.result_mut().evidence.push(Evidence {
+            path: path.into(),
+            sha256: sha256(log.as_bytes()).map_err(infra)?,
+            bytes: log.len() as u64,
+            kind: "log".into(),
+        });
+    }
+    let toolchain_check = json!({"driver":verification.driver,"rust":verification.rust});
+    let report_path = "evidence/gate/toolchain-verify.json";
+    let report = json_output(&toolchain_check)?;
+    state
+        .write(format!("{run}/{report_path}"), report.as_bytes())
+        .map_err(infra)?;
+    job.result_mut().evidence.push(Evidence {
+        path: report_path.into(),
+        sha256: sha256(report.as_bytes()).map_err(infra)?,
+        bytes: report.len() as u64,
+        kind: "report".into(),
+    });
+    job.result_mut().tool.rust_toolchain = verification.rust_digest.unwrap_or_else(|| "none".into());
+    let key_text = key_text(
+        &tree,
+        base.as_deref(),
+        request.card,
+        &job.result_mut().tool,
+        driver_digest,
+    );
+    let key = sha256(key_text.as_bytes()).map_err(infra)?;
+    let pointer = format!("state/gate/{key}.json");
+    let cacheable = full && !request.no_cache;
+    let mut block = json!({
+        "cache":{"key":key,"key_text":key_text,"hit":false,"source_job":null},
+        "toolchain_check":toolchain_check,
+        "suites":[],"fails_on_base":null,"mutants":null,"default_unchanged":null,"case_compare":null
+    });
+    let mut unverified = false;
+    for name in ["driver", "rust"] {
+        if block["toolchain_check"][name]["status"] == "failed" {
+            unverified = true;
+            job.result_mut().infra_events.push(InfraEvent {
+                kind: "toolchain-unverified".into(),
+                at_utc: utc_now(),
+                step: "toolchain-verify".into(),
+                detail: json!({"toolchain":name}),
+                evidence: Some(report_path.into()),
+            });
+        }
+    }
+    if unverified {
+        job.result_mut().block.insert("gate".into(), block);
+        let doc = job
+            .finish(Status::Infra, "gate toolchain verification failed")
+            .map_err(infra)?;
+        return output(&doc, json);
+    }
+    let driver = (verification.driver.status == "verified").then(|| verify.toolchains.join(driver_digest));
+    let rust = (verification.rust.status == "verified").then(|| verify.toolchains.join(RUST));
+    if cacheable && let Some((source, evidence_files)) = cached(state, &pointer, &key_text, &tree) {
+        let source_block = &source.block["gate"];
+        for (evidence, bytes) in source.evidence.into_iter().zip(evidence_files) {
+            if evidence.path == report_path {
+                continue;
+            }
+            state.write(format!("{run}/{}", evidence.path), &bytes).map_err(infra)?;
+            job.result_mut().evidence.push(evidence);
+        }
+        block["suites"] = source_block["suites"].clone();
+        for field in ["fails_on_base", "mutants", "default_unchanged", "case_compare"] {
+            block[field] = source_block[field].clone();
+        }
+        block["cache"]["hit"] = json!(true);
+        block["cache"]["source_job"] = json!(source.job_id);
+        job.result_mut().block.insert("gate".into(), block);
+        let doc = job.finish(Status::Pass, "gate passed").map_err(infra)?;
+        return output(&doc, json);
+    }
+    let (rows, infra_failure) = execute_suites(suites, |suite| {
+        let start = Instant::now();
+        let suite_dir = job.scratch().join(&suite.name);
+        let work = suite::Work {
+            suite: suite.clone(),
+            suite_dir,
+            job_scratch: job.scratch().to_owned(),
+            mirror: mirror.clone(),
+            tree: tree.clone(),
+            driver: driver.clone(),
+            rust: rust.clone(),
+            workspace: state.tmp().parent().unwrap().to_owned(),
+            jobs,
+            covered_goals: covered_goals.clone(),
+        };
+        let request_path = work.suite_dir.join("request.json");
+        let skip_reason = if work.suite.name == "default-unchanged"
+            && rounds_core::gate::default_unchanged(&job, base.as_deref().unwrap(), &tree).is_err()
+        {
+            Some("compare-unavailable")
+        } else {
+            work.missing()
+        };
+        let step = if let Some(reason) = skip_reason {
+            (None, format!("{reason}\n").into_bytes())
+        } else {
+            let mut events = Vec::new();
+            let admitted = admit_suite(
+                &work.suite,
+                &mut events,
+                || job.check_admission(&work.suite.name, bounds),
+                std::thread::sleep,
+            )?;
+            job.result_mut().infra_events.extend(events);
+            if !admitted {
+                return Ok(None);
+            }
+            state.json(&request_path, &work).map_err(infra)?;
+            eprintln!("suite outputs: {}", work.suite_dir.display());
+            let step = LocalStep {
+                wine: !work.suite.host_isolated(),
+                name: work.suite.name.clone(),
+                program: exe.clone(),
+                args: vec![SUITE_WORKER.into(), request_path.into()],
+                env: vec![],
+                timeout: Duration::from_secs(work.suite.timeout_s)
+                    // Let the worker complete the final Wine stop and publish deadline verdicts.
+                    .saturating_add(if work.suite.name == "offline-goals" {
+                        Duration::from_secs(65)
+                    } else {
+                        Duration::ZERO
+                    }),
+                failure: Status::Fail,
+            };
+            let outcome = job.run_step(&step, &exe).map_err(infra)?;
+            let stdout = read_log(&work.suite_dir.join("stdout"))?;
+            (Some(outcome), stdout)
+        };
+        let parsed = (work.suite.results == suite::Results::Ctest)
+            .then(|| ctest::parse(&step.1))
+            .flatten();
+        let status = suite_status(
+            step.0,
+            work.suite.results != suite::Results::Ctest
+                || parsed.as_ref().is_some_and(|(counts, _)| counts.failed == 0),
+        );
+        let path = format!("evidence/gate/{}/log.txt", work.suite.name);
+        let mut log = step.1;
+        log.extend(read_log(&work.suite_dir.join("stderr"))?);
+        if work.suite.results == suite::Results::Ctest && parsed.is_none() && status == "fail" {
+            log.extend_from_slice(b"missing or invalid rounds-ctest results\n");
+        }
+        state.write(format!("{run}/{path}"), &log).map_err(infra)?;
+        let hash = sha256(log.as_slice()).map_err(infra)?;
+        let (mut cases, mut failed_cases) = parsed.map_or((None, vec![]), |(counts, failed)| (Some(counts), failed));
+        if work.suite.name == "offline-goals"
+            && let Some(bytes) = optional_read(&work.suite_dir.join("offline-goals.json"))?
+        {
+            let report: Value = serde_json::from_slice(&bytes).map_err(infra)?;
+            let goals = report["goals"]
+                .as_array()
+                .ok_or_else(|| infra("invalid offline goals report"))?;
+            for row in goals {
+                let goal = row["goal"].as_str().ok_or_else(|| infra("invalid offline goal name"))?;
+                if row["status"] != "pass" {
+                    failed_cases.push(format!("offline-goals::{goal}"));
+                }
+                let goal_path = format!("evidence/gate/offline-goals/{goal}.log");
+                let log = read_log(&work.suite_dir.join(format!("{goal}.log")))?;
+                state.write(format!("{run}/{goal_path}"), &log).map_err(infra)?;
+                job.result_mut().evidence.push(Evidence {
+                    path: goal_path,
+                    sha256: sha256(log.as_slice()).map_err(infra)?,
+                    bytes: log.len() as u64,
+                    kind: "log".into(),
+                });
+            }
+            cases = Some(ctest::Counts {
+                total: goals.len() as u64,
+                passed: (goals.len() - failed_cases.len()) as u64,
+                failed: failed_cases.len() as u64,
+            });
+            let path = "evidence/gate/offline-goals/offline-goals.json";
+            state.write(format!("{run}/{path}"), &bytes).map_err(infra)?;
+            job.result_mut().evidence.push(Evidence {
+                path: path.into(),
+                sha256: sha256(bytes.as_slice()).map_err(infra)?,
+                bytes: bytes.len() as u64,
+                kind: "report".into(),
+            });
+        }
+        job.result_mut().evidence.push(Evidence {
+            path: path.clone(),
+            sha256: hash.clone(),
+            bytes: log.len() as u64,
+            kind: "log".into(),
+        });
+        let row = json!({
+            "name":work.suite.name,"needs":work.suite.needs,"status":status,"skip_reason":skip_reason,
+            "duration_ms":elapsed_ms(start),"log":{"path":path,"sha256":hash},
+            "cases":cases,"failed_cases":failed_cases
+        });
+        for name in ["src", "target", "cargo-target", "build"] {
+            let path = work.suite_dir.join(name);
+            if path.exists() {
+                state.remove(&path).map_err(infra)?;
+            }
+        }
+        let stop = status == "timeout" && work.suite.needs.iter().any(|need| need == "wine");
+        Ok(Some((row, stop)))
+    })?;
+    let status = if infra_failure { Status::Infra } else { outcome(&rows) };
+    block["suites"] = json!(rows);
+    job.result_mut().block.insert("gate".into(), block);
+    let summary = match status {
+        Status::Pass => "gate passed",
+        Status::Fail => "gate failed",
+        _ => "gate infrastructure failure",
+    };
+    let doc = publish_gate(
+        || job.finish(status, summary),
+        cacheable,
+        |status| {
+            state.json(
+                &pointer,
+                &CachePointer {
+                    tree,
+                    key_text,
+                    job_id,
+                    status,
+                },
+            )
+        },
+    )
+    .map_err(infra)?;
+    output(&doc, json)
+}
+
+fn execute_suites(
+    suites: Vec<suite::Suite>,
+    mut execute: impl FnMut(&suite::Suite) -> Result<Option<(Value, bool)>, Error>,
+) -> Result<(Vec<Value>, bool), Error> {
+    let mut rows = Vec::new();
+    let mut infra_failure = false;
+    let mut suites = suites.iter();
+    for suite in suites.by_ref() {
+        let Some((row, stop)) = execute(suite)? else {
+            // DESIGN 8.7 ends the job on a disk breach, and 16.12 F14
+            // requires rows for the refused suite and every remaining suite.
+            rows.push(not_run(suite));
+            infra_failure = true;
+            break;
+        };
+        infra_failure |= row["status"] == "infra";
+        rows.push(row);
+        if infra_failure || stop {
+            break;
+        }
+    }
+    rows.extend(suites.map(not_run));
+    Ok((rows, infra_failure))
+}
+
+fn publish_gate(
+    finish: impl FnOnce() -> io::Result<Document>,
+    cacheable: bool,
+    write_pointer: impl FnOnce(Status) -> io::Result<()>,
+) -> io::Result<Document> {
+    let doc = finish()?;
+    if cacheable && doc.status == Status::Pass {
+        write_pointer(doc.status)?;
+    }
+    Ok(doc)
+}
+
+fn suite_status(outcome: Option<StepOutcome>, valid_results: bool) -> &'static str {
+    match outcome {
+        None => "skipped-missing",
+        Some(StepOutcome::Timeout) => "timeout",
+        Some(StepOutcome::DiskLimit { .. } | StepOutcome::Cancelled | StepOutcome::TreeRemoved) => "infra",
+        Some(StepOutcome::Exited(exit)) if exit.success() && valid_results => "pass",
+        Some(StepOutcome::Exited(exit)) if exit.code() == Some(4) => "infra",
+        Some(_) => "fail",
+    }
+}
+
+fn admit_suite(
+    suite: &suite::Suite,
+    events: &mut Vec<InfraEvent>,
+    mut measure: impl FnMut() -> io::Result<Decision>,
+    mut wait: impl FnMut(Duration),
+) -> Result<bool, Error> {
+    let mut waits: Option<AdmissionWait> = None;
+    let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
+    let admitted = loop {
+        match measure().map_err(infra)? {
+            Decision::Admitted(_) => break true,
+            Decision::Cancelled => break false,
+            Decision::DiskLimit { bytes, free_bytes } => {
+                events.push(suite_event(
+                    "disk-limit",
+                    suite,
+                    json!({"bytes":bytes,"free_bytes":free_bytes}),
+                ));
+                break false;
+            }
+            Decision::Wait(reason) => AdmissionWait::record(&mut waits, reason),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
+            break false;
+        }
+        wait(remaining.min(Duration::from_secs(30)));
+    };
+    if let Some(summary) = waits {
+        events.push(summary.event(&suite.name).map_err(infra)?);
+    }
+    Ok(admitted)
+}
+
+fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
+    InfraEvent {
+        kind: kind.into(),
+        at_utc: utc_now(),
+        step: suite.name.clone(),
+        detail,
+        evidence: None,
+    }
+}
+
+fn admit_gate<'a, S>(
+    state: &'a State,
+    document: impl Fn(Admission) -> Document,
+    mut sample: impl FnMut() -> io::Result<S>,
+    mut measure: impl FnMut(&rounds_core::job::Scheduler<'_>, S, u64) -> io::Result<(Option<&'static str>, Admission)>,
+    mut wait: impl FnMut(Duration),
+) -> Result<rounds_core::job::Job<'a>, Error> {
+    let started = Instant::now();
+    let mut waits: Option<AdmissionWait> = None;
+    loop {
+        let cpu = sample().map_err(infra)?;
+        let scheduler = state.scheduler().map_err(infra)?;
+        let (reason, admission) = measure(&scheduler, cpu, elapsed_ms(started)).map_err(infra)?;
+        let Some(reason) = reason else {
+            let mut spec = document(admission);
+            if let Some(summary) = waits {
+                spec.infra_events.push(summary.event("admission").map_err(infra)?);
+            }
+            return scheduler.create_admitted(spec).map_err(infra);
+        };
+        AdmissionWait::record(&mut waits, reason);
+        // DESIGN 16.11 D2: wait in this process. PT-22 owns queue ordering and queue_seq.
+        drop(scheduler);
+        wait(Duration::from_secs(30));
+    }
+}
+
+fn read_log(path: &Path) -> Result<Vec<u8>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(err) => Err(infra(err)),
+    }
+}
+
+fn not_run(suite: &suite::Suite) -> Value {
+    json!({
+        "name":suite.name,"needs":suite.needs,"status":"not-run","skip_reason":null,
+        "duration_ms":0,"log":null,"cases":null,"failed_cases":[]
+    })
+}
+
+fn cached(state: &State, path: &str, key_text: &str, tree: &str) -> Option<(Document, Vec<Vec<u8>>)> {
+    let hit: CachePointer = serde_json::from_slice(&fs::read(state.path(path).ok()?).ok()?).ok()?;
+    if hit.tree != tree
+        || hit.key_text != key_text
+        || hit.status != Status::Pass
+        || rounds_core::job::job_id_kind(&hit.job_id) != Some("gate")
+    {
+        return None;
+    }
+    let run = format!("runs/{}", hit.job_id);
+    let result = state.path(format!("{run}/result.json")).ok()?;
+    let doc = Document::decode(&fs::read(result).ok()?).ok()?;
+    if doc.job_id != hit.job_id
+        || doc.inputs.tree != tree
+        || doc.status != Status::Pass
+        || doc.block.get("gate")?["cache"]["key_text"].as_str() != Some(key_text)
+    {
+        return None;
+    }
+    let mut files = Vec::new();
+    for evidence in &doc.evidence {
+        let path = state.path(format!("{run}/{}", evidence.path)).ok()?;
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() as u64 != evidence.bytes || sha256(bytes.as_slice()).ok()? != evidence.sha256 {
+            return None;
+        }
+        files.push(bytes);
+    }
+    Some((doc, files))
+}
+
+fn optional_read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(infra(err)),
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_document() -> Document {
+        let bytes = include_bytes!("../../../tests/fixtures/results/gate.json");
+        Document::decode(bytes).unwrap()
+    }
+
+    #[test]
+    fn in_process_gate_waits_twice_without_a_queue_file() {
+        let root = std::env::temp_dir().join(format!("rounds-gate-admission-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let mut doc = sample_document();
+        doc.evidence.clear();
+        doc.block.get_mut("gate").unwrap()["suites"] = json!([]);
+        let queue = state.path("state/queue").unwrap();
+        let mut decisions = 0;
+        let mut sleeps = 0;
+        let job = admit_gate(
+            &state,
+            |admission| Document {
+                admission,
+                ..doc.clone()
+            },
+            || Ok(()),
+            |_, (), waited_ms| {
+                let reason = [Some("disk"), Some("memory"), None][decisions];
+                decisions += 1;
+                Ok((
+                    reason,
+                    Admission {
+                        waited_ms,
+                        ..doc.admission.clone()
+                    },
+                ))
+            },
+            |delay| {
+                assert_eq!(delay, Duration::from_secs(30));
+                assert!(!queue.exists() || fs::read_dir(&queue).unwrap().next().is_none());
+                sleeps += 1;
+                assert!(sleeps <= 2, "gate did not admit after the two refusals");
+            },
+        );
+        let job = job.unwrap_or_else(|error| panic!("{}", error.reason));
+        assert_eq!(sleeps, 2);
+        let pointer = state.path("state/gate/test.json").unwrap();
+        let result = state.path(format!("runs/{}/result.json", doc.job_id)).unwrap();
+        let finished = publish_gate(
+            || {
+                assert!(!pointer.exists());
+                let finished = job.finish(Status::Pass, "gate passed")?;
+                assert!(result.is_file());
+                assert!(!pointer.exists());
+                Ok(finished)
+            },
+            true,
+            |status| {
+                assert!(result.is_file(), "cache pointer must follow result.json");
+                state.json(&pointer, &status)
+            },
+        )
+        .unwrap();
+        assert_eq!(finished.status, Status::Pass);
+        assert_eq!(finished.infra_events.len(), 1);
+        assert_eq!(finished.infra_events[0].kind, "admission-wait");
+        assert_eq!(finished.infra_events[0].step, "admission");
+        assert_wait_summary(&finished.infra_events[0]);
+        assert!(pointer.is_file());
+        assert!(!queue.exists() || fs::read_dir(&queue).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disk_limited_running_suite_is_infra() {
+        assert_eq!(
+            suite_status(
+                Some(StepOutcome::DiskLimit {
+                    bytes: 42,
+                    free_bytes: 0
+                }),
+                true
+            ),
+            "infra"
+        );
+    }
+
+    #[test]
+    fn disk_admission_retains_the_stopped_suite() {
+        let suites = ["manifests", "inventory-live", "migration-ledger"]
+            .map(suite::Suite::builtin)
+            .to_vec();
+        let mut events = vec![];
+        let (rows, infra) = execute_suites(suites, |suite| match suite.name.as_str() {
+            "manifests" => Ok(Some((json!({"name":suite.name,"status":"pass"}), false))),
+            "inventory-live" => {
+                let admitted = admit_suite(
+                    suite,
+                    &mut events,
+                    || {
+                        Ok(Decision::DiskLimit {
+                            bytes: 42,
+                            free_bytes: 0,
+                        })
+                    },
+                    |_| panic!("disk refusal must stop the gate"),
+                )?;
+                assert!(!admitted);
+                Ok(None)
+            }
+            _ => panic!("a suite started after the disk refusal"),
+        })
+        .unwrap_or_else(|error| panic!("{}", error.reason));
+        assert!(infra);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["status"], "pass");
+        assert_eq!(rows[1], not_run(&suite::Suite::builtin("inventory-live")));
+        assert_eq!(rows[2], not_run(&suite::Suite::builtin("migration-ledger")));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "disk-limit");
+    }
+
+    fn assert_wait_summary(event: &InfraEvent) {
+        let detail = event.detail.as_object().unwrap();
+        assert_eq!(detail.len(), 4);
+        assert_eq!(detail["count"], 2);
+        assert_eq!(detail["last_reason"], "memory");
+        let first = detail["first_utc"].as_str().unwrap();
+        let last = detail["last_utc"].as_str().unwrap();
+        assert!(first <= last);
+    }
+
+    #[test]
+    fn suite_waits_are_summarized_once() {
+        let mut decisions = [
+            Decision::Wait("cpu"),
+            Decision::Wait("memory"),
+            Decision::Admitted(sample_document().admission),
+        ]
+        .into_iter();
+        let mut suite = suite::Suite::builtin("manifests");
+        suite.timeout_s = 120;
+        let mut events = Vec::new();
+        assert!(
+            admit_suite(
+                &suite,
+                &mut events,
+                || Ok(decisions.next().expect("bounded decisions")),
+                |delay| assert_eq!(delay, Duration::from_secs(30)),
+            )
+            .unwrap_or_else(|error| panic!("{}", error.reason))
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "admission-wait");
+        assert_eq!(events[0].step, "manifests");
+        assert_wait_summary(&events[0]);
+    }
+
+    #[test]
+    fn key_distinguishes_base_and_card() {
+        let tool = Tool {
+            tool_id: "tool".into(),
+            commit: "commit".into(),
+            binary_sha256: "binary".into(),
+            rust_toolchain: "rust".into(),
+        };
+        let original = key_text("tree", Some("base"), Some(454), &tool, "driver");
+        assert!(original.ends_with("base base\ncard 454\n"));
+        assert_ne!(original, key_text("tree", Some("other"), Some(454), &tool, "driver"));
+        assert_ne!(original, key_text("tree", Some("base"), Some(455), &tool, "driver"));
+    }
+
+    #[test]
+    fn both_toolchain_digests_are_part_of_the_key() {
+        let mut tool = Tool {
+            tool_id: "tool".into(),
+            commit: "commit".into(),
+            binary_sha256: "binary".into(),
+            rust_toolchain: "rust1".into(),
+        };
+        let original = key_text("tree", None, None, &tool, "driver1");
+        assert_ne!(original, key_text("tree", None, None, &tool, "driver2"));
+        tool.rust_toolchain = "rust2".into();
+        assert_ne!(original, key_text("tree", None, None, &tool, "driver1"));
+    }
+}

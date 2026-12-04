@@ -335,6 +335,115 @@ mod work {
     }
 
     #[test]
+    fn migration_checks_the_selected_tree_and_reports_verdicts() {
+        let test = Fixture::new("migration");
+        let src = test.0.join("src");
+        fs::create_dir_all(src.join("windrivers2")).unwrap();
+        fs::write(src.join("windrivers2/Makefile"), ".PHONY: test\ntest:\n").unwrap();
+        fs::write(src.join("check.sh"), "#!/bin/sh\n").unwrap();
+        git(&src, &["add", "windrivers2/Makefile", "check.sh"]);
+        git(&src, &["commit", "-m", "script inventory"]);
+        let origin = git(&src, &["rev-parse", "HEAD"]);
+        fs::create_dir_all(src.join("tools/rounds")).unwrap();
+        let ledger = format!(
+            r#"[ledger]
+schema = 1
+generated_from = "{origin}"
+
+[[script]]
+path = "check.sh"
+kind = "sh"
+lines = 1
+purpose = "check"
+callers = ["make:test"]
+dest_kind = "c-test"
+dest_detail = "test"
+owner_card = "PT-12"
+status = "open"
+"#
+        );
+        let ledger_path = "tools/rounds/migration.toml";
+        fs::write(src.join(ledger_path), &ledger).unwrap();
+        git(&src, &["add", ledger_path]);
+        git(&src, &["commit", "-m", "valid ledger"]);
+        let valid = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        fs::write(
+            src.join(ledger_path),
+            ledger.replace("make:test", "make:.PHONY").replace(
+                "path = \"check.sh\"\nkind = \"sh\"",
+                "kind = \"sh\"\npath = \"check.sh\"",
+            ),
+        )
+        .unwrap();
+        git(&src, &["commit", "-am", "invalid ledger"]);
+        let content = "original helper";
+        let digest = rounds_core::sha256(content.as_bytes()).unwrap();
+        let preserved = test.0.join("tmp/migration-helpers").join(&digest).join("helper.sh");
+        fs::create_dir_all(preserved.parent().unwrap()).unwrap();
+        fs::write(&preserved, content).unwrap();
+        fs::write(
+            src.join(ledger_path),
+            format!(
+                r#"{ledger}
+[[untracked_helper]]
+path = "tmp/helper.sh"
+kind = "sh"
+lines = 1
+purpose = "helper"
+callers = ["doc:fixture"]
+dest_kind = "tool-command"
+dest_detail = "test"
+owner_card = "PT-12"
+status = "open"
+sha256 = "{digest}"
+preserved = "{}"
+"#,
+                preserved.display(),
+            ),
+        )
+        .unwrap();
+        git(&src, &["commit", "-am", "helper ledger"]);
+        let helper_tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        fs::write(
+            src.join(ledger_path),
+            ledger.replace("dest_kind = \"c-test\"", "dest_kind = \"obsolete\"") + "reason = \"superseded\"\n",
+        )
+        .unwrap();
+        git(&src, &["commit", "-am", "obsolete ledger"]);
+        let obsolete_tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        let mirror = test.0.join("tmp/mirror");
+        fs::create_dir(&mirror).unwrap();
+        git(&mirror, &["clone", "--bare", "../../src", "vgpu-drivers.git"]);
+
+        let check = |args: &[&str], code| {
+            let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+                .args(["--json", "--root"])
+                .arg(&test.0)
+                .env("ROUNDS_ROLE", "worker")
+                .env("ROUNDS_AGENT", "migration test")
+                .env_remove("ROUNDS_CARD")
+                .args(["migration", "check"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["schema"], "rounds.migration-check/1");
+            assert_eq!(report["exit_code"], code);
+            report["failures"].as_array().unwrap().clone()
+        };
+        assert!(check(&["--tree", &valid], 0).is_empty());
+        assert_eq!(check(&["--tree", &valid, "--cutover"], 1)[0]["check"], "cutover");
+        assert!(check(&["--tree", &helper_tree], 0).is_empty());
+        fs::write(preserved, "modified helper").unwrap();
+        assert_eq!(check(&["--tree", &helper_tree], 1)[0]["check"], "preserved");
+        assert_eq!(check(&["--tree", &obsolete_tree], 1)[0]["check"], "callers");
+        let failures = check(&["--tree", "main~2"], 1);
+        assert!(failures.iter().any(|row| row["check"] == "keys"));
+        assert!(failures.iter().any(|row| row["check"] == "callers"));
+    }
+
+    #[test]
     fn concurrent_clones_keep_private_git_state_and_only_drop_submitted_work() {
         let test = Fixture::new("work");
         let launch = |user| test.start(user).stdout(std::process::Stdio::piped()).spawn().unwrap();
@@ -595,7 +704,7 @@ mod work {
         let staging = test.0.join("staging");
         let inputs = test.0.join("inputs");
         fs::create_dir(&staging).unwrap();
-        assert!(Command::new("mkfifo").arg(&inputs).status().unwrap().success());
+        assert!(Command::new("/usr/bin/mkfifo").arg(&inputs).status().unwrap().success());
         let mut supervisor = test
             .command("alice")
             .env("ROUNDS_ROLE", "coordinator")
@@ -641,7 +750,7 @@ mod work {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !stopped {
-            Command::new("kill")
+            Command::new("/usr/bin/kill")
                 .args(["-KILL", &worker.to_string()])
                 .status()
                 .unwrap();

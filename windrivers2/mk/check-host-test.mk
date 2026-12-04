@@ -25,7 +25,7 @@ host-test-plan-errors := $(shell \
     $(foreach var,$(host-test-denied-paths),$(var)=/host-test-forbidden/$(var)) 2>&1)" || \
     { printf '%s\n' "$$plan" | tail -n 3; exit 1; }; \
   printf '%s\n' "$$plan" | LC_ALL=C grep -Ei \
-    -e 'host-test-forbidden|mingw|--?target[=[:space:]]+[^[:space:]]*windows' \
+    -e 'host-test-forbidden|mingw|--?target[=[:space:]]+[^[:space:]]*(windows|win32)' \
     -e '(^|[[:space:]/"'"'"';&|])(g?make|wine[[:alnum:]_-]*|lld-link|osslsigncode)([[:space:]"'"'"';&|]|$$)' \
     -e '\.(exe|sys|dll|cat)([^[:alnum:]_.-]|$$)|/(sdk|wdk)/'; \
   test "$$?" -eq 1 || exit 1; \

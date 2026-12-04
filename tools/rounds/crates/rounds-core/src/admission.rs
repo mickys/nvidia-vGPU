@@ -1,7 +1,7 @@
 //! Local admission and the recent reservations shared by CLI jobs and serve.
 
 use crate::job::{CpuSample, Measurement, job_lock_held};
-use crate::result::{Admission, Bounds, job_id_kind};
+use crate::result::{Admission, Bounds, InfraEvent, job_id_kind};
 use crate::state::{State, invalid, utc_at, utc_now};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -14,7 +14,42 @@ const RECENT_SCHEMA: &str = "rounds.recent/1";
 pub enum Decision {
     Admitted(Admission),
     Wait(&'static str),
+    DiskLimit { bytes: u64, free_bytes: u64 },
     Cancelled,
+}
+
+/// The shared 8.6 summary for queued and in-process admission waits.
+#[derive(Deserialize, Serialize)]
+pub struct AdmissionWait {
+    first_utc: String,
+    last_utc: String,
+    count: u64,
+    last_reason: String,
+}
+
+impl AdmissionWait {
+    pub fn record(summary: &mut Option<Self>, reason: &str) {
+        let now = utc_now();
+        let wait = summary.get_or_insert_with(|| Self {
+            first_utc: now.clone(),
+            last_utc: String::new(),
+            count: 0,
+            last_reason: String::new(),
+        });
+        wait.last_utc = now;
+        wait.count += 1;
+        wait.last_reason = reason.into();
+    }
+
+    pub fn event(&self, step: &str) -> io::Result<InfraEvent> {
+        Ok(InfraEvent {
+            kind: "admission-wait".into(),
+            at_utc: utc_now(),
+            step: step.into(),
+            detail: serde_json::to_value(self)?,
+            evidence: None,
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]

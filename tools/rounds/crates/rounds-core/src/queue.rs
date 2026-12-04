@@ -1,6 +1,6 @@
 //! Durable queue and slot dispatch. The guest implementation is supplied by the caller.
 
-use crate::admission::Recent;
+use crate::admission::{AdmissionWait, Recent};
 use crate::job::{
     AdmittedSlotState, CpuSample, Job, JobRecord, Measurement, Scheduler, checkpoint, job_id_kind, job_lock_held,
     read_json,
@@ -35,26 +35,9 @@ struct Waiting {
     wait: Option<AdmissionWait>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct AdmissionWait {
-    first_utc: String,
-    last_utc: String,
-    count: u64,
-    last_reason: String,
-}
-
 impl Waiting {
     fn record_refusal(&mut self, state: &State, reason: &str) -> io::Result<()> {
-        let now = utc_now();
-        let wait = self.wait.get_or_insert_with(|| AdmissionWait {
-            first_utc: now.clone(),
-            last_utc: String::new(),
-            count: 0,
-            last_reason: String::new(),
-        });
-        wait.last_utc = now;
-        wait.count += 1;
-        wait.last_reason = reason.into();
+        AdmissionWait::record(&mut self.wait, reason);
         state.json(queue_path(&self.spec.job_id)?, self)
     }
 }
@@ -68,7 +51,7 @@ pub(crate) fn queued_wait_event(state: &State, id: &str) -> io::Result<Option<In
     let path = state.path(queue_path(id)?)?;
     read_json::<QueueWait>(&path)?
         .and_then(|entry| entry.wait)
-        .map(|wait| serde_json::to_value(wait).map(wait_event).map_err(io::Error::from))
+        .map(|wait| wait.event("admission"))
         .transpose()
 }
 
@@ -952,7 +935,7 @@ pub(crate) fn run_local_with<'a>(
                     let reset = resets_slot(&spec);
                     let mut result = spec.result(admission);
                     if let Some(wait) = &wait {
-                        result.infra_events.push(wait_event(serde_json::to_value(wait)?));
+                        result.infra_events.push(wait.event("admission")?);
                     }
                     let job = admit(&scheduler, result, &mut slots)?;
                     drop(scheduler);
@@ -994,16 +977,7 @@ pub(crate) fn run_local_with<'a>(
         if seq.is_none() {
             seq = Some(next_sequence(state)?);
         }
-        let now = utc_now();
-        let wait = wait.get_or_insert_with(|| AdmissionWait {
-            first_utc: now.clone(),
-            last_utc: String::new(),
-            count: 0,
-            last_reason: String::new(),
-        });
-        wait.last_utc = now;
-        wait.last_reason = reason.into();
-        wait.count += 1;
+        AdmissionWait::record(&mut wait, reason);
         drop(scheduler);
         wait_retry();
     }
@@ -1155,7 +1129,7 @@ fn dispatch<'a>(
                     let reset = resets_slot(&entry.spec);
                     let mut result = entry.spec.result(admission);
                     if let Some(wait) = &entry.wait {
-                        result.infra_events.push(wait_event(serde_json::to_value(wait)?));
+                        result.infra_events.push(wait.event("admission")?);
                     }
                     let job = admit(&scheduler, result, &mut slots)?;
                     let send = send.clone();
@@ -1177,16 +1151,6 @@ fn dispatch<'a>(
         }
         Ok(())
     })
-}
-
-fn wait_event(detail: Value) -> InfraEvent {
-    InfraEvent {
-        kind: "admission-wait".into(),
-        at_utc: utc_now(),
-        step: "admission".into(),
-        detail,
-        evidence: None,
-    }
 }
 
 fn run_leased(

@@ -39,6 +39,7 @@ enum Command<'a> {
     Which(&'a str),
     Retry(&'a str),
     Overview,
+    Migration { tree: &'a str, cutover: bool },
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -105,7 +106,14 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         };
         #[cfg(not(target_os = "linux"))]
         let toolchain: Option<(&OsString, &[OsString])> = None;
-        let command = if toolchain.is_none() {
+        #[cfg(target_os = "linux")]
+        let gate = match args_left {
+            [command, rest @ ..] if command == "gate" => Some(rest),
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let gate: Option<&[OsString]> = None;
+        let command = if toolchain.is_none() && gate.is_none() {
             Some(parse(args_left)?)
         } else {
             None
@@ -152,11 +160,19 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
                 Ok((output, result.exit_code))
             }),
             Some(Command::Result(action)) => super::result::execute(&state, &root, caller.role, action, json),
+            Some(Command::Migration { tree, cutover }) => {
+                let mirror = state.path("mirror/vgpu-drivers.git")?;
+                let tree = super::migration::resolve(&mirror, tree)?;
+                super::migration::execute(&state, &mirror, &tree, cutover, json)
+            }
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
-            None => match toolchain.unwrap() {
-                (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
-                (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
+            None => match gate {
+                Some(args) => super::gate::execute(&state, &caller, args, json),
+                None => match toolchain.unwrap() {
+                    (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
+                    (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
+                },
             },
             #[cfg(not(target_os = "linux"))]
             None => unreachable!("toolchain commands are Linux-only"),
@@ -273,6 +289,30 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     }
     if command == "result" {
         return super::result::parse(&args[1..]).map(Command::Result);
+    }
+    if command == "migration" && sub == "check" {
+        let mut cutover = false;
+        let mut tree = None;
+        let mut tail = tail;
+        loop {
+            match tail {
+                [] => {
+                    return Ok(Command::Migration {
+                        tree: tree.unwrap_or("main"),
+                        cutover,
+                    });
+                }
+                [flag, rest @ ..] if flag == "--cutover" && !cutover => {
+                    cutover = true;
+                    tail = rest;
+                }
+                [flag, value, rest @ ..] if flag == "--tree" && tree.is_none() && is_path(value) => {
+                    tree = Some(value.to_str().ok_or_else(|| error(64, "invalid tree argument"))?);
+                    tail = rest;
+                }
+                _ => return Err(error(64, "invalid migration check arguments")),
+            }
+        }
     }
     if command != "work" {
         return Err(error(64, "invalid command"));
@@ -391,6 +431,7 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
         }
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
         Command::Serve => super::serve::serve(state),
+        Command::Migration { .. } => unreachable!("migration has its own verdict exit code"),
         Command::Which(version) => {
             if caller.role == Role::Publisher {
                 return Err(error(2, "role publisher may not call build --which"));

@@ -383,6 +383,7 @@ fn job_child() {
         _ => ("/usr/bin/true", &[]),
     };
     let step = LocalStep {
+        wine: true,
         name: "test".into(),
         program: program.into(),
         args: args.iter().map(Into::into).collect(),
@@ -495,6 +496,7 @@ fn disk_limit_stops_running_group() {
     let limit = 1 << 20;
     job.disk_limit = limit;
     let step = LocalStep {
+        wine: true,
         name: "disk".into(),
         program: "/bin/sh".into(),
         args: ["-c", "/usr/bin/truncate -s 8M sparse && /usr/bin/dd if=/dev/zero of=big bs=1M count=2 status=none && exec /usr/bin/sleep 300"].into_iter().map(Into::into).collect(),
@@ -1845,8 +1847,13 @@ fn wine_steps_share_job_prefix_and_temp() {
     let scheduler = state.scheduler().unwrap();
     let mut job = scheduler.create_admitted(spec(&fixture.1)).unwrap();
     let scratch = &JobPaths::new(&state, &fixture.1).unwrap().scratch;
-    for (name, side_home) in [("wine-first", None), ("wine-second", Some(scratch.join("verify/home")))] {
+    for (name, side_home, wine) in [
+        ("wine-first", None, true),
+        ("wine-second", Some(scratch.join("verify/home")), true),
+        ("host-only", None, false),
+    ] {
         let mut step = LocalStep {
+            wine,
             name: name.into(),
             program: "/bin/sh".into(),
             args: [
@@ -1875,7 +1882,11 @@ fn wine_steps_share_job_prefix_and_temp() {
             fs::read_to_string(scratch.join(name)).unwrap(),
             format!(
                 "{}\n{tmp}\n{tmp}\n{tmp}\n{}\n",
-                scratch.join("wine").display(),
+                if wine {
+                    scratch.join("wine").display().to_string()
+                } else {
+                    String::new()
+                },
                 side_home.unwrap_or_else(|| scratch.join("home")).display(),
                 tmp = scratch.join("tmp").display()
             )
@@ -1941,6 +1952,7 @@ fn step_home_outside_job_scratch_is_refused() {
     let paths = JobPaths::new(&state, &fixture.1).unwrap();
     let outside = state.path("home-outside-scratch").unwrap();
     let step = LocalStep {
+        wine: true,
         name: "home-outside".into(),
         program: "/usr/bin/true".into(),
         args: Vec::new(),
@@ -4506,6 +4518,7 @@ fn cancel_at_step_boundary_keeps_quarantine_and_emits_one_event() {
     drop(scheduler);
     assert_eq!(cancel_fixture(&state, &job.paths), 0);
     let step = LocalStep {
+        wine: true,
         name: "must-not-run".into(),
         program: "/missing".into(),
         args: vec![],
@@ -4621,6 +4634,7 @@ fn missing_tree_case(compare: bool, status: Status, expected: Status) {
         drop(lock);
     }
     let step = LocalStep {
+        wine: true,
         name: "compile".into(),
         program: "/missing".into(),
         args: vec![],

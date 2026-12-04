@@ -308,6 +308,19 @@ impl<'a> Scheduler<'a> {
         self.state
     }
 
+    /// Read memory, disk and recent reservations with scheduler held.
+    pub fn measure_admission(
+        &self,
+        planned: Bounds,
+        sample: &CpuSample,
+        waited_ms: u64,
+    ) -> io::Result<(Option<&'static str>, Admission)> {
+        let recent = crate::admission::Recent::read(self.state)?;
+        let measured = Measurement::read(self.state.tmp(), sample)?;
+        let (reason, admission) = measured.evaluate_with_reason(planned, &recent.bounds(), waited_ms);
+        Ok((if sample.is_stale() { Some("cpu") } else { reason }, admission))
+    }
+
     /// Admit a new job using a CPU sample taken before acquiring scheduler.
     pub fn create(
         &self,
@@ -317,20 +330,16 @@ impl<'a> Scheduler<'a> {
         waited_ms: u64,
         artifact_keys: Vec<String>,
     ) -> io::Result<Option<Job<'a>>> {
-        if sample.is_stale() {
-            return Ok(None);
-        }
-        let recent = crate::admission::Recent::read(self.state)?;
-        let measured = Measurement::read(self.state.tmp(), sample)?;
-        let (allowed, admission) = measured.evaluate(planned, &recent.bounds(), waited_ms);
-        if !allowed {
+        let (reason, admission) = self.measure_admission(planned, sample, waited_ms)?;
+        if reason.is_some() {
             return Ok(None);
         }
         spec.admission = admission;
         self.create_with_artifacts(spec, artifact_keys).map(Some)
     }
 
-    pub(crate) fn create_admitted(&self, spec: Document) -> io::Result<Job<'a>> {
+    /// Create an already measured job under scheduler and record its reservation once.
+    pub fn create_admitted(&self, spec: Document) -> io::Result<Job<'a>> {
         self.create_admitted_inner(spec, None, None)
     }
 
@@ -1235,13 +1244,17 @@ impl Job<'_> {
         } else {
             command.arg(STEP_GATE).arg(&step.program).args(&step.args);
         }
+        if step.wine {
+            command.env("WINEPREFIX", wine);
+        } else {
+            command.env_remove("WINEPREFIX");
+        }
         let mut child = command
             .env("ROUNDS_STEP", &marker)
             .env("HOME", home)
             .env("TMPDIR", &temp)
             .env("TMP", &temp)
             .env("TEMP", &temp)
-            .env("WINEPREFIX", wine)
             .env("CARGO_HOME", cargo)
             .env("CARGO_TARGET_DIR", target)
             .env("LC_ALL", "C")
@@ -1451,6 +1464,21 @@ impl Job<'_> {
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);
         }
+        if matches!(decision, crate::admission::Decision::Wait("disk")) {
+            let (bytes, free_bytes) = self.disk_usage()?;
+            return Ok(crate::admission::Decision::DiskLimit { bytes, free_bytes });
+        }
+        if let crate::admission::Decision::Admitted(admission) = &decision {
+            append(
+                &self.paths.job.join("steps.jsonl"),
+                &serde_json::json!({
+                    "step": step,
+                    "op": StepOp::Admission,
+                    "ts": admission.checked_utc,
+                    "admission": admission,
+                }),
+            )?;
+        }
         Ok(decision)
     }
 
@@ -1601,6 +1629,7 @@ impl Job<'_> {
 }
 
 pub struct LocalStep {
+    pub wine: bool,
     pub name: String,
     pub program: PathBuf,
     pub args: Vec<std::ffi::OsString>,

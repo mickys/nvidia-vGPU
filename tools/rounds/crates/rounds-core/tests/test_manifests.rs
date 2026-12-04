@@ -341,7 +341,8 @@ fn every_recorded_windows_test_recipe_is_accounted_for() {
 mod live_inventory {
     use super::*;
     use std::collections::BTreeMap;
-    use std::process::Command;
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct Rule<'a> {
@@ -443,8 +444,34 @@ mod live_inventory {
             && sweep.contains(&format!("\"{stem}\"")))
     }
 
+    fn make_output(command: &mut Command, scratch: &Path) -> std::io::Result<Output> {
+        fs::create_dir_all(scratch)?;
+        let stdout = scratch.join("stdout");
+        let stderr = scratch.join("stderr");
+        let mut child = command
+            .stdout(Stdio::from(fs::File::create(&stdout)?))
+            .stderr(Stdio::from(fs::File::create(&stderr)?))
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Output {
+                    status,
+                    stdout: fs::read(stdout)?,
+                    stderr: fs::read(stderr)?,
+                });
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Err(std::io::Error::other("make database probe timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
-    #[ignore = "requires GNU make, timeout and a private absolute TMPDIR on the Linux build host"]
+    #[ignore = "requires GNU make and a private absolute TMPDIR on the Linux build host"]
     fn live_make_inventory_matches_snapshots() {
         let scratch = fs::canonicalize(std::env::var_os("TMPDIR").expect("set private TMPDIR"))
             .expect("private TMPDIR exists")
@@ -453,9 +480,9 @@ mod live_inventory {
         let build = build.to_str().unwrap();
         let prefix = format!("{build}/");
         let root = windrivers();
-        let output = Command::new("timeout")
-            .current_dir(&root)
-            .args(["30s", "make", "-pq", "--no-print-directory"])
+        let mut make = Command::new("make");
+        make.current_dir(&root)
+            .args(["-pq", "--no-print-directory"])
             .args(["--eval=.PHONY: __inventory_probe", "--eval=__inventory_probe: ; @:"])
             .arg(format!("BUILD={build}"))
             .args(["WINDOWS_TEST_RUNNER=/bin/false", "__inventory_probe"])
@@ -464,9 +491,8 @@ mod live_inventory {
             .env_remove("MAKEFLAGS")
             .env_remove("MFLAGS")
             .env_remove("GNUMAKEFLAGS")
-            .env_remove("MAKEFILES")
-            .output()
-            .expect("run GNU make database probe");
+            .env_remove("MAKEFILES");
+        let output = make_output(&mut make, &scratch).expect("run GNU make database probe");
         assert!(
             matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty(),
             "make database probe failed ({}): {}",

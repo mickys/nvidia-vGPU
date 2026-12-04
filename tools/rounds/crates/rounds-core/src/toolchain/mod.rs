@@ -377,6 +377,10 @@ impl Verified {
         Ok(entry)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn digest(&self) -> &str {
         &self.digest
     }

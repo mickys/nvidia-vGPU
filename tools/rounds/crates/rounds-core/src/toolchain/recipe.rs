@@ -72,6 +72,30 @@ impl Build<'_> {
         use_ccache: bool,
     ) -> io::Result<()> {
         let toolchain = Verified::open(self.toolchains, self.digest)?;
+        let wine = self.scratch.canonicalize()?.join("wine");
+        let mut command = self.make_command(&toolchain, goals_and_switches, view, use_ccache, Some(&wine), None)?;
+        run(&mut command, timeout)
+    }
+
+    /// Build a gate make command to be supervised by the job runtime.
+    pub fn gate_command(&self, toolchain: &Verified, goals: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
+        self.make_command(toolchain, goals, View::Verified, false, wine, None)
+    }
+
+    /// Run a gate test program in the same build view as gate Make targets.
+    pub fn gate_program(&self, toolchain: &Verified, command: &[OsString], wine: Option<&Path>) -> io::Result<Command> {
+        self.make_command(toolchain, &[], View::Verified, false, wine, Some(command))
+    }
+
+    fn make_command(
+        &self,
+        toolchain: &Verified,
+        goals_and_switches: &[OsString],
+        view: View<'_>,
+        use_ccache: bool,
+        wine: Option<&Path>,
+        gate_program: Option<&[OsString]>,
+    ) -> io::Result<Command> {
         let scratch = self.scratch.canonicalize()?;
         let cache = self.cache.canonicalize()?.join(toolchain.digest());
         let cwd = scratch.join("src/windrivers2");
@@ -105,11 +129,13 @@ impl Build<'_> {
         if use_ccache {
             fs::create_dir_all(&cache)?;
         }
-        let wine = scratch.join("wine");
-        if !wine.is_dir() {
-            let partial = scratch.join("wine.partial");
+        if let Some(wine) = wine
+            && !wine.is_dir()
+        {
+            fs::create_dir_all(wine.with_file_name("tmp"))?;
+            let partial = wine.with_extension("partial");
             provision::copy_tree(&toolchain.root.join("wine-base"), &partial, true)?;
-            fs::rename(partial, &wine)?;
+            fs::rename(partial, wine)?;
         }
         let bin = toolchain.root.join("bin");
         let compiler = toolchain.root.join("shader-compiler");
@@ -180,8 +206,24 @@ impl Build<'_> {
         let mut command = if let Some(manifest) = manifest {
             let mount_cache = use_ccache.then_some(cache.as_path());
             let mut args = view_args(manifest, &toolchain.root, &binary, &scratch, mount_cache, &cwd)?;
-            args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
-            args.extend(make_args);
+            if let Some(wine) = wine
+                && !wine.starts_with(&scratch)
+            {
+                let mut bind = Vec::new();
+                mount(&mut bind, "--bind", wine);
+                mount(&mut bind, "--bind", &wine.with_file_name("tmp"));
+                args.splice(..0, bind);
+                check_view_limit(&args)?;
+            }
+            if !use_ccache {
+                args.insert(0, "--unshare-pid".into());
+            }
+            if let Some(program) = gate_program {
+                args.extend_from_slice(program);
+            } else {
+                args.extend([binary.into_os_string(), MAKE_STDIN_STEP.into()]);
+                args.extend(make_args);
+            }
             sandbox(&scratch, args)?
         } else {
             let mut command = Command::new(&make_args[0]);
@@ -202,10 +244,9 @@ impl Build<'_> {
             .env("TMPDIR", scratch.join("tmp"))
             .env("TMP", scratch.join("tmp"))
             .env("TEMP", scratch.join("tmp"))
-            .env("WINEPREFIX", wine)
             .env("WINEDEBUG", "-all")
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=d")
-            .env("ROUNDS_DRIVER_TOOLCHAIN", toolchain.root)
+            .env("ROUNDS_DRIVER_TOOLCHAIN", &toolchain.root)
             .env("ROUNDS_BUILD_SCRATCH", &scratch)
             .env("CARGO_HOME", scratch.join("cargo-home"))
             .env("CARGO_TARGET_DIR", scratch.join("cargo-target"))
@@ -224,7 +265,10 @@ impl Build<'_> {
                 if use_ccache { self.source_date_epoch } else { 0 }.to_string(),
             )
             .env("MAKEFLAGS", format!("-j{}", self.jobs));
-        run(&mut command, timeout)
+        if let Some(wine) = wine {
+            wine_environment(&mut command, wine);
+        }
+        Ok(command)
     }
 }
 
@@ -385,5 +429,33 @@ mod tests {
             root.join("shader-compiler/libwinpthread-1.dll")
         );
         assert!(pthread_query(root, &["-E".into(), "resource.rc".into()]).is_err());
+    }
+}
+
+fn wine_environment(command: &mut Command, wine: &Path) {
+    let tmp = wine.with_file_name("tmp");
+    command
+        .env("WINEPREFIX", wine)
+        .env("TMPDIR", &tmp)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp);
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn wine_suite_make_uses_job_prefix_and_tmp() {
+        let scratch = Path::new("/job/scratch/suites/python-tests");
+        let wine = Path::new("/job/scratch/wine");
+        let mut command = Command::new("make");
+        command.env("TMPDIR", scratch.join("tmp"));
+        wine_environment(&mut command, wine);
+        let env = command.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(env[OsStr::new("WINEPREFIX")], Some(wine.as_os_str()));
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(env[OsStr::new(name)], Some(OsStr::new("/job/scratch/tmp")));
+        }
     }
 }

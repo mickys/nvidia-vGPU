@@ -33,7 +33,7 @@ pub fn sha256_file(path: impl AsRef<Path>) -> io::Result<String> {
     sha256(File::open(path)?)
 }
 
-fn sha256(mut reader: impl Read) -> io::Result<String> {
+pub fn sha256(mut reader: impl Read) -> io::Result<String> {
     let mut digest = Sha256::new();
     io::copy(&mut reader, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
@@ -78,5 +78,7 @@ pub mod host;
 
 pub mod collectors;
 
+#[cfg(unix)]
+pub mod gate;
 #[cfg(unix)]
 pub mod queue;

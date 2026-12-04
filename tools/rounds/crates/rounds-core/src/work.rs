@@ -540,7 +540,7 @@ fn reader<T: Read>(mut pipe: T) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-fn git<I, S>(cwd: &Path, args: I) -> Result<Vec<u8>>
+pub fn git<I, S>(cwd: &Path, args: I) -> Result<Vec<u8>>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
