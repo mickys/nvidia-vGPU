@@ -25,6 +25,48 @@ c = [
 ]
 
 [[map]]
+python = "python-tests::test_active_display_paths::test_active_display_paths"
+c = [
+    "c-tests::test_active_display_paths::stable",
+    "c-tests::test_active_display_paths::retry",
+    "c-tests::test_active_display_paths::retry_limit",
+    "c-tests::test_active_display_paths::size_error",
+    "c-tests::test_active_display_paths::empty",
+    "c-tests::test_active_display_paths::changed",
+    "c-tests::test_active_display_paths::mode_changed",
+    "c-tests::test_active_display_paths::confirm_error",
+    "c-tests::test_active_display_paths::lookup_error",
+    "c-tests::test_active_display_paths::adapter_error",
+    "c-tests::test_active_display_paths::empty_target",
+    "c-tests::test_active_display_paths::wrong_mode",
+]
+
+[[map]]
+python = "python-tests::test_flip_contract::test_flip_contract"
+c = ["c-tests::test_flip_contract::test_flip_contract"]
+
+[[map]]
+python = "python-tests::test_preempt_recorder::test_preempt_recorder"
+c = [
+    "c-tests::test_preempt_recorder::concurrent_publication",
+    "c-tests::test_preempt_recorder::overlap",
+    "c-tests::test_preempt_recorder::sustained_arrival",
+]
+
+[[map]]
+python = "python-tests::test_sampler_lod::test_sampler_lod"
+c = ["c-tests::test_sampler_lod::test_sampler_lod"]
+
+[[map]]
+python = "python-tests::test_timeout_snapshot::test_timeout_snapshot"
+c = [
+    "c-tests::test_timeout_snapshot::teardown_order",
+    "c-tests::test_timeout_snapshot::before_final_read",
+    "c-tests::test_timeout_snapshot::after_final_read",
+    "c-tests::test_timeout_snapshot::after_observer_drains",
+]
+
+[[map]]
 python = "python-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"
 c = ["c-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"]
 

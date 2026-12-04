@@ -125,7 +125,7 @@ callers = ["make:test-active-display-paths"]
 dest_kind = "c-test"
 dest_detail = "test_active_display_paths"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_allocation_etw_ingest.py"
@@ -304,7 +304,7 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_flip_contract"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_logon_ddi_trace.py"
@@ -326,7 +326,7 @@ callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
 dest_kind = "c-test"
 dest_detail = "test_preempt_recorder"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_publish_nvos.py"
@@ -348,7 +348,7 @@ callers = ["doc:windrivers2/notes/make-test-hal-switch-20261201.md", "make:test"
 dest_kind = "c-test"
 dest_detail = "test_sampler_lod"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_scissor_receipt.py"
@@ -370,7 +370,7 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_timeout_snapshot"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_tutorial07_paired_frames.py"
