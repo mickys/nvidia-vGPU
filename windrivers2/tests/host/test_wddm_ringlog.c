@@ -4,6 +4,8 @@
 #include <pthread.h>
 
 static void copy_checked(void *dest, const void *source, size_t bytes);
+static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old);
+#define KeAcquireSpinLock acquire_for_export_test
 #undef RtlCopyMemory
 #define RtlCopyMemory(d, s, n) copy_checked((d), (s), (n))
 #pragma GCC diagnostic push
@@ -12,6 +14,7 @@ static void copy_checked(void *dest, const void *source, size_t bytes);
 #pragma GCC diagnostic pop
 
 #undef RtlCopyMemory
+#undef KeAcquireSpinLock
 
 static unsigned ring_copies;
 
@@ -154,6 +157,19 @@ static void await_export_round(void)
     CHECK(wait == 0 || wait == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 
+static _Thread_local int append_before_acquire;
+
+static void acquire_for_export_test(PKSPIN_LOCK lock, PKIRQL old)
+{
+    if (lock == &osvgpu_ringlog_lock && append_before_acquire) {
+        append_before_acquire = 0;
+        /* Let the writer complete an append before the snapshot takes the lock. */
+        await_export_round();
+        await_export_round();
+    }
+    KeAcquireSpinLock(lock, old);
+}
+
 static void *export_writer(void *arg)
 {
     (void)arg;
@@ -176,14 +192,14 @@ static void test_concurrent_export(void)
     CHECK(pthread_create(&thread, NULL, export_writer, NULL) == 0);
     ring_copies = 0;
     for (unsigned i = 0; i < 64; ++i) {
-        await_export_round();
         osvgpu_ringlog_escape packet;
+        append_before_acquire = 1;
         snapshot(&adapter, &packet);
+        CHECK(packet.header.last_sequence == 66 + i);
         CHECK(packet.header.count == 64);
         const uint64_t first = packet.header.last_sequence - packet.header.count + 1;
         for (unsigned j = 0; j < packet.header.count; ++j)
             CHECK(packet.records[j].sequence == first + j);
-        await_export_round();
     }
     CHECK(ring_copies == 128);
     CHECK(pthread_join(thread, NULL) == 0);
@@ -238,7 +254,7 @@ static void test_irql_and_cost(void)
     snapshot(&adapter, &packet);
     CHECK(packet.header.count == 1);
     CHECK(packet.records[0].event == OSVGPU_RINGLOG_SUBMIT);
-    CHECK(packet.records[0].a == 29);
+    CHECK(packet.records[0].a == 29 && packet.records[0].b == 0);
 }
 
 static void test_adapter_restart(void)
@@ -264,7 +280,8 @@ static void test_adapter_restart(void)
     CHECK(packet.header.count == 5 && packet.header.last_sequence == 5);
     CHECK(packet.records[0].event == OSVGPU_RINGLOG_STOP_ENTER);
     CHECK(packet.records[1].event == OSVGPU_RINGLOG_STOP_RETURN);
-    CHECK(packet.records[2].event == OSVGPU_RINGLOG_RESET);
+    CHECK(packet.records[1].b == (ULONG)STATUS_SUCCESS);
+    CHECK(packet.records[2].event == OSVGPU_RINGLOG_RESET && packet.records[2].a == 0);
     CHECK(packet.records[3].event == OSVGPU_RINGLOG_START_PHASE);
     CHECK(packet.records[3].b == (ULONG)STATUS_PENDING);
     CHECK(packet.records[4].b == (ULONG)STATUS_INVALID_PARAMETER);
@@ -300,7 +317,7 @@ static void test_fault_before_worker(void)
 
 #include "../../src/um/osvgpu_ringlog_snapshot.h"
 
-enum provider_reply { VALID, TRUNCATED, GARBLED, RESERVED };
+enum provider_reply { VALID, TRUNCATED, GARBLED, RESERVED, COUNT_MISMATCH };
 
 static int provider_query(void *context, osvgpu_ringlog_escape *packet, size_t capacity)
 {
@@ -310,8 +327,10 @@ static int provider_query(void *context, osvgpu_ringlog_escape *packet, size_t c
         .PrivateDriverDataSize = (ULONG)capacity - (reply == TRUNCATED),
     };
     const NTSTATUS status = osvgpu_wddm_escape(&adapter, &args);
-    if (reply == GARBLED)
+    if (reply == GARBLED || reply == COUNT_MISMATCH)
         packet->records[0].sequence++;
+    if (reply == COUNT_MISMATCH)
+        packet->header.last_sequence++;
     if (reply == RESERVED)
         packet->records[0].reserved = 1;
     return status == STATUS_SUCCESS;
@@ -339,6 +358,8 @@ static void test_provider_malformed(void)
     reply = GARBLED;
     CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
     reply = RESERVED;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    reply = COUNT_MISMATCH;
     CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
 }
 

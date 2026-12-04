@@ -188,11 +188,13 @@ mod tests {
         fs::create_dir(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
         let raw = super::super::fixture(2);
+        let oversized = vec![0; MAX_BYTES + 1];
         for case in [
             "success",
             "no-provider",
             "timeout",
             "wrong-count",
+            "oversize",
             "tool-failed",
             "deadline",
             "text-write",
@@ -214,7 +216,8 @@ mod tests {
                     "timeout" => refusal(1, ErrorCode::Timeout, "expired", Value::Null),
                     "tool-failed" => refusal(1, ErrorCode::ToolFailed, "escape failed", json!({"exit_code":1})),
                     _ => {
-                        let stream = send_stream(&mut replies, 1, 0, raw.as_slice()).unwrap();
+                        let payload = if case == "oversize" { &oversized } else { &raw };
+                        let stream = send_stream(&mut replies, 1, 0, payload.as_slice()).unwrap();
                         response(
                             1,
                             json!({
@@ -294,6 +297,7 @@ mod tests {
                 match case {
                     "no-provider" => assert!(document.infra_events.is_empty()),
                     "timeout" | "deadline" => assert_eq!(document.infra_events[0].kind, "timeout"),
+                    "oversize" => assert_eq!(document.infra_events[0].kind, "runner-lost"),
                     _ => assert_eq!(document.infra_events[0].kind, "host-command-failed"),
                 }
             }

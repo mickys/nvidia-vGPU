@@ -125,3 +125,14 @@ fn ringlog_decoder_rejects_reserved_and_trailing_bytes() {
     trailing.push(0);
     assert!(decode(&trailing).is_err(), "trailing byte");
 }
+
+#[cfg(test)]
+#[test]
+fn ringlog_decoder_rejects_count_mismatch() {
+    // The sole record ends at last_sequence and the byte length matches count.
+    // Only the required count for that last_sequence is wrong.
+    let mut snapshot = fixture(2);
+    snapshot.drain(HEADER..HEADER + RECORD);
+    snapshot[20..24].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(decode(&snapshot).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}

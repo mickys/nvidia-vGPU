@@ -811,6 +811,9 @@ mod tests {
         assert_eq!(directory.code, ErrorCode::ToolFailed);
 
         let invalid = dir.0.join("bad\0path");
+        // A NUL path fails in check_reparse. To reach the later metadata
+        // error arm, the lookup must succeed there and fail for a reason other
+        // than NotFound on the second lookup (for example, a filesystem race).
         let error = collect_ringlog(&invalid, &dir.0, 1, run).err().unwrap();
         assert_eq!(
             error.code,
