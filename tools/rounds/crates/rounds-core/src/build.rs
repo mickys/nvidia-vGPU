@@ -213,7 +213,7 @@ pub fn execute(state: &State, caller: &Caller, config: &Config<'_>, request: &Re
         std::slice::from_ref(&key),
         bounds,
         request.verify_repro,
-        (Measurement::sample_cpu, Measurement::read),
+        (|| Measurement::sample_cpu(state), Measurement::read),
         std::thread::sleep,
     )?;
     let outcome = job.check_tree().and_then(|present| {
@@ -532,7 +532,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
             job,
             config.jobs,
             "build-verify",
-            (Measurement::sample_cpu, Measurement::read),
+            (|| Measurement::sample_cpu(state), Measurement::read),
             || start.elapsed(),
             std::thread::sleep,
         )?;
@@ -1375,7 +1375,7 @@ mod tests {
                     || {
                         assert!(!initially_published, "an immediate cache hit sampled the CPU");
                         publish();
-                        Measurement::sample_cpu()
+                        Ok(CpuSample::fixture(5.0))
                     },
                     |_: &Path, _: &CpuSample| panic!("a cache hit read host capacity"),
                 ),
@@ -1403,7 +1403,10 @@ mod tests {
                 &[TOOLCHAIN.into()],
                 bounds,
                 false,
-                (Measurement::sample_cpu, |_: &Path, _: &CpuSample| Ok(measurement(22))),
+                (
+                    || Ok(CpuSample::fixture(5.0)),
+                    |_: &Path, _: &CpuSample| Ok(measurement(22)),
+                ),
                 |_| panic!("an admissible build waited"),
             )
             .unwrap()
@@ -1441,9 +1444,10 @@ mod tests {
             &[TOOLCHAIN.into()],
             Bounds { cpus: 4, mem_gib: 8 },
             false,
-            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| {
-                Ok(measurement(if attempts.get() == 0 { 4 } else { 6 }))
-            }),
+            (
+                || Ok(CpuSample::fixture(5.0)),
+                |_: &Path, _: &CpuSample| Ok(measurement(if attempts.get() == 0 { 4 } else { 6 })),
+            ),
             |delay| {
                 assert_eq!(delay, Duration::from_secs(30));
                 assert_eq!(attempts.replace(1), 0);
@@ -1478,9 +1482,10 @@ mod tests {
             &mut job,
             bounds.cpus,
             "build-verify",
-            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| {
-                Ok(measurement(if attempts.get() == 0 { 4 } else { 6 }))
-            }),
+            (
+                || Ok(CpuSample::fixture(5.0)),
+                |_: &Path, _: &CpuSample| Ok(measurement(if attempts.get() == 0 { 4 } else { 6 })),
+            ),
             || Duration::from_secs(30 * attempts.get()),
             |delay| {
                 assert_eq!(delay, Duration::from_secs(30));
@@ -1514,7 +1519,10 @@ mod tests {
             &mut job,
             bounds.cpus,
             "build-verify",
-            (Measurement::sample_cpu, |_: &Path, _: &CpuSample| Ok(measurement(4))),
+            (
+                || Ok(CpuSample::fixture(5.0)),
+                |_: &Path, _: &CpuSample| Ok(measurement(4)),
+            ),
             || clock.get(),
             |delay| {
                 assert_eq!(delay, Duration::from_secs(30));

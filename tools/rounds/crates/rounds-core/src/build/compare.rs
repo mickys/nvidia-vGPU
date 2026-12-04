@@ -249,7 +249,7 @@ pub(super) fn execute(
         &keys,
         bounds,
         false,
-        (crate::job::Measurement::sample_cpu, crate::job::Measurement::read),
+        (|| Measurement::sample_cpu(state), crate::job::Measurement::read),
         std::thread::sleep,
     )?;
     let outcome = job
@@ -385,7 +385,7 @@ fn admit_compare_side(state: &State, job: &mut Job<'_>, jobs: u32, step: &str) -
         job,
         jobs,
         step,
-        (Measurement::sample_cpu, Measurement::read),
+        (|| Measurement::sample_cpu(state), Measurement::read),
         || start.elapsed(),
         std::thread::sleep,
     )
@@ -890,7 +890,7 @@ mod qualification {
                 },
                 admission: None,
             };
-            let sample = Measurement::sample_cpu()?;
+            let sample = crate::job::CpuSample::fixture(5.0);
             let scheduler = state.scheduler()?;
             let (_, admission) = measure_build(&scheduler, &Measurement::read(state.tmp(), &sample)?, bounds, 0)?;
             let mut job = scheduler.create_with_artifacts(pending.result(admission), vec![base_key.clone()])?;

@@ -107,6 +107,7 @@ mod work {
     #[test]
     fn merge_uses_the_production_gate_cache() {
         let fixture = Fixture::new("merge-cache");
+        fs::write(fixture.0.join("tmp/test-admission-cpu"), "5\n").unwrap();
         let src = fixture.0.join("src");
         let driver = src.join("windrivers2");
         fs::create_dir_all(driver.join("mk")).unwrap();
@@ -212,6 +213,7 @@ results = "exit"
             Some(2)
         );
         let result = success(rounds("coordinator", "coordinator", &["merge", reference]));
+        assert_eq!(result["admission"]["cpu_percent"], 5.0);
         let row = &result["merge"]["refs"][0];
         let gate_job = row["gate_job"].as_str().unwrap();
         let gate = fs::read(fixture.0.join(format!("tmp/runs/{gate_job}/result.json"))).unwrap();

@@ -13,6 +13,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml = { workspace = true, features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rounds-core = { path = "../rounds-core", features = ["test-admission"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nvos = { path = "../../../nvos" }
 

@@ -66,6 +66,7 @@ impl Fixture {
         command(&src, &["remote", "add", "origin", remote.to_str().unwrap()]);
         command(&src, &["push", "origin", MAIN]);
         command(&mirror, &["fetch", src.to_str().unwrap(), "main:main"]);
+        fs::write(root.join("tmp/test-admission-cpu"), "5\n").unwrap();
         let state = State::open(&root).unwrap();
         let caller = Caller {
             role: Role::Coordinator,

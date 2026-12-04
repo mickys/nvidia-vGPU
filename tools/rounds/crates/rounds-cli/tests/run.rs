@@ -52,6 +52,7 @@ fn check_gate(wrong_digest: Option<&str>) {
     )
     .unwrap();
 
+    fs::write(root.join("tmp/test-admission-cpu"), "5\n").unwrap();
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
     let mirror = state.path("mirror/vgpu-drivers.git").unwrap();

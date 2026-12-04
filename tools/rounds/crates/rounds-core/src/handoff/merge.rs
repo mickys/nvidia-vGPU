@@ -325,7 +325,7 @@ fn new_job<'a>(
     let now = utc_now();
     let stamp = now.replace(['-', ':'], "");
     let job_id = format!("merge-{stamp}-{:08x}", u32::from_be_bytes(random));
-    let sample = Measurement::sample_cpu()?;
+    let sample = Measurement::sample_cpu(state)?;
     let scheduler = state.scheduler()?;
     let (reason, admission) = scheduler.measure_admission(Bounds { cpus: 1, mem_gib: 1 }, &sample, 0)?;
     if let Some(reason) = reason {

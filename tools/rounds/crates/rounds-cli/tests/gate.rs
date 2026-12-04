@@ -36,6 +36,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("rounds-gate-{name}-{}", std::process::id()));
         let installed = root.join("tmp/tool/1111111111111111111111111111111111111111");
         fs::create_dir_all(installed.join("config")).unwrap();
+        fs::write(root.join("tmp/test-admission-cpu"), "5\n").unwrap();
         fs::copy(env!("CARGO_BIN_EXE_rounds"), installed.join("rounds")).unwrap();
         fs::write(
             installed.join("MANIFEST.json"),
