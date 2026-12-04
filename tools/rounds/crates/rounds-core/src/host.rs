@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod guest;
+mod stop;
+pub use stop::stop_child;
+
 pub const SLOTS: [&str; 5] = ["c00", "c01", "c02", "c03", "c04"];
 const LEFTOVERS: [&str; 4] = ["disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2"];
 const OLD_PROCESSES: [&str; 4] = ["vgpu-rounds", "vgpu_c04_broker", "run_broker.py", "qemu-agent-command"];
