@@ -9,3 +9,6 @@ argv = ["build", "main", "--profile", "default", "--verify-repro"]
 name = "gc-daily"
 at_utc = "04:00"
 argv = ["gc", "--apply"]
+[git]
+user_name = "mickys"
+user_email_from = "src"

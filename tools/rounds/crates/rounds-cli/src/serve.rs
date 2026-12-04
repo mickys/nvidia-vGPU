@@ -527,7 +527,10 @@ mod tests {
             (["result", "invalid"], crate::result::USAGE),
             (
                 ["queue", "invalid"],
-                "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
+                concat!(
+                    "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\n",
+                    "rounds queue refs [--card <card>] [--all]",
+                ),
             ),
         ] {
             let (mut client, server) = UnixStream::pair().unwrap();

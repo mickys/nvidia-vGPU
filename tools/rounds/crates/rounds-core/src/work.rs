@@ -6,7 +6,7 @@ use crate::sys_unix::kill_group;
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,7 @@ impl From<io::Error> for Error {
 }
 
 impl Error {
-    fn new(code: u8, reason: impl Into<String>) -> Self {
+    pub(crate) fn new(code: u8, reason: impl Into<String>) -> Self {
         Self {
             code,
             reason: reason.into(),
@@ -214,10 +214,7 @@ pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>)
     let _mirror_lock = state.lock("mirror", GIT_WAIT)?;
     let src_lock = state.lock("src-main", GIT_WAIT)?;
     let source = state.tmp().with_file_name("src");
-    let email = git_text(&source, ["config", "--local", "--get", "user.email"])?;
-    if email.is_empty() || email.contains(['\n', '\r']) {
-        return Err(Error::new(2, "src user.email must be configured"));
-    }
+    let (name, email) = git_identity(state)?;
     let mirror = initialize_mirror(state)?;
     git(
         &mirror,
@@ -248,8 +245,8 @@ pub fn start(state: &State, caller: &Caller, card: u32, queue_ref: Option<&str>)
             ],
         )?;
         for (key, value) in [
-            ("user.name", "mickys"),
-            ("user.email", &email),
+            ("user.name", name.as_str()),
+            ("user.email", email.as_str()),
             ("gc.auto", "0"),
             ("remote.origin.pushurl", "rounds-no-push://"),
             ("rounds.baseCommit", &base_commit),
@@ -400,6 +397,55 @@ pub(crate) fn build_tree(state: &State, input: &str) -> Result<(PathBuf, String,
     Ok((mirror, tree, commit))
 }
 
+pub(crate) fn git_identity(state: &State) -> Result<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        git: Identity,
+    }
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        user_name: String,
+        user_email_from: String,
+    }
+    let config: Config = toml::from_str(include_str!("../../../config/rounds.toml"))
+        .map_err(|error| Error::new(70, error.to_string()))?;
+    if config.git.user_email_from != "src" {
+        return Err(Error::new(70, "unsupported git.user_email_from"));
+    }
+    let source = state.tmp().with_file_name("src");
+    let email = git_text(&source, ["config", "--local", "--get", "user.email"])?;
+    if email.is_empty() || email.contains(['\n', '\r']) {
+        return Err(Error::new(2, "src user.email must be configured"));
+    }
+    Ok((config.git.user_name, email))
+}
+
+pub(crate) fn submission(state: &State, caller: &Caller, path: &Path) -> Result<(Event, String)> {
+    let event = work_event(state, &state.ledger()?, path)?;
+    if event.owner.as_deref() != Some(&caller.agent) {
+        return Err(Error::new(2, "work clone belongs to a different agent"));
+    }
+    let path = event.path.as_ref().unwrap();
+    checkout(state, path)?;
+    let status = inspect(path)?;
+    if !status.unstaged.is_empty() || !status.untracked.is_empty() {
+        let mut error = Error::conflict(status, "work clone has unstaged or untracked files");
+        error.code = 2;
+        if let Some(ErrorDetail::Conflict {
+            unstaged, untracked, ..
+        }) = &error.detail
+        {
+            error.reason = format!(
+                "{}: {}",
+                error.reason,
+                unstaged.iter().chain(untracked).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        return Err(error);
+    }
+    Ok((event, status.base_commit))
+}
+
 fn inspect(path: &Path) -> Result<WorkStatus> {
     let mut status = WorkStatus {
         schema: "rounds.work-status/1",
@@ -535,18 +581,7 @@ fn drop_conflict(state: &State, path: &Path, card: u32) -> Result<()> {
         let tree = git_text(path, ["write-tree"])?;
         let _mirror = state.lock("mirror", GIT_WAIT)?;
         let mirror = state.path(MIRROR)?;
-        let refs = git_text(
-            &mirror,
-            [
-                "for-each-ref",
-                "--format=%(refname) %(*tree) %(tree)",
-                &format!("refs/queue/{card}/"),
-            ],
-        )?;
-        let submitted = refs.lines().any(|line| {
-            let mut fields = line.split(' ');
-            fields.next().is_some_and(valid_queue_ref) && fields.any(|field| field == tree)
-        });
+        let submitted = crate::handoff::has_submission(state, &mirror, card, &tree)?;
         if !submitted {
             return Err(Error::conflict(status, "work clone contains an unsubmitted tree"));
         }
@@ -606,6 +641,14 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    git_with_input(cwd, args, Stdio::null(), None)
+}
+
+pub(crate) fn git_with_input<I, S>(cwd: &Path, args: I, stdin: Stdio, input: Option<Vec<u8>>) -> Result<Vec<u8>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let args: Vec<_> = args.into_iter().collect();
     let step = args
         .iter()
@@ -635,11 +678,15 @@ where
         ])
         .args(args)
         .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| Error::external(&step, format!("start git: {error}"), None))?;
+    let writer = input.map(|bytes| {
+        let mut pipe = child.stdin.take().unwrap();
+        std::thread::spawn(move || pipe.write_all(&bytes))
+    });
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let out = std::thread::spawn(move || reader(stdout));
@@ -663,6 +710,12 @@ where
     }
     let stderr = err.join().map_err(|_| Error::new(70, "git stderr reader panicked"))??;
     let stdout = out.join().map_err(|_| Error::new(70, "git stdout reader panicked"))??;
+    if let Some(writer) = writer {
+        let result = writer.join().map_err(|_| Error::new(70, "git stdin writer panicked"))?;
+        if status.success() {
+            result?;
+        }
+    }
     if status.success() {
         Ok(stdout)
     } else {
