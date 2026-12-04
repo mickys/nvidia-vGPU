@@ -277,7 +277,7 @@ fn serve_with_backend(
         let mut next_retry_scan = Instant::now();
         let mut next_daily_scan = Instant::now();
         let mut daily = None::<std::thread::ScopedJoinHandle<'_, ()>>;
-        let scheduled = queue::schedule(state, backend, || {
+        let scheduled = queue::schedule(state, backend, &shutdown, || {
             if shutdown() {
                 return Ok(false);
             }

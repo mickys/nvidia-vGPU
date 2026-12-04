@@ -44,16 +44,26 @@ impl State {
         self.scheduler_with(&self.recovery)
     }
 
+    /// Poll the caller's shutdown or deadline while waiting for scheduler.
+    pub fn scheduler_while(&self, remaining: impl FnMut() -> io::Result<Duration>) -> io::Result<Scheduler<'_>> {
+        self.recovered_scheduler(&self.recovery, false, remaining)
+    }
+
     pub fn scheduler_with(&self, registry: &Registry) -> io::Result<Scheduler<'_>> {
-        self.recovered_scheduler(registry, false)
+        self.recovered_scheduler(registry, false, || Ok(Duration::MAX))
     }
 
     pub(crate) fn gc_scheduler(&self) -> io::Result<Scheduler<'_>> {
-        self.recovered_scheduler(&self.recovery, true)
+        self.recovered_scheduler(&self.recovery, true, || Ok(Duration::MAX))
     }
 
-    fn recovered_scheduler(&self, registry: &Registry, local_only: bool) -> io::Result<Scheduler<'_>> {
-        let lock = self.lock("scheduler", LOCK_WAIT)?;
+    fn recovered_scheduler(
+        &self,
+        registry: &Registry,
+        local_only: bool,
+        remaining: impl FnMut() -> io::Result<Duration>,
+    ) -> io::Result<Scheduler<'_>> {
+        let lock = self.lock_while("scheduler", LOCK_WAIT, remaining)?;
         // The process shares this State. Scheduler serializes the startup pass
         // across the serve threads and subsequent admission attempts. gc stays
         // local-only and leaves queue recovery to the next ordinary command.
@@ -153,7 +163,11 @@ impl Measurement {
         ))
     }
 
-    pub fn sample_cpu(_state: &State) -> io::Result<CpuSample> {
+    pub fn sample_cpu(state: &State) -> io::Result<CpuSample> {
+        Self::sample_cpu_for(state, Duration::MAX)
+    }
+
+    pub(crate) fn sample_cpu_for(_state: &State, budget: Duration) -> io::Result<CpuSample> {
         #[cfg(any(test, feature = "test-admission"))]
         if let Some(sample) = fixture_cpu(_state)? {
             return Ok(sample);
@@ -184,7 +198,7 @@ impl Measurement {
         }
 
         let (start, idle_start, _) = cpu()?;
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1).min(budget));
         let (end, idle_end, cpus) = cpu()?;
         let elapsed = end.saturating_sub(start);
         if elapsed == 0 || cpus == 0 {
@@ -1771,15 +1785,25 @@ impl<'a> Job<'a> {
 
     /// One heavy-step admission attempt for this job.
     pub fn check_admission(&mut self, step: &str, planned: Bounds) -> io::Result<crate::admission::Decision> {
+        self.check_admission_until(step, planned, || Duration::MAX)
+    }
+
+    pub fn check_admission_until(
+        &mut self,
+        step: &str,
+        planned: Bounds,
+        remaining: impl Fn() -> Duration,
+    ) -> io::Result<crate::admission::Decision> {
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);
         }
+        let check = || crate::admission::check_until(self.state, &self.record.spec.job_id, step, planned, &remaining);
         #[cfg(not(test))]
-        let decision = crate::admission::check(self.state, &self.record.spec.job_id, step, planned)?;
+        let decision = check()?;
         #[cfg(test)]
         let decision = match tests::ADMISSION_DECISION.take() {
             Some(decision) => decision,
-            None => crate::admission::check(self.state, &self.record.spec.job_id, step, planned)?,
+            None => check()?,
         };
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);

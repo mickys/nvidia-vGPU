@@ -424,6 +424,7 @@ pub(super) fn run_until(
             scheduler.measure_admission(bounds, &sample, waited_ms)
         },
         |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
+        shutdown,
     )?;
     let run = format!("runs/{job_id}");
     let verification_request = job.scratch().join("toolchain-verify.json");
@@ -630,7 +631,7 @@ pub(super) fn run_until(
             let admitted = admit_suite(
                 &work.suite,
                 &mut events,
-                || {
+                |deadline| {
                     #[cfg(test)]
                     if let Some(decision) = tests::EXECUTE_FIXTURE.with_borrow_mut(|fixture| {
                         fixture
@@ -639,7 +640,9 @@ pub(super) fn run_until(
                     }) {
                         return Ok(decision);
                     }
-                    job.check_admission(&work.suite.name, bounds)
+                    job.check_admission_until(&work.suite.name, bounds, || {
+                        deadline.saturating_duration_since(Instant::now())
+                    })
                 },
                 |delay| {
                     #[cfg(test)]
@@ -668,7 +671,11 @@ pub(super) fn run_until(
                             let admitted = admit_suite(
                                 &trial.suite,
                                 &mut events,
-                                || job.check_admission(&step_name, bounds),
+                                |deadline| {
+                                    job.check_admission_until(&step_name, bounds, || {
+                                        deadline.saturating_duration_since(Instant::now())
+                                    })
+                                },
                                 std::thread::sleep,
                             )?;
                             job.result_mut().infra_events.extend(events);
@@ -949,13 +956,20 @@ fn suite_status(outcome: Option<StepOutcome>, valid_results: bool) -> &'static s
 fn admit_suite(
     suite: &suite::Suite,
     events: &mut Vec<InfraEvent>,
-    mut measure: impl FnMut() -> io::Result<Decision>,
+    mut measure: impl FnMut(Instant) -> io::Result<Decision>,
     mut wait: impl FnMut(Duration),
 ) -> Result<bool, Error> {
     let mut waits: Option<AdmissionWait> = None;
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
     let admitted = loop {
-        match measure().map_err(infra)? {
+        let decision = match measure(deadline) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+                events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
+                break false;
+            }
+            outcome => outcome.map_err(infra)?,
+        };
+        match decision {
             Decision::Admitted(_) => break true,
             Decision::Cancelled => break false,
             Decision::DiskLimit { bytes, free_bytes } => {
@@ -997,12 +1011,18 @@ fn admit_gate<'a, S>(
     mut sample: impl FnMut() -> io::Result<S>,
     mut measure: impl FnMut(&rounds_core::job::Scheduler<'_>, S, u64) -> io::Result<(Option<&'static str>, Admission)>,
     mut wait: impl FnMut(Duration) -> io::Result<()>,
+    shutdown: &dyn Fn() -> bool,
 ) -> Result<rounds_core::job::Job<'a>, Error> {
     let started = Instant::now();
     let mut waits: Option<AdmissionWait> = None;
     loop {
         let cpu = sample().map_err(infra)?;
-        let scheduler = state.scheduler().map_err(infra)?;
+        let scheduler = state
+            .scheduler_while(|| {
+                rounds_core::queue::check_shutdown(shutdown)?;
+                Ok(Duration::MAX)
+            })
+            .map_err(infra)?;
         let (reason, admission) = measure(&scheduler, cpu, elapsed_ms(started)).map_err(infra)?;
         let Some(reason) = reason else {
             let mut spec = document(admission);
@@ -1098,6 +1118,48 @@ mod tests {
     }
 
     #[test]
+    fn in_process_gate_shutdown_interrupts_scheduler_wait() {
+        let root = std::env::temp_dir().join(format!("rounds-gate-scheduler-shutdown-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let held = state.lock("scheduler", Duration::ZERO).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let outcome = admit_gate(
+            &state,
+            |_| panic!("shutdown gate created a document"),
+            || Ok(()),
+            |_, (), _| panic!("shutdown gate reached admission measurement"),
+            |_| panic!("shutdown gate retried admission"),
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= 2
+            },
+        );
+        assert_eq!(outcome.err().unwrap().reason, "daemon shutdown");
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn expired_suite_admission_records_timeout() {
+        let mut suite = suite::Suite::builtin("manifests");
+        suite.timeout_s = 0;
+        let mut events = Vec::new();
+        let admitted = admit_suite(
+            &suite,
+            &mut events,
+            |_| Err(io::Error::new(io::ErrorKind::TimedOut, "lock scheduler")),
+            |_| panic!("expired admission should not retry"),
+        )
+        .unwrap_or_else(|error| panic!("{}", error.reason));
+        assert!(!admitted);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "timeout");
+        assert_eq!(events[0].step, suite.name);
+    }
+
+    #[test]
     fn in_process_gate_waits_twice_without_a_queue_file() {
         let root = std::env::temp_dir().join(format!("rounds-gate-admission-{}", std::process::id()));
         fs::create_dir_all(root.join("src/.git")).unwrap();
@@ -1137,6 +1199,7 @@ mod tests {
                 assert!(sleeps <= 2, "gate did not admit after the two refusals");
                 Ok(())
             },
+            &|| false,
         );
         let job = job.unwrap_or_else(|error| panic!("{}", error.reason));
         assert_eq!(sleeps, 2);
@@ -1328,7 +1391,7 @@ results = "exit"
                 let admitted = admit_suite(
                     suite,
                     &mut events,
-                    || {
+                    |_| {
                         Ok(Decision::DiskLimit {
                             bytes: 42,
                             free_bytes: 0,
@@ -1376,7 +1439,7 @@ results = "exit"
             admit_suite(
                 &suite,
                 &mut events,
-                || Ok(decisions.next().expect("bounded decisions")),
+                |_| Ok(decisions.next().expect("bounded decisions")),
                 |delay| assert_eq!(delay, Duration::from_secs(30)),
             )
             .unwrap_or_else(|error| panic!("{}", error.reason))

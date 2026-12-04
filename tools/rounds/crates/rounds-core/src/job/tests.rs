@@ -2882,14 +2882,17 @@ mod pt22 {
                 "build",
                 Bounds { cpus: 4, mem_gib: 8 },
                 None,
-                || {
-                    Ok(CpuSample {
-                        percent: 5.0,
-                        cpus: 22,
-                        ended: Instant::now(),
-                    })
-                },
-                Measurement::read,
+                || Duration::MAX,
+                (
+                    |_| {
+                        Ok(CpuSample {
+                            percent: 5.0,
+                            cpus: 22,
+                            ended: Instant::now(),
+                        })
+                    },
+                    Measurement::read,
+                ),
             ));
             drop(build);
             fake.release.store(true, Ordering::Release);
@@ -5161,7 +5164,16 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
         })
     };
     assert!(matches!(
-        check_with(&state, &fixture.1, "compile", planned, None, sample, Measurement::read).unwrap(),
+        check_with(
+            &state,
+            &fixture.1,
+            "compile",
+            planned,
+            None,
+            || Duration::MAX,
+            (|_| sample(), Measurement::read)
+        )
+        .unwrap(),
         Decision::Wait("cpu")
     ));
 
@@ -5174,7 +5186,7 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
     drop(scheduler);
 
     let mut samples = 0;
-    let stale = || {
+    let mut stale = || {
         samples += 1;
         Ok(CpuSample {
             percent: 0.0,
@@ -5183,14 +5195,30 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
         })
     };
     assert!(matches!(
-        check_with(&state, &fixture.1, "compile", planned, None, stale, Measurement::read).unwrap(),
+        check_with(
+            &state,
+            &fixture.1,
+            "compile",
+            planned,
+            None,
+            || Duration::MAX,
+            (|_| stale(), Measurement::read)
+        )
+        .unwrap(),
         Decision::Wait("cpu")
     ));
     assert_eq!(samples, 3);
 
-    let Decision::Admitted(admission) =
-        check_with(&state, &fixture.1, "compile", planned, None, sample, Measurement::read).unwrap()
-    else {
+    let Decision::Admitted(admission) = check_with(
+        &state,
+        &fixture.1,
+        "compile",
+        planned,
+        None,
+        || Duration::MAX,
+        (|_| sample(), Measurement::read),
+    )
+    .unwrap() else {
         panic!("expired admission still affected the decision");
     };
     assert!(admission.recent_admitted.is_empty());
@@ -5443,10 +5471,13 @@ fn heavy_step_admission_refuses_incompatible_lock_before_sampling() {
             "build",
             Bounds { cpus: 1, mem_gib: 1 },
             None,
-            || {
-                panic!("sampled while holding {lock}");
-            },
-            Measurement::read,
+            || Duration::MAX,
+            (
+                |_| {
+                    panic!("sampled while holding {lock}");
+                },
+                Measurement::read,
+            ),
         )
         .err()
         .unwrap();
