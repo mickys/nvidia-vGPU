@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 
@@ -76,6 +77,8 @@ impl Declaration {
         let mut names = BTreeSet::new();
         for mutant in &value.mutants {
             if mutant.name.trim().is_empty()
+                // Leave room for "mutant-" and ".log" in a 255-byte path component.
+                || mutant.name.len() > 244
                 || mutant.name.contains(['/', '\\'])
                 || mutant.name.chars().any(char::is_control)
                 || !names.insert(&mutant.name)
@@ -189,13 +192,16 @@ fn overlay(git: &mut Command, base: &str, candidate: &str, paths: &[String], pat
 }
 
 fn apply(mut git: Command, patch: &Path, stdout: &File, stderr: &File) -> io::Result<bool> {
-    Ok(git
+    let status = git
         .args(["apply", "--whitespace=nowarn", "--"])
         .arg(patch)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
-        .status()?
-        .success())
+        .status()?;
+    match status.code() {
+        Some(code) => Ok(code == 0),
+        None => Err(io::Error::other(format!("git apply terminated abnormally: {status}"))),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -266,6 +272,14 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub fn verdicts(&self) -> Value {
+        if self.status == "infra" {
+            Value::Null
+        } else {
+            json!(self.rows)
+        }
+    }
+
     fn record(&mut self, case: &str, trial: &str, row: (Value, bool)) {
         let (row, accepted) = row;
         self.log.extend_from_slice(format!("{trial}: {row}\n").as_bytes());
@@ -281,6 +295,7 @@ impl Report {
 
 pub(super) fn evaluate(
     work: &suite::Work,
+    c_tests: Option<&suite::Suite>,
     base: &str,
     declaration: &Declaration,
     mut run: impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
@@ -293,13 +308,13 @@ pub(super) fn evaluate(
     };
     let on_base = work.suite.name == "fails-on-base";
     if on_base && !declaration.new_tests.is_empty() {
-        let mut trial = prepare(work, "base").map_err(infra)?;
+        let mut trial = prepare(work, c_tests, "base").map_err(infra)?;
         trial.tree = base.into();
         trial.trial = Some(Trial::Base {
             candidate: work.tree.clone(),
             paths: declaration.test_paths.clone(),
         });
-        let Some(result) = trial_result(&trial, &mut run, &mut report)? else {
+        let ControlFlow::Continue(result) = report.trial_result(&trial, &mut run)? else {
             return Ok(report);
         };
         for case in &declaration.new_tests {
@@ -318,10 +333,10 @@ pub(super) fn evaluate(
         for mutant in &declaration.mutants {
             let name = format!("mutant-{}", mutant.name);
             let path = format!("changes/{}/{}", declaration.card, mutant.patch);
-            let mut trial = prepare(work, &name).map_err(infra)?;
+            let mut trial = prepare(work, c_tests, &name).map_err(infra)?;
             trial.trial = Some(Trial::Mutant { path });
-            let Some(result) = trial_result(&trial, &mut run, &mut report)? else {
-                break;
+            let ControlFlow::Continue(result) = report.trial_result(&trial, &mut run)? else {
+                return Ok(report);
             };
             let result = result.verdict(&mutant.test);
             if let Some(Verdict::Pass) = result {
@@ -333,9 +348,11 @@ pub(super) fn evaluate(
     Ok(report)
 }
 
-fn prepare(work: &suite::Work, name: &str) -> io::Result<suite::Work> {
+fn prepare(work: &suite::Work, c_tests: Option<&suite::Suite>, name: &str) -> io::Result<suite::Work> {
     let mut trial = work.clone();
-    trial.suite = suite::Suite::c_tests();
+    trial.suite = c_tests
+        .ok_or_else(|| io::Error::other("missing c-tests gate entry"))?
+        .clone();
     trial.suite_dir = work.suite_dir.join(name);
     fs::create_dir_all(&trial.suite_dir)?;
     Ok(trial)
@@ -357,28 +374,41 @@ impl TrialResult {
     }
 }
 
-fn trial_result(
-    trial: &suite::Work,
-    run: &mut impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
-    report: &mut Report,
-) -> Result<Option<TrialResult>, Error> {
-    let name = trial.suite_dir.file_name().unwrap().to_str().unwrap();
-    match run(trial, name)? {
-        StepOutcome::Exited(exit) if matches!(exit.code(), Some(0 | 1)) => Ok(Some(TrialResult::Make(
-            exit.success(),
-            read_log(&trial.suite_dir.join("stdout"))?,
-        ))),
-        StepOutcome::Exited(exit) if exit.code() == Some(i32::from(PATCH_REJECTED)) => {
-            Ok(Some(TrialResult::PatchRejected))
-        }
-        StepOutcome::Timeout => Ok(Some(TrialResult::Timeout)),
-        outcome => {
-            report.status = "infra";
-            report
-                .log
-                .extend_from_slice(format!("{name}: {outcome:?}\n").as_bytes());
-            Ok(None)
-        }
+#[derive(Debug)]
+enum TrialStop {
+    Step(StepOutcome),
+    Worker(String),
+}
+
+impl Report {
+    fn trial_result(
+        &mut self,
+        trial: &suite::Work,
+        run: &mut impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
+    ) -> Result<ControlFlow<TrialStop, TrialResult>, Error> {
+        let name = trial.suite_dir.file_name().unwrap().to_str().unwrap();
+        let stop = match run(trial, name) {
+            Ok(StepOutcome::Exited(exit)) if matches!(exit.code(), Some(0 | 1)) => {
+                return Ok(ControlFlow::Continue(TrialResult::Make(
+                    exit.success(),
+                    read_log(&trial.suite_dir.join("stdout"))?,
+                )));
+            }
+            Ok(StepOutcome::Exited(exit)) if exit.code() == Some(i32::from(PATCH_REJECTED)) => {
+                return Ok(ControlFlow::Continue(TrialResult::PatchRejected));
+            }
+            Ok(StepOutcome::Timeout) => return Ok(ControlFlow::Continue(TrialResult::Timeout)),
+            Ok(outcome) => TrialStop::Step(outcome),
+            Err(error) => TrialStop::Worker(error.reason),
+        };
+        self.status = "infra";
+        let reason = match &stop {
+            TrialStop::Step(StepOutcome::Exited(exit)) => format!("worker infrastructure failure: {exit}"),
+            TrialStop::Step(outcome) => format!("{outcome:?}"),
+            TrialStop::Worker(reason) => reason.clone(),
+        };
+        self.log.extend_from_slice(format!("{name}: {reason}\n").as_bytes());
+        Ok(ControlFlow::Break(stop))
     }
 }
 
@@ -429,6 +459,347 @@ patch = "mutants/drop-check.patch"
     }
 
     #[test]
+    fn rejects_invalid_mutant_case_with_valid_base_case() {
+        let input = DECLARATION.replace(
+            &format!("test = \"{CASE}\""),
+            "test = \"python-tests::test_fixture::selected\"",
+        );
+        let err = Declaration::parse(input.as_bytes(), 455).err().unwrap();
+        assert!(err.to_string().contains("invalid test or patch for mutant"));
+    }
+
+    #[test]
+    fn mutant_name_must_fit_the_evidence_filename() {
+        let name = "é".repeat(122);
+        let input = DECLARATION.replace("name = \"drop-check\"", &format!("name = \"{name}\""));
+        assert!(Declaration::parse(input.as_bytes(), 455).is_ok());
+        let long = input.replace(&name, &format!("{name}a"));
+        let err = Declaration::parse(long.as_bytes(), 455).err().unwrap();
+        assert!(err.to_string().contains("invalid or duplicate mutant name"));
+    }
+
+    #[test]
+    fn base_infra_exit_is_not_a_make_result() {
+        let (_fixture, mut work, base, declaration) = Fixture::new("base-infra", "new", "old");
+        work.suite = suite::Suite::builtin("fails-on-base");
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
+            assert_eq!(name, "base");
+            assert_eq!(trial.suite.timeout_s, 1);
+            assert_eq!(trial.suite.make_goals().collect::<Vec<_>>(), ["fixture-c"]);
+            Ok(StepOutcome::Exited(ExitStatus::from_raw(4 << 8)))
+        })
+        .unwrap();
+        assert_eq!(report.status, "infra");
+        assert_eq!(report.verdicts(), Value::Null);
+        assert!(report.rows.is_empty());
+    }
+
+    #[test]
+    fn records_mixed_mutant_results_including_build_failure() {
+        let (_fixture, mut work, base, mut declaration) = Fixture::new("mixed", "new", "old");
+        work.suite = suite::Suite::builtin("mutants");
+        declaration.mutants = ["build", "caught", "survives", "rejected"]
+            .map(|name| Mutant {
+                name: name.into(),
+                patch: "fixture.patch".into(),
+                test: CASE.into(),
+            })
+            .into();
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
+            let code = match name {
+                "mutant-build" => 1,
+                "mutant-caught" => {
+                    fs::write(
+                        trial.suite_dir.join("stdout"),
+                        b"SUITES 1\nCASE selected FAIL fixture\nSUITE test_fixture total=1 passed=0 failed=1\n",
+                    )
+                    .unwrap();
+                    1
+                }
+                "mutant-survives" => {
+                    fs::write(
+                        trial.suite_dir.join("stdout"),
+                        b"SUITES 1\nCASE selected PASS\nSUITE test_fixture total=1 passed=1 failed=0\n",
+                    )
+                    .unwrap();
+                    0
+                }
+                "mutant-rejected" => i32::from(PATCH_REJECTED),
+                _ => panic!("unexpected trial {name}"),
+            };
+            Ok(StepOutcome::Exited(ExitStatus::from_raw(code << 8)))
+        })
+        .unwrap();
+        assert_eq!(report.status, "fail");
+        assert_eq!(
+            report.verdicts(),
+            json!([
+                {"name":"build","test":CASE,"applied":true,"caught":false,"test_status":"fail-build","detail":null},
+                {"name":"caught","test":CASE,"applied":true,"caught":true,"test_status":"fail","detail":null},
+                {"name":"survives","test":CASE,"applied":true,"caught":false,"test_status":"pass","detail":null},
+                {"name":"rejected","test":CASE,"applied":false,"caught":false,"test_status":null,"detail":null},
+            ])
+        );
+    }
+
+    #[test]
+    fn stops_mutants_after_disk_limit() {
+        assert_terminal_mutant_stop(
+            Ok(StepOutcome::DiskLimit {
+                bytes: 42,
+                free_bytes: 0,
+            }),
+            "DiskLimit { bytes: 42, free_bytes: 0 }",
+        );
+    }
+
+    #[test]
+    fn stops_mutants_after_worker_error() {
+        assert_terminal_mutant_stop(Err(infra("could not run worker")), "could not run worker");
+    }
+
+    fn assert_terminal_mutant_stop(outcome: Result<StepOutcome, Error>, reason: &str) {
+        let (_fixture, mut work, base, mut declaration) = Fixture::new("terminal", "new", "old");
+        work.suite = suite::Suite::builtin("mutants");
+        declaration.mutants = ["rejected", "interrupted", "later"]
+            .map(|name| Mutant {
+                name: name.into(),
+                patch: "fixture.patch".into(),
+                test: CASE.into(),
+            })
+            .into();
+        let mut outcome = Some(outcome);
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
+            match name {
+                "mutant-rejected" => Ok(StepOutcome::Exited(ExitStatus::from_raw(
+                    i32::from(PATCH_REJECTED) << 8,
+                ))),
+                "mutant-interrupted" => {
+                    // Simulate interruption while the worker is loading the patch, before make.
+                    fs::write(trial.suite_dir.join("stderr"), b"loading patch\n").unwrap();
+                    outcome.take().unwrap()
+                }
+                _ => panic!("a new trial was started after {reason}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(report.status, "infra");
+        assert_eq!(report.verdicts(), Value::Null);
+        let log = String::from_utf8(report.log).unwrap();
+        assert!(log.contains("mutant-rejected: "));
+        assert!(log.contains(&format!("mutant-interrupted: {reason}")));
+    }
+
+    #[test]
+    fn gate_json_publishes_null_and_stops_after_an_infra_trial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (fixture, work, _, _) = Fixture::new("mixed-gate", "new", "old");
+        let root = &fixture.0;
+        let source = root.join("src");
+        let declaration = DECLARATION.to_owned()
+            + r#"
+[[mutant]]
+name = "later"
+test = "c-tests::test_fixture::selected"
+patch = "mutants/later.patch"
+"#;
+        fs::write(source.join("changes/455/change.toml"), declaration).unwrap();
+        Fixture::commit(&source);
+        let mirror = root.join("tmp/mirror/vgpu-drivers.git");
+        fs::create_dir(mirror.parent().unwrap()).unwrap();
+        git(&source, ["clone", "--bare", ".", mirror.to_str().unwrap()]).unwrap();
+        fs::write(root.join("tmp/test-admission-cpu"), "5\n").unwrap();
+
+        let installed = root.join("installed");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        fs::write(
+            installed.join("MANIFEST.json"),
+            r#"{"schema":"rounds.tool/1","tool_id":"fixture","commit":"2222222222222222222222222222222222222222"}"#,
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/rounds.toml"),
+            format!(
+                "[toolchain]\ndriver = \"{}\"\n[budget]\nbuild_jobs = 1\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/gate.toml"),
+            r#"
+schema = 1
+[[suite]]
+name = "c-tests"
+needs = ["host"]
+make = ["-C", "windrivers2", "fixture-c"]
+timeout_s = 5
+results = "rounds-ctest"
+"#,
+        )
+        .unwrap();
+
+        let exe = installed.join("rounds");
+        fs::write(&exe, r#"#!/bin/bash
+if [[ $1 == __rounds-local-step ]]; then
+    IFS= read -r -N 1 gate && [[ $gate == 1 ]] || exit 70
+    shift 2
+fi
+case $2 in
+    */toolchain-verify.json)
+        printf '%s\n' '{"driver":{"digest":null,"status":"verified","failures":[]},"rust":{"digest":null,"status":"not-needed","failures":[]},"rust_digest":null,"diagnostics":[]}' > "${2%.json}.result"
+        ;;
+    */mutant-drop-check/request.json)
+        if [[ -f ${BASH_SOURCE[0]%/*}/cancel-during-patch-load ]]; then
+            printf 'loading patch\n' > "${2%/*}/stderr"
+            : > "$HOME/../../cancel"
+            exec /usr/bin/sleep 20
+        fi
+        printf 'worker isolation failed\n' > "${2%/*}/stderr"
+        exit 4
+        ;;
+    */mutant-later/request.json)
+        printf '%s\n' 'SUITES 1' 'CASE selected FAIL fixture' 'SUITE test_fixture total=1 passed=0 failed=1' > "${2%/*}/stdout"
+        exit 1
+        ;;
+    */base/request.json) exit 4 ;;
+    *) exit 70 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        super::super::tests::EXE_OVERRIDE.replace(Some(exe));
+        let state = super::super::State::open(&work.workspace).unwrap();
+        for (suite, cancel) in [("mutants", false), ("fails-on-base", false), ("mutants", true)] {
+            if cancel {
+                fs::write(installed.join("cancel-during-patch-load"), b"").unwrap();
+            }
+            let (output, exit) = super::super::execute(
+                &state,
+                &super::super::tests::sample_document().caller,
+                &[
+                    "main".into(),
+                    "--base".into(),
+                    "main~1".into(),
+                    "--card".into(),
+                    "455".into(),
+                    "--suite".into(),
+                    suite.into(),
+                    "--suite".into(),
+                    "default-unchanged".into(),
+                    "--no-cache".into(),
+                ],
+                true,
+            )
+            .unwrap();
+            assert_eq!(exit, 4, "{output}");
+            let result = rounds_core::result::Document::decode(output.as_bytes()).unwrap();
+            let gate = &result.block["gate"];
+            assert_eq!(gate["suites"][0]["status"], "infra");
+            assert_eq!(gate["suites"][1]["status"], "not-run");
+            if suite == "mutants" {
+                assert_eq!(gate["mutants"], Value::Null);
+                assert!(!output.contains(r#""detail":"infra""#));
+                let log_path = |path| {
+                    let log = result.evidence.iter().find(|entry| entry.path == path).unwrap();
+                    state.path(format!("runs/{}/{}", result.job_id, log.path)).unwrap()
+                };
+                assert_eq!(
+                    fs::read_to_string(log_path("evidence/gate/mutants/mutant-drop-check.log")).unwrap(),
+                    if cancel {
+                        "loading patch\n"
+                    } else {
+                        "worker isolation failed\n"
+                    }
+                );
+                let suite_log = fs::read_to_string(log_path("evidence/gate/mutants/log.txt")).unwrap();
+                let reason = if cancel {
+                    "Cancelled"
+                } else {
+                    "worker infrastructure failure"
+                };
+                assert!(
+                    suite_log.contains(&format!("mutant-drop-check: {reason}")),
+                    "{suite_log}"
+                );
+                assert!(
+                    !result
+                        .evidence
+                        .iter()
+                        .any(|entry| entry.path.ends_with("/mutant-later.log"))
+                );
+            } else {
+                assert_eq!(gate["fails_on_base"], Value::Null);
+            }
+        }
+        super::super::tests::EXE_OVERRIDE.take();
+    }
+
+    #[test]
+    fn short_supervisor_deadline_covers_work_before_make() {
+        use rounds_core::result::Status;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (fixture, mut work, base, declaration) = Fixture::new("deadline", "new", "old");
+        work.suite = suite::Suite::builtin("fails-on-base");
+        let state = super::super::State::open(&fixture.0).unwrap();
+        let mut document = super::super::tests::sample_document();
+        fs::create_dir(fixture.0.join("tmp/mirror")).unwrap();
+        fs::rename(&work.mirror, fixture.0.join("tmp/mirror/vgpu-drivers.git")).unwrap();
+        document.inputs.tree = work.tree.clone();
+        document.inputs.base_tree = Some(base.clone());
+        document.evidence.clear();
+        let id = document.job_id.clone();
+        let mut job = state.scheduler().unwrap().create_admitted(document).unwrap();
+        work.job_scratch = job.scratch().to_owned();
+        work.suite_dir = work.job_scratch.join("fails-on-base");
+
+        let exe = fixture.0.join("slow-worker");
+        fs::write(
+            &exe,
+            r#"#!/bin/bash
+if [[ $1 == __rounds-local-step ]]; then
+    IFS= read -r -N 1 gate && [[ $gate == 1 ]] || exit 99
+    shift
+    exec "$@"
+fi
+printf 'loading patch\n' > "${2%/*}/stderr"
+/usr/bin/sleep 3
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = format!("runs/{id}");
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
+            let outcome = super::super::run_change_trial(&state, &mut job, &exe, &run, trial, "fails-on-base", name)?;
+            assert!(matches!(outcome, StepOutcome::Timeout), "{outcome:?}");
+            Ok(outcome)
+        })
+        .unwrap();
+        assert_eq!(report.status, "fail");
+        assert_eq!(report.rows[0]["status_on_base"], "no-result");
+        assert_eq!(report.rows[0]["detail"], "timeout");
+        assert_eq!(
+            fs::read(
+                state
+                    .path(format!("{run}/evidence/gate/fails-on-base/base.log"))
+                    .unwrap()
+            )
+            .unwrap(),
+            b"loading patch\n"
+        );
+        assert!(
+            job.result_mut()
+                .infra_events
+                .iter()
+                .any(|event| event.kind == "timeout")
+        );
+        job.result_mut().block.get_mut("gate").unwrap()["fails_on_base"] = report.verdicts();
+        job.finish(Status::Fail, "trial timed out").unwrap();
+    }
+
+    #[test]
     fn selects_only_the_named_case_and_classifies_missing_results() {
         let other_failure =
             b"SUITES 2\nCASE selected PASS\nSUITE test_fixture total=1 passed=1 failed=0\nCASE unrelated FAIL failure\n";
@@ -453,6 +824,19 @@ patch = "mutants/drop-check.patch"
             assert_eq!(verdict(CASE, false, output.as_bytes()), Verdict::NoResult(reason));
         }
         assert_eq!(TrialResult::Timeout.verdict(CASE), Some(Verdict::NoResult("timeout")));
+    }
+
+    fn c_tests() -> suite::Suite {
+        toml::from_str(
+            r#"
+name = "c-tests"
+needs = ["host"]
+make = ["-C", "windrivers2", "fixture-c"]
+timeout_s = 1
+results = "rounds-ctest"
+"#,
+        )
+        .unwrap()
     }
 
     struct Fixture(PathBuf);
@@ -536,7 +920,7 @@ patch = "mutants/drop-check.patch"
         }
 
         fn run(work: &suite::Work, base: &str, declaration: &Declaration) -> (bool, Value) {
-            let report = evaluate(work, base, declaration, |trial, _| {
+            let report = evaluate(work, Some(&c_tests()), base, declaration, |trial, _| {
                 let out = File::create(trial.suite_dir.join("stdout")).map_err(infra)?;
                 let err = File::create(trial.suite_dir.join("stderr")).map_err(infra)?;
                 let git = suite::checkout(trial, &out, &err).map_err(infra)?;
@@ -594,7 +978,7 @@ patch = "mutants/drop-check.patch"
         let (_fixture, work, base, mut declaration) = Fixture::new("fails-on-base", "candidate", "mutant");
         declaration.new_tests.push("c-tests::test_fixture::second".into());
         let mut trials = 0;
-        let report = evaluate(&work, &base, &declaration, |trial, name| {
+        let report = evaluate(&work, Some(&c_tests()), &base, &declaration, |trial, name| {
             assert_eq!(name, "base");
             trials += 1;
             fs::write(
@@ -628,6 +1012,46 @@ patch = "mutants/drop-check.patch"
         assert_eq!(
             report,
             json!([{"name":"drop-check","test":CASE,"applied":true,"caught":false,"test_status":"pass","detail":null}])
+        );
+    }
+
+    #[test]
+    fn signalled_git_apply_is_infrastructure_failure() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::Stdio;
+
+        let (_fixture, work, _, _) = Fixture::new("signalled-apply", "candidate", "mutant");
+        let log = File::create(work.job_scratch.join("apply.log")).unwrap();
+        let (input, _keep_open) = UnixStream::pair().unwrap();
+        // Keep real git blocked reading its patch from stdin while the watchdog
+        // waits for exec and then kills that PID. TERM indicates a fixture timeout.
+        let mut git = Command::new("/bin/bash");
+        git.args([
+            "-c",
+            r#"
+pid=$$
+exec 3<&0
+(
+    for ((attempt=0; attempt<200; attempt++)); do
+        if [[ /proc/$pid/exe -ef /usr/bin/git ]]; then
+            kill -KILL "$pid"
+            exit
+        fi
+        /usr/bin/sleep 0.01
+    done
+    kill -TERM "$pid"
+) &
+exec /usr/bin/git "$@" <&3
+"#,
+            "git-fixture",
+        ])
+        .stdin(Stdio::from(OwnedFd::from(input)))
+        .current_dir(work.workspace.join("src"));
+        let err = apply(git, Path::new("-"), &log, &log).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("git apply terminated abnormally: {}", ExitStatus::from_raw(9))
         );
     }
 

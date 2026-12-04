@@ -35,6 +35,7 @@ pub(super) fn has_banner(output: &[u8]) -> bool {
 
 pub(super) fn case_result(output: &[u8], wanted_suite: &str, wanted_case: &str) -> Result<bool, &'static str> {
     let mut banner = false;
+    let mut result = None;
     let mut block = Vec::new();
     for line in output.split_inclusive(|&byte| byte == b'\n') {
         if protocol_line(line, b"SUITES") {
@@ -52,6 +53,9 @@ pub(super) fn case_result(output: &[u8], wanted_suite: &str, wanted_case: &str) 
         } else if banner && protocol_line(line, b"SUITE") {
             let fields = String::from_utf8_lossy(line);
             if fields.split_ascii_whitespace().nth(1) == Some(wanted_suite) {
+                if result.is_some() {
+                    return Err("protocol-invalid");
+                }
                 let hits = block
                     .split(|&byte| byte == b'\n')
                     .filter(|line| {
@@ -61,24 +65,21 @@ pub(super) fn case_result(output: &[u8], wanted_suite: &str, wanted_case: &str) 
                             == Some(wanted_case.as_bytes())
                     })
                     .count();
-                if hits > 1 {
-                    return Err("case-duplicate");
-                }
                 let mut selected = b"SUITES 1\n".to_vec();
                 selected.extend_from_slice(&block);
                 selected.extend_from_slice(line);
-                let (_, failures) = parse(&selected).ok_or("protocol-invalid")?;
-                if hits == 0 {
-                    return Err("case-missing");
-                }
-                return Ok(failures
-                    .iter()
-                    .any(|id| id == &format!("c-tests::{wanted_suite}::{wanted_case}")));
+                result = Some(match hits {
+                    0 => parse(&selected).ok_or("protocol-invalid").and(Err("case-missing")),
+                    1 => parse(&selected)
+                        .ok_or("protocol-invalid")
+                        .map(|(_, failures)| failures.contains(&format!("c-tests::{wanted_suite}::{wanted_case}"))),
+                    _ => Err("case-duplicate"),
+                });
             }
             block.clear();
         }
     }
-    Err("suite-missing")
+    result.unwrap_or(Err("suite-missing"))
 }
 
 pub(super) fn parse(output: &[u8]) -> Option<(Counts, Vec<String>)> {
@@ -153,6 +154,15 @@ mod tests {
             }
         );
         assert_eq!(failed, ["c-tests::test_b::same"]);
+    }
+
+    #[test]
+    fn selected_case_rejects_duplicate_footers_and_zero_suites() {
+        let duplicate =
+            b"SUITES 2\nCASE x PASS\nSUITE test_a total=1 passed=1 failed=0\nSUITE test_a total=0 passed=0 failed=0\n";
+        for output in [duplicate.as_slice(), b"SUITES 0\n"] {
+            assert_eq!(case_result(output, "test_a", "x"), Err("protocol-invalid"));
+        }
     }
 
     #[test]

@@ -115,6 +115,12 @@ names!(CaseDetail {
     Timeout
 });
 
+#[cfg(test)]
+#[test]
+fn case_detail_rejects_infra() {
+    assert!(serde_json::from_str::<CaseDetail>(r#""infra""#).is_err());
+}
+
 object!(GateCache {
     key: String,
     key_text: String,

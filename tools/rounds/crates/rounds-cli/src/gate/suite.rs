@@ -73,16 +73,6 @@ impl Suite {
         }
     }
 
-    pub(super) fn c_tests() -> Self {
-        Self {
-            make: Some(["-C", "windrivers2", "test-c"].map(str::to_owned).into()),
-            timeout_s: 600,
-            builtin: None,
-            results: Results::Ctest,
-            ..Self::builtin("c-tests")
-        }
-    }
-
     pub(super) fn host_isolated(&self) -> bool {
         matches!(self.name.as_str(), "make-test" | "c-tests")
     }
@@ -331,21 +321,7 @@ fn run_trial(work: &Work, trial: &change::Trial, stdout: &File, stderr: &File) -
     if !trial.apply(work, git, stdout, stderr)? {
         return Ok(change::PATCH_REJECTED);
     }
-    let driver = open_driver(work)?;
-    let exe = std::env::current_exe()?;
-    let status = make_suite_status(
-        work,
-        &driver,
-        &["test-c".into()],
-        &exe,
-        || RealProcess.probe(work, &driver, &exe, stdout, stderr),
-        |cmd| cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).status(),
-        || Ok(()),
-    )?;
-    let code = status
-        .and_then(|status| status.code())
-        .ok_or_else(|| io::Error::other("c-tests trial failed isolation or make did not return an exit code"))?;
-    Ok(u8::from(code != 0))
+    run_checked_out(work, &work.suite_dir.join("src"), stdout, stderr, &RealProcess).map(|pass| u8::from(!pass))
 }
 
 fn run_checked_out(
@@ -479,7 +455,7 @@ fn make_suite_status(
     if work.suite.host_isolated() {
         create_deny_bin(&work.suite_dir.join("deny-bin"), &driver.root().join("bin"), exe)?;
         if !probe()? {
-            return Ok(None);
+            return isolation_failure(work, "host isolation probe failed");
         }
     }
     let status = execute(&mut suite_make_command(work, driver, args, exe, needs_wine)?)?;
@@ -491,7 +467,21 @@ fn make_suite_status(
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
-    Ok((!denied).then_some(status))
+    if denied {
+        return isolation_failure(work, "host isolation denied a tool");
+    }
+    if work.suite.name == "c-tests" && status.code().is_none() {
+        return Err(io::Error::other("c-tests make did not return an exit code"));
+    }
+    Ok(Some(status))
+}
+
+fn isolation_failure(work: &Work, reason: &str) -> io::Result<Option<ExitStatus>> {
+    if work.suite.name == "c-tests" {
+        Err(io::Error::other(reason))
+    } else {
+        Ok(None)
+    }
 }
 
 fn suite_make_command(
@@ -1434,6 +1424,34 @@ mod tests {
             fs::write(f.work.suite_dir.join("deny.jsonl"), b"denied\n")?;
             Ok(ExitStatus::from_raw(0))
         }));
+    }
+
+    #[test]
+    fn c_tests_probe_and_deny_failures_are_infra() {
+        let f = SuiteFixture::new("c-tests");
+        let run = |probe, execute: &dyn Fn(&mut Command) -> io::Result<ExitStatus>| {
+            let deny_bin = f.work.suite_dir.join("deny-bin");
+            if deny_bin.exists() {
+                fs::remove_dir_all(deny_bin).unwrap();
+            }
+            run_make_suite(
+                &f.work,
+                &f.driver,
+                &["fixture-c".into()],
+                &f.exe,
+                || Ok(probe),
+                execute,
+                || panic!("host make must not stop Wine"),
+            )
+        };
+        let probe = run(false, &|_| panic!("make started after failed probe"));
+        assert_eq!(probe.unwrap_err().to_string(), "host isolation probe failed");
+        assert!(!run(true, &|_| Ok(ExitStatus::from_raw(1 << 8))).unwrap());
+        let denied = run(true, &|_| {
+            fs::write(f.work.suite_dir.join("deny.jsonl"), b"denied\n")?;
+            Ok(ExitStatus::from_raw(0))
+        });
+        assert_eq!(denied.unwrap_err().to_string(), "host isolation denied a tool");
     }
 
     #[test]

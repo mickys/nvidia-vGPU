@@ -298,7 +298,9 @@ pub(super) fn run_until(
     }
     let exe = std::env::current_exe().map_err(infra)?;
     #[cfg(test)]
-    let exe = tests::EXECUTE_FIXTURE.with_borrow(|fixture| fixture.as_ref().map_or(exe, |fixture| fixture.exe.clone()));
+    let exe = tests::EXE_OVERRIDE
+        .with_borrow(|override_exe| override_exe.clone())
+        .unwrap_or(exe);
     let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
     let tool = installed_tool(&exe)?;
     let settings: Config = config(installed, "rounds.toml")?;
@@ -350,6 +352,7 @@ pub(super) fn run_until(
         .flat_map(suite::Suite::make_goals)
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
+    let c_tests = suites.iter().find(|suite| suite.name == "c-tests").cloned();
     let full = request.suite.is_empty();
     suites.retain(|suite| full || request.suite.contains(&suite.name));
 
@@ -627,7 +630,7 @@ pub(super) fn run_until(
             (None, format!("{reason}\n").into_bytes())
         } else {
             let mut events = Vec::new();
-            let admitted = admit_suite(
+            let refusal = admit_suite(
                 &work.suite,
                 &mut events,
                 || {
@@ -652,7 +655,7 @@ pub(super) fn run_until(
                 },
             )?;
             job.result_mut().infra_events.extend(events);
-            if !admitted {
+            if refusal.is_some() {
                 return Ok(None);
             }
             #[cfg(test)]
@@ -663,23 +666,27 @@ pub(super) fn run_until(
             );
             if matches!(suite.name.as_str(), "fails-on-base" | "mutants") {
                 let report = match declaration.as_ref().unwrap() {
-                    Ok(declaration) => {
-                        change::evaluate(&work, base.as_deref().unwrap(), declaration, |trial, name| {
+                    Ok(declaration) => change::evaluate(
+                        &work,
+                        c_tests.as_ref(),
+                        base.as_deref().unwrap(),
+                        declaration,
+                        |trial, name| {
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
-                            let admitted = admit_suite(
+                            let refusal = admit_suite(
                                 &trial.suite,
                                 &mut events,
                                 || job.check_admission(&step_name, bounds),
                                 std::thread::sleep,
                             )?;
                             job.result_mut().infra_events.extend(events);
-                            if !admitted {
-                                return Ok(StepOutcome::Cancelled);
+                            if let Some(reason) = refusal {
+                                return Err(infra(reason));
                             }
                             run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name)
-                        })?
-                    }
+                        },
+                    )?,
                     Err(reason) => change::Report {
                         rows: vec![],
                         failed_cases: vec![],
@@ -694,7 +701,7 @@ pub(super) fn run_until(
                     format!("evidence/gate/{}/log.txt", suite.name),
                     &report.log,
                 )?;
-                block[suite.name.replace('-', "_")] = json!(report.rows);
+                block[suite.name.replace('-', "_")] = report.verdicts();
                 return Ok(Some((
                     json!({
                         "name":suite.name,"needs":suite.needs,"status":report.status,"skip_reason":null,
@@ -915,14 +922,14 @@ fn run_change_trial(
             },
             exe,
         )
-        .map_err(infra)?;
+        .map_err(infra);
     let mut log = read_log(&trial.suite_dir.join("stdout"))?;
     log.extend(read_log(&trial.suite_dir.join("stderr"))?);
     gate_log(state, job, run, format!("evidence/gate/{suite}/{name}.log"), &log)?;
     // Remove the private checkout and build outputs before admitting the next trial.
     state.remove(trial.suite_dir.join("src")).map_err(infra)?;
     state.remove(trial.suite_dir.join("build")).map_err(infra)?;
-    Ok(outcome)
+    outcome
 }
 
 fn gate_log(state: &State, job: &mut Job<'_>, run: &str, path: String, log: &[u8]) -> Result<Value, Error> {
@@ -953,34 +960,34 @@ fn admit_suite(
     events: &mut Vec<InfraEvent>,
     mut measure: impl FnMut() -> io::Result<Decision>,
     mut wait: impl FnMut(Duration),
-) -> Result<bool, Error> {
+) -> Result<Option<&'static str>, Error> {
     let mut waits: Option<AdmissionWait> = None;
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
-    let admitted = loop {
+    let refusal = loop {
         match measure().map_err(infra)? {
-            Decision::Admitted(_) => break true,
-            Decision::Cancelled => break false,
+            Decision::Admitted(_) => break None,
+            Decision::Cancelled => break Some("Cancelled"),
             Decision::DiskLimit { bytes, free_bytes } => {
                 events.push(suite_event(
                     "disk-limit",
                     suite,
                     json!({"bytes":bytes,"free_bytes":free_bytes}),
                 ));
-                break false;
+                break Some("DiskLimit");
             }
             Decision::Wait(reason) => AdmissionWait::record(&mut waits, reason),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
-            break false;
+            break Some("Timeout: step admission deadline exceeded");
         }
         wait(remaining.min(Duration::from_secs(30)));
     };
     if let Some(summary) = waits {
         events.push(summary.event(&suite.name).map_err(infra)?);
     }
-    Ok(admitted)
+    Ok(refusal)
 }
 
 fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
@@ -1171,12 +1178,13 @@ mod tests {
     }
 
     pub(super) struct ExecuteFixture {
-        pub(super) exe: PathBuf,
         pub(super) decisions: std::vec::IntoIter<Decision>,
         pub(super) wait_for_deadline: bool,
     }
 
     thread_local! {
+        pub(super) static EXE_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
         pub(super) static EXECUTE_FIXTURE: std::cell::RefCell<Option<ExecuteFixture>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -1272,8 +1280,8 @@ results = "exit"
             (None, Some(("timeout", json!("step admission deadline exceeded")))),
         ] {
             let wait_for_deadline = refusal.is_none();
+            EXE_OVERRIDE.replace(Some(exe.clone()));
             EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
-                exe: exe.clone(),
                 decisions: vec![Decision::Wait("memory"), refusal.unwrap_or(Decision::Wait("memory"))].into_iter(),
                 wait_for_deadline,
             }));
@@ -1284,6 +1292,7 @@ results = "exit"
                 true,
             );
             EXECUTE_FIXTURE.take();
+            EXE_OVERRIDE.take();
             let (output, exit) = result.unwrap_or_else(|error| panic!("{}", error.reason));
             let doc = Document::decode(output.as_bytes()).unwrap();
             assert_eq!(exit, 4);
@@ -1333,7 +1342,7 @@ results = "exit"
         let (rows, infra) = execute_suites(suites, |suite| match suite.name.as_str() {
             "manifests" => Ok(Some((json!({"name":suite.name,"status":"pass"}), false))),
             "inventory-live" => {
-                let admitted = admit_suite(
+                let refusal = admit_suite(
                     suite,
                     &mut events,
                     || {
@@ -1344,7 +1353,7 @@ results = "exit"
                     },
                     |_| panic!("disk refusal must stop the gate"),
                 )?;
-                assert!(!admitted);
+                assert_eq!(refusal, Some("DiskLimit"));
                 Ok(None)
             }
             _ => panic!("a suite started after the disk refusal"),
@@ -1357,6 +1366,43 @@ results = "exit"
         assert_eq!(rows[2], not_run(&suite::Suite::builtin("migration-ledger")));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "disk-limit");
+    }
+
+    #[test]
+    fn trial_admission_refusal_names_the_reason() {
+        let mut suite = suite::Suite::builtin("c-tests");
+        suite.timeout_s = 0;
+        for (decision, expected, kinds) in [
+            (
+                Decision::DiskLimit {
+                    bytes: 42,
+                    free_bytes: 0,
+                },
+                "DiskLimit",
+                &["disk-limit"][..],
+            ),
+            (Decision::Cancelled, "Cancelled", &[]),
+            (
+                Decision::Wait("memory"),
+                "Timeout: step admission deadline exceeded",
+                &["timeout", "admission-wait"],
+            ),
+        ] {
+            let mut decision = Some(decision);
+            let mut events = Vec::new();
+            let refusal = admit_suite(
+                &suite,
+                &mut events,
+                || Ok(decision.take().expect("single admission decision")),
+                |_| panic!("a refused trial must not wait"),
+            )
+            .unwrap();
+            assert_eq!(refusal, Some(expected));
+            assert_eq!(
+                events.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>(),
+                kinds
+            );
+        }
     }
 
     fn assert_wait_summary(event: &InfraEvent) {
@@ -1388,6 +1434,7 @@ results = "exit"
                 |delay| assert_eq!(delay, Duration::from_secs(30)),
             )
             .unwrap_or_else(|error| panic!("{}", error.reason))
+            .is_none()
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "admission-wait");
