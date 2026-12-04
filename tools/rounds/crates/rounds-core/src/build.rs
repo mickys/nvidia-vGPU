@@ -53,6 +53,7 @@ pub fn reuse_or_build(
     state: &State,
     key: &str,
     job: &str,
+    (tree, commit): (&str, Option<&str>),
     build: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<(PathBuf, bool)> {
     if let Some(path) = published(state, key)? {
@@ -63,6 +64,16 @@ pub fn reuse_or_build(
         return Ok((path, true));
     }
     let source = state.path(build()?)?;
+    state.json(
+        source.join(BuildProvenance::FILE),
+        &BuildProvenance {
+            schema: BuildProvenance::SCHEMA.into(),
+            key: key.into(),
+            tree: tree.into(),
+            commit: commit.map(str::to_owned),
+            manifest_sha256: crate::sha256_file(source.join("manifest.json"))?,
+        },
+    )?;
     publish(state, key, job, &source, &lock).map(|path| (path, false))
 }
 
@@ -110,7 +121,7 @@ fn seal(path: &Path) -> io::Result<()> {
 }
 
 use crate::admission::{self, AdmissionWait, Decision};
-use crate::artifact::{Artifact, ArtifactFile};
+use crate::artifact::{Artifact, ArtifactFile, BuildProvenance};
 use crate::job::{CpuSample, Job, LocalStep, Measurement, StepOutcome};
 use crate::profile::{Profile, Profiles};
 use crate::repro::{self, FileDigest, ScratchBuild};
@@ -474,7 +485,7 @@ fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInput
         // Validate the complete candidate profile before invoking make.
         Profiles::load(&source.join("windrivers2")).map_err(|error| profile_failure(error, &source))?;
     }
-    let published_build = reuse_or_build(state, key, &id, || {
+    let published_build = reuse_or_build(state, key, &id, (&inputs.tree, inputs.commit.as_deref()), || {
         let allocation = allocate(state, job, key, &inputs.tree, profile)?;
         let result = compile(state, config, job, &scratch, profile, &allocation)?;
         let files = write_manifest(
@@ -1746,7 +1757,7 @@ mod tests {
                 let (state, barrier, builds, reuses) = (&state, &barrier, &builds, &reuses);
                 scope.spawn(move || {
                     barrier.wait();
-                    let (path, reused) = reuse_or_build(state, TOOLCHAIN, &id.to_string(), || {
+                    let (path, reused) = reuse_or_build(state, TOOLCHAIN, &id.to_string(), ("tree", None), || {
                         builds.fetch_add(1, Ordering::SeqCst);
                         let staging = state.path(format!("private-{id}"))?;
                         fs::create_dir(&staging)?;
@@ -1769,9 +1780,11 @@ mod tests {
         assert_eq!(reuses.load(Ordering::SeqCst), callers - 1);
         let start = Instant::now();
         assert!(
-            reuse_or_build(&state, TOOLCHAIN, "later", || panic!("cache hit compiled"))
-                .unwrap()
-                .1
+            reuse_or_build(&state, TOOLCHAIN, "later", ("tree", None), || panic!(
+                "cache hit compiled"
+            ))
+            .unwrap()
+            .1
         );
         assert!(start.elapsed() < Duration::from_secs(1));
     }

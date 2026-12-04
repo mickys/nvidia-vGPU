@@ -1,7 +1,12 @@
 //! Offline NVOS publishing against a local site copy.
 use regex::Regex;
 use rounds_core::{
-    artifact::Artifact, result::job_id_kind, sha256, sha256_file, state::State, versions::Allocation, work,
+    artifact::{Artifact, BuildProvenance},
+    result::job_id_kind,
+    sha256, sha256_file,
+    state::State,
+    versions::Allocation,
+    work,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -234,11 +239,51 @@ fn file_version(artifact: &Artifact) -> io::Result<&str> {
     Ok(version)
 }
 
-fn verify_build_commit(state: &State, artifact: &Artifact, revision: &str) -> io::Result<()> {
-    // The artifact store publishes the manifest itself. The original build job's separate
-    // result records the input commit. A cache hit can have a different commit for the same tree.
+fn verify_build_provenance(
+    state: &State,
+    artifact: &Artifact,
+    revision: &str,
+    manifest_sha256: &str,
+) -> io::Result<()> {
+    let check = |tree: Option<&str>, commit: Option<&str>, stored_hash: Option<&str>| {
+        if tree != Some(artifact.tree.as_str()) || commit != Some(revision) {
+            return Err(refuse("artifact commit does not match the original build record"));
+        }
+        if stored_hash != Some(manifest_sha256) {
+            return Err(refuse(
+                "artifact manifest SHA-256 does not match the original build record",
+            ));
+        }
+        Ok(())
+    };
+    let path = state.path(format!("artifacts/{}/{}", artifact.key, BuildProvenance::FILE))?;
+    match regular(path).and_then(fs::read) {
+        Ok(bytes) => {
+            let original: BuildProvenance = serde_json::from_slice(&bytes)?;
+            if original.schema != BuildProvenance::SCHEMA || original.key != artifact.key {
+                return Err(refuse("invalid artifact build provenance"));
+            }
+            return check(
+                Some(&original.tree),
+                original.commit.as_deref(),
+                Some(&original.manifest_sha256),
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Artifacts published before the sidecar was introduced can use their
+    // retained original result. Cache hits cannot establish provenance.
+    let runs = match fs::read_dir(state.path("runs")?) {
+        Ok(runs) => runs,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(refuse("original build record is required to verify the artifact"));
+        }
+        Err(error) => return Err(error),
+    };
     let mut matched = false;
-    for run in fs::read_dir(state.path("runs")?)? {
+    for run in runs {
         let run = run?;
         let name = run.file_name();
         let Some(id) = name.to_str().filter(|id| job_id_kind(id) == Some("build")) else {
@@ -260,15 +305,15 @@ fn verify_build_commit(state: &State, artifact: &Artifact, revision: &str) -> io
         {
             continue;
         }
-        if result["inputs"]["tree"] != artifact.tree || result["inputs"]["commit"] != revision {
-            return Err(refuse("artifact commit does not match the original build result"));
-        }
+        check(
+            result["inputs"]["tree"].as_str(),
+            result["inputs"]["commit"].as_str(),
+            stored["manifest_sha256"].as_str(),
+        )?;
         matched = true;
     }
     if !matched {
-        return Err(refuse(
-            "original build result is required to verify the artifact commit",
-        ));
+        return Err(refuse("original build record is required to verify the artifact"));
     }
     Ok(())
 }
@@ -313,8 +358,9 @@ impl Release {
         {
             return Err(refuse("artifact commit does not match its keyed Git tree"));
         }
-        verify_build_commit(state, &artifact, revision)?;
         let version = file_version(&artifact)?.to_owned();
+        let manifest_sha256 = digest(&bytes)?;
+        verify_build_provenance(state, &artifact, revision, &manifest_sha256)?;
         let mut files = BTreeMap::new();
         for file in artifact.files {
             if file.path.split('/').any(|part| {
@@ -342,7 +388,7 @@ impl Release {
         Ok(Self {
             change,
             artifact: key.into(),
-            manifest_sha256: digest(&bytes)?,
+            manifest_sha256,
             version,
             files: files.into_values().collect(),
         })

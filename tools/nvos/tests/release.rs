@@ -1,8 +1,15 @@
 #![cfg(unix)]
 
-use rounds_core::sha256;
+use rounds_core::{
+    board::{Board, BoardError, CardRead},
+    build::reuse_or_build,
+    gc::collect_live,
+    sha256,
+    state::{Event, Op, State},
+};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +21,8 @@ const INDEX: &str = concat!(
     "<article id=\"changelog\" hidden><ol aria-label=\"Accepted patches, newest first\">",
     "<li>Previous release</li></ol></article>",
 );
+const ORIGINAL: &str = "build-20261204T000000Z-00000001";
+const REUSE: &str = "build-20261204T000001Z-00000002";
 const DATE: &str = "2026-12-03T08:21:05+02:00";
 
 struct Fixture {
@@ -87,20 +96,45 @@ impl Fixture {
             "files":[{"path":"driver.sys","sha256":hash(b"driver bytes"),"bytes":12,"role":"sys","unsigned_sha256":null}],
             "build_log":{}, "built_utc":"2026-12-04T00:00:00Z", "duration_ms":0
         }));
-        this.build_result("build-20261204T000000Z-00000001", &tree, &this.commit, false);
+        this.build_result(ORIGINAL, &tree, &this.commit, false);
         this
     }
 
     fn build_result(&self, id: &str, tree: &str, commit: &str, reused: bool) {
+        let manifest = self.read(&self.artifact("manifest.json"));
+        let manifest_data: Value = serde_json::from_slice(&manifest).unwrap();
+        let card = if reused { 484 } else { 483 };
         self.write(
             &format!("tmp/runs/{id}/result.json"),
             serde_json::to_vec(&json!({
                 "schema":"rounds.result/1", "kind":"build", "job_id":id,
-                "inputs":{"tree":tree, "commit":commit},
-                "build":{"artifact":{"key":self.key,"reused":reused}}
+                "status":"pass", "exit_code":0, "summary":"passed",
+                "created_utc":DATE,"started_utc":DATE,"finished_utc":DATE,
+                "tool":{"tool_id":"fixture","commit":commit,"binary_sha256":hash(b"tool"),"rust_toolchain":"fixture"},
+                "caller":{"role":"worker","agent":"fixture","card":card},
+                "request":{},"inputs":{"tree":tree,"commit":commit,"base_tree":null,"profile":"default","toolchain":hash(b"toolchain")},
+                "admission":{"checked_utc":DATE,"cpu_percent":null,"mem_percent":null,"mem_available_gib":null,"free_gib":null,
+                    "job_dir_gib_max":10,"waited_ms":0,"planned":{"cpus":1,"mem_gib":1},"recent_admitted":[],"edi":null},
+                "timings":{"total_ms":0,"steps":[]},"infra_events":[],"evidence":[],"binding":null,
+                "build":{"artifact":{"key":self.key,"key_text":manifest_data["key_text"],
+                    "path": self.root.join(self.artifact("")),
+                    "manifest_sha256":hash(&manifest),"reused":reused,
+                    "versions":{"driver_ver":"fixture","file_version":"fixture","iso_label":"fixture"}},
+                    "repro":null,"compare":null,"compare_unmatched":null}
             }))
             .unwrap(),
         );
+    }
+
+    fn publish_artifact(&self, state: &State, tree: &str) -> PathBuf {
+        let staged = state.path("fixture-artifact").unwrap();
+        fs::rename(self.root.join(self.artifact("")), &staged).unwrap();
+        let (path, reused) =
+            reuse_or_build(state, &self.key, ORIGINAL, (tree, Some(&self.commit)), || Ok(staged)).unwrap();
+        assert!(!reused);
+        // Allow fixture cleanup as an unprivileged user.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
     fn artifact(&self, path: &str) -> String {
@@ -235,6 +269,14 @@ fn rejects_substituted_manifest_version() {
         let mut manifest = original.clone();
         manifest["versions"][field] = replacement;
         fixture.write_manifest(&manifest);
+        // A matching original digest isolates the version consistency guard.
+        let repo = fixture.root.join("src");
+        fixture.build_result(
+            ORIGINAL,
+            &git(&repo, &["rev-parse", "HEAD^{tree}"]),
+            &fixture.commit,
+            false,
+        );
         failed(fixture.prepare(&[]), 2);
     }
     assert!(!fixture.root.join("tmp/state/nvos/previews").exists());
@@ -249,10 +291,12 @@ fn rejects_substituted_commit_with_same_tree() {
     let replacement = git(&repo, &["rev-parse", "HEAD"]);
     let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
     assert_eq!(manifest["tree"], tree);
-    fixture.build_result("build-20261204T000001Z-00000002", &tree, &replacement, true);
+    fixture.build_result(REUSE, &tree, &replacement, true);
     document(fixture.prepare(&[]));
     manifest["commit"] = json!(replacement);
     fixture.write_manifest(&manifest);
+    // Keep the original result's source identity while isolating its commit check.
+    fixture.build_result(ORIGINAL, &tree, &fixture.commit, false);
     failed(fixture.prepare(&[]), 2);
 }
 
@@ -405,4 +449,90 @@ fn changelog_uses_work_clone_head() {
     )));
     assert!(change.ends_with(OLD));
     failed(fixture.run_at(&repo, &args), 2);
+}
+
+#[test]
+fn rejects_coordinated_version_substitution_at_prepare_and_publish() {
+    let fixture = Fixture::new();
+    let id = fixture.preview_id();
+    let approval = fixture.approval(&id, "owner");
+    let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    manifest["versions"]["n"] = json!(42);
+    manifest["versions"]["file_version"] = json!("2026.12.3.42");
+    manifest["versions"]["driver_ver"] = json!("12/03/2026,2026.12.3.42");
+    fixture.write_manifest(&manifest);
+    for output in [fixture.prepare(&[]), fixture.publish(&id, &approval)] {
+        assert!(
+            [&output.stdout, &output.stderr]
+                .iter()
+                .any(|bytes| String::from_utf8_lossy(bytes)
+                    .contains("artifact manifest SHA-256 does not match the original build record")),
+            "{output:?}"
+        );
+        failed(output, 2);
+    }
+    assert_eq!(fixture.read("tmp/nvos-site/Changelog.md"), OLD.as_bytes());
+}
+
+struct LocalBoard;
+
+impl Board for LocalBoard {
+    fn card_column(&self, card: u32) -> Result<CardRead, BoardError> {
+        Ok(CardRead {
+            card,
+            column: if card == 483 { "done" } else { "in_progress" }.into(),
+            read_utc: rounds_core::state::utc_now(),
+        })
+    }
+}
+
+#[test]
+fn releases_after_gc_removes_original_run() {
+    let fixture = Fixture::new();
+    let repo = fixture.root.join("src");
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let state = State::open(&fixture.root).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    manifest["toolchain"] = json!(hash(b"toolchain"));
+    fixture.write_manifest(&manifest);
+    let path = fixture.publish_artifact(&state, &tree);
+
+    // Advance mirror main beyond the artifact's tree so only the reuse run retains it.
+    fs::write(repo.join("driver"), "new main").unwrap();
+    git(&repo, &["add", "driver"]);
+    git(&repo, &["commit", "-m", "Advance main"]);
+    let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
+    fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+    git(&repo, &["clone", "--bare", "--local", ".", mirror.to_str().unwrap()]);
+    git(
+        &mirror,
+        &["update-ref", "refs/heads/main", &git(&repo, &["rev-parse", "HEAD"])],
+    );
+
+    for (id, card, reused) in [(ORIGINAL, 483, false), (REUSE, 484, true)] {
+        fixture.build_result(id, &tree, &fixture.commit, reused);
+        let mut event = Event::path("run", id, &state.path(format!("runs/{id}")).unwrap());
+        event.card = Some(card);
+        state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+    }
+    collect_live(&state, &LocalBoard, &fixture.root.join("absent.toml"), true).unwrap();
+    assert!(!state.path(format!("runs/{ORIGINAL}")).unwrap().exists());
+    assert!(state.path(format!("runs/{REUSE}/result.json")).unwrap().is_file());
+    assert!(path.is_dir());
+
+    let id = fixture.preview_id();
+    document(fixture.publish(&id, &fixture.approval(&id, "owner")));
+}
+
+#[test]
+fn releases_published_artifact_before_result_exists() {
+    let fixture = Fixture::new();
+    let tree = git(&fixture.root.join("src"), &["rev-parse", "HEAD^{tree}"]);
+    let state = State::open(&fixture.root).unwrap();
+    fs::remove_dir_all(state.path("runs").unwrap()).unwrap();
+    failed(fixture.prepare(&[]), 2);
+
+    fixture.publish_artifact(&state, &tree);
+    let id = fixture.preview_id();
+    document(fixture.publish(&id, &fixture.approval(&id, "owner")));
 }

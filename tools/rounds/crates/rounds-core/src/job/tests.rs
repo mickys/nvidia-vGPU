@@ -232,7 +232,7 @@ fn artifact_publish_child() {
         return;
     };
     let state = State::open(Path::new(&root)).unwrap();
-    crate::build::reuse_or_build(&state, PUBLISH_KEY, "job", || {
+    crate::build::reuse_or_build(&state, PUBLISH_KEY, "job", ("tree", Some("commit")), || {
         let scratch = state.path("fixture-artifact")?;
         fs::create_dir_all(scratch.join("package"))?;
         fs::write(scratch.join("manifest.json"), b"{}")?;
@@ -275,7 +275,13 @@ fn killed_publications_recover_at_each_rename_and_intent() {
         );
         if expected == Some(Op::Created) {
             assert_eq!(fs::read(destination.join("package/payload")).unwrap(), b"complete");
-            for path in ["", "package", "package/payload", "manifest.json"] {
+            use crate::artifact::BuildProvenance;
+            let provenance: BuildProvenance =
+                serde_json::from_slice(&fs::read(destination.join(BuildProvenance::FILE)).unwrap()).unwrap();
+            assert_eq!(provenance.tree, "tree");
+            assert_eq!(provenance.commit.as_deref(), Some("commit"));
+            assert_eq!(provenance.manifest_sha256, crate::sha256(b"{}".as_slice()).unwrap());
+            for path in ["", "package", "package/payload", "manifest.json", BuildProvenance::FILE] {
                 let path = destination.join(path);
                 let metadata = fs::metadata(&path).unwrap();
                 assert_eq!(metadata.permissions().mode() & 0o222, 0, "unsealed {}", path.display());

@@ -9,14 +9,24 @@ line, at `tmp/nvos-assets.txt`. The rehearsal uses only local files.
 Run `nvos --root <workspace> release prepare --artifact <key> --card <card>
 --description <file>`. The artifact is read from `tmp/artifacts/<key>`. The
 manifest supplies the version, which must agree with the recorded DriverVer,
-date, and build number. Keep the original build's `tmp/runs/<job-id>/result.json`
-in the rehearsal workspace. It independently verifies the manifest's source
-commit. Git supplies the subject and committer timestamp and verifies the commit
-tree against the artifact key. The tool verifies each manifest file's length and
-SHA-256. The description
-file contains one plain-text paragraph of 1–2,000 characters, optionally followed
-by one newline. The generated entry follows the site's Markdown heading and
-body format and includes the artifact SHA-256 sums.
+date, and build number. Copy the complete artifact directory, including
+`build-provenance.json`, from the trusted artifact store. The build tool seals
+this record with the artifact before publishing it. Both prepare and publish
+verify the manifest's exact SHA-256, source commit, and tree against the record.
+Git supplies the subject and committer timestamp and verifies the commit tree
+against the artifact key. The tool verifies each manifest file's length and
+SHA-256.
+
+For artifacts made before the provenance record was introduced, carry the
+original non-reused `tmp/runs/<job-id>/result.json` into the rehearsal workspace
+before GC can remove it. Inventory release candidates before cutover. Recover
+missing original results from trusted retained evidence or use an authorized
+fresh build from verified source. An ordinary cache hit cannot supply the
+original record.
+
+The description file contains one plain-text paragraph of 1–2,000 characters,
+optionally followed by one newline. The generated entry follows the site's
+Markdown heading and body format and includes the artifact SHA-256 sums.
 
 Run `nvos --root <workspace> release preview <preview-id>` to review the exact
 entry, resulting Markdown changelog and `index.html`, and before and after

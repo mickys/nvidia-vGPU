@@ -424,7 +424,7 @@ fn one_profile(
     let base_result = if let Some(path) = published_base {
         Ok((path, true))
     } else {
-        reuse_or_build(state, &base_key, &id, || {
+        reuse_or_build(state, &base_key, &id, (&base.tree, base.commit.as_deref()), || {
             let identity = allocate(state, job, &base_key, &base.tree, base_profile)?;
             attempted = true;
             let result = compile(state, config, job, &base_scratch, base_profile, &identity)?;
