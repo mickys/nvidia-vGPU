@@ -1,0 +1,5 @@
+[
+  {"state":"paused","legacy_refusal":"is paused","mutations":[]},
+  {"state":"running","legacy_refusal":"is already running","mutations":[]},
+  {"state":null,"legacy_refusal":"is in an unknown state","mutations":[]}
+]
