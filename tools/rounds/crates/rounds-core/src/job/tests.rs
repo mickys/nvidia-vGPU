@@ -3775,6 +3775,21 @@ mod pt22 {
 
     #[test]
     fn dispatch_forgets_reported_jobs_removed_from_queue() {
+        check_reported_job_across_queue_change(
+            "job::tests::pt22::dispatch_forgets_reported_jobs_removed_from_queue",
+            true,
+        );
+    }
+
+    #[test]
+    fn dispatch_remembers_reported_jobs_with_unreadable_records() {
+        check_reported_job_across_queue_change(
+            "job::tests::pt22::dispatch_remembers_reported_jobs_with_unreadable_records",
+            false,
+        );
+    }
+
+    fn check_reported_job_across_queue_change(test: &str, remove: bool) {
         const CHILD: &str = "PT22_TEST_PRUNE_DISPATCH";
         let job = prepared("build", 1, json!({}));
         if let Some(root) = std::env::var_os(CHILD) {
@@ -3800,7 +3815,8 @@ mod pt22 {
                     assert_eq!(passes.get(), next_pass, "queue change did not wake dispatch");
                     match next_pass {
                         0 => {}
-                        1 => fs::remove_file(&entry)?,
+                        1 if remove => fs::remove_file(&entry)?,
+                        1 => fs::write(&entry, b"{")?,
                         2 => fs::write(&entry, &bytes)?,
                         _ => return Ok(false),
                     }
@@ -3820,11 +3836,7 @@ mod pt22 {
         let broken = orphaned_slot_fixture(&state, "c01", 0);
         state.write(&broken, b"{").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "job::tests::pt22::dispatch_forgets_reported_jobs_removed_from_queue",
-                "--nocapture",
-            ])
+            .args(["--exact", test, "--nocapture"])
             .env(CHILD, &fixture.0)
             .output()
             .unwrap();
@@ -3839,9 +3851,12 @@ mod pt22 {
             stderr
                 .matches(&format!("internal: no backend for waiting build job {}", job.job_id))
                 .count(),
-            2,
+            if remove { 2 } else { 1 },
             "{stderr}"
         );
+        if !remove {
+            assert!(stderr.contains("warning: skipping queue file"), "{stderr}");
+        }
         assert_eq!(stderr.matches("internal: recovery of c01:").count(), 1, "{stderr}");
     }
 

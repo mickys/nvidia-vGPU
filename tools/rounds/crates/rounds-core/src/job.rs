@@ -1042,6 +1042,10 @@ pub fn stop_job_wine(state: &State, job_id: &str, digest: &str) -> io::Result<Wi
 }
 
 impl Attention {
+    pub fn message(&self) -> Option<&str> {
+        self.detail.as_ref()?.get("message")?.as_str()
+    }
+
     pub fn expired_post(id: String, path: PathBuf, last_error: Option<String>) -> Self {
         Self {
             kind: "post".into(),
