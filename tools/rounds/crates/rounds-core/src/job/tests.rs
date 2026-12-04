@@ -3877,18 +3877,25 @@ mod pt22 {
         test["status"] = json!("not-run");
         test["exit_code"] = Value::Null;
         for status in [Status::Infra, Status::Quarantined] {
-            assert_eq!(result.completion_status(status, "early stop").unwrap().0, status);
+            assert_eq!(
+                result.completion_status(Status::Pass, status, "early stop").unwrap().0,
+                status
+            );
         }
         for status in [Status::Pass, Status::Fail, Status::Invalid] {
             assert!(
-                result.completion_status(status, "missing binding").is_err(),
+                result
+                    .completion_status(Status::Pass, status, "missing binding")
+                    .is_err(),
                 "{status:?}"
             );
         }
         result.block.get_mut("run").unwrap()["tests"][0]["status"] = json!("pass");
         for status in [Status::Infra, Status::Quarantined] {
             assert!(
-                result.completion_status(status, "missing binding").is_err(),
+                result
+                    .completion_status(Status::Pass, status, "missing binding")
+                    .is_err(),
                 "{status:?}"
             );
         }
@@ -3900,13 +3907,23 @@ mod pt22 {
         let binding = result.binding.as_mut().unwrap();
         binding["binaries"][0]["match"] = json!(false);
         for status in [Status::Pass, Status::Fail, Status::Invalid] {
-            assert_eq!(result.completion_status(status, "verdict").unwrap().0, Status::Invalid);
+            assert_eq!(
+                result.completion_status(status, Status::Pass, "verdict").unwrap().0,
+                Status::Invalid
+            );
         }
+        assert_eq!(
+            result
+                .completion_status(Status::Quarantined, Status::Pass, "verdict")
+                .unwrap()
+                .0,
+            Status::Quarantined,
+        );
         let binding = result.binding.as_mut().unwrap();
         binding["base_recorded"] = json!(false);
         for status in [Status::Infra, Status::Quarantined] {
             assert_eq!(
-                result.completion_status(status, "job error").unwrap(),
+                result.completion_status(Status::Pass, status, "job error").unwrap(),
                 (status, "job error")
             );
         }

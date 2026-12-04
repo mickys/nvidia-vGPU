@@ -1734,7 +1734,12 @@ impl Job<'_> {
         })?);
         let cancelled = self.check_cancel("end-1")?;
         checkpoint("end-1-checked");
-        let (status, summary) = self.result.completion_status(status, summary)?;
+        let verdict = if self.result.kind == "run" {
+            self.result.run_block()?.verdict_status()
+        } else {
+            status
+        };
+        let (status, summary) = self.result.completion_status(verdict, status, summary)?;
         let (status, summary) = if self
             .result
             .infra_events

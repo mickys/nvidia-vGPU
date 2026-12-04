@@ -18,6 +18,8 @@ const COMMAND_HELP: &[&str] = &[
     "rounds toolchain <import|verify|list>",
     #[cfg(target_os = "linux")]
     "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]",
+    "rounds run <tree> (--tests <names> | --card <card>) [--profile <name>] [--slot c0N] [--cold] [--priority <0-9>] [--no-post] [--no-wait]",
+    "rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]",
     "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
     "rounds result show <job> [--candidate <commit>]",
     "rounds result diff <job-a> <job-b> [--candidate <commit>]",
@@ -49,6 +51,8 @@ mod nvos;
 use rounds_core::record;
 #[cfg(unix)]
 mod result;
+#[cfg(unix)]
+mod run;
 #[cfg(unix)]
 mod serve;
 #[cfg(target_os = "linux")]

@@ -1,0 +1,428 @@
+use super::*;
+use crate::job::Measurement;
+use crate::queue;
+use crate::result::Document;
+use crate::runner_client::send_stream;
+use crate::runner_session::{refusal, response};
+use crate::runner_wire::Frame;
+use std::io::Cursor;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const TEST: &str = "d3d11-bgra-vertex";
+const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
+const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
+const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
+const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Case {
+    Pass,
+    Fail,
+    Boot,
+    Binding,
+    Cancel,
+    LateCancel,
+    Timeout,
+}
+
+struct Replay<'a> {
+    input: Cursor<Vec<u8>>,
+    calls: &'a Mutex<Vec<String>>,
+}
+
+impl Read for Replay<'_> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.input.read(data)
+    }
+}
+
+impl Write for Replay<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some(Frame::Request(request)) = Frame::read(data)? {
+            self.calls.lock().unwrap().push(request["op"].as_str().unwrap().into());
+            if request["op"] == "exec" {
+                assert_eq!(request["args"]["path"], PROBE);
+                assert_eq!(request["args"]["session"], "system");
+                assert_eq!(request["timeout_ms"], 600_000);
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Fake<'a> {
+    state: &'a State,
+    case: Case,
+    id: String,
+    caller: result::Caller,
+    starts: AtomicUsize,
+    connections: AtomicUsize,
+    calls: Mutex<Vec<String>>,
+}
+
+fn reply(wire: &mut Vec<u8>, id: u64, result: Value) {
+    response(id, result).write(wire).unwrap();
+}
+
+impl<'a> Backend for &'a Fake<'a> {
+    type Transport = Replay<'a>;
+
+    fn slots(&self) -> &[&str] {
+        &["c01"]
+    }
+
+    fn gate_passed(&self, _: &Pending) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn artifact(&self, job: &mut Job<'_>, _: &Plan, timeout: Duration) -> io::Result<Package> {
+        assert_eq!(timeout, Duration::from_secs(3600));
+        self.calls.lock().unwrap().push("artifact".into());
+        let directory = job.scratch().join("package");
+        self.state.write(
+            directory.join("osvgpu-wddm.inf"),
+            b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\n",
+        )?;
+        let test = format!("tests/{PROGRAM}");
+        Ok(Package {
+            artifact: serde_json::from_value(json!({
+                "schema":"rounds.artifact/1","tree":job.result_mut().inputs.tree,"key":DIGEST,"key_text":"",
+                "commit":null,"profile":{"name":"default"},"toolchain":DIGEST,"recipe":1,"source_date_epoch":0,
+                "versions":{"driver_ver":"1.0.0.0"},"build_log":null,"built_utc":utc_now(),"duration_ms":0,
+                "files":[{"path":"package/osvgpu.sys","sha256":DIGEST,"bytes":1,"role":"sys"},
+                         {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]
+            }))?,
+            directory,
+            guest_directory: r"W:\package".into(),
+            test_paths: [(test, PROBE.into())].into(),
+        })
+    }
+
+    fn prepare(&self, slot: &str, _: bool, cold: bool, timeout: Duration) -> io::Result<Child> {
+        assert_eq!(slot, "c01");
+        assert!(cold);
+        assert_eq!(timeout, Duration::from_secs(300));
+        self.calls.lock().unwrap().push("prepare".into());
+        Ok(Child {
+            base_id: "b0003".into(),
+            base_recorded: true,
+            snapshot: None,
+            instance_id: "PCI".into(),
+            runner_path: r"C:\Windows\RoundsRunner.exe".into(),
+            expected_runner_sha256: DIGEST.into(),
+            host: BoundHost {
+                nvidia_driver_version: "1".into(),
+                vgpu_manager_version: "1".into(),
+                mdev_type: "nvidia-1".into(),
+            },
+        })
+    }
+
+    fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
+        self.calls.lock().unwrap().push(format!("{action:?}"));
+        if action == Lifecycle::Start {
+            assert_eq!(timeout, Duration::from_secs(1080));
+            let start = self.starts.fetch_add(1, Ordering::Relaxed);
+            if start == 0 && self.case == Case::Boot {
+                return Err(io::Error::other("boot retries exhausted"));
+            }
+            if start == 1 && self.case == Case::Cancel {
+                self.state.scheduler()?.cancel(&self.caller, &self.id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
+        assert_eq!(timeout, Duration::from_secs(600));
+        self.calls.lock().unwrap().push("PullEvidence".into());
+        if self.case == Case::LateCancel {
+            self.state.scheduler()?.cancel(&self.caller, &self.id)?;
+        }
+        Ok(vec![PulledEvidence {
+            path: "evidence/host/qemu.log".into(),
+            data: b"fake host log".to_vec(),
+            kind: "log".into(),
+        }])
+    }
+
+    fn connect(&self, _: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>> {
+        assert_eq!(timeout, Duration::from_secs(120));
+        let boot = self.connections.fetch_add(1, Ordering::Relaxed);
+        let mut wire = vec![];
+        reply(
+            &mut wire,
+            0,
+            json!({
+                "protocol":1,"runner_tool_id":tool_id,"runner_sha256":DIGEST,"windows_build":"26100.1",
+                "boot_id":format!("{boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
+            }),
+        );
+        if boot == 0 {
+            reply(
+                &mut wire,
+                1,
+                json!({"installer_exit":3,"reboot_required":true,"published_name":"oem1.inf"}),
+            );
+        } else {
+            reply(&mut wire, 1, json!({"sys_path":SYS,"umd_paths":[]}));
+            let sys_digest = if self.case == Case::Binding {
+                "b".repeat(64)
+            } else {
+                DIGEST.into()
+            };
+            reply(
+                &mut wire,
+                2,
+                json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST}]}),
+            );
+            let mut id = 3;
+            if self.case != Case::Binding {
+                reply(&mut wire, id, json!({"problem_code":0}));
+                id += 1;
+            }
+            if self.case == Case::Timeout {
+                refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
+                id += 1;
+            } else if self.case != Case::Binding {
+                let recording = include_str!("../../../../tests/fixtures/pt24/bgra-legacy.txt");
+                let (_, stdout) = recording.split_once("--stdout--\n").unwrap();
+                let (stdout, _) = stdout.split_once("--stderr--").unwrap();
+                // The old recording predates the harness trailers in the current manifest.
+                let stdout = if self.case == Case::Fail {
+                    "FAIL: picture mismatch\nEXIT 0\n".into()
+                } else {
+                    format!("{stdout}RESULT bgra pictures PASS\nEXIT 0\n")
+                };
+                let log = send_stream(&mut wire, id, 1, stdout.as_bytes())?;
+                let error = send_stream(&mut wire, id, 2, b"".as_slice())?;
+                reply(
+                    &mut wire,
+                    id,
+                    json!({"exit_code":0,"stdout_bytes":log.bytes(),"stdout_sha256":log.digest(),
+                    "stderr_bytes":error.bytes(),"stderr_sha256":error.digest()}),
+                );
+                id += 1;
+            }
+            refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+            let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+            reply(
+                &mut wire,
+                id + 1,
+                json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+            );
+        }
+        Client::connect(
+            Replay {
+                input: Cursor::new(wire),
+                calls: &self.calls,
+            },
+            tool_id,
+            |_| Ok(()),
+        )
+    }
+}
+
+fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected: &[&str]) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "rounds-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let _temp = Temp(root.clone());
+    fs::create_dir_all(root.join("src/.git")).unwrap();
+    fs::create_dir(root.join("tmp")).unwrap();
+    let state = State::open(&root).unwrap();
+    state.json("state/custody.json", &json!({})).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+    let plan = plans(source, Selection::Tests(TEST), None, true)
+        .unwrap()
+        .remove("default")
+        .unwrap();
+    let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    let fake = Fake {
+        state: &state,
+        case,
+        caller: fixture.caller.clone(),
+        id: fixture.job_id.clone(),
+        starts: AtomicUsize::new(0),
+        connections: AtomicUsize::new(0),
+        calls: Mutex::new(vec![]),
+    };
+    let backend = &fake;
+    let dispatcher = Dispatcher {
+        state: &state,
+        backend: &backend,
+        plan: &plan,
+    };
+    let spec = Pending::from(&fixture);
+    dispatcher.preflight(&spec).unwrap();
+    let result = queue::run_local_with(
+        &state,
+        &dispatcher,
+        spec,
+        None,
+        || {
+            Ok((
+                state.scheduler()?,
+                Some(Measurement {
+                    cpu_percent: 5.0,
+                    cpus: 22,
+                    total_memory: 117 << 30,
+                    available_memory: 90 << 30,
+                    free_bytes: 500 << 30,
+                }),
+            ))
+        },
+        || panic!("unexpected admission wait"),
+    )
+    .unwrap();
+    assert_eq!(result.status, status);
+    assert_eq!(result.exit_code, status.exit_code());
+    assert_eq!(result.run_block().unwrap().tests[0].status, test);
+    for kind in events {
+        assert!(result.infra_events.iter().any(|event| event.kind == *kind));
+    }
+    let path = state.path(format!("runs/{}", fixture.job_id)).unwrap();
+    let written = Document::decode(&fs::read(path.join("result.json")).unwrap()).unwrap();
+    assert_eq!(written.status, status);
+    assert!(written.verify_evidence(&path).is_empty());
+    assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
+    assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
+    let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        slot["state"],
+        if matches!(status, Status::Pass | Status::Fail) {
+            "free"
+        } else {
+            "needs-reset"
+        }
+    );
+}
+
+const NORMAL: &[&str] = &[
+    "artifact",
+    "prepare",
+    "Start",
+    "InsertMedia",
+    "hello",
+    "install",
+    "Stop",
+    "Start",
+    "hello",
+    "driver_files",
+    "hash",
+    "device",
+    "exec",
+    "ringlog",
+    "eventlog",
+    "Stop",
+    "PullEvidence",
+];
+
+#[test]
+fn pass() {
+    check(Case::Pass, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
+
+#[test]
+fn fail() {
+    check(Case::Fail, Status::Fail, TestStatus::Fail, &[], NORMAL);
+}
+
+#[test]
+fn boot_failure() {
+    check(
+        Case::Boot,
+        Status::Infra,
+        TestStatus::NotRun,
+        &["host-command-failed"],
+        &["artifact", "prepare", "Start", "Stop", "PullEvidence"],
+    );
+}
+
+#[test]
+fn invalid_binding() {
+    let calls: Vec<_> = NORMAL
+        .iter()
+        .copied()
+        .filter(|op| !matches!(*op, "exec" | "device"))
+        .collect();
+    check(Case::Binding, Status::Invalid, TestStatus::NotRun, &[], &calls);
+}
+
+#[test]
+fn cancel() {
+    check(
+        Case::Cancel,
+        Status::Infra,
+        TestStatus::NotRun,
+        &["cancelled"],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "Stop",
+            "Start",
+            "Stop",
+            "PullEvidence",
+        ],
+    );
+}
+
+#[test]
+fn timeout() {
+    check(Case::Timeout, Status::Fail, TestStatus::Fail, &["timeout"], NORMAL);
+}
+
+#[test]
+fn late_cancel_preserves_test_verdict() {
+    check(
+        Case::LateCancel,
+        Status::Infra,
+        TestStatus::Pass,
+        &["cancelled"],
+        NORMAL,
+    );
+}
+
+#[test]
+fn selected_prerequisites_are_artifact_inputs_without_result_rows() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+    let plan = plans(source, Selection::Tests("wddm-virtual-native-copy"), None, false)
+        .unwrap()
+        .remove("d3d12-overlap-trace")
+        .unwrap();
+    assert!(plan.cold);
+    assert_eq!(plan.tests, ["wddm-virtual-native-copy"]);
+    assert_eq!(plan.programs(), ["test_wddm_virtual_native.exe"].into());
+    let reference = &plan.manifests["wddm-virtual-native-context-only"].0;
+    let capture = Capture {
+        stdout: b"trace GpuVaOverlapVerdictTrace=0x1
+VIRTUAL_NATIVE=CONTEXT_ONLY exit=0
+RESULT virtual native PASS
+EXIT 0
+"
+        .to_vec(),
+        stderr: vec![],
+        exit: Some(0),
+    };
+    assert_eq!(judge_prerequisite(reference, &capture).status, verdict::Status::Pass);
+}

@@ -1,0 +1,981 @@
+//! Offline-capable run dispatcher. The scheduler owns leases and result publication.
+use crate::artifact::Artifact;
+use crate::binding::{self, DriverFiles, HashReply, TestBinary};
+use crate::job::Job;
+use crate::manifests::{self, TestManifest};
+use crate::queue::SlotBackend;
+use crate::result::{
+    self, BoundHost, Evidence, InfraEvent, Pending, RunBlock, Status, StepTiming, TestStatus, TestVerdict,
+};
+use crate::runner_client::{Client, Transfers};
+use crate::runner_session::ErrorCode;
+use crate::state::{State, invalid, utc_now};
+use crate::verdict;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub enum Selection<'a> {
+    Tests(&'a str),
+    Card(u32),
+}
+
+pub struct Plan {
+    tests: Vec<String>,
+    manifests: BTreeMap<String, (TestManifest, String)>,
+    pub cold: bool,
+}
+
+impl Plan {
+    /// Artifact inputs include prerequisite programs, deduplicated across modes.
+    pub fn programs(&self) -> BTreeSet<&str> {
+        self.manifests.values().map(|(test, _)| test.program.as_str()).collect()
+    }
+}
+
+/// Resolve all selections before submitting any job. Prerequisites remain in
+/// the manifest map and are never added to the result's test list.
+pub fn plans(
+    source: &Path,
+    selection: Selection<'_>,
+    profile: Option<&str>,
+    cold: bool,
+) -> io::Result<BTreeMap<String, Plan>> {
+    let windrivers = source.join("windrivers2");
+    let profiles = crate::profile::Profiles::load(&windrivers).map_err(|error| invalid(error.to_string()))?;
+    if let Some(profile) = profile {
+        profiles
+            .get(profile)
+            .ok_or_else(|| invalid(format!("unknown profile {profile}")))?;
+    }
+    let manifests = manifests::load_plan_inputs(&windrivers).map_err(|error| invalid(error.to_string()))?;
+    let mut groups = BTreeMap::<String, Vec<String>>::new();
+    let mut seen = BTreeSet::new();
+    let selected: Vec<_> = match selection {
+        Selection::Tests(names) => names.split(',').collect(),
+        Selection::Card(card) => manifests
+            .iter()
+            .filter(|test| test.cards.contains(&card))
+            .map(|test| test.name.as_str())
+            .collect(),
+    };
+    if selected.is_empty() {
+        return Err(invalid("no tests selected"));
+    }
+    for name in selected {
+        let test = manifests
+            .iter()
+            .find(|test| test.name == name)
+            .ok_or_else(|| invalid(format!("unknown test {name}")))?;
+        if seen.insert(name) {
+            groups
+                .entry(profile.unwrap_or(&test.profile).into())
+                .or_default()
+                .push(name.into());
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(profile, tests)| {
+            let mut entries = BTreeMap::new();
+            let mut cold = cold;
+            for name in tests.iter().map(String::as_str).chain(tests.iter().flat_map(|name| {
+                manifests
+                    .iter()
+                    .find(|test| test.name == *name)
+                    .into_iter()
+                    .flat_map(|test| test.steps.iter().filter_map(|step| step.strip_prefix("run:")))
+            })) {
+                if entries.contains_key(name) {
+                    continue;
+                }
+                let path = windrivers.join("tests").join(format!("{name}.test.toml"));
+                let bytes = fs::read(&path)?;
+                let manifest = TestManifest::parse(
+                    &path,
+                    std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?,
+                    &profiles,
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                cold |= manifest.cold;
+                entries.insert(name.into(), (manifest, crate::sha256(bytes.as_slice())?));
+            }
+            Ok((
+                profile,
+                Plan {
+                    tests,
+                    manifests: entries,
+                    cold,
+                },
+            ))
+        })
+        .collect()
+}
+
+// TODO(PT-14): replace with rounds_core::risk::check_run_allowed before native admission.
+fn check_run_allowed(_tree: &str) {}
+
+/// Inputs resolved by the offline or native adapter after obtaining the lease.
+pub struct Package {
+    pub artifact: Artifact,
+    pub directory: PathBuf,
+    pub guest_directory: String,
+    pub test_paths: BTreeMap<String, String>,
+}
+
+pub struct Child {
+    pub base_id: String,
+    pub base_recorded: bool,
+    pub snapshot: Option<result::Snapshot>,
+    pub instance_id: String,
+    pub runner_path: String,
+    pub expected_runner_sha256: String,
+    pub host: BoundHost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lifecycle {
+    Stop,
+    Start,
+    InsertMedia,
+}
+
+impl Lifecycle {
+    fn timeout(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Stop => 300,
+            Self::Start => 1080,
+            Self::InsertMedia => 120,
+        })
+    }
+}
+
+pub struct PulledEvidence {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub kind: String,
+}
+
+/// Each adapter must enforce the supplied absolute step budget, including any
+/// transport setup. The dispatcher has no live adapter on this branch.
+pub trait Backend: Sync {
+    type Transport: Read + Write;
+
+    fn slots(&self) -> &[&str];
+    fn gate_passed(&self, spec: &Pending) -> io::Result<bool>;
+    fn artifact(&self, job: &mut Job<'_>, plan: &Plan, timeout: Duration) -> io::Result<Package>;
+    fn prepare(&self, slot: &str, reset: bool, cold: bool, timeout: Duration) -> io::Result<Child>;
+    fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
+    fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
+    fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
+}
+
+pub struct Dispatcher<'a, B> {
+    pub state: &'a State,
+    pub backend: &'a B,
+    pub plan: &'a Plan,
+}
+
+impl<B: Backend> Dispatcher<'_, B> {
+    pub fn submit(&self, spec: Pending, priority: Option<u8>, no_wait: bool) -> io::Result<Value> {
+        self.preflight(&spec)?;
+        if no_wait {
+            crate::queue::submit_background(self.state, spec, priority)
+        } else {
+            Ok(serde_json::to_value(crate::queue::run_local(
+                self.state, self, spec, priority,
+            )?)?)
+        }
+    }
+
+    fn preflight(&self, spec: &Pending) -> io::Result<()> {
+        if spec.kind != "run" || spec.inputs.profile.is_none() {
+            return Err(invalid("expected a run request with a resolved profile"));
+        }
+        check_run_allowed(&spec.inputs.tree);
+        if !self.backend.gate_passed(spec)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tree has no current gate pass",
+            ));
+        }
+        if !self.state.path("state/custody.json")?.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "custody not taken (10.2)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<B: Backend> SlotBackend for Dispatcher<'_, B> {
+    fn slots(&self) -> &[&str] {
+        self.backend.slots()
+    }
+
+    fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+        Run::new(self, slot, job)?.execute(reset)
+    }
+}
+
+struct Run<'a, 'job, 'state, B: Backend> {
+    dispatch: &'a Dispatcher<'a, B>,
+    slot: &'a str,
+    job: &'job mut Job<'state>,
+    child_touched: bool,
+    runner: Option<Client<B::Transport>>,
+    package_dir: Option<String>,
+    block: RunBlock,
+}
+
+type StepResult<T> = Result<T, StepError>;
+
+struct StepError {
+    status: Status,
+    summary: String,
+}
+
+impl StepError {
+    fn infra(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: Status::Infra,
+            summary: error.to_string(),
+        }
+    }
+}
+
+impl From<io::Error> for StepError {
+    fn from(error: io::Error) -> Self {
+        Self::infra(error)
+    }
+}
+
+struct Capture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    exit: Option<u32>,
+}
+
+impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
+    fn new(dispatch: &'a Dispatcher<'a, B>, slot: &'a str, job: &'job mut Job<'state>) -> io::Result<Self> {
+        let profile = job
+            .result_mut()
+            .inputs
+            .profile
+            .clone()
+            .ok_or_else(|| invalid("run has no profile"))?;
+        let tests = dispatch
+            .plan
+            .tests
+            .iter()
+            .map(|name| {
+                let (test, digest) = &dispatch.plan.manifests[name];
+                TestVerdict {
+                    name: name.clone(),
+                    manifest_sha256: digest.clone(),
+                    session: session(test.session).into(),
+                    profile: profile.clone(),
+                    reference: result::Reference {
+                        kind: match test.reference {
+                            manifests::Reference::Warp => result::ReferenceKind::Warp,
+                            manifests::Reference::BasicRender => result::ReferenceKind::BasicRender,
+                            manifests::Reference::None => result::ReferenceKind::None,
+                        },
+                        capture_key: None,
+                        reused: false,
+                    },
+                    expected_exit: test.expected_exit as i32,
+                    status: TestStatus::NotRun,
+                    exit_code: None,
+                    exit_line_ok: false,
+                    attempt: 0,
+                    judged_lines: vec![],
+                    unmatched_patterns: vec![],
+                    duration_ms: 0,
+                    evidence: vec![],
+                }
+            })
+            .collect();
+        let block = RunBlock {
+            slot: slot.into(),
+            base_id: String::new(),
+            snapshot: None,
+            cold: dispatch.plan.cold,
+            tests,
+            collectors: vec![],
+            ring_log: None,
+            batch: None,
+            quarantine: None,
+        };
+        Ok(Self {
+            dispatch,
+            slot,
+            job,
+            child_touched: false,
+            runner: None,
+            package_dir: None,
+            block,
+        })
+    }
+
+    fn execute(mut self, reset: bool) -> io::Result<(Status, String)> {
+        let mut outcome = self.work(reset);
+        if self.child_touched {
+            if let Err(error) = self.collect_logs() {
+                self.event("runner-lost", "collect-logs", error);
+            }
+            self.runner = None;
+            let stop = self.lifecycle("child-stop", Lifecycle::Stop, false);
+            let pull = self.pull_evidence();
+            if let Err(error) = stop.and(pull) {
+                outcome = Err(error);
+            }
+        }
+        self.save_block()?;
+        let verdict = self.block.verdict_status();
+        let (status, detail) = match outcome {
+            Ok(()) => (verdict, None),
+            Err(error) => (error.status, Some(error.summary)),
+        };
+        let summary = detail.unwrap_or_else(|| {
+            match status {
+                Status::Pass => "run passed",
+                Status::Fail => "run failed",
+                Status::Invalid => "invalid run binding or test verdict",
+                Status::Infra => "run infrastructure failure",
+                Status::Quarantined => "run quarantined",
+            }
+            .into()
+        });
+        let summary = summary
+            .lines()
+            .next()
+            .unwrap_or("run failed")
+            .chars()
+            .take(200)
+            .collect();
+        Ok((status, summary))
+    }
+
+    fn save_block(&mut self) -> io::Result<()> {
+        self.job
+            .result_mut()
+            .block
+            .insert("run".into(), serde_json::to_value(&self.block)?);
+        Ok(())
+    }
+
+    fn work(&mut self, reset: bool) -> StepResult<()> {
+        self.boundary("artifact")?;
+        let start = Instant::now();
+        let artifact = self
+            .dispatch
+            .backend
+            .artifact(self.job, self.dispatch.plan, Duration::from_secs(3600));
+        let package = self.io_step("artifact", start, artifact, "host-command-failed")?;
+        let inputs = &self.job.result_mut().inputs;
+        binding::require_requested_tree(&package.artifact, &inputs.tree)?;
+        if package.artifact.profile["name"].as_str() != inputs.profile.as_deref() {
+            return Err(StepError::infra("artifact profile differs from requested profile"));
+        }
+
+        self.boundary("child-prepare")?;
+        self.child_touched = true;
+        let start = Instant::now();
+        let child = self.dispatch.backend.prepare(
+            self.slot,
+            reset,
+            self.block.cold,
+            Duration::from_secs(if reset || self.block.cold { 300 } else { 900 }),
+        );
+        let child = self.io_step("child-prepare", start, child, "host-command-failed")?;
+        if (reset || self.block.cold) && child.snapshot.as_ref().is_some_and(|snapshot| snapshot.used) {
+            return Err(StepError::infra("unexpected snapshot restore"));
+        }
+        self.block.base_id = child.base_id.clone();
+        self.block.snapshot = child.snapshot.clone();
+        if self.block.snapshot.as_ref().is_none_or(|snapshot| !snapshot.used) {
+            self.job.record_slot_reset(self.slot);
+            self.lifecycle("child-start", Lifecycle::Start, true)?;
+        }
+        self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
+        self.connect("install-hello")?;
+        self.package_dir = Some(package.guest_directory.clone());
+        self.install(&package)?;
+        let boot_id = self.runner()?.hello.boot_id.clone();
+        self.restart()?;
+        if self.runner()?.hello.boot_id == boot_id {
+            self.event("runner-lost", "runner-hello", "cold restart retained the old boot ID");
+            return Err(StepError::infra("cold restart retained the old boot ID"));
+        }
+        self.boundary("binding")?;
+        let start = Instant::now();
+        let checked = self.check_binding(&package, &child);
+        let checked = self.io_step("binding", start, checked, "runner-lost")?;
+        let binding_invalid = checked.status_override(&self.job.result_mut().inputs.tree).is_some();
+        self.job.record_binding(&checked.binding)?;
+        if binding_invalid {
+            return Ok(());
+        }
+        for index in 0..self.block.tests.len() {
+            self.boundary("test")?;
+            self.test(index, &package, &child)?;
+        }
+        Ok(())
+    }
+
+    fn boundary(&mut self, step: &str) -> StepResult<()> {
+        if self.job.check_cancel(step)? {
+            return Err(StepError::infra("cancelled"));
+        }
+        Ok(())
+    }
+
+    fn lifecycle(&mut self, step: &str, action: Lifecycle, cancellable: bool) -> StepResult<()> {
+        if cancellable {
+            self.boundary(step)?;
+        }
+        let start = Instant::now();
+        let result = self.dispatch.backend.lifecycle(self.slot, action, action.timeout());
+        self.io_step(step, start, result, "host-command-failed")
+    }
+
+    fn connect(&mut self, step: &str) -> StepResult<()> {
+        self.boundary(step)?;
+        let start = Instant::now();
+        let result =
+            self.dispatch
+                .backend
+                .connect(self.slot, &self.job.result_mut().tool.tool_id, Duration::from_secs(120));
+        self.runner = Some(self.io_step(step, start, result, "runner-lost")?);
+        Ok(())
+    }
+
+    fn restart(&mut self) -> StepResult<()> {
+        self.runner = None;
+        self.lifecycle("restart-stop", Lifecycle::Stop, true)?;
+        self.lifecycle("restart-start", Lifecycle::Start, true)?;
+        self.connect("runner-hello")
+    }
+
+    fn timing(&mut self, step: &str, start: Instant, status: Status) {
+        let elapsed = start.elapsed();
+        self.job.result_mut().timings.steps.push(StepTiming {
+            name: step.into(),
+            started_utc: crate::state::utc_at(std::time::SystemTime::now() - elapsed),
+            duration_ms: elapsed.as_millis() as u64,
+            status: serde_json::to_value(status).unwrap().as_str().unwrap().into(),
+        });
+    }
+
+    fn event(&mut self, kind: &str, step: &str, error: impl std::fmt::Display) {
+        self.job.result_mut().infra_events.push(InfraEvent {
+            kind: kind.into(),
+            at_utc: utc_now(),
+            step: step.into(),
+            detail: json!({"message":error.to_string()}),
+            evidence: None,
+        });
+    }
+
+    fn io_step<T>(&mut self, step: &str, start: Instant, result: io::Result<T>, kind: &str) -> StepResult<T> {
+        self.timing(step, start, if result.is_ok() { Status::Pass } else { Status::Infra });
+        result.map_err(|error| {
+            self.event(
+                if error.kind() == io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    kind
+                },
+                step,
+                &error,
+            );
+            StepError::infra(format!("{step}: {error}"))
+        })
+    }
+
+    fn runner(&mut self) -> io::Result<&mut Client<B::Transport>> {
+        self.runner.as_mut().ok_or_else(|| invalid("no runner session"))
+    }
+
+    fn install(&mut self, package: &Package) -> StepResult<()> {
+        self.boundary("install")?;
+        let start = Instant::now();
+        let reply = call(
+            self.runner()?,
+            "install",
+            json!({
+                "package_guest_dir":package.guest_directory, "driver_ver":package.artifact.versions["driver_ver"],
+            }),
+            900_000,
+            Transfers::default(),
+        );
+        let reply = self.io_step(
+            "install",
+            start,
+            reply.and_then(|reply| match reply["installer_exit"].as_u64() {
+                Some(1) => Ok(false),
+                Some(0 | 3) if reply["published_name"].as_str().is_some_and(|name| !name.is_empty()) => Ok(true),
+                _ => Err(invalid("installer exit or published name")),
+            }),
+            "install-error",
+        )?;
+        if !reply {
+            // Installer exit 1 is a test-independent compile/install failure.
+            return Err(StepError {
+                status: Status::Infra,
+                summary: "driver installation failed before binding".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_binding(&mut self, package: &Package, child: &Child) -> io::Result<binding::Check> {
+        let requested_tree = self.job.result_mut().inputs.tree.clone();
+        let client = self.runner()?;
+        let files: DriverFiles = serde_json::from_value(call(
+            client,
+            "driver_files",
+            json!({"instance_id": child.instance_id}),
+            120_000,
+            Transfers::default(),
+        )?)?;
+        let tests: Vec<_> = self
+            .dispatch
+            .plan
+            .programs()
+            .into_iter()
+            .map(|program| {
+                let (artifact_path, guest_path) = package
+                    .test_paths
+                    .get_key_value(&format!("tests/{program}"))
+                    .ok_or_else(|| invalid(format!("missing staged test {program}")))?;
+                Ok(TestBinary {
+                    artifact_path,
+                    guest_path,
+                })
+            })
+            .collect::<io::Result<_>>()?;
+        let paths: Vec<_> = std::iter::once(files.sys_path.as_str())
+            .chain(files.umd_paths.iter().map(String::as_str))
+            .chain(tests.iter().map(|test| test.guest_path))
+            .collect();
+        let client = self.runner()?;
+        let hashes: HashReply = serde_json::from_value(call(
+            client,
+            "hash",
+            json!({"guest_paths":paths}),
+            120_000,
+            Transfers::default(),
+        )?)?;
+        let inf = fs::read_to_string(package.directory.join("osvgpu-wddm.inf"))?;
+        let package_paths =
+            binding::package::registered_paths(&inf, None, |path| fs::read_to_string(package.directory.join(path)))?;
+        binding::check(binding::Inputs {
+            requested_tree: &requested_tree,
+            artifact: &package.artifact,
+            driver_files: &files,
+            hashes: &hashes,
+            package_paths: &package_paths,
+            tests: &tests,
+            runner_path: &child.runner_path,
+            hello: &client.hello,
+            expected_runner_sha256: &child.expected_runner_sha256,
+            base_id: &child.base_id,
+            base_recorded: child.base_recorded,
+            host: child.host.clone(),
+            reference_capture_keys: vec![],
+            checked_utc: &utc_now(),
+        })
+    }
+
+    fn test(&mut self, index: usize, package: &Package, child: &Child) -> StepResult<()> {
+        let start = Instant::now();
+        let name = self.block.tests[index].name.clone();
+        let manifest = &self.dispatch.plan.manifests[&name].0;
+        let mut evidence = Vec::new();
+        let result = self.invoke_test(manifest, package, child, &mut evidence);
+        let cancelled = self.job.cancellation_requested()?;
+        let test = &mut self.block.tests[index];
+        test.evidence = evidence;
+        test.duration_ms = start.elapsed().as_millis() as u64;
+        match result {
+            Ok(Some(checked)) => {
+                test.attempt = 1;
+                test.status = match checked.status {
+                    verdict::Status::Pass => TestStatus::Pass,
+                    verdict::Status::Fail => TestStatus::Fail,
+                    verdict::Status::Infra => TestStatus::Infra,
+                };
+                test.exit_code = checked.exit_code;
+                test.exit_line_ok = checked.exit_line_ok;
+                test.judged_lines = checked
+                    .judged
+                    .into_iter()
+                    .map(|line| result::JudgedLine {
+                        pattern: line.pattern,
+                        line: line.line,
+                        reference_line: line.reference_line,
+                        ok: line.ok,
+                    })
+                    .collect();
+                test.unmatched_patterns = checked.unmatched_patterns;
+            }
+            Ok(None) => test.status = TestStatus::Fail,
+            Err(error) => {
+                if !cancelled {
+                    test.status = TestStatus::Infra;
+                }
+                return Err(error);
+            }
+        }
+        let status = test.status;
+        self.timing(
+            &format!("test:{name}"),
+            start,
+            match status {
+                TestStatus::Pass => Status::Pass,
+                TestStatus::Fail => Status::Fail,
+                _ => Status::Infra,
+            },
+        );
+        Ok(())
+    }
+
+    fn invoke_test(
+        &mut self,
+        manifest: &TestManifest,
+        package: &Package,
+        child: &Child,
+        evidence: &mut Vec<String>,
+    ) -> StepResult<Option<verdict::Verdict>> {
+        let prefix = format!("evidence/tests/{}", manifest.name);
+        for step in &manifest.steps {
+            self.boundary(step)?;
+            let start = Instant::now();
+            if step == "restart" {
+                self.restart()?;
+            } else if let Some(name) = step.strip_prefix("run:") {
+                let prerequisite = &self.dispatch.plan.manifests[name].0;
+                let capture = self.exec(
+                    prerequisite,
+                    package,
+                    &[],
+                    &format!("{prefix}/prerequisite-{name}"),
+                    evidence,
+                )?;
+                let checked = judge_prerequisite(prerequisite, &capture);
+                self.timing(
+                    step,
+                    start,
+                    if checked.status == verdict::Status::Pass {
+                        Status::Pass
+                    } else {
+                        Status::Fail
+                    },
+                );
+                if checked.status != verdict::Status::Pass {
+                    return Ok(None);
+                }
+            } else if let Some(seconds) = step.strip_prefix("soak:") {
+                let seconds: u64 = seconds.parse().map_err(StepError::infra)?;
+                let deadline = Instant::now() + Duration::from_secs(seconds);
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    self.boundary(step)?;
+                    std::thread::sleep(remaining.min(Duration::from_secs(1)));
+                }
+                self.timing(step, start, Status::Pass);
+            } else if let Some(flags) = step.strip_prefix("verifier:") {
+                let driver = package
+                    .artifact
+                    .files
+                    .iter()
+                    .find(|file| file.role == "sys" && file.path.starts_with("package/"))
+                    .and_then(|file| file.path.rsplit('/').next())
+                    .ok_or_else(|| invalid("artifact missing verifier driver"))?;
+                let flags = flags.strip_prefix("0x").unwrap_or(flags);
+                call(
+                    self.runner()?,
+                    "verifier",
+                    json!({
+                        "action":"set","flags":format!("0x{flags}"),"drivers":[driver],
+                    }),
+                    120_000,
+                    Transfers::default(),
+                )?;
+                self.restart()?;
+            } else {
+                return Err(StepError::infra(format!("unsupported plan step {step}")));
+            }
+        }
+        self.precondition(manifest, package, child)?;
+        if !manifest.collectors.is_empty() {
+            return Err(StepError::infra("run collector input bindings are unavailable"));
+        }
+        let reference = match manifest.reference {
+            manifests::Reference::None => None,
+            kind => {
+                self.boundary("reference")?;
+                let defaults = vec![
+                    "--reference".into(),
+                    match kind {
+                        manifests::Reference::Warp => "warp",
+                        _ => "basic-render",
+                    }
+                    .into(),
+                ];
+                let args = if manifest.reference_args.is_empty() {
+                    &defaults
+                } else {
+                    &manifest.reference_args
+                };
+                let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence)?;
+                let mut reference_manifest = manifest.clone();
+                reference_manifest.expected_exit = 0;
+                reference_manifest.legacy_exit_line = true;
+                if judge_prerequisite(&reference_manifest, &reference).status != verdict::Status::Pass {
+                    return Err(StepError::infra("reference capture failed"));
+                }
+                Some(reference)
+            }
+        };
+        self.boundary("test")?;
+        let capture = self.exec(manifest, package, &[], &prefix, evidence)?;
+        let checked = verdict::judge(
+            manifest,
+            &capture.stdout,
+            capture.exit.and_then(|exit| exit.try_into().ok()),
+            reference
+                .as_ref()
+                .map(|reference| verdict::Capture {
+                    stdout: &reference.stdout,
+                    stderr: &reference.stderr,
+                    exit_code: reference.exit.and_then(|exit| exit.try_into().ok()),
+                })
+                .as_ref(),
+        );
+        let judged = checked
+            .judged
+            .iter()
+            .map(|line| line.line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        evidence.push(self.evidence(format!("{prefix}/judged.txt"), judged.as_bytes(), "log")?);
+        Ok(Some(checked))
+    }
+
+    fn precondition(&mut self, manifest: &TestManifest, package: &Package, child: &Child) -> StepResult<()> {
+        self.boundary("precondition")?;
+        let (op, args, field, expected) = match manifest.precondition {
+            manifests::Precondition::None => return Ok(()),
+            manifests::Precondition::DriverCode0 => (
+                "device",
+                json!({"instance_id":child.instance_id}),
+                "problem_code",
+                json!(0),
+            ),
+            manifests::Precondition::Desktop => {
+                let umd = package
+                    .artifact
+                    .files
+                    .iter()
+                    .find(|file| file.role == "umd" && file.path.ends_with(".dll"))
+                    .and_then(|file| file.path.rsplit('/').next())
+                    .ok_or_else(|| invalid("artifact missing desktop UMD"))?;
+                ("desktop", json!({"umd_name":umd}), "ready", json!(true))
+            }
+        };
+        let start = Instant::now();
+        let reply = call(self.runner()?, op, args, 120_000, Transfers::default()).and_then(|reply| {
+            if reply[field] == expected {
+                Ok(())
+            } else {
+                Err(invalid(format!("{} precondition failed", manifest.name)))
+            }
+        });
+        self.io_step("precondition", start, reply, "runner-lost")
+    }
+
+    fn exec(
+        &mut self,
+        manifest: &TestManifest,
+        package: &Package,
+        extra: &[String],
+        prefix: &str,
+        evidence: &mut Vec<String>,
+    ) -> StepResult<Capture> {
+        let path = &package.test_paths[&format!("tests/{}", manifest.program)];
+        let args: Vec<_> = manifest.args.iter().chain(extra).collect();
+        let cwd = path
+            .rsplit_once('\\')
+            .map(|(dir, _)| dir)
+            .ok_or_else(|| invalid("test path has no guest directory"))?;
+        let mut capture = Capture {
+            stdout: vec![],
+            stderr: vec![],
+            exit: None,
+        };
+        let reply = self.runner()?.call("exec", json!({
+            "path":path,"args":args,"env":{"ROUNDS_OUT_DIR":cwd},"cwd":cwd,"session":session(manifest.session),"stdin":null,
+        }), u64::from(manifest.timeout_s) * 1000, Transfers { stdout: Some(&mut capture.stdout), stderr: Some(&mut capture.stderr), ..Transfers::default() }, |_| Ok(()));
+        evidence.push(self.evidence(format!("{prefix}/stdout.txt"), &capture.stdout, "log")?);
+        evidence.push(self.evidence(format!("{prefix}/stderr.txt"), &capture.stderr, "log")?);
+        match reply {
+            Ok(Ok(reply)) => {
+                capture.exit = Some(
+                    reply["exit_code"]
+                        .as_u64()
+                        .and_then(|code| code.try_into().ok())
+                        .ok_or_else(|| invalid("runner exec missing exit code"))?,
+                )
+            }
+            Ok(Err(refusal)) if refusal.code == ErrorCode::Timeout => {
+                self.event("timeout", &manifest.name, refusal.message);
+            }
+            other => {
+                let error = response(other).unwrap_err();
+                self.event(
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        "timeout"
+                    } else {
+                        "runner-lost"
+                    },
+                    &manifest.name,
+                    &error,
+                );
+                return Err(error.into());
+            }
+        }
+        if prefix.contains("/prerequisite-") {
+            evidence.push(self.evidence(
+                format!("{prefix}/exit.txt"),
+                format!("{:?}\n", capture.exit).as_bytes(),
+                "log",
+            )?);
+        }
+        Ok(capture)
+    }
+
+    fn pull_evidence(&mut self) -> StepResult<()> {
+        let start = Instant::now();
+        let pulled = self.dispatch.backend.pull_evidence(self.slot, Duration::from_secs(600));
+        let result = pulled.and_then(|files| {
+            for file in files {
+                self.evidence(file.path, &file.data, &file.kind)?;
+            }
+            Ok(())
+        });
+        self.io_step("evidence-pull", start, result, "host-command-failed")
+    }
+
+    fn evidence(&mut self, path: String, data: &[u8], kind: &str) -> io::Result<String> {
+        if !path.starts_with("evidence/") || self.job.result_mut().evidence.iter().any(|entry| entry.path == path) {
+            return Err(invalid(format!("invalid or duplicate run evidence {path}")));
+        }
+        self.dispatch.state.write(self.run_dir().join(&path), data)?;
+        self.job.result_mut().evidence.push(Evidence {
+            path: path.clone(),
+            sha256: crate::sha256(data)?,
+            bytes: data.len() as u64,
+            kind: kind.into(),
+        });
+        Ok(path)
+    }
+
+    fn run_dir(&mut self) -> PathBuf {
+        PathBuf::from("runs").join(&self.job.result_mut().job_id)
+    }
+
+    fn collect_logs(&mut self) -> io::Result<()> {
+        let job_dir = self.run_dir();
+        self.save_block()?;
+        if let (Some(client), Some(package)) = (&mut self.runner, &self.package_dir) {
+            crate::ringlog::collect(
+                client,
+                self.dispatch.state,
+                &job_dir,
+                self.job.result_mut(),
+                package,
+                |_| Ok(()),
+            )?;
+            self.block.ring_log = self.job.result_mut().run_block()?.ring_log;
+        }
+        let since = self.job.result_mut().started_utc.clone();
+        if let Some(client) = &mut self.runner {
+            let mut payload = Vec::new();
+            let reply = call(
+                client,
+                "eventlog",
+                json!({"channel":"System","since_utc":since}),
+                300_000,
+                Transfers {
+                    payload: Some(&mut payload),
+                    ..Transfers::default()
+                },
+            );
+            let collected =
+                reply.and_then(|_| self.evidence("evidence/guest/eventlog/System.evtx".into(), &payload, "eventlog"));
+            if let Err(error) = collected {
+                self.event(
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        "timeout"
+                    } else {
+                        "runner-lost"
+                    },
+                    "eventlog",
+                    &error,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn session(session: manifests::Session) -> &'static str {
+    match session {
+        manifests::Session::System => "system",
+        manifests::Session::Interactive => "interactive",
+    }
+}
+
+fn call<T: Read + Write>(
+    client: &mut Client<T>,
+    op: &str,
+    args: Value,
+    timeout_ms: u64,
+    transfers: Transfers<'_>,
+) -> io::Result<Value> {
+    response(client.call(op, args, timeout_ms, transfers, |_| Ok(())))
+}
+
+fn response(reply: io::Result<Result<Value, crate::runner_client::Refusal>>) -> io::Result<Value> {
+    reply?.map_err(|error| {
+        io::Error::new(
+            if error.code == ErrorCode::Timeout {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::Other
+            },
+            format!("{:?}: {}", error.code, error.message),
+        )
+    })
+}
+
+fn judge_prerequisite(manifest: &TestManifest, capture: &Capture) -> verdict::Verdict {
+    let mut manifest = manifest.clone();
+    manifest.reference = manifests::Reference::None;
+    manifest.compare.clear();
+    verdict::judge(
+        &manifest,
+        &capture.stdout,
+        capture.exit.and_then(|exit| exit.try_into().ok()),
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -766,6 +766,8 @@ fn help_lists_commands_in_design_order() {
             "rounds build --which <version>\n",
             "rounds toolchain <import|verify|list>\n",
             "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]\n",
+            "rounds run <tree> (--tests <names> | --card <card>) [--profile <name>] [--slot c0N] [--cold] [--priority <0-9>] [--no-post] [--no-wait]\n",
+            "rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]\n",
             "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>\n",
             "rounds result show <job> [--candidate <commit>]\n",
             "rounds result diff <job-a> <job-b> [--candidate <commit>]\n",

@@ -38,7 +38,7 @@ pub enum Precondition {
 }
 
 /// Inputs for the planner, ordered by test name when loaded from a tree.
-#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TestManifest {
     schema: u32,

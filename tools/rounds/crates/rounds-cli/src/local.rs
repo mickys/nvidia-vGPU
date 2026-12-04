@@ -36,6 +36,7 @@ struct Version {
 enum Command<'a> {
     Result(super::result::Action<'a>),
     Queue(&'a [OsString]),
+    Run(&'a [OsString]),
     Serve,
     Which(&'a str),
     Retry(&'a str),
@@ -288,6 +289,7 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     match args {
         [command] if command == "status" => return Ok(Command::Overview),
         [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
+        [command, tail @ ..] if command == "run" => return Ok(Command::Run(tail)),
         [command] if command == "serve" => return Ok(Command::Serve),
         _ => (),
     }
@@ -495,6 +497,7 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             }
         }
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
+        Command::Run(args) => super::run::execute(state, caller, args),
         Command::Serve => super::serve::serve(state),
         Command::Migration { .. } => unreachable!("migration has its own verdict exit code"),
         #[cfg(target_os = "linux")]
