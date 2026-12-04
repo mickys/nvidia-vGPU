@@ -801,4 +801,59 @@ mod tests {
         assert_eq!(registry.complete_bytes, bytes.len());
         assert_eq!(registry.records.len(), 2);
     }
+
+    #[test]
+    fn conflict_names_key_and_both_pairs() {
+        let root = TestRoot::new();
+        let state = root.state();
+        let first = at(&state, "one", DATE).unwrap();
+        let other = "a".repeat(40);
+        let error: crate::work::Error = allocate(&state, &first.key, &other, "other").unwrap_err().into();
+        assert_eq!(error.code, 70);
+        for part in [
+            first.key,
+            format!("tree {TREE} and profile default"),
+            format!("tree {other} and profile other"),
+        ] {
+            assert!(error.reason.contains(&part), "{part} missing from {}", error.reason);
+        }
+    }
+
+    #[test]
+    fn clock_outside_registry_range_is_infra() {
+        let root = TestRoot::new();
+        let state = root.state();
+        at(&state, "one", DATE).unwrap();
+        let path = state.path(REGISTRY_PATH).unwrap();
+        let before = fs::read(&path).unwrap();
+        for clock in [
+            UNIX_EPOCH - Duration::from_secs(1),
+            UNIX_EPOCH + Duration::from_secs(253_402_300_800),
+        ] {
+            let error = allocate_with_clock(&state, &key("two"), TREE, "default", || clock, File::write).unwrap_err();
+            assert!(matches!(error, RegistryError::AllocationData(_)), "{error:?}");
+            let error: crate::work::Error = error.into();
+            assert_eq!(error.code, 4);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn append_io_error_is_internal() {
+        let root = TestRoot::new();
+        let state = root.state();
+        at(&state, "one", DATE).unwrap();
+        let clock = || UNIX_EPOCH + Duration::from_secs(DATE);
+        let path = state.path(REGISTRY_PATH).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = allocate_with_clock(&state, &key("two"), TREE, "default", clock, |_, _| {
+            Err(io::Error::other("injected registry append failure"))
+        })
+        .unwrap_err();
+        assert!(matches!(error, RegistryError::Io(_)), "{error:?}");
+        let error: crate::work::Error = error.into();
+        assert_eq!(error.code, 70);
+        assert!(error.reason.contains("injected registry append failure"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
 }
