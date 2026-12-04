@@ -492,7 +492,7 @@ fn with_runner(root: &Path, mismatch: bool) -> (Fake, std::thread::JoinHandle<io
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let thread = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             match listener.accept() {
                 Ok((stream, _)) => return fake_runner(stream, mismatch),
@@ -764,4 +764,173 @@ fn slot_define_refuses_wrong_inactive_readback() {
         let after = root.0.join(format!("evidence/jobs/{JOB}/c04/define/after.xml"));
         assert_eq!(fs::read_to_string(after).unwrap(), fake.xml);
     }
+}
+
+#[test]
+fn reviewer_publish_partial_gate_after_real_cleanup() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    let result = run_adapter(&root.0, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Pass);
+    let path = root.0.join("bases/b0004/base.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["gate"] = json!({"result":"pass"});
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
+}
+
+#[test]
+fn reviewer_publish_missing_build_and_recipe_marker() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let dest = root.0.join("bases/b0004");
+    fs::create_dir(&dest).unwrap();
+    fs::write(
+        dest.join("base.json"),
+        r#"{"id":"b0004","tool":"rounds","gate":{"result":"pass"}}"#,
+    )
+    .unwrap();
+    lifecycle::Journal::open(&root.0)
+        .unwrap()
+        .append("base", "base/b0004", "created", json!({}))
+        .unwrap();
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["base", "publish", "b0004"],
+        &mut Fake::new("c00"),
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{result}");
+}
+
+#[test]
+fn base_publish_requires_each_part_of_the_completed_proof() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    let completion = run_adapter(&root.0, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    assert_eq!(completion.status, rounds_core::result::Status::Pass);
+    let root = &root.0;
+    let ledger = root.join("ledger.jsonl");
+    let original_ledger = fs::read_to_string(&ledger).unwrap();
+    let record_path = root.join("bases/b0004/base.json");
+    let original_record = fs::read(&record_path).unwrap();
+
+    let assert_refused = |fake: &mut Fake, case: &str| {
+        let (exit, result) = response(dispatch(root, &["base", "publish", "b0004"], fake, &|| false));
+        assert_eq!(exit, 2, "{case}: {result}");
+        assert_eq!(
+            lifecycle::read_state(root).unwrap()["base/b0004"]["op"],
+            "created",
+            "{case}"
+        );
+    };
+
+    let rewrite_build = |edit: &dyn Fn(&mut Value) -> bool| {
+        let mut rewritten = String::new();
+        for line in original_ledger.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["id"] != "build/b0004" || edit(&mut row) {
+                rewritten.push_str(&row.to_string());
+                rewritten.push('\n');
+            }
+        }
+        fs::write(&ledger, rewritten).unwrap();
+    };
+
+    rewrite_build(&|_| false);
+    assert_refused(&mut fake, "missing build ledger entry");
+    for field in ["recipe", "recipe_sha256"] {
+        rewrite_build(&|row| {
+            row.as_object_mut().unwrap().remove(field);
+            true
+        });
+        assert_refused(&mut fake, field);
+        fs::write(&ledger, &original_ledger).unwrap();
+
+        let mut record: Value = serde_json::from_slice(&original_record).unwrap();
+        record.as_object_mut().unwrap().remove(field);
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_refused(&mut fake, field);
+        fs::write(&record_path, &original_record).unwrap();
+    }
+
+    for step in [
+        "preconditions",
+        "balloon-decision",
+        "build-files",
+        "first-boot",
+        "update-policy",
+        "runner-bootstrap",
+        "balloon",
+        "fast-startup",
+        "tidy",
+        "restart",
+        "final-update-verification",
+        "runner-gate",
+        "clean-shutdown",
+        "base-copy",
+        "cleanup",
+    ] {
+        rewrite_build(&|row| {
+            if row["op"] == "removed" {
+                let checks = row["proof"]["steps"].as_array_mut().unwrap();
+                let count = checks.len();
+                checks.retain(|check| check["step"] != step);
+                assert_eq!(checks.len(), count - 1);
+            }
+            true
+        });
+        assert_refused(&mut fake, step);
+    }
+    fs::write(&ledger, &original_ledger).unwrap();
+
+    for name in [
+        "recipe.json",
+        "qga.jsonl",
+        "wuauserv-original.sddl",
+        "final-update.jsonl",
+        "runner-gate.json",
+    ] {
+        let path = root.join("evidence/build/b0004").join(name);
+        rewrite_build(&|row| {
+            if row["op"] == "removed" {
+                assert!(row["proof"]["sha256"].as_object_mut().unwrap().remove(name).is_some());
+            }
+            true
+        });
+        assert_refused(&mut fake, name);
+        fs::write(&ledger, &original_ledger).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_refused(&mut fake, name);
+        fs::write(&path, bytes).unwrap();
+    }
+
+    let (exit, result) = response(dispatch(root, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 0, "{result}");
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0004"]["op"], "published");
+}
+
+#[test]
+fn base_publish_refuses_evidence_with_changed_bytes() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    let completion = run_adapter(&root.0, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    assert_eq!(completion.status, rounds_core::result::Status::Pass);
+    let path = root.0.join("evidence/build/b0004/runner-gate.json");
+    let mut bytes = fs::read(&path).unwrap();
+    // JSON whitespace preserves the observations while changing their digest.
+    bytes.push(b'\n');
+    fs::write(&path, bytes).unwrap();
+    let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "created");
 }

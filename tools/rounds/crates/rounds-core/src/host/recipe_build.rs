@@ -1,4 +1,5 @@
 mod gate;
+mod proof;
 
 use super::define::write_new;
 use super::lifecycle::{self, Journal, RecipeBuild, SupportBuild, refuse};
@@ -16,21 +17,7 @@ const DOMAIN: &str = "vgpu-round-c00";
 
 pub fn publish_base(root: &Path, journal: &mut Journal, id: &str) -> io::Result<()> {
     lifecycle::no_open_round(&journal.state, "a round is open; close it before publishing")?;
-    if !crate::base::recorded(root, &journal.state, id)? {
-        return Err(refuse(format!("{id} is not a live base")));
-    }
-    let record = crate::base::read_record(root, id)?.ok_or_else(|| refuse("missing base record"))?;
-    if record["gate"]["result"] != "pass" {
-        return Err(refuse(format!("{id} has no passing gate")));
-    }
-    let build = journal.state.get(&format!("build/{id}"));
-    if (build.is_some() || !record["recipe"].is_null())
-        && !build.is_some_and(|entry| entry["op"] == "removed" && entry["keep"].is_null())
-    {
-        // Only finish records "removed" without a keep value. GC records
-        // keep:false when it removes the leftovers of an interrupted build.
-        return Err(refuse(format!("{id} did not complete builder cleanup")));
-    }
+    proof::publishable(root, &journal.state, id)?;
     journal.append("base", &format!("base/{id}"), "published", json!({}))
 }
 
@@ -147,10 +134,13 @@ pub fn build_recipe(
     };
     let mut step = "guest-configuration";
     let mut tidy = Vec::new();
+    let mut proof = proof::Proof::prepared();
+
     let evidence_id = format!("evidence/{build}");
     let result: io::Result<(u8, Value)> = (|| {
         journal.append("evidence", &evidence_id, "intent", json!({"path":evidence}))?;
         fs::create_dir_all(&evidence)?;
+        write_new(&evidence.join("recipe.json"), &recipe.canonical()?)?;
         let mut guest = GuestEvidence::new(commands, &evidence)?;
         super::configure_base_guest(
             &mut guest,
@@ -162,9 +152,12 @@ pub fn build_recipe(
             }),
             |guest| {
                 tidy = tidy_guest(guest);
-                restart(guest.commands)
+                restart(guest.commands)?;
+                guest.start_final_verification(&evidence)?;
+                Ok(())
             },
         )?;
+        proof.guest_configured(media, &tidy);
         journal.append("evidence", &evidence_id, "created", json!({}))?;
         step = "runner-lost";
         let gate = gate::evaluate(commands, recipe, runner_digest, &parent)?;
@@ -176,6 +169,7 @@ pub fn build_recipe(
         if !gate.mismatches.is_empty() {
             return Ok((1, json!({"build":checked})));
         }
+        proof.passed(proof::Step::RunnerGate);
         let record = Record::new(
             id.into(),
             name.into(),
@@ -185,8 +179,13 @@ pub fn build_recipe(
         )?;
         step = "clean-shutdown";
         clean(commands)?;
+        proof.passed(proof::Step::CleanShutdown);
         step = "convert";
-        finish(root, commands, journal, &build, &dir, &record)?;
+        finish(root, commands, journal, &dir, &record)?;
+        proof.passed(proof::Step::BaseCopy);
+        cleanup_builder(journal, &build, &dir)?;
+        proof.passed(proof::Step::Cleanup);
+        journal.append("build", &build, "removed", proof.seal(root, id)?)?;
         step = "publish";
         if publish {
             publish_base(root, journal, id)?;
@@ -248,12 +247,24 @@ struct GuestEvidence<'a, C> {
 
 impl<'a, C> GuestEvidence<'a, C> {
     fn new(commands: &'a mut C, evidence: &Path) -> io::Result<Self> {
+        Ok(Self {
+            commands,
+            log: Self::open_log(evidence, "qga.jsonl")?,
+        })
+    }
+
+    fn start_final_verification(&mut self, evidence: &Path) -> io::Result<()> {
+        self.log = Self::open_log(evidence, "final-update.jsonl")?;
+        Ok(())
+    }
+
+    fn open_log(evidence: &Path, name: &str) -> io::Result<File> {
         let log = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(evidence.join("qga.jsonl"))?;
+            .open(evidence.join(name))?;
         File::open(evidence)?.sync_all()?;
-        Ok(Self { commands, log })
+        Ok(log)
     }
 }
 
@@ -354,33 +365,34 @@ fn install_balloon(commands: &mut impl Commands) -> io::Result<()> {
     Ok(())
 }
 
+const TIDY: [(&str, &[&str], u64); 6] = [
+    ("wevtutil.exe", &["cl", "System"], 60),
+    ("wevtutil.exe", &["cl", "Application"], 60),
+    ("wevtutil.exe", &["cl", "Setup"], 60),
+    ("wevtutil.exe", &["cl", "Security"], 60),
+    (
+        "wevtutil.exe",
+        &["cl", "Microsoft-Windows-Kernel-PnP/Configuration"],
+        60,
+    ),
+    ("defrag.exe", &["C:", "/L"], 600),
+];
+
 fn tidy_guest(commands: &mut impl Commands) -> Vec<Value> {
-    let mut rows = Vec::new();
-    let mut run = |program, args: &[&str], seconds| {
-        let result = builder_exec(commands, program, args, Duration::from_secs(seconds));
-        rows.push(match result {
-            Ok((exit, _)) => json!({"program":program,"args":args,"exit_code":exit}),
-            Err(error) => json!({"program":program,"args":args,"error":error.to_string()}),
-        });
-    };
-    for log in [
-        "System",
-        "Application",
-        "Setup",
-        "Security",
-        "Microsoft-Windows-Kernel-PnP/Configuration",
-    ] {
-        run("wevtutil.exe", &["cl", log], 60);
-    }
-    run("defrag.exe", &["C:", "/L"], 600);
-    rows
+    TIDY.iter()
+        .map(
+            |&(program, args, seconds)| match builder_exec(commands, program, args, Duration::from_secs(seconds)) {
+                Ok((exit, _)) => json!({"program":program,"args":args,"exit_code":exit}),
+                Err(error) => json!({"program":program,"args":args,"error":error.to_string()}),
+            },
+        )
+        .collect()
 }
 
 fn finish(
     root: &Path,
     commands: &mut impl Commands,
     journal: &mut Journal,
-    build: &str,
     dir: &Path,
     record: &Record,
 ) -> io::Result<()> {
@@ -428,6 +440,10 @@ fn finish(
     File::open(&dest)?.sync_all()?;
     File::open(&bases)?.sync_all()?;
     journal.append("base", &id, "created", json!({}))?;
+    Ok(())
+}
+
+fn cleanup_builder(journal: &mut Journal, build: &str, dir: &Path) -> io::Result<()> {
     let paths = journal.state[build]["paths"]
         .as_array()
         .cloned()
@@ -440,6 +456,5 @@ fn finish(
         }
         lifecycle::remove(path)?;
     }
-    File::open(dir)?.sync_all()?;
-    journal.append("build", build, "removed", json!({}))
+    File::open(dir)?.sync_all()
 }
