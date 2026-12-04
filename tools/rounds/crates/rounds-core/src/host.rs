@@ -1,3 +1,4 @@
+use crate::base::WINDOWS_UPDATE_VALUES;
 use crate::exchange::{Exchange, Replay, ReplayEnd, process};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ mod start;
 pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_child};
 mod stop;
 pub use stop::stop_child;
+mod base_guest;
+pub use base_guest::{apply_update_policy, bootstrap_runner, configure_base_guest, verify_update_policy};
 
 pub const SLOTS: [&str; 5] = ["c00", "c01", "c02", "c03", "c04"];
 const LEFTOVERS: [&str; 4] = ["disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2"];
@@ -1461,6 +1464,15 @@ pub trait BalloonProbe {
 pub struct BuilderBalloonProbe<'a, C>(pub &'a mut C);
 
 fn builder_qga_call(commands: &mut impl Commands, timeout: u64, request: Value) -> io::Result<Option<Value>> {
+    builder_qga_call_bounded(commands, timeout, Duration::from_secs(timeout + 30), request)
+}
+
+fn builder_qga_call_bounded(
+    commands: &mut impl Commands,
+    timeout: u64,
+    process_limit: Duration,
+    request: Value,
+) -> io::Result<Option<Value>> {
     let budget = timeout.to_string();
     let body = request.to_string();
     let argv = [
@@ -1471,7 +1483,7 @@ fn builder_qga_call(commands: &mut impl Commands, timeout: u64, request: Value) 
         &budget,
         &body,
     ];
-    let result = commands.run_with_timeout(&argv, Duration::from_secs(timeout + 30))?;
+    let result = commands.run_with_timeout(&argv, process_limit)?;
     if command_exit(&result, &argv)? != 0 {
         return Ok(None);
     }
@@ -1536,40 +1548,20 @@ pub fn balloon_locate(probe: &mut impl BalloonProbe) -> io::Result<String> {
     Ok(hits.pop().expect("exactly one balloon disk"))
 }
 
-const WINDOWS_UPDATE_VALUES: [(&str, &str, u32); 6] = [
-    (
-        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
-        "NoAutoUpdate",
-        1,
-    ),
-    (
-        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
-        "AUOptions",
-        1,
-    ),
-    (
-        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
-        "DisableWindowsUpdateAccess",
-        1,
-    ),
-    (r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4),
-    (r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc", "Start", 4),
-    (r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc", "Start", 4),
-];
-
 fn builder_exec(
     commands: &mut impl Commands,
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> io::Result<(i64, Value)> {
+    let path = if program.contains('\\') { program.into() } else { format!(r"C:\Windows\System32\{program}") };
     let exec = builder_qga_call(
         commands,
         30,
         serde_json::json!({
             "execute": "guest-exec",
             "arguments": {
-                "path": program, "arg": args, "capture-output": true
+                "path": path, "arg": args, "capture-output": true
             }
         }),
     )?;
@@ -1578,9 +1570,14 @@ fn builder_exec(
         .ok_or_else(|| io::Error::other(format!("QGA {program} launch failed or returned no PID")))?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let reply = builder_qga_call(
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "QGA guest-exec timed out"));
+        }
+        let reply = builder_qga_call_bounded(
             commands,
-            30,
+            remaining.as_secs().clamp(1, 30),
+            remaining.min(Duration::from_secs(60)),
             serde_json::json!({
                 "execute": "guest-exec-status", "arguments": {"pid": pid}
             }),
@@ -1594,7 +1591,11 @@ fn builder_exec(
                 return Ok((exit, reply));
             }
             Some(false) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(Duration::from_secs(1)),
+                );
             }
             Some(false) => {
                 return Err(io::Error::new(
@@ -1602,7 +1603,7 @@ fn builder_exec(
                     format!("QGA {program} timed out"),
                 ));
             }
-            None => return Err(io::Error::other("QGA reg.exe status lacks exited")),
+            None => return Err(io::Error::other("QGA guest-exec status lacks exited")),
         }
     }
 }
@@ -1617,6 +1618,12 @@ pub fn builder_disable_windows_update<C: Commands>(
     commands: &mut C,
     restart: impl FnOnce(&mut C) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_update_registry(commands)?;
+    restart(commands)?;
+    verify_update_registry(commands)
+}
+
+fn write_update_registry(commands: &mut impl Commands) -> io::Result<()> {
     for (key, name, value) in WINDOWS_UPDATE_VALUES {
         // reg add creates the key if it doesn't exist.
         let (exit, _) = builder_reg(
@@ -1637,7 +1644,10 @@ pub fn builder_disable_windows_update<C: Commands>(
             return Err(io::Error::other(format!("reg add {key} {name} exited {exit}")));
         }
     }
-    restart(commands)?;
+    Ok(())
+}
+
+fn verify_update_registry(commands: &mut impl Commands) -> io::Result<()> {
     for (key, name, value) in WINDOWS_UPDATE_VALUES {
         let (exit, reply) = builder_reg(commands, &["query", key, "/v", name])?;
         let actual = if exit == 0 && reply["out-truncated"] != true {
@@ -1722,6 +1732,7 @@ mod base_tests {
         closes: usize,
         registry: BTreeMap<String, BTreeMap<String, u32>>,
         pending_reg: Option<Value>,
+        reg_failure: Option<&'static str>,
     }
 
     impl FakeQga {
@@ -1736,6 +1747,9 @@ mod base_tests {
                 .collect();
             match args.as_slice() {
                 ["add", key, "/v", name, "/t", "REG_DWORD", "/d", data, "/f"] => {
+                    if self.reg_failure == Some("add") {
+                        return serde_json::json!({"exited":true,"exitcode":5});
+                    }
                     self.registry
                         .entry((*key).into())
                         .or_default()
@@ -1744,9 +1758,15 @@ mod base_tests {
                 }
                 ["query", key, "/v", name] => {
                     if let Some(data) = self.registry.get(*key).and_then(|values| values.get(*name)) {
-                        let output = format!("\r\n{key}\r\n    {name}    REG_DWORD    {data:#x}\r\n");
+                        let kind = if self.reg_failure == Some("type") {
+                            "REG_SZ"
+                        } else {
+                            "REG_DWORD"
+                        };
+                        let output = format!("\r\n{key}\r\n    {name}    {kind}    {data:#x}\r\n");
                         serde_json::json!({"exited":true,"exitcode":0,
-                            "out-data":crate::exchange::encode_qga_output(output.as_bytes())})
+                            "out-data":crate::exchange::encode_qga_output(output.as_bytes()),
+                            "out-truncated":self.reg_failure == Some("truncated")})
                     } else {
                         serde_json::json!({"exited":true,"exitcode":1})
                     }
@@ -1790,13 +1810,20 @@ mod base_tests {
                     (30, Some(serde_json::json!({"return":{"pid":41}})))
                 }
                 "guest-exec-status" => {
+                    if self.reg_failure == Some("timeout") {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "fake QGA timeout"));
+                    }
                     assert_eq!(arguments["pid"], 41);
                     (30, Some(serde_json::json!({"return":self.pending_reg.take().unwrap()})))
                 }
                 other => panic!("unexpected QGA operation {other}"),
             };
             assert_eq!(argv[4], limit.to_string());
-            assert_eq!(timeout, Duration::from_secs(limit + 30));
+            if request["execute"] == "guest-exec-status" {
+                assert!(!timeout.is_zero() && timeout <= Duration::from_secs(limit + 30));
+            } else {
+                assert_eq!(timeout, Duration::from_secs(limit + 30));
+            }
             Ok(Exchange {
                 exit: Some(i32::from(reply.is_none())),
                 stdout: reply.map(|value| value.to_string()),
@@ -1806,7 +1833,7 @@ mod base_tests {
     }
 
     #[test]
-    fn windows_update_sets_all_six_values_before_restart() {
+    fn windows_update_sets_all_values_before_restart() {
         let mut qga = FakeQga::default();
         builder_disable_windows_update(&mut qga, |qga| {
             assert_eq!(
@@ -1818,7 +1845,10 @@ mod base_tests {
                     ),
                     (
                         r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate".into(),
-                        BTreeMap::from([("DisableWindowsUpdateAccess".into(), 1)])
+                        BTreeMap::from([
+                            ("DisableWindowsUpdateAccess".into(), 1),
+                            ("SetDisableUXWUAccess".into(), 1)
+                        ])
                     ),
                     (
                         r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv".into(),
@@ -1856,6 +1886,26 @@ mod base_tests {
                 .to_string()
                 .contains(r"Services\UsoSvc Start: expected REG_DWORD 4, read back Some(3)")
         );
+    }
+
+    #[test]
+    fn windows_update_fails_closed_on_qga_errors() {
+        for failure in ["add", "type", "truncated", "timeout"] {
+            let mut qga = FakeQga {
+                reg_failure: Some(failure),
+                ..FakeQga::default()
+            };
+            let mut restarted = false;
+            let error = builder_disable_windows_update(&mut qga, |_| {
+                restarted = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(restarted, matches!(failure, "type" | "truncated"), "{failure}");
+            if failure == "timeout" {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+        }
     }
 
     #[test]

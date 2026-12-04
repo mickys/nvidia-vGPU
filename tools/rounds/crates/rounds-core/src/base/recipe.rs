@@ -168,6 +168,17 @@ impl Recipe {
         for (index, pin) in self.registry.iter().enumerate() {
             let problem = match (&pin.value, pin.absent) {
                 _ if pin.hive != "HKLM" => "hive: expected HKLM",
+                (value, absent)
+                    if super::WINDOWS_UPDATE_VALUES.iter().any(|(key, name, fixed)| {
+                        key[5..].eq_ignore_ascii_case(&pin.key)
+                            && name.eq_ignore_ascii_case(&pin.name)
+                            && (!matches!(pin.kind, RegistryType::Dword)
+                                || absent.is_some()
+                                || value.as_ref().is_some_and(|v| v.as_u64() != Some(u64::from(*fixed))))
+                    }) =>
+                {
+                    "value: contradicts fixed Windows Update policy"
+                }
                 (Some(_), Some(_)) => "value: cannot be combined with absent",
                 (None, Some(false)) => "absent: expected true",
                 (Some(value), None)
@@ -191,6 +202,26 @@ mod tests {
     use super::*;
 
     const RECIPE: &str = include_str!("../../../../tests/fixtures/base/fake-recipe.toml");
+
+    #[test]
+    fn contradictory_windows_update_registry_pin_is_refused() {
+        let mut recipe = Recipe::parse("test", RECIPE).unwrap();
+        let pin = recipe.registry.first_mut().unwrap();
+        pin.key = r"system\currentcontrolset\services\usosvc".into();
+        pin.name = "start".into();
+        pin.kind = RegistryType::Dword;
+        pin.value = Some(3.into());
+        pin.absent = None;
+        assert!(
+            recipe
+                .validate("test")
+                .unwrap_err()
+                .to_string()
+                .contains("fixed Windows Update policy")
+        );
+        recipe.registry[0].value = Some(4.into());
+        assert!(recipe.validate("test").is_ok());
+    }
 
     #[test]
     fn rejects_missing_required_and_unknown_keys() {
