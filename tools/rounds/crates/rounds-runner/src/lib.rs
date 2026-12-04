@@ -81,6 +81,11 @@ pub struct Exec {
     pub stdin: Option<Transfer>,
 }
 
+/// Arguments for the console screenshot operation (DESIGN §9.4.8).
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screenshot {}
+
 pub struct Execution {
     pub exit_code: u32,
     pub stdout: Vec<u8>,
@@ -534,6 +539,7 @@ fn serve_inner(
                     return transport.flush();
                 }
                 ("power", _) => Err(bad("expected power action shutdown")),
+                ("screenshot", args) if let Err(failure) = arguments::<Screenshot>(args.clone()) => Err(failure),
                 (op, _) => match platform.operation(next, op, request.args.clone(), received, timeout) {
                     Ok(reply) => send_reply(transport, next, reply, received, timeout)?,
                     Err(error) => Err(error),

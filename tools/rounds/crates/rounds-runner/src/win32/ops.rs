@@ -488,10 +488,7 @@ impl Windows {
                 let _: Empty = arguments(args)?;
                 luid::query(self, started, timeout).map(Reply::from)
             }
-            "screenshot" => {
-                let _: Empty = arguments(args)?;
-                capture::screenshot(self, id, started, timeout)
-            }
+            "screenshot" => capture::screenshot(self, id, started, timeout),
             "desktop" => {
                 let args: Desktop = arguments(args)?;
                 desktop::inspect(&args.umd_name, &mut self.logs).map(Reply::from)

@@ -1,0 +1,21 @@
+{
+  "name": "quoted_command_line_padding",
+  "args": {
+    "desktop_before": "session=1\nbegin utc=2026-11-19T19:44:01Z boot_status=0x00000000 boot=\"boot-a\"\npath[0] source_id=0\nadapter[0] luid=00000000:000071d9 pci=10de:26b1 subsys=00000000 rev=00 flags=0x00000000 description=\"OSVGPU\"\nadapter[1] luid=00000000:000070e6 pci=1414:008c subsys=00000000 rev=00 flags=0x00000002 description=\"Microsoft Basic Render Driver\"\nfactory_current=1 attached_gdi_primaries=1 matching_dxgi_outputs=1 desktop_complete=1\nadapter[0] luid=00000000:000071d9 pci=10de:26b1 subsys=00000000 rev=00 flags=0x00000000 description=\"OSVGPU\"\nadapter[1] luid=00000000:000070e6 pci=1414:008c subsys=00000000 rev=00 flags=0x00000002 description=\"Microsoft Basic Render Driver\"\nfactory_current=1 attached_gdi_primaries=1 matching_dxgi_outputs=1 desktop_complete=1\nprimary_path=0 dxgi_ordinal=0\nend utc=2026-11-19T19:44:02Z boot_status=0x00000000 boot=\"boot-a\"\nevidence=complete\n",
+    "desktop_after": "session=1\nbegin utc=2026-11-19T19:44:24Z boot_status=0x00000000 boot=\"boot-a\"\npath[0] source_id=0\nadapter[0] luid=00000000:000071d9 pci=10de:26b1 subsys=00000000 rev=00 flags=0x00000000 description=\"OSVGPU\"\nadapter[1] luid=00000000:000070e6 pci=1414:008c subsys=00000000 rev=00 flags=0x00000002 description=\"Microsoft Basic Render Driver\"\nfactory_current=1 attached_gdi_primaries=1 matching_dxgi_outputs=1 desktop_complete=1\nadapter[0] luid=00000000:000071d9 pci=10de:26b1 subsys=00000000 rev=00 flags=0x00000000 description=\"OSVGPU\"\nadapter[1] luid=00000000:000070e6 pci=1414:008c subsys=00000000 rev=00 flags=0x00000002 description=\"Microsoft Basic Render Driver\"\nfactory_current=1 attached_gdi_primaries=1 matching_dxgi_outputs=1 desktop_complete=1\nprimary_path=0 dxgi_ordinal=0\nend utc=2026-11-19T19:44:25Z boot_status=0x00000000 boot=\"boot-a\"\nevidence=complete\n",
+    "process_before": "ProcessId,ParentProcessId,SessionId,CommandLine,ExecutablePath,CreationUtc,ObservedUtc\r\n4824,42,1,\"C:\\test\\firefox.exe -profile \"\"C:\\test\\profile\"\"\",C:\\test\\firefox.exe,2026-11-19T19:44:00Z,2026-11-19T19:44:03Z\r\n2536,4824,1,C:\\test\\firefox.exe -contentproc - 1 gpu,C:\\test\\firefox.exe,2026-11-19T19:44:01Z,2026-11-19T19:44:03Z\r\n",
+    "process_after": "ProcessId,ParentProcessId,SessionId,CommandLine,ExecutablePath,CreationUtc,ObservedUtc\r\n4824,42,1,\"C:\\test\\firefox.exe -profile \"\"C:\\test\\profile\"\"\",C:\\test\\firefox.exe,2026-11-19T19:44:00Z,2026-11-19T19:44:23Z\r\n2536,4824,1,\"C:\\test\\firefox.exe -contentproc - 1 gpu \",C:\\test\\firefox.exe,2026-11-19T19:44:01Z,2026-11-19T19:44:23Z\r\n",
+    "engines": "TimestampUtc,InstanceName,Status,CookedValue\r\n2026-11-19T19:44:09Z,pid_2536_luid_0x00000000_0x000070e6_phys_0_eng_1_engtype_3d,0,4\r\n2026-11-19T19:44:10Z,pid_2536_luid_0x00000000_0x000070e6_phys_0_eng_1_engtype_3d,0,0\r\n2026-11-19T19:44:11Z,pid_2536_luid_0x00000000_0x000070e6_phys_0_eng_1_engtype_3d,0,3\r\n2026-11-19T19:44:12Z,pid_2536_luid_0x00000000_0x000071d9_phys_0_eng_1_engtype_3d,0,0\r\n2026-11-19T19:44:13Z,pid_2536_luid_0x00000000_0x000071d9_phys_0_eng_1_engtype_3d,0,2\r\n",
+    "capture_run": "{\"ownerPid\": 4824, \"ownerCreatedUtc\": \"2026-11-19T19:44:00Z\"}",
+    "root": "4824",
+    "worker": "2536",
+    "role": "gpu",
+    "start": "2026-11-19T19:44:10Z",
+    "end": "2026-11-19T19:44:20Z",
+    "profile": "C:\\test\\profile",
+    "executable": "C:\\test\\firefox.exe"
+  },
+  "exit": 1,
+  "stdout": "",
+  "stderr": "evidence=incomplete: Firefox process identity changed (restart or PID reuse)\n"
+}

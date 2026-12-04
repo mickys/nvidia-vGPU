@@ -64,10 +64,20 @@ impl Report {
     }
 }
 
+pub(super) fn csv_row_preserving_whitespace(input: &mut &str) -> Result<Vec<String>, Error> {
+    parse_csv_row(input, false)
+}
+
 fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
+    parse_csv_row(input, true)
+}
+
+fn parse_csv_row(input: &mut &str, trim_fields: bool) -> Result<Vec<String>, Error> {
     let mut row = Vec::new();
     loop {
-        *input = input.trim_start_matches(' ');
+        if trim_fields {
+            *input = input.trim_start_matches(' ');
+        }
         let mut field = String::new();
         if let Some(tail) = input.strip_prefix('"') {
             *input = tail;
@@ -85,7 +95,7 @@ fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
         }
         let end = input.find([',', '\r', '\n']).unwrap_or(input.len());
         field.push_str(&input[..end]);
-        row.push(field.trim().to_owned());
+        row.push(if trim_fields { field.trim().to_owned() } else { field });
         *input = &input[end..];
         if let Some(tail) = input.strip_prefix(',') {
             *input = tail;
