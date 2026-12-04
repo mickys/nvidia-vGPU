@@ -1,0 +1,40 @@
+schema = 1
+classes = ["test-only", "user-mode", "memory-management", "restart", "kernel-submit"]
+high = ["memory-management", "restart", "kernel-submit"]
+
+[[rule]]
+paths = ["windrivers2/tests/**"]
+class = "test-only"
+
+[[rule]]
+paths = ["windrivers2/src/um/**"]
+class = "user-mode"
+
+[[rule]]
+paths = [
+    "windrivers2/src/kmd/kmem.c",
+    "windrivers2/src/kmd/osvgpu_wddm_gpummu.inc",
+    "windrivers2/src/kmd/osvgpu_wddm_gpuva*.inc",
+    "windrivers2/src/kmd/osvgpu_wddm_va_*.inc",
+]
+class = "memory-management"
+
+[[rule]]
+paths = ["windrivers2/src/kmd/*.c"]
+functions = ["osvgpu_wddm_build_paging_buffer"]
+class = "memory-management"
+
+[[rule]]
+paths = ["windrivers2/src/kmd/*.c"]
+functions = [
+    "osvgpu_wddm_start_device",
+    "osvgpu_wddm_stop_device*",
+    "osvgpu_wddm_*_from_timeout*",
+    "osvgpu_wddm_*adopt*",
+]
+class = "restart"
+
+[[rule]]
+paths = ["windrivers2/src/kmd/*.c", "windrivers2/src/kmd/osvgpu_wddm_virtual.inc"]
+functions = ["DxgkDdiSubmitCommand*", "osvgpu_wddm_submit_command*", "osvgpu_wddm_submit_virtual_*"]
+class = "kernel-submit"

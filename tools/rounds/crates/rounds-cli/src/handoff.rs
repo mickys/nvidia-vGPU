@@ -20,6 +20,10 @@ pub enum Command<'a> {
         findings: &'a Path,
     },
     Show(&'a str),
+    Override {
+        tree: &'a str,
+        reason: &'a str,
+    },
     List {
         card: Option<u32>,
         all: bool,
@@ -55,6 +59,11 @@ pub fn parse<'a>(command: &OsStr, sub: &'a OsStr, tail: &'a [OsString]) -> Resul
             Ok(Command::List { card, all })
         }
         (Some("review"), Some("show"), [tree]) => Ok(Command::Show(tree.to_str().ok_or_else(bad)?)),
+        (Some("review"), Some("override"), [tree, flag, reason]) if flag == "--reason" => Ok(Command::Override {
+            tree: tree.to_str().ok_or_else(bad)?,
+            reason: reason.to_str().ok_or_else(bad)?,
+        }),
+        (Some("review"), Some("override"), _) => Err(bad()),
         (Some("review"), Some(reference), [a, b, c, d]) => {
             if !valid_queue_ref(reference) {
                 return Err(error(2, "unknown queue ref"));
@@ -158,6 +167,10 @@ pub fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool)
             } else {
                 format!("{review_id}\n")
             }
+        }
+        Command::Override { tree, reason } => {
+            rounds_core::risk::record_override(state, caller, tree, reason)?;
+            String::new()
         }
         Command::Show(reference_or_tree) => {
             let reviews = handoff::show(state, reference_or_tree)?;

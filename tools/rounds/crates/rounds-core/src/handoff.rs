@@ -67,7 +67,7 @@ pub struct Review {
     reference: String,
     commit: String,
     patch_id: String,
-    verdict: Verdict,
+    pub(crate) verdict: Verdict,
     reviewer: Reviewer,
     submitter: String,
     findings_sha256: String,
@@ -78,7 +78,7 @@ pub struct Review {
     carried_from: Option<String>,
 }
 
-fn oid(value: &str) -> bool {
+pub(crate) fn oid(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -164,7 +164,7 @@ fn read_review(state: &State, path: &Path, tree: &str, n: u32) -> io::Result<Rev
     Ok(review)
 }
 
-fn reviews(state: &State, tree: &str) -> io::Result<Vec<(u32, Review)>> {
+pub(crate) fn reviews(state: &State, tree: &str) -> io::Result<Vec<(u32, Review)>> {
     numbered_paths(state, Path::new(&format!("state/reviews/{tree}")))?
         .into_iter()
         .map(|(n, path)| Ok((n, read_review(state, &path, tree, n)?)))
