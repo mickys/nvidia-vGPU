@@ -25,6 +25,8 @@ enum Case {
     Fail,
     Boot,
     InstallFailed,
+    EventlogQueryFailed,
+    EventlogBadDigest,
     Binding,
     BindingTimeout,
     Cancel,
@@ -278,12 +280,21 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-            let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
-            reply(
-                &mut wire,
-                id + 1,
-                json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
-            );
+            if self.case == Case::EventlogQueryFailed {
+                refusal(id + 1, ErrorCode::ToolFailed, "query denied", json!({"exit_code":5})).write(&mut wire)?;
+            } else {
+                let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
+                let digest = if self.case == Case::EventlogBadDigest {
+                    DIGEST.into()
+                } else {
+                    capture.digest()
+                };
+                reply(
+                    &mut wire,
+                    id + 1,
+                    json!({"bytes":capture.bytes(),"sha256":digest,"format":"evtx"}),
+                );
+            }
         }
         Client::connect(
             Replay {
@@ -393,6 +404,19 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         );
         assert_eq!(fs::read(path.join(event_log)).unwrap(), EVENT_LOG_PAYLOAD);
     }
+    let expected_error = match case {
+        Case::EventlogQueryFailed => Some("query denied"),
+        Case::EventlogBadDigest => Some("runner stream length or digest mismatch"),
+        _ => None,
+    };
+    if let Some(message) = expected_error {
+        assert!(written.infra_events.iter().any(|event| {
+            event.step == "eventlog" && event.detail["message"].as_str().unwrap_or("").contains(message)
+        }));
+        let event_log = "evidence/guest/eventlog/System.evtx";
+        assert!(written.evidence.iter().all(|entry| entry.path != event_log));
+        assert!(!path.join(event_log).exists());
+    }
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
@@ -477,6 +501,16 @@ fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
             "PullEvidence",
         ],
     );
+}
+
+#[test]
+fn eventlog_query_failure_preserves_run_verdict_without_publishing_evidence() {
+    check(Case::EventlogQueryFailed, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
+
+#[test]
+fn eventlog_digest_mismatch_preserves_run_verdict_without_publishing_evidence() {
+    check(Case::EventlogBadDigest, Status::Pass, TestStatus::Pass, &[], NORMAL);
 }
 
 #[test]
