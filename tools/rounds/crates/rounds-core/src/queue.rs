@@ -444,6 +444,11 @@ pub trait SlotBackend: Sync {
         self.run(&slot.slot, slot.reset, job)
     }
 
+    /// Called after publication with the slot lease held and scheduler unlocked.
+    fn post_run_result(&self, _result: &Document) -> io::Result<()> {
+        Ok(())
+    }
+
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)>;
 }
 
@@ -1218,7 +1223,15 @@ fn run_leased(
         .and_then(|run| run["quarantine"]["xid"].as_u64());
     let mut attempted = false;
     let error_summary = summary.clone();
-    job.finish_with_release(status, &summary, move |result| {
+    let after_publish = |result: &Document| {
+        if result.kind == "run"
+            && result.request["no_post"] != true
+            && let Err(error) = backend.post_run_result(result)
+        {
+            eprintln!("{}: card post: {error}", result.job_id);
+        }
+    };
+    job.finish_with_release(status, &summary, after_publish, move |result| {
         // A failed write during the normal pass stays leased for recovery.
         // Every other slot has already had its own write attempted.
         if attempted {

@@ -1,5 +1,5 @@
 use crate::{exchange::process, state::utc_now};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::path::PathBuf;
@@ -122,5 +122,43 @@ mod tests {
         assert!(parse_reply(reply, 458, "id").is_err());
         assert!(parse_reply(reply, 457, "other").is_err());
         assert!(parse_reply(&reply.replace("thread", "project"), 457, "id").is_err());
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PostState {
+    Pending,
+    Started,
+    Done,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct PostRecord {
+    pub schema: String,
+    pub job_id: String,
+    pub card: u32,
+    pub result_sha256: String,
+    pub comment: PostState,
+    pub attachment: PostState,
+    pub attempts: u64,
+    #[serde(deserialize_with = "crate::result::nullable")]
+    pub last_error: Option<String>,
+    pub updated_utc: String,
+}
+
+impl PostRecord {
+    pub fn pending(doc: &crate::result::Document, card: u32, bytes: &[u8]) -> Self {
+        Self {
+            schema: "rounds.post/1".into(),
+            job_id: doc.job_id.clone(),
+            card,
+            result_sha256: crate::exchange::stdin_digest(bytes),
+            comment: PostState::Pending,
+            attachment: PostState::Pending,
+            attempts: 0,
+            last_error: None,
+            updated_utc: utc_now(),
+        }
     }
 }

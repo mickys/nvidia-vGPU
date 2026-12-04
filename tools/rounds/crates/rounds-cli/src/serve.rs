@@ -254,9 +254,23 @@ fn serve_with_backend(state: &State, backend: &impl SlotBackend, shutdown: impl 
     let result = std::thread::scope(|scope| {
         listener.set_nonblocking(true)?;
         let mut connections = Vec::new();
-        queue::schedule(state, backend, || {
+        let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut retry = None::<std::thread::ScopedJoinHandle<'_, ()>>;
+        let mut next_retry_scan = Instant::now();
+        let scheduled = queue::schedule(state, backend, || {
             if shutdown() {
                 return Ok(false);
+            }
+            if Instant::now() >= next_retry_scan && retry.as_ref().is_none_or(|worker| worker.is_finished()) {
+                next_retry_scan = Instant::now() + Duration::from_secs(10);
+                let stopping = stopping.clone();
+                retry = Some(scope.spawn(move || {
+                    if let Err(err) =
+                        super::result::retry_posts(state, || stopping.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        eprintln!("card post retry: {}", err.reason);
+                    }
+                }));
             }
             connections.retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
             while connections.len() < CONNECTION_LIMIT {
@@ -271,7 +285,9 @@ fn serve_with_backend(state: &State, backend: &impl SlotBackend, shutdown: impl 
                 }
             }
             Ok(true)
-        })
+        });
+        stopping.store(true, std::sync::atomic::Ordering::Release);
+        scheduled
     });
     drop(listener);
     state.remove(path)?;
