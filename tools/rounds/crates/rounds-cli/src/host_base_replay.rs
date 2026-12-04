@@ -7,6 +7,7 @@ use rounds_core::exchange::{Exchange, decode_qga_output};
 use rounds_core::runner_session::{Hello, SessionIds, WorkVolume, response as runner_response, runner_hello};
 use rounds_core::runner_wire::Frame;
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::AtomicU32;
 
@@ -528,10 +529,13 @@ fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
 }
 
 fn with_runner(root: &Path, mismatch: bool) -> (Fake, std::thread::JoinHandle<io::Result<()>>) {
-    let path = root.join("s");
+    // Keep the socket in the fixture without passing its full path to AF_UNIX.
+    let directory = fs::File::open(root).unwrap();
+    let path = PathBuf::from(format!("/proc/self/fd/{}/s", directory.as_raw_fd()));
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let thread = std::thread::spawn(move || {
+        let _directory = directory;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             match listener.accept() {
