@@ -88,6 +88,15 @@ pub struct CpuSample {
 }
 
 impl CpuSample {
+    #[cfg(test)]
+    pub(crate) fn fresh_for_test() -> Self {
+        Self {
+            percent: 0.0,
+            cpus: 6,
+            ended: Instant::now(),
+        }
+    }
+
     pub fn is_stale(&self) -> bool {
         self.ended.elapsed() > Duration::from_secs(5)
     }
@@ -1227,6 +1236,29 @@ impl<'a> Job<'a> {
 
     pub fn result_mut(&mut self) -> &mut Document {
         &mut self.result
+    }
+
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// Keep a single durable summary per heavy step for completion or crash recovery.
+    pub(crate) fn record_admission_wait(
+        &mut self,
+        step: &str,
+        wait: &crate::admission::AdmissionWait,
+    ) -> io::Result<()> {
+        let event = wait.event(step)?;
+        let events = &mut self.record.recovery_events;
+        if let Some(previous) = events
+            .iter_mut()
+            .find(|event| event.kind == "admission-wait" && event.step == step)
+        {
+            *previous = event;
+        } else {
+            events.push(event);
+        }
+        self.state.json(self.paths.job.join("job.json"), &self.record)
     }
 
     pub(crate) fn record_build_admission(&self, step: &str, admission: &Admission) -> io::Result<()> {
