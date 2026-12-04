@@ -147,6 +147,11 @@ impl<T: Read + Write> Client<T> {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.transport.is_none()
+    }
+
     /// Calls any §9.4 op with its wire args. A remote refusal preserves the
     /// session. I/O and protocol errors discard it, and are never retried.
     pub fn call(

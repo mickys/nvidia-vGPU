@@ -479,7 +479,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn reconnect_for_incident(&mut self) {
-        if self.runner.is_none() {
+        if self.runner.as_ref().is_none_or(Client::is_closed) {
             match self
                 .dispatch
                 .backend
