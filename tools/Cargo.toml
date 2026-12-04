@@ -23,6 +23,9 @@ unsafe_op_in_unsafe_fn = "deny"
 undocumented_unsafe_blocks = "deny"
 all = { level = "deny", priority = -1 }
 
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"
+
 [profile.release]
 codegen-units = 1
 lto = "fat"
