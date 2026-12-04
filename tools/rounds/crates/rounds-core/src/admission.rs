@@ -15,9 +15,9 @@ pub fn check(state: &State, planned: Bounds) -> io::Result<Decision> {
     let (allowed, admission) = measured.evaluate(planned, &[], 0);
     Ok(if allowed {
         Decision::Admitted(admission)
-    } else if admission.free_gib < 100.0 {
+    } else if measured.free_bytes < 100 * crate::job::GIB {
         Decision::Wait("disk")
-    } else if admission.cpu_percent + 100.0 * f64::from(planned.cpus) / f64::from(measured.cpus) > 85.0 {
+    } else if measured.cpu_percent + 100.0 * f64::from(planned.cpus) / f64::from(measured.cpus) > 85.0 {
         Decision::Wait("cpu")
     } else {
         Decision::Wait("memory")

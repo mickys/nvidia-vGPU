@@ -1,6 +1,6 @@
 //! Exact comparison of independently measured artifact file inventories.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -9,7 +9,7 @@ mod replay;
 #[cfg(target_os = "linux")]
 pub use replay::{ScratchBuild, compare_builds, make_iso};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     Identical,
@@ -17,7 +17,7 @@ pub enum Outcome {
     Different,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     Rsds,

@@ -1,6 +1,7 @@
 //! Local job lifecycle, admission and crash recovery.
 
 use crate::recovery::{RecoveryCtx, Registry, Resource};
+pub use crate::result::job_id_kind;
 use crate::result::{Admission, Bounds, Document, InfraEvent, Pending, Status, StepTiming};
 use crate::state::{Event, Op, State, append, invalid, read_lines, utc_now};
 use crate::sys_unix::{kill_group, statvfs};
@@ -17,7 +18,7 @@ mod wine;
 use wine::stop_wine;
 pub use wine::{WineStop, WineStopDetail};
 
-const GIB: u64 = 1 << 30;
+pub(crate) const GIB: u64 = 1 << 30;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
 const DISK_LIMIT: u64 = 10 * GIB;
@@ -121,10 +122,10 @@ impl Measurement {
             allowed,
             Admission {
                 checked_utc: utc_now(),
-                cpu_percent: self.cpu_percent,
-                mem_percent,
-                mem_available_gib: self.available_memory as f64 / GIB as f64,
-                free_gib: self.free_bytes as f64 / GIB as f64,
+                cpu_percent: Some(self.cpu_percent),
+                mem_percent: Some(mem_percent),
+                mem_available_gib: Some(self.available_memory as f64 / GIB as f64),
+                free_gib: Some(self.free_bytes as f64 / GIB as f64),
                 job_dir_gib_max: 10.0,
                 waited_ms,
                 planned,
@@ -144,50 +145,6 @@ pub struct JobRecord {
     recovery_events: Vec<InfraEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed: Option<Document>,
-}
-
-#[derive(Clone, Copy)]
-enum JobKind {
-    Build,
-    Gate,
-    Run,
-    Merge,
-    Base,
-    Child,
-    SelfInstall,
-    #[cfg(test)]
-    Test,
-}
-
-impl JobKind {
-    fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "build" => Self::Build,
-            "gate" => Self::Gate,
-            "run" => Self::Run,
-            "merge" => Self::Merge,
-            "base" => Self::Base,
-            "child" => Self::Child,
-            "self" => Self::SelfInstall,
-            #[cfg(test)]
-            "test" => Self::Test,
-            _ => return None,
-        })
-    }
-}
-
-pub fn job_id_kind(id: &str) -> Option<&str> {
-    let (kind, tail) = id.split_once('-')?;
-    JobKind::parse(kind)?;
-    let (stamp, suffix) = tail.split_once('-')?;
-    let valid_stamp = stamp.len() == 16
-        && stamp.bytes().enumerate().all(|(i, b)| match i {
-            8 => b == b'T',
-            15 => b == b'Z',
-            _ => b.is_ascii_digit(),
-        });
-    let valid_suffix = suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    (valid_stamp && valid_suffix).then_some(kind)
 }
 
 struct JobPaths {

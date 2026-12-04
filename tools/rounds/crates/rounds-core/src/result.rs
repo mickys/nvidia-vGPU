@@ -69,10 +69,10 @@ pub struct Bounds {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Admission {
     pub checked_utc: String,
-    pub cpu_percent: f64,
-    pub mem_percent: f64,
-    pub mem_available_gib: f64,
-    pub free_gib: f64,
+    pub cpu_percent: Option<f64>,
+    pub mem_percent: Option<f64>,
+    pub mem_available_gib: Option<f64>,
+    pub free_gib: Option<f64>,
     pub job_dir_gib_max: f64,
     pub waited_ms: u64,
     pub planned: Bounds,
@@ -135,19 +135,32 @@ pub struct Document {
     pub block: std::collections::BTreeMap<String, Value>,
 }
 
+fn is_result_kind(kind: &str) -> bool {
+    matches!(kind, "gate" | "build" | "run" | "merge" | "base" | "child" | "self")
+}
+
 impl Document {
-    pub fn encode(&self) -> std::io::Result<Vec<u8>> {
+    fn validate_envelope(&self) -> std::io::Result<()> {
         if self.schema != "rounds.result/1"
             || self.exit_code != self.status.exit_code()
             || self.summary.contains(['\n', '\r'])
             || self.summary.chars().count() > 200
-            || self.block.len() != 1
+            || self.block.keys().any(|key| key != &self.kind && is_result_kind(key))
             || !self.block.get(&self.kind).is_some_and(Value::is_object)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid result envelope",
             ));
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> std::io::Result<Vec<u8>> {
+        self.validate_envelope()?;
+        if self.kind == "run" {
+            self.run_block()?;
+            self.binding_block()?;
         }
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
@@ -214,4 +227,25 @@ impl Pending {
             block,
         }
     }
+}
+
+mod schema;
+pub use schema::*;
+
+pub fn job_id_kind(id: &str) -> Option<&str> {
+    let (kind, tail) = id.split_once('-')?;
+    if !matches!(kind, "build" | "gate" | "run" | "merge" | "base" | "child" | "self")
+        && !(cfg!(test) && kind == "test")
+    {
+        return None;
+    }
+    let (stamp, suffix) = tail.split_once('-')?;
+    let valid_stamp = stamp.len() == 16
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            8 => b == b'T',
+            15 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        });
+    let valid_suffix = suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (valid_stamp && valid_suffix).then_some(kind)
 }

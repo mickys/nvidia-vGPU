@@ -1,4 +1,4 @@
-use rounds_core::job::{self, ShownResult};
+use rounds_core::job;
 use rounds_core::recovery::Registry;
 use rounds_core::result::{Caller, Role};
 use rounds_core::state::State;
@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds result show <job-id>\nrounds gen list | <name> [--check] [--path <work-clone>]";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds gen list | <name> [--check] [--path <work-clone>]";
 
 #[derive(Serialize)]
 struct ErrorDocument<'a> {
@@ -32,10 +32,10 @@ struct Version {
 }
 
 enum Command<'a> {
+    Result(super::result::Action<'a>),
     Which(&'a str),
     Retry(&'a str),
     Overview,
-    ResultShow(&'a str),
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -80,6 +80,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             _ => break,
         }
     }
+    let usage = if args_left.first().is_some_and(|command| command == "result") {
+        super::result::USAGE
+    } else {
+        USAGE
+    };
     if json && args_left == ["--version"] {
         return match emit(&Version {
             schema: "rounds.version/1",
@@ -90,7 +95,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             rust_toolchain: None,
         }) {
             Ok(()) => 0,
-            Err(error) => report(json, &error),
+            Err(error) => report(json, &error, usage),
         };
     }
     let result = (|| {
@@ -144,20 +149,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
                 };
                 Ok((output, result.exit_code))
             }),
-            Some(Command::ResultShow(id)) => job::show_result(&state, id).and_then(|result| {
-                let (summary, code) = match &result {
-                    ShownResult::Complete(doc) => (doc.summary.as_str(), doc.exit_code),
-                    ShownResult::Pending { state, .. } => (*state, 7),
-                };
-                Ok((
-                    if json {
-                        json_output(&result)?
-                    } else {
-                        format!("{summary}\n")
-                    },
-                    code,
-                ))
-            }),
+            Some(Command::Result(action)) => super::result::execute(&state, &root, caller.role, action, json),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => match toolchain.unwrap() {
@@ -180,13 +172,14 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             print!("{output}");
             code
         }
-        Err(error) => report(json, &error),
+        Err(error) => report(json, &error, usage),
     }
 }
 
-fn report(json: bool, error: &Error) -> u8 {
+fn report(json: bool, error: &Error, usage: &'static str) -> u8 {
     let name = match error.code {
         2 => "refused",
+        3 => "invalid",
         4 => "infra",
         6 => "conflict",
         64 => "usage",
@@ -198,7 +191,7 @@ fn report(json: bool, error: &Error) -> u8 {
             exit_code: error.code,
             name,
             reason: &error.reason,
-            usage: (error.code == 64).then_some(USAGE),
+            usage: (error.code == 64).then_some(usage),
             job_id: None,
             detail: error.detail.as_ref(),
         };
@@ -211,7 +204,7 @@ fn report(json: bool, error: &Error) -> u8 {
         }
     } else {
         if error.code == 64 {
-            eprintln!("usage: {USAGE}");
+            eprintln!("usage: {usage}");
         } else {
             let prefix = if matches!(error.code, 4 | 6) { "error" } else { name };
             eprintln!("{prefix}: {}", error.reason);
@@ -247,12 +240,8 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     {
         return Ok(Command::Retry(id));
     }
-    if command == "result"
-        && sub == "show"
-        && let [id] = tail
-        && let Some(id) = id.to_str().filter(|id| job::job_id_kind(id).is_some())
-    {
-        return Ok(Command::ResultShow(id));
+    if command == "result" {
+        return super::result::parse(&args[1..]).map(Command::Result);
     }
     if command != "work" {
         return Err(error(64, "invalid command"));
@@ -286,15 +275,18 @@ fn start_args<'a>(card: &OsStr, reference: Option<&'a str>) -> Result<Command<'a
         .ok_or_else(|| error(64, "invalid card"))
 }
 
+pub(super) fn installed_root(executable: &Path) -> Option<&Path> {
+    let id = executable.parent()?;
+    let tool = id.parent()?;
+    let tmp = tool.parent()?;
+    (tool.file_name()? == "tool" && tmp.file_name()? == "tmp")
+        .then(|| tmp.parent())
+        .flatten()
+}
+
 fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     let here = std::env::current_exe()?.canonicalize()?;
-    let installed = here.parent().and_then(|id| {
-        let tool = id.parent()?;
-        let tmp = tool.parent()?;
-        (tool.file_name()? == "tool" && tmp.file_name()? == "tmp")
-            .then(|| tmp.parent())
-            .flatten()
-    });
+    let installed = installed_root(&here);
     let env = std::env::var_os("ROUNDS_ROOT");
     let requested = explicit
         .or_else(|| env.as_deref().map(Path::new))
@@ -344,7 +336,7 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
 
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
     match command {
-        Command::Retry(_) | Command::ResultShow(_) => unreachable!("command returns its own exit code"),
+        Command::Retry(_) | Command::Result(_) => unreachable!("command returns its own exit code"),
         Command::Overview => {
             let status = job::status(state)?;
             if json {

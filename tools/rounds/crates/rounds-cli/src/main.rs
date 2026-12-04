@@ -12,6 +12,8 @@ mod host;
 mod local;
 #[cfg(unix)]
 use rounds_core::record;
+#[cfg(unix)]
+mod result;
 #[cfg(target_os = "linux")]
 mod toolchain;
 
@@ -61,6 +63,8 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             #[cfg(unix)]
             println!("{}", local::USAGE);
+            #[cfg(unix)]
+            println!("{}", result::USAGE);
         }
         #[cfg(target_os = "linux")]
         [arg, make, tail @ ..] if arg == rounds_core::toolchain::MAKE_STDIN_STEP => {

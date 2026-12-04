@@ -1,0 +1,5 @@
+rounds run run-20261203T233000Z-00000001: PASS
+tree aaaaaaaa profile default artifact cccccccc base b0003 slot c04 windows 10.0.26100.1 host 580.0
+  d3d12-device: pass (exit 0, expected 0), reference warp cccccccc
+infra: 1 events (admission-wait)
+evidence: tmp/runs/run-20261203T233000Z-00000001/ (result.json sha256 a3cd5cb9); removed by gc when the card is Done

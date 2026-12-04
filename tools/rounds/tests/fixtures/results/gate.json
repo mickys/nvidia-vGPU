@@ -1,0 +1,98 @@
+{
+  "schema": "rounds.result/1",
+  "kind": "gate",
+  "job_id": "gate-20261203T233000Z-00000001",
+  "status": "pass",
+  "exit_code": 0,
+  "summary": "Pass",
+  "created_utc": "2026-12-03T23:30:00Z",
+  "started_utc": "2026-12-03T23:30:00Z",
+  "finished_utc": "2026-12-03T23:30:00Z",
+  "tool": {
+    "tool_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "binary_sha256": "ef76b0480d98f872f6ce24e7f696043082308471c74030e374becd048ecb4b00",
+    "rust_toolchain": "1.100.0"
+  },
+  "caller": {
+    "role": "coordinator",
+    "agent": "rounds",
+    "card": 476
+  },
+  "request": {
+    "command": "gate"
+  },
+  "inputs": {
+    "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "commit": null,
+    "base_tree": null,
+    "profile": "default",
+    "toolchain": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "admission": {
+    "checked_utc": "2026-12-03T23:30:00Z",
+    "cpu_percent": 14.0,
+    "mem_percent": 5.0,
+    "mem_available_gib": 110.0,
+    "free_gib": 607.0,
+    "job_dir_gib_max": 10.0,
+    "waited_ms": 0,
+    "planned": {
+      "cpus": 4,
+      "mem_gib": 4
+    },
+    "recent_admitted": [],
+    "edi": null
+  },
+  "timings": {
+    "total_ms": 1,
+    "steps": [
+      {
+        "name": "test",
+        "started_utc": "2026-12-03T23:30:00Z",
+        "duration_ms": 1,
+        "status": "pass"
+      }
+    ]
+  },
+  "infra_events": [],
+  "evidence": [
+    {
+      "path": "evidence/gate/c-tests/log.txt",
+      "sha256": "ef76b0480d98f872f6ce24e7f696043082308471c74030e374becd048ecb4b00",
+      "bytes": 17,
+      "kind": "log"
+    }
+  ],
+  "binding": null,
+  "gate": {
+    "cache": {
+      "hit": false,
+      "key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "key_text": "gate",
+      "source_job": null
+    },
+    "case_compare": null,
+    "default_unchanged": null,
+    "fails_on_base": null,
+    "mutants": null,
+    "suites": [
+      {
+        "cases": {
+          "failed": 0,
+          "passed": 1,
+          "total": 1
+        },
+        "duration_ms": 1,
+        "failed_cases": [],
+        "log": {
+          "path": "evidence/gate/c-tests/log.txt",
+          "sha256": "ef76b0480d98f872f6ce24e7f696043082308471c74030e374becd048ecb4b00"
+        },
+        "name": "c-tests",
+        "needs": [],
+        "status": "pass"
+      }
+    ]
+  }
+}
