@@ -980,6 +980,7 @@ mod mutations {
 fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
     struct FailedStart {
         state_after_start: Option<&'static str>,
+        reason_after_start: &'static str,
         started: bool,
         tpm_running: bool,
         reads_after_start: usize,
@@ -994,7 +995,7 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
                     self.reads_after_start += 1;
                     self.state_after_start.map_or((1, ""), |state| (0, state))
                 }
-                ["virsh", "domstate", "vgpu-round-c04", "--reason"] => (0, "shut off (failed)"),
+                ["virsh", "domstate", "vgpu-round-c04", "--reason"] => (0, self.reason_after_start),
                 ["systemctl", "is-active", "--quiet", _] => (3, ""),
                 ["systemctl", "reset-failed", _] => (0, ""),
                 ["systemd-run", ..] => {
@@ -1027,14 +1028,16 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
         swtpm_root: Path::new("/fixture/swtpm"),
         agent_timeout: Duration::from_secs(900),
     };
-    for (state_after_start, expected) in [
-        (Some("shut off"), "tpm-stopped"),
-        (Some("running"), "kept-running"),
-        (Some("paused"), "left"),
-        (None, "left"),
+    for (state_after_start, reason_after_start, expected, settled_state) in [
+        (Some("shut off"), "shut off (failed)", "tpm-stopped", Some("shut off")),
+        (Some("shut off"), "running (booted)", "left", None),
+        (Some("running"), "", "kept-running", Some("running")),
+        (Some("paused"), "", "left", Some("paused")),
+        (None, "", "left", None),
     ] {
         let mut commands = FailedStart {
             state_after_start,
+            reason_after_start,
             started: false,
             tpm_running: false,
             reads_after_start: 0,
@@ -1042,7 +1045,7 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
         let error = host::start_child(&mut commands, &config, |_| true, |_| {}).unwrap_err();
         let failure = error.get_ref().unwrap().downcast_ref::<host::StartFailure>().unwrap();
         assert_eq!(failure.outcome.cleanup, expected);
-        assert_eq!(failure.outcome.settled_state.as_deref(), state_after_start);
+        assert_eq!(failure.outcome.settled_state.as_deref(), settled_state);
         assert_eq!(commands.reads_after_start, 1);
         assert_eq!(commands.tpm_running, expected != "tpm-stopped");
     }

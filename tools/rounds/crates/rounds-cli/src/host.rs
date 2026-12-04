@@ -17,7 +17,7 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         let cancelled = Arc::new(AtomicBool::new(false));
         if matches!(
             args.as_slice(),
-            ["child", "start" | "stop" | "reset" | "release", ..] | ["gc", "--apply"]
+            ["child", "start" | "stop" | "reset" | "release", ..] | ["gc", "--apply"] | ["custody", "take", ..]
         ) {
             let cancelled = Arc::clone(&cancelled);
             std::thread::spawn(move || {
@@ -28,25 +28,11 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         let cancelled = || cancelled.load(Ordering::Acquire);
         dispatch(root, &args, &mut Live, &cancelled)
     });
-    let (exit, mut data, mut error) = match result {
-        Ok((exit, data)) => (exit, data, None),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            (2, json!({"refused_reason":error.to_string(),"admission":null}), None)
-        }
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => (64, Value::Null, Some(error.to_string())),
-        Err(error) => (1, Value::Null, Some(error.to_string())),
-    };
-    if error.is_none()
-        && let Some(message) = data.as_object_mut().and_then(|object| object.remove("error"))
-    {
-        error = message.as_str().map(str::to_owned);
-    }
+    let (exit, reply) = response(result);
+    let data = &reply["data"];
+    let error = reply["error"].as_str();
     if json_mode {
-        println!(
-            "{}",
-            json!({"schema":"rounds.host/1","ok":exit == 0,"exit":exit,
-            "refused_reason": data["refused_reason"].as_str().or_else(|| (exit == 2).then_some("custody check failed")),"error":error,"tail":[],"data":data})
-        );
+        println!("{reply}");
     } else if let Some(error) = error {
         eprintln!("error: {error}");
     } else if let Some(reason) = data["refused_reason"].as_str() {
@@ -75,6 +61,26 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         println!("{data}");
     }
     exit
+}
+
+fn response(result: io::Result<(u8, Value)>) -> (u8, Value) {
+    let (exit, mut data, mut error) = match result {
+        Ok((exit, data)) => (exit, data, None),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            (2, json!({"refused_reason":error.to_string(),"admission":null}), None)
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => (64, Value::Null, Some(error.to_string())),
+        Err(error) => (1, Value::Null, Some(error.to_string())),
+    };
+    if error.is_none()
+        && let Some(message) = data.as_object_mut().and_then(|object| object.remove("error"))
+    {
+        error = message.as_str().map(str::to_owned);
+    }
+    let reply = json!({"schema":"rounds.host/1","ok":exit == 0,"exit":exit,
+        "refused_reason": data["refused_reason"].as_str().or_else(|| (exit == 2).then_some("custody check failed")),
+        "error":error,"tail":[],"data":data});
+    (exit, reply)
 }
 
 fn operands(args: &[OsString]) -> io::Result<Vec<String>> {
@@ -176,6 +182,17 @@ fn dispatch(
         }
         ["custody", "check"] => host::custody_check(root, commands)
             .map(|findings| (if findings.is_empty() { 0 } else { 2 }, json!({"findings": findings}))),
+        ["custody", "take", "--reason", reason, "--agent", agent]
+            if !reason.trim().is_empty() && !agent.trim().is_empty() =>
+        {
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::custody_take(root, &mut commands, reason, agent, cancelled)
+                .map(|data| (if data["findings"].is_array() { 2 } else { 0 }, data))
+        }
         ["child", "status", slot] if host::SLOTS.contains(slot) => {
             let lock_slot = if *slot == "c00" { "c01" } else { slot };
             let dir = lifecycle::slot_dir(root, lock_slot)?;
@@ -354,6 +371,15 @@ fn child(
         Path::exists,
         std::thread::sleep,
     );
+    start_response(outcome, &id, admission, cancelled)
+}
+
+fn start_response(
+    outcome: io::Result<host::StartOutcome>,
+    id: &str,
+    admission: Value,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<(u8, Value)> {
     match outcome {
         Ok(host::StartOutcome::Ready) => {
             lifecycle::check_cancel(cancelled)?;
@@ -387,11 +413,15 @@ mod tests {
 
     impl host::Commands for Domains {
         fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
-            assert_eq!(argv[..2], ["virsh", "domstate"]);
+            let stdout = match argv {
+                ["virsh", "domstate", _] => "shut off\n",
+                ["systemctl", "stop" | "reset-failed", _] => "",
+                _ => panic!("unexpected command {argv:?}"),
+            };
             Ok(Exchange {
                 argv: argv.iter().map(|arg| (*arg).into()).collect(),
                 exit: Some(0),
-                stdout: Some("shut off\n".into()),
+                stdout: Some(stdout.into()),
                 ..Exchange::default()
             })
         }
@@ -429,7 +459,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(invalid_id.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(invalid_attempt.kind(), io::ErrorKind::InvalidInput);
+        fs::write(
+            root.join("ledger.jsonl"),
+            "{\"id\":\"custody/rounds\",\"kind\":\"custody\",\"op\":\"created\",\"seq\":1,\"agent\":\"coordinator\"}\n",
+        )
+        .unwrap();
+        let stop = dispatch(&root, &["child", "stop", "c04", "--hard"], &mut domains, &|| false).unwrap();
         fs::remove_dir_all(&root).unwrap();
+        assert_eq!(stop.0, 0);
+        assert!(stop.1["message"].as_str().unwrap().contains("powered off (hard)"));
         assert_eq!(child.0, 0);
         assert_eq!(child.1["child"]["id"], "child/r0010/c04");
         assert_eq!(child.1["domain_state"], "shut off");
@@ -441,5 +479,83 @@ mod tests {
             (2, json!({"refused_reason":"custody not taken (10.2)","admission":null}))
         );
         assert_eq!(unknown.unwrap_err().kind(), io::ErrorKind::Other);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use rounds_core::exchange::Exchange;
+
+    struct Boot {
+        started: bool,
+        state: &'static str,
+        stopped_tpm: bool,
+    }
+
+    impl Commands for Boot {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let (exit, stdout) = match argv {
+                ["virsh", "list", ..] => (0, ""),
+                ["virsh", "domstate", _, "--reason"] => (0, "shut off (crashed)"),
+                ["virsh", "domstate", _] if self.started => (0, self.state),
+                ["virsh", "domstate", _] => (0, "shut off"),
+                ["virsh", "start", _] => {
+                    self.started = true;
+                    (0, "")
+                }
+                ["virsh", "qemu-agent-command", ..] => (1, ""),
+                ["systemctl", "stop", _] => {
+                    self.stopped_tpm = true;
+                    (0, "")
+                }
+                ["systemctl", "is-active", ..] | ["systemctl", "reset-failed", _] => (0, ""),
+                _ => panic!("unexpected command {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(exit),
+                stdout: Some(stdout.into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    #[test]
+    fn host_cli_json_reports_running_timeout_and_crashed_boot() {
+        for (state, timeout, cleanup, reason) in [
+            ("running", Duration::ZERO, "kept-running", Value::Null),
+            (
+                "shut off",
+                Duration::from_secs(5),
+                "tpm-stopped",
+                json!("shut off (crashed)"),
+            ),
+        ] {
+            let mut commands = Boot {
+                started: false,
+                state,
+                stopped_tpm: false,
+            };
+            let outcome = host::start_child(
+                &mut commands,
+                &host::StartConfig {
+                    slot: "c04",
+                    root: Path::new("/fixture"),
+                    mdev: "unused",
+                    swtpm_root: Path::new("/fixture"),
+                    agent_timeout: timeout,
+                },
+                |_| panic!("TPM is already active"),
+                |_| panic!("no wait is needed"),
+            );
+            let (exit, reply) = response(start_response(outcome, "child/rounds/c04", Value::Null, &|| false));
+            let reply: Value = serde_json::from_str(&reply.to_string()).unwrap();
+            assert_eq!(exit, 1);
+            assert_eq!(reply["exit"], 1);
+            assert_eq!(reply["data"]["start"]["cleanup"], cleanup);
+            assert_eq!(reply["data"]["start"]["settled_state"], state);
+            assert_eq!(reply["data"]["start"]["reason"], reason);
+            assert_eq!(commands.stopped_tpm, state == "shut off");
+        }
     }
 }
