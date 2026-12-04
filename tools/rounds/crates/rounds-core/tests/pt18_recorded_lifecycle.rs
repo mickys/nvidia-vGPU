@@ -310,3 +310,43 @@ fn recorded_stop_paths() {
         replay.finish().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires the original PT-18 R1 export (ROUNDS_PT18_RECORDINGS)"]
+fn recorded_start_and_retry_paths() {
+    use host::{StartConfig, StartOutcome};
+    let export = Export::open();
+    let config = StartConfig {
+        slot: "c04",
+        mdev: "6f73ca47-45cd-4d06-ba4c-318e9c42bacc",
+        root: Path::new("/mnt/vgpu"),
+        swtpm_root: Path::new("/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime"),
+        agent_timeout: Duration::from_secs(900),
+    };
+    for row in [
+        "07-child-start-c04",
+        "07b-child-start-c04-retry",
+        "10b-child-start-c04-retry",
+        "25-child-start-c04",
+        "25b-child-start-c04-retry",
+    ] {
+        let mut replay = export.replay(row);
+        let result = host::start_child(
+            &mut replay,
+            &config,
+            |path| {
+                assert_eq!(path, Path::new("/run/vgpu-round-c04-tpm/swtpm.sock"));
+                true
+            },
+            |_| {},
+        )
+        .unwrap();
+        let exit = match result {
+            StartOutcome::Ready => 0,
+            StartOutcome::EndedBeforeAgent => 3,
+        };
+        let meta: serde_json::Value = serde_json::from_slice(&export.read(&format!("rec/{row}/meta.json"))).unwrap();
+        assert_eq!(meta["exit"], exit, "{row}");
+        replay.finish().unwrap();
+    }
+}

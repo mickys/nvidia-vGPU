@@ -53,11 +53,16 @@ pub fn stop_child(
             ));
         }
     }
+    stop_tpm(commands, &domain)?;
+    Ok(message)
+}
+
+pub(super) fn stop_tpm(commands: &mut impl Commands, domain: &str) -> io::Result<()> {
     let tpm = format!("{domain}-tpm");
     for action in ["stop", "reset-failed"] {
         let argv = ["systemctl", action, &tpm];
         // An absent or already inactive unit is normal on these paths.
         super::command_exit(&commands.run(&argv)?, &argv)?;
     }
-    Ok(message)
+    Ok(())
 }

@@ -10,6 +10,8 @@ use std::process::Command;
 use std::time::Duration;
 
 pub mod guest;
+mod start;
+pub use start::{StartConfig, StartOutcome, start_child};
 mod stop;
 pub use stop::stop_child;
 
