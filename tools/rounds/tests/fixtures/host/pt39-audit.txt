@@ -1,0 +1,3 @@
+unledgered domain: vgpu-round-c07 (shut off)
+orphan: junk.iso
+orphan: slots/c01/leftover.qcow2

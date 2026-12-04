@@ -1,0 +1,12 @@
+[
+  [],
+  [
+    ["virsh", "destroy", "vgpu-round-c01"],
+    ["systemctl", "stop", "vgpu-round-c01-tpm"],
+    ["systemctl", "reset-failed", "vgpu-round-c01-tpm"]
+  ],
+  [
+    ["systemctl", "stop", "vgpu-round-c01-tpm"],
+    ["systemctl", "reset-failed", "vgpu-round-c01-tpm"]
+  ]
+]
