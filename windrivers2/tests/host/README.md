@@ -261,7 +261,7 @@ rejects redundant slot assignments that leave the registered pointer unchanged.
 
 ### Lifecycle, release and delivery
 
-The lifecycle script maps to seven C cases in `case-map.toml`. The C fixture
+The lifecycle script maps to eight C cases in `case-map.toml`. The C fixture
 uses the miniport's actual Add/Start/Stop/Remove callbacks, fake WDK allocation
 and timer faults, and the fake RM host. At the doorbell it reads the ring PFNs
 the guest published. Its host build substitutes the hardware-only object,

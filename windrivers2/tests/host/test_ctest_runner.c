@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Run the runner probes without exposing inner results. */
+#include <fcntl.h>
 #include <sys/prctl.h>
 
 #include "fakewdk.h"
@@ -72,8 +73,13 @@ static void probe_suite(const ctest_case *cases, size_t count, int expected_stat
     if (runner == 0) {
         close(output[0]);
         CHECK(dup2(output[1], STDOUT_FILENO) >= 0);
-        CHECK(dup2(output[1], STDERR_FILENO) >= 0);
         close(output[1]);
+        /* Sanitizer diagnostics on stderr can grow with the executable path. */
+        const int null_fd = open("/dev/null", O_WRONLY);
+        CHECK(null_fd >= 0);
+        CHECK(dup2(null_fd, STDERR_FILENO) >= 0);
+        if (null_fd != STDERR_FILENO)
+            close(null_fd);
         char *args[] = {"inner", NULL};
         const int result = ctest_main("inner", cases, count, 1, args);
         fflush(NULL);

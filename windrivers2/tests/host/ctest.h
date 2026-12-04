@@ -216,8 +216,9 @@ static int ctest_run_case(const ctest_case *test)
     return 0;
 }
 
+/* Inline so ctest.c can include this header without -Wunused-function. */
 static inline int ctest_main(const char *suite, const ctest_case *cases, size_t count, int argc,
-                      char **argv)
+                             char **argv)
 {
     int list = 0;
     size_t selected = 0, total = 0, passed = 0;

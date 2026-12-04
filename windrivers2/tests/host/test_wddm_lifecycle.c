@@ -386,6 +386,45 @@ static void check_one_stale_descriptor(void)
     }
 }
 
+static PMDL seed_texture_backing(osvgpu_wddm_adapter *adapter)
+{
+    PHYSICAL_ADDRESS low = {0}, high = {.QuadPart = MAXLONGLONG};
+    PMDL mdl = MmAllocatePagesForMdl(low, high, low, PAGE_SIZE);
+    CHECK(mdl != NULL);
+    osvgpu_wddm_allocation *backing = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*backing), OSVGPU_WDDM_ALLOCATION_TAG);
+    CHECK(backing != NULL);
+    backing->backing_mdl = mdl;
+    backing->owns_backing_pages = TRUE;
+    adapter->texture_backing = backing;
+    return mdl;
+}
+
+/* C-only coverage: the Python lifecycle harness stubs private backing teardown. */
+static void test_stop_retains_private_backing(void)
+{
+    reset();
+    osvgpu_wddm_adapter *adapter = add_adapter();
+    /* With no BAR mapping, StopDevice cannot confirm host-side release. */
+    PMDL mdl = seed_texture_backing(adapter);
+    osvgpu_wddm_allocation *backing = adapter->texture_backing;
+    const size_t pool = fake_pool_live();
+
+    CHECK(osvgpu_wddm_stop_device(adapter) == STATUS_SUCCESS);
+    CHECK(adapter->texture_backing != NULL && adapter->texture_backing == backing);
+    CHECK(backing->backing_mdl == mdl && fake_mdl_live() == 1);
+    CHECK(fake_pool_live() == pool);
+    CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 0);
+
+    CHECK(osvgpu_wddm_remove_device(adapter) == STATUS_SUCCESS);
+    CHECK(fake_registry_value_writes("PrivateBackingAbandonedTrace") == 1);
+    CHECK(fake_mdl_live() == 1);
+    MmFreePagesFromMdl(mdl);
+    ExFreePool(mdl);
+    CHECK(fake_mdl_live() == 0);
+    finish();
+}
+
 static void check_bootstrap(void)
 {
     const struct {
@@ -453,17 +492,7 @@ static void check_bootstrap(void)
                   bar_writes == writes && !recv[3] && !adapter->guest_info_complete);
         }
         adapter->preempt_capture.enabled = 1;
-        /* Simulate a private texture backing whose host release was never
-         * confirmed. Remove must free its descriptor and retain the MDL/pages. */
-        PHYSICAL_ADDRESS low = {0}, high = {.QuadPart = MAXLONGLONG};
-        PMDL mdl = MmAllocatePagesForMdl(low, high, low, PAGE_SIZE);
-        CHECK(mdl != NULL);
-        osvgpu_wddm_allocation *backing = ExAllocatePool2(POOL_FLAG_NON_PAGED,
-            sizeof(*backing), OSVGPU_WDDM_ALLOCATION_TAG);
-        CHECK(backing != NULL);
-        backing->backing_mdl = mdl;
-        backing->owns_backing_pages = TRUE;
-        adapter->texture_backing = backing;
+        PMDL mdl = seed_texture_backing(adapter);
         CHECK(fake_mdl_live() == 1);
 
         CHECK(osvgpu_wddm_remove_device(adapter) == STATUS_SUCCESS);
@@ -541,6 +570,7 @@ int main(int argc, char **argv)
         {"test_stop_graphics_completion", test_stop_graphics_completion, 0},
         {"check_stopped_queued_fault", check_stopped_queued_fault, 0},
         {"check_one_stale_descriptor", check_one_stale_descriptor, 0},
+        {"test_stop_retains_private_backing", test_stop_retains_private_backing, 0},
         {"check_bootstrap", check_bootstrap, 0},
         {"check_failure_before_message_publication", check_failure_before_message_publication, 0},
     };
