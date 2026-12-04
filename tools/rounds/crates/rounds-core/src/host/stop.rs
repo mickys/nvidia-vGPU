@@ -48,8 +48,22 @@ pub(super) fn clean_shutdown(
     commands: &mut impl Commands,
     domain: &str,
     budget: Duration,
+    wait: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+) -> io::Result<String> {
+    clean_shutdown_with(commands, domain, budget, wait, elapsed, |commands, remaining| {
+        let argv = ["virsh", "shutdown", domain];
+        checked_output(commands.run_with_timeout(&argv, remaining)?, &argv).map(|_| ())
+    })
+}
+
+pub(super) fn clean_shutdown_with<C: Commands>(
+    commands: &mut C,
+    domain: &str,
+    budget: Duration,
     mut wait: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
+    shutdown: impl FnOnce(&mut C, Duration) -> io::Result<()>,
 ) -> io::Result<String> {
     let remaining = || {
         budget
@@ -70,7 +84,8 @@ pub(super) fn clean_shutdown(
             initial.trim()
         )));
     }
-    run(commands, &["virsh", "shutdown", domain])?;
+    shutdown(commands, remaining()?)?;
+    remaining()?;
     while run(commands, &query)?.trim() != "shut off" {
         wait(Duration::from_secs(5).min(remaining()?));
     }

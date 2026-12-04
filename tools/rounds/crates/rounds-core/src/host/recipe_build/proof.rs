@@ -6,9 +6,11 @@ use crate::base::{Record, base_id, recipe::Recipe};
 use crate::host::Ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,45 @@ const FILES: [&str; 5] = [
     "runner-gate.json",
 ];
 
+const PAYLOAD: [&str; 4] = ["disk.qcow2", "work.qcow2", "nvram.fd", "tpm-state"];
+
+// Each directory hashes sorted, length-prefixed names and child digests.
+// The type tag keeps a directory distinct from a regular file with those bytes.
+fn tpm_digest(path: &Path) -> io::Result<String> {
+    let metadata = path.symlink_metadata()?;
+    if metadata.is_file() {
+        return crate::sha256(b"tpm-file\0".as_slice().chain(fs::File::open(path)?));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::other("expected regular TPM file or directory"));
+    }
+    let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    let mut digest = Sha256::new();
+    digest.update(b"tpm-directory\0");
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.as_bytes();
+        let path = entry.path();
+        digest.update((name.len() as u64).to_be_bytes());
+        digest.update(name);
+        digest.update(tpm_digest(&path)?.as_bytes());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn payload_digest(path: &Path, name: &str) -> io::Result<String> {
+    let path = path.join(name);
+    if name == "tpm-state" {
+        return tpm_digest(&path);
+    }
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(io::Error::other("expected a nonempty regular file"));
+    }
+    crate::sha256_file(path)
+}
+
 impl Proof {
     pub(super) fn prepared(id: &str) -> Self {
         let mut proof = Self {
@@ -130,16 +171,19 @@ impl Proof {
     pub(super) fn seal(mut self, root: &Path) -> io::Result<Value> {
         let evidence = root.join("evidence/build").join(&self.build_id);
         let base = root.join("bases").join(&self.build_id);
-        for (dir, names) in [(&evidence, FILES.as_slice()), (&base, &["base.json", "disk.qcow2"][..])] {
-            for &name in names {
-                self.sha256.insert(
-                    name.into(),
-                    FileProof {
-                        build_id: self.build_id.clone(),
-                        digest: crate::sha256_file(dir.join(name))?,
-                    },
-                );
-            }
+        for name in FILES.into_iter().chain(["base.json"]).chain(PAYLOAD) {
+            let digest = match name {
+                "base.json" => crate::sha256_file(base.join(name))?,
+                name if PAYLOAD.contains(&name) => payload_digest(&base, name)?,
+                name => crate::sha256_file(evidence.join(name))?,
+            };
+            self.sha256.insert(
+                name.into(),
+                FileProof {
+                    build_id: self.build_id.clone(),
+                    digest,
+                },
+            );
         }
         Ok(json!({"proof": self}))
     }
@@ -202,18 +246,16 @@ pub(super) fn publishable(root: &Path, ledger: &Ledger, id: &str) -> io::Result<
         return Err(invalid("has file proof from another build"));
     }
     let digest = |name: &str| proof.sha256.get(name).map(|file| &file.digest);
-    let disk = (|| {
-        let path = lifecycle::fixed_dir(root, &base_dir)?.join("disk.qcow2");
-        let metadata = path.symlink_metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err(io::Error::other("expected a nonempty regular file"));
-        }
-        if digest("disk.qcow2") != Some(&crate::sha256_file(path)?) {
-            return Err(io::Error::other("SHA-256 mismatch"));
-        }
-        Ok(())
-    })();
-    disk.map_err(|error| refuse(format!("{id} invalid disk.qcow2: {error}")))?;
+    for name in PAYLOAD {
+        let checked = (|| {
+            let path = lifecycle::fixed_dir(root, &base_dir)?;
+            if digest(name) != Some(&payload_digest(&path, name)?) {
+                return Err(io::Error::other("SHA-256 mismatch"));
+            }
+            Ok(())
+        })();
+        checked.map_err(|error| refuse(format!("{id} invalid {name}: {error}")))?;
+    }
 
     let checked = |dir: &Path, name: &str| -> io::Result<Vec<u8>> {
         (|| {
