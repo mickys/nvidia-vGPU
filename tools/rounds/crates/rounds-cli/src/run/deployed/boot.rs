@@ -69,7 +69,8 @@ fn classify(reply: &io::Result<HostReply>) -> Class {
     let start = &reply.data["start"];
     match (reply.exit, start["cleanup"].as_str(), start["reason"].as_str()) {
         (0, _, _) => Class::Ready,
-        (3, Some("tpm-stopped"), Some("shut off (shutdown)")) => Class::Ended,
+        (3, Some("tpm-stopped"), Some("shut off (shutdown)"))
+        | (1, Some("tpm-stopped"), Some("shut off (crashed)")) => Class::Ended,
         (1, Some("kept-running"), _)
             if StartFailureKind::deserialize(&start["failure_kind"]).ok()
                 == Some(StartFailureKind::ReadinessDeadline) =>
@@ -601,6 +602,92 @@ mod tests {
     }
 
     #[test]
+    fn crashed_boot_retries_after_verified_evidence() {
+        check_shut_off_boot("crashed", Class::Ready, 2, "boot-retry");
+    }
+
+    #[test]
+    fn destroyed_boot_quarantines_without_retry() {
+        check_shut_off_boot("destroyed", Class::Foreign, 1, "foreign-change");
+    }
+
+    fn check_shut_off_boot(reason: &str, expected: Class, attempts: u32, event_kind: &str) {
+        use rounds_core::exchange::Exchange;
+        use rounds_core::host::{Commands, StartConfig, start_child};
+
+        struct ShutOffBoot<'a>(&'a str);
+
+        impl Commands for ShutOffBoot<'_> {
+            fn run(&mut self, args: &[&str]) -> io::Result<Exchange> {
+                let (exit, stdout) = match args {
+                    ["virsh", "domstate", _, "--reason"] => (0, self.0),
+                    ["virsh", "domstate", _] => (0, "shut off"),
+                    ["virsh", "list", ..]
+                    | ["virsh", "start", _]
+                    | ["systemctl", "is-active", ..]
+                    | ["systemctl", "stop" | "reset-failed", _] => (0, ""),
+                    ["virsh", "qemu-agent-command", ..] => (1, ""),
+                    _ => panic!("unexpected host-side command {args:?}"),
+                };
+                Ok(Exchange {
+                    exit: Some(exit),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let fixture = Fixture::new(reason);
+        let reason = format!("shut off ({reason})");
+        let host_reply = crate::host::start_wire_fixture(start_child(
+            &mut ShutOffBoot(&reason),
+            &StartConfig {
+                slot: "c04",
+                root: &fixture.0,
+                mdev: "unused",
+                swtpm_root: &fixture.0,
+                agent_timeout: Duration::from_secs(5),
+            },
+            |_| panic!("unexpected TPM setup"),
+            |_| panic!("unexpected agent wait"),
+        ));
+        assert_eq!(host_reply.exit, 1);
+        assert_eq!(host_reply.data["start"]["cleanup"], "tpm-stopped");
+        assert_eq!(host_reply.data["start"]["reason"], reason);
+
+        let mut first = Some(host_reply);
+        let (class, outcome) = start(
+            &fixture.1,
+            &mut |args, _| {
+                Ok(match args {
+                    ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => first.take().unwrap(),
+                    ["get", path] if attempts == 2 && path.contains("/start-1/") => evidence(path),
+                    ["child", "start", "c04", "--job", JOB, "--attempt", "2"] if attempts == 2 => {
+                        for name in ["domstate.txt", "qemu-tail.txt"] {
+                            let path = fixture
+                                .1
+                                .path(format!("runs/{JOB}/evidence/host/start-1/{name}"))
+                                .unwrap();
+                            assert_eq!(fs::read_to_string(path).unwrap(), name);
+                        }
+                        reply(0, Value::Null)
+                    }
+                    _ => panic!("unexpected host call {args:?}"),
+                })
+            },
+            JOB,
+            "c04",
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(class.name(), expected.name());
+        assert_eq!(completion_status(class), completion_status(expected));
+        assert_eq!(outcome.attempts, attempts);
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].kind, event_kind);
+    }
+
+    #[test]
     fn missing_required_evidence_prevents_retry_and_preserves_verified_files() {
         for missing in ["domstate.txt", "qemu-tail.txt"] {
             let fixture = Fixture::new(missing);
@@ -849,13 +936,7 @@ mod tests {
     fn reply_classification_uses_cleanup_and_reason() {
         for (exit, cleanup, state, reason, want) in [
             (3, "tpm-stopped", "shut off", "shut off (shutdown)", "boot-retry"),
-            (
-                1,
-                "tpm-stopped",
-                "shut off",
-                "shut off (crashed)",
-                "host-command-failed",
-            ),
+            (1, "tpm-stopped", "shut off", "shut off (crashed)", "boot-retry"),
             (1, "kept-running", "running", "", "host-command-failed"),
             (1, "tpm-stopped", "shut off", "shut off (destroyed)", "foreign-change"),
             (1, "tpm-stopped", "shut off", "shut off (failed)", "host-command-failed"),
