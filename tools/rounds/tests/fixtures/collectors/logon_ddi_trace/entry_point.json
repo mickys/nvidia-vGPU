@@ -1,0 +1,133 @@
+{
+  "traces": [
+    {
+      "file": "synthetic.txt",
+      "filename": "LogonUI.exe-1184.log",
+      "crlf": true,
+      "summary": {
+        "lines": 13,
+        "refused": {
+          "Refused size osvgpu_umd_pipeline.inc line 363": 2,
+          "ResourceCalc rejected format": 1
+        },
+        "failures": {
+          "SetErrorCb status 0x8876086c": 1,
+          "DrawIndexed submit 0x88760870": 1
+        },
+        "rejected_srv_formats": {
+          "34": 1
+        }
+      },
+      "identity": [
+        "LogonUI.exe",
+        1184
+      ]
+    },
+    {
+      "file": "retained.txt",
+      "filename": "LogonUI.exe-1164.log",
+      "crlf": false,
+      "summary": {
+        "lines": 9121,
+        "refused": {},
+        "failures": {},
+        "rejected_srv_formats": {}
+      },
+      "identity": [
+        "LogonUI.exe",
+        1164
+      ]
+    }
+  ],
+  "collection": {
+    "faults": [
+      {
+        "app": "LogonUI.exe",
+        "module": "Windows.UI.Xaml.dll",
+        "code": "c000027b",
+        "offset": "000000000090e1a3",
+        "pid": 1184,
+        "at_s": 12
+      }
+    ],
+    "logs": [
+      "a-b.exe-1.log"
+    ],
+    "adapter_code": "0",
+    "driver": "2026.11.29.5950"
+  },
+  "log_identities": [
+    [
+      "a-b.exe",
+      1
+    ]
+  ],
+  "fault_cases": [
+    {
+      "name": "unit_separator",
+      "input": "fault a b c d \u001f1184 12\n",
+      "expected": {
+        "faults": [
+          {
+            "app": "a",
+            "module": "b",
+            "code": "c",
+            "offset": "d",
+            "pid": 1184,
+            "at_s": 12
+          }
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "mixed_whitespace",
+      "input": "\u001ffault a\u001fb\u2007c\u202fd\t0x4a0 \u300012\u001f\n",
+      "expected": {
+        "faults": [
+          {
+            "app": "a",
+            "module": "b",
+            "code": "c",
+            "offset": "d",
+            "pid": 1184,
+            "at_s": 12
+          }
+        ],
+        "logs": []
+      }
+    },
+    {
+      "name": "line_boundaries",
+      "input": "fault a b c d 1184 12\u001cadapter_code 0\u001ddriver 2026.11.29.5950\u001elog a-b.exe-1.log\u0085log LogonUI.exe-1164.log\u2028",
+      "expected": {
+        "faults": [
+          {
+            "app": "a",
+            "module": "b",
+            "code": "c",
+            "offset": "d",
+            "pid": 1184,
+            "at_s": 12
+          }
+        ],
+        "logs": [
+          "a-b.exe-1.log",
+          "LogonUI.exe-1164.log"
+        ],
+        "adapter_code": "0",
+        "driver": "2026.11.29.5950"
+      }
+    },
+    {
+      "name": "zero_width_space_is_not_whitespace",
+      "input": "fault a b c d \u200b1184 12",
+      "expected": null
+    },
+    {
+      "name": "bom_is_not_whitespace",
+      "input": "fault a b c d \ufeff1184 12",
+      "expected": null
+    }
+  ]
+}
