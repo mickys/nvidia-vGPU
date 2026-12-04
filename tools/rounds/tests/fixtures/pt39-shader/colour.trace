@@ -1,0 +1,77 @@
+test ShaderCapture begin 0x00000001
+test ShaderCapture stage 0x00000001
+test ShaderCapture dwords 0x0000001b
+test ShaderCapture token 0x00010040
+test ShaderCapture token 0x0000001b
+test ShaderCapture token 0x0100086a
+test ShaderCapture token 0x04000067
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x03000065
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x0300005f
+test ShaderCapture token 0x001010f2
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x0300005f
+test ShaderCapture token 0x001010f2
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x05000036
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x00101e46
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x05000036
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x00101e46
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x0100003e
+test ShaderCapture inputs 0x00000002
+test ShaderCapture input sys 0x00000000
+test ShaderCapture input reg 0x00000000
+test ShaderCapture input mask 0x0000000f
+test ShaderCapture input sys 0x00000000
+test ShaderCapture input reg 0x00000001
+test ShaderCapture input mask 0x0000000f
+test ShaderCapture outputs 0x00000002
+test ShaderCapture output sys 0x00000001
+test ShaderCapture output reg 0x00000000
+test ShaderCapture output mask 0x0000000f
+test ShaderCapture output sys 0x00000000
+test ShaderCapture output reg 0x00000001
+test ShaderCapture output mask 0x0000000f
+test ShaderCapture result 0x00000000
+test ShaderCapture end 0x00000001
+test ShaderCapture begin 0x00000002
+test ShaderCapture stage 0x00000000
+test ShaderCapture dwords 0x0000000f
+test ShaderCapture token 0x00000040
+test ShaderCapture token 0x0000000f
+test ShaderCapture token 0x0100086a
+test ShaderCapture token 0x03000065
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x03001062
+test ShaderCapture token 0x001010f2
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x05000036
+test ShaderCapture token 0x001020f2
+test ShaderCapture token 0x00000000
+test ShaderCapture token 0x00101e46
+test ShaderCapture token 0x00000001
+test ShaderCapture token 0x0100003e
+test ShaderCapture inputs 0x00000002
+test ShaderCapture input sys 0x00000001
+test ShaderCapture input reg 0x00000000
+test ShaderCapture input mask 0x0000000f
+test ShaderCapture input sys 0x00000000
+test ShaderCapture input reg 0x00000001
+test ShaderCapture input mask 0x0000000f
+test ShaderCapture outputs 0x00000001
+test ShaderCapture output sys 0x00000000
+test ShaderCapture output reg 0x00000000
+test ShaderCapture output mask 0x0000000f
+test ShaderCapture result 0x00000000
+test ShaderCapture end 0x00000002

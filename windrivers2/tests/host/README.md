@@ -301,3 +301,34 @@ The paging fixture tracks PFN locks during the production map and unmap
 callbacks, including refused free and uncertain registration. The synthetic and
 hash-verified triangle PROGRAM cases share the legacy storage model and check
 the real miniport's admission verdict and the public UMD geometry gate.
+
+### Shader compiler checks
+
+Use a private run directory for `BUILD`, `TMPDIR` and `WINEPREFIX`. The
+shader suites run on the CPU and use the same test case runner as the host
+tests. The case mapping and recording origin are in
+[the shader fixture notes](../../../tools/rounds/tests/fixtures/pt39-shader/README.md).
+
+The host targets are `test_shader_frontend`, `test_compiler_bridge` and
+`test_shader_capture_replay`. Set `SHADER_COMPILER_HOST_TESTS=1` to include
+all three in `test-c` and `test` on a provisioned machine. Set the applicable
+environment variables before running make.
+
+| Variable | Input |
+| --- | --- |
+| `SHADER_VKD3D` | Host vkd3d-compiler with HLSL and SPIR-V support |
+| `SHADER_SPIRV_VAL` | Optional SPIR-V validator path. Defaults to `spirv-val` |
+| `SHADER_NAK_PROBE` | Optional host native probe for the two native frontend cases |
+| `SHADER_HOST_LIBRARY` | Host SM89 shader compiler shared library |
+| `SHADER_NATIVE_FIXTURES` | Optional override for the recorded `colour.{vs,ps}.{dxbc,code,sph}` native probe baselines |
+| `SHADER_VKD3D_LIBRARY` | Host vkd3d-shader shared library for DXBC serialization |
+
+The Windows targets are `test_sm5_texture_compiler` and
+`test_texture_compiler_parity`. Pass `WINDOWS_TEST_RUNNER=/path/to/wine`
+explicitly on the make command line, and export the private `WINEPREFIX`
+before make. The probe is cross-built by the target. Set
+`SHADER_WINDOWS_LIBRARY` to the Windows compiler DLL staged beside its
+runtime DLLs. Set `SHADER_FXC` for the SM5 suite and optionally
+`SHADER_BASELINE_LIBRARY` to a compiler DLL with SampleLevel support from
+before SampleGrad landed. The Windows comparison suite also uses
+`SHADER_VKD3D` and `SHADER_HOST_LIBRARY`.
