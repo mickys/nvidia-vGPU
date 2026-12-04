@@ -2911,6 +2911,23 @@ mod pt22 {
             child.wait().unwrap();
             assert!(reached, "{operation} did not reach {checkpoint}");
             assert!(!release_unlocked, "slot release must hold scheduler");
+            if checkpoint == "queue-leased" {
+                let id = queued(0).job_id;
+                let paths = JobPaths::new(&state, &id).unwrap();
+                wait_for_job_unlock(&state, &paths.job);
+                assert!(!paths.run.join("result.json").exists());
+                let attention = super::super::status(&state).unwrap().attention;
+                assert!(
+                    attention.iter().any(|entry| entry.kind == "job"
+                        && entry.id == id
+                        && entry.reason == "internal"
+                        && entry
+                            .detail
+                            .as_ref()
+                            .is_some_and(|detail| detail["message"] == "run interrupted before binding was recorded")),
+                    "missing interruption attention for {id}"
+                );
+            }
             for _ in 0..2 {
                 let scheduler = state.scheduler().unwrap();
                 assert!(
@@ -3216,7 +3233,11 @@ mod pt22 {
             .unwrap();
         let paths = JobPaths::new(&state, &id).unwrap();
         fs::create_dir_all(&paths.run).unwrap();
-        state.json(paths.run.join("result.json"), &spec(&id)).unwrap();
+        let mut result = queued(0).result(spec(&id).admission);
+        result.initialize_unbound_run().unwrap();
+        state
+            .write(paths.run.join("result.json"), &result.encode().unwrap())
+            .unwrap();
         // Admission created the durable lease, but the worker has yet to take its slot lock.
         drop(state.scheduler().unwrap());
         assert_eq!(slot_state(&state, "c01")["lease_job"], id);
@@ -3251,12 +3272,18 @@ mod pt22 {
             assert_eq!(record["state"], "leased", "D8: a released lease waits for the result");
             assert_eq!(record["lease_job"], id);
 
-            let mut result = spec(&id);
+            let mut result = queued(0).result(spec(&id).admission);
+            result.initialize_unbound_run().unwrap();
             result.status = status;
+            result.exit_code = status.exit_code();
             result.summary = "recovered fixture".into();
-            result.block.insert("run".into(), json!({"quarantine": {"xid": 79}}));
-            fs::create_dir_all(&paths.run).unwrap();
-            state.json(paths.run.join("result.json"), &result).unwrap();
+            if status == Status::Quarantined {
+                result.block.get_mut("run").unwrap()["quarantine"] =
+                    json!({"reason":"xid", "xid":79, "pid":null, "mdev":null, "journal":null});
+            }
+            state
+                .write(paths.run.join("result.json"), &result.encode().unwrap())
+                .unwrap();
             crate::queue::recover_released_slots(&state, &mut errors).unwrap();
             let record = slot_state(&state, "c01");
             assert!(record["lease_job"].is_null());
@@ -3267,6 +3294,96 @@ mod pt22 {
             } else {
                 assert_eq!(record["state"], "needs-reset");
             }
+        }
+    }
+
+    #[test]
+    fn released_slot_pass_reports_malformed_result_and_continues() {
+        let mut invalid_envelope = queued(0).result(spec(&queued(0).job_id).admission);
+        invalid_envelope.schema = "invalid".into();
+        let invalid_envelope = serde_json::to_vec(&invalid_envelope).unwrap();
+        for malformed in [b"{".as_slice(), b"{bad", b"{}", &invalid_envelope] {
+            let fixture = Fixture::new();
+            let state = state(&fixture);
+            let broken = queued(0).job_id;
+            let good = queued(1).job_id;
+            for (slot, id) in [("c01", &broken), ("c02", &good)] {
+                state
+                    .json(
+                        format!("state/slots/{slot}.json"),
+                        &json!({"schema":"rounds.slot/1", "slot":slot, "state":"leased", "lease_job":id,
+                        "leased_utc":utc_now(), "updated_utc":utc_now()}),
+                    )
+                    .unwrap();
+            }
+            let broken_path = format!("runs/{broken}/result.json");
+            state.write(&broken_path, malformed).unwrap();
+            let mut result = queued(1).result(spec(&good).admission);
+            result.initialize_unbound_run().unwrap();
+            state
+                .write(format!("runs/{good}/result.json"), &result.encode().unwrap())
+                .unwrap();
+
+            let scheduler = state.scheduler().unwrap();
+            assert_eq!(scheduler.recovery_errors.len(), 1);
+            let error = &scheduler.recovery_errors["c01"];
+            assert!(error.to_string().contains(&broken_path), "{error}");
+            assert_eq!(slot_state(&state, "c01")["lease_job"], broken);
+            assert_eq!(slot_state(&state, "c02")["state"], "needs-reset");
+            assert!(slot_state(&state, "c02")["lease_job"].is_null());
+        }
+    }
+
+    #[test]
+    fn incomplete_leased_slot_record_is_invalid_and_unleasable() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let id = queued(0).job_id;
+        let backend = Recording {
+            slots: vec!["c01"],
+            order: Mutex::new(Vec::new()),
+            checkpoint: None,
+        };
+        for (index, (key, absent)) in [
+            ("lease_job", false),
+            ("lease_job", true),
+            ("leased_utc", false),
+            ("leased_utc", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = prepared("run", index as u32 + 1, json!({"slot":"c01"}));
+            let mut record = json!({"schema":"rounds.slot/1", "slot":"c01", "state":"leased", "lease_job":id,
+                    "leased_utc":utc_now(), "updated_utc":utc_now()});
+            if absent {
+                record.as_object_mut().unwrap().remove(key);
+            } else {
+                record[key] = Value::Null;
+            }
+            state.json("state/slots/c01.json", &record).unwrap();
+            let attention = super::super::status(&state).unwrap().attention;
+            assert!(
+                attention.iter().any(|entry| entry.kind == "slot"
+                    && entry.id == "c01"
+                    && entry
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| detail["message"] == "invalid slot record")),
+                "{key}, absent={absent}: missing invalid-record attention"
+            );
+            let scheduler = state.scheduler().unwrap();
+            assert_eq!(scheduler.recovery_errors["c01"].kind(), io::ErrorKind::InvalidData);
+            scheduler.submit(request.clone(), None).unwrap();
+            drop(scheduler);
+            dispatch_once(&state, &backend);
+            assert!(backend.order.lock().unwrap().is_empty());
+            assert_eq!(slot_state(&state, "c01"), record);
+            state
+                .scheduler()
+                .unwrap()
+                .cancel(&request.caller, &request.job_id)
+                .unwrap();
         }
     }
 
@@ -3290,6 +3407,113 @@ mod pt22 {
         let error = crate::queue::run_local_with(&state, &backend, build, None, || unreachable!(), || unreachable!())
             .unwrap_err();
         assert_eq!(error.to_string(), "no backend for this job kind");
+    }
+
+    #[test]
+    fn in_process_projection_skips_unsupported_waiting_job() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        struct RunOnly;
+        impl SlotBackend for RunOnly {
+            fn slots(&self) -> &[&str] {
+                &["c01"]
+            }
+
+            fn planned(&self, kind: &str) -> Bounds {
+                Bounds {
+                    cpus: 0,
+                    mem_gib: if kind == "run" { 4 } else { 8 },
+                }
+            }
+
+            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                bind_fixture(job, slot)?;
+                Ok((Status::Pass, "fixture complete".into()))
+            }
+        }
+        let dir = fs::File::open(state.path("state").unwrap()).unwrap();
+        let _serve = state.lock("serve", Duration::ZERO).unwrap();
+        let _listener = UnixListener::bind(format!("/proc/self/fd/{}/rounds.sock", dir.as_raw_fd())).unwrap();
+        assert!(crate::queue::serve_running(&state).unwrap());
+        let build = prepared("build", 1, json!({}));
+        state.scheduler().unwrap().submit(build.clone(), Some(9)).unwrap();
+        // The 85% limit leaves just over 10 GiB. Each job fits on its own.
+        let result = crate::queue::run_local_with(
+            &state,
+            &RunOnly,
+            queued(0),
+            None,
+            || Ok((state.scheduler()?, Some(measurement(28)))),
+            || panic!("unsupported waiting job blocked local admission"),
+        )
+        .unwrap();
+        assert_eq!(result.status, Status::Pass);
+        let listing = serde_json::to_value(state.scheduler().unwrap().listing(false).unwrap()).unwrap();
+        assert_eq!(listing["waiting"][0]["job_id"], build.job_id);
+    }
+
+    #[test]
+    fn dispatch_reports_unsupported_jobs_once_each() {
+        const CHILD: &str = "PT22_TEST_UNSUPPORTED_DISPATCH";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let state = State::open(Path::new(&root)).unwrap();
+            let backend = Recording {
+                slots: vec!["c01"],
+                order: Mutex::new(Vec::new()),
+                checkpoint: None,
+            };
+            let passes = std::cell::Cell::new(0);
+            let mut queued_second = false;
+            schedule_with(
+                &state,
+                &backend,
+                || {
+                    passes.set(passes.get() + 1);
+                    Ok(measurement(110))
+                },
+                &mut || match passes.get() {
+                    0 => Ok(true),
+                    1 => {
+                        assert!(!queued_second, "queue change did not wake dispatch");
+                        queued_second = true;
+                        state.scheduler()?.submit(prepared("build", 2, json!({})), None)?;
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                },
+            )
+            .unwrap();
+            assert_eq!(passes.get(), 2);
+            return;
+        }
+
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let first = prepared("build", 1, json!({}));
+        state.scheduler().unwrap().submit(first.clone(), None).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "job::tests::pt22::dispatch_reports_unsupported_jobs_once_each",
+                "--nocapture",
+            ])
+            .env(CHILD, &fixture.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for id in [first.job_id, prepared("build", 2, json!({})).job_id] {
+            assert_eq!(
+                stderr
+                    .matches(&format!("internal: no backend for waiting build job {id}"))
+                    .count(),
+                1,
+                "{stderr}"
+            );
+        }
     }
 
     #[test]
@@ -3478,6 +3702,13 @@ mod pt22 {
                 assert_eq!(finished.len(), 1, "{stage}");
                 if matches!(stage, "binding" | "review-in-run" | "finishing") {
                     assert_eq!(finished[0]["status"], "infra", "{stage}");
+                    let result = verified_run(&state, &queued(0).job_id);
+                    let expected: Document =
+                        serde_json::from_str(include_str!("../../../../tests/fixtures/results/run.json")).unwrap();
+                    assert_eq!(
+                        result.binding, expected.binding,
+                        "{stage}: recovery lost the durable binding"
+                    );
                 }
                 let slot = slot_state(&state, "c01");
                 assert_eq!(
@@ -3510,6 +3741,58 @@ mod pt22 {
                 "{stage}"
             );
         }
+    }
+
+    #[test]
+    fn recovery_encode_failure_clears_slot_resource_without_completing_job() {
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let pending = queued(0);
+        let paths = JobPaths::new(&state, &pending.job_id).unwrap();
+        let scheduler = state.scheduler().unwrap();
+        let mut job = scheduler
+            .create_admitted(pending.clone().result(spec(&pending.job_id).admission))
+            .unwrap();
+        job.record_resource(Resource {
+            kind: "slot-lease".into(),
+            slot: "c01".into(),
+            since_utc: utc_now(),
+        })
+        .unwrap();
+        state
+            .json(
+                "state/slots/c01.json",
+                &json!({"schema":"rounds.slot/1", "slot":"c01", "state":"leased", "lease_job":pending.job_id,
+                "leased_utc":utc_now(), "updated_utc":utc_now()}),
+            )
+            .unwrap();
+        // The old record is readable, but its event cannot be encoded in a published result.
+        job.record.recovery_events.push(InfraEvent {
+            kind: "invalid-fixture-event".into(),
+            at_utc: utc_now(),
+            step: "before-start".into(),
+            detail: Value::Null,
+            evidence: None,
+        });
+        let record_path = paths.job.join("job.json");
+        let original_state = job.record.state.clone();
+        state.json(&record_path, &job.record).unwrap();
+        drop(job);
+        drop(scheduler);
+
+        let scheduler = state.scheduler().unwrap();
+        let error = &scheduler.recovery_errors[&pending.job_id];
+        assert!(error.to_string().contains("invalid-fixture-event"), "{error}");
+        let record: JobRecord = read_json(&record_path).unwrap().unwrap();
+        assert!(
+            record.resources.is_empty(),
+            "slot release must be persisted on encode failure"
+        );
+        assert_eq!(record.state, original_state);
+        assert!(record.completed.is_none());
+        assert_eq!(record.recovery_events.len(), 1);
+        assert!(!paths.run.join("result.json").exists());
+        assert_eq!(slot_state(&state, "c01")["state"], "needs-reset");
     }
 
     #[test]
