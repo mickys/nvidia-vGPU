@@ -1,5 +1,6 @@
 use super::lifecycle::{Journal, refuse, slot_dir};
 use super::{Commands, custody_taken, output, runner_domain_xml, slot_define_argv, status};
+use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -48,19 +49,13 @@ pub fn define_slot(
     let uuid = output(commands, &["virsh", "domuuid", &domain])?;
     let uuid = uuid.trim();
     let before = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
-    let after = runner_domain_xml(&before)?;
-    for xml in [&before, &after] {
-        let doc = roxmltree::Document::parse(xml).map_err(io::Error::other)?;
-        let field = |tag| {
-            doc.root_element()
-                .children()
-                .find(|node| node.has_tag_name(tag))
-                .and_then(|node| node.text())
-        };
-        if uuid.is_empty() || field("uuid") != Some(uuid) || field("name") != Some(&domain) {
-            return Err(io::Error::other("slot definition changed domain name or UUID"));
-        }
-    }
+    let intended = runner_domain_xml(&before)?;
+    check_identity(
+        Document::parse(&before).map_err(io::Error::other)?.root_element(),
+        &domain,
+        uuid,
+    )?;
+    let intended_xml = Document::parse(&intended).map_err(io::Error::other)?;
     let id = format!("evidence/jobs/{job}");
     let job_evidence = root.join(&id);
     let evidence = job_evidence.join(slot).join("define");
@@ -70,21 +65,89 @@ pub fn define_slot(
     }
     fs::create_dir_all(&evidence)?;
     write_new(&evidence.join("before.xml"), before.as_bytes())?;
-    write_new(&evidence.join("after.xml"), after.as_bytes())?;
     let temp = slot_dir(root, slot)?.join("domain.xml.tmp");
-    write_new(&temp, after.as_bytes())?;
+    write_new(&temp, intended.as_bytes())?;
     let defined = output(commands, &["virsh", "define", temp.to_str().unwrap()]);
     fs::remove_file(temp)?;
     defined?;
-    if output(commands, &["virsh", "domuuid", &domain])?.trim() != uuid {
-        return Err(io::Error::other("libvirt changed the slot UUID"));
-    }
+    let after = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
+    write_new(&evidence.join("after.xml"), after.as_bytes())?;
     if track {
         journal.append("evidence", &id, "created", json!({}))?;
+    }
+    let actual_xml = Document::parse(&after).map_err(io::Error::other)?;
+    check_identity(actual_xml.root_element(), &domain, uuid)?;
+    let mut runners = actual_xml
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("devices"))
+        .flat_map(|devices| devices.children())
+        .filter(|node| node.has_tag_name("channel"))
+        .filter(|channel| {
+            channel
+                .children()
+                .any(|target| target.has_tag_name("target") && target.attribute("name") == Some("org.osvgpu.runner.0"))
+        });
+    if !runners.next().is_some_and(|channel| {
+        channel
+            .children()
+            .any(|address| address.has_tag_name("address") && address.attribute("port") == Some("2"))
+    }) || runners.next().is_some()
+    {
+        return Err(io::Error::other(
+            "inactive slot definition must have exactly one runner channel at port 2",
+        ));
+    }
+    if !same_definition(intended_xml.root_element(), actual_xml.root_element()) {
+        return Err(io::Error::other(
+            "inactive slot definition differs from the submitted definition",
+        ));
     }
     Ok(json!({
         "slot":slot,"domain":domain,"uuid":uuid,"defined":"redefined",
         "xml_sha256_before":crate::sha256(before.as_bytes())?,
         "xml_sha256_after":crate::sha256(after.as_bytes())?
     }))
+}
+
+fn check_identity(domain_xml: Node<'_, '_>, domain: &str, uuid: &str) -> io::Result<()> {
+    let field = |tag| {
+        domain_xml
+            .children()
+            .find(|node| node.has_tag_name(tag))
+            .and_then(|node| node.text())
+    };
+    if uuid.is_empty() || field("uuid") != Some(uuid) || field("name") != Some(domain) {
+        return Err(io::Error::other("slot definition changed domain name or UUID"));
+    }
+    Ok(())
+}
+
+// Compare the parsed definitions so XML formatting and attribute order do not
+// affect validation. This also checks the number and addresses of the channels.
+fn same_definition(expected: Node<'_, '_>, actual: Node<'_, '_>) -> bool {
+    if expected.is_text() {
+        return actual.is_text() && expected.text() == actual.text();
+    }
+    expected.tag_name() == actual.tag_name()
+        && expected.attributes().len() == actual.attributes().len()
+        && expected.attributes().all(|attr| {
+            actual.attributes().any(|other| {
+                attr.namespace() == other.namespace() && attr.name() == other.name() && attr.value() == other.value()
+            })
+        })
+        && {
+            let significant = |node: &Node<'_, '_>| {
+                node.is_element() || (node.is_text() && node.text().is_some_and(|text| !text.trim().is_empty()))
+            };
+            let mut expected = expected.children().filter(significant);
+            let mut actual = actual.children().filter(significant);
+            loop {
+                match (expected.next(), actual.next()) {
+                    (Some(a), Some(b)) if same_definition(a, b) => {}
+                    (None, None) => break true,
+                    _ => break false,
+                }
+            }
+        }
 }

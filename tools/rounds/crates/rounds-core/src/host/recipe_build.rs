@@ -23,6 +23,14 @@ pub fn publish_base(root: &Path, journal: &mut Journal, id: &str) -> io::Result<
     if record["gate"]["result"] != "pass" {
         return Err(refuse(format!("{id} has no passing gate")));
     }
+    let build = journal.state.get(&format!("build/{id}"));
+    if (build.is_some() || !record["recipe"].is_null())
+        && !build.is_some_and(|entry| entry["op"] == "removed" && entry["keep"].is_null())
+    {
+        // Only finish records "removed" without a keep value. GC records
+        // keep:false when it removes the leftovers of an interrupted build.
+        return Err(refuse(format!("{id} did not complete builder cleanup")));
+    }
     journal.append("base", &format!("base/{id}"), "published", json!({}))
 }
 

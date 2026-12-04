@@ -79,6 +79,8 @@ struct Fake {
     gate_calls: usize,
     converts: usize,
     definitions: usize,
+    redefine_xml: Option<fn(String) -> String>,
+    fail_cleanup: bool,
     fail_if_converted: bool,
     pending: Value,
     registry: BTreeMap<String, u32>,
@@ -111,6 +113,8 @@ impl Fake {
             gate_calls: 0,
             converts: 0,
             definitions: 0,
+            redefine_xml: None,
+            fail_cleanup: false,
             fail_if_converted: false,
             pending: Value::Null,
             registry: BTreeMap::new(),
@@ -267,6 +271,9 @@ impl Commands for Fake {
             ["virsh", "domuuid", _] => reply(0, format!("{}\n", self.uuid)),
             ["virsh", "define", file] => {
                 self.xml = fs::read_to_string(file)?;
+                if let Some(rewrite) = self.redefine_xml {
+                    self.xml = rewrite(std::mem::take(&mut self.xml));
+                }
                 self.definitions += 1;
                 reply(0, "")
             }
@@ -303,6 +310,15 @@ impl Commands for Fake {
                 assert_eq!(self.gate_calls, 1, "conversion bypassed the runner gate");
                 self.converts += 1;
                 fs::write(file, b"standalone qcow fixture")?;
+                reply(0, "")
+            }
+            ["chown", "-R", _, dest] if self.fail_cleanup => {
+                let root = Path::new(dest).parent().unwrap().parent().unwrap();
+                // A regular file in place of the directory makes cleanup fail
+                // with ENOTDIR, including when tests run as root.
+                let slot = root.join("slots/c00");
+                fs::rename(&slot, slot.with_extension("retained"))?;
+                fs::write(slot, b"not a directory")?;
                 reply(0, "")
             }
             ["chown", ..] => reply(0, ""),
@@ -642,4 +658,110 @@ fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
         crate::run::managed::parse(&["slot", "define", "c04"].map(OsString::from)).unwrap(),
         crate::run::managed::Action::Define("c04")
     ));
+}
+
+#[test]
+fn base_publish_refuses_after_cleanup_failure() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let (mut fake, thread) = with_runner(&root.0, false);
+    fake.fail_cleanup = true;
+    let result = run_adapter(&root.0, &mut fake, true);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Infra);
+    assert_eq!(result.infra.unwrap().detail["step"], "convert");
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state["build/b0004"]["op"], "removing");
+    assert_eq!(state["base/b0004"]["op"], "created");
+    assert_publish_refused(&root.0, &mut fake);
+}
+
+#[test]
+fn base_publish_refuses_incomplete_failed_or_discarded_build() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let dest = root.0.join("bases/b0004");
+    fs::create_dir(&dest).unwrap();
+    fs::write(
+        dest.join("base.json"),
+        r#"{"id":"b0004","recipe":"replay","gate":{"result":"pass"}}"#,
+    )
+    .unwrap();
+    let mut journal = lifecycle::Journal::open(&root.0).unwrap();
+    journal.append("base", "base/b0004", "created", json!({})).unwrap();
+    let mut fake = Fake::new("c00");
+    assert_publish_refused(&root.0, &mut fake);
+    for (op, fields) in [
+        ("created", json!({})),
+        ("failed", json!({"keep":true})),
+        ("removed", json!({"keep":false})),
+    ] {
+        journal.append("build", "build/b0004", op, fields).unwrap();
+        assert_publish_refused(&root.0, &mut fake);
+    }
+}
+
+fn assert_publish_refused(root: &Path, fake: &mut Fake) {
+    let (exit, result) = response(dispatch(root, &["base", "publish", "b0004"], fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(result["refused_reason"], "b0004 did not complete builder cleanup");
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0004"]["op"], "created");
+}
+
+#[test]
+fn slot_define_records_and_hashes_normalized_readback() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.redefine_xml = Some(|xml| xml.replace("<source mode='bind'/>", "<source mode='bind' />"));
+    let submitted = host::runner_domain_xml(&fake.xml).unwrap();
+    let (exit, result) = dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(exit, 0);
+    assert_ne!(fake.xml, submitted);
+    let after = root.0.join(format!("evidence/jobs/{JOB}/c04/define/after.xml"));
+    assert_eq!(fs::read_to_string(after).unwrap(), fake.xml);
+    assert_eq!(
+        result["xml_sha256_after"],
+        rounds_core::sha256(fake.xml.as_bytes()).unwrap()
+    );
+}
+
+#[test]
+fn slot_define_refuses_wrong_inactive_readback() {
+    let remove_runner: fn(String) -> String = |_| captured("c04");
+    let change_uuid: fn(String) -> String = |xml| {
+        xml.replace(
+            "e404aad2-0efe-42e8-ad0b-60e78f5ed3b8",
+            "e404aad2-0efe-42e8-ad0b-60e78f5ed3b9",
+        )
+    };
+    let wrong_port: fn(String) -> String = |xml| xml.replace("port='2'", "port='3'");
+    let change_memory: fn(String) -> String = |xml| xml.replace("</memory>", "0</memory>");
+    for (rewrite, expected) in [
+        (remove_runner, "runner channel at port 2"),
+        (change_uuid, "domain name or UUID"),
+        (wrong_port, "runner channel at port 2"),
+        (change_memory, "differs from the submitted definition"),
+    ] {
+        let root = Temp::new();
+        fixture(&root.0);
+        let mut fake = Fake::new("c04");
+        fake.redefine_xml = Some(rewrite);
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "define", "--slot", "c04", "--job", JOB],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, 1, "{result}");
+        assert!(result["error"].as_str().unwrap().contains(expected), "{result}");
+        let after = root.0.join(format!("evidence/jobs/{JOB}/c04/define/after.xml"));
+        assert_eq!(fs::read_to_string(after).unwrap(), fake.xml);
+    }
 }
