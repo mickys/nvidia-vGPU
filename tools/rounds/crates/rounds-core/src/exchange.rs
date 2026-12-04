@@ -222,7 +222,7 @@ mod tests {
         let marker = std::env::temp_dir().join(format!("pt18-timeout-{}", std::process::id()));
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "(sleep 1; printf leaked > \"$1\") & wait", "fixture"])
+            .args(["-c", "(/usr/bin/sleep 1; printf leaked > \"$1\") & wait", "fixture"])
             .arg(&marker);
         let error = process::run(command, vec!["fixture".into()], b"", Duration::from_millis(100)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
