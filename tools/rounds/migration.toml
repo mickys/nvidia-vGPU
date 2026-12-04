@@ -699,7 +699,7 @@ callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
 dest_kind = "c-test"
 dest_detail = "test_compiler_bridge"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_desktop_browser.ps1"
@@ -809,7 +809,7 @@ callers = ["doc:windrivers2/notes/presentation-scheduler-20261116.md"]
 dest_kind = "c-test"
 dest_detail = "test_shader_frontend"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_sm5_texture_compiler.py"
@@ -820,7 +820,7 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_sm5_texture_compiler"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_texture_compiler_windows.py"
@@ -831,7 +831,7 @@ callers = ["doc:windrivers2/PLAN.md"]
 dest_kind = "c-test"
 dest_detail = "test_texture_compiler_parity"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_umd_exports.py"
@@ -1241,7 +1241,7 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "test_shader_capture_replay"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/run-desktop-paint-probe.ps1"

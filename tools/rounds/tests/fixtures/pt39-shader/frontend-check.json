@@ -1,0 +1,17 @@
+{
+  "scope": "SM4 frontend only; no native shader or GPU execution",
+  "shaders": [
+    {
+      "stage": "vs",
+      "dwords": 27,
+      "dxbc_sha256": "2deed48ee84a5412003233e93ca9dc6afcdd175a028374205e4639014be6dda3",
+      "spirv_sha256": "fd06a1804b2d13dc8d767b04c5ef9bfd7a2d636aef4633e9b53640260ccbd571"
+    },
+    {
+      "stage": "ps",
+      "dwords": 15,
+      "dxbc_sha256": "7095b7c619bb5030a45cdf58eea385b26f08f0bb1f0ea2f845d05fe41bf3d38d",
+      "spirv_sha256": "8f27f0ce272a28621b2b3260b031f2a3d8c374ecc620d2747be93767160c31ea"
+    }
+  ]
+}

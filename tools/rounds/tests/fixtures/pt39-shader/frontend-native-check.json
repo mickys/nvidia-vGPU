@@ -1,0 +1,37 @@
+{
+  "scope": "Frontend and offline native compilation; no GPU execution",
+  "shaders": [
+    {
+      "stage": "vs",
+      "dwords": 27,
+      "dxbc_sha256": "2deed48ee84a5412003233e93ca9dc6afcdd175a028374205e4639014be6dda3",
+      "spirv_sha256": "fd06a1804b2d13dc8d767b04c5ef9bfd7a2d636aef4633e9b53640260ccbd571",
+      "native": {
+        "scope": "offline native compilation only",
+        "sm": 89,
+        "stage": "vs",
+        "code_bytes": 112,
+        "gprs": 24,
+        "sph_bytes": 128
+      },
+      "code_sha256": "a53e62138eb96e2a6419da7ec46592869f429e8f30b36137e147df9efac7c087",
+      "sph_sha256": "68b2ba79c34aaebeeee222606f59ec740033a1cdc36ab1cffae28cead59a2a80"
+    },
+    {
+      "stage": "ps",
+      "dwords": 15,
+      "dxbc_sha256": "7095b7c619bb5030a45cdf58eea385b26f08f0bb1f0ea2f845d05fe41bf3d38d",
+      "spirv_sha256": "8f27f0ce272a28621b2b3260b031f2a3d8c374ecc620d2747be93767160c31ea",
+      "native": {
+        "scope": "offline native compilation only",
+        "sm": 89,
+        "stage": "ps",
+        "code_bytes": 256,
+        "gprs": 24,
+        "sph_bytes": 128
+      },
+      "code_sha256": "f12a4c596f0eda790f5b9151269d129c38c741c5c0e36b878921328daa14d131",
+      "sph_sha256": "6ee2aefdebe94af55f411496ae17c174278a2571a006035aa106e35510342c9e"
+    }
+  ]
+}

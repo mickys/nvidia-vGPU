@@ -1,0 +1,46 @@
+[
+  {
+    "stage": "vs",
+    "code_bytes": 112,
+    "native_baseline_matches": true
+  },
+  {
+    "stage": "ps",
+    "code_bytes": 256,
+    "native_baseline_matches": true
+  },
+  {
+    "noperspective_centroid_screen_linear": "ps_4_0"
+  },
+  {
+    "noperspective_centroid_screen_linear": "ps_4_1"
+  },
+  {
+    "unimplemented_resource_lowering_rejected": true
+  },
+  {
+    "bound_cb_compile_only": true,
+    "cb_mask": 1,
+    "code_bytes": 144,
+    "gprs": 24
+  },
+  {
+    "nonzero_cb_register_preserved": 3,
+    "cb_mask": 8,
+    "code_bytes": 144
+  },
+  {
+    "gpu_cb_fixture": "vs",
+    "cb_mask": 8,
+    "code_bytes": 176
+  },
+  {
+    "gpu_cb_fixture": "ps",
+    "cb_mask": 2,
+    "code_bytes": 144
+  },
+  {
+    "frontend_failure_cleanup_repeated": 16,
+    "no_native_output": true
+  }
+]

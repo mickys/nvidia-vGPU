@@ -1,0 +1,14 @@
+[
+  {
+    "index": 0,
+    "stage": 1,
+    "host_result": 0,
+    "error": ""
+  },
+  {
+    "index": 1,
+    "stage": 0,
+    "host_result": -3,
+    "error": "<anonymous>: E2000: Could not find descriptor binding for type 0, space 0, registers [3:3], shader type 0.\n"
+  }
+]

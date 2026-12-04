@@ -12,6 +12,97 @@ reason = "Ring log export and wrap tests have no Python counterpart"
 suite = "test_ctest_runner"
 reason = "C test runner self-tests have no Python counterpart"
 
+# PT-39 shader ports run with the toolchain inputs documented in README.md.
+[[map]]
+python = "python-tests::check_shader_frontend::check_shader_frontend"
+c = [
+    "c-tests::check_shader_frontend::colour_vs",
+    "c-tests::check_shader_frontend::colour_ps",
+    "c-tests::check_shader_frontend::colour_vs_native",
+    "c-tests::check_shader_frontend::colour_ps_native",
+]
+
+[[map]]
+python = "python-tests::check_compiler_bridge::check_compiler_bridge"
+c = [
+    "c-tests::check_compiler_bridge::colour_vs",
+    "c-tests::check_compiler_bridge::colour_ps",
+    "c-tests::check_compiler_bridge::centroid_ps_4_0",
+    "c-tests::check_compiler_bridge::centroid_ps_4_1",
+    "c-tests::check_compiler_bridge::constant",
+    "c-tests::check_compiler_bridge::constant_slot",
+    "c-tests::check_compiler_bridge::cbuf_draw_vs",
+    "c-tests::check_compiler_bridge::cbuf_draw_ps",
+    "c-tests::check_compiler_bridge::frontend_failure_cleanup_repeated",
+    "c-tests::check_compiler_bridge::textured_draw_ps",
+    "c-tests::check_compiler_bridge::textured_draw_vs",
+    "c-tests::check_compiler_bridge::vertex_id",
+    "c-tests::check_compiler_bridge::instance_id",
+    "c-tests::check_compiler_bridge::buffer_load",
+    "c-tests::check_compiler_bridge::buffer_load_uint",
+    "c-tests::check_compiler_bridge::clip",
+    "c-tests::check_compiler_bridge::depth",
+]
+
+[[map]]
+python = "python-tests::replay_shader_capture::replay_shader_capture"
+c = [
+    "c-tests::replay_shader_capture::incomplete_and_deduplicated",
+    "c-tests::replay_shader_capture::serialize_dxbc",
+    "c-tests::replay_shader_capture::replay_colour",
+    "c-tests::replay_shader_capture::replay_default",
+    "c-tests::replay_shader_capture::replay_zero_based_vertex_id",
+    "c-tests::replay_shader_capture::replay_buffer_loads",
+    "c-tests::replay_shader_capture::replay_both_opt_ins",
+]
+
+[[map]]
+python = "python-tests::check_sm5_texture_compiler::check_sm5_texture_compiler"
+c = [
+    "c-tests::check_sm5_texture_compiler::implicit_sample",
+    "c-tests::check_sm5_texture_compiler::ps_lod_constant",
+    "c-tests::check_sm5_texture_compiler::ps_lod_input",
+    "c-tests::check_sm5_texture_compiler::ps_lod_temp",
+    "c-tests::check_sm5_texture_compiler::ps_lod_zero",
+    "c-tests::check_sm5_texture_compiler::ps_lod_offset",
+    "c-tests::check_sm5_texture_compiler::ps_lod_array",
+    "c-tests::check_sm5_texture_compiler::ps_bias",
+    "c-tests::check_sm5_texture_compiler::ps_load",
+    "c-tests::check_sm5_texture_compiler::ps_cmp",
+    "c-tests::check_sm5_texture_compiler::ps_grad_offset",
+    "c-tests::check_sm5_texture_compiler::ps_grad_array",
+    "c-tests::check_sm5_texture_compiler::ps_grad",
+    "c-tests::check_sm5_texture_compiler::ps_grad_input",
+    "c-tests::check_sm5_texture_compiler::ps_grad_mixed",
+    "c-tests::check_sm5_texture_compiler::ps_grad_mixed_reverse",
+    "c-tests::check_sm5_texture_compiler::sample-control",
+    "c-tests::check_sm5_texture_compiler::sample-dimension",
+    "c-tests::check_sm5_texture_compiler::sample-sampler-index",
+    "c-tests::check_sm5_texture_compiler::lod-control",
+    "c-tests::check_sm5_texture_compiler::lod-dimension",
+    "c-tests::check_sm5_texture_compiler::lod-sampler-index",
+    "c-tests::check_sm5_texture_compiler::lod-relative-index",
+    "c-tests::check_sm5_texture_compiler::lod-operand-modifier",
+    "c-tests::check_sm5_texture_compiler::lod-swizzle",
+    "c-tests::check_sm5_texture_compiler::grad-control",
+    "c-tests::check_sm5_texture_compiler::grad-dimension",
+    "c-tests::check_sm5_texture_compiler::grad-relative",
+    "c-tests::check_sm5_texture_compiler::grad-modifier",
+    "c-tests::check_sm5_texture_compiler::grad-select-one",
+    "c-tests::check_sm5_texture_compiler::grad-resource-operand",
+    "c-tests::check_sm5_texture_compiler::grad-truncated-immediate",
+    "c-tests::check_sm5_texture_compiler::grad-scalar-immediate",
+    "c-tests::check_sm5_texture_compiler::grad-extra-words",
+]
+
+[[map]]
+python = "python-tests::check_texture_compiler_windows::check_texture_compiler_windows"
+c = [
+    "c-tests::check_texture_compiler_windows::textured_draw_ps",
+    "c-tests::check_texture_compiler_windows::textured_draw_vs",
+    "c-tests::check_texture_compiler_windows::vertex_id_rejection",
+]
+
 [[map]]
 python = "python-tests::test_wddm_resource_handles::test_wddm_resource_handles"
 c = [
