@@ -36,6 +36,7 @@ struct Version {
 enum Command<'a> {
     Result(super::result::Action<'a>),
     Queue(&'a [OsString]),
+    Handoff(super::handoff::Command<'a>),
     Serve,
     Which(&'a str),
     Retry(&'a str),
@@ -179,6 +180,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
             Some(Command::Gc(apply)) => execute_gc(&state, &caller, apply, json),
+            Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => match gate {
@@ -287,6 +289,11 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     }
     match args {
         [command] if command == "status" => return Ok(Command::Overview),
+        [command, sub, tail @ ..]
+            if command == "submit" || command == "review" || (command == "queue" && sub == "refs") =>
+        {
+            return super::handoff::parse(command, sub, tail).map(Command::Handoff);
+        }
         [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
         [command] if command == "serve" => return Ok(Command::Serve),
         _ => (),
@@ -496,7 +503,7 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
         }
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
         Command::Serve => super::serve::serve(state),
-        Command::Migration { .. } => unreachable!("migration has its own verdict exit code"),
+        Command::Migration { .. } | Command::Handoff(_) => unreachable!("migration has its own verdict exit code"),
         #[cfg(target_os = "linux")]
         Command::Build(_) => unreachable!("build jobs use their own result envelope"),
         Command::Which(version) => {
