@@ -678,6 +678,10 @@ pub(super) fn run_until(
                         base.as_deref().unwrap(),
                         declaration,
                         |trial, name| {
+                            #[cfg(test)]
+                            if let Some(hook) = tests::BEFORE_TRIAL_ADMISSION.take() {
+                                hook();
+                            }
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
                             let refusal = admit_suite(
@@ -1258,6 +1262,11 @@ mod tests {
 
     thread_local! {
         pub(super) static BEFORE_SUITES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        pub(super) static BEFORE_TRIAL_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
 

@@ -590,8 +590,7 @@ patch = "mutants/drop-check.patch"
         assert!(log.contains(&format!("mutant-interrupted: {reason}")));
     }
 
-    #[test]
-    fn gate_json_publishes_null_and_stops_after_an_infra_trial() {
+    fn trial_gate_fixture(timeout: u64) -> (Fixture, super::super::State, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
 
         let (fixture, work, _, _) = Fixture::new("mixed-gate", "new", "old");
@@ -628,15 +627,17 @@ patch = "mutants/later.patch"
         .unwrap();
         fs::write(
             installed.join("config/gate.toml"),
-            r#"
+            format!(
+                r#"
 schema = 1
 [[suite]]
 name = "c-tests"
 needs = ["host"]
 make = ["-C", "windrivers2", "fixture-c"]
-timeout_s = 5
+timeout_s = {timeout}
 results = "rounds-ctest"
-"#,
+"#
+            ),
         )
         .unwrap();
 
@@ -663,13 +664,23 @@ case $2 in
         printf '%s\n' 'SUITES 1' 'CASE selected FAIL fixture' 'SUITE test_fixture total=1 passed=0 failed=1' > "${2%/*}/stdout"
         exit 1
         ;;
+    */c-tests/request.json)
+        printf '%s\n' 'SUITES 1' 'CASE selected PASS' 'SUITE test_fixture total=1 passed=1 failed=0' > "${2%/*}/stdout"
+        ;;
     */base/request.json) exit 4 ;;
     *) exit 70 ;;
 esac
 "#).unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        super::super::tests::EXE_OVERRIDE.replace(Some(exe));
         let state = super::super::State::open(&work.workspace).unwrap();
+        (fixture, state, exe)
+    }
+
+    #[test]
+    fn gate_json_publishes_null_and_stops_after_an_infra_trial() {
+        let (_fixture, state, exe) = trial_gate_fixture(5);
+        let installed = exe.parent().unwrap().to_owned();
+        super::super::tests::EXE_OVERRIDE.replace(Some(exe));
         for (suite, cancel) in [("mutants", false), ("fails-on-base", false), ("mutants", true)] {
             if cancel {
                 fs::write(installed.join("cancel-during-patch-load"), b"").unwrap();
@@ -733,6 +744,135 @@ esac
             }
         }
         super::super::tests::EXE_OVERRIDE.take();
+    }
+
+    fn with_contended_trial(
+        shutdown: bool,
+        verify: impl FnOnce(&super::super::State, Result<rounds_core::result::Document, Error>, Option<std::time::Duration>),
+    ) {
+        use super::super::{run_until, tests};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (_fixture, state, exe) = trial_gate_fixture(1);
+        tests::EXE_OVERRIDE.replace(Some(exe));
+        let started = Rc::new(Cell::new(None));
+        let polls = Cell::new(0);
+        let shutdown_after = Cell::new(None);
+        let (start, go) = mpsc::channel();
+        let (ready, held) = mpsc::channel();
+        let (release, done) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                go.recv_timeout(Duration::from_secs(10)).unwrap();
+                let _lock = state.lock("scheduler", Duration::ZERO).unwrap();
+                ready.send(()).unwrap();
+                // Let the deadline expire even if trial shutdown polling is missing.
+                let _ = done.recv_timeout(Duration::from_millis(1500));
+            });
+            let trial_started = Rc::clone(&started);
+            tests::BEFORE_TRIAL_ADMISSION.replace(Some(Box::new(move || {
+                start.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+                trial_started.set(Some(Instant::now()));
+            })));
+            let result = run_until(
+                state,
+                &tests::sample_document().caller,
+                &[
+                    "main".into(),
+                    "--base".into(),
+                    "main~1".into(),
+                    "--card".into(),
+                    "455".into(),
+                ],
+                &|| {
+                    if let Some(started) = started.get().filter(|_| shutdown) {
+                        polls.set(polls.get() + 1);
+                        // The first three polls bracket sampling and precede the
+                        // first lock attempt. Raise shutdown on the first retry.
+                        if polls.get() == 4 {
+                            shutdown_after.set(Some(started.elapsed()));
+                        }
+                        return polls.get() >= 4;
+                    }
+                    false
+                },
+            );
+            let _ = release.send(());
+            result
+        });
+        tests::EXE_OVERRIDE.take();
+        assert!(
+            tests::BEFORE_TRIAL_ADMISSION.take().is_none(),
+            "Gate never reached a trial"
+        );
+        verify(&state, result, shutdown_after.get());
+    }
+
+    fn assert_no_gate_pointer_or_queue(state: &super::super::State) {
+        for path in ["state/gate", "state/queue"] {
+            assert!(
+                state.path(path).unwrap().read_dir().map_or_else(
+                    |error| error.kind() == io::ErrorKind::NotFound,
+                    |mut entries| entries.next().is_none()
+                ),
+                "{path} is not empty"
+            );
+        }
+    }
+
+    #[test]
+    fn trial_admission_polls_shutdown_while_scheduler_is_held() {
+        with_contended_trial(true, |state, result, shutdown_after| {
+            assert!(
+                shutdown_after.is_some_and(|elapsed| elapsed < std::time::Duration::from_secs(1)),
+                "trial did not poll shutdown before its deadline: {shutdown_after:?}"
+            );
+            match result {
+                Err(error) => assert_eq!(error.reason, "daemon shutdown"),
+                Ok(doc) => {
+                    let log = state
+                        .path(format!("runs/{}/evidence/gate/fails-on-base/log.txt", doc.job_id))
+                        .unwrap();
+                    assert!(fs::read_to_string(log).unwrap().contains("base: daemon shutdown"));
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "batch/10 archives an infra result after trial shutdown"]
+    fn trial_admission_shutdown_aborts_gate_without_publication() {
+        with_contended_trial(true, |state, result, _| {
+            let failure = match result {
+                Err(error) => error,
+                Ok(doc) => panic!("shutdown published {:?} with events {:?}", doc.status, doc.infra_events),
+            };
+            assert_eq!(failure.reason, "daemon shutdown");
+            assert_no_gate_pointer_or_queue(state);
+            for entry in state.path("runs").unwrap().read_dir().unwrap() {
+                assert!(!entry.unwrap().path().join("result.json").exists());
+            }
+        });
+    }
+
+    #[test]
+    fn trial_admission_deadline_records_infra_timeout() {
+        with_contended_trial(false, |state, result, _| {
+            let doc = result.unwrap();
+            assert_eq!(doc.status, rounds_core::result::Status::Infra);
+            assert_eq!(doc.block["gate"]["suites"][1]["status"], "infra");
+            assert_eq!(doc.infra_events.len(), 1);
+            let event = &doc.infra_events[0];
+            assert_eq!(event.kind, "timeout");
+            assert_eq!(event.step, "c-tests");
+            assert_eq!(event.detail, json!("step admission deadline exceeded"));
+            assert_no_gate_pointer_or_queue(state);
+        });
     }
 
     #[test]
