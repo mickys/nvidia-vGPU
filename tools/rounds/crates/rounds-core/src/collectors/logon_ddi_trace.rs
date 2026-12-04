@@ -105,14 +105,17 @@ pub struct Collection<'a> {
 
 fn parse_pid(pid: &str) -> Result<u32, Error> {
     let value = pid.strip_prefix('+').unwrap_or(pid);
-    let parsed = match value.get(..2).map(str::to_ascii_lowercase).as_deref() {
-        Some("0x") => u32::from_str_radix(&value[2..], 16),
-        Some("0o") => u32::from_str_radix(&value[2..], 8),
-        Some("0b") => u32::from_str_radix(&value[2..], 2),
+    let (digits, radix) = match value.get(..2).map(str::to_ascii_lowercase).as_deref() {
+        Some("0x") => (&value[2..], 16),
+        Some("0o") => (&value[2..], 8),
+        Some("0b") => (&value[2..], 2),
         _ if value.starts_with('0') && value.bytes().any(|b| b != b'0') => return Err(Error::ProcessId),
-        _ => value.parse(),
+        _ => (value, 10),
     };
-    parsed.map_err(|_| Error::ProcessId)
+    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+        return Err(Error::ProcessId);
+    }
+    u32::from_str_radix(digits, radix).map_err(|_| Error::ProcessId)
 }
 
 pub fn parse_collect(text: &str) -> Result<Collection<'_>, Error> {
@@ -189,6 +192,25 @@ mod tests {
             parse_collect(fixture!("collect.txt")).unwrap(),
             fixture!("collect.json"),
         );
+    }
+
+    fn collect_pid(pid: &str) -> Result<u32, Error> {
+        parse_collect(&format!("fault LogonUI.exe driver.dll c0000005 0 {pid} 12")).map(|report| report.faults[0].pid)
+    }
+
+    #[test]
+    fn rejects_signs_and_empty_hex_pid_digits() {
+        for pid in ["0x+4a0", "0x-4a0", "0x"] {
+            assert_eq!(collect_pid(pid), Err(Error::ProcessId), "{pid}");
+        }
+        assert_eq!(collect_pid("+0X4a0"), Ok(1184));
+    }
+
+    #[test]
+    fn rejects_second_sign_in_other_pid_radices() {
+        for pid in ["0o+4", "0b+1", "++1184"] {
+            assert_eq!(collect_pid(pid), Err(Error::ProcessId), "{pid}");
+        }
     }
 
     #[test]
