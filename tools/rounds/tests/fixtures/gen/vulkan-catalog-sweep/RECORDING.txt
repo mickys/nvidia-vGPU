@@ -21,3 +21,10 @@ stderr SHA-256 32a3db7f83b5a06351336c0e176563c89df7b4758b3c7f0446c5252fe6b2a291
 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-type/expected.exit
 378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  missing-type/supplement.xml
 ec74d04b37608a54c346077fca3b6e0790d56c8d6af6125c1bce0666a29bf901  missing-type/vk.xml
+core-fields: python3 -B gen_vulkan_catalog_sweep.py '@catalog.json' '@vk.xml' '@supplement.xml' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+b1f519d26511a9124b038b7a0f5026e708140e2bd79c0867499b12c858aa040b  core-fields/catalog.json
+8c0a4e503d0128e9a4040c6acf3d0fd1b54a3b97288941da35ab2045a4f01b66  core-fields/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  core-fields/expected.exit
+378fe15e06bb8d08797e554a9fda8342f2e45d1c8ccfe684e04bb919ccec6969  core-fields/supplement.xml
+642b777b7742ddf283eb35f8b475157ce4e6e073e2a0c3e8cee5e56e74ed9a7f  core-fields/vk.xml

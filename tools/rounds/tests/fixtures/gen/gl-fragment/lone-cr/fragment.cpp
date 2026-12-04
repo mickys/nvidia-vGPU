@@ -1,0 +1,1 @@
+bool initialize_draw(        const char source[] = "cbuffer Fragment " // note "float4 blend_rgba_ps"        if (shader) {

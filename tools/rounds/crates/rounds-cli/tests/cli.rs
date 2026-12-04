@@ -752,7 +752,7 @@ mod generator_multicall {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
+                let _ = fs::remove_dir_all(&self.0);
             }
         }
         let scratch = Scratch(scratch);

@@ -36,10 +36,16 @@ stderr SHA-256 bbc80ae417d236366e83acde49fad2560a951fb2f377f27ffe658826c3480dd4
 aa913ad5f958b110ffdf9f65495f77eb9746f1e4a05d2a1026f80fa26fdbf513  too-many-providers/expected.err
 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  too-many-providers/expected.exit
 85c8721a37f66a38be430d05b046ce5e3fa9ccf6fd0398a08b04ff8c71621102  too-many-providers/vk.xml
-supplemented: python3 -B gen_vulkan_unsupported.py @vk.xml @commands.txt @expected
+supplemented: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
 stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 88a6ca2305708b6e0d85361b19d677db6188ed4858beb0d3a668718bd322d07e  supplemented/vk.xml
 7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  supplemented/commands.txt
 6518cb689c0e1faf5104251153a9ba4e9b1b78692672722f82380b8d4530f657  supplemented/vulkan_registry_supplement.xml
 4fdad71dc465e9e5bfc1b4450b60a9df3883ef9235bfd6c4f84ce6de7ed86c0c  supplemented/expected
 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  supplemented/expected.exit
+dependency-order: python3 -B gen_vulkan_unsupported.py '@vk.xml' '@commands.txt' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  dependency-order/commands.txt
+51b22960f5a5f3c749476188a4d1e8cbbc9ccf19999800e26a75461f11b050eb  dependency-order/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  dependency-order/expected.exit
+51db04ade06694c6391ee8b567a99e8fe8054d5366113db1e4eb3542ae2632f7  dependency-order/vk.xml

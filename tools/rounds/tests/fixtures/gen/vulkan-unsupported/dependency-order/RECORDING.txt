@@ -1,7 +1,0 @@
-Legacy scripts from a51f420c2. Run in the fixture directory.
-python3 -B windrivers2/tools/gen_vulkan_unsupported.py vk.xml commands.txt expected
-7611f1dc61cb5872a1efc047ebfab6e4f4dd9286a4963c809611dfa158866b7c  commands.txt
-51b22960f5a5f3c749476188a4d1e8cbbc9ccf19999800e26a75461f11b050eb  expected
-9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  expected.exit
-51db04ade06694c6391ee8b567a99e8fe8054d5366113db1e4eb3542ae2632f7  vk.xml
-stderr SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -

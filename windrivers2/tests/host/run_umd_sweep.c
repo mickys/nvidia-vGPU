@@ -78,7 +78,7 @@ static void execute(path directory, const char *const *argv, int log_fd, const c
         done = waitpid(child, &status, 0);
     } while (done < 0 && errno == EINTR);
     CHECKF(done == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-           "%.120s failed (wait status %d); see %.260s", argv[0],
+           "%.40s failed (wait status %d); see %.220s", argv[0],
            done == child ? status : -1, log_name);
 }
 

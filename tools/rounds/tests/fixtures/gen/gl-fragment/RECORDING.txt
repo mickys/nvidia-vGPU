@@ -20,3 +20,9 @@ stderr SHA-256 4f6bd621a586623cb56a5e8548986b2ea1d1e16595e32988fc6bd79213056817
 2623d08cd14259240f4d87ced52effaf7283e4c9450fb5945b263db2734d2a72  missing-fragment/expected.err
 4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  missing-fragment/expected.exit
 8c5185dcc7f59efaa11461b4bb469a227c1cf86ee1645cdc2e2e8fa33283b998  missing-fragment/fragment.cpp
+lone-cr: python3 -B extract_gl_fragment.py '--source' '@fragment.cpp' '--output' '@expected' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+Recorded with PYTHONPYCACHEPREFIX set to the private run pycache.
+000605e534bbe83db79c59c2f530307e3f5130a950702214fccfa9f682acb063  lone-cr/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  lone-cr/expected.exit
+f84fdc0de506005d4385643c94ffa419cf58b0bfc63bee608f4aec2c9b01e6d7  lone-cr/fragment.cpp

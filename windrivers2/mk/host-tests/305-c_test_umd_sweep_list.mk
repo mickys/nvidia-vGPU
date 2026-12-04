@@ -6,7 +6,8 @@ $(BUILD)/c_test_umd_sweep_list: tests/host/test_umd_sweep_list.c \
 	$(CC) $(CFLAGS) $(CTEST_LSAN_FLAGS) -o "$@" $<
 
 test: $(BUILD)/c_test_umd_sweep_list
-test-c: $(BUILD)/c_test_umd_sweep_list
+# Compile the replay runner here to catch host compiler regressions.
+test-c: $(BUILD)/c_test_umd_sweep_list $(BUILD)/c_run_umd_sweep
 HOST_TEST_CASES += c_test_umd_sweep_list
 C_HOST_TEST_CASES += c_test_umd_sweep_list
 host-test-c_test_umd_sweep_list = "$(BUILD)/c_test_umd_sweep_list"

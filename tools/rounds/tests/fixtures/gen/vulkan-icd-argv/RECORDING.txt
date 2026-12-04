@@ -10,3 +10,9 @@ stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 236c3d9eef0a5a087313cb0639d348d9e8ee2b386ae0336986bdcd9940ef7092  utf8/expected
 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  utf8/expected.exit
 62ea29266c551eac4ff1020282be3a3d84c869b05690201c2290cc1f793a59ce  utf8/tokens.json
+decimal-length: python3 -B record_vulkan_argv.py '--output' '@expected' '--' '-std=c++17' (@ paths resolve relative to the case)
+stderr SHA-256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+Recorded with PYTHONPYCACHEPREFIX set to the private run pycache.
+7e126d794258aed4138485af10f06f6836da8edbd99bec46dbcf738c70601053  decimal-length/expected
+9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  decimal-length/expected.exit
+a0e5467d8a5abedd8917c4c605b314956d3f14cbe8adb688d96a5d86e3daddeb  decimal-length/tokens.json
