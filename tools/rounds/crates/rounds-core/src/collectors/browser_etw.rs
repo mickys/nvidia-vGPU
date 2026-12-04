@@ -73,20 +73,20 @@ fn required<'a>(row: &'a Json, key: &str) -> Result<&'a Json, InvalidTrace> {
     row.get(key).ok_or_else(|| invalid(format!("'{key}'")))
 }
 
-fn json_input(value: &str) -> Result<Json, InvalidTrace> {
+pub(super) fn json_input(value: &str) -> Result<Json, InvalidTrace> {
     serde_json::from_str(value.strip_prefix('\u{feff}').unwrap_or(value)).map_err(|error| invalid(error.to_string()))
 }
 
-fn lines(bytes: &[u8]) -> Result<Vec<&str>, InvalidTrace> {
+pub(super) fn lines(bytes: &[u8]) -> Result<Vec<&str>, InvalidTrace> {
     let text = std::str::from_utf8(bytes).map_err(|error| invalid(error.to_string()))?;
     Ok(super::split_lines(text.strip_prefix('\u{feff}').unwrap_or(text)).collect())
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn verify(metadata: &Json, key: &str, name: &str, data: &[u8], raw: bool) -> Result<(), InvalidTrace> {
+pub(super) fn verify(metadata: &Json, key: &str, name: &str, data: &[u8], raw: bool) -> Result<(), InvalidTrace> {
     let expected = required(metadata, key)?.text().unwrap_or("");
     if raw && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err(invalid(format!("invalid {key}")));
@@ -107,7 +107,7 @@ fn text_tick(value: &str) -> Result<i64, InvalidTrace> {
     })
 }
 
-fn filetime(value: &str) -> Result<u64, InvalidTrace> {
+pub(super) fn filetime(value: &str) -> Result<u64, InvalidTrace> {
     use std::sync::LazyLock;
     static UTC: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z\z").unwrap()

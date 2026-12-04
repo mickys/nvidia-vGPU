@@ -258,8 +258,23 @@ fn snapshot(text: &str, input: &Input<'_>, session: &str) -> Result<Snapshot> {
 }
 
 /// Attribute positive intervals to a same-boot adapter after validating process identity.
-/// The optional strict ETW/module join needs its own evidence binding.
+/// Use `collect_strict` when qualifying the hardware module evidence.
 pub fn collect(input: &Input<'_>) -> std::result::Result<Vec<Activity>, String> {
+    collect_inner(input, None)
+}
+
+/// Require one hardware adapter and bind its activity to the retained launch and module evidence.
+pub fn collect_strict(
+    input: &Input<'_>,
+    evidence: &super::firefox_launch_boundary::ModuleEvidence<'_>,
+) -> std::result::Result<Vec<Activity>, String> {
+    collect_inner(input, Some(evidence))
+}
+
+fn collect_inner(
+    input: &Input<'_>,
+    evidence: Option<&super::firefox_launch_boundary::ModuleEvidence<'_>>,
+) -> std::result::Result<Vec<Activity>, String> {
     require(
         input.root != input.worker,
         "Firefox worker must be distinct from the root process",
@@ -282,6 +297,8 @@ pub fn collect(input: &Input<'_>) -> std::result::Result<Vec<Activity>, String> 
     struct Owner<'a> {
         owner_pid: u32,
         owner_created_utc: &'a str,
+        module_receipt_status: Option<serde_json::Value>,
+        module_receipt_sha256: Option<serde_json::Value>,
     }
     let owner: Owner<'_> =
         serde_json::from_str(input.capture_run.trim_start_matches('\u{feff}')).map_err(|error| error.to_string())?;
@@ -332,6 +349,30 @@ pub fn collect(input: &Input<'_>) -> std::result::Result<Vec<Activity>, String> 
                 *counts.entry(luid).or_insert(0) += 1;
             }
         }
+    }
+    if let Some(evidence) = evidence {
+        let luid = evidence.expected_luid.to_ascii_lowercase();
+        require(
+            counts.len() == 1 && counts.contains_key(&luid),
+            "wrong adapter or fallback engine activity",
+        )?;
+        let (pci, software, _) = before.adapters[luid.as_str()];
+        require(
+            pci.to_ascii_lowercase().starts_with("10de:") && !software,
+            "wrong or software adapter",
+        )?;
+        require(
+            owner.module_receipt_status.as_ref().and_then(serde_json::Value::as_str) == Some("captured"),
+            "module collection incomplete",
+        )?;
+        super::firefox_launch_boundary::bind_modules(
+            evidence,
+            input,
+            before.identity.session,
+            &prior.identity,
+            owner.module_receipt_sha256.as_ref().and_then(serde_json::Value::as_str),
+        )
+        .map_err(|error| error.0)?;
     }
     Ok(counts
         .into_iter()
