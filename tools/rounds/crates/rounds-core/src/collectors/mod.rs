@@ -1,7 +1,10 @@
 pub mod bc_decode;
 pub mod browser_etw;
 pub mod browser_module_identity;
+pub mod dwm_memory_pools;
 pub mod present_operands;
+pub mod present_ratio;
+pub mod raw_etl;
 mod replay_json;
 pub mod wddm_debug_snapshot;
 
