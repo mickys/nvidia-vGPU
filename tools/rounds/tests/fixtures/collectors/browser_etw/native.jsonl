@@ -1,0 +1,2 @@
+{"type": "kernel_process_record", "provider": "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716", "event_id": 1, "version": 4, "opcode": 0, "time_filetime": 134395812010000000, "header_pid": 999, "header_tid": 7, "payload_length": 42, "payload_fnv1a64": "0123456789abcdef", "tdh_status": 0, "schema_size": 1024, "schema_version": 4, "schema_status": "ok", "pid_status": 0, "decoded_pid": 10, "birth_status": 0, "decoded_birth": 134395812010000000}
+{"type": "etl_summary", "events_lost": 0, "buffers_lost": 0, "buffers_written": 1, "provider_records": 1}

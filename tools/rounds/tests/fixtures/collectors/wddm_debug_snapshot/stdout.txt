@@ -1,0 +1,75 @@
+Snapshot at file offset 0x0, version 1
+reason=0x3
+submit_status=0x0
+submit_dwords=0x0
+submit_active=0x1
+pending_fence=0x2a
+completed_fence=0x0
+reported_fence=0x29
+expected_gpget=0x0
+last_gpget=0x0
+last_semaphore=0x0
+completion_timeouts=0x0
+Snapshot at file offset 0x48, version 1
+reason=0x3
+submit_status=0x0
+submit_dwords=0x0
+submit_active=0x1
+pending_fence=0x2a
+completed_fence=0x0
+reported_fence=0x29
+expected_gpget=0x0
+last_gpget=0x0
+last_semaphore=0x0
+completion_timeouts=0x0
+Snapshot at file offset 0x90, version 2
+reason=0x3
+submit_status=0x0
+submit_dwords=0x0
+submit_active=0x1
+pending_fence=0x2a
+completed_fence=0x0
+reported_fence=0x29
+expected_gpget=0x0
+last_gpget=0x0
+last_semaphore=0x0
+completion_timeouts=0x0
+queue_depth=0x2
+preempt_pending=0x0
+preempt_fence=0x0
+preempt_inflight=0x0
+Snapshot at file offset 0xe8, version 2
+reason=0x3
+submit_status=0x0
+submit_dwords=0x0
+submit_active=0x1
+pending_fence=0x2a
+completed_fence=0x0
+reported_fence=0x29
+expected_gpget=0x0
+last_gpget=0x0
+last_semaphore=0x0
+completion_timeouts=0x0
+queue_depth=0x2
+preempt_pending=0x0
+preempt_fence=0x0
+preempt_inflight=0x0
+Snapshot at file offset 0x140, version 3
+reason=0x3
+submit_status=0x0
+submit_dwords=0x0
+submit_active=0x1
+pending_fence=0x2a
+completed_fence=0x0
+reported_fence=0x29
+expected_gpget=0x0
+last_gpget=0x0
+last_semaphore=0x0
+completion_timeouts=0x0
+queue_depth=0x2
+preempt_pending=0x0
+preempt_fence=0x0
+preempt_inflight=0x0
+accepted_packet=0x200c400000000 (present fence=0x0 dma_bytes=196)
+published_packet=0x101b80000002a (render fence=0x2a dma_bytes=440)
+completed_packet=0x0 (unobserved)

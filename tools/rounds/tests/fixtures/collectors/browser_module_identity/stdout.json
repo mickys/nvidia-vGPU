@@ -1,0 +1,235 @@
+{
+  "processes": [
+    {
+      "process": {
+        "key": "p1",
+        "pid": 1234,
+        "image": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+        "first": "2026-11-19T17:41:02Z",
+        "last": "2026-11-19T17:41:22Z",
+        "role": "gpu",
+        "basis": "lifetime",
+        "create_time": "birth-a",
+        "start_line": 1,
+        "stop_line": 4
+      },
+      "modules": {
+        "osvgpu-wddm-umd.dll": {
+          "load": "expected-path",
+          "association": "lifetime",
+          "events": [
+            {
+              "pid": 1234,
+              "utc": "2026-11-19T17:41:12Z",
+              "image": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+              "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+              "source": "test:1",
+              "kind": "image-load"
+            }
+          ],
+          "mapped_identity": [
+            "unverified"
+          ],
+          "observed_path_inventory": [
+            {
+              "path": "\\device\\harddiskvolume3\\store\\osvgpu-wddm-umd.dll",
+              "status": "matches",
+              "observations": [
+                {
+                  "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+                  "utc": "2026-11-19T17:41:12Z",
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "signature": {
+                    "status": "Valid",
+                    "signer": "fixture"
+                  }
+                }
+              ]
+            }
+          ],
+          "disk": "matches",
+          "disk_observations": [
+            {
+              "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+              "utc": "2026-11-19T17:41:12Z",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "signature": {
+                "status": "Valid",
+                "signer": "fixture"
+              }
+            }
+          ]
+        },
+        "osvgpu-shader-compiler.dll": {
+          "load": "unobserved",
+          "association": "unobserved",
+          "events": [],
+          "mapped_identity": [],
+          "observed_path_inventory": [],
+          "disk": "unobserved",
+          "disk_observations": []
+        },
+        "libvkd3d-shader-1.dll": {
+          "load": "unobserved",
+          "association": "unobserved",
+          "events": [],
+          "mapped_identity": [],
+          "observed_path_inventory": [],
+          "disk": "unobserved",
+          "disk_observations": []
+        },
+        "libgcc_s_seh-1.dll": {
+          "load": "unobserved",
+          "association": "unobserved",
+          "events": [],
+          "mapped_identity": [],
+          "observed_path_inventory": [],
+          "disk": "unobserved",
+          "disk_observations": []
+        },
+        "libwinpthread-1.dll": {
+          "load": "unobserved",
+          "association": "unobserved",
+          "events": [],
+          "mapped_identity": [],
+          "observed_path_inventory": [],
+          "disk": "unobserved",
+          "disk_observations": []
+        }
+      },
+      "ci_denials": [
+        {
+          "record": 1,
+          "pid": 1234,
+          "utc": "2026-11-19T17:41:12Z",
+          "module": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+          "image": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+          "path_matches_expected": true,
+          "activity_id": "{12345678-1234-1234-1234-123456789abc}",
+          "requested_policy": "8",
+          "validated_policy": "1",
+          "status": "3221226536",
+          "association": "lifetime",
+          "signature_join": "joined",
+          "unjoined_signature_record_ids": [],
+          "signature_record_ids": [
+            2
+          ],
+          "signature_event_fields": [
+            {
+              "Boot": "2026-11-19T17:40:00Z"
+            }
+          ]
+        }
+      ],
+      "ci_other_path_denials": [],
+      "ci_assessment": "expected-file-rejection-in-traced-lifetime"
+    }
+  ],
+  "unattributed": [],
+  "expected_disk_inventory": {
+    "osvgpu-wddm-umd.dll": {
+      "path": "\\device\\harddiskvolume3\\store\\osvgpu-wddm-umd.dll",
+      "status": "matches",
+      "observations": [
+        {
+          "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+          "utc": "2026-11-19T17:41:12Z",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signature": {
+            "status": "Valid",
+            "signer": "fixture"
+          }
+        }
+      ],
+      "expected_media_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "osvgpu-shader-compiler.dll": {
+      "path": "\\device\\harddiskvolume3\\store\\osvgpu-shader-compiler.dll",
+      "status": "unobserved",
+      "observations": [],
+      "expected_media_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libvkd3d-shader-1.dll": {
+      "path": "\\device\\harddiskvolume3\\store\\libvkd3d-shader-1.dll",
+      "status": "unobserved",
+      "observations": [],
+      "expected_media_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libgcc_s_seh-1.dll": {
+      "path": "\\device\\harddiskvolume3\\store\\libgcc_s_seh-1.dll",
+      "status": "unobserved",
+      "observations": [],
+      "expected_media_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libwinpthread-1.dll": {
+      "path": "\\device\\harddiskvolume3\\store\\libwinpthread-1.dll",
+      "status": "unobserved",
+      "observations": [],
+      "expected_media_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "disk_observations": [
+    {
+      "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+      "utc": "2026-11-19T17:41:12Z",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "signature": {
+        "status": "Valid",
+        "signer": "fixture"
+      }
+    }
+  ],
+  "capture": null,
+  "boot": "2026-11-19T17:40:00Z",
+  "ci_export": null,
+  "ci_export_same_boot": false,
+  "ci_records": [
+    {
+      "id": 3033,
+      "record": 1,
+      "computer": "test-host",
+      "utc": "2026-11-19T17:41:12Z",
+      "source_line": 1,
+      "activity": "{12345678-1234-1234-1234-123456789abc}",
+      "fields": {
+        "FileNameBuffer": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+        "ProcessNameBuffer": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+        "RequestedPolicy": "8",
+        "ValidatedPolicy": "1",
+        "Status": "3221226536",
+        "Boot": "2026-11-19T17:40:00Z"
+      },
+      "boot": "2026-11-19T17:40:00Z",
+      "pid": 1234
+    },
+    {
+      "id": 3089,
+      "record": 2,
+      "computer": "test-host",
+      "utc": "2026-11-19T17:41:12Z",
+      "source_line": 2,
+      "activity": "{12345678-1234-1234-1234-123456789abc}",
+      "fields": {
+        "Boot": "2026-11-19T17:40:00Z"
+      },
+      "boot": "2026-11-19T17:40:00Z"
+    },
+    {
+      "id": 3089,
+      "record": 3,
+      "computer": "other-host",
+      "utc": "2026-11-19T17:41:12Z",
+      "source_line": 3,
+      "activity": "{12345678-1234-1234-1234-123456789abc}",
+      "fields": {
+        "Boot": "2026-11-19T17:40:00Z"
+      },
+      "boot": "2026-11-19T17:40:00Z"
+    }
+  ],
+  "process_exits": [],
+  "unloads": [],
+  "unattributed_kernel_records": [],
+  "ci_input": "supplied"
+}

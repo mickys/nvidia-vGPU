@@ -1,0 +1,17 @@
+python3 -B via runpy.run_path("windrivers2/tools/bc_decode_check.py")
+clean.bin = made_up(); outside.bin = made_up([(77,1,0,37,None),(72,0,1,22,None)])
+python3 -B windrivers2/tools/bc_decode_check.py <case>.bin > <case>.txt (exit 0 for clean, 1 for outside)
+
+Run the unchanged bc_decode_check.py self_test with observation wrappers around run and parse. For clean, moved, srgb and inexact, save the input bytes as-is and replay the old CLI for stdout (with its final LF) and exit status. Rejected rows preserve the original must_reject label and input as a byte splice against clean.bin, along with the SystemExit diagnostic without LF and its CLI exit class 1. JSONL framing adds one LF per row. Binary inputs receive no newline normalization.
+
+cd375c95af1f8b13b0bd297e491095a52545083935dbf546f9a03aeb2f3afbc7  cases.jsonl
+a2e64c334e5c61934f2923419fc5cc28ce21a6ca559f0b0abcc1630995a08da5  clean.bin
+c213486b5fbbcb44c3e5fd0b28acee043fe8dac4db09bb5a43d0a2402f7f1479  clean.txt
+915ad9316314ae0bcfb580fb1bfc9877f587a8bb461dab78017ab3fef90d0aa7  inexact.bin
+c7142ec7e09d933d8273bebf07687ac95bc1920621fe74820f72fe4bb9870451  inexact.txt
+ad00b91d3bc16e5de3141d2139ef56321121462a788f417d4a6b5d82353a4311  moved.bin
+49af750ed89b792b3faf4f25878c664849816bf515e25b0b3e8302bc0adaf9fd  moved.txt
+4fda7fee8e76cbb075e4c743a0313b0a61ec395e778890f482f76e2f9202a309  outside.bin
+34e010e21b306559b974f1f84d3ef3f9612581b3ceb5f96daf4b03a38bfa49b3  outside.txt
+5c35b410be79177fbb04ac16cf5de9554f7e029328e03a7149279d1c89e71cd0  srgb.bin
+2392d4259aa4c3c68fd922982167c7a9237a23673251e74dec67ceba8b1013f4  srgb.txt

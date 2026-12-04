@@ -1,0 +1,229 @@
+{
+  "status": "candidates only; allocation lifetime and request identity require evidence",
+  "requests": [
+    {
+      "phase": 1,
+      "pid": 101,
+      "tid": 202,
+      "qpc": [
+        1,
+        200
+      ],
+      "records": [],
+      "first_umd_candidate": null,
+      "synchronous_kmd_candidate": null
+    }
+  ],
+  "source_identity_pairs": [],
+  "allocation_lifetimes": {
+    "calls": [
+      {
+        "adapter_id": 7,
+        "call_id": 1,
+        "operation": 3,
+        "accepted": true,
+        "lines": [
+          2,
+          3
+        ]
+      },
+      {
+        "adapter_id": 8,
+        "call_id": 2,
+        "operation": 3,
+        "accepted": true,
+        "lines": [
+          4,
+          5
+        ]
+      },
+      {
+        "adapter_id": 7,
+        "call_id": 3,
+        "operation": 5,
+        "accepted": true,
+        "lines": [
+          6,
+          7
+        ]
+      }
+    ],
+    "live_open_identities": [
+      {
+        "adapter_id": 8,
+        "allocation_id": 31,
+        "device_id": 41,
+        "open_line": 4
+      }
+    ],
+    "present_join": "inconclusive: allocation v2 has no Present GPU VA or UMD allocation-handle identity"
+  },
+  "legacy_allocations": [
+    {
+      "line": 1,
+      "kind": "ALLOCATION_V1",
+      "event_qpc": 100,
+      "scope": "unscoped",
+      "outcome": "inconclusive: allocation v1 has no adapter identity",
+      "call_id": 1,
+      "device_id": 41,
+      "allocation_id": 31,
+      "version": 1,
+      "operation": 2,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 1,
+      "private_bytes": 0,
+      "reserved": 0
+    }
+  ],
+  "outside_request_windows": [
+    {
+      "line": 1,
+      "kind": "ALLOCATION_V1",
+      "event_qpc": 100,
+      "scope": "unscoped",
+      "outcome": "inconclusive: allocation v1 has no adapter identity",
+      "call_id": 1,
+      "device_id": 41,
+      "allocation_id": 31,
+      "version": 1,
+      "operation": 2,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 1,
+      "private_bytes": 0,
+      "reserved": 0
+    },
+    {
+      "line": 2,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 1,
+      "device_id": 41,
+      "allocation_id": 31,
+      "version": 2,
+      "operation": 2,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 1,
+      "private_bytes": 0,
+      "adapter_id": 7
+    },
+    {
+      "line": 3,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 1,
+      "device_id": 41,
+      "allocation_id": 0,
+      "version": 2,
+      "operation": 3,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 0,
+      "private_bytes": 0,
+      "adapter_id": 7
+    },
+    {
+      "line": 4,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 2,
+      "device_id": 41,
+      "allocation_id": 31,
+      "version": 2,
+      "operation": 2,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 1,
+      "private_bytes": 0,
+      "adapter_id": 8
+    },
+    {
+      "line": 5,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 2,
+      "device_id": 41,
+      "allocation_id": 0,
+      "version": 2,
+      "operation": 3,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 0,
+      "private_bytes": 0,
+      "adapter_id": 8
+    },
+    {
+      "line": 6,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 3,
+      "device_id": 41,
+      "allocation_id": 31,
+      "version": 2,
+      "operation": 4,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 1,
+      "private_bytes": 0,
+      "adapter_id": 7
+    },
+    {
+      "line": 7,
+      "kind": "ALLOCATION",
+      "event_qpc": 100,
+      "call_id": 3,
+      "device_id": 41,
+      "allocation_id": 0,
+      "version": 2,
+      "operation": 5,
+      "pid": 101,
+      "tid": 202,
+      "status": 0,
+      "count": 1,
+      "index": 0,
+      "input_flags": 0,
+      "allocation_flags": 0,
+      "backing_class": 0,
+      "private_bytes": 0,
+      "adapter_id": 7
+    }
+  ]
+}

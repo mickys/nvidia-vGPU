@@ -1,0 +1,126 @@
+{
+  "status": "candidates only; allocation lifetime and request identity require evidence",
+  "requests": [
+    {
+      "phase": 1,
+      "pid": 101,
+      "tid": 202,
+      "qpc": [
+        1,
+        200
+      ],
+      "records": [
+        {
+          "kind": "UMD",
+          "pid": 101,
+          "tid": 202,
+          "event_qpc": 90,
+          "line": 1,
+          "callback": "Present",
+          "qpc": [
+            10,
+            80
+          ],
+          "hr": 0,
+          "flags": 0,
+          "subresource": [
+            0,
+            0
+          ],
+          "runtime_called": true,
+          "dst_rect_present": false,
+          "dst_requested": true,
+          "dst_rect": null,
+          "src": {
+            "width": 8,
+            "height": 8,
+            "pitch": 32,
+            "format": 28,
+            "layout": 0,
+            "pitch_origin": 1,
+            "alloc": 5,
+            "bytes": 256,
+            "gpu_va": 273
+          },
+          "dst": {
+            "width": 8,
+            "height": 8,
+            "pitch": 32,
+            "format": 28,
+            "layout": 0,
+            "pitch_origin": 1,
+            "alloc": 6,
+            "bytes": 256,
+            "gpu_va": 546
+          }
+        },
+        {
+          "kind": "KMD",
+          "pid": 101,
+          "tid": 202,
+          "event_qpc": 35,
+          "line": 2,
+          "sequence": 1,
+          "flags": 1,
+          "status": 0,
+          "src_count": 1,
+          "dst_count": 1,
+          "subrect_count": 1,
+          "first": 0,
+          "emitted": 1,
+          "qpc": [
+            20,
+            30
+          ],
+          "src_rect": [
+            0,
+            0,
+            8,
+            8
+          ],
+          "dst_rect": [
+            0,
+            0,
+            8,
+            8
+          ],
+          "first_emitted_rect": [
+            0,
+            0,
+            8,
+            8
+          ],
+          "src": {
+            "gpu_va": 273,
+            "width": 8,
+            "height": 8,
+            "pitch": 32,
+            "bytes": 256,
+            "format": 28,
+            "layout": 0
+          },
+          "dst": {
+            "gpu_va": 546,
+            "width": 8,
+            "height": 8,
+            "pitch": 32,
+            "bytes": 256,
+            "format": 28,
+            "layout": 0
+          },
+          "operation": "2D blit"
+        }
+      ],
+      "first_umd_candidate": 1,
+      "synchronous_kmd_candidate": 2
+    }
+  ],
+  "source_identity_pairs": [],
+  "allocation_lifetimes": {
+    "calls": [],
+    "live_open_identities": [],
+    "present_join": "inconclusive: allocation v2 has no Present GPU VA or UMD allocation-handle identity"
+  },
+  "legacy_allocations": [],
+  "outside_request_windows": []
+}

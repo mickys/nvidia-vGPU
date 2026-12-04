@@ -1,0 +1,17 @@
+{
+  "computer": "test-host",
+  "boot": "2026-11-19T16:59:00Z",
+  "start": "2026-11-19T17:00:00Z",
+  "end": "2026-11-19T17:00:45Z",
+  "events_lost": 0,
+  "buffers_lost": 0,
+  "buffers_written": 3,
+  "size_limited": false,
+  "ci_records": 0,
+  "kernel_records": 9,
+  "provider_records": 9,
+  "etl_sha256": "54aa4484788c306ca57d5cd1ba9341f644d1de129017b2acb830f0a390d52f66",
+  "ci_evtx_sha256": "bd474d7e1abf423cb979ca61c37668ce864470ff97a78f1ddb54c6897b1a303c",
+  "kernel_sha256": "911d88ae6453f4dccbb16c5eaef9f8916763ab01543299e53f4e5f40294f5215",
+  "ci_sha256": "f1945cd6c19e56b3c1c78943ef5ec18116907a4ca1efc40a57d48ab1db7adfc5"
+}

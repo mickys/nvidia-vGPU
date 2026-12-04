@@ -1,0 +1,42 @@
+{"case":"self_test","input":"clean","rc":0}
+{"case":"self_test","input":"moved","rc":1}
+{"case":"self_test","input":"srgb","rc":1}
+{"case":"self_test","input":"inexact","rc":1}
+{"case":"self_test","label":"a short file","rc":1,"error":"the readings file ends early","offset":1439,"remove":1,"insert":[]}
+{"case":"self_test","label":"1-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0]}
+{"case":"self_test","label":"1-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0]}
+{"case":"self_test","label":"2-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0]}
+{"case":"self_test","label":"2-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0]}
+{"case":"self_test","label":"3-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0]}
+{"case":"self_test","label":"3-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0]}
+{"case":"self_test","label":"4-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0]}
+{"case":"self_test","label":"4-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0]}
+{"case":"self_test","label":"5-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0]}
+{"case":"self_test","label":"5-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0]}
+{"case":"self_test","label":"6-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0]}
+{"case":"self_test","label":"6-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0]}
+{"case":"self_test","label":"7-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0]}
+{"case":"self_test","label":"7-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0]}
+{"case":"self_test","label":"8-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"8-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"9-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"9-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"10-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"10-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"11-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"11-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"12-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"12-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"13-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"13-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"14-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"14-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"15-byte incomplete first header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":8,"remove":1432,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"15-byte incomplete trailing header","rc":1,"error":"the readings file has trailing bytes or an incomplete header","offset":1440,"remove":0,"insert":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"zero width","rc":1,"error":"invalid chain dimensions in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,0,0,0,0,8,0,0,0,2,0,0,0]}
+{"case":"self_test","label":"zero height","rc":1,"error":"invalid chain dimensions in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,8,0,0,0,0,0,0,0,2,0,0,0]}
+{"case":"self_test","label":"oversized width","rc":1,"error":"invalid chain dimensions in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,1,64,0,0,8,0,0,0,2,0,0,0]}
+{"case":"self_test","label":"oversized height","rc":1,"error":"invalid chain dimensions in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,8,0,0,0,1,64,0,0,2,0,0,0]}
+{"case":"self_test","label":"zero levels","rc":1,"error":"invalid chain level count in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,8,0,0,0,8,0,0,0,0,0,0,0]}
+{"case":"self_test","label":"too many levels","rc":1,"error":"unknown chain in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,8,0,0,0,8,0,0,0,4,0,0,0]}
+{"case":"self_test","label":"levels past 1x1","rc":1,"error":"invalid chain level count in the readings file","offset":8,"remove":16,"insert":[77,0,0,0,8,0,0,0,8,0,0,0,5,0,0,0]}

@@ -1,0 +1,5 @@
+# These captures are verified against byte hashes before replay.
+kernel.xml.txt -text -diff
+ci.xml.txt -text
+kernel.etl -text
+ci.evtx -text

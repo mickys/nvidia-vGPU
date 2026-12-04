@@ -1,0 +1,8 @@
+dump.bin: python3 -B windrivers2/tests/test_wddm_debug_snapshot.py (record subprocess.check_output of the suite’s compiled callback harness)
+stdout.txt: python3 -B windrivers2/tools/read_wddm_debug_snapshot.py dump.bin
+
+dump.bin is the exact harness stdout without newline normalization; stdout.txt preserves the original decoder stdout and its final LF. truncated.txt preserves stderr and its final LF from running the original CLI on the first 71 bytes of dump.bin (exit 1).
+
+b934b104c4e1fb4b4e3ccaf08764e1bb76544926ca72d1a0c26e05d6c5f87a56  dump.bin
+3624ee326ff22d7532eda29e78471baacc8d0be6dbfe605b76e6325eb143a4a7  stdout.txt
+2ef043d4dfef6a0fe7dea32e6a46604fd71981981b330ea1a52e4fa120e89043  truncated.txt

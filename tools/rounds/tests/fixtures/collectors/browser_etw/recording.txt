@@ -1,0 +1,21 @@
+python3 -B via runpy.run_path("windrivers2/tests/test_browser_etw_ingest.py"), reversed rows from test_short_lived_reused_pid_in_unordered_export with BOM/CRLF and hash-bound capture from test_raw_substitution_and_counter_mismatch_fail_closed
+python3 -B windrivers2/tools/ingest-browser-etw.py <fixture> <fixture>/expected.json --root-pid 10 --image '\Device\HarddiskVolume3\Browser\brave.exe' --session 1 > stdout.json
+native.xml-lines and native*.jsonl: test_opt_in_tdh_payload_identity inputs (decoded_pid=11 is the rejected case).
+python3 -B via runpy.run_path("windrivers2/tests/test_browser_etw_ingest.py"), trace.verify_payload_identity(xml_lines, native_lines); native*.txt record returned count or ValueError text.
+
+kernel.xml.txt retains BOM and CRLF, including the final CRLF. ci.xml.txt is BOM only. Standalone JSON input files have a final LF; stdout.json preserves the old CLI's trailing LF. native*.txt contain the returned count or ValueError text plus LF; native XML and JSONL preserve their final LF.
+cases.jsonl: run original Ingest cases, recording unchanged trace.ingest and verify_payload_identity arguments, returned results, and ValueError text without LF (typed rejection, old CLI class 2). Raw substitution and counter mismatch record the exact original input files as hex and CLI stdout/stderr with their final LF; per-case capture and expected JSON files have no final LF. Native CLI rows use the same test XML and TDH fixture and retain native JSONL, manifest text, hash, and CLI stdout/stderr as captured. JSONL framing adds one LF per row.
+
+b1cee11de5b1758358bbf8e9bd0a485556e2bf4b7a9f08ab5892f0580cb72846  capture.json
+d6b435f739d3b4d2b731af395107dd600f7ae61b80a1fe8b7d73e136b1ff7907  cases.jsonl
+bd474d7e1abf423cb979ca61c37668ce864470ff97a78f1ddb54c6897b1a303c  ci.evtx
+f1945cd6c19e56b3c1c78943ef5ec18116907a4ca1efc40a57d48ab1db7adfc5  ci.xml.txt
+6f61baaf5c23b3818e7d6e287874edc5b2f6fce90db6724dc56d02bce55cd895  expected.json
+54aa4484788c306ca57d5cd1ba9341f644d1de129017b2acb830f0a390d52f66  kernel.etl
+911d88ae6453f4dccbb16c5eaef9f8916763ab01543299e53f4e5f40294f5215  kernel.xml.txt
+3cf2ddfb2c69a155ffc556834c63e9df2db7b2cb7a6803f05f24a97d5be133db  native-wrong-pid.jsonl
+636d08b85a654c7f27c46475d96f211f9fd6ef4e1f7e931ced330da7398d93a5  native-wrong-pid.txt
+15e3a38ac377d9ded82b9ba8433d6de074f4283b7d86d84500f8fc79372ef352  native.jsonl
+4355a46b19d348dc2f57c046f8ef63d4538ebb936000f3c9ee954a27460dd865  native.txt
+19424bb28b44ad7dba2612f119406d357f6415ab69ed09df6b992a86ea6703f9  native.xml-lines
+f321fd99ac1b1bfadc7ecfee01b93274f27e53847f291fe93d127574a2ba8615  stdout.json

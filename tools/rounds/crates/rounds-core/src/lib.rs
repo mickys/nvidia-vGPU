@@ -74,3 +74,5 @@ pub mod record;
 
 #[cfg(unix)]
 pub mod host;
+
+pub mod collectors;

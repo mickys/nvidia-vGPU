@@ -1,0 +1,10 @@
+python3 -B via runpy.run_path("windrivers2/tests/test_browser_module_identity.py"), BrowserIdentity.setUp() and the CI lines from test_ci_deny_and_signature_activity
+python3 -B windrivers2/tools/check_browser_module_identity.py bundle.json --ci ci.xml-lines > stdout.json
+
+bundle.json uses json.dump(capture, indent=2) plus one trailing LF; ci.xml-lines is LF-joined with a final LF. CLI stdout retains its final LF.
+cases.jsonl: the unchanged test_browser_module_identity.py cases call the original correlate and parse_ci. Record each bundle and corresponding raw CI rows, the returned report, or the ValueError text without a trailing LF (typed rejection, old CLI class 2). JSONL framing adds one LF per row. Compare typed reports as JSON values.
+
+5403873400dcb4b8cf59aed5746261bd32ae86d96cb63cf0bf1454ffcf80b6d4  bundle.json
+9e31bf3f04de2cfd997d132da25f20ad13bc3470c59f9de831f6c02c47b4c1e7  cases.jsonl
+d8343b6dcef48c558f2ab3ee2f357823e7cf2e7712319b8fce07a3755eff6451  ci.xml-lines
+5173613dca121e7e4a6f43ae63bd88f760dc94ac528174bcdf504f2dbefd67cb  stdout.json

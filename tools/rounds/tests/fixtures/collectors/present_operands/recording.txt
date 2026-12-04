@@ -1,0 +1,16 @@
+python3 -B via runpy.run_path("windrivers2/tests/test_allocation_etw_ingest.py")
+markers.txt: UTF-8-BOM marker from test_cli_decodes_bom_inputs_and_rejects_bad_or_incomplete_exports
+records.txt: UTF-16 legacy_record() followed by test_open_close_and_adapter_scope records and the loss-free test footer
+python3 -B windrivers2/tools/check_present_operands.py markers.txt records.txt > stdout.json
+callbacks.txt: synthetic paired UMD and KMD payloads packed with the old script’s KMD format, using PID/TID 101/202 and the existing marker window.
+python3 -B windrivers2/tools/check_present_operands.py markers.txt callbacks.txt > callbacks.json
+
+Marker and export inputs preserve their BOM and original trailing newline bytes; CLI stdout retains the final LF.
+cases.jsonl: run test_allocation_etw_ingest.py unchanged. Wrap read_events and allocation_lifetimes to record old function inputs and results, including ValueError text without LF (typed rejection, old CLI class 2). CLI cases preserve exact input bytes as arrays and stdout/stderr with original trailing LF. JSONL framing adds one LF per row. callbacks.json is the ordinary export recording. Callback fixture mode is deferred.
+
+03df97afb0ea0f26c342662a972c6852c558471ee4596125b4407bf524e90e7d  callbacks.json
+96b026845fee0063bc2e6d99486aebb38a938c396f41b65f44a50d28e61302cb  callbacks.txt
+5744b182bc3e8b286d1defb088e73919e83c07a4819689ac5e482062b12c7255  cases.jsonl
+69140f7c6160e4f8123d0afc5ea27a480363355e38abcb32cb66f50d8c964373  markers.txt
+422fae37495c89b5d7daee7f5a1435f7b2ed77d1056ff646f624613e2248fa4f  records.txt
+77547e66e052cf5a967485b31bccf828e871ad3ad6987e3f6f31d8ed710e7929  stdout.json

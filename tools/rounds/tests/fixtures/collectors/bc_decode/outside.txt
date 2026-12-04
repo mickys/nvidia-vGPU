@@ -1,0 +1,33 @@
+BC3_UNORM 8x8, 2 levels, 80 texels
+  blocks: blocks 5, colour endpoints unequal 5, more than one colour index 5, eight-value alpha mode 3, six-value alpha mode 2, more than one alpha index 5
+  warp colour, reading within 0.6 of a step: 240 within, 0 outside, 0 undetermined of 240
+  warp alpha, limit 1/255, reading within 0.6 of a step: 80 within, 0 outside, 0 undetermined of 80
+  warp alpha, limit 1/65535, reading within 0.6 of a step: 47 within, 0 outside, 33 undetermined of 80
+  vgpu colour, reading within 0.6 of a step: 239 within, 1 outside, 0 undetermined of 240
+  vgpu alpha, limit 1/255, reading within 0.6 of a step: 80 within, 0 outside, 0 undetermined of 80
+  vgpu alpha, limit 1/65535, reading within 0.6 of a step: 47 within, 0 outside, 33 undetermined of 80
+  warp colour, largest difference from the reference: 0.333/255 (tolerance there 3.221/255): level 0 texel 0,0 R read 165, reference 164.667
+  warp alpha, limit 1/255, largest difference from the reference: 0.429/255 (tolerance there 1.180/255): level 0 texel 0,2 A read 34, reference 34.429
+  warp alpha, limit 1/65535, largest difference from the reference: 0.429/255 (tolerance there 0.184/255): level 0 texel 0,2 A read 34, reference 34.429
+  vgpu colour, largest difference from the reference: 40.000/255 (tolerance there 6.343/255): level 0 texel 1,1 G read 109, reference 69.000
+  vgpu alpha, limit 1/255, largest difference from the reference: 0.429/255 (tolerance there 1.180/255): level 0 texel 0,2 A read 34, reference 34.429
+  vgpu alpha, limit 1/65535, largest difference from the reference: 0.429/255 (tolerance there 0.184/255): level 0 texel 0,2 A read 34, reference 34.429
+  OUTSIDE vgpu colour: level 0 texel 1,1 G read 109, reference 69.000, tolerance 6.343
+  vGPU against WARP, largest difference per channel R G B A: 0 40 0 0
+BC1_UNORM_SRGB 8x8, 2 levels, 80 texels
+  blocks: blocks 5, colour endpoints unequal 5, more than one colour index 5, three-colour mode 4, texels on the transparent black 16
+  warp colour, reading within 0.6 of a step: 239 within, 1 outside, 0 undetermined of 240
+  warp colour, reading within 1.1 of a step: 239 within, 1 outside, 0 undetermined of 240
+  warp alpha, reading within 0.6 of a step: 80 within, 0 outside, 0 undetermined of 80
+  warp alpha, reading within 1.1 of a step: 80 within, 0 outside, 0 undetermined of 80
+  vgpu colour, reading within 0.6 of a step: 240 within, 0 outside, 0 undetermined of 240
+  vgpu colour, reading within 1.1 of a step: 240 within, 0 outside, 0 undetermined of 240
+  vgpu alpha, reading within 0.6 of a step: 80 within, 0 outside, 0 undetermined of 80
+  vgpu alpha, reading within 1.1 of a step: 80 within, 0 outside, 0 undetermined of 80
+  warp colour, largest difference from the reference: 216.000/255 (tolerance there 6.190/255): level 1 texel 1,1 B read 31, reference 247.000
+  warp alpha, largest difference from the reference: 0.000/255 (tolerance there 1.000/255): level 0 texel 0,0 A read 255, reference 255.000
+  vgpu colour, largest difference from the reference: 0.500/255 (tolerance there 3.970/255): level 0 texel 0,0 R read 66, reference 65.500
+  vgpu alpha, largest difference from the reference: 0.000/255 (tolerance there 1.000/255): level 0 texel 0,0 A read 255, reference 255.000
+  OUTSIDE warp colour: level 1 texel 1,1 B read 31, reference 247.000, tolerance 6.190
+  vGPU against WARP, largest difference per channel R G B A: 0 0 216 0
+FAIL: 3 value(s) outside the tolerance (BC3 alpha under 1/65535 not counted)

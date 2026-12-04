@@ -1,0 +1,64 @@
+{
+  "computer": "test-host",
+  "boot": "2026-11-19T17:40:00Z",
+  "start": "2026-11-19T17:41:00Z",
+  "end": "2026-11-19T17:42:00Z",
+  "ci_file": true,
+  "expected": {
+    "osvgpu-wddm-umd.dll": {
+      "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "osvgpu-shader-compiler.dll": {
+      "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-shader-compiler.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libvkd3d-shader-1.dll": {
+      "path": "\\Device\\HarddiskVolume3\\Store\\libvkd3d-shader-1.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libgcc_s_seh-1.dll": {
+      "path": "\\Device\\HarddiskVolume3\\Store\\libgcc_s_seh-1.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "libwinpthread-1.dll": {
+      "path": "\\Device\\HarddiskVolume3\\Store\\libwinpthread-1.dll",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "processes": [
+    {
+      "key": "p1",
+      "pid": 1234,
+      "image": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+      "first": "2026-11-19T17:41:02Z",
+      "last": "2026-11-19T17:41:22Z",
+      "role": "gpu",
+      "basis": "lifetime",
+      "create_time": "birth-a",
+      "start_line": 1,
+      "stop_line": 4
+    }
+  ],
+  "loads": [
+    {
+      "pid": 1234,
+      "utc": "2026-11-19T17:41:12Z",
+      "image": "\\Device\\HarddiskVolume3\\Browser\\firefox.exe",
+      "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+      "source": "test:1",
+      "kind": "image-load"
+    }
+  ],
+  "disk": [
+    {
+      "path": "\\Device\\HarddiskVolume3\\Store\\osvgpu-wddm-umd.dll",
+      "utc": "2026-11-19T17:41:12Z",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "signature": {
+        "status": "Valid",
+        "signer": "fixture"
+      }
+    }
+  ]
+}
