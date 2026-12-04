@@ -1,6 +1,11 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.3 revision 11, 2026-12-04, draft for review (v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+Status: contract v7.4 revision 6, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
+PT-33-2, the review PT-01-22 gap and the deferred N2 and N5, the PT-12-3 review items a–f, PT-10-2, PT-11-1, PT-18-6, PT-09-2,
+PT-07-8, PT-35-1 and PT-23-6; revision 2 after review PT-01-23 and PT-12-4; revision 3 after review PT-01-24 (A1–A3,
+S1–S7, nits 1–8), the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11; revision 4 after review
+PT-01-25 (B1–B4, S1–S5, nits 1–7), PT-38-10 F1/F5, PT-34-2 (lock `post-<job-id>`, ancestry) and PT-12-5 (F12, F14); revision 5 after review PT-01-26 (B1, B2,
+S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
 after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
@@ -54,7 +59,6 @@ tools/                                Cargo workspace root
   rounds/
     DESIGN.md                         this note
     config/rounds.toml                site configuration (5.1)
-    config/timeouts.toml              the timeout table (8.4); values here are the defaults
     gate.toml                         gate suite declarations (6.4)
     risk.toml                         risk-class map (6.7)
     migration.toml                    migration ledger (12)
@@ -97,6 +101,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"   # every unsafe block carries a `// SAFETY:` comment stating the invariant
 all = { level = "deny", priority = -1 }
+[workspace.lints.cargo]
+unused_workspace_dependencies = "deny"   # v7.4 r1 (PT-23-6); manifest warnings also fail `tool-lint` (16.8)
 ```
 
 Warnings are errors. `-D warnings` is passed in `CARGO_ENCODED_RUSTFLAGS` (1.5), and the gate also runs
@@ -288,7 +294,6 @@ and compare the three binaries with `cmp`. Both builds must pass.
 | Repository path at `<commit>` | Installed path |
 |---|---|
 | `tools/rounds/config/rounds.toml` | `tmp/tool/<tool-id>/config/rounds.toml` |
-| `tools/rounds/config/timeouts.toml` | `tmp/tool/<tool-id>/config/timeouts.toml` |
 | `tools/rounds/gate.toml` | `tmp/tool/<tool-id>/config/gate.toml` |
 | `tools/rounds/risk.toml` | `tmp/tool/<tool-id>/config/risk.toml` |
 | `tools/rounds/bases/<name>.toml` | `tmp/tool/<tool-id>/config/bases/<name>.toml` |
@@ -360,6 +365,10 @@ recipe <BUILD_RECIPE>
 
   A normal build of key K uses K's own identity. The `--compare` build of a candidate (4.3) uses the **base key's**
   identity, so that a change that does not touch the driver gives the same bytes. No other build borrows an identity.
+- **Scope of a key (v7.4 r1, PT-09-2).** A key identifies the bytes of a build within one site root `W` only. The
+  toolchain's absolute path `W/tmp/toolchain/<digest>/` is a build input (two package metadata files embed it), so a
+  same-digest toolchain at another path may give different package bytes; comparisons always use the canonical
+  path (16.8).
 
 ### 2.2 Reference capture key (PT-26)
 
@@ -480,11 +489,12 @@ tmp/
 | `ledger.jsonl` | Append-only record of every directory and ref the tool creates or removes under `tmp/`. Events (`op`): `intent`, `created`, `removing`, `removed`, `failed`, `card-done`. Fields: `seq` (int), `ts`, `op`, `kind`, `id`, then `path` or `ref`, then the optional `spec` (object, on `intent` of kind `job`: the **pending result envelope**, below), `keep` (bool, on `failed`: true means recovery leaves the path for the coordinator, 8.3 a), `detail` (object, on a `failed` of kind `job` with `keep = true` only: the failed Wine stop of 8.3 b, `{reason: "wine-stop", cause, digest, processes, message, retries}`; v7.3 revision 4, PT-15-5 review F1; `retries` (int: 0 on recovery's line, `n` on the line of the `n`-th failed `rounds recover --retry`, 4.16) since v7.3 revision 5), `bytes` (int, on `created` and `removed`, for `gc --report`), `card` (int, on `card-done`) and `boundary` (int, on `card-done`; v7.3 revision 10, review PT-01-20 F1). A `card-done` line (v7.3 revision 9, PT-33-1 question 2) is `{seq, ts, op: "card-done", kind: "card", id: "<card number in decimal>", card: <same number>, boundary: <int>}` with `ts` the `read_utc` of the board read that saw the card Done (4.14); `boundary` is the highest ledger `seq` that `gc --apply` had read before it started that board read (4.14); and no `path` or `ref`; `kind` `card` occurs on no other op. `kind` is one of `card`, `job`, `run`, `artifact`, `artifact-partial`, `toolchain-partial`, `reference`, `work`, `wip-ref`, `queue-ref`, `tool`, `toolchain`, `mirror`, `cache`, and (v7.3, PT-40-1) `nvos-inputs`, `nvos-inputs-partial` (4.17). Temporary files are not ledgered (8.1). `gc` acts only on paths and refs named here. | every command, under lock `ledger` |
 | (definition) | **Pending result envelope** (v4, PT-15 request 2). The `spec` of a job `intent`, and the content of `state/queue/<job-id>.json`, is a `rounds.result/1` object (6.1) holding every envelope field known at admission or submission: `schema`, `kind`, `job_id`, `created_utc`, `tool`, `caller`, `request` (the parsed argv), `inputs` and `admission` (null while queued), plus `priority` and `submitter` for queued jobs. The fields fixed at the end (`status`, `exit_code`, `summary`, `started_utc`, `finished_utc`, `timings`, `infra_events`, `evidence`, `binding`, the kind block) are absent. Recovery writes a result by adding them, so a pre-start result needs nothing else. | `run`, `queue`, `serve`, every job command |
 | `versions.jsonl` | Version registry (2.3). Never removed. | `build` |
-| `queue/<job-id>.json` | One file per waiting job (4.9): the pending result envelope (above) plus `queued_utc` and (v7.3 revision 3, PT-22-1) `wait: {first_utc, last_utc, count: int, last_reason} \| null`, the durable admission-wait record (8.6). Removed at admission. | `run`, `queue`, `serve` |
+| `queue/<job-id>.json` | One file per waiting job (4.9): the pending result envelope (above) plus `queued_utc` and (v7.3 revision 3, PT-22-1) `wait: {first_utc, last_utc, count: int, last_reason} \| null`, the durable admission-wait record (8.6), and (v7.4 r3, 16.11 D4) `queue_seq: int`, the FIFO tie-break (optional to readers, v7.4 r4, 16.10 D1: a queue file without it sorts before every file with it within its priority, by `queued_utc`, then `job_id`). Removed at admission. | `run`, `queue`, `serve` |
+| `recent-admissions.json` | (v7.4 r3, 16.11 D7) `{schema:"rounds.recent/1", entries: [{job_id, step, at_utc, cpus, mem_gib}]}`: the shared 8.6 `recent` list, rewritten atomically (8.1) under `scheduler` at each admission and heavy-step admission, dropping entries older than `admitted_grace_s` or whose job is no longer live. Not ledgered. Missing = empty. | `rounds-core::admission` (PT-15), used by PT-22 |
 | `slots/<slot>.json` | Slot record (keys fixed v7.3 revision 3, PT-22-1): `{schema:"rounds.slot/1", slot, state: "free\|leased\|needs-reset\|quarantined", lease_job: str\|null, leased_utc: str\|null, base_id: str\|null, last_driver_key: str\|null, edi_fingerprint: str\|null (10.2), quarantine: {reason, at_utc, job_id, xid: int\|null, released_utc: str\|null, released_by: str\|null, release_reason: str\|null} \| null, updated_utc}`. A pinned slot is `request.slot` in the pending envelope (`--slot`, 4.9). | scheduler |
 | `custody.json` | `rounds.custody/1`: `{schema, taken_utc, agent, reason, edi_seq, slots: [..], builder: "c00"}`, written once by `custody take` (10.2). Guest commands are refused (2) while it is absent. | `custody take` |
-| `host.json` | Host-wide state: `admission` (`open`, `stopped`), the stop record (8.8) | scheduler |
-| `gate/<cache-key>.json` | Pointer to a gate pass: `{tree, key_text, job_id, status}`. Only `pass` entries are written. | `gate` |
+| `host.json` | Host-wide state: `admission` (`open`, `stopped`), the stop record (8.8), and (v7.4 r3, 16.11 D4) `queue_seq_next: int`, the next FIFO sequence number (when `host.json` or the field is missing: 1 + the largest `queue_seq` in `state/queue/`, or 1 when none has one; v7.4 r4) | scheduler |
+| `gate/<cache-key>.json` | Pointer to a gate pass: `{tree, key_text, job_id, status}`. Only `pass` entries are written, after the job's `result.json` is published (v7.4 r4, 16.12 F12); no lock (4.5). | `gate` |
 | `reviews/<tree-id>/<n>.json` | Review records (6.5) | `review` |
 | `queue-refs/<card>/<n>.json` | `rounds.queue-ref/1`: `{schema, ref, card, n, commit, tree, base_commit, submitter, state, state_reason (nullable), gate_job, reviews: [review_id,...], native_jobs: [job_id,...], merge_job (nullable)}`. `state` is the lifecycle only: `submitting`, `gated`, `merging`, `merged`, `returned`, `withdrawn` (4.6–4.8). Reviews and native runs are separate fields and never change `state`, except a `changes` verdict (→ `returned`). | `submit`, `review`, `run`, `merge` |
 | `overrides/<tree-id>.json` | Owner risk override record (PT-14) | `review override` |
@@ -512,7 +522,8 @@ Steps 1–5 run while the process holds the `scheduler` lock (admission, 8.6) (v
 
 ```
 job.lock          flock held by the owning process for the job's lifetime
-job.json          the pending result envelope, the state machine (8.3) and `resources` (8.3 f), rewritten atomically
+job.json          the pending result envelope, the state machine (8.3), `resources` (8.3 f) and `artifact_keys`
+                  ([key], written at creation step 4 and never changed; v7.4 r2, 16.3), rewritten atomically
 steps.jsonl       one line per step start and end, appended and fsynced. A start line for a step that runs a local
                   process carries {pgid, pid, starttime}: starttime is field 22 of /proc/<pid>/stat, read right
                   after spawn (8.3 b). The end line of the `wineserver -k` step also carries `exit_code` (int, or
@@ -557,7 +568,10 @@ directory any more. Then it:
 
 1. rewrites `job.json` atomically with state `done:<status>` and **every end field of the result document** (6.1:
    `status`, `summary`, timings, `infra_events`, `evidence`, the kind block), so that `job.json` alone is enough to
-   write `result.json`;
+   write `result.json`. This step runs under `scheduler`, after a last check for the cancel marker
+   `tmp/jobs/<job-id>/cancel`, which then sets the status (v7.4 r5, review PT-01-26 B2; 16.11 D5). The job waits
+   for `scheduler` here, and in step 5, without the 30 s limit of 8.2: it keeps retrying the wait (v7.4 r6, review
+   PT-01-27 S1; 16.11 D5);
 2. moves `steps.jsonl`, then `job.json`, into `tmp/runs/<job-id>/logs/` (each a `rename` on the same file system);
    `logs/job.json` therefore exists only when step 1 is complete and `steps.jsonl` has moved. Step 2 is idempotent
    (v6, review PT-01-5 N6): a source that is already gone while its destination exists is skipped; a source that is
@@ -611,11 +625,12 @@ The existing managed root and its rules (`vgpu-rounds-spec.md`) stay. The port u
 |---|---|---|
 | Managed root, ledger, bases, slots, evidence, dumps | `/mnt/vgpu/...` (unchanged) | existing |
 | Custody record | Edi ledger event kind `custody`, id `custody/rounds`, op `created`, with `agent`, `reason`, `slots` and `"tool": "rounds"`. No file. (10.2) | PT-18 |
-| Host evidence of a new-tool job | `/mnt/vgpu/evidence/jobs/<job-id>/<slot>/`, Edi ledger kind `evidence`, id `evidence/jobs/<job-id>`. The old layout `evidence/<rid>/<slot>` is for rounds, which the tool does not open after custody (10.2). The ported evidence expiry handles only `r<digits>` names the old way; `jobs/<job-id>/` is removed by `rounds host gc --apply` when aiswarm's `gc` has removed `tmp/runs/<job-id>/` (4.14), which passes the job IDs. | PT-18 |
+| Host evidence of a new-tool job | `/mnt/vgpu/evidence/jobs/<job-id>/<slot>/`, Edi ledger kind `evidence`, id `evidence/jobs/<job-id>`. The old layout `evidence/<rid>/<slot>` is for rounds, which the tool does not open after custody (10.2). The ported evidence expiry handles only `r<digits>` names the old way; `jobs/<job-id>/` is removed by `rounds host gc --apply` when aiswarm's `gc` has removed `tmp/runs/<job-id>/` (4.14), which passes the job IDs. It then removes `evidence/jobs/` when empty, under `ledger.lock` (v7.4 r3, review PT-01-24 S1: `jobs` is not in the old `CONTROL` set, so an empty `evidence/jobs/` is an audit orphan); the first `evidence` entry creates it under `ledger.lock` after its `intent` line. **These entries break the old tool (v7.4 r3, A1, nit 8):** the old `_expire_evidence` raises `KeyError('round')` (`vgpu_rounds.py:1384–1386`) on an `evidence` entry with no `round` and no `path`, so after the first new-tool job the old `round open` no longer works. This is acceptable only because the old tool never runs on Edi after the new tool takes custody (owner decision D9, no coexistence, 10.2). A rollback to the old tool would first have to remove every `evidence/jobs/*` entry. | PT-18 |
 | Slot child state while leased by the new tool | Edi ledger kind `child`, id `child/rounds/<slot>`, `paths` = `disk.qcow2`, `nvram.fd`, `tpm-state`, `work.qcow2` in the slot directory (first path is the disk, as the old audit expects), plus `slot` and `base` | PT-18 |
 | Per-slot host lock | `flock` on the existing ledgered file `/mnt/vgpu/slots/<slot>/slot.json`, opened read-only. No new file. (10.1) | PT-18 |
 | Snapshots | `/mnt/vgpu/bases/<base-id>/snapshots/<snapshot-key>/`, Edi ledger kind `snapshot`. They live inside their base's directory, so retiring a base removes them. | PT-25 |
 | New tool binary | `/usr/local/libexec/rounds/<tool-id>/rounds`. One or two versions are kept. Deployed by `rounds self deploy-host`. | PT-18 |
+| Runner binary staged for `base build` (v7.4 r2, 16.1) | `/mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe`, Edi ledger kind `input`, id `input/runner/<tool-id>`, `paths` = that file. Outside `slots/c00/`, so the deployed leftover-builder check and the 10.2 custody check never see it. Written only by `rounds host put` (10.1). | PT-29 |
 | Runner channel socket | libvirt-generated path, read from the live domain XML (`virsh dumpxml` → `channel[target/@name='org.osvgpu.runner.0']/source/@path`) | PT-29 |
 | SSH forced command | `command="/usr/local/libexec/rounds/current/rounds host --stdin-argv",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in root's `authorized_keys`, for the tool's key only | PT-32 |
 | Host journal | read through `journalctl` (PT-30); nothing is written | PT-30 |
@@ -650,7 +665,8 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
 
 - **`--help` and `--version`** are global flags that take no command.
   - They print to stdout and exit 0.
-  - `--help` prints the usage summary: one usage line per command, in the order of this section.
+  - `--help` prints the usage summary: one usage line per command, in the order of this section (v7.4 r3, PT-34-1
+    review D9: the order of the section 4 subsections, 16.10).
   - `--version` prints one line, `<binary> <crate version> (<tool-id or "dev">)\n`, for example
     `rounds 0.1.0 (3f2a…40 hex)`. With `--json` it prints `{schema:"rounds.version/1", binary, crate_version, tool_id
     (string or null), commit (string or null), rust_toolchain (string or null)}`.
@@ -661,6 +677,8 @@ nvos [--json] [--root <W>] <command> [<sub>] [args...]
   - A root other than the running binary's own root `<R>` is a **rehearsal root**, allowed only below
     `<R>/tmp/rehearsal/` (refused (2) elsewhere). There, every `W/` path in this note means the rehearsal root,
     `[merge] push_remote` is treated as `""`, `result post` is off (as `--no-post`), and guest commands are refused (2).
+    v7.4 r3 (PT-34-1 review D6, 16.10): a rehearsal root is identified by directory identity (`st_dev`, `st_ino`),
+    not by path text, and an explicit `result post` there is refused (2).
 - **Output documents.** With `--json`, stdout is exactly one JSON document followed by `\n`. It is one of these:
   - a result document `rounds.result/1` (6.1), for a job command that ran a job to an end status;
   - a pending document `{schema:"rounds.pending/1", job_id, exit_code: 7, state: "queued"|"admitted"|"running", queue_position (int or null)}`,
@@ -940,7 +958,27 @@ rounds build --which <version>                                      -> {schema:"
   with a stubbed `S(P)` that never empties after `--verify-repro` side A, the job ends `infra` and has no step
   line for side B. Mutant: continuing to side B after the failed stop.
 - **Environment and toolchain.** The tool sets the build environment entirely (8.5). Before every compile, the driver
-  toolchain is verified (4.4). A mismatch is refused (2): `refused: toolchain <digest> modified: <path>`.
+  toolchain is verified (4.4). **Where the mismatch is found decides the status (v7.4 r5, PT-09-4 review F1,
+  coordinator decision; modelled on the gate's v7.3 change, 4.5).** A mismatch found before the job exists (3.3;
+  nothing was changed, 4.1) is refused (2): `refused: toolchain <digest> modified: <path>`, as an
+  error document (4.0). A mismatch, or a check that cannot finish (I/O error, the 8.4 600 s limit), found after
+  the job exists (before a compile, a `--verify-repro` side or a `--compare` side) ends the job `infra` (4) through
+  3.3 with a result document: infra event `toolchain-unverified` whose `detail` is `{toolchain: <digest>, path:
+  <first modified path> | null, message}` (as 4.5 names the toolchain), and `summary` `refused: toolchain <digest>
+  modified: <path>` (for a check that could not finish, `refused: toolchain <digest> unverified: <message>`).
+  No later build of the job starts, nothing more is published and the artifact key of the build that was about to
+  run is not cached (a side A already published stays published, as after a failed Wine stop). A `--verify-repro`
+  job ended so before side B is compared has `build.repro` null (v7.4 r6, nit 4; as after a failed stop after side
+  A). Test (PT-09): a
+  `--verify-repro` job whose toolchain file is changed after side A publishes ends `infra` with
+  `toolchain-unverified`, no side B step line, and exit 4; the same change before submission is refused (2) with
+  no job. Mutant: exit 2 after the job exists (caught: an exit-2 error document while `tmp/runs/<job>/` exists).
+- **Compile failure in the verify build (v7.4 r5, PT-09-4 review F1).** A compile error in `--verify-repro` side
+  B (the second build of a key whose side A compiled) is `infra` (4), not `fail`: the same tree, toolchain and
+  identity already compiled, so the failure is the environment's. A compile error in side A, or in a plain build,
+  stays `fail` (8.4). A side B compile error leaves `build.repro` null (nothing was compared) and adds no infra event; its `summary`
+  names side B's compile error and its log (v7.4 r6, nit 4). Test (PT-09): a side B whose make is stubbed to exit 2 ends `infra` (4),
+  keeps side B's log `evidence/build/verify-<profile>-b.log` (16.3) and leaves side A's artifact published. Mutant: side B compile error → `fail` (caught).
 
 ### 4.4 `rounds toolchain` (PT-07)
 
@@ -1173,7 +1211,8 @@ not exist in the view; the Wine measurement below passes without them.
   (`/etc/fonts/`, `/usr/share/fontconfig/`, `/usr/share/fonts/`, `/var/cache/fontconfig/`), `/etc/hosts`,
   `/etc/host.conf`, `/etc/resolv.conf`, `/run/udev/data/*`, `/var/lib/dbus/machine-id`, `/usr/share/mime/globs` and
   the `dlopen`-only libraries; Wine runs without them, and `Fontconfig error: Cannot load default config file` on
-  stderr is expected. `/tmp` is not needed (Wine 11's server directory is under `$TMPDIR`).
+  stderr is expected. Wine 11's server directory is under `$TMPDIR`; the view still gets a private 1 GiB `/tmp`
+  for host tests (v7.4 r1, 16.4 (a), which also adds the host C toolchain and host-test programs).
 - **Absolute paths in the Makefile.** `-I/usr/x86_64-w64-mingw32/include/ddk`, `WIN_KERNEL32_IMPORT` and
   `/usr/x86_64-w64-mingw32/lib/libmsvcrt.a` (`Makefile:138–326`) are inside the mingw root above.
 - **`link` lines.** The merged-`/usr` links `/bin → usr/bin`, `/sbin → usr/sbin`, `/lib → usr/lib`,
@@ -1411,6 +1450,8 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
   kinds `toolchain-partial` while `toolchain` is held), and the publish rename against `gc --apply` (4.14). Builds and
   `toolchain verify` do not take it: they read only published toolchain directories, which an import never changes
   (8.1 directory publish: an existing `<digest>/` means the import reuses it and removes its own partial).
+  Wine registry stamps differ between imports, so re-importing the same inputs produces a new digest and
+  does not take the existing-directory reuse branch (v7.4 r1, PT-07-8; 16.8).
 - **`gencat.sh`** (165 lines of bash) is what the build runs through `OSVGPU_CATGEN` today. Its ledger helper row is
   on main, owned by PT-07 (12.2). The Makefile's default `OSVGPU_CATGEN ?= vendor/generate-cat-file/gencat.sh`
   (`Makefile:411`) names a path that does not exist in the tree (`windrivers2/vendor/` is absent), so a build without
@@ -1514,7 +1555,7 @@ rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cac
   card <card or "none">
   ```
 
-  - `tool <tool-id>` covers the gate's own code (builtin suites), `gate.toml` and `timeouts.toml`. All of them are in
+  - `tool <tool-id>` covers the gate's own code (builtin suites, and the 8.4 timeouts, which are constants in the code) and `gate.toml`. All of them are in
     the `tools` subtree of the installed tool (1.6). Installing a new tool therefore invalidates every cached pass.
     There is no separate gate recipe number.
   - The card and base are in the key because the change-dependent suites read `changes/<card>/` and compare against
@@ -1523,7 +1564,13 @@ rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cac
   by the `toolchain-verify` step below (v7.3 revision 3, review PT-01-13 N2: an `absent` toolchain also yields no
   hit, and the cache key has no digest to name it). With the stat
   cache (4.4) that step is fast. Failures are never cached. (v7.3, PT-12-1: v7.2 returned a cached pass before
-  verification.)
+  verification.) **Cache pointer and misses (v7.4 r4, PT-12 review F12; 16.12).** The pointer `state/gate/<key>.json`
+  is written (8.1) only after the job's `result.json` is published (7.2); a kill between the two leaves no pointer
+  and the next gate runs. A pointer whose `result.json` is missing, unreadable (16.10 D1), not `pass`, for another
+  key or tree, or whose evidence digests do not verify is a **miss**: the gate runs its suites as if no pointer
+  existed (never `infra`) and, on a pass, replaces the pointer. No lock guards the cache: two gates of one key may
+  both run, and the later pointer rename wins (both name valid passes). PT-12's cache lock (3,600 s acquire) is
+  withdrawn.
 - **Change-dependent suites** run when `--card` is given and `changes/<card>/change.toml` exists in the tree:
   `fails-on-base`, `mutants` and `default-unchanged` (6.8). They need `--base`. `submit` and `merge` always pass
   `--card` and `--base`.
@@ -1560,7 +1607,8 @@ rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cac
   So `wdk`, `wine` and `mingw` no longer test parts of the toolchain one by one. They stay in `gate.toml` as
   documentation and for the Wine prefix copy (8.5: the job makes its one copy only when a selected suite has `wine`; all such suites share it, 6.4, v7.3 revision 7).
 - **`default-unchanged` until PT-10 lands (v7.3, PT-12-1 note).** PT-12 implements the suite as a call to the hook
-  `rounds_core::gate::default_unchanged(job, base_tree, tree) -> Result<DefaultUnchanged, Unavailable>`. Until PT-10
+  `rounds_core::gate::default_unchanged(job, base_tree, tree) -> Result<DefaultUnchanged, Unavailable>` (signature
+  and dispatcher mapping replaced in v7.4 r1, 16.5). Until PT-10
   provides the hook's body, the hook returns `Unavailable`. The suite is then `skipped-missing` with
   `skip_reason: "compare-unavailable"`, `gate.default_unchanged` is `null`, and the gate is `fail`. This affects
   only runs where the change-dependent suites run (`--card` with a `change.toml`). Gates without them are not
@@ -1742,10 +1790,12 @@ rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]
   - Custody has not been taken (`state/custody.json` is absent, 10.2).
 - `--cold` forbids snapshot use (PT-25). `--slot` pins a slot and is coordinator only. `--no-post` is coordinator only.
 - **Steps.** Each step has the timeout and failure status given in 8.4.
-  1. Admission (8.6).
-  2. Artifact (`build`).
-  3. Slot lease (one of `c01`..`c04`; all are in the tool's custody, 10.2).
-  4. Child reset, or snapshot restore.
+  1. Admission and slot lease (8.6; one decision under `scheduler`: the job is admitted only with a **leasable** slot
+     (16.11 D2: `free` or `needs-reset`; a run leases with reset, so step 4 resets a `needs-reset` slot), one of `c01`..`c04`, all in the tool's
+     custody, 10.2, which is marked `leased` to it at once; v7.4 r3, 16.11 D2; "leasable" v7.4 r4).
+  2. Slot lock: the process that runs the job takes `slot-<slot>` `LOCK_NB` (8.2) before any other step.
+  3. Artifact (`build`), holding the slot lease (8.2 allows waiting for `artifact-<key>` while holding `slot-<slot>`).
+  4. Child reset, or snapshot restore (a reset always when the slot was `needs-reset` at admission: `reset = true`).
   5. Media insert and install (runner `install`).
   6. Cold restart: clean stop, then start.
   7. Runner hello.
@@ -1799,7 +1849,10 @@ rounds queue refs [--card <card>] [--all]  -> {schema:"rounds.queue-refs/1", ref
   point; the queue file is removed after it. Recovery removes a queue file whose job has such a line (v7.3
   revision 3, PT-22-1, as implemented).
 - A cancelled running job stops at the next step boundary. It ends as `infra` with the infra event `cancelled`, after
-  evidence collection.
+  evidence collection. A marker written after its last step is still seen at end step 1, under `scheduler`; a cancel
+  after that is refused `finished` (v7.4 r5, 16.11 D5).
+- v7.4 r3 (PT-22-1 review D1–D11): element shapes, `queue_seq` and the dispatch order, the cancellation line and
+  marker, priority semantics and slot states after a job are in 16.11.
 
 ### 4.11 `rounds child` and `rounds slot` (PT-18, PT-27, PT-30)
 
@@ -1823,7 +1876,9 @@ rounds host-admission resume --reason <text>                                    
     the start timeout (#221). The domain is captured (screenshot through `virsh screenshot`, QEMU log), hard-stopped and
     retried.
   - At most `boot_retries = 2` retries in total. After that the command exits 4.
-- **`slot define`** (PT-29) runs `rounds host slot define <N>`, which redefines the shut-off, child-free slot domain
+  - v7.4 r1 (PT-27-1): per-attempt classification, evidence names, `boot.json` and recovery are in 16.2.
+- **`slot define`** (PT-29) runs `rounds host slot define <N>` (aiswarm uses the `--slot <slot> --job <id>` form,
+  16.1; v7.4 r3, nit 6), which redefines the shut-off, child-free slot domain
   with the current domain XML (3.4, including the runner channel) and keeps its UUID, as the deployed tool's
   redefine does. It is a job of kind `child` (`action: "define"`) and needs custody.
 - **Quarantine.** A slot in `quarantined` refuses leases until `quarantine-release`. That command records the reason,
@@ -1836,7 +1891,7 @@ rounds host-admission resume --reason <text>                                    
 ### 4.12 `rounds base` (PT-18, PT-29)
 
 ```
-rounds base build --recipe <name> [--publish]     (coordinator)   recipe from config/bases/<name>.toml (1.6)
+rounds base build --recipe <name> [--publish] [--no-wait]   (coordinator)   recipe from config/bases/<name>.toml (1.6); --no-wait v7.4 r4
 rounds base publish <base-id>                     (coordinator)
 rounds base list                                  (any role)      -> {schema:"rounds.base-list/1", bases:[..]}
 ```
@@ -1853,9 +1908,26 @@ The recipe pins all of the following:
 
 A base carries **no** driver package (2.3).
 
+v7.4 r1 (PT-29-1): the recipe schema `rounds.base-recipe/1`, what the build sets and checks, `base.json`, the
+recorded-base rule, `rounds.base-list/1` and the single-slot host define are in 16.1.
+
 `base build` runs on the builder domain `c00`, which borrows c01's mdev (as in the installed tool). It is refused (2)
-unless custody is taken, c01 is not leased to any other job, and the `vgpu-round-c01` domain is shut off. The
-scheduler marks c01 `leased` to the base job for its duration, so no run job takes c01 meanwhile.
+unless custody is taken. It needs **all four slots c01–c04** idle (not leased to any job) with their domains shut off
+(v7.4 r3, review PT-01-24 A1): the scheduler admits the base job only when all four are leasable (16.11 D2) and
+marks all four `leased` to the base job for its duration, so no run job takes a slot meanwhile; the host refuses
+(2) when any slot domain is not shut off, and that refusal ends the job `infra` with each slot returned to its
+admission state (16.11 D12; v7.4 r5, review PT-01-26 S1). Leasing a `needs-reset` slot is allowed: `base` leases
+without reset (16.11 D2 "Leasable"). **Waiting (v7.4 r4, review PT-01-25 B2).** Without `--no-wait`, `base build`
+runs in the CLI process and is refused (2) with one of the three in-process refusal texts of 16.11 D2 (`slot <slot>
+is <state>`, `slot <slot> is wanted by waiting job <job-id>`, `admission <reason>`; `<slot>` the first of
+c01..c04 refused) unless all four are leasable at once (16.11 D2, in-process rule). With `--no-wait` it is queued
+like any job (4.0 "Waiting"; `serve` must run) and waits with `last_reason` `no-slot`; as the head of line for
+slots it is passed by no later slot job, so slots drain to it (16.11 D6). Queueing is the only way to wait, because
+an in-process waiter has no queue position and freed slots would go to queued run jobs first. While a `base` waits,
+the coordinator stops running slot domains with an in-process `rounds child stop <slot>`, which is never ordered
+against the queue (16.11 D2, v7.4 r5) and so is admitted on a free slot the base is draining. The host holds `ledger.lock` for the whole
+build, as deployed (16.1 "Parent"). In the deployed tool an open round excluded every slot during a build
+(`vgpu_rounds.py:816–817`); the four leases replace that exclusion.
 
 The base build writes `base.json` on Edi, including `recipe_sha256`, `components` and `runner_tool_id`. It also writes
 a kind `base` result on aiswarm. The memory rule stays: `currentMemory` equals `memory`, and the balloon device has
@@ -1872,6 +1944,8 @@ rounds result verify <job>                -> schema check plus every evidence di
 
 - `post` writes one generated comment through `t3-kb` on the card (7.3) and attaches `result.json`. It is refused (2)
   for a run result without a binding block.
+- v7.4 r3 (PT-34-1 review D1–D9): reader strictness, the board argv and target, exit codes for unknown, pending,
+  kept and removed jobs, rehearsal roots and the ancestry candidate are in 16.10.
 - `show` of an unfinished job prints the pending document and exits 7.
 
 **`result diff` fields (v7.3 revision 3, PT-34-1).**
@@ -1917,6 +1991,8 @@ rounds result verify <job>                -> schema check plus every evidence di
 - **Retry by `serve` (PT-34, after PT-22).** `serve` retries every post record that is not `done` in both steps, every
   10 minutes, for at most 24 hours from the first attempt; then it leaves the record with `last_error` and reports it
   in `rounds status`. The run status never changes (8.4). A job finished with `--no-post` has no post record.
+  Retries run on one `serve` worker thread, never on the dispatch thread (16.11 D11); each takes `post-<job-id>`
+  `LOCK_NB` and, when it is held, leaves that record to the next retry (v7.4 r5, review PT-01-26 nit 4).
 
 ### 4.14 `rounds gc` (PT-33): retention by reference (decision D7)
 
@@ -1952,6 +2028,10 @@ rounds gc [--apply] [--report]
   removes no toolchain. Test: a job admitted after `gc --apply` releases `scheduler` and before its ref removals,
   naming a planned WIP ref's tree, keeps that ref. Mutants: toolchain `removing` lines appended under `scheduler`
   (the recovery then removes the toolchain); no re-read under `mirror` (the ref is removed).
+- **v7.4 r1 (16.3).** The ref and toolchain removals are decided and made while `scheduler` is held (ref phase:
+  `scheduler` then `mirror` `LOCK_NB`; toolchains: `scheduler` then `toolchain` `LOCK_NB` and a rename), artifacts
+  only with `artifact-<key>` `LOCK_NB` and after re-reading `job.json` `artifact_keys`, the boundary is the largest
+  `boundary`, and a moved `main` skips artifact removal. 16.3 governs where the bullets above differ.
 - Only paths and refs named in `state/ledger.jsonl` are touched. It acts on exact paths only, with no globs.
 - There is **no age-based retention**. Retention follows references only.
 
@@ -2744,7 +2824,8 @@ user_email_from = "src"          # copied from W/src git config, never written h
 push_remote = "origin"           # decision D3; "" disables pushing
 [board]
 t3kb = "/usr/local/bin/t3-kb"
-board = "thread"
+board = "thread"                  # must be "thread"; any other value is refused (2) at config load (v7.4 r3, 16.10)
+board_id = "2be1385d-e88c-4b31-a894-b20561201f3b"   # the thread board's id, checked against every reply's /board/id (16.10)
 thread_id = "e2857922-27e2-4c38-9b68-5e682ab9f7be"
 cwd = "/root/.t3/projects/vgpu-drivers"
 agent = "rounds"                 # the agent name the tool posts as
@@ -2759,11 +2840,18 @@ argv = ["gc", "--apply"]
 [attribution]                    # model name -> Co-Authored-By line
 ```
 
-- **Board argv.** `t3-kb` is called with the environment variable `T3_KB_THREAD=<thread_id>` and the arguments
-  `<tool> card=<n> board=<board> thread_id=<thread_id> cwd=<cwd> agent=<agent> ...`.
+- **Board argv.** Superseded by v7.4 r3 (16.10 D2; the argv below the bullet list is the contract): `t3-kb` was
+  called with `T3_KB_THREAD=<thread_id>` and `<tool> card=<n> board=<board> thread_id=<thread_id> cwd=<cwd>
+  agent=<agent> ...`, and the tool read only `column`.
   - `kb_get_card` is used for reads (4.14) and `kb_comment`/`kb_attach` for posts (7.3).
-  - The output is JSON. The tool reads only `column` (and the card number to check it).
+  - The output is JSON. Fields read: 16.10 D2 (`/board/kind`, `/board/id`, `/column`, `/number`, and for `result
+    post` `/comments/*/body` and `/assets/*/name`).
   - PT-34 records the real exchanges as fixtures (9.8).
+  - v7.4 r3 (PT-34-1 review D2, 16.10): `board=` is never passed (the MCP schemas of `kb_comment` and `kb_attach`
+    have no such field); `board` must be `"thread"`. Every **read** is checked against the reply's `/board/kind` and
+    `/board/id` (new key `board_id`), and every **write** is preceded by a read that proved the thread board (16.10
+    D2); write replies are not checked for a board (v7.4 r4, review PT-01-25 S2). So the project board cannot be
+    addressed.
 
 ### 5.2 Roles and the commands each may call
 
@@ -2809,6 +2897,13 @@ argv = ["gc", "--apply"]
 Every JSON document has a `schema` string `"<name>/<major>"`. A reader MUST refuse a major it does not know. Additive
 fields do not change the major; they get a changelog line here. Objects are serialised with fields in the order listed
 here, maps as sorted objects, two-space indentation and a trailing newline, so the same content gives the same bytes.
+v7.4 r4 (review PT-01-25 B1; replaces r3's strict rule; 16.10 D1): within a major, readers accept unknown fields
+and use the stated default for an absent optional field; they refuse a type error, a missing required field, a value
+outside a closed enum and an unknown major. Documents written by an earlier tool of the same major (results until
+`gc`, post records, queue files, slot records) stay readable after `self install`. v7.4 r5 (review PT-01-26 B1):
+"required" is measured against the baseline, this contract at v7.4 revision 5; a field added after it within a major
+is optional and its line states its default; an absent optional object is absent, never `{}` (16.10 D1). The envelope of `rounds.result/1` follows the listed order; kind blocks and every object nested in
+them are in code-point key order.
 
 ### 6.1 Result document `rounds.result/1`
 
@@ -2834,7 +2929,7 @@ The common envelope is used for every kind:
 | `inputs` | object | `{tree, commit (nullable), base_tree (nullable), profile (nullable), toolchain}` |
 | `admission` | object | `{checked_utc, cpu_percent, mem_percent, mem_available_gib, free_gib, job_dir_gib_max, waited_ms, planned: {cpus, mem_gib}, recent_admitted: [job_id,...], edi: object or null}` (8.6). The four measured numbers are null only for a `build` cache hit, which takes no sample (4.3, v7.3 revision 6; never for `--verify-repro` or `--compare`, revision 7) |
 | `timings` | object | `{total_ms, steps: [{name, started_utc, duration_ms, status}]}` |
-| `infra_events` | array | `[{kind, at_utc, step, detail, evidence (nullable path)}]`. `kind` is one of `boot-retry`, `first-boot-failed`, `timeout`, `host-command-failed`, `runner-lost`, `cancelled`, `tool-recovered`, `admission-wait`, `xid-known`, `disk-limit`, `push-failed`, `foreign-change`, `host-instability`, `install-error`, `orphan-killed`, `clock-behind-registry` (v6, 2.3; informational, it never changes the status), `toolchain-unverified` (v7.3, 4.5: a gate toolchain `failed`), `ringlog-failed` (v7.3 revision 3, 9.4.4; informational, it never changes the status). |
+| `infra_events` | array | `[{kind, at_utc, step, detail, evidence (nullable path)}]`. `kind` is one of `boot-retry`, `first-boot-failed`, `timeout`, `host-command-failed`, `runner-lost`, `cancelled`, `tool-recovered`, `admission-wait`, `xid-known`, `disk-limit`, `push-failed`, `foreign-change`, `host-instability`, `install-error`, `orphan-killed`, `clock-behind-registry` (v6, 2.3; informational, it never changes the status), `toolchain-unverified` (v7.3, 4.5: a gate toolchain `failed`; v7.4 r5, 4.3: a build job's toolchain check after the job exists), `ringlog-failed` (v7.3 revision 3, 9.4.4; informational, it never changes the status), `tree-removed` (v7.4 r1, 16.3). |
 | `evidence` | array | `[{path, sha256, bytes, kind}]`. `path` is relative to `tmp/runs/<job>/`. `kind` is one of `log`, `capture`, `eventlog`, `dump`, `ringlog`, `screenshot`, `collector`, `journal`, `report`, `trace`, `other`. |
 | `binding` | object or null | Required non-null for `run`; null for the others (6.3) |
 | kind-specific block | object | Exactly one of `gate`, `build`, `run`, `merge`, `base`, `child`, `self`, named after the kind |
@@ -2852,7 +2947,9 @@ planned_vcpus_total, planned_mem_gib_total, gpu_free_mib, disk_free_gib}`, or nu
                                "failures": [..]}},
   "suites": [{ "name", "needs": [..], "status": "pass|fail|skipped-missing|timeout",
                "skip_reason": "no-driver-toolchain|no-rust-toolchain|compare-unavailable" | null,
-               "duration_ms", "log": {"path","sha256"},
+               "duration_ms", "log": {"path","sha256"},       // v7.4 r1: status also "infra" (16.5);
+                                                              // v7.4 r4: also "not-run", then log null (16.12 F14)
+                                                              // v7.4 r5: log may also be null for "infra" (16.12)
                "cases": {"total","passed","failed"} | null,
                "failed_cases": ["<suite>::<case>", ...] }],
   "fails_on_base": [{"case", "status_on_base": "fail|fail-build|pass|no-result", "accepted": bool,
@@ -2948,7 +3045,7 @@ because of an earlier status is `not-run` and does not change the order.
 
 `merge` block: `{refs: [{ref, old_tree, new_tree, patch_id, review_id, carried_review: bool, gate_job, commit}], main_before, main_after, pushed: bool}`.
 
-`base` block: `{base_id, recipe, recipe_sha256, components: {windows_build, virtio_win, balloon_driver, runner_tool_id}, gate: {...as recorded in base.json}}`.
+`base` block: replaced in v7.4 r3 by 16.1 "aiswarm `base` result block" (`base_id` and `components` nullable, the nine-field `components`, `gate.result` `pass|fail` with `mismatches`).
 
 `child` block: `{slot, action: "reset|start|stop|status|runner-check|define", domain_state_before, domain_state_after, attempts: int, host_exit: int, runner_check: {cases: [{name, status: "pass|fail|skipped", detail: str|null, duration_ms}], hello: object} | null}`. `runner_check` is non-null only for `runner-check` (9.7).
 
@@ -3078,6 +3175,9 @@ The run is `invalid` in any of these cases:
 
 The result writer refuses to finish a `run` result whose `binding` is null: it ends the job `internal` (70) instead.
 So no run result without a binding block can exist or be posted; `result post` checks it again (4.13).
+v7.4 r1 (PT-11-1, 16.6): the one exception is a run that ends `infra` or `quarantined` with no test run (for
+example recovered before binding); null values within `binaries[]`, the bound-file set, `binding.json` and
+`--candidate` are in 16.6.
 
 `tree_is_ancestor_of_candidate` is computed when the result is shown or diffed against a later candidate. It is false
 when the result's tree is no longer an ancestor of, or equal to, that candidate.
@@ -3097,7 +3197,7 @@ results = "exit"             # exit | rounds-ctest | cargo-test
 These suite names are fixed:
 
 - `make-test`, `wddm-check`, `test-umd` and `present-pitch` (target `test-wddm-present-pitch`);
-- `python-tests`, until PT-43;
+- `python-tests`, until PT-43 (four native-only capture validators are excluded, v7.4 r2, 16.4 g);
 - `generated` and, until PT-43, `gen-parity` (v7.2, 4.18), both `builtin`, entries below;
 - `c-tests` (PT-37+), `tool-lint` and `tool-tests` (1.1, 1.5);
 - `manifests`, which validates every `*.test.toml` and `profiles.toml`, checks each manifest's make target (6.9), and
@@ -3219,7 +3319,8 @@ results = "exit"
      whichever is less. A goal that fails or times out does not stop the others. A direct-runner goal is `pass`
      when make exits 0, `fail` otherwise, and `timeout` when killed. When the suite's time is used up, the running
      goal is `timeout`, every goal not started is `cannot-run`, the suite status is `timeout`, and the suite log is
-     still written (v7.3 revision 3, review PT-01-13 R7). Measured on `c3eda5e6e`: the 40 `offline` rows name 19 distinct goals, and 18 remain after step 2.
+     still written (v7.3 revision 3, review PT-01-13 R7). v7.4 r1 (16.4 (b), (c)): `test-gl-*` goals run under
+     `osvgpu-xrun` with a private Xvfb, and `vulkan-raster-state-replay` gets `VULKAN_FIXTURE_COMPILER_DIR`. Measured on `c3eda5e6e`: the 40 `offline` rows name 19 distinct goals, and 18 remain after step 2.
      These are 17 direct-runner goals for 21 programs (`test-gl-*`, `test-wddm-*`, `test-active-display-paths`,
      `test-desktop-adapter-identity`, `vulkan-raster-state-replay`) plus `umd-sweep`, which runs 18 rows'
      programs. The suite log `evidence/gate/offline-goals/offline-goals.json` is
@@ -3236,8 +3337,9 @@ results = "exit"
        (the script's posix compilers and windres wrapper);
      - it passes no `CC`. The sweep's host programs (PT-39-1: `c_test_umd_sweep_list`, `c_run_umd_sweep`) build
        with `$(CC)`, which is make's built-in `cc` (`CC ?= gcc` at `Makefile:1` does not override a default).
-       `cc` and `gcc` are driver toolchain programs (4.4 program list) and exist in the build view, so the goal needs
-       no addition to the toolchain (v7.3 revision 3, PT-39-1 review note);
+       `cc` and `gcc` are driver toolchain programs (4.4 program list) and exist in the build view; they compile
+       only with the host C toolchain files that v7.4 r1 adds (16.4 (a), PT-12-3 review; the v7.3 revision 3
+       "needs no addition" was wrong);
      - before running `make` it removes `$(BUILD)/umd-sweep/run/result` if present (v7.3 revision 3, review
        PT-01-13 R7);
      - the goal's verdict is read the way the script read it: `$(BUILD)/umd-sweep/run/result` equal to `passed`
@@ -3336,8 +3438,9 @@ Other lines are ignored. A missing `SUITE` line makes the suite fail. Case names
   without `c_`), its cases are listed only in `case-compare`'s `c_only` (not a `case-compare` failure), and it must pass like any other suite. Its
   shape is one binary `c_test_ctest_runner` (SUITE `test_ctest_runner`) whose cases run inner failing and hanging
   probes (a hung case, a signal, fork-then-return, fork-then-fail) through `ctest_run_case` in a child with stdout
-  and stderr captured, and assert the timeout, the signal kill and that no descendant survives; no inner `CASE` or
-  `SUITE` line reaches the gate's stdout. There are no expected-failure suites.
+  captured and stderr discarded (`/dev/null`; v7.4 r4, PT-38-10 review F5: the verdict and reason travel through
+  stdout and the report pipe, never stderr text), and assert the timeout, the signal kill and that no descendant
+  survives; no inner `CASE` or `SUITE` line reaches the gate's stdout. There are no expected-failure suites.
   **C-only infrastructure suites (v7.2, review PT-23-2 finding 3).** The rule generalises: a `test-c` suite that tests
   test infrastructure and ports no Python module (today `test_native_harness`, PT-23-2) is declared in
   `windrivers2/tests/host/case-map.toml` as
@@ -3348,10 +3451,13 @@ Other lines are ignored. A missing `SUITE` line makes the suite fail. Case names
   reason = "PT-23 native probe harness self-test; no Python counterpart"   # non-empty
   ```
 
-  Such a suite, and every `test_ctest_*` suite (undeclared, as above), must pass like any other; its cases are listed
-  in `case-compare`'s `c_only` and are not a `case-compare` failure. `case-compare` fails when a `[[c_only]]` suite
+  Such a suite, and every `test_ctest_*` suite (declared or not), must pass like any other; its cases are listed
+  in `case-compare`'s `c_only` and are not a `case-compare` failure. A `test_ctest_*` suite needs no declaration,
+  and may have one `[[c_only]]` entry (v7.4 r4, PT-38-10 review F1: `case-map.toml` on main declares
+  `test_ctest_runner`); that entry is its only declaration and is not a repeat of the implicit recognition by name.
+  `case-compare` fails when a `[[c_only]]` suite
   names a Python module that exists (`python-tests::<suite>::…`), when it names a suite that `test-c` did not print,
-  or when it repeats a suite. Any other suite whose name is not a Python module fails `case-compare` as before.
+  or when two `[[c_only]]` entries name the same suite. Any other suite whose name is not a Python module fails `case-compare` as before.
 - **Case IDs (request 3).** A C case's ID is `c-tests::<suite>::<case>` (it matches the suite case regex of 2),
   for example `c-tests::test_wddm_resource_handles::test_churn_past_handle_space`. Case names need be unique only
   within their binary. `change.toml` `new_tests` and mutant `test` (6.8) use this three-part form. The Python side
@@ -3739,7 +3845,7 @@ evidence/
 `result show` reports it as pending (exit 7) while its job lock is held, and recovery (8.3) finishes it otherwise.
 A job kept after a failed Wine stop (8.3 b) whose `result.json` is not written (case 2) is not pending:
 `result show` of it is refused (2), `refused: <job-id> is kept after a failed Wine stop (rounds recover --retry)`
-(v7.3 revision 6, review PT-01-16 F3). A case-1 kept job has its `result.json`, and `result show` returns it
+(v7.3 revision 6, review PT-01-16 F3; so are `verify`, `diff` and `post`, 16.10 D5 row "kept", v7.4 r4). A case-1 kept job has its `result.json`, and `result show` returns it
 (v7.3 revision 7, review PT-01-17 N2).
 
 ### 7.3 Card comment template (`result post`)
@@ -3789,25 +3895,30 @@ never leaves a stale lock.
 | `artifact-<key>` | one build per key; its `artifact-partial` against recovery (8.3 a, v7.2) | build timeout + 60 s, then 4; recovery only `LOCK_NB` |
 | `versions` | version allocation | 30 s, then 4 |
 | `slot-<slot>` | one writer per guest on the aiswarm side (the lease) | held for the job; taken `LOCK_NB` by the job the scheduler leased the slot to (v7.2) |
-| `scheduler` | queue, admission and slot state transitions; job creation (3.3 steps 1–5); the `work start` choice of `n` and its `intent` (4.2, v7.1); never held across a clone or other git command | 30 s, then 4 |
+| `scheduler` | queue, admission and slot state transitions; job creation (3.3 steps 1–5); the `work start` choice of `n` and its `intent` (4.2, v7.1); never held across a clone or other git command | 30 s, then 4; a job's end steps 1 and 5 (3.3): no limit, the wait is retried (v7.4 r6, review PT-01-27 S1; 16.11 D5) |
 | `work-<card>-<n>` | one `work start` reservation from `intent` to `created` (4.2, v7.1) | not waited (`LOCK_NB`) |
 | `src-main` | fast-forward of `W/src` | 300 s, then 4 |
 | `serve` | one `serve` instance | not waited; a second `serve` is refused (2) |
 | `toolchain` | one `toolchain import` or `nvos inputs import` (v7.3, 4.17) at a time, its partial directories against recovery, and its publish against `gc --apply` (4.4, v7.2) | not waited (`LOCK_NB`): an import is refused (2) when it is held; recovery skips `toolchain-partial` and `nvos-inputs-partial` entries (v7.3 revision 3); `gc` removes no toolchain in that run |
+| `post-<job-id>` | (v7.4 r4, review PT-34-2 should-fix 3) one post of a job's result at a time: `posts/<job-id>.json` and its board calls, for `result post`, `serve`'s retry and the job's own post step (4.9 step 14) | 240 s, then 4 (`result post`: error document `detail {step: "post-lock", timeout_s: 240}`; `serve`'s retry: taken `LOCK_NB` instead, on a `serve` worker thread, never the dispatch thread (16.11 D11); held → the record is left to the next 10-minute retry (v7.4 r5, review PT-01-26 nit 4); the job's post step: the post is left to `serve`'s retry, 4.13, and the job's status is unchanged). Never removed: one empty file per posted job, like the post records (3.2) |
 
 **Lock order (v7.1, review PT-01-7 F2; completed in v7.2).** A process that holds more than one of these locks takes
 them in the order
 
 `serve`, `scheduler`, `slot-<slot>`, `work-<card>-<n>`, `mirror`, `src-main`, `artifact-<key>`, `versions`,
-`toolchain`, `ledger`
+`toolchain`, `post-<job-id>`, `ledger`
 
-and never waits for an earlier one while holding a later one. A lock taken only with `LOCK_NB` (`serve`,
+and never waits for an earlier one while holding a later one. `post-<job-id>` (v7.4 r4) is waited for holding at
+most `serve` or the job's own `slot-<slot>`, and its holder takes no other lock (a post appends nothing to the
+ledger). A lock taken only with `LOCK_NB` (`serve`,
 `work-<card>-<n>`, `toolchain`, `slot-<slot>`, and `artifact-<key>` in recovery) never waits, so it cannot close a
 wait cycle; its place in the order says which locks its holder may still wait for.
 
 - `serve` is held for the daemon's lifetime; everything `serve` does follows the rest of the order.
 - `slot-<slot>` is taken `LOCK_NB` by the job that admission (under `scheduler`) marked as the slot's lease, and held
-  for that job. A run job holding it may later wait for `scheduler` for a slot state transition: this is allowed
+  for that job: the process that runs the job (a `serve` worker thread or the CLI) opens the file itself, with its own
+  open file description, after `scheduler` is released and before the job's next step; `EWOULDBLOCK` there is
+  `internal` (70) (v7.4 r3, 16.11 D2). A run job holding it may later wait for `scheduler` for a slot state transition: this is allowed
   because `slot-<slot>` is never waited for (v7.2).
 - `artifact-<key>` and `versions` (v7.2 revision 2, F1; PT-06-2 review finding 4). A build job takes
   `artifact-<key>` after admission has released `scheduler`, and does whatever it needs under `mirror` (for example
@@ -3823,11 +3934,17 @@ wait cycle; its place in the order says which locks its holder may still wait fo
   build) passes its heavy-step admission after any `artifact-<key>` of the job is released, so no holder of
   `artifact-<key>` waits for `scheduler` (v7.3 revision 8, review PT-01-18 N5). Once it holds
   `artifact-<key>`, it checks again whether the key is published and, if so, reuses it (4.3); `--verify-repro` side A instead
-  releases it and compiles anyway (4.3 "Side A and `artifact-<key>`", v7.3 revision 9, review PT-01-19 F4). A
-  run job does its
-  artifact step (4.9 step 2) before its slot lease (step 3), so it holds no lock while it waits for
-  `artifact-<key>`; in particular a holder of `slot-<slot>` never waits for `artifact-<key>`, although `slot-<slot>`
-  comes earlier in the order. The same holds for the base side of `--compare` (4.3) (v7.2 revision 3, N6, nit 4).
+  releases it and compiles anyway (4.3 "Side A and `artifact-<key>`", v7.3 revision 9, review PT-01-19 F4). **Run
+  jobs (v7.4 r3, PT-22-1 review D2; replaces the v7.2 revision 3 sentence, which contradicted 8.6's `no-slot`
+  admission reason).** A run job is leased its slot at admission (4.9 step 1) and holds `slot-<slot>` while it does
+  its artifact step (step 3), so it may wait for `artifact-<key>` (and for `scheduler`, for that build's heavy-step
+  admission) while holding `slot-<slot>`. This follows the order (`slot-<slot>` comes before both `artifact-<key>`
+  and every lock but `serve` and `scheduler`) and `slot-<slot>` is only ever taken `LOCK_NB`, so it closes no wait
+  cycle. The cost is a slot held idle during a cache-miss build; usually a run's artifact is already published by
+  its gate (a cache hit). The base side of `--compare` (4.3) holds no slot.
+- **v7.4 r1 (16.3).** `gc --apply` holds `scheduler` with `mirror` (taken `LOCK_NB`) for its WIP ref re-read and one
+  `git update-ref --stdin` deletion (30 s), the only git command allowed under `scheduler`; with `toolchain`
+  (`LOCK_NB`) for its toolchain re-read and renames; and with `artifact-<key>` (`LOCK_NB`) around an artifact removal.
 - `toolchain import` and `nvos inputs import` (v7.3; revision 3, review PT-01-13 R4) take `toolchain` while they still hold `scheduler`, and afterwards hold only `toolchain` and
   `ledger`. Recovery and `gc --apply` hold `toolchain` only around their `toolchain-partial` or toolchain removals,
   and take no lock but `ledger` while holding it.
@@ -3853,7 +3970,7 @@ Recovery runs at the start of every `rounds` process that takes the `scheduler` 
 the `scheduler` lock for the whole recovery and takes the `ledger` lock **only around each append** (8.1), never
 across a kill wait, `wineserver -k` or a recovery hook (v5, review PT-01-4 S7). Commands that only append to the
 ledger therefore keep working during a long recovery; commands that need `scheduler` wait for it under its 30 s
-limit (8.2). Recovery takes the `mirror` lock only inside rule (e), around each mirror read or ref update, never for
+limit (8.2; a job's end steps 1 and 5 wait without a limit, v7.4 r6, 16.11 D5). Recovery takes the `mirror` lock only inside rule (e), around each mirror read or ref update, never for
 the whole pass (v6, review PT-15-2 A5).
 
 **The `mirror` rule PT-15 must meet** (v7.3 revision 3; the routing item "PT-15 `recover()` holds `mirror`" of reviews
@@ -4018,6 +4135,20 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
   from `/proc/self/status` (1.4 allows no `getuid`), since Wine
   runs as the job's user; any other read error is the cause `scan-error`. No signal is used for the test (no
   `kill(pid, 0)`, 1.4). `S(P)` returns `{pid, comm}` of each match.
+  **Empty environments (v7.4 r2, 16.7; review PT-01-23 B5, PT-15-8 review N4).** A process that is not a zombie and
+  not a kernel thread (flag `PF_KTHREAD`, `0x00200000`, in field 9 of `/proc/<pid>/stat`, parsed after the last
+  `)`) and whose environ reads empty is *unknown*: it may be inside `execve` (for example a `setsid wine foo &`
+  client of a step that has just exited). `S(P)` re-reads each unknown process every 100 ms for up to 1 s and
+  judges it by its first non-empty read; all unknown processes of one scan share one 1 s window (v7.4 r3, nit 4), so n
+  of them cost at most 1 s per scan; one that still reads empty after 1 s has an empty environment and does not
+  match (an `env -i` process cannot carry `WINEPREFIX=<P>`, and treating it as `scan-error` would let any such
+  process on aiswarm fail every job's Wine stop). A read error during a re-read follows the rules above. This
+  applies to every use of `S(P)`: procedure steps 2, 3 and 5, the stops after builds and gate Wine suites, the
+  job-end stop, recovery's stop and `recover --retry`. It does not change recovery's single `ROUNDS_STEP` marker
+  scan of "Only a `spawning` line" below, nor the recorder reaper (9.8). Test (PT-15): a stubbed scan source in which
+  the carrier reads empty for 300 ms and then shows `WINEPREFIX=<P>` gives a non-empty `S(P)`; a process that reads
+  empty for 2 s gives an empty `S(P)` after 1 s. Mutant: an empty read taken as "no match" without the re-read
+  (caught by the first test).
 
   *Procedure* (all of it under the job's existing locks; at most one `wineserver -k` per attempt):
   1. If `scratch/wine` does not exist, the stop is done.
@@ -4133,7 +4264,14 @@ guest reset, covered by the standing permission once the evidence is preserved.
 
 ### 8.4 Timeouts and failure statuses
 
-Defaults live in `tools/rounds/config/timeouts.toml` and can only be changed by a reviewed change. A step that exceeds
+The limits in this table are **constants in the tool's code** (v7.4 r5, PT-07-10 review N3: there is no
+`config/timeouts.toml`; nothing needs runtime tuning). A limit changes only by a reviewed change to this table and to
+the code in the same patch, so the installed tool ID (and the gate cache key, 4.5) covers it. The only configured
+limits are the per-suite `timeout_s` of `gate.toml` (6.4) and the test manifest `timeout_s` (6.9; reference
+captures use theirs), as their rows say; the host `child start` limit is derived from the deployed Edi
+`agent_timeout_s` (16.2), which is Edi's setting, not an aiswarm file. The intervals in `rounds.toml` `[budget]`
+(`admitted_grace_s`, `disk_poll_s`, 5.1) are not 8.4 limits and stay configured (v7.4 r6, nit 7). Tests may pass shorter limits through the code's test seams, never through
+configuration or the environment. A step that exceeds
 its timeout is killed (process group with `SIGKILL` after `SIGTERM` and 10 s, or the runner's job object) and gets the
 listed status. For a host call, the timeout covers the whole SSH command, including connecting.
 
@@ -4142,8 +4280,8 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | admission wait | none (the job stays queued; reason shown in `queue`) | n/a |
 | mirror fetch, clone, WIP push | 300 s | infra |
 | artifact build (one key) | 3600 s | infra on timeout; fail on a compile error |
-| repro second build | 3600 s | infra |
-| toolchain verify | 600 s | infra on timeout; refused (2) on a mismatch |
+| repro second build (`--verify-repro` side B) | 3600 s | infra on timeout and on a compile error (v7.4 r5, 4.3) |
+| toolchain verify | 600 s | before the job exists: refused (2) on a mismatch, infra (4) on timeout; after the job exists (a build job's check before a compile or a side): infra (4) with infra event `toolchain-unverified` and `summary` `refused: toolchain <digest> modified: <path>`, or `refused: toolchain <digest> unverified: <message>` for a check that cannot finish (v7.4 r5, PT-09-4 review F1, 4.3; v7.4 r6, nit 3); the gate as its own row |
 | Wine stop (3.3 step 3, 8.3 b, `recover --retry`; v7.3 revision 6, review PT-01-16 F6): `wineserver -k` exit wait; `S(P)` poll after it, or without a verified toolchain; `open_inventory` | 30 s; 30 s; 600 s | cause `kill-timeout`; cause `server-alive` or `toolchain-unverified`; cause `toolchain-unverified` (`TimedOut`). At a job end: `internal` (70) and the job is kept for recovery; after a build or a gate Wine suite: `infra` (4) (the result's status; the process exit follows 3.3 step 3, 4.3; v7.3 revision 11, review PT-01-21 N3), and no later build or Wine suite of the job starts (4.3 "Wine stop after a build", 6.4; v7.3 revision 9); in recovery: `failed` `keep = true`; in `recover --retry`: exit 4 `outcome: "kept"` |
 | `recover --retry` (whole command, v7.3 revision 6) | `scheduler` 30 s + the recovery pass of step 2 (8.3) + the Wine-stop row (v7.3 revision 7, review PT-01-17 N7) | 4 (error document) for the `scheduler` wait; otherwise as the Wine-stop row |
 | `gen` (whole command, 4.18; also each generator inside `generated` and `gen-parity`) | 120 s | infra (4) for `rounds gen`; the suite fails |
@@ -4165,7 +4303,7 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | SSH connect (inside any host call) | 30 s | infra |
 | host `status`, `audit`, `slot status` | 120 s | infra |
 | host `child reset` | 300 s | infra |
-| host `child start` | 900 s per attempt, 2 retries | infra after retries |
+| host `child start` | 1,080 s per attempt (`agent_timeout_s`, deployed 900 and refused above it, + 180 s; v7.4 r2, 16.2), 2 retries | infra after retries; a step timeout as 16.2's timeout row |
 | host `child stop` (clean) | 300 s | infra; the slot becomes `needs-reset` |
 | host `child stop --hard`, `child release` | 120 s | infra; the slot becomes `quarantined` (`uncertain-guest`) |
 | host `media insert`, `media eject` | 120 s | infra |
@@ -4237,8 +4375,9 @@ Before the job starts, the tool resolves every output path, prints it, and refus
 before `artifact-<key>`, 8.2, v7.2 revision 3, N6; a build cache hit (4.3: a plain build without `--verify-repro` whose key is
 published) is not a heavy step and takes no sample, neither at job start nor before the step; `--verify-repro` and
 `--compare` are never cache hits and measure before each compile, 4.3, v7.3 revisions 6 and 7; a compile that takes
-no `artifact-<key>` measures after the job has released any `artifact-<key>`, v7.3 revision 8), the tool measures,
-under the `scheduler` lock:
+no `artifact-<key>` measures after the job has released any `artifact-<key>`, v7.3 revision 8), the tool measures
+(v7.4 r3, PT-22-1 review D7: the 1 s CPU sample is taken **before** `scheduler` is taken, once per scheduler pass or
+heavy-step check, never once per candidate; memory and disk are read under `scheduler`; 16.11):
 
 - CPU busy % over 1 s, from `/proc/stat`;
 - memory use, as `1 - MemAvailable/MemTotal`;
@@ -4246,6 +4385,8 @@ under the `scheduler` lock:
 
 It then computes the projected load. `recent` is every project job that was admitted, or started a heavy step, within
 the last `admitted_grace_s` (60 s) and is still live. A job admitted this recently may not show in the measurement yet.
+`recent` is one shared durable list, `state/recent-admissions.json` (3.2, 16.11 D7), read and written by
+`rounds-core::admission` for every admission and heavy-step check, in the CLI and in `serve` alike.
 
 ```
 projected_cpu% = measured_cpu% + 100 × (Σ cpus(recent) + cpus(planned)) / ncpu
@@ -4273,7 +4414,8 @@ the infra event `admission-wait` and is retried when a job ends, or after 30 s. 
 **Durable admission waits (v7.3 revision 3, PT-22-1).** A waiting envelope has no `infra_events` (3.2), so the wait
 is kept in the queue file's `wait` field: on each refused attempt the scheduler rewrites `queue/<job>.json`
 atomically with `wait.first_utc` (set once), `last_utc`, `count` and `last_reason` (`cpu`, `memory`, `disk`,
-`host-stopped`, `no-slot`, `edi`). At admission the job gets exactly one infra event `admission-wait`
+`host-stopped`, `no-slot`; `edi` is never a queue reason since v7.4 r3: an Edi refusal happens after admission and
+is waited in place, 16.11 D3). At admission the job gets exactly one infra event `admission-wait`
 (`step: "admission"`, `detail: {first_utc, last_utc, count, last_reason}`), and `admission.waited_ms` is admission
 time minus `queued_utc`. Both survive a `serve` restart. A job admitted at its first attempt has `wait: null` and
 no event.
@@ -4299,8 +4441,11 @@ broker (`vgpu_c04_broker.py` `effective_limits` and `capacity`) for that slot:
 
 The check runs under the Edi `ledger.lock`, the only lock the installed `vgpu-rounds` copies use, so two starts
 cannot both pass it. The new tool neither creates nor needs `/mnt/vgpu/.admission/`. A shortfall refuses the start
-(host exit 2). The job stays
-queued with `admission-wait` (it is not `infra`). The numbers are returned in `admission.edi`. The deployment values
+(host exit 2 with `data.admission` non-null, 10.1). The job is already admitted and holds its slot lease: it does not
+go back to `state/queue/`, it waits in place with `admission-wait` (it is not `infra`) as 16.2's capacity row and
+16.11 D3 say (v7.4 r3; revision 2's "stays queued" is withdrawn). The numbers of the check that let the start
+proceed are returned in `data.admission` and written to `admission.edi` (the job's `admission` block is otherwise
+fixed at admission). The scheduler takes no Edi snapshot before admission and makes no SSH call under `scheduler`. The deployment values
 (`cpu_quota`, `cpu_period`, `memory_high`, `memory_max`, `min_disk_gib`, `min_gpu_mib`) are read on Edi from
 `/mnt/vgpu/config.json` key `admission`. PT-18 records their present values from the deployed broker and writes them
 there with `rounds host init`/`adopt`.
@@ -4838,7 +4983,8 @@ helper's stdout.
   `cleanup {keep_job_id}` removes every directory under `<work>\media\` and `<work>\tests\` except those named
   `keep_job_id`. The tool calls `cleanup {keep_job_id: <job>}` at the start of a guest job (before any `put`), which
   clears leftovers of jobs that ended without cleanup, and `cleanup {keep_job_id: null}` at job end after evidence
-  collection. A failed cleanup is an infra event only. `C:\ProgramData\rounds\` holds only the runner's own files.
+  collection. A failed cleanup is an infra event only. `C:\ProgramData\rounds\` holds only the runner's own files;
+  the binary is `C:\ProgramData\rounds\bin\rounds-runner.exe` (v7.4 r2, 16.1).
 - **Write policy.** `put` targets must be below `<work>\media\` or `<work>\tests\`. `exec` children may write
   anywhere their token allows; the runner itself writes only below `<work>` and `C:\ProgramData\rounds\`.
 - **Read policy** (`get`, `hash`): below `<work>`, `C:\ProgramData\rounds\`, `C:\Windows\MEMORY.DMP`,
@@ -5005,17 +5151,20 @@ PT-11's live binding check is the `install` case's `driver_files`/`hash` compari
      environ reads empty for the first scans and shows the token after 2 s signals that group; a first scan with no
      carrier still scans until 10 s.
      Mutants: ending the phase at the first empty scan (caught by the second test); a process whose environ read
-     empty is not scanned again (caught by the first test; v7.3 revision 9, review PT-01-19 N4). A scan failure
-     (for example `/proc` unreadable) that persists to the end of the `SIGKILL` phase is not an error return: `R`
-     appends the line with `survivors` listing the last known carriers, and the session stops even when that list is empty. Then it sends `SIGKILL` to the group of every process that a
-     fresh scan still finds carrying the token, and rescans for up to 10 s more. A group is signalled only while a
+     empty is not scanned again (caught by the first test; v7.3 revision 9, review PT-01-19 N4).
+     Then it sends `SIGKILL` to the group of every process that a
+     fresh scan still finds carrying the token, and rescans for 10 s more (v7.4 r1, 16.7: the full window, no early
+     end on an empty scan). A failure of the scan at the deadline (retried every 100 ms for at most 1 s, v7.4 r2,
+     16.7) is not an error return: `R` appends the line with `survivors` listing the last known carriers and
+     `scan_failed: true`, and the session stops even when that list is empty. A group is signalled only while a
      scan shows a member carrying the token (the proof rule of 8.3 b). The `pgid` from `P` is recorded, never
      signalled on its own. This also covers a kill between the spawn and `P`, and nested wrappers' groups below it.
      Group kills go through `kill_group` (`pgid <= 1` refused) (v7.2 revision 3, N4). Before appending, `R` reads
      `ROUNDS_RECORD_LOG`; if a line with `call` equal to `<t>` already exists (`W` appended and died before `D`), it
      appends nothing (v7.2 revision 3, N5). Then it appends the line with `call` = `<t>`, `exit`, `signal`,
      `stdin_sha256`, `stdout`, `stderr` null and `cancelled: {cause: "wrapper-ended", pgid (int or null), term_sent:
-     bool, kill_sent: bool, survivors: [pid..], units: [..]}`. `term_sent`/`kill_sent` mean that at least one group
+     bool, kill_sent: bool, survivors: [pid..], units: [..], scan_failed: bool}` (`scan_failed` v7.4 r1, 16.7; a
+     recorder refusal exits 125 or 127, 16.7). `term_sent`/`kill_sent` mean that at least one group
      was signalled with that signal. `survivors` lists the processes still carrying the token after the last rescan
      (normally empty; non-empty stops the session).
   5. **Units.** A transient unit started by `systemd-run` runs under the service manager, outside the process tree
@@ -5086,10 +5235,10 @@ The group:
 
 ```
 rounds host init | adopt | status | audit | gc [--apply] | ledger compact
-rounds host slot define <N> | undefine <slot> | display <slot> vga|ramfb
-rounds host base import <dir> --src <commit> [--note <t>] | publish <id> | build [--package <iso>] [--pins <f>] [--support <iso>] [--skip-tidy] [--publish] [--recipe <file>]
+rounds host slot define <N> | --slot <slot> --job <job-id> | undefine <slot> | display <slot> vga|ramfb     (--slot: v7.4 r1, 16.1; --job: v7.4 r2, 16.1)
+rounds host base import <dir> --src <commit> [--note <t>] | publish <id> | list | build [--package <iso>] [--pins <f>] [--support <iso>] [--skip-tidy] [--publish] [--recipe-json <json> --runner-sha256 <hex>]   (list, --recipe-json: 16.1)
 rounds host round open | close
-rounds host child start <slot> | stop <slot> [--require-clean|--hard] | reset <slot> [--start] | release <slot> [--evidence <f>...] [--failed]
+rounds host child start <slot> [--job <job-id> --attempt <1..3>] | stop <slot> [--require-clean|--hard] | reset <slot> [--start] | release <slot> [--evidence <f>...] [--failed]   (--job/--attempt: v7.4 r2, 16.2)
 rounds host media insert <slot> <iso-path> | eject <slot>          (new: replaces hand `virsh change-media`, PLAN6 "Not yet done")
 rounds host runner <slot>                                          (frame relay, 9.1)
 rounds host journal follow --since <cursor>                        (Xid watcher feed, 8.8)
@@ -5099,7 +5248,12 @@ rounds host put <path> | get <path>                                (file transfe
 ```
 
 - **Exit codes.** The host group keeps the old exit codes: 0 done, 1 error, 2 refused, 3 domain ended before the agent
-  answered. With `--json`, it prints one object `{schema:"rounds.host/1", ok, exit, refused_reason, error, tail: [..], data}`.
+  answered, plus 64 usage (v7.4 r3, review PT-01-24 S5: a malformed argv, for example `--slot` without `--job`,
+  `--job` without `--attempt`, or `--attempt` outside `1..3`; the old tool's argparse exited 2 for these). aiswarm never
+  sends a malformed argv, so it maps any host 64 to `internal` (70). **Capacity refusal (v7.4 r3, A3):** the 8.6 Edi
+  capacity shortfall of `child start` is exit 2 with `data.admission` = the 8.6 numbers (the object that becomes
+  `admission.edi`, 6.1); every other refusal has `data.admission` null. A successful `child start --job` also returns
+  `data.admission` (the check that passed). With `--json`, it prints one object `{schema:"rounds.host/1", ok, exit, refused_reason, error, tail: [..], data}`.
 - **Calling it.** The aiswarm side calls the group as
   `ssh -o BatchMode=yes -o ConnectTimeout=30 <edi> /usr/local/libexec/rounds/current/rounds host <argv>`. With the
   forced command from PT-32, the argv travels as one JSON array on stdin (`--stdin-argv`).
@@ -5108,16 +5262,24 @@ rounds host put <path> | get <path>                                (file transfe
   - It reads input files only below `/mnt/vgpu` and the read-only input roots in `/mnt/vgpu/config.json` key
     `input_roots` (default `["/mnt/support"]`). This keeps today's
     `base build --support /mnt/support/virtio-win-0.1.302.iso`.
-  - `put` writes only under `/mnt/vgpu/slots/<slot>/media/`, and `get` reads only under `/mnt/vgpu/evidence/` and
-    `/mnt/vgpu/dumps/`.
+  - `put` writes only under `/mnt/vgpu/slots/<slot>/media/` and to the exact path
+    `/mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe` (`<tool-id>` 40 lowercase hex; v7.4 r2, 16.1), and `get`
+    reads only under `/mnt/vgpu/evidence/` and `/mnt/vgpu/dumps/`.
   - Anything else is refused (2).
+  - **Job IDs (v7.4 r2, 16.1, 16.2).** `--job <job-id>` must match the job ID regex of section 2, else refused (2).
+    The first write a host command makes for a job below `/mnt/vgpu/evidence/jobs/<job-id>/` is preceded by the Edi
+    ledger `intent` line of kind `evidence`, id `evidence/jobs/<job-id>`, `paths` `[/mnt/vgpu/evidence/jobs/<job-id>]`,
+    and followed by its `created` line, both under `ledger.lock` (3.4); later commands of the same job find the entry
+    live and append nothing.
 - **Admission.** The admission rules (`machine-vgpuwork.slice`, `/machine/vgpuwork`) and the c04 broker's capacity
   check are ported (8.6). Retiring the broker's c04-only constants (round `r0009`, base `b0004`, ISO digest) is part
   of PT-18; they become ordinary slot state.
 - **Locks.** Every `rounds host` command that changes state holds `flock` on `/mnt/vgpu/ledger.lock` for each ledger
   read-modify-append, as the deployed tool does. Every command that names a slot also holds `flock(LOCK_EX)` on that
   slot's `/mnt/vgpu/slots/<slot>/slot.json` (opened read-only; the file exists and is ledgered by `slot define`) for
-  its whole duration, waiting at most the step's timeout. `base build` holds the c01 lock (the borrowed mdev).
+  its whole duration, waiting at most the step's timeout. `base build` holds the c01 lock (the borrowed mdev) and,
+  as deployed, `ledger.lock` for the whole build; this is safe only because all four slots are leased to the base job
+  and shut off (4.12, 16.1 "Parent", v7.4 r3).
 - **Cancellation.** The aiswarm side keeps the SSH stdin open for the whole call. `rounds host` treats EOF on stdin
   (the client died or was killed) as cancellation: it stops at the next point where no ledger event is half done,
   appends `failed` for any open `intent` it wrote, releases its locks and exits 1. A `put` that reaches EOF before
@@ -5200,8 +5362,8 @@ coexistence mechanism: nothing else is expected to write.
    `rounds slot define c04` (the runner channel). **Named exception to testing rule 6** ("first live use is on c04
    only with the other slots idle"; v5, review PT-01-4 S8 i): `base build` runs the builder domain `c00` on c01's
    mdev (4.12), so it is the first live guest other than c04. It is allowed only when stages 1–3 have passed on c04,
-   c01 is idle and under custody (its domain shut off, not leased to any other job; the base job leases it, 4.12;
-   v6, review PT-01-5 N5), c02 and c03 are idle, and the coordinator or the
+   all four slots c01–c04 are idle and under custody (domains shut off, c04 included, not leased to any other job;
+   the base job leases all four, 4.12; v6, review PT-01-5 N5; v7.4 r3, review PT-01-24 A1), and the coordinator or the
    owner has confirmed this step on PT-29 before it starts. It stops on any Xid or uncertain guest state like every
    stage;
 5. `rounds child reset c04` onto the new base, `rounds child start c04`, then `rounds child runner-check c04`, then
@@ -5434,6 +5596,8 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 
 ## 14. How each card's "Done when" maps to this contract
 
+v7.4 revision 1: the items each card gains are listed in 16.9 and belong to that card's row below.
+
 | Card | Contract sections |
 |---|---|
 | PT-01 | This note; the latest `card-consistency-<n>.md` in `tmp/qualification-queue/PT-01/` |
@@ -5553,9 +5717,84 @@ and Edi admission; PT-33 with `gc` and `--report`; PT-16/PT-17 with recovery rul
 
 ### 15.2 Open
 
-**Open after v7.3 revision 11:** none for v7.3. Deferred to v7.4: review PT-01-21 N2 (a monotonic boundary under
-concurrent `gc --apply` runs) and N5 (a)–(c) (artifact removal against the 8.2 reuse re-check, the `--verify-repro`
-side B build log path, PT-18-6's recorder-refusal exit).
+**Open after v7.4 revision 6** (the Q1 and 16.10 D2 items unchanged from revision 3; the X01 order item added in
+revision 5; nothing added in revision 6).
+
+- **Owner question Q1 (pending owner confirmation).** Windows Update registry pins are written as the coordinator
+  directed: recorded by the first recipe build, inherited and checked by later builds, never set (16.1 "Registry
+  pins"). PT-29 builds against this rule; an owner answer that differs is a contract change.
+- **Coordinator action (16.10 D1, 16.12 F14).** X01 merge order: PT-34's reader patch accepting suite status
+  `not-run` merges no later than PT-12's writer.
+- **Coordinator action (16.10 D2).** Create the scratch card `PT-34 board recordings (scratch)` on the thread board
+  and name it on PT-34; PT-34's write recordings wait for it.
+- **Deferred to PT-21 (interim decision written, 16.8).** Collector input bindings, output names and status
+  mapping (PT-35-1).
+- **Possible later change (not open for v7.4).** A fixed toolchain mount point inside the build view, which would
+  make artifact keys relocatable across site roots (16.8, PT-09-2).
+
+**Closed in v7.4** (section 16): PT-29-1 questions 1–4 (16.1); PT-27-1 (16.2); PT-33-2, review PT-01-21 N2, N5 (a)
+and (b), and the review PT-01-22 mirror/toolchain admission gap (16.3); PT-12-3 review items a–f and PT-12-4 (16.4);
+PT-10-2 and the PT-12 dispatcher mapping (16.5); PT-11-1 (16.6); PT-18-6 Q1, Q2 (N5 (c)), the 9.8 N4 ruling and
+the PT-15-8 review N4 `S(P)` gap (16.7, 8.3 b); PT-09-2, PT-07-8, the §1 lint table (16.8); review PT-01-24
+A1–A3, S1–S7 (4.12, 10.1, 10.2, 16.1, 16.2); PT-34-1 review D1–D9 (16.10); PT-22-1 review D1–D11 (16.11);
+review PT-01-25 B1–B4, S1–S5, nits 1–7 (6, 7.2, 4.12, 5.1, 16.1, 16.10, 16.11); PT-38-10 F1, F5 (6.4); PT-34-2
+lock and ancestry (8.2, 16.10 D3); PT-12 F12, F14 (4.5, 16.12); review PT-01-26 B1, B2, S1–S3, nits 1–6 (6, 3.3, 4.12, 4.13, 6.1, 8.2, 16.2,
+16.10 D1, 16.11 D2, D5, D6, D9, D12, 16.12); PT-09-4 review F1 (4.3, 8.4); PT-07-10 review N3 (1.1, 1.6, 4.5, 8.4).
+
+**Coordinator decisions written in v7.4 revision 5** (2026-12-04, review PT-01-26, PT-09-4 F1, PT-07-10 N3):
+
+- **B1, baseline.** "Required" is measured against this contract at v7.4 revision 5; every later field within a
+  major is optional with a stated default; an absent optional object is absent, never `{}`. Ledger `retries` and
+  `boundary` absent → 0 (16.10 D1).
+- **B2, cancel race.** The job's end step 1 (status decision) runs under `scheduler` and checks the cancel
+  marker there (3.3, 16.11 D5).
+- **S1, waiting `base`.** In-process `child stop` is exempt from queue ordering; a host exit 2 of `base build`
+  returns each slot to its admission state (16.11 D2, D12).
+- **S2, leasable.** Defined once: `free` or `needs-reset`, with "lease with reset" (guest users) and "lease
+  without reset" (`child stop`, `slot define`, `base`) (16.11 D2).
+- **PT-09-4 F1.** A toolchain mismatch after a build job exists ends `infra` (4) with `toolchain-unverified` and a
+  `refused:` summary; a compile error in the `--verify-repro` second build is `infra` (4.3, 8.4). Confirms the
+  coordinator's provisional decision.
+- **PT-07-10 N3.** Step timeouts are constants in the code, listed in 8.4; there is no `config/timeouts.toml`
+  (1.1, 1.6, 4.5, 8.4).
+
+**Coordinator decisions written in v7.4 revision 2** (review PT-01-23 S4 and the coordinator's answers, 2026-12-04):
+
+- **PT-09-2.** An artifact key identifies bytes within one site root `W` (2.1, 16.8). A fixed toolchain mount point
+  is not adopted now and is recorded as a possible later change.
+- **PT-10-2 / PT-12.** A rejected verdict or a missing `default` → suite `fail`; a build failure on either side →
+  suite `fail` with that side's build log as the suite log; a Wine-stop failure and operational I/O errors →
+  `infra` (16.5).
+- **PT-12-4.** The gate worker and `Job::stop_wine` share PT-15's `stop_job_wine(state, job_id, digest)` (16.4 f);
+  the four capture validators are native-only, outside the offline `python-tests` (16.4 g).
+- **Windows Update pins (owner question Q1, pending owner confirmation).** Recorded by the first build, inherited
+  and checked by later builds, never set (16.1 "Registry pins"); see the changelog and "Open after v7.4 revision 6".
+
+**Coordinator decisions written in v7.4 revision 3** (2026-12-04):
+
+- **Board (PT-34-1 D2).** The board is always the configured thread board; the project board is unaddressable by
+  construction: no `board=` argument, `board` must be `"thread"`, every reply's `/board/kind` and `/board/id`
+  checked, every post preceded by a proving read (16.10).
+- **No coexistence (D9) applied to Edi evidence (review PT-01-24 A1, nit 8).** New-tool `evidence/jobs/*` entries
+  break the old tool's `round open`; accepted only because the old tool never runs after custody (3.4).
+
+**Coordinator decisions written in v7.4 revision 4** (2026-12-04, review PT-01-25):
+
+- **B1, readers.** Within a major, readers accept unknown fields and use stated defaults for absent optional fields
+  (including `queue_seq` on old queue files); they refuse type errors, missing required fields, out-of-enum values
+  and unknown majors. The tool's own documents survive `self install` (6, 16.10 D1).
+- **B2, `base build` waiting.** Queueing (`--no-wait`), which holds all four leases at admission (A1); without
+  `--no-wait` it is refused (2) unless admitted at once. In-process waiting was not chosen because an in-process
+  waiter has no queue position and freed slots would reach queued run jobs first (4.12, 16.11 D2, D6).
+- **B3, leasable.** `free` or `needs-reset` (r5 wording, review PT-01-26 S2: a lease holder that uses the guest
+  resets a `needs-reset` slot first; `child stop`, `slot define` and `base` lease without reset); used everywhere, `child reset`
+  included (16.11 D2, D9).
+- **B4, kept job.** PT-01-16 F3 stands: a case-2 kept job is refused (2) by `result show|verify|diff|post`; the
+  pending document's `state` set is unchanged (7.2, 16.10 D5).
+- **S1, head of line per resource class.** Slotless jobs pass a `no-slot` refusal; in-process jobs are ordered
+  after the queue while `serve` runs (16.11 D2, D6).
+- **PT-38-10 F1.** A `test_ctest_*` suite may have one `[[c_only]]` entry (6.4); PT-38 keeps it.
+- **PT-12 F12, F14.** No gate cache lock; a bad pointer is a miss; never-run suites are `not-run` (4.5, 16.12).
 
 **Coordinator decisions written in revision 11** (review PT-01-21):
 
@@ -5693,6 +5932,1039 @@ answers are written into the sections named (v7.3 revision 2):
 
 The umd-sweep row count (16 in the review, 18 `offline` rows on `c3eda5e6e`) is informational only. No rule depends
 on it, because `offline-goals` derives its goals from the inventory.
+
+## 16. v7.4 amendments (revisions 1 to 3)
+
+This section is the v7.4 contract text for the items listed in 15.2 "Closed in v7.4". Where an earlier section and
+this section differ, this section governs; each earlier section carries a one-line pointer here. The subsections are
+in the coordinator's priority order. Revision 2 (review PT-01-23) changes 16.1, 16.2, 16.3, 16.4 (a)–(c), (f), 16.5,
+16.6, 16.7, 16.8 and 16.9; the review's line references are to revision 1. Revision 3 (review PT-01-24, PT-34-1 and
+PT-22-1 review questions) changes 16.1, 16.2, 16.3, 16.4 (g), 16.9 and adds 16.10 and 16.11.
+
+### 16.1 Base recipes, `rounds.base-list/1` and single-slot define (PT-29; PT-29-1 questions 1–4)
+
+**Recipe file.** `tools/rounds/bases/<name>.toml`, installed as `config/bases/<name>.toml` (1.6). `<name>` matches
+`^[a-z0-9][a-z0-9-]{0,39}$` and equals the file stem. Every key below is required unless marked optional; an unknown
+key, a missing key or a wrong type is refused (2) by `base build` before any host call
+(`refused: recipe <name>: <key>: <problem>`).
+
+```toml
+schema = "rounds.base-recipe/1"
+parent = "b0003"                     # ^b[0-9]{4}$; a live, published base in the Edi ledger (see "Parent")
+
+[windows]
+build = 26300                        # int: HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion CurrentBuild
+ubr = 0                              # optional int: the same key's UBR; absent = recorded, not checked
+
+[virtio_win]
+iso = "/mnt/support/virtio-win-0.1.302.iso"   # below an input root of 10.1
+sha256 = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
+balloon_driver_version = "100.103.104.30200"   # DriverVersion of the balloon device's bound driver
+
+[runner]
+tool_id = "<40 hex>"                 # a rounds tool ID installed under tmp/tool/<tool-id>/ on aiswarm
+
+[signing]
+testsigning = true                   # bcdedit {current} testsigning Yes
+
+[autologon]
+user = "micky"                       # Winlogon AutoAdminLogon "1" and DefaultUserName = user
+
+[power]
+fast_startup = false                 # Session Manager\Power HiberbootEnabled REG_DWORD 0
+
+[[registry]]                         # zero or more pins, never written by the build
+hive = "HKLM"                        # only HKLM
+key = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+name = "NoAutoUpdate"
+type = "REG_DWORD"                   # REG_DWORD | REG_SZ
+# value = 1                          # optional: check this literal
+# absent = true                      # optional: check that the value does not exist
+                                     # neither: inherited (see "Registry pins")
+```
+
+- **What the build sets and what it only checks.** A recipe build starts from `parent`: Windows, test signing,
+  autologon and every `[[registry]]` value are inherited from it and only **checked**. The build **sets** three
+  things, through the QEMU guest agent (below): the runner (always), the balloon driver and `BalloonService` (when
+  the version differs) and `HiberbootEnabled = 0`. The deployed support build (`vgpu_rounds.py`
+  `_base_build_locked`, `:814`, with `BALLOON_PS`, `:476`) sets only the balloon; it never writes
+  `HiberbootEnabled`, which the deployed tool writes only in the package install script (`INSTALL_PS`, `:523`).
+  Writing it in a recipe build is therefore new, not a port.
+- **Parent.** `parent` must name a base whose Edi ledger entry `base/<id>` is live and has a `published` line;
+  otherwise the host refuses (2) with `parent <id> is not a live published base`. It need not be the deployed
+  tool's current base: `_base_build_locked` always builds from `current_base()` (`:821`, the newest published base),
+  while a recipe names its parent so that the build follows from the recipe alone. The host holds `ledger.lock` for
+  the whole build, as deployed (`base_build`), so the parent cannot be retired meanwhile. **Slot exclusion (v7.4 r3,
+  review PT-01-24 A1).** Holding `ledger.lock` for hours is safe only because no slot is active: the deployed
+  `base_build` refused whenever a round was open (`:816–817`), so no slot ever ran during a build, and the new tool
+  opens no rounds after custody (10.2). So `base build` needs **all of c01–c04** idle, not leased to any job and their
+  domains shut off; the aiswarm scheduler leases all four to the base job for its duration (4.12, 16.11), and
+  `rounds host base build --recipe-json` refuses (2) `refused: slot <slot> is not shut off` for any slot domain that
+  is not `shut off` (checked under `ledger.lock` at step 1). This is a named exception to 10.1 "Locks" (lock held per
+  read-modify-append). The per-append alternative was rejected: it would need its own exclusion for the parent
+  (`_retire_bases` skips only a base backing a live qcow2, `:776–779`) and for the host `gc --apply`, which discards a
+  pending `build` entry whenever c00 is shut off (`:1503–1509`), as it is during step 11's copy. Test (PT-22/PT-29): a
+  run job queued during a base build is not admitted until the base job ends. Mutant: only c01 leased (caught: the
+  queued job is admitted).
+- **Windows build granularity.** `windows.build` pins `CurrentBuild` (26300 from archived #121 evidence; the
+  `10.0.26100.9818` value in `d3d9-hal-caps.md` is a DLL file version and is not used). `CurrentBuild` is `REG_SZ`;
+  the gate parses it as a decimal integer (anything else is a mismatch with `actual` the raw string) and compares it
+  with `windows.build`. `ubr` (`REG_DWORD`) is optional because no UBR has been recorded; when absent, the observed
+  UBR is recorded in `components.windows_build` only. `components.windows_build` is the string
+  `10.0.<CurrentBuild>.<UBR>`, the form 6.3 binds against.
+- **Registry pins (owner question Q1, pending owner confirmation; written as the coordinator directed:
+  record-then-check, never set; see 15.2 and the changelog).** A `[[registry]]`
+  entry with `value` checks that literal (`REG_DWORD`: integer; `REG_SZ`: string); with `absent = true` it checks
+  that the value does not exist; `value` and `absent` together are refused (2). An entry with neither is
+  **inherited**: when the parent's `base.json` `components.registry` has an entry with the same `hive`, `key` and
+  `name`, the gate checks that the observed `{type, value}` equals the parent's recorded one (absence included, with
+  `expected` the parent's record); otherwise the build only records it. No pin is ever written: the schema has no
+  `set` flag. So the first recipe build records the values its parent carries, and every later build from a recipe
+  base checks exactly what was recorded, without a recipe edit. No policy export exists (PT-29-1), so the first
+  recipe lists, under `SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU`, the Microsoft-documented Windows
+  Update policy values `NoAutoUpdate`, `AUOptions` and `NoAutoRebootWithLoggedOnUsers` (all `REG_DWORD`), each
+  without `value` or `absent`. Recording uses `registry_get` (9.4.2): a missing value is recorded as
+  `{hive, key, name, type: null, value: null}`, and a missing key (`not-found`) records each of its listed values
+  that way. An observed type other than the recipe's `type` is recorded as observed and, for a checked pin, is a
+  mismatch.
+- **Runner tool ID.** Not an owner decision: the coordinator writes the tool ID installed on aiswarm when the first
+  recipe is written (`tmp/tool/current`). `base build` refuses (2) when `tmp/tool/<tool-id>/rounds-runner.exe` does not
+  exist.
+- **Canonical recipe and digest.** `base build` converts the TOML to canonical JSON (`rounds.base-recipe/1` object,
+  keys in code-point order at every level, `registry` in file order, an omitted optional key omitted, no whitespace,
+  UTF-8, no trailing newline). `recipe_sha256` is the SHA-256 of those bytes, so Edi can recompute it. The host
+  refuses (2) when the canonical form of what it parsed differs byte for byte from what it received. `--recipe
+  <file>` in 10.1's grammar is replaced by `--recipe-json`.
+
+**Calls from aiswarm** (`rounds base build --recipe <name> [--publish]`, 4.12):
+
+1. Refuse (2) when `tmp/tool/<tool-id>/rounds-runner.exe` is missing; compute its SHA-256 `<rs>`.
+2. `rounds host put /mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe` (10.1, 3.4). On its first write of that
+   path the host appends `intent` and `created` of kind `input`, id `input/runner/<tool-id>`; when the file exists
+   with SHA-256 `<rs>`, the host keeps it, appends nothing and reports success; a file with another digest is refused
+   (2). This is not `slots/c00/media/`: the deployed `_base_build_locked` refuses a build while
+   `slots/c00/media` exists (`:839–841`, "leftover builder state"), and `media/` is attached as the CD-ROM ISO, so a
+   loose file there would never reach the guest.
+3. `rounds host base build --recipe-json <canonical JSON> --runner-sha256 <rs> [--publish]` (the argv travels as
+   one JSON array, 10.1), with the 8.4 `base build` limit. The host refuses (2) when
+   `/mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe` is missing or its SHA-256 differs from `<rs>`.
+
+`rounds host gc --apply` removes an `input/runner/<tool-id>` entry (`removing`/`removed`) when no **pending** `build`
+entry names it in `runner_input` (v7.4 r3, review PT-01-24 S2: `pending_build`, `vgpu_rounds.py:251–255`, op
+`intent`, `created`, `removing`, or `failed` with `keep`; a discarded build ends `failed` without `keep`, `:1528`, and
+no longer holds it). It removes the file, then `inputs/runner/<tool-id>/`, `inputs/runner/` and `inputs/`, each only
+when empty, under `ledger.lock` (as `_expire_evidence` removes an empty round directory, `:1389–1390`), so the ported
+`audit` reports no orphan `inputs` (S1). `put` creates these directories under `ledger.lock` after its `intent`
+line. Test: `host audit` is clean after `gc --apply` removes the last `input` entry; a runner named by a `failed`
+build without `keep` is removed. Mutant: the r2 rule "not `removed`" (caught by the second test). The runner's bytes
+stay inside every base disk, and its digest in `base.json`.
+
+**Host build sequence.** PT-29 ports `_base_build_locked` and changes only what this list says.
+
+1. **Preconditions as deployed** (`:814–846`): no open round, no pending `build` entry, `c00` shut off, the borrowed
+   mdev not in use, the disk budget; plus the parent rule above; plus `sha256sum <virtio_win.iso>` equals
+   `virtio_win.sha256` (refused (2) otherwise; the deployed support build checked no digest).
+2. **Balloon decision.** The balloon steps (6) run when the parent's `base.json` has no
+   `components.balloon_driver` (every legacy base, including today's) or it differs from
+   `virtio_win.balloon_driver_version`; otherwise they are skipped and no media is attached.
+3. **Build entry and files as deployed.** `intent` of `build/<bid>` with the deployed `paths` (`disk.qcow2`,
+   `nvram.fd`, `tpm-state`, `work.qcow2`, `domain.xml.tmp`, and `media` when step 6 runs), plus the fields
+   `tool: "rounds"`, `recipe`, `recipe_sha256` and `runner_input: "input/runner/<tool-id>"`. When step 6 runs, the ISO
+   is copied to `slots/c00/media/support.iso`, as the deployed `--support` build does (`:857–860`); nothing else is
+   ever written to `media/`. The deployed leftover check is unchanged: success removes every build path, failure
+   keeps them with `failed` `keep` until `rounds host gc --apply` (as deployed).
+4. **Domain and first boot.** The deployed builder XML plus the runner channel (3.4), with the media when step 6
+   runs; `_cold_start` and the agent wait (`agent_timeout_s`) as deployed.
+5. **Runner bootstrap (QGA).** See the step table.
+6. **Balloon (QGA)**, when step 2 says so, followed by `_clean_install_shutdown` and `_cold_start` (as deployed after
+   `BALLOON_PS`, `:891–897`).
+7. **Fast startup off (QGA).**
+8. **Tidy subset (QGA).** From `TIDY_PS` (`:548`) only what needs no script: `wevtutil.exe cl <log>` for `System`,
+   `Application`, `Setup`, `Security` and `Microsoft-Windows-Kernel-PnP/Configuration`, then `defrag.exe C: /L`
+   (retrim, the `Optimize-Volume -ReTrim` step). Their failures are recorded in `data.build.tidy` and do not fail
+   the build (the deployed script runs with `$ErrorActionPreference='Continue'`). Not ported: deleting old
+   `osvgpu-wddm.inf` packages (a base carries no driver package, 2.3) and deleting dumps, WER reports and
+   `C:\Windows\Temp` (only the build's own boots wrote there). `WORK_PS` is not ported: the work disk is converted
+   from the parent's formatted template (`:848`), and the gate checks `hello.work_volume` is `"W"`.
+9. **Restart.** `_clean_install_shutdown` (`virsh shutdown`, `shutdown_timeout_s`), then `_cold_start`. The runner
+   service starts with Windows.
+10. **Base gate (runner).** See "Base gate".
+11. **Finish.** `_clean_install_shutdown` replaces the deployed `_flush_and_kill` (which needs `FLUSH_PS`); then the
+    deployed copy into `bases/<bid>/` (`:920–934`), `base.json` (below), `--publish` as deployed.
+
+**QGA transport (steps 5–8).** Every call is `virsh qemu-agent-command <dom> --timeout <t> <json>` with a process
+timeout of `t` + 30 s, `t` = 30 s, as the deployed `Host.agent` (`vgpu_rounds.py:172–180`); a non-zero `virsh` exit
+or a reply without `return` is a failed call. A program runs as `guest-exec {path, arg, capture-output: true}` where
+`path` is the program itself (no PowerShell, no `cmd.exe`), polled with `guest-exec-status` every 1 s up to the
+step's limit, as `_guest_ps` polls (`:1194–1211`). A file moves with `guest-file-open`, `guest-file-write` or
+`guest-file-read` in 32,768-byte chunks (each write's `count` checked) and `guest-file-close`, as `w11_guest.py`
+`push_file`/`pull_file` do. `sc.exe`'s `name= value` arguments are two argv elements (`binPath=`, then the path).
+All programs are under `C:\Windows\System32\` unless the row says otherwise. In the table, double quotes mark one
+argv element that contains spaces; they are not part of the element (`guest-exec` takes an array; nit 1).
+**Misses in `balloon-locate` (v7.4 r3, review PT-01-24 A2).** On Windows, `guest-file-open` of a missing path is an
+agent error, so `virsh` exits non-zero (the deployed `Host.agent` returns `None`, `:177–179`; `w11_guest.py` `qga`
+raises, `:51–61`). In `balloon-locate` only, a `guest-file-open` that fails is a **miss** when a following
+`guest-ping` (`--timeout 5`, process timeout 35 s) succeeds; if `guest-ping` fails, the open is a failed call. No
+error text is parsed. Within a letter, probing stops at its first hit (`BALLOON_PS` `break`s after the first
+`$sub` that has `balloon.inf`, `:479–480`); every letter `D`..`Z` is probed, so that "exactly one letter" can be
+checked (v7.4 r4, review PT-01-25 nit 3). Test: a fake QGA in which only `E:\Balloon\w11\amd64\balloon.inf` opens
+gives `<src>` = `E:\Balloon\w11\amd64` after exactly 67 opens (3 for `D:`, 1 for `E:`, 3 each for the 21 letters
+`F:`..`Z:`), 66 pings (one after each failed open) and 1 close. Mutants: an open failure taken as a failed call;
+stopping at the first hit letter (caught: 4 opens).
+
+| Step | Call (argv after the program) | Limit | Accepted | Notes |
+|---|---|---|---|---|
+| `runner-write` | `guest-file-open` `C:\Windows\Temp\rounds-runner.exe` mode `wb`, writes, close | 30 s per call | every write's `count` | the staged file from `/mnt/vgpu/inputs/runner/<tool-id>/` |
+| `runner-query` | `sc.exe query RoundsRunner` | 60 s | 0 (exists), 1060 (`ERROR_SERVICE_DOES_NOT_EXIST`, new) | |
+| `runner-stop` (exists only) | `sc.exe stop RoundsRunner` | 60 s | 0, 1062 (`ERROR_SERVICE_NOT_ACTIVE`) | then wait 10 s (9.1: `SERVICE_STOPPED` within 10 s) |
+| `runner-move` | `robocopy.exe C:\Windows\Temp C:\ProgramData\rounds\bin rounds-runner.exe /MOV /IS /R:3 /W:2 /NP /NJH /NJS` | 120 s | bit 0 set and below 8 | `robocopy` creates the directory; exit 8 and above is failure |
+| `runner-verify` | `guest-file-open` `C:\ProgramData\rounds\bin\rounds-runner.exe` mode `rb`, reads to `eof`, close | 30 s per call | SHA-256 of the bytes = `<rs>` | |
+| `runner-service` | new: `sc.exe create RoundsRunner binPath= C:\ProgramData\rounds\bin\rounds-runner.exe start= auto`; exists: `sc.exe config RoundsRunner binPath= C:\ProgramData\rounds\bin\rounds-runner.exe start= auto` | 60 s | 0 | LocalSystem is `sc.exe`'s default account (9.1) |
+| `balloon-locate` | for drive letters `D`..`Z` in order: `guest-file-open` mode `rb` of `<L>:\Balloon\w11\amd64\balloon.inf`, then `<L>:\Balloon\w10\amd64\balloon.inf`, then `<L>:\balloon.inf` (the `BALLOON_PS` order), closing each opened handle | 30 s per call | exactly one letter with a hit | `<src>` = the first hit's directory; zero or several letters: failure `balloon media not found (<n>)` |
+| `balloon-pnputil` | `pnputil.exe /add-driver <src>\balloon.inf /install` | 300 s | 0, 3010 | as `BALLOON_PS` |
+| `balloon-unregister` (when `sc.exe query BalloonService` exits 0; that query has the `runner-query` limit, 60 s, and accepts 0 and 1060, nit 2) | `C:\Program Files\VirtioBalloon\blnsvr.exe -u` | 60 s | 0 | as `BALLOON_PS` |
+| `balloon-copy` | `robocopy.exe <src> "C:\Program Files\VirtioBalloon" blnsvr.exe /IS /R:3 /W:2 /NP /NJH /NJS` | 120 s | bit 0 set and below 8 | |
+| `balloon-register` | `C:\Program Files\VirtioBalloon\blnsvr.exe -i` | 60 s | 0 | |
+| `balloon-service` | `sc.exe config BalloonService start= auto` | 60 s | 0 | 1060: failure `BalloonService not registered` |
+| `fast-startup` | `reg.exe add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power" /v HiberbootEnabled /t REG_DWORD /d 0 /f` | 60 s | 0 | the `reg add` argv of `logon_ddi_trace.py:103` |
+| `tidy-log-<n>`, `tidy-retrim` | `wevtutil.exe cl <log>`; `defrag.exe C: /L` | 60 s; 600 s | 0 | failures recorded only |
+
+`BALLOON_PS`'s Authenticode checks (`Get-AuthenticodeSignature` status `Valid` on `balloon.cat`, `balloon.sys`,
+`blnsvr.exe`) are dropped: no in-box program reports Authenticode status without a script, and step 1's ISO digest
+pins the exact bytes of all three files, which is a stronger check; `pnputil` still verifies the package catalog when
+it installs. **Failure statuses.** A failed QGA call, an exit outside "Accepted", or a step over its limit fails the
+build as deployed (`_stop_builder`, `failed` with `keep`), host exit 1 with
+`data.build: {step, exit_code: int|null, stderr_tail: [str], detail: str}`. On aiswarm such a reply ends the base
+job `infra` (4) with infra event `host-command-failed` and `detail` = `data.build`.
+
+**Base gate (step 10).** The builder `c00` is not a slot, so there is no `rounds host runner c00`; the host opens the
+c00 runner channel socket named in the live domain XML (3.4) itself and runs one session with `rounds-core`'s runner
+client (the same code that aiswarm runs through `rounds host runner`, 9.1, 9.3) with the 8.4 runner rows:
+
+- `hello`: `runner_sha256` = `<rs>`, `work_volume` = `"W"`;
+- `registry_get HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion [CurrentBuild, UBR]` (Windows build);
+- `exec C:\Windows\System32\bcdedit.exe /enum {current}`: a line `testsigning` … `Yes` when `signing.testsigning`
+  (no such line, or `No`, when false);
+- `registry_get HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon [AutoAdminLogon, DefaultUserName]`;
+- `registry_get HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power [HiberbootEnabled]`;
+- `registry_get HKLM\SYSTEM\CurrentControlSet\Services\RoundsRunner [Start, ImagePath]` and
+  `…\Services\BalloonService [Start]` (`Start` 2, automatic);
+- the balloon version: `exec C:\Windows\System32\pnputil.exe /enum-devices` with the `/enum-devices` parser of 9.4.7,
+  exactly one `Instance ID` matching `^PCI\\VEN_1AF4&DEV_10(02|45)` (the `BALLOON_PS` pattern), then
+  `registry_get HKLM\SYSTEM\CurrentControlSet\Enum\<instance> [Driver]` and
+  `registry_get HKLM\SYSTEM\CurrentControlSet\Control\Class\<Driver> [DriverVersion]`, compared with
+  `virtio_win.balloon_driver_version`;
+- every `[[registry]]` pin.
+
+Any mismatch fails the build: no base is written, the host exits 1 with `data.build.mismatches: [{pin, expected,
+actual}]` and `data.build.pins: [{pin, expected, actual}]` (every compared pin; v7.4 r3), and the aiswarm job ends `fail` (1) with `base.gate.mismatches` (not a refusal). A runner session failure
+is `infra` (`runner-lost`).
+
+- **`base.json` on Edi** (written to `base.json.tmp` in the base directory, `fsync`, rename, `fsync` of the
+  directory; 8.1 rules on Edi): the deployed fields `id`, `parent`, `driver_version` (null: a base carries no driver
+  package, 2.3), `package_iso_sha256` (null), `gate`, plus `tool: "rounds"`, `recipe` (name), `recipe_sha256`,
+  `components: {windows_build: str, virtio_win: {iso, sha256}, balloon_driver: str, runner_tool_id: str,
+  runner_sha256: str, testsigning: bool, autologon_user: str, fast_startup: bool,
+  registry: [{hive, key, name, type: str|null, value: int|str|null}]}` (each pin as **observed**). `gate` is
+  `{result: "pass", ts, detail: {pins: [{pin, expected, actual}]}}` with `ts` the UTC time the gate ended, because
+  the deployed `base publish` requires `gate.result == "pass"` (`:761–762`); a failed gate writes no `base.json`.
+- **aiswarm `base` result block (v7.4 r3, review PT-01-24 S3; replaces 6.1's line).**
+  `{base_id: str|null, recipe: str, recipe_sha256: str, components: object|null, gate: {result: "pass"|"fail", ts:
+  str, detail: {pins: [{pin, expected, actual}]}, mismatches: [{pin, expected, actual}]} | null}`. `components` is
+  the whole `base.json` `components` object above (nine fields); `base_id` and `components` are null when no base was
+  written. `gate` is null when the build failed before step 10. Like every kind block, it is serialised with keys in
+  code-point order at every level (16.10 D4). Host exit 1 is mapped on aiswarm as: `data.build.mismatches` present and
+  non-empty → status `fail` (1) with `gate.result` `"fail"` and `gate.mismatches` = that list (`gate.ts` the reply
+  time, `detail.pins` the reply's `data.build.pins` or `[]`); otherwise → `infra` (4) with `host-command-failed`
+  (`detail` = `data.build`). On success `gate.mismatches` is `[]`.
+- **Recorded base (6.3 `base_recorded`).** A base is recorded when the Edi ledger has a live `base/<id>` entry, its
+  `base.json` parses and its `id` equals `<id>`. A legacy base built by the old tool (no `recipe`) counts as recorded
+  with `recipe` null; this keeps today's published base usable. The binding still compares the runner and
+  `windows_build` from `hello` (9.3), and a legacy base has no runner, so no run reaches binding on it.
+- **`rounds base list`** calls the new host command `rounds host base list` (read-only, no lock but a ledger read,
+  120 s, 8.4 host `status` row) and prints
+  `{schema:"rounds.base-list/1", bases:[{base_id, parent: str|null, published: bool, current: bool, recorded: bool,
+  recipe: str|null, recipe_sha256: str|null, components: object|null, created_utc: str|null}], exit_code: 0}`,
+  ordered by `base_id` ascending (code-point order). `current` is the deployed tool's current base; `components`
+  is null for legacy bases; `created_utc` is the ledger `created` line's `ts`. Host failure: exit 4 with the error
+  document of 4.0 (`detail: {step: "host base list", timeout_s}`).
+- **Single-slot define.** The host grammar becomes `rounds host slot define <N> | --slot <slot> --job <job-id>`
+  (exactly one form; both or neither is 64; `--slot` without `--job` is 64). `<N>` keeps the deployed meaning (the
+  first `N` slots of `config.json`, sorted) and is never called from aiswarm. `--slot c0N` defines or redefines
+  exactly that slot, holding its `slot.json` lock (10.1; for a slot not yet defined, the ledger lock only). It is
+  refused (2) when the slot is not in `config.json`, its mdev is not listed by `mdevctl list -d` (the deployed
+  refusal, `:642–643`), its domain is not `shut off`, the Edi ledger has a live `child` entry for the slot, or the
+  domain exists in libvirt without a ledger entry. It writes `slots/<slot>/domain.xml.tmp`, runs `virsh define`,
+  removes the file, and keeps the UUID (`virsh domuuid`) of a known domain; a new slot gets the deployed tool's
+  `intent`/`created` lines. A redefine appends no Edi ledger line for the slot (as deployed). The reply's `data` is
+  `{slot, domain, uuid, defined: "new"|"redefined", xml_sha256_before: str|null, xml_sha256_after}`; the domain XML
+  before (`virsh dumpxml --inactive`) and after is kept as `evidence/jobs/<job-id>/<slot>/define/{before,after}.xml`
+  (with the `evidence` ledger lines of 10.1 "Job IDs") and pulled to
+  `tmp/runs/<job>/evidence/host/define/{before,after}.xml`. aiswarm's `rounds slot define <slot>` (4.11) calls only
+  the `--slot` form, holds `slot-<slot>` (lease marked under `scheduler` at admission, 16.11), and writes a
+  `child` result with `action: "define"`.
+- **Tests (PT-29).** Recipe parse: every required key missing once (refused, mutant: a default for `windows.build`);
+  `value` with `absent` refused; canonical JSON golden bytes and `recipe_sha256` built twice in two directories; a
+  fake-QGA replay of the host build sequence (steps 5–8, built from the deployed reply shapes of `Host.agent` and
+  `w11_guest.py`; PT-18's recorded QGA exchanges replace them when they exist) that checks every argv of the step
+  table byte for byte and that nothing is written under `slots/c00/media/` but `support.iso`; one test per failure
+  status of the step table; the inherited-pin rule (parent recorded → checked, parent without the pin → recorded,
+  absent recorded → absent checked); a fake-host replay of `slot define --slot c02 --job <id>` that keeps the
+  recorded UUID and the 3.4 XML (balloon, runner channel) byte for byte; `base list` ordering and the legacy
+  `recorded` rule. Mutants: `--slot` defining every slot (the `<N>` path); `recorded` false for a legacy base; the
+  runner staged under `slots/c00/media/` (caught by the leftover-check replay); an inherited pin recorded but not
+  checked when the parent has it (caught by the inherited-pin test).
+
+### 16.2 Boot attempts: evidence, classification and state (PT-27; PT-27-1 NOTE)
+
+- **Attempts.** `child start` (and every start inside `run`, 4.9 step 6) makes attempts `a = 1, 2, 3` (`boot_retries =
+  2`, 4.11). Each attempt is one host call `rounds host child start <slot> --job <job-id> --attempt <a>` (10.1) and
+  one step in `steps.jsonl` named `child-start#<a>`, with the 8.4 limit `agent_timeout_s` + 180 s (1,080 s with
+  the deployed 900 s). In the normal case the limit exceeds everything the host does in one call (an overrun, for
+  example a hung `virsh start` under the deployed `Host.run` default of 600 s, `:103`, is the timeout row; v7.4 r3,
+  nit 3), so that a running-domain timeout
+  arrives as the host's exit 1 reply and not as a step timeout: TPM start (`_start_tpm`, at most 40 × 0.25 s),
+  `virsh start`, the agent wait (`_await_agent`, `agent_timeout_s`), the failed-start cleanup (`_end_failed_start`:
+  up to 3 state reads of 10 s with 2 s pauses, the 30 s shutdown grace, a 10 s reason read, `virsh destroy`, 3 more
+  reads, the TPM stop), the QEMU log tail and the evidence below (screenshot limit 30 s). The aiswarm limit is the
+  fixed 1,080 s; so that it stays valid, `rounds host child start --job` refuses (2) when Edi's `config.json` has
+  `agent_timeout_s` above 900 (`refused: agent_timeout_s <n> exceeds 900`). The bare `rounds host child start <slot>` (no `--job`,
+  deployed form) writes no job evidence and is never called from aiswarm; `--job` and `--attempt` come together
+  (one without the other is 64).
+- **Host reply.** On a failed start the port's `--json` reply has `exit` 3 or 1 and
+  `data.start: {settled_state: str|null, reason: str|null, cleanup: str, done: str, waited_s: int}`, taken from the
+  deployed `_end_failed_start` and `_raise_failed_start` (`vgpu_rounds.py:1021–1131`): `settled_state` is the state
+  after cleanup (`"shut off"`, `"running"`, `"idle"`, `"paused"` or null when unreadable), `reason` the
+  `virsh domstate --reason` text, `done` the cleanup sentence (for people; never parsed). `cleanup` is a
+  structured value the port sets from the branch it took:
+
+| `_end_failed_start` branch (`vgpu_rounds.py`) | `cleanup` |
+|---|---|
+| state still running or idle (`:1032`, "TPM unit kept for it") | `kept-running` |
+| shut off, TPM unit stopped (`:1056`, `done` "TPM unit stopped") | `tpm-stopped` |
+| paused with an expected reason or another `<state> (…)`, destroyed, confirmed shut off, TPM unit stopped (`:1055–1056`) | `destroyed` |
+| state unreadable (`:1030`); paused with an unreadable or unexpected reason (`:1039–1043`); state changed between reads (`:1044–1046`); not shut off after destroy (`:1052–1054`) — every "left as they are" / "left as it is" return | `left` |
+| exception during cleanup (`:1058–1059`) | `failed` |
+
+  A failure before `virsh start` returned and before any cleanup (for example `_start_tpm`'s "did not create its
+  socket") replies exit 1 with `data.start` null. A failure of `virsh start` or of the TPM check inside `_cold_start`
+  (`:1074–1083`) runs `_end_failed_start` (`except BaseException`, `:1080–1083`), so it replies exit 1 with
+  `data.start` filled from that call and is classified by its `cleanup` like any other row (v7.4 r3, review PT-01-24
+  S4). Only `_start_tpm`'s own failure, before the `try`, has `data.start` null.
+- **Classification (aiswarm side, per attempt),** keyed on `(exit, cleanup, reason)`; `settled_state` is recorded
+  but never decides a row:
+
+| Host outcome | Attempt class | Action |
+|---|---|---|
+| exit 0 (agent answered) | `ready` | done |
+| exit 3 (`cleanup` `tpm-stopped`, `reason` `shut off (shutdown)`) | `boot-retry` | capture, retry |
+| exit 1, `cleanup` `tpm-stopped`, `reason` `shut off (crashed)` | `boot-retry` | capture, retry |
+| exit 1, `cleanup` `kept-running` (agent timeout; domain and TPM unit left running) | `first-boot-failed` | capture with screenshot, `rounds host child stop <slot> --hard`, retry |
+| exit 1, `cleanup` `tpm-stopped`, `reason` `shut off (destroyed)` | foreign change | no retry; quarantine `foreign-change` (8.8), exit 5 |
+| exit 1, `cleanup` `tpm-stopped`, any other reason (`failed`, `unknown`, `migrated`, `saved`, `from snapshot`) | host failure | no retry; infra event `host-command-failed`, exit 4; slot `needs-reset` |
+| exit 1, `cleanup` `destroyed` (reason `paused (I/O error)`, `paused (crashed)`, `paused (unknown)`, or another `<state> (…)` such as `crashed (…)`) | host failure | no retry; infra event `host-command-failed`, exit 4; the domain is off and its TPM unit stopped; slot `needs-reset` |
+| exit 1, `cleanup` `left` or `failed`, whatever `settled_state` says | uncertain guest | no retry; quarantine `uncertain-guest`, exit 5 |
+| exit 1, `data.start` null | host failure | no retry; then as the timeout row's status check; infra `host-command-failed`, exit 4 unless that check quarantines |
+| exit 2, `data.admission` non-null (Edi capacity, 8.6; v7.4 r3, review PT-01-24 A3) | not an attempt | no evidence, no attempt counted: `boot.json` is rewritten without the entry and the attempt number is reused; the job keeps its slot lease and waits in place (16.11 D3): `last_reason` `edi`, retried after 30 s or when a job ends, within the job's deadline, cancellation checked at each retry; one `admission-wait` infra event with `step` `child-start#<a>` (`<a>` the reused attempt number; v7.4 r5, review PT-01-26 S3, as 16.11 D3) when it starts |
+| exit 2, any other refusal (`data.admission` null) | refusal | no retry; the job ends `infra` (4) with `host-command-failed` (a refusal mid-job is a broken precondition) |
+| exit 64 | — | `internal` (70): aiswarm sent a malformed argv (10.1) |
+| step timeout or SSH failure | `timeout` / `host-command-failed` | no retry: close the SSH session (host cancellation, 10.1), then `rounds host child status <slot>`: `shut off` → slot `needs-reset`; `running`/`idle` → `rounds host child stop <slot> --hard`, then `needs-reset`; any other state, an unreadable state or a failed stop → quarantine `uncertain-guest`, exit 5; otherwise the job ends `infra` (4) |
+
+  `first-boot-failed` is the kind for a running-domain timeout on **any** attempt (the name keeps #221's wording);
+  the `crashed` row is retried because the domain is off and its TPM unit stopped, the same end state as exit 3.
+  Before every retry the 8.8 Xid check runs; an Xid since the attempt started quarantines instead of retrying. After
+  attempt 3 fails with a retried class, the job ends `infra` (4), as 4.11 says.
+- **Evidence naming.** Host side (only with `--job`; the first write appends the `evidence` ledger lines of 10.1
+  "Job IDs"): `/mnt/vgpu/evidence/jobs/<job-id>/<slot>/start-<a>/` with `domstate.txt` (the reason line),
+  `qemu-tail.txt` (the deployed `qemu_log_tail`) and, for `cleanup` `kept-running` only, a screenshot written
+  before the reply by `virsh screenshot <dom> <path>` (30 s). `virsh screenshot` writes the format libvirt and QEMU
+  choose and prints its MIME type; the host names the file `screenshot.ppm` for `image/x-portable-pixmap`,
+  `screenshot.png` for `image/png`, else `screenshot.bin`, and records the printed type in `detail.screenshot_mime`.
+  A failed screenshot is recorded in `detail`, never retried. aiswarm pulls them to
+  `tmp/runs/<job>/evidence/host/start-<a>/` (same names; `evidence` kinds `log`, `log`, `screenshot`). The infra
+  event of the attempt has `evidence` = the screenshot when present, else `evidence/host/start-<a>/qemu-tail.txt`;
+  its `detail` is `{attempt: int, class: str, settled_state, reason, cleanup, waited_s, screenshot_mime: str|null,
+  files: [path, ...]}` listing every file of that attempt. One event per failed attempt, the last one included.
+- **Durable attempt state.** Before each attempt the job rewrites `tmp/jobs/<job>/boot.json` atomically (8.1):
+  `{schema:"rounds.boot/1", slot, attempts:[{attempt, step, started_utc, class: str|null, finished_utc: str|null}]}`
+  with the new entry's `class` null, and again with the class after it. The `child` result's `attempts` is the
+  length of that list. A killed job is never resumed (8.3); the `host-step` hook (8.3 f, PT-18) reads `boot.json`:
+  when the last entry has `class` null, it runs `rounds host child status <slot>` and, if the domain is not
+  `shut off`, `rounds host child stop <slot> --hard`; an unreadable state or a failed stop returns quarantine
+  `uncertain-guest`. Then `slot-lease` makes the slot `needs-reset` as before. The next job starts at attempt 1.
+- **Tests (PT-27, offline, fake host replies built from the deployed source's reply shapes; recorded replies from
+  PT-18 replace them when they exist).** One test per classification row and per `cleanup` value; a kill after
+  `boot.json` names attempt 2 and before its class, followed by recovery, gives one `hard stop` call and a
+  `needs-reset` slot; a step timeout with the domain `running` gives one hard stop and `needs-reset`. Mutants:
+  retrying `destroyed` (caught: no quarantine); `first-boot-failed` without the hard stop (caught: the next attempt's
+  start is refused by the fake host); `cleanup` `left` with `settled_state` `shut off` treated as off (caught: no
+  `uncertain-guest` quarantine); a step limit equal to `agent_timeout_s` (caught: the fake host's agent-timeout
+  reply arrives after the step timeout); a fake host that refuses once with `data.admission` and then starts gives
+  `attempts` 1 and one `admission-wait` event (v7.4 r3, A3; mutant: the capacity refusal ends the job `infra`, caught).
+  PT-18 tests: `--job` refused (2) for a malformed ID; `--attempt 4` exits 64; the `evidence` ledger
+  lines written once for two attempts of one job; `cleanup` for each branch of the table above.
+
+### 16.3 `gc` concurrency, the board reader and the r11 gap (PT-33-2; review PT-01-21 N2, N5 (a); review PT-01-22)
+
+- **Monotonic boundary (N2).** A card's boundary is the **largest** `boundary` field of its `card-done` lines (not the
+  latest line's). `gc --apply` appends a new `card-done` line only when the `seq` it noted before its board read is
+  above that largest boundary and the card holds at least one entry above it. Test: two `gc --apply` runs whose board
+  reads overlap append at most one line each and the effective boundary never decreases. Mutant: the latest line's
+  boundary (caught when the lower line is appended second).
+- **Artifacts against reuse (N5 (a)).** Every job records, at creation under `scheduler` (3.3), the artifact keys
+  its request names in `job.json` field `artifact_keys: [key]` (3.3 creation step 4; a build: its key; `--compare`,
+  `default-unchanged`: also the base key; a run: the artifact of 4.9 step 3 (step 2 before v7.4 r3); a job naming no artifact: `[]`). The writer
+  is PT-15's `JobRecord` (`job.rs`), filled by PT-09 for build jobs and by PT-22 for run jobs. An open job (4.14 item 2) holds those artifacts. `gc --apply`,
+  under `scheduler`, removes an artifact only after reading every `tmp/jobs/*/job.json` `artifact_keys` again and
+  only while it holds `artifact-<key>` taken `LOCK_NB` (allowed under `scheduler`: a `LOCK_NB` lock never waits,
+  8.2); held means a live build of that key, and the artifact is kept in this pass. A cache-hit reuse takes no
+  `artifact-<key>` (8.2); it is protected by its job's `artifact_keys` alone. It holds
+  `artifact-<key>` from its `removing` line to its `removed` line. Test: a stub build holding `artifact-<key>` keeps
+  its artifact; a job created with that key keeps it. Mutant: no `LOCK_NB` test (caught by the first).
+- **Mirror `main` during planning.** Before taking `scheduler`, `gc --apply` reads the mirror's `main` commit and tree
+  (`git rev-parse`, under no lock). Under `scheduler` it reads `main` again by file only (the loose
+  `refs/heads/main`, else its `packed-refs` line; no git process). If the commit differs, the plan removes no
+  artifact and no `build` result in this pass and continues with the rest. It reports this as the line
+  `skip artifacts and build results: main-moved <commit-before> <commit-after>` (dry run and `--apply`) and, with
+  `--json`, as the top-level field `main_moved: {before, after} | null` of `gc`'s output document (null when main did
+  not move). Main moves only
+  under `mirror` (4.8 step 4), so a later move during the removals cannot affect D7-E1: the new main's artifacts
+  belong to the merging card, which is not Done.
+- **The r11 gap: refs and toolchains decided outside `scheduler`.** A job is created under `scheduler`; the r11
+  re-reads ran under `mirror` or `toolchain` only, so a job created between the re-read and the removal could lose
+  its tree or toolchain. v7.4 closes both:
+  - **WIP refs.** `gc --apply` takes `scheduler` (30 s), then `mirror` with `LOCK_NB`; if `mirror` is held, it
+    releases `scheduler`, waits 1 s and tries again, for at most 300 s (then no ref is removed in this pass). Holding
+    both, it reads `tmp/jobs/`, `state/queue/` and `state/gate/` again, appends the `removing` lines and deletes the
+    refs in one `git update-ref --stdin` transaction (timeout 30 s; this is the one git command allowed under
+    `scheduler`, 8.2), appends `removed`, releases `scheduler` and, **still holding `mirror`**, runs the mirror prune
+    (`git gc --prune=now`); it releases `mirror` only after the prune, and before the toolchain phase takes
+    `scheduler` again (v7.4 r3, nit 5: `scheduler` precedes `mirror` in 8.2, so `gc` never waits for `scheduler`
+    while holding `mirror`). Holding `mirror` from the `update-ref` to the
+    end of the prune is what closes the gap: a `tree-check` (below) that ran between the deletion and the prune
+    would pass, and the prune would then remove the tree under the job. A job that resolved its tree (4.0) before
+    `gc` took `mirror` and was created after the deletion finds the tree missing at its first mirror read: every job
+    whose request names a tree (resolved as 4.0; `child`, `base` and `self` jobs name none) runs as its first step `tree-check`, `git cat-file -e <tree>^{tree}` under `mirror`; a missing tree ends the job
+    `infra` (4) with the new infra event `tree-removed` (`detail: {tree}`), never a partial build.
+  - **Toolchains.** `gc --apply` takes `scheduler`, then `toolchain` `LOCK_NB` (held: no toolchain removed in this
+    pass). Holding both, it reads `tmp/jobs/` again (4.14 item 8), and for each toolchain to remove appends
+    `removing` and renames `tmp/toolchain/<digest>/` to `tmp/toolchain/.removing-<digest>/` (one `rename`). It then
+    releases `scheduler`, removes the renamed directories under `toolchain`, appends `removed`, and releases
+    `toolchain`. `tmp/toolchain/.removing-<digest>/` is not a ledgered path of its own: it is the fixed sibling of
+    the ledgered `tmp/toolchain/<digest>/`, named by the same `removing` line (4.14 "only paths named in the
+    ledger" counts it as that entry's path). `toolchain verify`, the import and every enumeration of
+    `tmp/toolchain/` ignore names starting with `.removing-`. Recovery rule (a) for a toolchain `removing` line
+    removes `.removing-<digest>/` when it exists, else `<digest>/`. A job created after the rename that names the digest sees it `absent` (4.4, 4.5).
+  - Tests: a job created between the re-read and the deletion (stub `scheduler` waiter) keeps its ref and its
+    toolchain; a job created after the deletion ends `infra` with `tree-removed`. Mutants: the r11 order (re-read
+    under `mirror` only; caught by the first test); no `tree-check` (caught by the second).
+- **Board reader interface.** `rounds-core::board`:
+
+```rust
+pub trait Board {
+    fn card_column(&self, card: u32) -> Result<CardRead, BoardError>;
+}
+pub struct CardRead { pub card: u32, pub column: String, pub read_utc: String }
+pub enum BoardError { Exit { code: i32, stderr: String }, Timeout, Unparsable { detail: String } }
+```
+
+  The production reader `T3KbBoard` runs `<t3kb> kb_get_card card=<n> thread_id=<thread_id> cwd=<cwd>` (no `board=`, v7.4 r3, 16.10 D2)
+  from 5.1 `[board]` with a 60 s timeout, no stdin, and parses stdout as one JSON object: `column` is the string at
+  JSON pointer `/column`, else `/card/column`; the card number at `/number`, else `/card/number`, must equal `n`.
+  Anything else is `Unparsable`. `read_utc` is the time the reply was read. Every `BoardError` is the 4.14 board
+  failure (exit 4, `board_error: {card, kind, detail}`). The CLI's offline stub is replaced by `T3KbBoard`; tests
+  use a replay `Board` built from PT-34's recorded `kb_get_card` fixtures (9.8 "Board"). Until those fixtures
+  exist, PT-33's tests use its in-memory fake.
+- **`--verify-repro` side B log (N5 (b)).** `evidence/build/verify-<profile>-b.log` (7.1); side A's log stays
+  `evidence/build/build.log`.
+
+### 16.4 Gate contract gaps from the PT-12-3 review (items a–f) and PT-12-4 (f, g)
+
+- **(a) Host-test build view.** The host C toolchain and the programs that host tests start are **pinned in the
+  driver toolchain** (one verified unit, as PT-12-1 decided; a separate "host" set would need a second
+  verification status and skip reason). PT-07 adds, as directory roots: `/usr/libexec/gcc/x86_64-linux-gnu/16/`,
+  `/usr/lib/gcc/x86_64-linux-gnu/16/`, `/usr/include/` (replacing the two Vulkan header roots) and
+  `/usr/lib/linux/`; as single `system` files under `/usr/lib/x86_64-linux-gnu/`: `crt1.o`, `crti.o`, `crtn.o`,
+  `Scrt1.o`, `libc_nonshared.a`, `libc.so`, `libm.so`, `libmvec.so`, `libpthread.a`, `liblsan.so.0`,
+  `libasan.so.8`, `libubsan.so.1`; as programs: `git` (with root `/usr/lib/git-core/`), `flock`, `df`, `du`, `nice`,
+  `find`, `head`, `ls`, `chmod`, `stat`, `uniq` (the drop-one evidence in
+  `tmp/runs/REVIEW-PT/PT-12-3/r1-20261204T0620Z/logs`). Every driver build view gains `--size 1073741824 --tmpfs
+  /tmp` (a private 1 GiB `/tmp`; glibc `tmpfile()` ignores `TMPDIR`); the 4.4 sentence "`/tmp` is not needed" is
+  withdrawn. The tmpfs is memory: its use counts toward the job's 8.6 memory budget. **Completeness proof step
+  (PT-07):** run `make -C windrivers2 test test-c` and the 6.4 `offline-goals`
+  goals in the view, not only `make -nB`; each must exit 0 on the proof tree. 6.4 step 4's "`cc` and `gcc` … need no
+  addition" is corrected by this list. `mkfifo` and `kill` are **not** pinned: PT-07 changes `cli.rs` to
+  `/usr/bin/mkfifo` and `/usr/bin/kill` (tool suites run without a view, 8.5).
+- **(b) GL goals need a display.** The gate gives every `offline-goals` goal whose name starts with `test-gl-` a
+  private X server inside the view: the goal runs as `osvgpu-xrun -- make -C windrivers2 <goal>`, a new multicall of
+  the `rounds` binary (link in `<scratch>/bin`, like `osvgpu-gen`). `osvgpu-xrun` starts the toolchain's `Xvfb :99
+  -nolisten tcp -nolisten unix -noreset` (abstract socket only, which the view's private network namespace makes
+  per job), waits up to 10 s for it to accept a connection on `@/tmp/.X11-unix/X99` (else exit 125, goal
+  `cannot-run`), runs the argv with `DISPLAY=:99`, then sends `SIGTERM` to Xvfb, waits 5 s, sends `SIGKILL`, and
+  exits with the argv's status (a signal death as 128 + n, which `offline-goals` reads as `fail`). Xvfb is in the
+  step's process group. PT-07 pins `Xvfb`, `xkbcomp` and the root `/usr/share/X11/xkb/`, plus whatever else the
+  in-view proof of (a) shows the three GL goals need. Goals without the prefix get no display.
+- **(c) `vulkan-raster-state-replay`.** Like step 4 of `offline-goals`, the suite copies the same four
+  `OSVGPU_COMPILER_DLLS` from the same four source paths as step 4 (`osvgpu-shader-compiler.dll`, for example, is at
+  `<tc>/shader-compiler/build/mesa-nak-windows/src/nouveau/compiler/`) into `<scratch>/vulkan-fixture-compiler/` and passes
+  `VULKAN_FIXTURE_COMPILER_DIR=<scratch>/vulkan-fixture-compiler` and the 8.5 kit variables. A missing source DLL is
+  `cannot-run`.
+- **(d) `umd-sweep` and `d3dcompiler/`.** PT-07 pins it: 4.4 "Required content" already requires
+  `d3dcompiler/d3dcompiler_47.dll` (v7.3). Until PT-07's patch and the re-import, `cannot-run` is the contracted
+  outcome. (a), (b) and (d) change the toolchain digest together: one re-import after PT-07's patch (4.4 sequencing
+  rule).
+- **(e)** is 16.5's mapping row "build failure on either side".
+- **(f) Wine stop as a free function (PT-15; review PT-01-23 S1, PT-12-4).** No new types. PT-15's Wine module
+  (`rounds-core/src/job/wine.rs`) exports, re-exported as `rounds_core::job::stop_job_wine`:
+
+  ```rust
+  pub fn stop_job_wine(state: &State, job_id: &str, digest: &str) -> io::Result<WineStop>;
+  ```
+
+  It derives the job's paths (`JobPaths::new(state, job_id)`, which refuses a malformed job ID) and calls main's
+  existing `stop_wine(state, &paths, digest, job_id, journal)` (`job/wine.rs:137`, which stays `pub(super)`) with the
+  live job's journal `tmp/jobs/<job-id>/steps.jsonl`. `Job::stop_wine(&mut self)` calls `stop_job_wine` with the
+  job's own ID and `inputs.toolchain`; the gate's child suite worker calls it after each Wine suite and goal and
+  returns the `WineStop` to the parent. A stop **failed** when `WineStop.cause` is `Some` (`toolchain-unverified`,
+  `kill-timeout`, `server-alive` or `scan-error`); an `Err` is an operational I/O error (for example an invalid
+  digest or a `State::path` refusal) and is reported as such, never as a stop outcome. The parent maps both as 6.4
+  says (`infra`). The job-end path (3.3 step 3), recovery and `recover --retry` keep calling the internal function
+  with their own journal (the job's current journal, 3.3); the keep-job handling stays in the job-end path.
+- **(g) Capture validators in `python-tests` (PT-12-4).** Four Python modules under `windrivers2/tests/` are not
+  offline tests: they validate a native capture given as a required argument and have no Make registration:
+  `test_d3d11_centroid.py` (positional `capture`), `test_d3d11_interpolation.py` (`sys.argv[1]`),
+  `test_d3d11_mixed_interpolation.py` (positional `capture`; all three are guest readback CSVs) and
+  `test_tutorial07_paired_frames.py` (positional `archive`, a retained frame archive). They are classified
+  **native-only capture validators**: `python-tests` does not import or launch them, they are neither `fail` nor
+  `skipped-missing`, they produce no `python-tests::…` case, and `case-compare` owes them no C port. No offline
+  fixture is staged for them: their input exists only after a native run, and a committed capture would test a
+  stale run, not the tree (v7.4 r3, nit 7; the validators compute their expectations analytically, and brief testing
+  rule 7 applies only in that such a capture must never become an expectation). They
+  run only where a native run (PT-21, PT-36) produces their input; until a manifest wires them, they keep their
+  migration-ledger rows unchanged. `python-tests` names the four files in a fixed exclusion list; a fifth module
+  that fails offline for lack of an input is a failure, not a new exclusion, until this list is amended. Test (PT-12):
+  the discovery list on the proof tree excludes exactly these four. Mutant: an empty exclusion list (caught: four
+  argument errors fail the suite).
+
+### 16.5 The `default-unchanged` hook (PT-10-2; PT-12 dispatcher)
+
+```rust
+pub fn default_unchanged(job: &mut Job, build: &BuildConfig, base_tree: TreeId, tree: TreeId,
+                         declared_gated: bool) -> Result<DefaultUnchangedOutcome, HookError>;
+pub enum DefaultUnchangedOutcome {
+    Compared(DefaultUnchanged),                    // the 6.1 gate block, `accepted` already set
+    BuildFailed { side: Side, log: PathBuf },      // Side = Base | Candidate
+    MissingDefault { side: Side },
+}
+pub enum HookError { Unavailable, WineStop(WineStop), Io(std::io::Error) }   // WineStop: `cause` is Some
+```
+
+The hook takes `&mut Job` (steps, evidence, Wine stop) and the verified `BuildConfig` explicitly; PT-12 passes the
+job's `BuildConfig` and `declared_gated` from `change.toml`. The dispatcher maps:
+
+| Return | Suite status | Gate |
+|---|---|---|
+| `Compared` with `accepted: true` | `pass` | continues |
+| `Compared` with `accepted: false` (rejected verdict) | `fail` | continues |
+| `BuildFailed` (build failure on either side) | `fail`; the suite log is that side's build log | continues |
+| `MissingDefault` | `fail` | continues |
+| `Err(Unavailable)` (placeholder only) | `skipped-missing`, `compare-unavailable` | continues |
+| `Err(WineStop(_))` (a stop whose `cause` is set; an `Err` from `stop_job_wine` is `Io`) | `infra` | ends `infra` (4), as after a failed Wine suite stop |
+| `Err(Io)` (operational I/O: evidence write, scratch, mirror read) | `infra` | ends `infra` (4) |
+
+6.1's suite `status` gains the value `infra` (it was already used by 6.4's failed Wine stop): `"pass|fail|
+skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's status is `infra`.
+
+### 16.6 Binding details (PT-11-1)
+
+- **Unavailable values.** Within `binaries[]`, `guest_path` is null when the file is not on the guest, `sha256`
+  null when it could not be read; `expected_sha256` is never null (artifact manifest); `match` is false in both
+  cases. `driver_store_path` is null when no device-reported path identifies the package directory; that alone does
+  not make the run invalid. No new field: the failing entries are the `match: false` ones.
+- **Which files are bound.** The artifact's `sys` file, plus the files named by the values `UserModeDriverName`
+  (each distinct `REG_MULTI_SZ` element), `UserModeDriverNameWoW` and `VulkanDriverName` in the sections that the
+  install section's `AddReg=` directives name (value names compared case-insensitively; `%13%\` is the package
+  directory), plus, for `VulkanDriverName`, the DLL named by that JSON manifest's `ICD.library_path` (a relative path
+  is resolved against the manifest's directory, as the Vulkan loader does; today `osvgpu-vulkan-x64.json` names
+  `.\osvgpu-vulkan-icd.dll`). Today's `osvgpu-wddm.inf` gives `osvgpu-wddm-umd.dll`, `osvgpu-vulkan-x64.json` and
+  `osvgpu-vulkan-icd.dll` (L66, L68); its `UserModeDriverNameWoW` (L73) is in `[OsVgpu.ObsoleteSoftware]`, which no
+  `AddReg=` names, so it is not bound. An INF the artifact does not install (for example `osvgpu-wgl.inf`, whose
+  `OpenGLDriverName` belongs to the `wgl-extension-package`) is not read. Each bound file must be among
+  `driver_files`' paths with a matching digest, plus the runner (`hello.runner_sha256`). Other package DLLs (PT-09
+  role `umd`) are not bound; loaded-dependency inventory is not in v7.4 (no new runner op).
+- **Wrong tree.** A request whose artifact key's tree differs from the resolved tree is refused (2) before a job
+  exists, as PT-11-1 implements; `invalid` (3) applies only when the binding, after the run, shows a different tree.
+- **Recovery before binding.** The run job writes `tmp/jobs/<job>/binding.json` (atomic, 8.1) as soon as step 8
+  computes it. Recovery copies it into the result. A run recovered without `binding.json` ends `infra` with
+  `tool-recovered`, `binding` null, every test `not-run`: the 6.3 writer rule allows a null binding exactly for
+  status `infra` or `quarantined` with no test run. `result post` posts such a result (it carries no verdict).
+- **Ancestry.** `result show <job> [--candidate <tree>]` and `result diff` compute `tree_is_ancestor_of_candidate`
+  against `--candidate` (resolved as 4.0) or, by default, the mirror's `main` at the time of the command; null when
+  the result has no tree.
+
+### 16.7 Recorder (PT-18-6, review Q1, Q2 and the 9.8 N4 ruling)
+
+- **Refusal exit.** A wrapper `W` that refuses before running its real command (log not writable, payload save
+  failure, bad recorder environment) prints `rounds recorder: refused: <reason>` and exits 125; when the real
+  command is not found in `ROUNDS_RECORD_REAL_PATH` it exits 127 (`rounds recorder: not found: <name>`). It writes no
+  fixture line. Any exit collides with some real command's status, so the session stops on the `rounds recorder:`
+  stderr line, not on the number; 125 and 127 follow `env(1)`. Reaper start failure stays 70.
+- **`scan_failed`.** The `cancelled` object gains `scan_failed: bool`: true when the final scan of the `SIGKILL`
+  phase failed, so `survivors` holds the last known carriers rather than a verified result. Lines written before
+  v7.4 read it as false. A line with `scan_failed: true` stops the session like non-empty `survivors`.
+- **N4: the `SIGKILL` phase lasts its full 10 s** (one way, as the first phase). It sends `SIGKILL` to the groups of
+  every scan's carriers and never ends early on an empty scan; `survivors` comes from the scan at the deadline
+  (retried every 100 ms for at most 1 s if it fails, then `scan_failed: true`). Why: `R` is detached from the caller,
+  so the extra seconds cost the caller nothing, and an early end is the only place left where an empty or unreadable
+  environ (a carrier mid-`execve`) could be read as "gone", which 9.8 step 4 forbids for the first phase. PT-18
+  changes `record.rs` (drop the `last_known.is_empty()` break). Test: a carrier first seen 3 s into the `SIGKILL`
+  phase is killed. Mutant: the early break. The N4 sentence moves after "rescans for up to 10 s more", which now
+  reads "rescans for 10 s more".
+- **8.3 b: the Wine-stop scan `S(P)` and the marker scan (review PT-01-23 B5, PT-15-8 review N4).** Revision 1
+  ruled on the wrong clause. Two scans read `/proc/<pid>/environ` in 8.3 b:
+  - **`S(P)`, the Wine-stop prefix scan** (procedure steps 2, 3 and 5; the stops after each build and gate Wine
+    suite; the job-end stop). These run while the job is live, right after a step's group empties, so a client that
+    the step started with `setsid wine foo &` can still be inside `execve` with an empty environ. 8.3 b now
+    re-reads such an *unknown* process every 100 ms for up to 1 s and judges it by its first non-empty read; one
+    still empty after 1 s has an empty environment and is **not** a carrier (not `scan-error`). The same bounded
+    re-read applies in recovery's and `recover --retry`'s Wine stop, where it costs nothing (aiswarm had 0
+    non-kernel processes with an empty environ, `logs/empty-environ-probe.log` of review PT-01-23).
+  - **The `ROUNDS_STEP` marker scan of "Only a `spawning` line"** (recovery) keeps its single initial scan plus
+    rescans in its 30 s wait (kill any newly found marker group), without the re-read: recovery runs only after the
+    dead job's lock is free, long after any `execve`, and the wait already rescans.
+  - **The recorder reaper's `SIGKILL` phase** keeps the full 10 s window above (9.8); its first phase already never
+    treats an empty environ as absent.
+
+### 16.8 Smaller items
+
+- **PT-09-2, relocation (2.1).** An artifact key identifies bytes **within one site root `W`**: the toolchain's
+  absolute path `W/tmp/toolchain/<digest>/` is part of the build input (`VULKAN-ICD-ARGV` and
+  `compiler-source-manifest.json` embed it), so the same key under another `W`, or a same-digest toolchain at another
+  path, may give different package bytes. Comparisons (`--verify-repro`, `--compare`, rule 6) always use the
+  canonical toolchain path. This is the coordinator's decision (2026-12-04, review PT-01-23 S4). A fixed toolchain
+  mount point inside the build view (which would make keys relocatable) is not adopted now; it remains a possible
+  later change, which would change every key and the toolchain view (4.4).
+- **PT-07-8 (4.4).** Full import digests are not reproducible: `wine-base/` holds Wine registry `#time=` stamps and
+  random GUIDs, so re-importing the same inputs gives a new digest and the "existing `<digest>/` is reused" branch
+  never runs in practice. The coordinator publishes one verified import and keeps it (as the shared import
+  `194d07dc…`).
+- **PT-35 collectors (deferred to PT-21, interim decision written).** PT-35-1 ships replay-only Rust modules with
+  typed inputs in `rounds-core::collectors`, no CLI command and no manifest wiring, proven by fixture parity. The
+  input bindings (for example `present_phase`'s ETL plus phase journal or DXGI QPC value), output file names under
+  `evidence/collectors/<name>/` and the outcome → status mapping are defined with PT-21's run dispatcher in the next
+  revision; until then no manifest may name a collector (the `manifests` suite refuses a non-empty `collectors`).
+- **§1 lint table (PT-23-6).** `[workspace.lints.cargo] unused_workspace_dependencies = "deny"` is part of the
+  table (on main since PT-23-6). `missing_lints_inheritance` is **not** added: measured on cargo 1.100.0, a
+  workspace-level setting does not reach a member that lacks `[lints] workspace = true` (that member gets the
+  default `warn`, `logs/lint-probe-missing-inheritance.log` of PT-01-23). Instead, `tool-lint` fails when cargo's
+  stderr contains a line `warning: \`<crate>\` (manifest) generated` (the `[lints.cargo]` summary line) or a line
+  matching `^warning: .*Cargo\.toml` (older-style manifest warnings such as `unused manifest key`, which print no
+  summary line).
+- **§9.4.4 provider failure codes.** Already decided in v7.3 revision 3 (two exit classes, `ringlog-failed`);
+  unchanged.
+
+### 16.9 v7.4 impact (what code must change; revision 3, and revisions 4 and 5 in the rows marked **r4** and **r5**)
+
+| Card | Change |
+|---|---|
+| PT-07 | Pin 16.4 (a) roots, files and programs, `Xvfb`/`xkbcomp`/xkb root (b), private `/tmp` in `view_args`; in-view completeness step; `cli.rs` absolute `mkfifo`/`kill`; land `d3dcompiler/` (d) before the one re-import; `.removing-*` ignored by `toolchain verify` and import enumeration (16.3). |
+| PT-09 | Fill `job.json.artifact_keys` for build jobs; side B log `verify-<profile>-b.log`; no change for relocation (key within one `W`). |
+| PT-10 | Hook signature, `DefaultUnchangedOutcome`, `HookError::WineStop(WineStop)` (16.5). |
+| PT-11 | Null rules, bound-file set from `AddReg=` sections plus `ICD.library_path`, `binding.json`, `--candidate` (16.6). |
+| PT-12 | Dispatcher table 16.5 incl. suite `infra`; `osvgpu-xrun` for `test-gl-*`; vulkan replay staging from step 4's source paths; the worker calls `job::stop_job_wine` and checks `WineStop.cause`; the four capture validators excluded from `python-tests` (16.4 g). |
+| PT-15 | Export `stop_job_wine(state, job_id, digest)` and route `Job::stop_wine` through it (16.4 f; as in PT-12-4); `JobRecord.artifact_keys` written at creation step 4 (3.3, 16.3); `S(P)` bounded re-read of empty environments, PF_KTHREAD skip, its test and mutant (8.3 b); `tree-check` first step for jobs naming a tree and infra event `tree-removed`; recovery rule (a) `.removing-<digest>/`. |
+| PT-18 | Recorder exits 125/127, `scan_failed`, full-window `SIGKILL` phase, 9.8 step 4 deadline-scan wording; `host-step` hook reads `boot.json`; host `child start --job --attempt` with `data.start.cleanup`, the `agent_timeout_s` > 900 refusal, `start-<a>/` evidence and screenshot MIME naming; `slot define --slot --job` with the mdev refusal; `evidence` ledger lines on first write (10.1 "Job IDs"); `put` to `inputs/runner/<tool-id>/` and ledger kind `input`; `base list`; `base build --recipe-json --runner-sha256`. r3: host exit 64 for malformed argv incl. `--attempt` outside `1..3`; capacity refusal `data.admission` (exit 2) and `data.admission` on success (10.1); `base build` refuses when any slot domain is not shut off and keeps `ledger.lock` for the whole build (16.1); empty `inputs/…` and `evidence/jobs/` directories removed under `ledger.lock` (3.4, 16.1). |
+| PT-21 | Writes `binding.json`; recovered run without it is `infra`; bound-file set from the INF (16.6); collectors stay unwired; capture validators only where a manifest wires them (16.4 g). |
+| PT-22 | Scheduler records `artifact_keys` at creation for run jobs. r3 (16.11): lease at admission in one `scheduler` decision (run, child, slot define, `base` with all four slots); `queue_seq` and `host.json` `queue_seq_next`; strict head of line with the pinned-slot exception; one CPU sample per pass outside `scheduler`; shared `recent-admissions.json`; custody read in every lease decision; per-item malformed state in `status.attention`; slot states after a job; `queue_position`; `rounds.queue/1` element shapes and text form; cancellation audit line `cancelled` plus `tmp/jobs/<job>/cancel` marker; connection threads separate from dispatch; the A1 test (run job not admitted during a base build). |
+| PT-27 | r3: capacity-refusal row (not an attempt, wait in place, `admission-wait` step `child-start`), host 64 → `internal`, `virsh start`/TPM-check failure classified by `cleanup` (16.2). 16.2 classification keyed on `(exit, cleanup, reason)`, 1,080 s step limit, timeout row with session close, status check and hard stop, evidence names, `boot.json`, tests and mutants. |
+| PT-29 | r3: all four slots leased and shut off for `base build`; `balloon-locate` miss rule with `guest-ping`; aiswarm `base` block (nullable `base_id`/`components`, `gate.result` `fail` with `mismatches`, exit-1 mapping); argv quotes not part of elements (16.1). 16.1 recipe parser (`absent`, inherited pins), canonical JSON, parent rule, runner staging and the QGA build sequence (step table, failure statuses), base gate through the c00 runner channel, `base.json` incl. `gate`, `base list`, `slot define`, tests and mutants. |
+| PT-33 | r3: `T3KbBoard` without `board=`, board kind/id check (16.10 D2); `mirror` released before the toolchain phase takes `scheduler` (16.3). 16.3: largest boundary, artifact `LOCK_NB` + `artifact_keys`, `main-moved` line and `main_moved` field, ref phase under `scheduler`+`mirror` with `mirror` held through the prune, toolchain rename, `T3KbBoard`; host `gc --apply` removes unreferenced `input/runner/*` entries (16.1). |
+| PT-34 | `result show/diff --candidate`; post of `infra` run results with null binding. r3 (16.10): strict readers; board argv without `board=`, `board_id` check and a proving read before each post; writes recorded only on the scratch card; ancestry null with a warning on git failure; D5 exit table and exit-3 error document; rehearsal identity by `(st_dev, st_ino)` and `post` refused there; ordered `--help` table (D9). |
+| PT-15 (r3) | `admission` measured numbers `Option<f64>` (16.10 D7); `admission::check` samples CPU before `scheduler` and reads/appends `recent-admissions.json` (16.11 D7); step runner checks `tmp/jobs/<job>/cancel` at every step boundary and admission-wait retry (16.11 D5); envelope listed order, kind blocks code-point order (16.10 D4). |
+| PT-31 | Ring-log provider failure emits infra event `ringlog-failed`, not `timeout`/`host-command-failed` (16.10 D8). |
+| PT-35 | None now; bindings with PT-21. |
+| PT-02 / PT-23 | `tool-lint` manifest-warning check with both patterns (16.8). |
+| **r4** PT-22 | "Leasable" (`free` or `needs-reset`) in every lease decision, incl. `child reset`; `job.json` `admitted_slot_states`; D9 admission-state rule (a `base` job no longer frees every slot); head of line per resource class (slotless jobs pass a `no-slot` refusal); `base` blocking only while no slot is quarantined or unparseable; in-process decisions ordered after the queue while `serve` runs (refused (2) `wanted by waiting job` for `child`/`slot define`/`base`, 30 s in-process wait for `build`/`gate`/`run`); `base build --no-wait` queued; `queue_seq_next` fallback 1 + max; queue files without `queue_seq` first; fixed reversed job IDs in the D4 test; running cancel under `scheduler` with the live check and `refused: <job-id> finished`; `attention` `id`/`path` for `slot` and `audit`; `recent` `step` `"admission"`; heavy-step stale-sample refusal `cpu`; reader defaults (16.10 D1) for queue files, slot records and `host.json`. |
+| **r4** PT-34 | Reader rules of 16.10 D1 (accept unknown fields, defaults for absent optional fields; refuse type errors, missing required fields, out-of-enum values, unknown majors) and their test and mutants; D5 "kept" row (2, all four commands) split from "pending"; `post` refusal in a rehearsal root ordered right after 64; lock `post-<job-id>` as 8.2 (240 s, exit 4 `detail {step: "post-lock", timeout_s: 240}`); `show` ancestry never from `W/src` `HEAD`, git spawn failure or timeout → null plus the warning; accept suite status `not-run`. |
+| **r4** PT-12 | Cache pointer after `result.json`; a bad pointer is a miss and reruns, never `infra`; drop the cache lock (4.5); list never-run suites as `not-run` with `log` null (16.12 F14); `case-compare` accepts one `[[c_only]]` entry for a `test_ctest_*` suite as not a repeat (6.4). |
+| **r4** PT-38 | None: `case-map.toml` keeps `test_ctest_runner`; the runner self-test keeps inner stderr on `/dev/null` (6.4 now says so). |
+| **r4** PT-15 | Every job's end step takes `scheduler` before removing `tmp/jobs/<job>/` (16.11 D5 race); reader defaults (16.10 D1) for `job.json` (`artifact_keys` absent = unknown, `admitted_slot_states` absent = `{}`; r5: absent = unknown, never `{}`, 16.10 D1) and the ledger. |
+| **r4** PT-27 / PT-29 / PT-18 | PT-27: `admission-wait` `step` `child-start#<a>`, no aiswarm heavy-step check on a capacity retry (16.11 D3); `child start`/`runner-check` on a `needs-reset` slot begin with `child-reset` (16.11 D2). PT-29: host exit 2 during `base build` → `infra` `host-command-failed` with `refused_reason` (16.11 D12); `balloon-locate` probes every letter, stops per letter at its first hit, 67 opens/66 pings in the fixture (16.1). PT-18: none. |
+| **r5** PT-22 | In-process `child stop` never ordered against the queue (16.11 D2, D6); in-process `build`/`gate`/`run` waiter takes a `queue_seq` from `queue_seq_next` at its first refusal and keeps it in memory across retries; `base` in-process refusal names the first of c01..c04 refused; D12: host exit 2 of `base build` returns each slot to its `admitted_slot_states` value; `admitted_slot_states` absent = unknown (every leased slot `needs-reset`); the cancel's live check reads `tmp/jobs/<job>/job.json` (missing or `done:*` = finished) under `scheduler`; tests and mutants as D2, D5, D12. |
+| **r5** PT-15 | Job end step 1 runs under `scheduler` (holding at most its own `slot-<slot>` locks; r6, nit 2): check `tmp/jobs/<job>/cancel`, then rewrite `job.json` `done:<status>`; marker → `pass`/`fail`/`invalid` become `infra` + `cancelled`, `infra`/`quarantined` keep their status and gain `cancelled` (3.3, 16.11 D5); end-path test hooks for D5's three cancel points; reader defaults (16.10 D1): ledger `detail.retries` and `card-done` `boundary` absent → 0, absent optional objects `None`, never `{}`. |
+| **r5** PT-34 | D1 baseline (v7.4 r5) tests: unknown field, missing `summary` (3), synthetic post-baseline optional field and optional object, ledger `boundary`/`retries` absent; mutant: absent object read as `{}`. `serve` post retries on a worker thread, `post-<job-id>` `LOCK_NB`, held → next retry (4.13, 8.2). Reader for `not-run` merges no later than PT-12's writer; suite `log` may be null for `infra`. |
+| **r5** PT-12 | Suite `log` may be null for `infra` (6.1, 16.12); the `not-run` writer merges after (or with) PT-34's reader. |
+| **r5** PT-09 | Toolchain mismatch (or unfinished check) after the job exists → `infra` (4), infra event `toolchain-unverified` `detail {toolchain, path, message}`, `summary` `refused: toolchain <digest> modified: <path>`, no later build; before the job exists → refused (2). `--verify-repro` side B compile error → `infra`. Tests and mutants in 4.3. (PT-09-5 is implementing this.) |
+| **r5** PT-07 / `self install` | No `config/timeouts.toml`: the 8.4 limits are code constants; `self install` copies no such file (1.6); no change if none was added. |
+| **r5** PT-27 / PT-29 | PT-27: the 16.2 capacity row's `step` is `child-start#<a>` (as D3). PT-29: with PT-22, host exit 2 of `base build` leaves slots in their admission states (16.11 D12). |
+| **r6** PT-15 | End steps 1 and 5 wait for `scheduler` without the 30 s limit, retrying (end step 1 logs each retry in `steps.jsonl`); 40 s hook test ends `pass`, mutant: generic 30 s acquire (3.3, 8.2, 16.11 D5). At most one `cancelled` event per job (D5). |
+| **r6** PT-22 | The in-process waiter's `queue_seq` is a local ordering only (after a queue file with an equal `queue_seq`); no fairness claim; the D2 ordering test uses the non-dispatching listener; in-process `child stop` refusal texts are `slot <slot> is <state>` or `admission <reason>` (16.11 D2). |
+| **r6** PT-09 | A `--verify-repro` job ended by `toolchain-unverified` before side B is compared, or by a side B compile error, has `build.repro` null; the side B compile error adds no infra event (4.3); 8.4 lists the `unverified:` summary. |
+
+### 16.10 Result readers, the board and `result` exit codes (PT-34-1 review D1–D9)
+
+- **D1. Reader rules (v7.4 r4, review PT-01-25 B1, coordinator direction; replaces r3's strict readers).** Documents
+  outlive the tool that wrote them: `result.json` until `gc` (4.14), post records retried for 24 h (4.13), queue
+  files across `serve` restarts (8.6), slot records indefinitely. So every reader of a document the tool itself
+  writes on aiswarm (`rounds.result/1` in `result show|verify|diff|post`, recovery and `queue list`;
+  `rounds.slot/1`, `rounds.post/1`, `rounds.boot/1`, `rounds.recent/1`, the queue file, `host.json` and every other
+  3.2/3.3 file) must accept every earlier document of its major:
+  - **Accepted:** unknown fields (ignored; a reader that rewrites the document need not keep them, because only a
+    newer tool of the same major writes them); an absent **optional** field, read as its default.
+  - **Refused:** a type error (including null where the field is not nullable); a missing **required** field; a
+    value outside a closed enum (every enum value set in this note is closed); an unknown major (§6).
+  - **Required and optional (v7.4 r5, review PT-01-26 B1, coordinator direction).** The **baseline** is this
+    contract, v7.4 revision 5. Every field this revision lists for a document is required, unless the note marks it
+    optional (absent allowed), nullable (present, may be null) or gives it a default; the defaults below make those
+    fields optional. A field added **after** v7.4 revision 5 within a major is optional, and the line that adds it
+    states its default (or "absent means unknown" with what the reader then does); a patch adding a field without
+    one is incomplete and the review returns it. An absent optional **object** is read as absent (`Option::None`),
+    never as `{}`; an absent array is `[]` only where its line says so. Why this baseline: no tool document of these
+    kinds exists on aiswarm yet (the real root's `tmp/state/` holds only `audit.jsonl`, written by `toolchain
+    verify` in the current shape, and `locks/`), so nothing written before it has to be read. Defaults stated so
+    far:
+    - queue file `queue_seq`: absent → the file sorts before every file with one within its priority, by
+      `queued_utc`, then `job_id` (3.2, 16.11 D4);
+    - `host.json` `queue_seq_next`: absent (or `host.json` missing) → 1 + the largest `queue_seq` in `state/queue/`,
+      or 1 (3.2);
+    - queue file `wait`: absent → null;
+    - `job.json` `artifact_keys`: absent means unknown, so `gc` removes no artifact while that job is live (16.3);
+    - `job.json` `admitted_slot_states` (16.11 D2): absent means unknown, so every slot the job leased is treated as
+      `needs-reset` at admission (D9); a slot missing from a present map is treated the same way;
+    - `cancelled.scan_failed`: absent → false (16.7);
+    - ledger `detail.retries` (3.2): absent → 0 (the recovery line's value);
+    - ledger `card-done` `boundary` (3.2, 4.14): absent → 0, so the line covers no entry; the card's entries count
+      as held by a non-Done card, and the next `gc --apply` that reads the card Done appends a new `card-done` line
+      with a real boundary (4.14: the card then holds entries above its boundary);
+    - `admission` numbers: nullable, not optional (16.10 D7); a writer always writes them.
+  - **Enum values added within a major** (for example the suite status `not-run`, 16.12 F14): the readers'
+    acceptance merges **no later than** the first writer (v7.4 r5, nit 2; for `not-run`, PT-34's reader patch is
+    merged before or together with PT-12's writer, an X01 order note), so only a rolled-back tool can meet one; it
+    refuses it (D5's "invalid" row).
+  - Two reader classes stay **lenient** without defaults (unknown fields ignored; every field the reader uses must be
+    present with its type): Edi `rounds.host/1` replies (the Edi binary is deployed separately by `self deploy-host`
+    and may be newer), and `t3-kb` replies (external).
+  - A refused read of a result is the status of D5's "invalid" row. Test (PT-34): a `result.json` fixture with an
+    unknown extra field reads, and `show` exits 0; a fixture with a string where an integer is required exits 3; a
+    fixture missing a baseline required field (`summary`) exits 3; the reader's optional-field handling is tested
+    with a test-only document type carrying a synthetic post-baseline optional field with a stated default and a
+    synthetic optional object with a required member (absent → reads, as `None`), and
+    with a ledger fixture whose `card-done` line has no `boundary` (read as 0) and whose kept `failed` line has no
+    `detail.retries` (read as 0). Test (PT-22): a queue file without `queue_seq` is listed and dispatched before a
+    same-priority file with one; a `job.json` without `admitted_slot_states` ends with every leased slot
+    `needs-reset` on `pass`. Mutants: absent optional field refused; unknown field refused; absent optional object
+    read as `{}` instead of absent (each caught).
+- **D2. Board argv, target and confinement.** Coordinator decision (2026-12-04): the board is always the configured
+  thread board; the project board must be unaddressable by construction. So:
+  - The tool never passes `board=`: the MCP schemas of `kb_comment` and `kb_attach` have no `board` property
+    (`additionalProperties: false`), and the thread board is selected by `thread_id`, to which a thread with its own
+    board is confined. The argv is `<t3kb> <tool> card=<n> thread_id=<thread_id> cwd=<cwd> agent=<agent> ...` with
+    `T3_KB_THREAD=<thread_id>`; `kb_comment` adds `body=@<file>`, `kb_attach` adds `kind=text name=<name>
+    content=@<file>`. `kb_get_card` takes no `agent=`.
+  - `[board] board` must be `"thread"` and `board_id` must be a UUID; anything else is refused (2) when the
+    configuration is loaded. There is no code path that names another board.
+  - Every reply that carries a board (`kb_get_card`: `/board/kind`, `/board/id`, recorded in review PT-01-23's
+    `logs/kb_get_card-443.json`) must have `/board/kind` `"thread"` and `/board/id` = `board_id`; otherwise the
+    call is a board failure (`BoardError::Unparsable`, `detail` `wrong board <kind> <id>`). `result post` reads the
+    card with `kb_get_card` before its first write (the read it already makes for the `started` check, now made
+    always), so no comment or attachment is written unless that read proved the thread board.
+  - **Recordings.** Reads (`kb_get_card`) may be recorded against any card on the thread board (PT-34 records card
+    #443 and its own card). Writes (`kb_comment`, `kb_attach`) are recorded only against one scratch card on the
+    thread board that the coordinator creates for this purpose (title `PT-34 board recordings (scratch)`) and names
+    on PT-34; never against a working card, never on the project board. Until that card exists, PT-34's post tests
+    replay fixtures built from the MCP schemas above, marked as such. Fields read from write replies: none but the
+    exit status; `result post`'s `already-present` check uses the card read (`/comments/*/body` first line,
+    `/assets/*/name`).
+- **D3. `show` ancestry.** As 16.6 "Ancestry": `--candidate`, else the mirror's `main` at the time of the command.
+  When the git read fails (mirror unreadable, object missing), `tree_is_ancestor_of_candidate` is null and stderr
+  carries `warning: ancestry unavailable: <reason>`; the exit code is unchanged (`show` is a display). v7.4 r4
+  (review PT-34-2 should-fix 4): `W/src` `HEAD` is never the candidate (the mirror is read as for every other
+  mirror read of the tool), and a git spawn failure or timeout is a failed read like a non-zero exit (null plus the
+  warning), never an abort of `show`. Test: a `git` that cannot be spawned gives null, the warning and exit 0.
+- **D4. Field order.** The `rounds.result/1` envelope is serialised in 6.1's listed order (typed struct, as on main).
+  Every kind block, every object nested in a kind block, `request` (parsed arguments) and every
+  `infra_events[].detail` is serialised with keys in code-point order (PT-15's `serde_json::Value`, which the golden fixtures
+  already pin). Field lists inside kind blocks in this note name fields, not their order. No `preserve_order`
+  feature or new crate is added.
+- **D5. Exit codes of `result show|verify|diff|post`.** Checked in this order for each named job (`diff`: `a`, then
+  `b`; the first non-ok row decides):
+
+| Job | `show` | `verify` | `diff` | `post` |
+|---|---|---|---|---|
+| malformed ID | 64 | 64 | 64 | 64 |
+| removed by `gc` (ledger `run` entry ends `removed`) | 2 `removed by gc; see the card comment` | 2 (same) | 2 (same) | 2 (same) |
+| unknown (no ledger entry, no queue file, no `tmp/jobs/<id>/`, no `tmp/runs/<id>/`) | 2 `unknown job <id>` | 2 | 2 | 2 |
+| kept after a failed Wine stop without `result.json` (8.3 b case 2; v7.4 r4, review PT-01-25 B4: 7.2 stands) | 2 `refused: <id> is kept after a failed Wine stop (rounds recover --retry)` | 2 (same) | 2 (same) | 2 (same) |
+| pending: queued, admitted or running (the pending document's `state`) | 7, pending document | 7, pending document | 7, pending document of the first pending job | 2 `<id> has no result yet` |
+| `result.json` fails the read (D1) or its schema | 3, error document `name: "invalid"`, `detail: {path, problem}` | 3, `bad: [{path: "result.json", expected: "rounds.result/1", actual: <problem>}]` | 3, error document as `show` | 3, error document as `show` |
+| finished and valid | 0 | 0, or 3 on an evidence digest mismatch | 0 (2 for different kinds) | as 4.13 |
+
+  The error document of 4.0 gains exit 3 for these four commands (v7.4 r3). A kept job with `result.json` (case 1)
+  is finished. In a rehearsal root (D6) the same table applies to the rehearsal root's own state; there `post` is
+  refused (2) by D6 right after the "malformed ID" row and before every other row (v7.4 r4, nit 7). A kept case-2
+  job is told apart from a pending one as in 7.2: its ledger `job` entry ends `failed` with `keep = true` and its
+  `job.lock` is free; a pending document therefore never describes a kept job, and its `state` set is unchanged.
+  Test (PT-34): a kept case-2 fixture gives 2 with that text for all four commands. Mutant: kept read as pending
+  (caught: exit 7).
+- **D6. Rehearsal roots.** A root is a rehearsal root when its canonical directory differs from the running binary's
+  root `<R>` by identity: `stat` of both directories, compared by `(st_dev, st_ino)`; path text is never compared for
+  identity. The location rule of 4.0 stays: the root's canonical path (`realpath`) must have `realpath(<R>)/tmp/
+  rehearsal/` as a proper prefix by path components, else refused (2). In a rehearsal root an explicit `result post`
+  is refused (2) `refused: rehearsal root: result post is off`, and a job's own post step (4.9 step 14) is skipped
+  as with `--no-post` (no post record, nothing on stderr but `post: skipped (rehearsal root)`); `serve` there
+  retries no posts. Test: a rehearsal root reached through a symlink whose text does not contain `rehearsal` is still
+  a rehearsal root; `<R>` given through a symlink is not. Mutant: a string comparison of the two paths (caught by the
+  symlink tests).
+- **D7. Nullable admission numbers.** `cpu_percent`, `mem_percent`, `mem_available_gib` and `free_gib` are
+  `Option<f64>` in `rounds-core::result`'s envelope type, serialised as JSON null; `checked_utc` stays a string (the
+  decision time). PT-15 changes the type (it owns the envelope); PT-09 writes the nulls for a cache hit; strict
+  readers (D1) accept null only for those four.
+- **D8. `ringlog-failed`.** 9.4.4 and 6.1 stand: a ring-log provider failure is infra event `ringlog-failed`
+  (informational), not `timeout`/`host-command-failed` with step `ringlog`. PT-31's collector on main is changed
+  accordingly (16.9).
+- **D9. `--help` order.** One usage line per command, in the order of the section 4 subsections: `work` (4.2),
+  `build`, `toolchain`, `gate`, `submit`, `review`, `merge`, `run`, `queue`, `child`, `slot`, `custody`,
+  `host-admission`, `base`, `result`, `gc`, `migration`, then 4.16's `version`, `status`, `self`, `serve`,
+  `recover`, `mcp`, `host`, then `gen` (4.18). Commands not yet built are omitted; the others keep this relative
+  order. `nvos --help` follows 4.17. Test: a golden `--help` text. `main.rs` builds the text from one ordered table,
+  not by concatenating per-module `USAGE` strings.
+
+### 16.11 Scheduler, slot leases and admission (PT-22-1 review D1–D11, S1–S8)
+
+- **D2. When the slot lease is taken (r11 contradiction removed).** A job that needs a slot (`run`; `child` and
+  `slot define` on their slot; `base` on all four) is admitted only together with its lease: in one decision under
+  `scheduler`, the scheduler checks admission (8.6), custody (below) and that the slot is **leasable** (a pinned
+  job: its pin; an unpinned run: the lowest-numbered leasable slot; `base`: all four), then removes the queue file,
+  creates the job (3.3) and rewrites each slot record `leased` with `lease_job`, `leased_utc`, `updated_utc`, and
+  records each slot's state at admission in `job.json` field `admitted_slot_states: {"<slot>": "free"|"needs-reset"}`
+  (v7.4 r4; r5: absent means unknown, every leased slot then read as `needs-reset`, 16.10 D1; D9). No leasable slot is the wait
+  reason `no-slot`. The process that runs the job takes `slot-<slot>` `LOCK_NB` itself (8.2) before its
+  next step; the artifact step follows (4.9 steps 1–3). 4.9's previous order (artifact before lease) and 8.2's
+  "a run job does its artifact step before its slot lease" are withdrawn. `child status` and `slot status` are
+  read-only and take no lease.
+  - **Leasable (v7.4 r4, review PT-01-25 B3; r5, review PT-01-26 S2; the one definition, used in 4.9, 4.12, 15.2,
+    D2, D6 and D9).** A slot is **leasable** when its record parses (D8) and its `state` is `free` or `needs-reset`;
+    never `leased` or `quarantined`. What the lease holder does with a `needs-reset` slot depends on whether it uses
+    the guest:
+    - **Lease with reset** (the job uses the guest): it resets a `needs-reset` slot before its first guest step.
+      `run` in 4.9 step 4 (`reset = true`); `child reset` is the reset itself; `child start` and `child runner-check`
+      begin with a child reset (step `child-reset`, the 8.4 host `child reset` limit and failure status).
+    - **Lease without reset** (the job does not need a clean slot): `child stop`, `slot define` and `base` never
+      start or use the guest, do no reset, and leave a `needs-reset` slot `needs-reset` (D9).
+    So `child reset` of a `needs-reset` slot is admitted, a `base` is admitted with a `needs-reset` slot, and four
+    infra jobs never leave the host without a usable slot.
+  - **In-process jobs (v7.4 r4, review PT-01-25 B2, S1 (b)).** A job command run without `--no-wait` runs in the CLI
+    process and is never queued. While `serve` is running (the 4.0 socket check, made before `scheduler` is taken)
+    its decision is ordered **after the queue**: it is taken as if the job were a waiting job of its priority (5
+    unless `--priority`) with its own `queue_seq` (below), so it is admitted only when D6 would let it pass every
+    waiting job before it. When `serve` is not running, nothing dispatches the queue and the waiting jobs are not
+    considered. **Exception (v7.4 r5, review PT-01-26 S1 (a)):** an in-process `child stop` is never ordered against
+    the queue. It never uses the guest, holds its slot only for the host stop (8.4: 300 s), and is the step a waiting
+    `base` needs (its slots must be shut off, 4.12); it still needs a leasable slot, custody and admission (8.6). An
+    in-process `child` (other than `stop`), `slot define` or `base` that is not admitted at once is refused (2):
+    `refused: slot <slot> is <state>` when the slot is not leasable; `refused: slot <slot> is wanted by waiting job
+    <job-id>` when it is leasable but a waiting job holds it by D6; `refused: admission <reason>` for a global
+    refusal (8.6 reasons). For `base`, `<slot>` is the first of c01..c04, in that order, that is refused (v7.4 r5,
+    nit 6). An in-process `child stop` that is not admitted at once is refused (2) with `refused: slot <slot> is
+    <state>` or `refused: admission <reason>`, never `wanted by waiting job` (v7.4 r6, nit 5). An in-process
+    `build`, `gate` or `run` that is not admitted waits in the CLI process and repeats the
+    decision every 30 s, with no queue file; at its first refusal it takes a `queue_seq` from `host.json`
+    `queue_seq_next` under `scheduler` (incremented and written as D4) and keeps it, in memory only, for every
+    retry (v7.4 r5, nit 5). That number is a **local ordering only** (v7.4 r6, review PT-01-27 S2): in its own
+    decision the waiter defers only to queue files with a lower `queue_seq` (and goes after a queue file with an
+    equal one, possible after D4's fallback for a lost `host.json`); `serve` does not see in-process waiters, so a
+    job queued later may still be dispatched first, and an in-process waiter can be passed repeatedly by a fed
+    queue (as 4.12 says, it has no queue position). A job that needs a fair queue position is submitted with
+    `--no-wait` (4.0, 4.12). Before its first refusal it is ordered above every waiting job's
+    `queue_seq`. Its waits become one `admission-wait` infra event (`step` `"admission"`) when it is admitted, as
+    for a queued job (8.6). A waiter killed between retries leaves a gap in `queue_seq`, which is harmless (D4).
+    Test (PT-22): with a socket listener that does not dispatch, an unpinned run waiting `no-slot` and c03 then
+    freed, an in-process `child reset c03` is refused (2) `wanted by waiting job`; with `serve` stopped and the same
+    queue file, it is admitted; with a `base` waiting for c03, an in-process `child stop c02` is admitted; with the
+    same non-dispatching listener (so no queued job is admitted by anyone), an in-process `build` refused on
+    memory, then a queued `build` of the same priority, then memory freed: the in-process one is admitted at its
+    next retry, ahead of the later queue file in its own decision (v7.4 r6, S2: this tests the local ordering only;
+    with a dispatching `serve` the order depends on timing and is not asserted). Mutants: in-process decisions ignore the queue; `child stop` ordered after
+    the queue; the in-process waiter re-sequenced above the queue at every retry (each caught).
+- **D3. Edi refusing an admitted job.** No pre-admission Edi snapshot exists; the scheduler makes no SSH call under
+  `scheduler` (S6). The Edi check runs inside `rounds host child start` (8.6). Its capacity refusal (10.1: exit 2 with
+  `data.admission`) leaves the job admitted: it keeps its slot lease and `slot-<slot>`, does not return to
+  `state/queue/`, and retries the same attempt after 30 s or when a job ends, against its own deadline (a deadline
+  reached while waiting ends it `infra` with `timeout`), checking cancellation at each retry. Its waits are summarised
+  in one infra event `admission-wait` with `step` `child-start#<a>` (v7.4 r4, review PT-01-25 S5: the `steps.jsonl`
+  step name of 16.2, `<a>` the reused attempt number, as 8.6's "`step` = the step name") and `detail {first_utc,
+  last_utc, count, last_reason: "edi"}`, in the result only (the job is not queued, so no queue `wait`). A retry
+  does not repeat the aiswarm heavy-step check for the guest start (8.6; the guest workload is 0 on aiswarm): the
+  Edi check alone decides. `admission.edi` is the `data.admission` of
+  the start that succeeded (null for jobs that start no guest).
+- **D4. FIFO tie-break.** `queued_utc` keeps second precision (§0). Each queue file gets `queue_seq`, an integer taken
+  under `scheduler` from `state/host.json` `queue_seq_next`, which is incremented and written
+  atomically **before** the queue file is written; a kill between the two leaves a gap, which is harmless. When
+  `host.json` or `queue_seq_next` is missing, the value is 1 + the largest `queue_seq` in `state/queue/`, or 1 when
+  none has one (v7.4 r4, nit 1: a recreated `host.json` never lets a new job jump ahead). Dispatch order: `priority`
+  descending, then `queue_seq` ascending; within a priority, queue files without `queue_seq` (written before PT-22
+  implements D4) come first, by `queued_utc`, then `job_id` (D1 default). `queue priority` changes `priority` only.
+  Test: three jobs queued in one second with fixed job IDs whose suffixes sort in **reverse** submission order
+  (v7.4 r4, nit 2) dispatch in submission order; a `host.json` removed while two queue files exist gives the next
+  job the largest `queue_seq` + 1. Mutants: ordering by `job_id` (always caught by the reversed IDs); `missing = 1`
+  (caught).
+- **D6. Priority semantics (head of line per resource class; v7.4 r4, review PT-01-25 S1).** A scheduler pass walks
+  the waiting jobs in dispatch order. A job needs slots (`run`, `child`, `slot define`, `base`: **slot jobs**) or
+  none (every other job kind, for example `build`, `gate`, `self`: **slotless**).
+  - A global refusal (`cpu`, `memory`, `disk`, `host-stopped`) stops the pass: no later job of either class is
+    admitted in it (S2).
+  - A `no-slot` refusal stops the pass for later **slot jobs** only; later slotless jobs are still considered,
+    because they never take a slot and so cannot starve the refused job. Exceptions for slot jobs: a job pinned
+    (`request.slot`) to a slot that is not leasable may be passed by later slot jobs for any other slot; a waiting
+    `base` job blocks later slot jobs only while all four slot records parse and none is `quarantined` (until a
+    `quarantine-release` it cannot be admitted, so it waits `no-slot` without blocking). Otherwise a waiting `base`
+    job is passed by no slot job, and slots drain to it.
+  - In-process jobs (D2) are ordered after the queue by the same rules, except an in-process `child stop`, which is
+    never ordered against the queue (D2, v7.4 r5) and so may lease a slot a waiting `base` is draining. Heavy-step checks of admitted jobs (8.6) are
+    never ordered against the queue.
+  - Tests: a higher-priority job refused on memory and a lower one that would fit: neither is admitted in that
+    pass; a job pinned to busy c02 and an unpinned one with c03 free: the unpinned one is admitted; all four slots
+    leased, a waiting run (`no-slot`) and a later waiting build: the build is admitted; a waiting `base` job with c02
+    leased and a later unpinned run when c03 frees: the run is not admitted; the same with c04 `quarantined`: the
+    run is admitted. Mutants: skipping to the next entry after a global refusal; passing a waiting base job; a
+    `no-slot` refusal stopping slotless jobs (each caught).
+- **D7. Admission sampling and the shared `recent` list (S1, S8).** One CPU sample (1 s, `/proc/stat`) per scheduler
+  pass, and one per heavy-step check, taken **before** `scheduler` is taken; then, under `scheduler`, memory
+  (`/proc/meminfo`) and disk (`statvfs`) are read and `recent` is loaded from `state/recent-admissions.json` (3.2).
+  A sample whose end is more than 5 s before `scheduler` was acquired is stale: the holder releases `scheduler`,
+  samples again and retries (at most 3 times, then the pass waits for the next trigger with `last_reason` `cpu`; a
+  heavy-step check after three stale samples is a refusal with reason `cpu`, retried as 8.6 says; v7.4 r4, nit 4).
+  `recent-admissions.json` `entries[].step` is `"admission"` for a job admission and the step name for a
+  heavy-step admission.
+  Within a pass, each admission is appended to `recent` before the next candidate is projected, so the one sample
+  serves every candidate. `scheduler` is therefore never held across a 1 s sample, and a pass holds it for file reads
+  and writes only. `recent-admissions.json` is the only `recent` source: PT-15's `admission::check` (CLI builds,
+  gates, heavy steps) and PT-22's scheduler both read and append it under `scheduler`. The disk/cpu/memory
+  classification of a refusal is `admission::check`'s, and gives `last_reason`. Test: a build admitted by the CLI
+  right after a `serve` admission sees that job in `recent_admitted`. Mutant: `admission::check` passing `&[]`.
+- **Custody check placement (S7).** Submission refuses guest jobs without `state/custody.json` (4.9, 4.11). The
+  scheduler also reads `custody.json` in every lease decision (D2) and never leases without it; a queued guest job
+  that meets an absent custody record (it cannot be removed, so this is a broken invariant) ends `internal` (70)
+  with nothing leased. The backend never leases slots by itself.
+- **D1. `rounds.queue/1` elements.** `waiting`: the queue file as written (3.2: pending envelope plus `priority`,
+  `submitter`, `queued_utc`, `queue_seq`, `wait`) with `queue_position` added; in dispatch order. `running`: `{job_id,
+  kind, state: "admitted"|"running", slot: str|null, slots: [str], caller, admitted_utc, step: str|null}` from
+  `job.json` and the job's journal (`step` the last started step; `slots` all leased slots, for `base` four), in
+  `admitted_utc` order; `job.json` internals are not shown. `finished` (`--all` only): `{job_id, kind, status,
+  exit_code, finished_utc}`, newest first, at most 200. Text form: one line per element, `<job_id> waiting
+  <queue_position> p<priority> <last_reason|->`, `<job_id> <state> <slot|-> <step|->`, `<job_id> <status>
+  <finished_utc>`.
+- **D5. Cancellation.** The commit line is the command's own audit line (one line, no second generic line): the
+  normal `audit.jsonl` fields with `job_id` set, the exact `argv`, `exit_code` 0, plus `cancelled: "waiting" |
+  "running"`. Waiting: as 4.10 (line first, then the queue file is removed; recovery removes a queue file whose job
+  has such a line). Running, any job kind and any runner (`serve` or a CLI process): after the line, the command
+  writes the empty marker `tmp/jobs/<job>/cancel` (8.1); PT-15's step runner checks for it at every step boundary
+  and at every admission-wait retry, for every job, and ends the job as 4.10 says. A kill between the line and the
+  marker means the command did not exit 0; the coordinator repeats it (a repeated line is harmless). `queue cancel`
+  of a finished or unknown job is refused (2). **Race with the job's end (v7.4 r4, review PT-01-25 S4; r5, review
+  PT-01-26 B2).** The status decision and the cancel are serialised by `scheduler`:
+  - **Cancel (running case).** Take `scheduler`; the job is **live** when its `job.lock` is held (a `LOCK_NB` test as
+    in 4.16 `status`) **and** `tmp/jobs/<job>/job.json` exists and its state is not `done:*` (after end step 2 it is
+    no longer there, which also counts as not live). If live: append the line, write the marker, release, exit 0.
+    Otherwise release and refuse (2) `refused: <job-id> finished`, with no line (an unknown ID keeps the plain
+    unknown-job refusal).
+  - **Job end step 1 (3.3) under `scheduler`.** After stopping its step process groups, and holding no 8.2 lock
+    except its own `slot-<slot>` locks (v7.4 r6, nit 2: a `base` job holds four; 8.6 allows waiting for `scheduler` with it; `artifact-<key>`, `mirror`,
+    `versions` and `ledger` are not held, and `post-<job-id>` is taken only after the result write, 4.9 step 14), the job takes `scheduler`, checks for
+    `tmp/jobs/<job>/cancel`, decides its status and rewrites `job.json` `done:<status>` (3.3 step 1), then releases
+    `scheduler` (a short hold: one `stat` and one atomic rewrite, no git, no sample, no `ledger` append). If the
+    marker exists, a status of `pass`, `fail` or `invalid` becomes `infra` (4) with infra event `cancelled`; an
+    `infra` status keeps `infra` and gains `cancelled` unless it already has one (a marker seen at a step boundary);
+    `quarantined` stays `quarantined` (a quarantine outranks a cancel) and gains `cancelled` (v7.4 r6, nit 1: at
+    most one `cancelled` event). A cancel line therefore describes a job that ended with `cancelled`, for every job
+    that reaches end step 1; a job killed after the marker and before end step 1 is ended by recovery (8.3 b case
+    4), unchanged, without the event.
+  - **Job end step 5** keeps its own `scheduler` hold for the slot release (D9) and the removal of
+    `tmp/jobs/<job>/`, a slotless job for the removal only (PT-15).
+  - **No wait limit at end steps 1 and 5 (v7.4 r6, review PT-01-27 S1).** A job's end steps 1 and 5 wait for
+    `scheduler` without the 30 s limit of 8.2: they retry the wait (each 30 s attempt), and end step 1 logs each
+    retry in `steps.jsonl` (end step 5 runs after `steps.jsonl` has moved and `result.json` exists, so its retries
+    are not logged). This cannot
+    deadlock: the job then holds only its own `slot-<slot>` locks, which are never waited for (8.2, taken only
+    `LOCK_NB`), so no `scheduler` holder can be waiting on the job, and every `scheduler` holder (recovery,
+    `recover --retry`, `gc --apply`, a scheduler pass) is bounded by its own 8.4 limits. The generic limit is not
+    used because a holder may keep `scheduler` past 30 s (recovery's or `recover --retry`'s Wine stop, 8.4), and a
+    finished job that gave up at end step 1 would be ended `infra` `tool-recovered` by the next recovery, losing
+    its status. A kill while waiting is 8.3 b case 4 (step 1) or case 1 (step 5).
+  - So every cancel either reaches the job (written before end step 1 took `scheduler`, and seen there or at an
+    earlier step boundary) or is refused `finished` with no line. Recovery's end steps for a dead job are
+    unchanged: a dead job's `job.lock` is free, so its cancel is refused `finished` and recovery ends it as 8.3 b
+    says.
+  - Test (PT-15/PT-22), with test hooks in the job's end path: a cancel issued at a hook after the last step and
+    before end step 1 gives `infra` with `cancelled` and exit 0 for the cancel; a cancel issued at a hook between
+    end steps 1 and 2 is refused (2) `finished` and appends no line; a cancel issued at a hook inside end step 1
+    (after the marker check, before the rewrite, `scheduler` held) waits and is then refused `finished` with no
+    line; a hook that holds `scheduler` for 40 s across the job's end step 1 (after its last step passed): the job
+    ends `pass`, not `infra` (v7.4 r6, S1). Mutants: the cancel's check outside `scheduler` (caught by a hook
+    between its check and its line); end step 1 outside `scheduler` (caught by the in-step-1 hook: the cancel then
+    exits 0 and the job ends `pass`); the generic 30 s `scheduler` acquire at end step 1 (caught by the 40 s hook).
+- **D8. Malformed state outside `jobs/`.** Reported per item, never failing every `scheduler` user (S3): an
+  unparseable slot record makes that slot unleasable and appears in `status.attention` (`kind` `slot`, `id` the slot,
+  `path` `state/slots/<slot>.json`, `reason` `internal`, `detail {message}`); a leased slot whose `lease_job` is
+  missing or not a live job is released by recovery's `slot-lease` hook to `needs-reset` and reported; an
+  unparseable complete line in `audit.jsonl` is skipped by recovery and reported (`kind` `audit`, `id` its 1-based
+  line number as a decimal string, `path` `state/audit.jsonl`, `reason` `internal`, `detail {message}`; v7.4 r4,
+  nit 5). The scheduler continues with the rest.
+- **D9. Slot state after a job (v7.4 r4, review PT-01-25 B3: a slot's state at admission is kept unless the job
+  reset it).** `pass`, `fail` → `free` when the slot was `free` at admission (`admitted_slot_states`, D2) or the job
+  completed a child reset of it; otherwise (`needs-reset` at admission and not reset: `child stop`, `slot define`,
+  `base`, or a job that failed before its reset) → `needs-reset`. `invalid`, `infra` (cancellation included), a job
+  ended by recovery, or an error document (`internal`) → `needs-reset`, except a `base` job ended `infra` by a host
+  exit 2 of `base build`, whose slots return to their admission states (D12, v7.4 r5). `quarantined` → `quarantined` with
+  `quarantine: {reason, at_utc, job_id: <the job>, xid: run.quarantine.xid or null, released_utc: null, released_by:
+  null, release_reason: null}` (the same object whether PT-30 or the backend quarantines). So a `base` job returns
+  each of the four slots to its admission state on `pass` and `fail` (their domains were never started) and
+  `needs-reset` otherwise. Test: a `needs-reset` slot is leased to a run with `reset = true`, and to `child reset`;
+  a `base` job admitted with c02 `needs-reset` that passes leaves c02 `needs-reset` and the others `free`. Mutants:
+  `free` only leasable; `base` releasing all four `free` (each caught).
+- **D10. `queue_position`.** 1-based position in dispatch order (D4) among waiting jobs, computed when the document is
+  written; null for jobs that are not waiting. `queue list` shows it in `waiting` elements.
+- **D11. Threads in `serve`.** Socket connections are served on their own threads (at most 16, 4.16), never on the
+  dispatch thread; a slow client never delays dispatch. Connection threads take `scheduler` only through the same
+  calls the CLI makes.
+- **D12. Host refusal during `base build` (v7.4 r4, review PT-01-25 S3, nit 6).** Once the aiswarm `base` job exists
+  and holds its four leases, a host exit 2 of `rounds host base build` (for example `refused: slot c03 is not shut
+  off`, `parent <id> is not a live published base`, a missing runner input) ends the job `infra` (4) with infra
+  event `host-command-failed`, `detail` the reply's `refused_reason` (as 16.2's "any other refusal" row); no error
+  document is written (4.0: the job reached an end status). **Slots after a host exit 2 (v7.4 r5, review PT-01-26
+  S1 (b)):** host exit 2 means nothing was changed (4.1), and no domain was started, so each of the four slots
+  returns to its `admitted_slot_states` value (D2; absent → `needs-reset`, 16.10 D1), not to D9's `infra` →
+  `needs-reset`; the status stays `infra` with `host-command-failed`. This is the one exception to D9's `infra`
+  row. Every other `infra` end of a `base` job (host exit 1, a timeout, an SSH failure) follows D9 (`needs-reset`).
+  Host exit 1 keeps 16.1's mapping; host 64 is `internal` (70). Test (PT-29/PT-22): a fake host that refuses `slot
+  c03 is not shut off` gives `infra` with that `detail`, all four leases are released, and slots admitted `free`,
+  `needs-reset`, `free`, `free` return to exactly those states. Mutants: an error document with exit 2; a host
+  refusal setting every slot `needs-reset` (each caught). **`gc` during a base build:** the host keeps `ledger.lock` for the whole build (16.1 "Parent"), so the
+  aiswarm `gc --apply` (`[[schedule]]` 04:00) cannot run its host phase meanwhile: the host `gc --apply` waits for
+  `ledger.lock` up to its 8.4 limit (600 s), the aiswarm `gc` ends 4 (4.14) and the next daily run repeats it. This
+  is accepted; `gc` does not skip the host phase.
+- **Tests (PT-22).** Each rule above with its named test; plus the 85 % and 100 GiB boundaries exactly (S4), lock order,
+  priority order at dispatch (not only in the listing), running-job cancellation → `infra` with `cancelled`, and
+  `needs-reset` → `reset = true`.
+
+### 16.12 Builder items since revision 3 (PT-12-5 F12/F14, PT-38-10 F1/F5, PT-34-2)
+
+- **F12, gate cache (PT-12-2 review F12, carried in PT-12-3/-4/-5).** Decided in 4.5 "Cache pointer and misses":
+  pointer after `result.json`, a bad pointer is a miss and reruns (never `infra`), no cache lock.
+- **F14, suites that never ran (PT-12-2 review F14).** `gate.suites` lists every selected suite, in `gate.toml`
+  order. A suite that did not start because the gate ended earlier (an `infra` suite, 6.4 and 16.5) has status
+  **`not-run`**: `skip_reason` null, `duration_ms` 0, `log` null, `cases` null, `failed_cases` `[]`. 6.1's suite
+  `status` set becomes `"pass|fail|skipped-missing|timeout|infra|not-run"`; `log` is always null for `not-run`, may be
+  null for `infra` (for example an evidence write failure, 16.5 `Err(Io)`, where no log could be written; v7.4 r5,
+  review PT-01-26 nit 3), and is an object for every other status. `not-run` changes nothing in the gate status (the suite that ended the gate already decides it). The
+  failed-toolchain case keeps `suites = []` (4.5: no suite was ever going to run). Test (PT-12): a gate whose second
+  of three suites ends `infra` lists the third as `not-run`. Mutant: omitting not-run suites (caught). PT-34's
+  readers accept the new value, and that reader patch merges no later than PT-12's writer (X01 order note; v7.4 r5,
+  nit 2; 16.10 D1, enum values).
+- **PT-38-10 F1, F5.** 6.4: a `test_ctest_*` suite may have one `[[c_only]]` entry, which is not a repeat;
+  `case-map.toml` on main keeps `test_ctest_runner`. The runner self-test discards inner stderr (`/dev/null`).
+- **PT-34-2.** Lock `post-<job-id>` in 8.2 (table and order); `show` ancestry per 16.10 D3 (mirror `main` or
+  `--candidate`, never `W/src` `HEAD`; a spawn failure or timeout is null plus the warning).
 
 ## Changelog
 
@@ -6020,3 +7292,130 @@ on it, because `offline-goals` derives its goals from the inventory.
   created during the board read (4.14). N3: the 8.4 Wine-stop row names `infra` (4) as the result's status (8.4). N4: a
   `--verify-repro` job whose stop after side A fails has `repro` null (4.3). N2 and N5 deferred to v7.4 (15.2). No
   command, field, exit code or reason is added or renamed. 14 row PT-33; 15.2 has nothing open for v7.3.
+- 2026-12-04, v7.4 revision 1 (PT-01-23, on main `c2232b307`): new section 16 with one-line pointers in 1.1, 2.1,
+  4.4, 4.5, 4.11, 4.12, 4.14, 6.1, 6.3, 6.4, 8.2, 9.8 and 10.1. **PT-29-1:** recipe schema
+  `rounds.base-recipe/1` (TOML keys, canonical JSON, `recipe_sha256`), set-versus-checked pins, Windows build
+  granularity (`CurrentBuild`, optional UBR), recorded update settings, runner tool ID chosen by the coordinator,
+  `base.json` fields, legacy bases recorded, `rounds.base-list/1` with host `base list`, host
+  `slot define --slot <slot>` and `base build --recipe-json` (16.1). **PT-27-1:** attempt classes per host outcome
+  and shut-off reason, `start-<a>/` evidence names, event `evidence`/`detail.files`, `boot.json` and the `host-step`
+  recovery (16.2). **PT-33-2 and the r11 gap:** largest `boundary`, `artifact_keys` and `artifact-<key>` `LOCK_NB`,
+  `main-moved`, ref deletion and toolchain rename under `scheduler`, `tree-check` with infra event `tree-removed`,
+  the `Board` trait and `T3KbBoard`, side B log `verify-<profile>-b.log` (16.3). **PT-12-3 review a–f:** host C
+  toolchain and host-test programs pinned in the driver toolchain, private `/tmp`, in-view completeness step,
+  `osvgpu-xrun` with Xvfb for `test-gl-*`, `VULKAN_FIXTURE_COMPILER_DIR` staging, `d3dcompiler/` stays PT-07's,
+  free `job::wine_stop` (16.4). **PT-10-2:** hook signature and dispatcher table, suite status `infra` (16.5).
+  **PT-11-1:** null rules, bound files, `binding.json`, `--candidate` (16.6). **PT-18-6:** recorder exits 125/127,
+  `scan_failed`, full-window `SIGKILL` phase (16.7). **Smaller:** key scope within `W` (PT-09-2), import digests
+  not reproducible (PT-07-8), collectors deferred to PT-21 with the interim decision (PT-35-1), cargo lint table and
+  manifest-warning check (PT-23-6) (16.8). Impact per card in 16.9; 15.2 has one owner question (Q1).
+- 2026-12-04, v7.4 revision 2 (PT-01-24, on base `c2232b307`; DESIGN.md is unchanged on main `ad9b7b2e2`): review
+  PT-01-23 B1–B5, S1–S5, nits 1–11, and the coordinator additions from PT-12-4. **B1:** host `child start` step limit
+  1,080 s (`agent_timeout_s` + 180 s, host refuses `agent_timeout_s` above 900), timeout row with SSH close, status
+  check and hard stop (8.4, 16.2). **B2:** `data.start.cleanup` (`kept-running`, `tpm-stopped`, `destroyed`, `left`,
+  `failed`) mapped from the deployed cleanup branches; classification keyed on `(exit, cleanup, reason)`; `destroyed`
+  and null `data.start` rows (16.2). **B3:** `child start --job --attempt`, `slot define --slot --job`, job-ID
+  refusal and the `evidence` ledger lines on first write (10.1, 16.1, 16.2). **B4:** the runner is staged by `put` at
+  `/mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe` (ledger kind `input`, outside `slots/c00/`); the base build's
+  guest steps run over QGA with explicit argv, limits and accepted exits (runner bootstrap, balloon, `HiberbootEnabled`,
+  tidy subset), Authenticode checks replaced by the ISO digest; the base gate runs through the c00 runner channel
+  (3.4, 10.1, 16.1). **B5:** `S(P)` re-reads an empty environ for up to 1 s, still empty = not a carrier; recovery's
+  marker scan keeps its single scan; the reaper keeps the full `SIGKILL` window (8.3 b, 16.7). **S1 / PT-12-4:**
+  `stop_job_wine(state, job_id, digest) -> io::Result<WineStop>` over main's `stop_wine`; `HookError::WineStop(WineStop)`
+  (16.4 f, 16.5). **S2:** bound files from the `AddReg=` sections plus `ICD.library_path` (16.6). **S3:** parent rule,
+  `base.json.gate`, mdev refusal, absent registry values (16.1). **S4:** coordinator decisions written (15.2, 16.8).
+  **S5:** `mirror` held through the prune, `main-moved` line and `main_moved` field, `tree-check` only for jobs naming a
+  tree, `artifact_keys` in `job.json` (3.3, 16.3). **PT-12-4 (b):** four capture validators native-only (16.4 g).
+  **Q1 (pending owner confirmation):** registry pins without `value` are recorded by the first build and checked
+  against the parent's record by every later build; never set (16.1). Nits: CurrentBuild parsed as decimal,
+  screenshot MIME naming, "a live build", 9.8 deadline-scan wording, `.removing-*` naming, lint patterns, tmpfs
+  memory, step 4's DLL paths, triage row 16 citation (handoff), wording. 16.9 lists the impact per card.
+- 2026-12-04, v7.4 revision 3 (PT-01-25, on base `c2232b307`; DESIGN.md is unchanged on main `494437ee0`): review
+  PT-01-24 A1–A3, S1–S7 and nits 1–8, the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11.
+  **A1:** `base build` needs all four slots c01–c04 idle and shut off; the scheduler leases all four to the base job;
+  the host keeps `ledger.lock` for the whole build as deployed, named as an exception to 10.1 "Locks"; first-live-use
+  step 4 updated; new-tool `evidence/jobs/*` entries break the old tool's `round open` (`KeyError('round')`), accepted
+  only under D9's no coexistence (3.4, 4.12, 10.1, 10.2, 16.1). **A2:** a failed `guest-file-open` in
+  `balloon-locate` is a miss when `guest-ping` succeeds (16.1). **A3:** the Edi capacity refusal is exit 2 with
+  `data.admission`; 16.2 splits the exit-2 row (capacity: not an attempt, wait in place; other: `infra`) (8.6, 10.1,
+  16.2). **S1:** empty `inputs/…` and `evidence/jobs/` directories removed under `ledger.lock`. **S2:** runner inputs
+  released when no pending build names them. **S3:** aiswarm `base` block restated with nullable `base_id` and
+  `components`, `gate.result` `fail` and `mismatches`, and the host exit-1 mapping (6.1, 16.1). **S4:** `virsh
+  start`/TPM-check failures carry `data.start` (16.2). **S5:** host exit 64, mapped to `internal` on aiswarm;
+  `--attempt` outside `1..3` is 64 (10.1). **S6:** Q1 marked pending owner confirmation in 15.2 and 16.1. **S7:**
+  status line. Nits: argv quotes, `balloon-unregister` query limit, normal-case step limit, one shared 1 s `S(P)`
+  window per scan, `mirror` released before the toolchain phase, 4.11 pointer, 16.4 (g) reason. **PT-34-1 (16.10):**
+  strict readers, lenient for `rounds.host/1` and board replies (D1); no `board=`, `board` must be `thread`, new
+  `[board] board_id` checked against every reply, proving read before each post, write recordings on a scratch card
+  (D2); ancestry null with a warning (D3); envelope listed order, kind blocks code-point order (D4); exit table for
+  `result show|verify|diff|post` and the exit-3 error document (D5); rehearsal identity by `(st_dev, st_ino)` and
+  `post` refused there (D6); `Option<f64>` admission numbers, PT-15 (D7); `ringlog-failed` stands, PT-31 fixes (D8);
+  `--help` order (D9). **PT-22-1 (16.11):** lease at admission in one `scheduler` decision; the r11 contradiction
+  (4.9 artifact before lease vs 8.6 `no-slot`) removed in 4.9 and 8.2 (D2); Edi refusal after admission waits in
+  place, no Edi call under `scheduler` (D3); `queue_seq` (D4); strict head of line with a pinned-slot exception
+  (D6); one CPU sample per pass outside `scheduler` and the shared `state/recent-admissions.json` (D7); custody read
+  in every lease decision; element shapes (D1); cancellation line and `cancel` marker for every job (D5); per-item
+  malformed state (D8); slot states after a job (D9); `queue_position` (D10); connection threads (D11). New names:
+  `rounds.recent/1`, `queue_seq`, `queue_seq_next`, `board_id`, `tmp/jobs/<job>/cancel`, the audit field
+  `cancelled`, host exit 64, host `data.admission`, `data.build.pins`. 16.9 lists the impact per card; 15.2 keeps
+  Q1 open (pending owner confirmation) and one coordinator action (the scratch card).
+- 2026-12-04, v7.4 revision 4 (PT-01-26, card #443, on base `c2232b307`; DESIGN.md is unchanged on main
+  `447fbe562`): review PT-01-25 B1–B4, S1–S5, nits 1–7; PT-38-10 F1, F5; PT-34-2 (lock, ancestry); PT-12 F12, F14.
+  **B1:** readers accept unknown fields and use stated defaults for absent optional fields; refuse type errors,
+  missing required fields, out-of-enum values, unknown majors; documents survive `self install`; defaults listed
+  (`queue_seq`, `queue_seq_next`, `scan_failed`, `artifact_keys`, `admitted_slot_states`) (6, 3.2, 16.10 D1).
+  **B2:** `base build --no-wait` queues and slots drain to it; without `--no-wait` it is refused (2) unless admitted
+  at once (4.12, 16.11 D2, D6). **B3:** "leasable" = `free` or `needs-reset` (r5 wording: a holder that uses the guest resets first; `child stop`,
+  `slot define` and `base` lease without reset),
+  used in 4.9 step 1, 4.12, D2, D6, D9; `child start`/`runner-check` reset first; D9 keeps a slot's admission state
+  unless the job reset it, so `base` no longer frees `needs-reset` slots (new `job.json` field
+  `admitted_slot_states`). **B4:** 7.2 stands; D5 gets a "kept" row (2, all four commands); the pending `state` set
+  is unchanged. **S1:** head of line per resource class (slotless jobs pass `no-slot`); in-process jobs ordered after
+  the queue while `serve` runs, refusal text `wanted by waiting job <job-id>` (16.11 D2, D6). **S2:** 5.1 says
+  reads are checked and writes preceded by a proving read; the old argv bullet marked superseded. **S3:** host exit 2
+  during `base build` → `infra` `host-command-failed` (16.11 D12). **S4:** running cancel under `scheduler` with a
+  live check; every job end takes `scheduler` before removing `tmp/jobs/<job>/`; `refused: <job-id> finished`
+  (16.11 D5). **S5:** `admission-wait` `step` `child-start#<a>`; no aiswarm heavy-step check on that retry (16.11
+  D3). Nits: `queue_seq_next` fallback 1 + max and old files first (1); reversed fixed IDs in the D4 test (2);
+  `balloon-locate` probes every letter, stops per letter at its first hit, 67 opens/66 pings (3); stale-sample
+  heavy-step refusal `cpu`, `recent` `step` `"admission"` (4); `attention` `id`/`path` for `slot` and `audit` (5);
+  `gc` during a base build ends 4 and retries next day (6); D6 `post` refusal ordered after 64 (7). **PT-38-10:**
+  one `[[c_only]]` entry allowed for a `test_ctest_*` suite (F1); inner stderr to `/dev/null` (F5) (6.4).
+  **PT-34-2:** lock `post-<job-id>` (8.2, 240 s, exit 4 `post-lock`, order before `ledger`); ancestry never from
+  `W/src` `HEAD`, spawn failure → null (16.10 D3). **PT-12 F12:** pointer after `result.json`, bad pointer = miss,
+  no cache lock (4.5); **F14:** suite status `not-run`, `log` null (6.1, 16.12). New names: `admitted_slot_states`,
+  suite status `not-run`, lock `post-<job-id>`, `base build --no-wait`, refusal texts `slot <slot> is wanted by
+  waiting job <job-id>`, `admission <reason>`, `<job-id> finished`, error `detail.step` `post-lock`, step
+  `child-reset`. Q1 stays pending owner confirmation.
+- 2026-12-04, v7.4 revision 5 (PT-01-27, card #443, on base `c2232b307`; DESIGN.md is unchanged on main
+  `aab927e5c`): review PT-01-26 B1, B2, S1–S3, nits 1–6; PT-09-4 review F1; PT-07-10 review N3. **B1:** the
+  baseline for "required" is this contract at v7.4 revision 5; later fields within a major are optional with a
+  stated default; an absent optional object is absent, never `{}`; defaults listed, including ledger
+  `detail.retries` and `card-done` `boundary` absent → 0 and `admitted_slot_states` absent = unknown (6, 16.10
+  D1). **B2:** the job's end step 1 (status decision) runs under `scheduler` and checks the cancel marker; the
+  cancel's live check is `job.lock` held and `tmp/jobs/<job>/job.json` present and not `done:*`; the r4
+  parenthetical that conceded a late cancel is removed and the test has three hook points (3.3, 16.11 D5). **S1:**
+  in-process `child stop` is never ordered against the queue; a host exit 2 of `base build` returns each slot to
+  its admission state (4.12, 16.11 D2, D6, D9, D12). **S2:** "leasable" defined once with "lease with reset" and
+  "lease without reset" (4.9, 4.12, 15.2, 16.11 D2). **S3:** 16.2 capacity row `step` `child-start#<a>`. Nits:
+  D1 lists `admitted_slot_states` (1); `not-run` reader merges no later than its writer, X01 order note (2, 15.2,
+  16.10 D1, 16.12); suite `log` may be null for `infra` (3, 6.1, 16.12); `serve` post retries on a worker thread
+  with `post-<job-id>` `LOCK_NB` (4, 4.13, 8.2); in-process waiters keep a `queue_seq` taken at their first refusal
+  (5, 16.11 D2); 4.12 points to D2's three refusal texts, `base` names the first refused of c01..c04 (6).
+  **PT-09-4 F1:** a toolchain mismatch after a build job exists ends `infra` (4) with `toolchain-unverified` and a
+  `refused:` summary; before the job exists it stays refused (2); a `--verify-repro` side B compile error is
+  `infra` (4.3, 8.4, 6.1). **PT-07-10 N3:** the 8.4 limits are code constants; `config/timeouts.toml` is removed
+  from 1.1, 1.6 and 4.5. New names: `toolchain-unverified` `detail {toolchain, path, message}` for build jobs,
+  summary `refused: toolchain <digest> unverified: <message>`. Q1 stays pending owner confirmation.
+- 2026-12-04, v7.4 revision 6 (PT-01-28, card #443, on base `c2232b307`; DESIGN.md is unchanged on main
+  `0412b06ee`): review PT-01-27 S1, S2, nits 1–7. **S1:** a job's end steps 1 and 5 wait for `scheduler` without
+  the 30 s limit (retried; end step 1 logs each retry); no deadlock, because the job then holds only its own
+  `slot-<slot>` locks, which nothing waits for; 40 s hook test and mutant (3.3, 8.2, 8.3, 16.11 D5). **S2:** the
+  in-process waiter's `queue_seq` is a local ordering only; the "cannot be starved" claim is withdrawn, D2 agrees
+  with 4.12, `--no-wait` gives a fair queue position, a tie with a queue file goes after it, and the D2 test uses
+  the non-dispatching listener (16.11 D2). Nits: at most one `cancelled`, and the cancel-line claim is limited to
+  jobs that reach end step 1 (1, D5); "its own `slot-<slot>` locks" (2, D5, 16.9); the 8.4 `toolchain verify` row
+  gives the `unverified:` summary form (3); `build.repro` null after `toolchain-unverified` before side B and
+  after a side B compile error, which adds no infra event (4, 4.3); in-process `child stop` refusal texts (5, D2);
+  15.2 headings (6); `rounds.toml` intervals are not 8.4 limits (7, 8.4). No new names. Q1 stays pending owner
+  confirmation.
