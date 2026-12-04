@@ -1,13 +1,14 @@
+mod change;
 mod ctest;
 mod suite;
 
 use crate::local::{error, json_output};
 use rounds_core::admission::{AdmissionWait, Decision};
-use rounds_core::job::{LocalStep, Measurement, StepOutcome};
+use rounds_core::job::{Job, LocalStep, Measurement, StepOutcome};
 use rounds_core::result::{Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Role, Status, Tool};
 use rounds_core::state::{State, utc_now};
 use rounds_core::toolchain::Verified;
-use rounds_core::work::{Error, git, parse_card};
+use rounds_core::work::{Error, parse_card};
 use rounds_core::{sha256, sha256_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -288,17 +289,29 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         .as_deref()
         .map(|base| crate::migration::resolve(&mirror, base))
         .transpose()?;
-    if let Some(card) = request.card {
-        let path = format!("changes/{card}/change.toml");
-        if !git(&mirror, ["ls-tree", "-r", &tree, "--", &path])?.is_empty() {
-            if base.is_none() {
-                return Err(error(2, "change-dependent checks require --base"));
-            }
-            for name in CHANGE_CHECKS {
+    let declaration = request
+        .card
+        .map(|card| change::Declaration::load(&mirror, &tree, card))
+        .transpose()?
+        .flatten();
+    if declaration.is_some() {
+        if base.is_none() {
+            return Err(error(2, "change-dependent checks require --base"));
+        }
+        for name in CHANGE_CHECKS {
+            if !suites.iter().any(|suite| &suite.name == name) {
                 suites.push(suite::Suite::builtin(name));
             }
         }
+    } else {
+        suites.retain(|suite| !CHANGE_CHECKS.contains(&suite.name.as_str()));
     }
+    let change_needs_driver = |name: &str| {
+        declaration
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|declaration| declaration.has_cases(name))
+    };
     for name in &request.suite {
         if !suites.iter().any(|suite| &suite.name == name) {
             return Err(error(2, format!("unknown suite {name}")));
@@ -319,7 +332,9 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
     let verify = VerifyRequest {
         toolchains,
         driver: settings.toolchain.driver,
-        needs_driver: suites.iter().any(suite::Suite::needs_driver),
+        needs_driver: suites
+            .iter()
+            .any(|suite| suite.needs_driver() || change_needs_driver(&suite.name)),
         needs_rust: suites.iter().any(|suite| suite.needs.iter().any(|need| need == "rust")),
     };
     let driver_digest = verify.driver.as_deref().unwrap_or("none");
@@ -502,12 +517,15 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
             workspace: state.tmp().parent().unwrap().to_owned(),
             jobs,
             covered_goals: covered_goals.clone(),
+            trial: None,
         };
         let request_path = work.suite_dir.join("request.json");
         let skip_reason = if work.suite.name == "default-unchanged"
             && rounds_core::gate::default_unchanged(&job, base.as_deref().unwrap(), &tree).is_err()
         {
             Some("compare-unavailable")
+        } else if change_needs_driver(&suite.name) && work.driver.is_none() {
+            Some("no-driver-toolchain")
         } else {
             work.missing()
         };
@@ -524,6 +542,48 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
             job.result_mut().infra_events.extend(events);
             if !admitted {
                 return Ok(None);
+            }
+            if matches!(suite.name.as_str(), "fails-on-base" | "mutants") {
+                let report = match declaration.as_ref().unwrap() {
+                    Ok(declaration) => {
+                        change::evaluate(&work, base.as_deref().unwrap(), declaration, |trial, name| {
+                            let mut events = Vec::new();
+                            let step_name = format!("{}/{name}", suite.name);
+                            let admitted = admit_suite(
+                                &trial.suite,
+                                &mut events,
+                                || job.check_admission(&step_name, bounds),
+                                std::thread::sleep,
+                            )?;
+                            job.result_mut().infra_events.extend(events);
+                            if !admitted {
+                                return Ok(StepOutcome::Cancelled);
+                            }
+                            run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name)
+                        })?
+                    }
+                    Err(reason) => change::Report {
+                        rows: vec![],
+                        failed_cases: vec![],
+                        log: format!("{reason}\n").into_bytes(),
+                        status: "fail",
+                    },
+                };
+                let log = gate_log(
+                    state,
+                    &mut job,
+                    &run,
+                    format!("evidence/gate/{}/log.txt", suite.name),
+                    &report.log,
+                )?;
+                block[suite.name.replace('-', "_")] = json!(report.rows);
+                return Ok(Some((
+                    json!({
+                        "name":suite.name,"needs":suite.needs,"status":report.status,"skip_reason":null,
+                        "duration_ms":elapsed_ms(start),"log":log,"cases":null,"failed_cases":report.failed_cases
+                    }),
+                    false,
+                )));
             }
             state.json(&request_path, &work).map_err(infra)?;
             eprintln!("suite outputs: {}", work.suite_dir.display());
@@ -681,6 +741,53 @@ fn publish_gate(
         write_pointer(doc.status)?;
     }
     Ok(doc)
+}
+
+fn run_change_trial(
+    state: &State,
+    job: &mut Job<'_>,
+    exe: &Path,
+    run: &str,
+    trial: &suite::Work,
+    suite: &str,
+    name: &str,
+) -> Result<StepOutcome, Error> {
+    let request = trial.suite_dir.join("request.json");
+    state.json(&request, trial).map_err(infra)?;
+    eprintln!("trial outputs: {}", trial.suite_dir.display());
+    let outcome = job
+        .run_step(
+            &LocalStep {
+                wine: false,
+                name: format!("{suite}/{name}"),
+                program: exe.to_owned(),
+                args: vec![SUITE_WORKER.into(), request.into()],
+                env: vec![],
+                timeout: Duration::from_secs(trial.suite.timeout_s),
+                failure: Status::Fail,
+            },
+            exe,
+        )
+        .map_err(infra)?;
+    let mut log = read_log(&trial.suite_dir.join("stdout"))?;
+    log.extend(read_log(&trial.suite_dir.join("stderr"))?);
+    gate_log(state, job, run, format!("evidence/gate/{suite}/{name}.log"), &log)?;
+    // Remove the private checkout and build outputs before admitting the next trial.
+    state.remove(trial.suite_dir.join("src")).map_err(infra)?;
+    state.remove(trial.suite_dir.join("build")).map_err(infra)?;
+    Ok(outcome)
+}
+
+fn gate_log(state: &State, job: &mut Job<'_>, run: &str, path: String, log: &[u8]) -> Result<Value, Error> {
+    state.write(format!("{run}/{path}"), log).map_err(infra)?;
+    let hash = sha256(log).map_err(infra)?;
+    job.result_mut().evidence.push(Evidence {
+        path: path.clone(),
+        sha256: hash.clone(),
+        bytes: log.len() as u64,
+        kind: "log".into(),
+    });
+    Ok(json!({"path":path,"sha256":hash}))
 }
 
 fn suite_status(outcome: Option<StepOutcome>, valid_results: bool) -> &'static str {

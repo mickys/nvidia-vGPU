@@ -1,0 +1,653 @@
+use super::{ctest, error, infra, read_log, suite};
+use rounds_core::job::StepOutcome;
+use rounds_core::work::{Error, git};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Declaration {
+    schema: u32,
+    card: u32,
+    gated: bool,
+    new_tests: Vec<String>,
+    test_paths: Vec<String>,
+    #[serde(default, rename = "mutant")]
+    mutants: Vec<Mutant>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Mutant {
+    name: String,
+    patch: String,
+    test: String,
+}
+
+fn path_parts(path: &str) -> bool {
+    !path.contains(['\\', ':'])
+        && !path.bytes().any(|byte| byte.is_ascii_control())
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".." | ".git"))
+}
+
+fn case_id(id: &str) -> bool {
+    let parts: Vec<_> = id.split("::").collect();
+    matches!(&parts[..], ["c-tests", suite, case] if ctest::name(suite) && ctest::name(case))
+}
+
+impl Declaration {
+    pub fn load(mirror: &Path, tree: &str, card: u32) -> Result<Option<Result<Self, String>>, Error> {
+        let path = format!("changes/{card}/change.toml");
+        if git(mirror, ["--literal-pathspecs", "ls-tree", tree, "--", &path])?.is_empty() {
+            return Ok(None);
+        }
+        let bytes = match blob(mirror, tree, &path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.code == 2 => return Ok(Some(Err(err.reason))),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(Self::parse(&bytes, card).map_err(|err| format!("{path}: {err}"))))
+    }
+
+    fn parse(bytes: &[u8], card: u32) -> io::Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        let value: Self = toml::from_str(text).map_err(io::Error::other)?;
+        if value.schema != 1 || value.card != card {
+            return Err(io::Error::other("invalid declaration schema or card"));
+        }
+        let mut cases = BTreeSet::new();
+        for case in &value.new_tests {
+            if !case_id(case) || !cases.insert(case) {
+                return Err(io::Error::other(format!(
+                    "invalid or duplicate new_tests case {case:?}"
+                )));
+            }
+        }
+        for path in &value.test_paths {
+            if !path_parts(path) {
+                return Err(io::Error::other(format!("invalid test path {path:?}")));
+            }
+        }
+        let mut names = BTreeSet::new();
+        for mutant in &value.mutants {
+            if mutant.name.trim().is_empty()
+                || mutant.name.contains(['/', '\\'])
+                || mutant.name.chars().any(char::is_control)
+                || !names.insert(&mutant.name)
+            {
+                return Err(io::Error::other(format!(
+                    "invalid or duplicate mutant name {:?}",
+                    mutant.name
+                )));
+            }
+            if !case_id(&mutant.test) || !path_parts(&mutant.patch) {
+                return Err(io::Error::other(format!(
+                    "invalid test or patch for mutant {:?}",
+                    mutant.name
+                )));
+            }
+        }
+        Ok(value)
+    }
+
+    pub fn has_cases(&self, name: &str) -> bool {
+        match name {
+            "fails-on-base" => !self.new_tests.is_empty(),
+            "mutants" => !self.mutants.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+fn regular_blob(mirror: &Path, tree: &str, path: &str) -> Result<(), Error> {
+    let entry = git(mirror, ["--literal-pathspecs", "ls-tree", tree, "--", path])?;
+    if !entry.starts_with(b"100644 blob ") && !entry.starts_with(b"100755 blob ") {
+        return Err(error(2, format!("expected regular file {path} in candidate tree")));
+    }
+    Ok(())
+}
+
+fn blob(mirror: &Path, tree: &str, path: &str) -> Result<Vec<u8>, Error> {
+    regular_blob(mirror, tree, path)?;
+    git(mirror, ["cat-file", "blob", &format!("{tree}:{path}")])
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) enum Trial {
+    Base { candidate: String, paths: Vec<String> },
+    Mutant { path: String },
+}
+
+impl Trial {
+    pub fn apply(&self, work: &suite::Work, git: Command, stdout: &File, stderr: &File) -> io::Result<bool> {
+        match self {
+            Self::Base { candidate, paths } => {
+                let patch = work.suite_dir.join("overlay.patch");
+                overlay(&mut suite::tree_git(work), &work.tree, candidate, paths, &patch)?;
+                if fs::metadata(&patch)?.len() != 0 && !apply(git, &patch, stdout, stderr)? {
+                    return Err(io::Error::other("could not apply base test overlay"));
+                }
+                Ok(true)
+            }
+            Self::Mutant { path } => {
+                let bytes = match blob(&work.mirror, &work.tree, path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.code == 2 => {
+                        std::io::Write::write_all(&mut &*stderr, format!("{}\n", err.reason).as_bytes())?;
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(io::Error::other(err.reason)),
+                };
+                let patch = work.suite_dir.join("mutant.patch");
+                fs::write(&patch, bytes)?;
+                apply(git, &patch, stdout, stderr)
+            }
+        }
+    }
+}
+
+pub(super) const PATCH_REJECTED: u8 = 2;
+
+fn pathspec(path: &str) -> String {
+    if path.contains(['*', '?', '[']) {
+        format!(":(top,glob){path}")
+    } else {
+        format!(":(top,literal){path}")
+    }
+}
+
+fn overlay(git: &mut Command, base: &str, candidate: &str, paths: &[String], patch: &Path) -> io::Result<()> {
+    let output = File::create(patch)?;
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let status = git
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--binary",
+            base,
+            candidate,
+            "--",
+        ])
+        .args(paths.iter().map(|path| pathspec(path)))
+        .stdout(output)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("could not create base test overlay"));
+    }
+    Ok(())
+}
+
+fn apply(mut git: Command, patch: &Path, stdout: &File, stderr: &File) -> io::Result<bool> {
+    Ok(git
+        .args(["apply", "--whitespace=nowarn", "--"])
+        .arg(patch)
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .status()?
+        .success())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verdict {
+    Pass,
+    Fail,
+    BuildFailure,
+    NoResult(&'static str),
+}
+
+fn verdict(case: &str, success: bool, output: &[u8]) -> Verdict {
+    if !ctest::has_banner(output) {
+        return if success {
+            Verdict::NoResult("protocol-invalid")
+        } else {
+            Verdict::BuildFailure
+        };
+    }
+    let (_, case) = case.split_once("::").unwrap();
+    let (suite, case) = case.split_once("::").unwrap();
+    match ctest::case_result(output, suite, case) {
+        Ok(true) => Verdict::Fail,
+        Ok(false) => Verdict::Pass,
+        Err(reason) => Verdict::NoResult(reason),
+    }
+}
+
+impl Verdict {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::BuildFailure => "fail-build",
+            Self::NoResult(_) => "no-result",
+        }
+    }
+
+    fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::NoResult(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn base_row(case: &str, result: Verdict) -> (Value, bool) {
+    let accepted = matches!(result, Verdict::Fail | Verdict::BuildFailure);
+    (
+        json!({"case": case, "status_on_base": result.status(), "accepted": accepted, "detail": result.detail()}),
+        accepted,
+    )
+}
+
+fn mutant_row(mutant: &Mutant, result: Option<Verdict>) -> (Value, bool) {
+    let caught = result == Some(Verdict::Fail);
+    (
+        json!({"name": mutant.name, "test": mutant.test, "applied": result.is_some(), "caught": caught,
+            "test_status": result.map(Verdict::status), "detail": result.and_then(Verdict::detail)}),
+        caught,
+    )
+}
+
+pub(super) struct Report {
+    pub rows: Vec<Value>,
+    pub failed_cases: Vec<String>,
+    pub log: Vec<u8>,
+    pub status: &'static str,
+}
+
+impl Report {
+    fn record(&mut self, case: &str, trial: &str, row: (Value, bool)) {
+        let (row, accepted) = row;
+        self.log.extend_from_slice(format!("{trial}: {row}\n").as_bytes());
+        if !accepted {
+            self.status = "fail";
+            if !self.failed_cases.iter().any(|id| id == case) {
+                self.failed_cases.push(case.into());
+            }
+        }
+        self.rows.push(row);
+    }
+}
+
+pub(super) fn evaluate(
+    work: &suite::Work,
+    base: &str,
+    declaration: &Declaration,
+    mut run: impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
+) -> Result<Report, Error> {
+    let mut report = Report {
+        rows: vec![],
+        failed_cases: vec![],
+        log: vec![],
+        status: "pass",
+    };
+    let on_base = work.suite.name == "fails-on-base";
+    if on_base && !declaration.new_tests.is_empty() {
+        let mut trial = prepare(work, "base").map_err(infra)?;
+        trial.tree = base.into();
+        trial.trial = Some(Trial::Base {
+            candidate: work.tree.clone(),
+            paths: declaration.test_paths.clone(),
+        });
+        let Some(result) = trial_result(&trial, &mut run, &mut report)? else {
+            return Ok(report);
+        };
+        for case in &declaration.new_tests {
+            report.record(
+                case,
+                "base",
+                base_row(
+                    case,
+                    result
+                        .verdict(case)
+                        .ok_or_else(|| infra("base trial rejected its overlay"))?,
+                ),
+            );
+        }
+    } else if !on_base {
+        for mutant in &declaration.mutants {
+            let name = format!("mutant-{}", mutant.name);
+            let path = format!("changes/{}/{}", declaration.card, mutant.patch);
+            let mut trial = prepare(work, &name).map_err(infra)?;
+            trial.trial = Some(Trial::Mutant { path });
+            let Some(result) = trial_result(&trial, &mut run, &mut report)? else {
+                break;
+            };
+            let result = result.verdict(&mutant.test);
+            if let Some(Verdict::Pass) = result {
+                eprintln!("uncaught mutant {}", mutant.name);
+            }
+            report.record(&mutant.test, &name, mutant_row(mutant, result));
+        }
+    }
+    Ok(report)
+}
+
+fn prepare(work: &suite::Work, name: &str) -> io::Result<suite::Work> {
+    let mut trial = work.clone();
+    trial.suite = suite::Suite::c_tests();
+    trial.suite_dir = work.suite_dir.join(name);
+    fs::create_dir_all(&trial.suite_dir)?;
+    Ok(trial)
+}
+
+enum TrialResult {
+    Make(bool, Vec<u8>),
+    Timeout,
+    PatchRejected,
+}
+
+impl TrialResult {
+    fn verdict(&self, case: &str) -> Option<Verdict> {
+        Some(match self {
+            Self::Make(success, output) => verdict(case, *success, output),
+            Self::Timeout => Verdict::NoResult("timeout"),
+            Self::PatchRejected => return None,
+        })
+    }
+}
+
+fn trial_result(
+    trial: &suite::Work,
+    run: &mut impl FnMut(&suite::Work, &str) -> Result<StepOutcome, Error>,
+    report: &mut Report,
+) -> Result<Option<TrialResult>, Error> {
+    let name = trial.suite_dir.file_name().unwrap().to_str().unwrap();
+    match run(trial, name)? {
+        StepOutcome::Exited(exit) if matches!(exit.code(), Some(0 | 1)) => Ok(Some(TrialResult::Make(
+            exit.success(),
+            read_log(&trial.suite_dir.join("stdout"))?,
+        ))),
+        StepOutcome::Exited(exit) if exit.code() == Some(i32::from(PATCH_REJECTED)) => {
+            Ok(Some(TrialResult::PatchRejected))
+        }
+        StepOutcome::Timeout => Ok(Some(TrialResult::Timeout)),
+        outcome => {
+            report.status = "infra";
+            report
+                .log
+                .extend_from_slice(format!("{name}: {outcome:?}\n").as_bytes());
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
+    use std::process::ExitStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    const CASE: &str = "c-tests::test_fixture::selected";
+    const DECLARATION: &str = r#"
+schema = 1
+card = 455
+gated = true
+new_tests = ["c-tests::test_fixture::selected"]
+test_paths = ["windrivers2/tests/**"]
+
+[[mutant]]
+name = "drop-check"
+test = "c-tests::test_fixture::selected"
+patch = "mutants/drop-check.patch"
+"#;
+
+    #[test]
+    fn validates_change_schema_and_paths() {
+        Declaration::parse(DECLARATION.as_bytes(), 455).unwrap();
+        for (original, invalid) in [
+            ("schema = 1", "schema = 2"),
+            ("card = 455", "card = 454"),
+            ("gated = true", "gated = true\nunknown = 1"),
+            (CASE, "python-tests::test_fixture::selected"),
+            ("windrivers2/tests/**", "../tests/**"),
+            ("mutants/drop-check.patch", "mutants/../drop-check.patch"),
+        ] {
+            let input = DECLARATION.replace(original, invalid);
+            assert!(Declaration::parse(input.as_bytes(), 455).is_err(), "{input}");
+        }
+        let duplicate = format!(
+            "{DECLARATION}[[mutant]]{}",
+            DECLARATION.split_once("[[mutant]]").unwrap().1
+        );
+        assert!(Declaration::parse(duplicate.as_bytes(), 455).is_err());
+    }
+
+    #[test]
+    fn selects_only_the_named_case_and_classifies_missing_results() {
+        let other_failure =
+            b"SUITES 2\nCASE selected PASS\nSUITE test_fixture total=1 passed=1 failed=0\nCASE unrelated FAIL failure\n";
+        assert_eq!(verdict(CASE, false, other_failure), Verdict::Pass);
+        assert_eq!(verdict(CASE, false, b""), Verdict::BuildFailure);
+        assert_eq!(verdict(CASE, true, b""), Verdict::NoResult("protocol-invalid"));
+        for (output, reason) in [
+            ("SUITES 1\n", "suite-missing"),
+            (
+                "SUITES 1\nSUITE test_fixture total=0 passed=0 failed=0\n",
+                "case-missing",
+            ),
+            (
+                "SUITES 1\nCASE selected PASS\nCASE selected PASS\nSUITE test_fixture total=2 passed=2 failed=0\n",
+                "case-duplicate",
+            ),
+            (
+                "SUITES 1\nCASE selected FAIL problem\nSUITE test_fixture total=1 passed=1 failed=0\n",
+                "protocol-invalid",
+            ),
+        ] {
+            assert_eq!(verdict(CASE, false, output.as_bytes()), Verdict::NoResult(reason));
+        }
+        assert_eq!(TrialResult::Timeout.verdict(CASE), Some(Verdict::NoResult("timeout")));
+    }
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str, expected: &str, mutant_value: &str) -> (Self, suite::Work, String, Declaration) {
+            let fixture = loop {
+                let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir().join(format!("rounds-change-{}-{seq}", std::process::id()));
+                match fs::create_dir(&root) {
+                    Ok(()) => break Self(root),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("{}: {err}", root.display()),
+                }
+            };
+            let root = &fixture.0;
+            let mirror = root.join("src");
+            let scratch = root.join("tmp/scratch");
+            let trial = scratch.join(name);
+            let tests = mirror.join("windrivers2/tests/nested");
+            let mutants = mirror.join("changes/455/mutants");
+            fs::create_dir_all(&trial).unwrap();
+            fs::create_dir_all(&tests).unwrap();
+            fs::create_dir_all(&mutants).unwrap();
+            git(&mirror, ["init", "-b", "main"]).unwrap();
+            fs::write(mirror.join("driver"), "base\n").unwrap();
+            fs::write(tests.join("obsolete"), "old\n").unwrap();
+            let base = Self::commit(&mirror);
+            fs::write(mirror.join("driver"), "candidate\n").unwrap();
+            fs::remove_file(tests.join("obsolete")).unwrap();
+            fs::write(tests.join("expected"), format!("{expected}\n")).unwrap();
+            fs::write(mutants.parent().unwrap().join("change.toml"), DECLARATION).unwrap();
+            fs::write(
+                mutants.join("drop-check.patch"),
+                format!("diff --git a/driver b/driver\n--- a/driver\n+++ b/driver\n@@ -1 +1 @@\n-candidate\n+{mutant_value}\n"),
+            )
+            .unwrap();
+            let tree = Self::commit(&mirror);
+            let bare = root.join("tmp/mirror.git");
+            git(&mirror, ["clone", "--bare", ".", bare.to_str().unwrap()]).unwrap();
+            let mirror = bare;
+            let declaration = Declaration::load(&mirror, &tree, 455).unwrap().unwrap().unwrap();
+            let work = suite::Work {
+                suite: suite::Suite::builtin(name),
+                suite_dir: trial,
+                job_scratch: scratch,
+                mirror,
+                tree,
+                driver: None,
+                rust: None,
+                workspace: root.clone(),
+                jobs: 1,
+                covered_goals: BTreeSet::new(),
+                trial: None,
+            };
+            (fixture, work, base, declaration)
+        }
+
+        fn commit(repo: &Path) -> String {
+            git(repo, ["add", "--", "driver", "windrivers2"]).unwrap();
+            if repo.join("changes/455/change.toml").exists() {
+                git(repo, ["add", "--", "changes/455"]).unwrap();
+            }
+            git(
+                repo,
+                [
+                    "-c",
+                    "user.email=gate@example.invalid",
+                    "-c",
+                    "user.name=Gate Fixture",
+                    "commit",
+                    "-m",
+                    "fixture",
+                ],
+            )
+            .unwrap();
+            String::from_utf8(git(repo, ["rev-parse", "HEAD^{tree}"]).unwrap())
+                .unwrap()
+                .trim()
+                .into()
+        }
+
+        fn run(work: &suite::Work, base: &str, declaration: &Declaration) -> (bool, Value) {
+            let report = evaluate(work, base, declaration, |trial, _| {
+                let out = File::create(trial.suite_dir.join("stdout")).map_err(infra)?;
+                let err = File::create(trial.suite_dir.join("stderr")).map_err(infra)?;
+                let git = suite::checkout(trial, &out, &err).map_err(infra)?;
+                if !trial
+                    .trial
+                    .as_ref()
+                    .unwrap()
+                    .apply(trial, git, &out, &err)
+                    .map_err(infra)?
+                {
+                    return Ok(StepOutcome::Exited(ExitStatus::from_raw(
+                        i32::from(PATCH_REJECTED) << 8,
+                    )));
+                }
+                let src = trial.suite_dir.join("src");
+                let tests = src.join("windrivers2/tests/nested");
+                assert!(!tests.join("obsolete").exists());
+                let driver = fs::read_to_string(src.join("driver")).map_err(infra)?;
+                let expected = fs::read_to_string(tests.join("expected")).map_err(infra)?;
+                let pass = expected.lines().any(|value| driver.trim_end() == value);
+                let verdict = if pass { "PASS" } else { "FAIL fixture mismatch" };
+                writeln!(
+                    &out,
+                    "SUITES 1\nCASE selected {verdict}\nSUITE test_fixture total=1 passed={} failed={}",
+                    u8::from(pass),
+                    u8::from(!pass)
+                )
+                .map_err(infra)?;
+                Ok(StepOutcome::Exited(ExitStatus::from_raw(i32::from(!pass) << 8)))
+            })
+            .unwrap();
+            (report.status == "pass", json!(report.rows))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_test_that_passes_on_base() {
+        let (_fixture, work, base, declaration) = Fixture::new("fails-on-base", "base\ncandidate", "mutant");
+        let (pass, report) = Fixture::run(&work, &base, &declaration);
+        assert!(!pass, "a passing test on base must fail the gate: {report}");
+        assert_eq!(
+            report,
+            json!([{"case":CASE,"status_on_base":"pass","accepted":false,"detail":null}])
+        );
+    }
+
+    #[test]
+    fn one_base_trial_classifies_all_declared_cases() {
+        let (_fixture, work, base, mut declaration) = Fixture::new("fails-on-base", "candidate", "mutant");
+        declaration.new_tests.push("c-tests::test_fixture::second".into());
+        let mut trials = 0;
+        let report = evaluate(&work, &base, &declaration, |trial, name| {
+            assert_eq!(name, "base");
+            trials += 1;
+            fs::write(
+                trial.suite_dir.join("stdout"),
+                "SUITES 1\nCASE selected FAIL fixture\nCASE second PASS\nSUITE test_fixture total=2 passed=1 failed=1\n",
+            ).map_err(infra)?;
+            Ok(StepOutcome::Exited(ExitStatus::from_raw(1 << 8)))
+        }).unwrap();
+        assert_eq!(trials, 1);
+        assert_eq!(report.status, "fail");
+        assert_eq!(report.rows[0]["status_on_base"], "fail");
+        assert_eq!(report.rows[1]["status_on_base"], "pass");
+    }
+
+    #[test]
+    fn accepts_named_failure_with_candidate_test_overlay() {
+        let (_fixture, work, base, declaration) = Fixture::new("fails-on-base", "candidate", "mutant");
+        let (pass, report) = Fixture::run(&work, &base, &declaration);
+        assert!(pass, "{report}");
+        assert_eq!(
+            report,
+            json!([{"case":CASE,"status_on_base":"fail","accepted":true,"detail":null}])
+        );
+    }
+
+    #[test]
+    fn reports_surviving_mutant_by_declared_name() {
+        let (_fixture, work, base, declaration) = Fixture::new("mutants", "candidate\nsurvives", "survives");
+        let (pass, report) = Fixture::run(&work, &base, &declaration);
+        assert!(!pass, "{report}");
+        assert_eq!(
+            report,
+            json!([{"name":"drop-check","test":CASE,"applied":true,"caught":false,"test_status":"pass","detail":null}])
+        );
+    }
+
+    #[test]
+    fn catches_named_mutant_and_rejects_patch_that_does_not_apply() {
+        let (_fixture, work, base, declaration) = Fixture::new("mutants", "candidate", "mutant");
+        let (pass, report) = Fixture::run(&work, &base, &declaration);
+        assert!(pass, "{report}");
+        assert_eq!(
+            report,
+            json!([{"name":"drop-check","test":CASE,"applied":true,"caught":true,"test_status":"fail","detail":null}])
+        );
+
+        let mut work = work;
+        work.tree.clone_from(&base);
+        let bad_patch = work.workspace.join("tmp/invalid.patch");
+        fs::copy(work.suite_dir.join("mutant-drop-check/mutant.patch"), &bad_patch).unwrap();
+        let log = File::create(work.workspace.join("tmp/invalid.log")).unwrap();
+        work.suite_dir = work.job_scratch.join("invalid");
+        fs::create_dir(&work.suite_dir).unwrap();
+        assert!(!apply(suite::checkout(&work, &log, &log).unwrap(), &bad_patch, &log, &log).unwrap());
+    }
+}
