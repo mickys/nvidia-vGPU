@@ -664,11 +664,7 @@ impl<'a> Scheduler<'a> {
                 match event.op {
                     Op::Removing => {
                         if event.kind == "toolchain" {
-                            let name = path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .ok_or_else(|| invalid("invalid toolchain removal path"))?;
-                            let renamed = self.state.path(path.with_file_name(format!(".removing-{name}")))?;
+                            let renamed = crate::gc::toolchain_removed_path(self.state, &path)?;
                             let target = if renamed.try_exists()? { &renamed } else { &path };
                             self.remove_partial("toolchain-partial", target)?;
                         } else {
@@ -752,17 +748,8 @@ impl<'a> Scheduler<'a> {
 
     fn remove_partial(&self, _kind: &str, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "linux")]
-        if matches!(_kind, "toolchain-partial" | "artifact-partial" | "toolchain") {
-            let renamed = if _kind == "toolchain" {
-                Some(crate::gc::toolchain_removed_path(self.state, path)?)
-            } else {
-                None
-            };
-            let target = match renamed.as_deref() {
-                Some(renamed) if renamed.try_exists()? => renamed,
-                _ => path,
-            };
-            return crate::toolchain::remove_import_partial(self.state, target);
+        if matches!(_kind, "toolchain-partial" | "artifact-partial") {
+            return crate::toolchain::remove_import_partial(self.state, path);
         }
         self.state.remove(path)
     }
