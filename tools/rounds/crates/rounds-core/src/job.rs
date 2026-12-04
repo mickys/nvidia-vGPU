@@ -1534,7 +1534,13 @@ impl Job<'_> {
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);
         }
+        #[cfg(not(test))]
         let decision = crate::admission::check(self.state, &self.record.spec.job_id, step, planned)?;
+        #[cfg(test)]
+        let decision = match tests::ADMISSION_DECISION.take() {
+            Some(decision) => decision,
+            None => crate::admission::check(self.state, &self.record.spec.job_id, step, planned)?,
+        };
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);
         }

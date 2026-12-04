@@ -266,6 +266,8 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         return Err(error(2, "no scheduler (rounds serve is not running)"));
     }
     let exe = std::env::current_exe().map_err(infra)?;
+    #[cfg(test)]
+    let exe = tests::EXECUTE_FIXTURE.with_borrow(|fixture| fixture.as_ref().map_or(exe, |fixture| fixture.exe.clone()));
     let installed = exe.parent().ok_or_else(|| infra("missing installed tool directory"))?;
     let manifest: Identity =
         serde_json::from_slice(&fs::read(installed.join("MANIFEST.json")).map_err(infra)?).map_err(infra)?;
@@ -371,7 +373,13 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
             block: BTreeMap::from([("gate".into(), json!({}))]),
         },
         Measurement::sample_cpu,
-        |scheduler, sample, waited_ms| scheduler.measure_admission(bounds, &sample, waited_ms),
+        |scheduler, sample, waited_ms| {
+            #[cfg(test)]
+            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                return Ok((None, tests::sample_document().admission));
+            }
+            scheduler.measure_admission(bounds, &sample, waited_ms)
+        },
         std::thread::sleep,
     )?;
     let run = format!("runs/{job_id}");
@@ -386,7 +394,17 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
         timeout: Duration::from_secs(600),
         failure: Status::Infra,
     };
+    #[cfg(not(test))]
     let step = job.run_step(&verification_step, &exe).map_err(infra)?;
+    #[cfg(test)]
+    let step = if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+        use std::os::unix::process::ExitStatusExt;
+        StepOutcome::Exited(std::process::ExitStatus::from_raw(
+            i32::from(verify_worker(&verification_request)) << 8,
+        ))
+    } else {
+        job.run_step(&verification_step, &exe).map_err(infra)?
+    };
     let verification = if matches!(step, StepOutcome::Exited(_))
         && let Some(report) = optional_read(&verification_request.with_extension("result"))?
     {
@@ -518,13 +536,35 @@ pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) ->
             let admitted = admit_suite(
                 &work.suite,
                 &mut events,
-                || job.check_admission(&work.suite.name, bounds),
-                std::thread::sleep,
+                || {
+                    #[cfg(test)]
+                    if let Some(decision) = tests::EXECUTE_FIXTURE.with_borrow_mut(|fixture| {
+                        fixture
+                            .as_mut()
+                            .map(|fixture| fixture.decisions.next().expect("bounded decisions"))
+                    }) {
+                        return Ok(decision);
+                    }
+                    job.check_admission(&work.suite.name, bounds)
+                },
+                |delay| {
+                    #[cfg(test)]
+                    if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                        return;
+                    }
+                    std::thread::sleep(delay);
+                },
             )?;
             job.result_mut().infra_events.extend(events);
             if !admitted {
                 return Ok(None);
             }
+            #[cfg(test)]
+            assert!(
+                !tests::EXECUTE_FIXTURE.with_borrow(Option::is_some),
+                "refused suite {} reached execution",
+                work.suite.name
+            );
             state.json(&request_path, &work).map_err(infra)?;
             eprintln!("suite outputs: {}", work.suite_dir.display());
             let step = LocalStep {
@@ -828,7 +868,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 mod tests {
     use super::*;
 
-    fn sample_document() -> Document {
+    pub(super) fn sample_document() -> Document {
         let bytes = include_bytes!("../../../tests/fixtures/results/gate.json");
         Document::decode(bytes).unwrap()
     }
@@ -851,7 +891,10 @@ mod tests {
                 admission,
                 ..doc.clone()
             },
-            || Ok(()),
+            || {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            },
             |_, (), waited_ms| {
                 let reason = [Some("disk"), Some("memory"), None][decisions];
                 decisions += 1;
@@ -890,6 +933,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(finished.status, Status::Pass);
+        assert!(finished.admission.waited_ms >= 6);
         assert_eq!(finished.infra_events.len(), 1);
         assert_eq!(finished.infra_events[0].kind, "admission-wait");
         assert_eq!(finished.infra_events[0].step, "admission");
@@ -897,6 +941,140 @@ mod tests {
         assert!(pointer.is_file());
         assert!(!queue.exists() || fs::read_dir(&queue).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    pub(super) struct ExecuteFixture {
+        pub(super) exe: PathBuf,
+        pub(super) decisions: std::vec::IntoIter<Decision>,
+    }
+
+    thread_local! {
+        pub(super) static EXECUTE_FIXTURE: std::cell::RefCell<Option<ExecuteFixture>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn production_gate_retains_refused_suites_and_admission_events() {
+        let root = std::env::temp_dir().join(format!("rounds-gate-refusal-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let installed = root.join("installed");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        let exe = installed.join("rounds");
+        // The gate hashes this fixture executable. Worker processes are unnecessary here.
+        fs::copy("/usr/bin/true", &exe).unwrap();
+        fs::write(
+            installed.join("MANIFEST.json"),
+            r#"{"schema":"rounds.tool/1","tool_id":"fixture","commit":"2222222222222222222222222222222222222222"}"#,
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/rounds.toml"),
+            "[toolchain]\n[budget]\nbuild_jobs=1\n",
+        )
+        .unwrap();
+        fs::write(
+            installed.join("config/gate.toml"),
+            r#"schema = 1
+[[suite]]
+name = "manifests"
+needs = ["host"]
+builtin = "manifests"
+timeout_s = 90
+results = "exit"
+[[suite]]
+name = "script-ban"
+needs = ["host"]
+builtin = "script-ban"
+timeout_s = 90
+results = "exit"
+"#,
+        )
+        .unwrap();
+
+        let source = root.join("src");
+        let mirror = root.join("tmp/mirror");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir_all(&mirror).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .current_dir(&source)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=Gate",
+            "-c",
+            "user.email=gate@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "gate fixture",
+        ]);
+        git(&[
+            "clone",
+            "--bare",
+            ".",
+            mirror.join("vgpu-drivers.git").to_str().unwrap(),
+        ]);
+
+        let state = State::open(&root).unwrap();
+        for refusal in [
+            Decision::DiskLimit {
+                bytes: 42,
+                free_bytes: 17,
+            },
+            Decision::Cancelled,
+        ] {
+            let disk = matches!(refusal, Decision::DiskLimit { .. });
+            EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
+                exe: exe.clone(),
+                decisions: vec![Decision::Wait("memory"), refusal].into_iter(),
+            }));
+            let result = execute(
+                &state,
+                &sample_document().caller,
+                &["main".into(), "--no-cache".into()],
+                true,
+            );
+            EXECUTE_FIXTURE.take();
+            let (output, exit) = result.unwrap_or_else(|error| panic!("{}", error.reason));
+            let doc = Document::decode(output.as_bytes()).unwrap();
+            assert_eq!(exit, 4);
+            assert_eq!(doc.status, Status::Infra);
+            let suites = doc.block["gate"]["suites"].as_array().unwrap();
+            assert_eq!(suites.len(), 2);
+            for (row, name) in suites.iter().zip(["manifests", "script-ban"]) {
+                assert_eq!(row["name"], name);
+                assert_eq!(row["status"], "not-run");
+                assert!(row["log"].is_null());
+                assert!(doc.timings.steps.iter().all(|step| step.name != name));
+            }
+            let events = &doc.infra_events;
+            assert_eq!(events.len(), if disk { 2 } else { 1 });
+            assert!(events.iter().all(|event| event.step == "manifests"));
+            let wait = events.last().unwrap();
+            assert_eq!(wait.kind, "admission-wait");
+            assert_eq!(wait.detail["count"], 1);
+            assert_eq!(wait.detail["last_reason"], "memory");
+            if disk {
+                assert_eq!(events[0].kind, "disk-limit");
+                assert_eq!(events[0].detail, json!({"bytes":42,"free_bytes":17}));
+            }
+        }
     }
 
     #[test]

@@ -4933,3 +4933,53 @@ fn recent_admissions_only_counts_fresh_live_jobs() {
     assert_eq!(side_a.recent_admitted, std::slice::from_ref(&fixture.1));
     drop((live_job, old_job));
 }
+
+thread_local! {
+    pub(super) static ADMISSION_DECISION: std::cell::Cell<Option<crate::admission::Decision>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn heavy_step_admission_applies_disk_refusal_and_journals_admission() {
+    use crate::admission::Decision;
+    use serde_json::{Value, json};
+
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let doc = spec(&fixture.1);
+    let planned = doc.admission.planned;
+    let mut job = state.scheduler().unwrap().create_admitted(doc.clone()).unwrap();
+    let journal = job.paths.job.join("steps.jsonl");
+    let notes = || {
+        read_lines::<Value>(&journal)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row["op"] == "admission")
+            .collect::<Vec<_>>()
+    };
+
+    let (expected_bytes, _) = job.disk_usage().unwrap();
+    ADMISSION_DECISION.set(Some(Decision::Wait("disk")));
+    let decision = job.check_admission("manifests", planned).unwrap();
+    let (_, measured_free) = job.disk_usage().unwrap();
+    match decision {
+        Decision::DiskLimit { bytes, free_bytes } => {
+            assert_eq!(bytes, expected_bytes);
+            // Free space can move between measurements on a shared filesystem.
+            assert!(free_bytes.abs_diff(measured_free) < GIB);
+        }
+        _ => panic!("expected DiskLimit"),
+    }
+    assert!(notes().is_empty());
+
+    ADMISSION_DECISION.set(Some(Decision::Admitted(doc.admission.clone())));
+    assert!(matches!(
+        job.check_admission("manifests", planned).unwrap(),
+        Decision::Admitted(_)
+    ));
+    assert_eq!(
+        notes(),
+        [json!({"op":"admission","step":"manifests","ts":doc.admission.checked_utc,"admission":doc.admission})]
+    );
+    job.finish(Status::Pass, "passed").unwrap();
+}

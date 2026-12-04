@@ -1109,6 +1109,45 @@ mod tests {
     }
 
     #[test]
+    fn production_stop_uses_live_job_and_reports_failed_stop() {
+        let mut f = SuiteFixture::new("wddm-check");
+        fs::create_dir_all(f.root.join("src/.git")).unwrap();
+        fs::create_dir(f.root.join("tmp")).unwrap();
+        let state = State::open(&f.root).unwrap();
+        let mut doc = super::super::tests::sample_document();
+        doc.evidence.clear();
+        doc.infra_events.clear();
+        let job = state.scheduler().unwrap().create_admitted(doc).unwrap();
+        f.work.job_scratch = job.scratch().to_owned();
+        f.work.suite_dir = job.scratch().join(&f.work.suite.name);
+        let prefix = job.scratch().join("wine");
+        fs::create_dir_all(&prefix).unwrap();
+        RealProcess.stop(&f.work, &f.driver).unwrap();
+
+        // A live process carrying this private prefix prevents the stop from
+        // succeeding. The fixture toolchain has no registered wineserver.
+        struct PrefixProcess(std::process::Child);
+        impl Drop for PrefixProcess {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let process = PrefixProcess(
+            Command::new("/usr/bin/sleep")
+                .arg("60")
+                .env_clear()
+                .env("WINEPREFIX", &prefix)
+                .spawn()
+                .unwrap(),
+        );
+        let error = RealProcess.stop(&f.work, &f.driver);
+        drop(process);
+        assert_eq!(error.unwrap_err().to_string(), "Wine stop failed: toolchain-unverified");
+        job.finish(rounds_core::result::Status::Pass, "passed").unwrap();
+    }
+
+    #[test]
     fn dispatched_suites_honor_probe_and_stop_wine() {
         use std::cell::RefCell;
 
