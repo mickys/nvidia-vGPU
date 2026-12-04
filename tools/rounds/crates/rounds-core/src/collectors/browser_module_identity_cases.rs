@@ -59,6 +59,8 @@ struct CliCase {
     rc: u8,
     stdout: String,
     stderr: String,
+    #[serde(default)]
+    status_only: bool,
 }
 
 fn replay_cli_fixture(cases: &str, name: &str) {
@@ -78,7 +80,9 @@ fn replay_cli_fixture(cases: &str, name: &str) {
             Err(error) => {
                 assert_eq!(case.rc, 2, "{error:?}");
                 assert!(case.stdout.is_empty());
-                assert_eq!(error.legacy_stderr(), case.stderr.into_bytes());
+                if !case.status_only {
+                    assert_eq!(error.legacy_stderr(), case.stderr.into_bytes());
+                }
             }
         },
     );
@@ -107,4 +111,27 @@ named_cases!(replay_pt35_4;
     ci_unit_separator_blank_line,
     ci_xml_character_column,
     ci_xml_nel_boundary,
+);
+
+fn replay_pt35_5(name: &str) {
+    replay_cli_fixture(
+        include_str!("../../../../tests/fixtures/collectors/browser_module_identity/pt35-5-cases.jsonl"),
+        name,
+    );
+}
+
+named_cases!(replay_pt35_5;
+    bundle_doubled_bom,
+    ci_tripled_bom,
+    bundle_single_bom,
+    ci_xml_lf_boundary,
+    ci_xml_cr_boundary,
+    ci_xml_crlf_boundary,
+    ci_xml_vt_boundary,
+    ci_xml_ff_boundary,
+    ci_xml_fs_boundary,
+    ci_xml_gs_boundary,
+    ci_xml_rs_boundary,
+    ci_xml_ls_boundary,
+    ci_xml_ps_boundary,
 );
