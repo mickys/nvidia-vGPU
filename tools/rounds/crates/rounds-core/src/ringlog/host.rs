@@ -11,7 +11,9 @@ const TIMEOUT_MS: u64 = 300_000;
 const RAW: &str = "evidence/guest/ringlog.bin";
 const TEXT: &str = "evidence/guest/ringlog.txt";
 
-/// Attach a best-effort collection to an initialized run result.
+/// Attach a collection to an initialized run result without changing its status.
+/// Record capture failures in the result and also return client errors, which
+/// can leave the runner session unusable.
 pub fn collect<T: Read + Write>(
     client: &mut Client<T>,
     state: &State,
@@ -26,7 +28,20 @@ pub fn collect<T: Read + Write>(
         .and_then(Value::as_object_mut)
         .ok_or_else(|| crate::state::invalid("missing result block"))?;
     block.insert("ring_log".into(), Value::Null);
-    match fetch(client, package_guest_dir, event).and_then(|capture| {
+    let capture = match fetch(client, package_guest_dir, event) {
+        Ok(capture) => capture,
+        Err(error) => {
+            let message = error.to_string();
+            let detail = match error.kind() {
+                io::ErrorKind::TimedOut => ("timeout", json!({"message": message})),
+                io::ErrorKind::InvalidData => ringlog_failure("protocol", None, message),
+                _ => ("runner-lost", json!({"message": message})),
+            };
+            record_failure(document, detail);
+            return Err(error);
+        }
+    };
+    match capture.and_then(|capture| {
         let Some((raw, reported_events)) = capture else {
             return Ok(None);
         };
@@ -61,19 +76,23 @@ pub fn collect<T: Read + Write>(
             );
         }
         Ok(None) => {}
-        Err(detail) => document.infra_events.push(InfraEvent {
-            kind: detail.0.into(),
-            at_utc: utc_now(),
-            step: "ringlog".into(),
-            detail: detail.1,
-            evidence: None,
-        }),
+        Err(detail) => record_failure(document, detail),
     }
     Ok(())
 }
 
+fn record_failure(document: &mut Document, detail: CollectionError) {
+    document.infra_events.push(InfraEvent {
+        kind: detail.0.into(),
+        at_utc: utc_now(),
+        step: "ringlog".into(),
+        detail: detail.1,
+        evidence: None,
+    });
+}
+
 type CollectionError = (&'static str, Value);
-type Capture = (Vec<u8>, Option<u64>);
+type Capture = Result<Option<(Vec<u8>, Option<u64>)>, CollectionError>;
 
 fn ringlog_failure(code: impl serde::Serialize, exit_code: Option<i64>, message: impl AsRef<str>) -> CollectionError {
     (
@@ -102,28 +121,19 @@ fn fetch<T: Read + Write>(
     client: &mut Client<T>,
     package_guest_dir: &str,
     event: impl FnMut(Value) -> io::Result<()>,
-) -> Result<Option<Capture>, CollectionError> {
+) -> io::Result<Capture> {
     let mut payload = Payload(Vec::new());
-    let reply = client
-        .call(
-            "ringlog",
-            json!({"package_guest_dir": package_guest_dir}),
-            TIMEOUT_MS,
-            Transfers {
-                payload: Some(&mut payload),
-                ..Transfers::default()
-            },
-            event,
-        )
-        .map_err(|error| {
-            let message = error.to_string();
-            match error.kind() {
-                io::ErrorKind::TimedOut => ("timeout", json!({"message": message})),
-                io::ErrorKind::InvalidData => ringlog_failure("protocol", None, message),
-                _ => ("runner-lost", json!({"message": message})),
-            }
-        })?;
-    match reply {
+    let reply = client.call(
+        "ringlog",
+        json!({"package_guest_dir": package_guest_dir}),
+        TIMEOUT_MS,
+        Transfers {
+            payload: Some(&mut payload),
+            ..Transfers::default()
+        },
+        event,
+    )?;
+    Ok(match reply {
         Ok(result) => Ok(Some((payload.0, result["events"].as_u64()))),
         Err(refusal) if refusal.code == ErrorCode::NoProvider => Ok(None),
         Err(refusal) if refusal.code == ErrorCode::Timeout => Err((
@@ -135,7 +145,7 @@ fn fetch<T: Read + Write>(
             refusal.detail["exit_code"].as_i64(),
             refusal.message,
         )),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -272,7 +282,15 @@ mod tests {
             if case == "text-write" {
                 fs::create_dir_all(state.tmp().join(&job).join(TEXT)).unwrap();
             }
-            collect(&mut client, &state, &job, &mut document, r"W:\package", |_| Ok(())).unwrap();
+            let collected = collect(&mut client, &state, &job, &mut document, r"W:\package", |_| Ok(()));
+            match case {
+                "deadline" => assert_eq!(collected.unwrap_err().kind(), io::ErrorKind::TimedOut),
+                "lost" => assert_eq!(collected.unwrap_err().kind(), io::ErrorKind::UnexpectedEof),
+                "oversize" | "digest-mismatch" => {
+                    assert_eq!(collected.unwrap_err().kind(), io::ErrorKind::InvalidData)
+                }
+                _ => collected.unwrap(),
+            }
             assert_eq!(document.status, Status::Pass);
             assert_eq!(document.exit_code, 0);
             let expected_failure = match case {

@@ -1,0 +1,779 @@
+use rounds_core::exchange::{ReplayEnd, process};
+use rounds_core::job::Job;
+use rounds_core::queue::{self, SlotBackend};
+use rounds_core::result::{Caller, Document, Evidence, InfraEvent, Inputs, Pending, Role, Status, Tool};
+use rounds_core::runner_check::Call;
+use rounds_core::runner_check::suite::{self, Reply, Response, Runner};
+use rounds_core::runner_client::{Client, Transfers};
+use rounds_core::runner_session::{Hello, WorkVolume};
+use rounds_core::state::{State, invalid, utc_now};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+const SLOTS: &[&str] = &["c01", "c02", "c03", "c04"];
+const HOST: &str = "/usr/local/libexec/rounds/current/rounds";
+
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    slot: &'a str,
+    cycle: bool,
+    package: Option<&'a str>,
+}
+
+pub fn parse(args: &[OsString]) -> io::Result<Options<'_>> {
+    let Some((slot, mut rest)) = args.split_first() else {
+        return Err(invalid("expected slot"));
+    };
+    let slot = slot
+        .to_str()
+        .filter(|slot| SLOTS.contains(slot))
+        .ok_or_else(|| invalid("invalid slot"))?;
+    let mut options = Options {
+        slot,
+        cycle: false,
+        package: None,
+    };
+    while !rest.is_empty() {
+        match rest {
+            [flag, tail @ ..] if flag == "--cycle" && !options.cycle => {
+                options.cycle = true;
+                rest = tail;
+            }
+            [flag, key, tail @ ..] if flag == "--package" && options.package.is_none() => {
+                let key = key.to_str().ok_or_else(|| invalid("invalid artifact key"))?;
+                rounds_core::build::artifact_lock(key)?;
+                options.package = Some(key);
+                rest = tail;
+            }
+            _ => return Err(invalid("invalid runner-check options")),
+        }
+    }
+    Ok(options)
+}
+
+pub fn execute(state: &State, caller: &Caller, options: Options<'_>) -> io::Result<Document> {
+    if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "runner-check requires coordinator role",
+        ));
+    }
+    let now = utc_now();
+    let mut nonce = [0; 4];
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let tool = tool_identity(&executable)?;
+    let job_id = format!(
+        "child-{}-{:08x}",
+        now.replace(['-', ':'], ""),
+        u32::from_be_bytes(nonce)
+    );
+    queue::run_local(
+        state,
+        &Backend { state, options },
+        Pending {
+            schema: "rounds.result/1".into(),
+            kind: "child".into(),
+            job_id,
+            created_utc: now,
+            tool: tool.clone(),
+            caller: caller.clone(),
+            request: json!({"slot":options.slot,"action":"runner-check","cycle":options.cycle,"package":options.package}),
+            inputs: Inputs {
+                tree: tool.commit,
+                commit: None,
+                base_tree: None,
+                profile: None,
+                toolchain: "none".into(),
+            },
+            admission: None,
+        },
+        None,
+    )
+}
+
+fn tool_identity(executable: &Path) -> io::Result<Tool> {
+    let binary_sha256 = rounds_core::sha256_file(executable)?;
+    let manifest = executable.with_file_name("MANIFEST.json");
+    let (tool_id, commit) = match fs::read(manifest) {
+        Ok(data) => {
+            let identity: Value = serde_json::from_slice(&data)?;
+            if identity["schema"] != "rounds.tool/1" {
+                return Err(invalid("invalid installed tool manifest schema"));
+            }
+            let field = |key| {
+                identity[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("missing installed tool identity"))
+            };
+            (field("tool_id")?, field("commit")?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            binary_sha256[..40].to_owned(),
+            option_env!("ROUNDS_COMMIT").unwrap_or_default().to_owned(),
+        ),
+        Err(error) => return Err(error),
+    };
+    Ok(Tool {
+        tool_id,
+        commit,
+        binary_sha256,
+        rust_toolchain: "1.100.0".into(),
+    })
+}
+
+fn ssh() -> Command {
+    let mut command = Command::new("ssh");
+    command.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "edi", HOST]);
+    command
+}
+
+fn host_call(args: &[&str], timeout: u64) -> io::Result<Value> {
+    let mut command = ssh();
+    command.args(["host", "--json"]).args(args);
+    let response = process::run(
+        command,
+        args.iter().map(|arg| (*arg).into()).collect(),
+        b"",
+        Duration::from_secs(timeout),
+    )?;
+    if !matches!(response.end()?, ReplayEnd::Exit(0)) {
+        return Err(io::Error::other(format!(
+            "host {args:?}: {}",
+            response.stderr.unwrap_or_default()
+        )));
+    }
+    let reply: Value = serde_json::from_str(response.stdout.as_deref().unwrap_or_default())?;
+    if reply["ok"] != true {
+        return Err(io::Error::other(format!("host {args:?}: {reply}")));
+    }
+    Ok(reply["data"].clone())
+}
+
+struct Backend<'a> {
+    state: &'a State,
+    options: Options<'a>,
+}
+
+impl SlotBackend for Backend<'_> {
+    fn slots(&self) -> &[&str] {
+        SLOTS
+    }
+
+    fn supports(&self, kind: &str) -> bool {
+        kind == "child"
+    }
+
+    fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+        let id = job.result_mut().job_id.clone();
+        let tool = job.result_mut().tool.tool_id.clone();
+        let mut before = "unknown".to_owned();
+        let mut after = "unknown".to_owned();
+        let mut attempts = 0;
+        let mut host_exit = 0;
+        let mut runner_check = json!({"cases": [], "hello": {}});
+        let mut session = Session {
+            slot,
+            tool,
+            id,
+            state: self.state,
+            job,
+            client: None,
+            connect: Relay::client,
+            package: self.options.package,
+            deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
+        };
+        let result = (|| {
+            let status = host_call(&["child", "status", slot], 120)?;
+            before = status["domain_state"]
+                .as_str()
+                .ok_or_else(|| invalid("missing domain state"))?
+                .into();
+            after.clone_from(&before);
+            if !matches!(before.as_str(), "running" | "shut off") {
+                return Err(io::Error::other(format!("unexpected domain state: {before}")));
+            }
+            if reset {
+                host_call(&["child", "reset", slot], 300)?;
+                session.job.record_slot_reset(slot);
+            }
+            if reset || before == "shut off" {
+                attempts += 1;
+                session.start()?;
+            }
+            let status = host_call(&["child", "status", slot], 120)?;
+            after = status["domain_state"]
+                .as_str()
+                .ok_or_else(|| invalid("missing domain state"))?
+                .into();
+            if after != "running" {
+                return Err(io::Error::other(format!("unexpected domain state: {after}")));
+            }
+            let base_id = status["child"]["base"]
+                .as_str()
+                .and_then(|base| base.strip_prefix("base/"))
+                .ok_or_else(|| invalid("child base missing"))?;
+            let bases = host_call(&["base", "list"], 120)?;
+            let components = bases["bases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|base| base["base_id"] == base_id)
+                .map(|base| &base["components"])
+                .ok_or_else(|| invalid("recorded child base missing"))?;
+            let sha = components["runner_sha256"]
+                .as_str()
+                .ok_or_else(|| invalid("base lacks a runner digest"))?;
+            let build = components["windows_build"]
+                .as_str()
+                .ok_or_else(|| invalid("base lacks a Windows build"))?;
+            let build = build.strip_prefix("10.0.").unwrap_or(build);
+            let id = session.id.clone();
+            session.deadline.set(Instant::now() + Duration::from_secs(900));
+            let (verdict, report) = suite::run(
+                &mut session,
+                &id,
+                sha,
+                build,
+                self.options.cycle,
+                self.options.package.is_some(),
+            );
+            runner_check = serde_json::to_value(report)?;
+            session.index_log("evidence/guest/runner-events.jsonl")?;
+            session.index_log("evidence/guest/runner.jsonl")?;
+            Ok::<_, io::Error>(verdict)
+        })();
+        let (status, summary) = match result {
+            Ok(status) => {
+                if status == Status::Infra {
+                    session.infra(
+                        "runner-lost",
+                        runner_check["cases"]
+                            .as_array()
+                            .and_then(|cases| cases.last())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                (status, "runner-check completed".to_owned())
+            }
+            Err(error) => {
+                host_exit = 1;
+                session.infra("host-command-failed", json!({"message":error.to_string()}));
+                (Status::Infra, error.to_string())
+            }
+        };
+        session.job.result_mut().block.insert(
+            "child".into(),
+            json!({
+                "slot": slot, "action":"runner-check", "domain_state_before":before,
+                "domain_state_after":after, "attempts":attempts, "host_exit":host_exit, "runner_check":runner_check
+            }),
+        );
+        Ok((status, summary))
+    }
+}
+
+struct Relay {
+    child: Child,
+    stream: UnixStream,
+    budget: Instant,
+    limit: Rc<Cell<Instant>>,
+}
+
+impl Relay {
+    fn connect(slot: &str, limit: Rc<Cell<Instant>>) -> io::Result<Self> {
+        let (stream, peer) = UnixStream::pair()?;
+        let stdin: OwnedFd = peer.try_clone()?.into();
+        let stdout: OwnedFd = peer.into();
+        let child = ssh()
+            .args(["host", "runner", slot])
+            .stdin(Stdio::from(stdin))
+            .stdout(Stdio::from(stdout))
+            .spawn()?;
+        Ok(Self {
+            child,
+            stream,
+            budget: limit.get(),
+            limit,
+        })
+    }
+
+    fn deadline(&self) -> io::Result<Duration> {
+        let duration = self.budget.saturating_duration_since(Instant::now());
+        if duration.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "runner deadline expired"));
+        }
+        Ok(duration)
+    }
+
+    fn arm(&mut self, timeout: Duration) -> io::Result<()> {
+        self.budget = (Instant::now() + timeout).min(self.limit.get());
+        self.deadline().map(|_| ())
+    }
+}
+
+impl Read for Relay {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.deadline()?))?;
+        self.stream.read(output)
+    }
+}
+
+impl Write for Relay {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.deadline()?))?;
+        self.stream.write(input)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type Connect<T> = fn(&str, &str, Rc<Cell<Instant>>, &Path) -> io::Result<Client<T>>;
+
+impl Relay {
+    fn client(slot: &str, tool: &str, deadline: Rc<Cell<Instant>>, events: &Path) -> io::Result<Client<Self>> {
+        Client::connect_with_deadlines(Self::connect(slot, deadline)?, tool, Self::arm, |event| {
+            rounds_core::state::append(events, &event)
+        })
+    }
+}
+
+struct Session<'a, 'job, T> {
+    slot: &'a str,
+    tool: String,
+    id: String,
+    state: &'a State,
+    job: &'a mut Job<'job>,
+    client: Option<Client<T>>,
+    connect: Connect<T>,
+    package: Option<&'a str>,
+    deadline: Rc<Cell<Instant>>,
+}
+
+impl<T: Read + Write> Session<'_, '_, T> {
+    fn start(&mut self) -> io::Result<()> {
+        host_call(
+            &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
+            1080,
+        )?;
+        Ok(())
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        PathBuf::from("runs").join(&self.id)
+    }
+
+    fn index_log(&mut self, path: &str) -> io::Result<()> {
+        let file = self.state.path(self.run_dir().join(path))?;
+        match fs::File::open(file) {
+            Ok(file) => {
+                let bytes = file.metadata()?.len();
+                self.job.result_mut().evidence.push(Evidence {
+                    path: path.into(),
+                    sha256: rounds_core::sha256(file)?,
+                    bytes,
+                    kind: "log".into(),
+                });
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn infra(&mut self, kind: &str, detail: Value) {
+        self.job.result_mut().infra_events.push(InfraEvent {
+            kind: kind.into(),
+            at_utc: utc_now(),
+            step: "runner-check".into(),
+            detail,
+            evidence: None,
+        });
+    }
+
+    fn call_ok(&mut self, op: &'static str, args: Value, timeout_ms: u64, upload: Option<&[u8]>) -> io::Result<Reply> {
+        self.call(Call { op, args, timeout_ms }, upload)?
+            .map_err(|refusal| invalid(format!("{op}: {:?}: {}", refusal.code, refusal.message)))
+    }
+}
+
+impl<T: Read + Write> Runner for Session<'_, '_, T> {
+    fn open(&mut self) -> io::Result<Hello> {
+        let guest = self.state.path(self.run_dir().join("evidence/guest"))?;
+        fs::create_dir_all(&guest)?;
+        let events = self
+            .state
+            .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
+        let client = (self.connect)(self.slot, &self.tool, Rc::clone(&self.deadline), &events)?;
+        let hello = client.hello.clone();
+        rounds_core::state::append(&guest.join("runner.jsonl"), &json!({"hello":hello}))?;
+        self.client = Some(client);
+        Ok(hello)
+    }
+
+    fn close(&mut self) {
+        self.client = None;
+    }
+
+    fn call(&mut self, call: Call, mut upload: Option<&[u8]>) -> Response {
+        if self.job.cancellation_requested()? {
+            return Err(io::Error::other("runner check cancelled"));
+        }
+        let events = self
+            .state
+            .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;
+        let log = self.state.path(self.run_dir().join("evidence/guest/runner.jsonl"))?;
+        let request = json!({"op":call.op,"args":call.args,"timeout_ms":call.timeout_ms});
+        let mut reply = Reply {
+            result: Value::Null,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            payload: Vec::new(),
+        };
+        let result = self
+            .client
+            .as_mut()
+            .ok_or_else(|| io::Error::other("runner not connected"))?
+            .call(
+                call.op,
+                call.args,
+                call.timeout_ms,
+                Transfers {
+                    upload: upload.as_mut().map(|source| source as &mut dyn Read),
+                    stdout: Some(&mut reply.stdout),
+                    stderr: Some(&mut reply.stderr),
+                    payload: Some(&mut reply.payload),
+                },
+                |event| rounds_core::state::append(&events, &event),
+            )?;
+        let recorded = match &result {
+            Ok(value) => json!({"result":value}),
+            Err(refusal) => json!({"error":{"code":refusal.code,"message":refusal.message,"detail":refusal.detail}}),
+        };
+        rounds_core::state::append(&log, &json!({"request":request,"response":recorded}))?;
+        Ok(result.map(|result| {
+            reply.result = result;
+            reply
+        }))
+    }
+
+    fn cold_start(&mut self) -> io::Result<()> {
+        let started = Instant::now();
+        loop {
+            let remaining = Duration::from_secs(300).saturating_sub(started.elapsed()).as_secs();
+            if remaining == 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "domain did not shut off"));
+            }
+            let status = host_call(&["child", "status", self.slot], remaining.min(120))?;
+            if status["domain_state"] == "shut off" {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        self.start()?;
+        self.deadline.set(self.deadline.get() + started.elapsed());
+        Ok(())
+    }
+
+    fn install(&mut self) -> io::Result<Result<(), String>> {
+        let previous = self.deadline.get();
+        let started = Instant::now();
+        self.deadline.set(started + Duration::from_secs(1800));
+        let result = self.install_package();
+        self.deadline.set(previous + started.elapsed());
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(Err(error.to_string())),
+            result => result.map(Ok),
+        }
+    }
+
+    fn evidence(&mut self, name: &str, payload: &[u8]) -> io::Result<()> {
+        let path = format!("evidence/guest/{name}");
+        self.state.write(self.run_dir().join(&path), payload)?;
+        self.job.result_mut().evidence.push(Evidence {
+            path,
+            sha256: rounds_core::sha256(payload)?,
+            bytes: payload.len() as u64,
+            kind: match name {
+                "eventlog/System.evtx" => "eventlog",
+                "screenshot.png" => "screenshot",
+                "traces/RoundsRunnerCheck.etl" => "trace",
+                _ => "log",
+            }
+            .into(),
+        });
+        Ok(())
+    }
+}
+
+impl<T: Read + Write> Session<'_, '_, T> {
+    fn reboot_after_install(&mut self) -> io::Result<()> {
+        let identity = self
+            .client
+            .as_ref()
+            .ok_or_else(|| io::Error::other("runner not connected"))?
+            .hello
+            .clone();
+        let shutdown = self.call_ok("power", json!({"action":"shutdown"}), 30_000, None)?;
+        if shutdown.result["accepted"] != true {
+            return Err(io::Error::other("shutdown was not accepted after install"));
+        }
+        self.close();
+        self.cold_start()?;
+        let fresh = self.open()?;
+        if fresh.runner_sha256 != identity.runner_sha256
+            || fresh.windows_build != identity.windows_build
+            || fresh.boot_id == identity.boot_id
+        {
+            return Err(io::Error::other("unexpected runner identity after install reboot"));
+        }
+        Ok(())
+    }
+
+    fn install_package(&mut self) -> io::Result<()> {
+        use std::collections::BTreeMap;
+        use std::path::Path;
+
+        let key = self.package.ok_or_else(|| invalid("package key missing"))?;
+        let _lock = self
+            .state
+            .lock(&rounds_core::build::artifact_lock(key)?, Duration::from_secs(30))?;
+        let root = rounds_core::build::published(self.state, key)?.ok_or_else(|| invalid("artifact missing"))?;
+        let manifest: Value = serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        if manifest["key"] != key {
+            return Err(invalid("artifact manifest identity mismatch"));
+        }
+        let files = manifest["files"]
+            .as_array()
+            .ok_or_else(|| invalid("artifact has no file list"))?;
+        let work = match self
+            .client
+            .as_ref()
+            .ok_or_else(|| io::Error::other("runner not connected"))?
+            .hello
+            .work_volume
+        {
+            WorkVolume::W => r"W:\rounds",
+            WorkVolume::C => r"C:\ProgramData\rounds\work",
+        };
+        let package = format!(r"{work}\media\{}", self.id);
+        let mut expected = BTreeMap::new();
+        let mut driver_ver = None;
+        let mut has_ringlog = false;
+        for file in files {
+            let Some(relative) = file["path"].as_str().and_then(|path| path.strip_prefix("package/")) else {
+                continue;
+            };
+            if relative
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']))
+            {
+                return Err(invalid("invalid artifact package path"));
+            }
+            let source = self.state.path(root.join("package").join(relative))?;
+            let metadata = fs::symlink_metadata(&source)?;
+            if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 * 1024 || file["bytes"] != metadata.len() {
+                return Err(invalid("invalid artifact package file"));
+            }
+            let bytes = fs::read(&source)?;
+            let digest = rounds_core::sha256(bytes.as_slice())?;
+            if file["sha256"] != digest {
+                return Err(invalid(format!("artifact digest mismatch: {relative}")));
+            }
+            let guest_path = format!(r"{package}\{}", relative.replace('/', "\\"));
+            self.call_ok(
+                "put",
+                json!({"guest_path":guest_path,"bytes":bytes.len(),"sha256":digest}),
+                120_000,
+                Some(&bytes),
+            )?;
+            let name = Path::new(relative)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if relative == "DRIVER-VER" {
+                driver_ver = Some(String::from_utf8(bytes).map_err(io::Error::other)?.trim().to_owned());
+            }
+            has_ringlog |= name.eq_ignore_ascii_case("osvgpu-ringlog.exe");
+            if matches!(file["role"].as_str(), Some("sys" | "umd")) {
+                expected
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert_with(Vec::new)
+                    .push(digest);
+            }
+        }
+
+        let reply = self.call_ok(
+            "install",
+            json!({
+                "package_guest_dir":package, "driver_ver":driver_ver.ok_or_else(|| invalid("DRIVER-VER missing"))?
+            }),
+            900_000,
+            None,
+        )?;
+        match reply.result["installer_exit"].as_u64() {
+            Some(0) => (),
+            Some(3) => self.reboot_after_install()?,
+            Some(1) => return Err(invalid("installer failed")),
+            other => return Err(io::Error::other(format!("unexpected installer exit: {other:?}"))),
+        }
+        if !reply.result["published_name"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Err(io::Error::other("published INF missing"));
+        }
+        let adapters = self.call_ok("adapters", json!({}), 30_000, None)?;
+        let instance = adapters.result["adapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|adapter| {
+                adapter["vendor_id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case("10de"))
+            })
+            .and_then(|adapter| adapter["instance_id"].as_str())
+            .ok_or_else(|| invalid("NVIDIA instance missing"))?;
+        let driver = self.call_ok("driver_files", json!({"instance_id":instance}), 120_000, None)?;
+        let sys = driver.result["sys_path"]
+            .as_str()
+            .ok_or_else(|| invalid("SYS path missing"))?;
+        let umd = driver.result["umd_paths"]
+            .as_array()
+            .filter(|paths| !paths.is_empty())
+            .ok_or_else(|| invalid("UMD paths missing"))?;
+        let paths = std::iter::once(sys)
+            .chain(umd.iter().filter_map(Value::as_str))
+            .collect::<Vec<_>>();
+        let hashes = self.call_ok("hash", json!({"guest_paths":paths}), 120_000, None)?;
+        let actual = hashes.result["files"]
+            .as_array()
+            .ok_or_else(|| invalid("driver hashes missing"))?;
+        if actual.len() != paths.len()
+            || !actual.iter().zip(paths).all(|(entry, path)| {
+                entry["path"] == path
+                    && entry["sha256"].as_str().is_some_and(|sha| {
+                        let name = path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
+                        expected
+                            .get(&name)
+                            .is_some_and(|digests| digests.iter().any(|digest| digest == sha))
+                    })
+            })
+        {
+            return Err(invalid("installed driver hashes differ from artifact"));
+        }
+        let device = self.call_ok(
+            "device",
+            json!({"instance_id":instance,"action":"restart"}),
+            120_000,
+            None,
+        )?;
+        if device.result["problem_code"] != 0 {
+            return Err(invalid("device restart left a problem code"));
+        }
+        self.call_ok("verifier", json!({"action":"query"}), 30_000, None)?;
+        self.call_ok(
+            "trace",
+            json!({"action":"start","name":"RoundsRunnerCheck","providers":[
+                {"guid":"{802EC45A-1E99-4B83-9920-87C98277BA9D}","level":4,"keywords":"0x0"}
+            ]}),
+            30_000,
+            None,
+        )?;
+        let trace = self.call_ok(
+            "trace",
+            json!({"action":"stop","name":"RoundsRunnerCheck"}),
+            120_000,
+            None,
+        )?;
+        if trace.result["format"] != "etl" || trace.payload.is_empty() {
+            return Err(invalid("empty or invalid trace capture"));
+        }
+        self.evidence("traces/RoundsRunnerCheck.etl", &trace.payload)?;
+
+        let run_dir = self.run_dir();
+        let events = self.state.path(run_dir.join("evidence/guest/runner-events.jsonl"))?;
+        let result = self.job.result_mut();
+        let before = result.infra_events.len();
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| io::Error::other("runner not connected"))?;
+        rounds_core::ringlog::collect(client, self.state, &run_dir, result, &package, |event| {
+            rounds_core::state::append(&events, &event)
+        })
+        .map_err(|error| io::Error::other(format!("ringlog: {error}")))?;
+        let capture = result
+            .block
+            .get_mut("child")
+            .and_then(Value::as_object_mut)
+            .and_then(|block| block.remove("ring_log"));
+        if result.infra_events.len() != before {
+            return Err(invalid(format!("ringlog: {}", result.infra_events[before].detail)));
+        }
+        if has_ringlog && capture.is_none_or(|value| value.is_null()) {
+            return Err(invalid("ringlog: no-provider"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_check_refuses_without_custody() {
+        let root = std::env::temp_dir().join(format!("rounds-runner-check-custody-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let package = "1".repeat(64);
+        let args = ["c04", "--package", &package, "--cycle"].map(OsString::from);
+        let options = parse(&args).unwrap();
+        assert_eq!(options.slot, "c04");
+        assert_eq!(options.package, Some(package.as_str()));
+        assert!(options.cycle);
+        let caller = Caller {
+            role: Role::Coordinator,
+            agent: "fixture".into(),
+            card: None,
+        };
+        let error = execute(&state, &caller, options).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("custody"));
+    }
+}
+
+#[cfg(test)]
+mod package_tests;

@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 
 pub const PROTOCOL: u64 = 1;
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Hello {
     pub protocol: u64,
     pub runner_tool_id: String,
@@ -18,12 +18,12 @@ pub struct Hello {
     pub work_volume: WorkVolume,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SessionIds {
     pub console: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum WorkVolume {
     W,
     C,

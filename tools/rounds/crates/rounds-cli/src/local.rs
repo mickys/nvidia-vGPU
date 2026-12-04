@@ -34,6 +34,7 @@ struct Version {
 }
 
 enum Command<'a> {
+    RunnerCheck(super::runner_check::Options<'a>),
     Result(super::result::Action<'a>),
     Queue(&'a [OsString]),
     Handoff(super::handoff::Command<'a>),
@@ -171,6 +172,29 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
                 };
                 Ok((output, result.exit_code))
             }),
+            Some(Command::RunnerCheck(options)) => {
+                let result = super::runner_check::execute(&state, &caller, options);
+                result
+                    .map_err(|err| {
+                        error(
+                            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                2
+                            } else {
+                                4
+                            },
+                            err.to_string(),
+                        )
+                    })
+                    .and_then(|result| {
+                        job_id = Some(result.job_id.clone());
+                        let output = if json {
+                            json_output(&result)?
+                        } else {
+                            format!("{} {}\n", result.job_id, result.summary)
+                        };
+                        Ok((output, result.exit_code))
+                    })
+            }
             Some(Command::Result(action)) => super::result::execute(&state, &root, caller.role, action, json),
             Some(Command::Migration { tree, cutover }) => {
                 let mirror = state.path("mirror/vgpu-drivers.git")?;
@@ -281,6 +305,14 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    if let [command, sub, tail @ ..] = args
+        && command == "child"
+        && sub == "runner-check"
+    {
+        return super::runner_check::parse(tail)
+            .map(Command::RunnerCheck)
+            .map_err(|err| error(64, err.to_string()));
+    }
     if args == ["gc"] || args == ["gc", "--apply"] {
         return Ok(Command::Gc(args.len() == 2));
     }
@@ -509,7 +541,9 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
 
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
     match command {
-        Command::Retry(_) | Command::Result(_) => unreachable!("command returns its own exit code"),
+        Command::Retry(_) | Command::Result(_) | Command::RunnerCheck(_) => {
+            unreachable!("command returns its own exit code")
+        }
         Command::Gc(_) => unreachable!("command returns its own exit code"),
         Command::UsageReport => {
             let bytes = state.usage_by_category()?;

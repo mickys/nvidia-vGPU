@@ -350,3 +350,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(unix)]
+pub mod suite;
