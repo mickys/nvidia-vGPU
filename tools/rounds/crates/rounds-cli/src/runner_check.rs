@@ -166,6 +166,11 @@ struct Backend<'a> {
 }
 
 impl SlotBackend for Backend<'_> {
+    #[cfg(target_os = "linux")]
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
+        super::run::runner_check_journal(since)
+    }
+
     fn slots(&self) -> &[&str] {
         SLOTS
     }
@@ -204,6 +209,7 @@ impl SlotBackend for Backend<'_> {
                 return Err(io::Error::other(format!("unexpected domain state: {before}")));
             }
             if reset {
+                session.check_interruption()?;
                 host_call(&["child", "reset", slot], 300)?;
                 session.job.record_slot_reset(slot);
             }
@@ -372,7 +378,15 @@ struct Session<'a, 'job, T> {
 }
 
 impl<T: Read + Write> Session<'_, '_, T> {
+    fn check_interruption(&self) -> io::Result<()> {
+        if self.job.cancellation_requested()? || self.job.host_interruption_requested()? {
+            return Err(io::Error::other("runner check interrupted"));
+        }
+        Ok(())
+    }
+
     fn start(&mut self) -> io::Result<()> {
+        self.check_interruption()?;
         host_call(
             &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
             1080,
@@ -437,9 +451,7 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
     }
 
     fn call(&mut self, call: Call, mut upload: Option<&[u8]>) -> Response {
-        if self.job.cancellation_requested()? {
-            return Err(io::Error::other("runner check cancelled"));
-        }
+        self.check_interruption()?;
         let events = self
             .state
             .path(self.run_dir().join("evidence/guest/runner-events.jsonl"))?;

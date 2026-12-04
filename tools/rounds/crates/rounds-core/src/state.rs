@@ -40,7 +40,7 @@ pub(crate) fn utc_at(time: SystemTime) -> String {
     )
 }
 
-pub(crate) fn parse_utc_seconds(value: &str) -> Option<Duration> {
+pub fn parse_utc_seconds(value: &str) -> Option<Duration> {
     let second = value.get(17..19)?.parse::<u64>().ok()?;
     let minute = value.get(14..16)?.parse::<u64>().ok()?;
     let hour = value.get(11..13)?.parse::<u64>().ok()?;

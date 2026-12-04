@@ -40,6 +40,8 @@ enum Command<'a> {
     Handoff(super::handoff::Command<'a>),
     Run(&'a [OsString]),
     Serve,
+    HostAdmissionResume(&'a str),
+    QuarantineRelease(&'a str, &'a str),
     Which(&'a str),
     Retry(&'a str),
     Overview,
@@ -225,7 +227,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
-        if code != 0 || !super::serve::is_cancel(args_left) {
+        if code != 0
+            || !(super::serve::is_cancel(args_left)
+                || is_quarantine_release(args_left)
+                || is_host_admission_resume(args_left))
+        {
             state.audit(&caller, job_id.as_deref(), &argv, code)?;
         }
         result
@@ -306,6 +312,16 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_host_admission_resume(args: &[OsString]) -> bool {
+    matches!(args, [cmd, action, flag, _]
+        if cmd == "host-admission" && action == "resume" && flag == "--reason")
+}
+
+fn is_quarantine_release(args: &[OsString]) -> bool {
+    matches!(args, [cmd, action, _, flag, _]
+        if cmd == "slot" && action == "quarantine-release" && flag == "--reason")
+}
+
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     if let [command, sub, tail @ ..] = args
         && command == "child"
@@ -314,6 +330,15 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         return super::runner_check::parse(tail)
             .map(Command::RunnerCheck)
             .map_err(|err| error(64, err.to_string()));
+    }
+    if is_host_admission_resume(args) {
+        let reason = args[3].to_str().ok_or_else(|| error(64, "invalid reason"))?;
+        return Ok(Command::HostAdmissionResume(reason));
+    }
+    if is_quarantine_release(args) {
+        let slot = args[2].to_str().ok_or_else(|| error(64, "invalid slot"))?;
+        let reason = args[4].to_str().ok_or_else(|| error(64, "invalid reason"))?;
+        return Ok(Command::QuarantineRelease(slot, reason));
     }
     if args == ["gc"] || args == ["gc", "--apply"] {
         return Ok(Command::Gc(args.len() == 2));
@@ -577,6 +602,14 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             }
         }
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
+        Command::HostAdmissionResume(reason) => {
+            rounds_core::queue::host_admission_resume(state, caller, reason).map_err(super::serve::queue_error)?;
+            Ok(String::new())
+        }
+        Command::QuarantineRelease(slot, reason) => {
+            rounds_core::queue::quarantine_release(state, caller, slot, reason).map_err(super::serve::queue_error)?;
+            Ok(String::new())
+        }
         Command::Serve => super::serve::serve(state),
         Command::Run(_) | Command::Migration { .. } | Command::Handoff(_) => {
             unreachable!("migration has its own verdict exit code")

@@ -1,3 +1,4 @@
+pub mod xid;
 use crate::exchange::{Exchange, Replay, ReplayEnd, process};
 use serde::Serialize;
 use serde_json::{Value, json};

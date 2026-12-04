@@ -10,13 +10,20 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Edi {
     ssh_host: String,
     tool_dir: String,
 }
 
 impl Edi {
+    pub(super) fn runner_check() -> Self {
+        Self {
+            ssh_host: "edi".into(),
+            tool_dir: "/usr/local/libexec/rounds".into(),
+        }
+    }
+
     pub(super) fn validate(&self) -> io::Result<()> {
         if self.ssh_host.starts_with('-')
             || self.ssh_host.is_empty()
@@ -168,6 +175,197 @@ impl Drop for Relay {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+use rounds_core::host::xid::{Feed, Row};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
+
+pub(crate) struct Journal {
+    edi: Edi,
+    stream: Option<BufReader<Relay>>,
+    slots: BTreeMap<String, String>,
+    boot: Option<String>,
+    cursor: String,
+    since_us: u64,
+    partial: Vec<u8>,
+    last_row: Instant,
+    reconnects: u8,
+    next_probe: Instant,
+    failed_probes: u8,
+}
+
+impl Journal {
+    pub(crate) fn open(edi: Edi, since: &str) -> io::Result<Box<dyn Feed>> {
+        let since_us = rounds_core::state::parse_utc_seconds(since)
+            .ok_or_else(|| invalid("invalid job start time"))?
+            .as_micros()
+            .try_into()
+            .map_err(io::Error::other)?;
+        Ok(Box::new(Self {
+            edi,
+            stream: None,
+            slots: BTreeMap::new(),
+            boot: None,
+            cursor: "boot".into(),
+            since_us,
+            partial: Vec::new(),
+            last_row: Instant::now(),
+            reconnects: 0,
+            next_probe: Instant::now() + Duration::from_secs(60),
+            failed_probes: 0,
+        }))
+    }
+
+    fn line(&mut self) -> io::Result<Option<Value>> {
+        let stream = self.stream.as_mut().expect("journal connection");
+        stream.get_mut().arm(Duration::from_millis(100))?;
+        let limit = (1 << 20) - self.partial.len();
+        if limit == 0 {
+            return Err(invalid("oversized journal row"));
+        }
+        let read = stream.take(limit as u64).read_until(b'\n', &mut self.partial);
+        match read {
+            Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "journal disconnected")),
+            Ok(_) if self.partial.ends_with(b"\n") => {
+                let row = serde_json::from_slice(&self.partial)?;
+                self.partial.clear();
+                Ok(Some(row))
+            }
+            Ok(_) => Err(invalid("incomplete or oversized journal row")),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_health(&mut self) -> io::Result<()> {
+        if Instant::now() < self.next_probe {
+            return Ok(());
+        }
+        self.next_probe = Instant::now() + Duration::from_secs(60);
+        let args = ["--json", "host", "status"];
+        let status = process::run(
+            self.edi.command(&args),
+            args.map(str::to_owned).to_vec(),
+            b"",
+            Duration::from_secs(15),
+        )
+        .and_then(|report| {
+            if report.exit != Some(0) {
+                return Err(io::Error::other("host status failed"));
+            }
+            serde_json::from_str::<Value>(report.stdout.as_deref().unwrap_or_default()).map_err(Into::into)
+        });
+        let status = match status {
+            Ok(status) => {
+                self.failed_probes = 0;
+                status
+            }
+            Err(error) => {
+                self.failed_probes += 1;
+                return if self.failed_probes >= 3 {
+                    Err(invalid(format!("three host health probes failed: {error}")))
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        let status = &status["data"];
+        if status["manager_state"] != "active" {
+            return Err(invalid("nvidia-vgpu-mgr unit is not active"));
+        }
+        if self.boot.as_deref().is_some_and(|boot| status["boot"] != boot) {
+            return Err(invalid("journal host rebooted"));
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> io::Result<Option<Row>> {
+        if self.stream.is_none() {
+            let cursor = quote_cursor(&self.cursor)?;
+            let cmd = self.edi.command(&["host", "journal", "follow", "--since", &cursor]);
+            self.stream = Some(BufReader::new(Relay::spawn(cmd, Duration::from_secs(30))?));
+            self.last_row = Instant::now();
+        }
+        if self.last_row.elapsed() >= Duration::from_secs(30) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "journal follow silent"));
+        }
+        let Some(row) = self.line()? else { return Ok(None) };
+        self.last_row = Instant::now();
+        if let Some(boot) = row["boot"].as_str() {
+            if self.boot.as_deref().is_some_and(|previous| previous != boot) {
+                return Err(invalid("journal host rebooted"));
+            }
+            self.slots = serde_json::from_value(row["slots"].clone())?;
+            self.boot = Some(boot.into());
+            return Ok(None);
+        }
+        if let Some(cursor) = row["__CURSOR"].as_str() {
+            self.cursor = cursor.into();
+        }
+        self.reconnects = 0;
+        let message = match &row["MESSAGE"] {
+            Value::String(message) => message.clone(),
+            Value::Array(bytes) => {
+                let bytes = bytes
+                    .iter()
+                    .map(|value| value.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| invalid("invalid journal message bytes"))?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            _ => return Ok(None),
+        };
+        let timestamp_us = row["__REALTIME_TIMESTAMP"]
+            .as_str()
+            .and_then(|timestamp| timestamp.parse::<u64>().ok());
+        let historical = timestamp_us.is_none_or(|timestamp| timestamp < self.since_us);
+        let message = if row["SYSLOG_IDENTIFIER"] == "nvidia-vgpu-mgr" {
+            let pid = row["SYSLOG_PID"]
+                .as_str()
+                .or_else(|| row["_PID"].as_str())
+                .unwrap_or_default();
+            format!("nvidia-vgpu-mgr[{pid}]: {message}")
+        } else {
+            message
+        };
+        Ok(Some(Row {
+            message,
+            historical,
+            timestamp_us,
+        }))
+    }
+}
+
+fn quote_cursor(cursor: &str) -> io::Result<String> {
+    if cursor.is_empty()
+        || !cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b";=_-".contains(&b))
+    {
+        return Err(invalid("invalid journal cursor"));
+    }
+    Ok(format!("'{cursor}'"))
+}
+
+impl Feed for Journal {
+    fn slots(&self) -> &BTreeMap<String, String> {
+        &self.slots
+    }
+
+    fn next(&mut self) -> io::Result<Option<Row>> {
+        self.check_health()?;
+        match self.poll() {
+            Ok(row) => Ok(row),
+            Err(error) if error.kind() != io::ErrorKind::InvalidInput && self.reconnects < 3 => {
+                self.reconnects += 1;
+                self.stream = None;
+                self.partial.clear();
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

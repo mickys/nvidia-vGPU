@@ -218,6 +218,8 @@ pub struct JobRecord {
     )]
     pub admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xid: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovery_events: Vec<InfraEvent>,
     #[serde(
@@ -445,6 +447,7 @@ impl<'a> Scheduler<'a> {
             resources: Vec::new(),
             artifact_keys,
             admitted_slot_states,
+            xid: None,
             recovery_events: std::mem::take(&mut spec.infra_events),
             completed: None,
         };
@@ -813,6 +816,14 @@ impl<'a> Scheduler<'a> {
                     state: self.state,
                     quarantine: None,
                 };
+                if record.completed.is_none()
+                    && let Some(incident) = crate::host::xid::incident(self.state, &record.spec.job_id)?
+                {
+                    if incident.reason != "host-instability" {
+                        ctx.quarantine = Some(incident.reason.clone());
+                    }
+                    crate::host::xid::apply(&mut result, incident);
+                }
                 for (resource, hook) in hooks {
                     let outcome = hook.recover(&record, resource, &mut ctx)?;
                     result.infra_events.extend(outcome.infra_events);
@@ -1184,6 +1195,10 @@ impl<'a> Job<'a> {
 
     pub(crate) fn base_host_refused(&self) -> bool {
         self.base_host_refused
+    }
+
+    pub fn host_interruption_requested(&self) -> io::Result<bool> {
+        Ok(crate::host::xid::incident(self.state, &self.record.spec.job_id)?.is_some())
     }
 
     pub fn cancellation_requested(&self) -> io::Result<bool> {
@@ -1709,6 +1724,11 @@ impl<'a> Job<'a> {
                     scheduler = Some(end_scheduler(self.state, || Ok(()))?);
                 }
                 if let Err(slot_error) = release(None) {
+                    let status = if self.result.status == Status::Quarantined {
+                        self.result.status
+                    } else {
+                        status
+                    };
                     self.preserve_quarantine_for_recovery(status)?;
                     return Err(slot_error);
                 }
@@ -1733,6 +1753,11 @@ impl<'a> Job<'a> {
             && let Some(run) = result.block.get_mut("run")
         {
             run["quarantine"] = quarantine.clone();
+            if let Some(path) = quarantine["journal"].as_str() {
+                result
+                    .evidence
+                    .extend(self.result.evidence.iter().filter(|row| row.path == path).cloned());
+            }
         }
         set_completion(
             &mut self.record,
@@ -1776,6 +1801,33 @@ impl<'a> Job<'a> {
                 },
             )
         })?);
+        let incident = crate::host::xid::incident(self.state, &self.record.spec.job_id)?;
+        let (status, summary) = match &incident {
+            Some(incident) => {
+                // Consume only under scheduler, alongside the terminal job record.
+                let host_status = crate::host::xid::apply(&mut self.result, incident.clone());
+                if host_status == Status::Quarantined {
+                    self.record.xid = Some(serde_json::json!({
+                        "xid": incident.xid, "pid": incident.pid, "mdev": incident.mdev,
+                        "journal": incident.journal.path,
+                    }));
+                }
+                if status == Status::Quarantined && host_status != Status::Quarantined {
+                    (status, summary)
+                } else {
+                    (host_status, incident.reason.as_str())
+                }
+            }
+            None => (status, summary),
+        };
+        if self.state.path(self.paths.job.join("xid-known"))?.try_exists()? {
+            crate::host::xid::note(
+                &mut self.result,
+                "xid-known",
+                "guest VGX version is already initialized",
+                None,
+            );
+        }
         let cancelled = self.check_cancel("end-1")?;
         checkpoint("end-1-checked");
         let verdict = if self.result.kind == "run" {

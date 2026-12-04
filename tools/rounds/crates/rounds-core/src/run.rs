@@ -228,6 +228,10 @@ pub struct PulledEvidence {
 pub trait Backend: Sync {
     type Transport: Read + Write;
 
+    fn journal(&self, _since: &str) -> io::Result<Option<Box<dyn crate::host::xid::Feed>>> {
+        Ok(None)
+    }
+
     fn slots(&self) -> &[&str];
     fn binding_now(&self) -> Instant {
         Instant::now()
@@ -298,6 +302,10 @@ fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(),
 }
 
 impl<B: Backend> SlotBackend for Dispatcher<'_, B> {
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn crate::host::xid::Feed>>> {
+        self.backend.journal(since)
+    }
+
     fn slots(&self) -> &[&str] {
         self.backend.slots()
     }
@@ -413,8 +421,16 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             if let Err(error) = self.collect_logs() {
                 self.event("runner-lost", "collect-logs", error);
             }
+            let interrupted = self.job.host_interruption_requested()?;
+            if interrupted && let Err(error) = self.collect_dumps() {
+                self.event("runner-lost", "collect-dumps", error);
+            }
             self.runner = None;
-            let stop = self.lifecycle("child-stop", Lifecycle::Stop, false);
+            let stop = if interrupted {
+                Ok(())
+            } else {
+                self.lifecycle("child-stop", Lifecycle::Stop, false)
+            };
             let pull = self.pull_evidence();
             if let Err(error) = stop.and(pull) {
                 outcome = Err(error);
@@ -518,6 +534,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn boundary(&mut self, step: &str) -> StepResult<()> {
+        if self.job.host_interruption_requested()? {
+            return Err(StepError::infra("host journal interruption"));
+        }
         if self.job.check_cancel(step)? {
             return Err(StepError::infra("cancelled"));
         }
@@ -979,6 +998,60 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
     fn run_dir(&mut self) -> PathBuf {
         PathBuf::from("runs").join(&self.job.result_mut().job_id)
+    }
+
+    fn collect_dumps(&mut self) -> io::Result<()> {
+        let run_dir = self.run_dir();
+        let Some(client) = &mut self.runner else {
+            return Ok(());
+        };
+        let report = call(client, "dumps", json!({}), 30_000, Transfers::default())?;
+        let dumps = report["dumps"].as_array().ok_or_else(|| invalid("missing dump list"))?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut bytes_remaining = 8 * (1_u64 << 30);
+        for (index, dump) in dumps.iter().enumerate() {
+            let timestamp = dump["mtime_utc"].as_str().ok_or_else(|| invalid("missing dump time"))?;
+            if timestamp < self.job.result_mut().started_utc.as_str() {
+                continue;
+            }
+            let guest_path = dump["guest_path"]
+                .as_str()
+                .ok_or_else(|| invalid("missing dump path"))?;
+            let size = dump["bytes"].as_u64().ok_or_else(|| invalid("missing dump size"))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if size > bytes_remaining || remaining.is_zero() {
+                return Err(io::Error::other("dump collection budget exhausted"));
+            }
+            let relative = format!("evidence/guest/dump-{index}.dmp");
+            let path = self.dispatch.state.path(run_dir.join(&relative))?;
+            let partial = self.job.scratch().join(format!("dump-{index}.partial"));
+            let mut file = fs::File::create(&partial)?;
+            call(
+                client,
+                "get",
+                json!({"guest_path":guest_path,"max_bytes":size}),
+                (remaining.as_millis() as u64).max(1),
+                Transfers {
+                    payload: Some(&mut file),
+                    ..Transfers::default()
+                },
+            )?;
+            if file.metadata()?.len() != size {
+                return Err(invalid("dump size changed during collection"));
+            }
+            file.sync_all()?;
+            let sha256 = crate::sha256_file(&partial)?;
+            fs::create_dir_all(path.parent().expect("dump parent"))?;
+            fs::rename(&partial, path)?;
+            self.job.result_mut().evidence.push(Evidence {
+                path: relative,
+                sha256,
+                bytes: size,
+                kind: "dump".into(),
+            });
+            bytes_remaining -= size;
+        }
+        Ok(())
     }
 
     fn collect_logs(&mut self) -> io::Result<()> {

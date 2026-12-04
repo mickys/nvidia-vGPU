@@ -1,6 +1,7 @@
 //! Durable queue and slot dispatch. The guest implementation is supplied by the caller.
 
 use crate::admission::{AdmissionWait, Recent};
+use crate::host::xid;
 use crate::job::{
     AdmittedSlotState, CpuSample, Job, JobRecord, Measurement, Scheduler, checkpoint, job_id_kind, job_lock_held,
     read_json,
@@ -14,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -423,6 +425,10 @@ pub(crate) fn recover_cancellations(state: &State, errors: &mut BTreeMap<String,
 pub trait SlotBackend: Sync {
     fn slots(&self) -> &[&str];
 
+    fn journal(&self, _since: &str) -> io::Result<Option<Box<dyn xid::Feed>>> {
+        Ok(None)
+    }
+
     fn planned(&self, kind: &str) -> Bounds {
         match kind {
             "build" => Bounds { cpus: 4, mem_gib: 8 },
@@ -577,6 +583,30 @@ impl SlotRecord {
     }
 }
 
+/// Keep the audit durable before making the slot eligible for a reset.
+pub fn quarantine_release(state: &State, caller: &Caller, slot: &str, reason: &str) -> io::Result<()> {
+    if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return Err(denied("quarantine release requires coordinator"));
+    }
+    if reason.trim().is_empty() {
+        return Err(invalid("quarantine release requires a reason"));
+    }
+    let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+    let mut record = SlotRecord::read(state, slot)?;
+    if record.state != SlotState::Quarantined {
+        return Err(denied("slot is not quarantined"));
+    }
+    let _slot = state.lock(&format!("slot-{slot}"), Duration::ZERO)?;
+    let quarantine = record.quarantine.as_mut().expect("validated quarantine");
+    quarantine.released_utc = Some(utc_now());
+    quarantine.released_by = Some(caller.agent.clone());
+    quarantine.release_reason = Some(reason.into());
+    let argv = ["slot", "quarantine-release", slot, "--reason", reason].map(str::to_owned);
+    state.audit(caller, quarantine.job_id.as_deref(), &argv, 0)?;
+    record.set(SlotState::NeedsReset, None);
+    record.save(state)
+}
+
 fn readable_slot(state: &State, slot: &str) -> io::Result<Option<SlotRecord>> {
     match SlotRecord::read(state, slot) {
         Ok(record) => Ok(Some(record)),
@@ -599,8 +629,17 @@ impl RecoveryHook for SlotLeaseRecovery {
         };
         let id = job.spec.job_id.as_str();
         if slot.lease_job.as_deref() == Some(id) || (slot.lease_job.is_none() && slot.state != SlotState::Quarantined) {
-            if let Some(reason) = &ctx.quarantine {
+            let incident = xid::incident(ctx.state, id)?;
+            if let Some(reason) = &ctx.quarantine
+                && incident
+                    .as_ref()
+                    .and_then(|incident| incident.slot.as_deref())
+                    .is_none_or(|target| target == res.slot)
+            {
                 slot.quarantine(reason, Some(id));
+                if let Some(quarantine) = &mut slot.quarantine {
+                    quarantine.xid = incident.and_then(|incident| incident.xid);
+                }
             } else {
                 slot.set(SlotState::NeedsReset, None);
             }
@@ -1170,6 +1209,98 @@ fn dispatch<'a>(
     })
 }
 
+fn set_host_admission(state: &State, admission: &str, reason: &str) -> io::Result<()> {
+    let path = "state/host.json";
+    let mut host = read_json::<serde_json::Map<String, Value>>(&state.path(path)?)?.unwrap_or_default();
+    host.insert("admission".into(), json!(admission));
+    host.insert("reason".into(), json!(reason));
+    state.json(path, &host)
+}
+
+pub fn host_admission_resume(state: &State, caller: &Caller, reason: &str) -> io::Result<()> {
+    if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return Err(denied("host admission resume requires coordinator"));
+    }
+    if reason.trim().is_empty() {
+        return Err(invalid("host admission resume requires a reason"));
+    }
+    let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+    let argv = ["host-admission", "resume", "--reason", reason].map(str::to_owned);
+    state.audit(caller, None, &argv, 0)?;
+    set_host_admission(state, "open", reason)
+}
+
+fn apply_journal_event(
+    state: &State,
+    event: Option<xid::Event>,
+    timestamp_us: Option<u64>,
+    window: &str,
+) -> io::Result<()> {
+    let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
+    let (reason, fault) = match &event {
+        Some(xid::Event::Fault(fault)) if fault.slot.is_some() => ("xid", Some(fault)),
+        Some(xid::Event::Fault(fault)) => ("xid-unattributed", Some(fault)),
+        Some(xid::Event::Known) => ("xid-known", None),
+        None => ("host-instability", None),
+    };
+    let attributed_slot = fault.and_then(|fault| fault.slot.as_deref());
+    if matches!(reason, "xid-unattributed" | "host-instability") {
+        set_host_admission(state, "stopped", reason)?;
+    }
+    for slot in SLOTS {
+        if attributed_slot.is_some_and(|target| target != slot) {
+            continue;
+        }
+        let Some(record) = readable_slot(state, slot)? else {
+            continue;
+        };
+        let Some(id) = record.lease_job else {
+            continue;
+        };
+        if timestamp_us
+            .zip(record.leased_utc.as_deref().and_then(parse_utc_seconds))
+            .is_some_and(|(event, lease)| u128::from(event) < lease.as_micros())
+        {
+            continue;
+        }
+        let path = state.path(format!("jobs/{id}/job.json"))?;
+        if read_json::<JobRecord>(&path)?.is_none_or(|job| job.state.starts_with("done:")) {
+            continue;
+        }
+        if reason == "xid-known" {
+            state.write(format!("jobs/{id}/xid-known"), b"")?;
+        } else {
+            xid::preserve(state, &id, reason, fault, window)?;
+        }
+    }
+    Ok(())
+}
+
+fn follow_journal(state: &State, feed: &mut dyn xid::Feed, stop: &AtomicBool) -> io::Result<()> {
+    let mut parser = xid::Attribution::default();
+    let mut window = std::collections::VecDeque::new();
+    while !stop.load(Ordering::Acquire) {
+        let row = match feed.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(error) => return apply_journal_event(state, None, None, &format!("{error}\n")),
+        };
+        let event = parser.observe(&row.message, feed.slots());
+        if row.historical {
+            continue;
+        }
+        if window.len() == 128 {
+            window.pop_front();
+        }
+        window.push_back(row.message);
+        if let Some(event) = event {
+            let evidence = window.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+            apply_journal_event(state, Some(event), row.timestamp_us, &evidence)?;
+        }
+    }
+    Ok(())
+}
+
 fn run_leased(
     state: &State,
     backend: &impl SlotBackend,
@@ -1186,16 +1317,50 @@ fn run_leased(
             reset: with_reset && job.admitted_slot_state(&record.slot) == AdmittedSlotState::NeedsReset,
         });
     }
-    let ran = if job.cancellation_requested()? {
-        Ok((Status::Infra, "cancelled".into()))
-    } else {
-        let result = job.result_mut();
-        if result.kind == "run" {
-            crate::handoff::record_native_job(state, result).and_then(|()| backend.execute(&slots, &mut job))
-        } else {
-            backend.execute(&slots, &mut job)
+    let stop = AtomicBool::new(false);
+    let ran = thread::scope(|scope| {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
         }
-    };
+        let stop_on_drop = StopOnDrop(&stop);
+        let worker = if slots.is_empty() || job.cancellation_requested()? {
+            None
+        } else {
+            match backend.journal(&job.result_mut().started_utc) {
+                Ok(Some(mut feed)) => {
+                    let stop = &stop;
+                    Some(scope.spawn(move || follow_journal(state, feed.as_mut(), stop)))
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    apply_journal_event(state, None, None, &format!("{error}\n"))?;
+                    None
+                }
+            }
+        };
+        let result = (|| {
+            if job.cancellation_requested()? {
+                Ok((Status::Infra, "cancelled".into()))
+            } else if job.host_interruption_requested()? {
+                Ok((Status::Infra, "host journal interruption".into()))
+            } else if job.result_mut().kind == "run" {
+                crate::handoff::record_native_job(state, job.result_mut())
+                    .and_then(|()| backend.execute(&slots, &mut job))
+            } else {
+                backend.execute(&slots, &mut job)
+            }
+        })();
+        drop(stop_on_drop);
+        if let Some(worker) = worker {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("journal watcher panicked"))??;
+        }
+        result
+    });
     let (status, summary) = ran.unwrap_or_else(|error| (Status::Infra, error.to_string()));
     let final_states: Vec<_> = slots
         .iter()
@@ -1240,12 +1405,24 @@ fn run_leased(
                     .and_then(|run| run["quarantine"]["xid"].as_u64()),
             )
         });
+        let incident = xid::incident(state, &id)?;
+        let (status, summary, xid) = match &incident {
+            Some(incident) if incident.reason != "host-instability" => {
+                (Status::Quarantined, incident.reason.as_str(), incident.xid)
+            }
+            _ => (status, summary, xid),
+        };
         let base_refused =
             result.is_some_and(|result| result.kind == "base" && status == Status::Infra && base_host_refused);
         let mut first_error = None;
         for (record, &(admitted, reset)) in records.iter_mut().zip(&final_states) {
             match status {
-                Status::Quarantined => {
+                Status::Quarantined
+                    if incident
+                        .as_ref()
+                        .and_then(|incident| incident.slot.as_deref())
+                        .is_none_or(|slot| slot == record.slot) =>
+                {
                     record.quarantine(summary, Some(&id));
                     if let Some(quarantine) = &mut record.quarantine {
                         quarantine.xid = xid;
@@ -1270,6 +1447,9 @@ fn run_leased(
         first_error.map_or(Ok(()), Err)
     })
 }
+
+#[cfg(test)]
+mod xid_tests;
 
 #[cfg(test)]
 mod tests {
