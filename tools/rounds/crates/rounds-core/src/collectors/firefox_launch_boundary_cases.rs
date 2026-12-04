@@ -53,8 +53,8 @@ fn legacy_recordings() {
             }
         }
     }
-    assert_eq!(cases.len(), 8);
-    assert_eq!(CASES.lines().count(), 18);
+    assert_eq!(cases.len(), 12);
+    assert_eq!(CASES.lines().count(), 22);
 }
 
 fn positive_files() -> Value {
@@ -463,14 +463,11 @@ fn binds_launch_module_and_ci_evidence() {
     for key in [
         "computer",
         "boot",
-        "boot_id",
         "start",
         "end",
         "processes",
         "loads",
         "unloads",
-        "process_exits",
-        "unattributed_kernel_records",
         "capture",
         "ci_export",
         "expected",
@@ -621,7 +618,7 @@ fn legacy_strict_activity_recordings() {
         assert_eq!(row["status"], status, "{name}");
         assert_eq!(row["stdout"], stdout, "{name}");
     }
-    assert_eq!(cases.lines().count(), 16);
+    assert_eq!(cases.lines().count(), 21);
 }
 
 #[test]

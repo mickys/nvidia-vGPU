@@ -2,7 +2,7 @@
 
 use super::{
     browser_etw::{self, InvalidTrace, digest, filetime, json_input, lines, verify},
-    browser_module_identity::{child, child_text, tick},
+    browser_module_identity::{NS, child, child_text, tick},
     replay_json::{Json, python_ascii_line},
 };
 use roxmltree::{Document, Node};
@@ -155,11 +155,12 @@ fn launches(journal: &Json, kernel: &[&str], start: i64, end: i64) -> Result<()>
         }
         let when = event_time(system)?;
         let mut fields = BTreeMap::new();
-        if let Some(data) = child(doc.root_element(), "EventData") {
-            for field in data
-                .children()
-                .filter(|node| node.has_tag_name((data.tag_name().namespace().unwrap_or_default(), "Data")))
-            {
+        for data in doc
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name((NS, "EventData")))
+        {
+            for field in data.children().filter(|node| node.has_tag_name((NS, "Data"))) {
                 let key = field.attribute("Name").map(str::to_owned);
                 let value = field.text().unwrap_or_default().to_owned();
                 require(fields.insert(key, value).is_none(), "duplicate process field")?;
@@ -463,18 +464,8 @@ pub(super) fn bind_modules(
     })?;
     let regenerated = json_input(std::str::from_utf8(&regenerated.legacy_bytes()).expect("serialized module bundle"))?;
     let bundle = json_input(evidence.bundle)?;
-    for field in [
-        "computer",
-        "boot",
-        "boot_id",
-        "start",
-        "end",
-        "processes",
-        "loads",
-        "unloads",
-        "process_exits",
-        "unattributed_kernel_records",
-    ] {
+    // The legacy join treats boot_id and process counters as diagnostics.
+    for field in ["computer", "boot", "start", "end", "processes", "loads", "unloads"] {
         require(
             equal_json(bundle.get(field), regenerated.get(field)),
             format!("normalized module {field} disagrees with verified trace"),

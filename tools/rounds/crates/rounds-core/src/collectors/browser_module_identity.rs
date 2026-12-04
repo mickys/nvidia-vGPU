@@ -7,7 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const NS: &str = "http://schemas.microsoft.com/win/2004/08/events/event";
+pub(super) const NS: &str = "http://schemas.microsoft.com/win/2004/08/events/event";
 const PROVIDER: &str = "Microsoft-Windows-CodeIntegrity";
 const MODULES: [&str; 5] = [
     "osvgpu-wddm-umd.dll",
