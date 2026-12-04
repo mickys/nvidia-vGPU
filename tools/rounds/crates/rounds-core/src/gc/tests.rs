@@ -288,6 +288,7 @@ fn new_job_pins_wip_ref_after_local_plan() {
         &mut Inventory::read(&state).unwrap(),
         &[],
         &References::default(),
+        &mut ArtifactChecks::default(),
     )
     .unwrap();
     assert_eq!(planned.len(), 1);
@@ -310,7 +311,14 @@ fn base_tree_pins_wip_ref_for_queued_and_newly_open_jobs() {
     let state = fixture.state();
     let entry = wip_ref(&state);
     let refs = References::default();
-    let (_, mut planned) = plan(&state, &mut Inventory::read(&state).unwrap(), &[], &refs).unwrap();
+    let (_, mut planned) = plan(
+        &state,
+        &mut Inventory::read(&state).unwrap(),
+        &[],
+        &refs,
+        &mut ArtifactChecks::default(),
+    )
+    .unwrap();
     assert_eq!(planned.len(), 1);
     let mut spec = Pending::from(&job::tests::spec(NEW));
     spec.inputs.tree = "b".repeat(40);
@@ -391,7 +399,14 @@ fn new_job_pins_toolchain_after_local_plan() {
         toolchains: Some(BTreeSet::new()),
         ..References::default()
     };
-    let (_, mut planned) = plan(&state, &mut Inventory::read(&state).unwrap(), &[], &refs).unwrap();
+    let (_, mut planned) = plan(
+        &state,
+        &mut Inventory::read(&state).unwrap(),
+        &[],
+        &refs,
+        &mut ArtifactChecks::default(),
+    )
+    .unwrap();
     assert_eq!(planned.len(), 1);
     let mut spec = Pending::from(&job::tests::spec(NEW));
     spec.inputs.toolchain = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();

@@ -685,14 +685,12 @@ fn legacy_release_gc_unledgered_package_does_not_pin_original() {
     );
 }
 
-#[test]
-fn legacy_release_gc_kept_original_retains_distinct_compare_base() {
-    let (fixture, state, tree) = gc_release_fixture(true);
+fn add_compare_base(fixture: &Fixture, state: &State, tree: &str) -> PathBuf {
     let repo = fixture.root.join("src");
     let base_commit = git(&repo, &["rev-parse", &format!("{}^", fixture.commit)]);
     let base_tree = git(&repo, &["rev-parse", &format!("{base_commit}^{{tree}}")]);
     let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
-    let base_key_text = manifest["key_text"].as_str().unwrap().replace(&tree, &base_tree);
+    let base_key_text = manifest["key_text"].as_str().unwrap().replace(tree, &base_tree);
     let base_key = hash(base_key_text.as_bytes());
     manifest["key"] = json!(base_key);
     manifest["key_text"] = json!(base_key_text);
@@ -717,12 +715,76 @@ fn legacy_release_gc_kept_original_retains_distinct_compare_base() {
     }]);
     fixture.write(&result_file, serde_json::to_vec(&original).unwrap());
 
+    base_path
+}
+
+#[test]
+fn legacy_release_gc_kept_original_retains_distinct_compare_base() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let base_path = add_compare_base(&fixture, &state, &tree);
     add_reuse(&fixture, &state, &tree);
     apply_release_gc(&fixture, &state);
-    assert!(fixture.root.join(&result_file).exists());
+    assert!(state.path(format!("runs/{ORIGINAL}/result.json")).unwrap().is_file());
     fixture.preview_id();
     assert!(
         base_path.exists(),
         "a kept build result still references this compare base"
     );
+}
+
+#[test]
+fn legacy_release_gc_busy_original_keeps_distinct_compare_base() {
+    for busy_package in [true, false] {
+        let (fixture, state, tree) = gc_release_fixture(true);
+        let base = add_compare_base(&fixture, &state, &tree);
+        let package = fixture.root.join(fixture.artifact(""));
+        let run = state.path(format!("runs/{ORIGINAL}")).unwrap();
+        let lock_name = if busy_package {
+            format!("artifact-{}", fixture.key)
+        } else {
+            format!("post-{ORIGINAL}")
+        };
+        let _lock = state.lock(&lock_name, std::time::Duration::from_secs(1)).unwrap();
+
+        for apply in [true, false] {
+            let report = collect_live(
+                &state,
+                &LocalBoard { reuse_done: true },
+                &fixture.root.join("absent.toml"),
+                apply,
+            )
+            .unwrap();
+            for path in [&package, &run, &base] {
+                assert!(path.exists(), "a kept legacy result needs {path:?}");
+                assert!(report.removals.iter().all(|entry| Path::new(entry.target()) != path));
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_release_gc_collects_package_result_and_compare_base_after_unlock() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let base = add_compare_base(&fixture, &state, &tree);
+    let package = fixture.root.join(fixture.artifact(""));
+    let run = state.path(format!("runs/{ORIGINAL}")).unwrap();
+    let lock = state
+        .lock(&format!("artifact-{}", fixture.key), std::time::Duration::from_secs(1))
+        .unwrap();
+    apply_release_gc(&fixture, &state);
+    drop(lock);
+
+    for apply in [false, true] {
+        let report = collect_live(
+            &state,
+            &LocalBoard { reuse_done: true },
+            &fixture.root.join("absent.toml"),
+            apply,
+        )
+        .unwrap();
+        for path in [&package, &run, &base] {
+            assert!(report.removals.iter().any(|entry| Path::new(entry.target()) == path));
+            assert_eq!(path.exists(), !apply, "unexpected collection state for {path:?}");
+        }
+    }
 }
