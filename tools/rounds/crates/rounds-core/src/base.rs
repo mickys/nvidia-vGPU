@@ -118,6 +118,32 @@ pub fn recorded(root: &std::path::Path, ledger: &crate::host::Ledger, id: &str) 
         && read_record(root, id)?.is_some())
 }
 
+pub(crate) const WINDOWS_UPDATE_VALUES: [(&str, &str, u32); 7] = [
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "NoAutoUpdate",
+        1,
+    ),
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "AUOptions",
+        1,
+    ),
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        "DisableWindowsUpdateAccess",
+        1,
+    ),
+    (
+        r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        "SetDisableUXWUAccess",
+        1,
+    ),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\wuauserv", "Start", 4),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\UsoSvc", "Start", 4),
+    (r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc", "Start", 4),
+];
+
 #[cfg(test)]
 pub(crate) fn fixture_components() -> Components {
     Components {
