@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
 const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
+const EVENT_LOG_PAYLOAD: &[u8] = b"recorded event data";
 const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -206,7 +207,7 @@ impl<'a> Backend for &'a Fake<'a> {
             );
             if self.case == Case::InstallFailed {
                 refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-                let capture = send_stream(&mut wire, 3, 0, b"recorded event data".as_slice())?;
+                let capture = send_stream(&mut wire, 3, 0, EVENT_LOG_PAYLOAD)?;
                 reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
             }
         } else {
@@ -250,7 +251,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-            let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+            let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
             reply(
                 &mut wire,
                 id + 1,
@@ -352,6 +353,14 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert_eq!(written.status, status);
     assert!(written.verify_evidence(&path).is_empty());
     assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    if case == Case::InstallFailed {
+        let event_log = "evidence/guest/eventlog/System.evtx";
+        assert!(
+            written.evidence.iter().any(|entry| entry.path == event_log),
+            "completed result missing {event_log}"
+        );
+        assert_eq!(fs::read(path.join(event_log)).unwrap(), EVENT_LOG_PAYLOAD);
+    }
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
