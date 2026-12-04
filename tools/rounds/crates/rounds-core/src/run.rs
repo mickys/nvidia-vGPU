@@ -229,6 +229,9 @@ pub trait Backend: Sync {
     type Transport: Read + Write;
 
     fn slots(&self) -> &[&str];
+    fn binding_now(&self) -> Instant {
+        Instant::now()
+    }
     fn gate_passed(&self, spec: &Pending) -> io::Result<bool>;
     fn artifact(&self, job: &mut Job<'_>, plan: &Plan, timeout: Duration) -> io::Result<Package>;
     fn prepare(&self, slot: &str, reset: bool, cold: bool, timeout: Duration) -> io::Result<Child>;
@@ -498,7 +501,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
         self.boundary("binding")?;
         let start = Instant::now();
-        let checked = self.check_binding(&package, &child);
+        let deadline = self.dispatch.backend.binding_now() + Duration::from_secs(120);
+        let checked = self.check_binding(&package, &child, deadline);
+        let checked = binding_budget(self.dispatch.backend.binding_now(), deadline).and(checked);
         let checked = self.io_step("binding", start, checked, "runner-lost")?;
         let binding_invalid = checked.status_override(&self.job.result_mut().inputs.tree).is_some();
         self.job.record_binding(&checked.binding)?;
@@ -618,16 +623,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok(())
     }
 
-    fn check_binding(&mut self, package: &Package, child: &Child) -> io::Result<binding::Check> {
+    fn check_binding(&mut self, package: &Package, child: &Child, deadline: Instant) -> io::Result<binding::Check> {
+        let backend = self.dispatch.backend;
         let requested_tree = self.job.result_mut().inputs.tree.clone();
+        let budget = binding_budget(backend.binding_now(), deadline)?;
         let client = self.runner()?;
-        let files: DriverFiles = serde_json::from_value(call(
-            client,
+        let files: DriverFiles = serde_json::from_value(response(client.call_until(
             "driver_files",
             json!({"instance_id": child.instance_id}),
-            120_000,
-            Transfers::default(),
-        )?)?;
+            budget,
+            deadline,
+        ))?)?;
         let tests: Vec<_> = self
             .dispatch
             .plan
@@ -648,14 +654,15 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .chain(files.umd_paths.iter().map(String::as_str))
             .chain(tests.iter().map(|test| test.guest_path))
             .collect();
+        let budget = binding_budget(backend.binding_now(), deadline)?;
         let client = self.runner()?;
-        let hashes: HashReply = serde_json::from_value(call(
-            client,
+        let hashes: HashReply = serde_json::from_value(response(client.call_until(
             "hash",
             json!({"guest_paths":paths}),
-            120_000,
-            Transfers::default(),
-        )?)?;
+            budget,
+            deadline,
+        ))?)?;
+        binding_budget(backend.binding_now(), deadline)?;
         let inf = fs::read_to_string(package.directory.join("osvgpu-wddm.inf"))?;
         let package_paths =
             binding::package::registered_paths(&inf, None, |path| fs::read_to_string(package.directory.join(path)))?;
@@ -1016,6 +1023,18 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
         }
         Ok(())
+    }
+}
+
+fn binding_budget(now: Instant, deadline: Instant) -> io::Result<u64> {
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "binding check deadline expired",
+        ))
+    } else {
+        Ok((remaining.as_millis() as u64).max(1))
     }
 }
 

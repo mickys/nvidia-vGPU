@@ -21,6 +21,7 @@ enum Case {
     Fail,
     Boot,
     Binding,
+    BindingTimeout,
     Cancel,
     LateCancel,
     Timeout,
@@ -29,6 +30,7 @@ enum Case {
 struct Replay<'a> {
     input: Cursor<Vec<u8>>,
     calls: &'a Mutex<Vec<String>>,
+    binding_elapsed: Option<&'a AtomicUsize>,
 }
 
 impl Read for Replay<'_> {
@@ -41,6 +43,21 @@ impl Write for Replay<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if let Some(Frame::Request(request)) = Frame::read(data)? {
             self.calls.lock().unwrap().push(request["op"].as_str().unwrap().into());
+            if let Some(elapsed) = self.binding_elapsed {
+                match request["op"].as_str() {
+                    Some("driver_files") => {
+                        assert_eq!(request["timeout_ms"], 120_000);
+                        elapsed.fetch_add(70, Ordering::Relaxed);
+                    }
+                    Some("hash") => {
+                        // The runner returns a matching reply after another 70 s.
+                        // Even if a transport accepts that late reply, the run must time out.
+                        assert_eq!(request["timeout_ms"], 50_000, "hash received a fresh binding budget");
+                        elapsed.fetch_add(70, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
             if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
                 assert_eq!(request["args"]["session"], "system");
@@ -63,6 +80,8 @@ struct Fake<'a> {
     starts: AtomicUsize,
     connections: AtomicUsize,
     calls: Mutex<Vec<String>>,
+    binding_clock: Instant,
+    binding_elapsed: AtomicUsize,
 }
 
 fn reply(wire: &mut Vec<u8>, id: u64, result: Value) {
@@ -71,6 +90,10 @@ fn reply(wire: &mut Vec<u8>, id: u64, result: Value) {
 
 impl<'a> Backend for &'a Fake<'a> {
     type Transport = Replay<'a>;
+
+    fn binding_now(&self) -> Instant {
+        self.binding_clock + Duration::from_secs(self.binding_elapsed.load(Ordering::Relaxed) as u64)
+    }
 
     fn slots(&self) -> &[&str] {
         &["c01"]
@@ -182,14 +205,14 @@ impl<'a> Backend for &'a Fake<'a> {
                 json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST}]}),
             );
             let mut id = 3;
-            if self.case != Case::Binding {
+            if !matches!(self.case, Case::Binding | Case::BindingTimeout) {
                 reply(&mut wire, id, json!({"problem_code":0}));
                 id += 1;
             }
             if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
-            } else if self.case != Case::Binding {
+            } else if !matches!(self.case, Case::Binding | Case::BindingTimeout) {
                 let recording = include_str!("../../../../tests/fixtures/pt24/bgra-legacy.txt");
                 let (_, stdout) = recording.split_once("--stdout--\n").unwrap();
                 let (stdout, _) = stdout.split_once("--stderr--").unwrap();
@@ -221,6 +244,7 @@ impl<'a> Backend for &'a Fake<'a> {
             Replay {
                 input: Cursor::new(wire),
                 calls: &self.calls,
+                binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
             },
             tool_id,
             |_| Ok(()),
@@ -261,6 +285,8 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),
+        binding_clock: Instant::now(),
+        binding_elapsed: AtomicUsize::new(0),
     };
     let backend = &fake;
     let dispatcher = Dispatcher {
@@ -292,6 +318,15 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
     assert_eq!(result.status, status);
     assert_eq!(result.exit_code, status.exit_code());
     assert_eq!(result.run_block().unwrap().tests[0].status, test);
+    if case == Case::BindingTimeout {
+        assert!(result.binding.is_none());
+        assert!(
+            result
+                .infra_events
+                .iter()
+                .any(|event| event.kind == "timeout" && event.step == "binding")
+        );
+    }
     for kind in events {
         assert!(result.infra_events.iter().any(|event| event.kind == *kind));
     }
@@ -362,6 +397,22 @@ fn invalid_binding() {
         .filter(|op| !matches!(*op, "exec" | "device"))
         .collect();
     check(Case::Binding, Status::Invalid, TestStatus::NotRun, &[], &calls);
+}
+
+#[test]
+fn binding_uses_one_deadline_for_both_calls() {
+    let calls: Vec<_> = NORMAL
+        .iter()
+        .copied()
+        .filter(|op| !matches!(*op, "exec" | "device"))
+        .collect();
+    check(
+        Case::BindingTimeout,
+        Status::Infra,
+        TestStatus::NotRun,
+        &["timeout"],
+        &calls,
+    );
 }
 
 #[test]
@@ -495,6 +546,8 @@ fn check_refusal(risky: bool) {
         starts: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
         calls: Mutex::new(vec![]),
+        binding_clock: Instant::now(),
+        binding_elapsed: AtomicUsize::new(0),
     };
     let backend = &fake;
     let dispatcher = Dispatcher {
