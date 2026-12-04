@@ -5461,6 +5461,34 @@ thread_local! {
 }
 
 #[test]
+fn scheduler_refuses_an_otherwise_admissible_stale_cpu_sample() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let planned = Bounds { cpus: 1, mem_gib: 1 };
+    let mut sample = CpuSample {
+        percent: 0.0,
+        cpus: 10,
+        ended: Instant::now(),
+    };
+    let measure = |_: &Path, sample: &CpuSample| {
+        Ok(Measurement {
+            cpu_percent: sample.percent,
+            cpus: sample.cpus,
+            total_memory: 16 * GIB,
+            available_memory: 16 * GIB,
+            free_bytes: 200 * GIB,
+        })
+    };
+    let (fresh, _) = scheduler.measure_admission_with(planned, &sample, 0, measure).unwrap();
+    assert_eq!(fresh, None);
+
+    sample.ended = Instant::now() - Duration::from_secs(6);
+    let (stale, _) = scheduler.measure_admission_with(planned, &sample, 0, measure).unwrap();
+    assert_eq!(stale, Some("cpu"));
+}
+
+#[test]
 fn heavy_step_admission_applies_disk_refusal_and_journals_admission() {
     use crate::admission::Decision;
     use serde_json::{Value, json};

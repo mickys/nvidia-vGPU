@@ -355,8 +355,18 @@ impl<'a> Scheduler<'a> {
         sample: &CpuSample,
         waited_ms: u64,
     ) -> io::Result<(Option<&'static str>, Admission)> {
+        self.measure_admission_with(planned, sample, waited_ms, Measurement::read)
+    }
+
+    fn measure_admission_with(
+        &self,
+        planned: Bounds,
+        sample: &CpuSample,
+        waited_ms: u64,
+        measure: impl FnOnce(&Path, &CpuSample) -> io::Result<Measurement>,
+    ) -> io::Result<(Option<&'static str>, Admission)> {
         let recent = crate::admission::Recent::read(self.state)?;
-        let measured = Measurement::read(self.state.tmp(), sample)?;
+        let measured = measure(self.state.tmp(), sample)?;
         let (reason, admission) = measured.evaluate_with_reason(planned, &recent.bounds(), waited_ms);
         Ok((if sample.is_stale() { Some("cpu") } else { reason }, admission))
     }
