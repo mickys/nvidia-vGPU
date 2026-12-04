@@ -1,0 +1,13 @@
+{
+  "trace_sha256": "98199798791b7c762041fd095b064cac15050d7ac7982e786ed8b06185f3ca95",
+  "qpc_hz": 100000000,
+  "first_qpc": 3997385892,
+  "last_qpc": 9527344996,
+  "boot_filetime": 134407598555000000,
+  "events_lost": 0,
+  "buffers_lost": 0,
+  "unsupported": [],
+  "gaps": [],
+  "event_count": 3148,
+  "events_sha256": "3f82eda3b31bd714dee6e7fbf7ba863360e23239b290d124bb28c1dbd86d847c"
+}
