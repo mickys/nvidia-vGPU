@@ -350,11 +350,15 @@ fn dispatch(
             if !real.starts_with(root.canonicalize()?.join("evidence")) || !real.is_file() {
                 return Err(lifecycle::refuse("invalid evidence path"));
             }
-            let data = fs::read_to_string(real)?;
-            Ok((
-                0,
-                json!({"sha256":rounds_core::sha256(data.as_bytes())?,"contents":data}),
-            ))
+            let data = fs::read(real)?;
+            let digest = rounds_core::sha256(data.as_slice())?;
+            let payload = match String::from_utf8(data) {
+                Ok(text) => json!({"sha256":digest,"contents":text}),
+                Err(error) => {
+                    json!({"sha256":digest,"base64":rounds_core::exchange::encode_qga_output(error.as_bytes())})
+                }
+            };
+            Ok((0, payload))
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported host command")),
     }
@@ -572,7 +576,116 @@ fn child(
         Path::exists,
         std::thread::sleep,
     );
-    start_response(outcome, &id, admission, cancelled)
+    drop(commands.start_lock.take());
+    let (exit, mut reply) = start_response(outcome, &id, admission, cancelled)?;
+    if exit != 0
+        && let ["--job", job, "--attempt", attempt] = options
+    {
+        lifecycle::check_cancel(cancelled)?;
+        capture_start(root, &mut commands, job, slot, attempt, &mut reply["start"])?;
+    }
+    Ok((exit, reply))
+}
+
+fn capture_start(
+    root: &Path,
+    commands: &mut impl Commands,
+    job: &str,
+    slot: &str,
+    attempt: &str,
+    start: &mut Value,
+) -> io::Result<()> {
+    let relative = format!("evidence/jobs/{job}");
+    let job_dir = root.join(&relative);
+    let dir = job_dir.join(slot).join(format!("start-{attempt}"));
+    {
+        let _lock = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(30), &|| false)?;
+        let mut journal = lifecycle::Journal::open(root)?;
+        if journal
+            .state
+            .get(&relative)
+            .is_none_or(|entry| entry["op"] != "created")
+        {
+            journal.append("evidence", &relative, "intent", json!({"paths":[job_dir]}))?;
+            if let Err(error) = fs::create_dir_all(&dir) {
+                journal.append("evidence", &relative, "failed", json!({}))?;
+                return Err(error);
+            }
+            journal.append("evidence", &relative, "created", json!({}))?;
+        } else {
+            fs::create_dir_all(&dir)?;
+        }
+    }
+
+    let domain = format!("vgpu-round-{slot}");
+    let reason = match start["reason"].as_str() {
+        Some(reason) => reason.to_owned(),
+        None => commands
+            .run_with_timeout(&["virsh", "domstate", &domain, "--reason"], Duration::from_secs(10))
+            .ok()
+            .filter(|reply| reply.exit == Some(0))
+            .and_then(|reply| reply.stdout)
+            .unwrap_or_else(|| "unreadable".into()),
+    };
+    fs::write(dir.join("domstate.txt"), format!("{}\n", reason.trim()))?;
+    let log_path = format!("/var/log/libvirt/qemu/{domain}.log");
+    let tail = match fs::read(&log_path) {
+        Ok(bytes) => {
+            let log = String::from_utf8_lossy(&bytes);
+            let latest = log.rfind("starting up libvirt").map_or(log.as_ref(), |offset| {
+                let beginning = log[..offset].rfind('\n').map_or(0, |line| line + 1);
+                &log[beginning..]
+            });
+            let lines: Vec<_> = latest.lines().rev().take(12).collect();
+            lines
+                .iter()
+                .rev()
+                .map(|line| line.chars().take(300).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Err(error) => format!("(QEMU log unreadable: {error})"),
+    };
+    fs::write(dir.join("qemu-tail.txt"), tail)?;
+    if start["cleanup"] == "kept-running" {
+        let pending = dir.join("screenshot.pending");
+        let shot = commands.run_with_timeout(
+            &["virsh", "screenshot", &domain, pending.to_str().ok_or_else(usage_path)?],
+            Duration::from_secs(30),
+        );
+        match shot {
+            Ok(shot) if shot.exit == Some(0) && pending.is_file() => {
+                let mime = shot
+                    .stdout
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .find(|word| word.starts_with("image/"));
+                let name = match mime {
+                    Some("image/x-portable-pixmap") => "screenshot.ppm",
+                    Some("image/png") => "screenshot.png",
+                    _ => "screenshot.bin",
+                };
+                fs::rename(pending, dir.join(name))?;
+                start["screenshot_mime"] = json!(mime);
+                start["screenshot"] = json!(name);
+            }
+            other => {
+                if pending.exists() {
+                    fs::remove_file(pending)?;
+                }
+                start["screenshot_error"] = json!(match other {
+                    Ok(reply) => reply.stderr.unwrap_or_else(|| "no screenshot produced".into()),
+                    Err(error) => error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn usage_path() -> io::Error {
+    io::Error::other("evidence path must be UTF-8")
 }
 
 fn start_response(

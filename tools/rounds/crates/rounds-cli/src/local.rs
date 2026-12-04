@@ -138,7 +138,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         let root = resolve_root(root)?;
         let state = State::open_with_registry(
             &root,
-            Registry::new(vec![Box::new(rounds_core::queue::SlotLeaseRecovery)]),
+            Registry::new(vec![
+                Box::new(rounds_core::queue::SlotLeaseRecovery),
+                #[cfg(target_os = "linux")]
+                Box::new(super::run::boot::BootRecovery),
+            ]),
         )?;
         let caller = caller()?;
         #[cfg(target_os = "linux")]
@@ -322,7 +326,9 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         return Ok(Command::Merge(rest));
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|arg| arg == "base" || arg == "slot") {
+    if args.first().is_some_and(|arg| arg == "base" || arg == "slot")
+        || matches!(args, [command, sub, ..] if command == "child" && sub == "start")
+    {
         return super::run::managed::parse(args).map(Command::Managed);
     }
 
