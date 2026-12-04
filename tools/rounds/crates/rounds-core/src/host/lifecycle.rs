@@ -1,0 +1,798 @@
+use super::{Commands, LEFTOVERS, Ledger, SLOTS, ledger, live, output, stop::stop_tpm};
+use serde_json::{Value, json};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub fn refuse(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, reason.into())
+}
+
+pub fn lock(path: &Path, timeout: Duration, cancelled: &impl Fn() -> bool) -> io::Result<File> {
+    let file = File::open(path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        check_cancel(cancelled)?;
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "host lock timed out"));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+pub fn check_cancel(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "host command cancelled"));
+    }
+    Ok(())
+}
+
+pub struct Journal {
+    file: File,
+    seq: u64,
+    pub state: Ledger,
+}
+
+impl Journal {
+    // The caller holds ledger.lock.
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let path = root.join("ledger.jsonl");
+        let text = fs::read_to_string(&path)?;
+        let mut seq = 0;
+        let state = super::parse_ledger(&text, |value| {
+            seq = seq.max(value["seq"].as_u64().unwrap_or_default());
+        })?;
+        Ok(Self {
+            file: OpenOptions::new().append(true).open(path)?,
+            seq,
+            state,
+        })
+    }
+
+    pub fn append(&mut self, kind: &str, id: &str, op: &str, fields: Value) -> io::Result<()> {
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("ledger sequence overflow"))?;
+        let mut event =
+            json!({"kind":kind,"id":id,"op":op,"seq":self.seq,"ts":crate::state::utc_now(),"tool":"rounds"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut bytes = serde_json::to_vec(&event)?;
+        bytes.push(b'\n');
+        self.file.write_all(&bytes)?;
+        self.file.sync_all()?;
+        self.state
+            .entry(id.into())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        Ok(())
+    }
+}
+
+pub fn open_round(state: &Ledger) -> Option<&str> {
+    state
+        .iter()
+        .find(|(id, event)| id.starts_with("round/") && live(event))
+        .map(|(id, _)| id.as_str())
+}
+
+fn no_open_round(state: &Ledger, reason: &str) -> io::Result<()> {
+    if open_round(state).is_some() {
+        Err(refuse(reason))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn builder_preflight(state: &Ledger) -> io::Result<()> {
+    no_open_round(state, "a round is open; the builder borrows a slot mdev")?;
+    if let Some((id, _)) = state.iter().find(|(_, record)| super::pending_build(record)) {
+        return Err(refuse(format!(
+            "{id} still owns builder files; run gc --apply once c00 is shut off"
+        )));
+    }
+    Ok(())
+}
+
+pub fn child_id(state: &Ledger, slot: &str) -> io::Result<String> {
+    if !SLOTS[1..].contains(&slot) {
+        return Err(io::Error::other("unknown guest slot"));
+    }
+    let round = if super::custody_taken(state) {
+        "rounds"
+    } else {
+        open_round(state)
+            .and_then(|id| id.strip_prefix("round/"))
+            .ok_or_else(|| refuse("no round is open"))?
+    };
+    let id = format!("child/{round}/{slot}");
+    if !state.get(&id).is_some_and(live) {
+        let reason = if round == "rounds" {
+            format!("{slot} holds no child")
+        } else {
+            format!("{slot} holds no child in round/{round}")
+        };
+        return Err(refuse(reason));
+    }
+    Ok(id)
+}
+
+fn current_base(state: &Ledger) -> io::Result<String> {
+    state
+        .iter()
+        .filter(|(id, event)| id.starts_with("base/") && event["op"] == "published")
+        .max_by_key(|(_, event)| event["seq"].as_u64())
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| refuse("no published base"))
+}
+
+fn base_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
+    let name = id
+        .strip_prefix("base/")
+        .filter(|name| crate::base::base_id(name))
+        .ok_or_else(|| io::Error::other("invalid base ID"))?;
+    fixed_dir(root, &root.join("bases").join(name))
+}
+
+pub fn slot_dir(root: &Path, slot: &str) -> io::Result<PathBuf> {
+    if !SLOTS.contains(&slot) {
+        return Err(io::Error::other("unknown slot"));
+    }
+    fixed_dir(root, &root.join("slots").join(slot))
+}
+
+fn fixed_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    if path.canonicalize()? != root.canonicalize()?.join(path.strip_prefix(root).unwrap()) {
+        return Err(io::Error::other("unexpected symlink in host directory"));
+    }
+    Ok(path.to_owned())
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn copy_tpm(source: &Path, dest: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.is_dir() {
+        fs::create_dir(dest)?;
+        fs::set_permissions(dest, metadata.permissions())?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tpm(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        fs::copy(source, dest)?;
+    } else {
+        return Err(io::Error::other("unexpected file in TPM template"));
+    }
+    Ok(())
+}
+
+fn make_child(commands: &mut impl Commands, base: &Path, dir: &Path, work: bool) -> io::Result<()> {
+    let overlay = |commands: &mut _, name| -> io::Result<()> {
+        let backing = base.join(name);
+        let target = dir.join(name);
+        output(
+            commands,
+            &[
+                "qemu-img",
+                "create",
+                "-q",
+                "-f",
+                "qcow2",
+                "-F",
+                "qcow2",
+                "-b",
+                backing.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ],
+        )?;
+        Ok(())
+    };
+    if work {
+        overlay(commands, "work.qcow2")?;
+        output(
+            commands,
+            &[
+                "chown",
+                "libvirt-qemu:libvirt-qemu",
+                dir.join("work.qcow2").to_str().unwrap(),
+            ],
+        )?;
+    }
+    overlay(commands, "disk.qcow2")?;
+    let nvram = dir.join("nvram.fd");
+    fs::copy(base.join("nvram.fd"), &nvram)?;
+    fs::set_permissions(&nvram, fs::Permissions::from_mode(0o600))?;
+    let tpm = dir.join("tpm-state");
+    copy_tpm(&base.join("tpm-state"), &tpm)?;
+    output(
+        commands,
+        &[
+            "chown",
+            "-R",
+            "libvirt-qemu:libvirt-qemu",
+            dir.join("disk.qcow2").to_str().unwrap(),
+            nvram.to_str().unwrap(),
+            tpm.to_str().unwrap(),
+        ],
+    )?;
+    File::open(dir)?.sync_all()
+}
+
+pub fn discard_boot(commands: &mut impl Commands, slot: &str) -> io::Result<()> {
+    let domain = format!("vgpu-round-{slot}");
+    if output(commands, &["virsh", "domstate", &domain])?.trim() != "shut off" {
+        output(commands, &["virsh", "destroy", &domain])?;
+    }
+    stop_tpm(commands, &domain)
+}
+
+pub fn reset(commands: &mut impl Commands, root: &Path, journal: &mut Journal, slot: &str) -> io::Result<String> {
+    let dir = slot_dir(root, slot)?;
+    let held = child_id(&journal.state, slot);
+    if super::custody_taken(&journal.state) && held.is_err() {
+        let id = format!("child/rounds/{slot}");
+        let base = current_base(&journal.state)?;
+        let template = base_dir(root, &base)?;
+        if LEFTOVERS.iter().any(|name| dir.join(name).symlink_metadata().is_ok()) {
+            return Err(refuse("leftover child state"));
+        }
+        discard_boot(commands, slot)?;
+        create_child(commands, journal, &id, slot, &base, &template, &dir)?;
+        return Ok(id);
+    }
+    let id = held?;
+    let record = &journal.state[&id];
+    let base = record["base"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("child lacks base"))?;
+    let template = base_dir(root, base)?;
+    let count = record["resets"]
+        .as_u64()
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("reset counter overflow"))?;
+    discard_boot(commands, slot)?;
+    journal.append("child", &id, "created", json!({"resets":count,"resetting":true}))?;
+    for name in &LEFTOVERS[..3] {
+        remove(&dir.join(name))?;
+    }
+    make_child(commands, &template, &dir, false)?;
+    journal.append("child", &id, "created", json!({"resetting":false}))?;
+    Ok(id)
+}
+
+fn create_child(
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    id: &str,
+    slot: &str,
+    base: &str,
+    template: &Path,
+    dir: &Path,
+) -> io::Result<()> {
+    let round = id.split('/').nth(1).unwrap();
+    journal.append(
+        "child",
+        id,
+        "intent",
+        json!({"slot":slot,"base":base,"round":round,
+        "paths": LEFTOVERS.map(|name| dir.join(name))}),
+    )?;
+    match make_child(commands, template, dir, true) {
+        Ok(()) => journal.append("child", id, "created", json!({})),
+        Err(error) => {
+            journal.append("child", id, "failed", json!({"keep":true}))?;
+            Err(error)
+        }
+    }
+}
+
+pub fn release(
+    commands: &mut impl Commands,
+    root: &Path,
+    journal: &mut Journal,
+    slot: &str,
+    evidence: &[PathBuf],
+    failed: bool,
+) -> io::Result<String> {
+    let id = child_id(&journal.state, slot)?;
+    let dir = slot_dir(root, slot)?;
+    let round = id.split('/').nth(1).unwrap();
+    if !evidence.is_empty() {
+        if round == "rounds" {
+            return Err(refuse("use job evidence after custody"));
+        }
+        let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+        let cap = config["evidence_cap_mib"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("missing evidence cap"))?;
+        let mut bytes = 0u64;
+        for file in evidence {
+            let base = root.canonicalize()?;
+            if !file.canonicalize()?.starts_with(&base) || !file.is_file() {
+                return Err(refuse("evidence must be a regular file beneath the host root"));
+            }
+            bytes = bytes.saturating_add(file.metadata()?.len());
+        }
+        if bytes > cap.saturating_mul(1 << 20) {
+            return Err(refuse("evidence exceeds cap"));
+        }
+    }
+    discard_boot(commands, slot)?;
+    if !evidence.is_empty() {
+        let dest = root.join("evidence").join(round).join(slot);
+        let key = format!("evidence/{round}/{slot}");
+        fixed_dir(root, &root.join("evidence"))?;
+        if let Some(parent) = dest.parent()
+            && parent.symlink_metadata().is_ok()
+        {
+            fixed_dir(root, parent)?;
+        }
+        journal.append("evidence", &key, "intent", json!({"path":dest,"round":round}))?;
+        let copy = || -> io::Result<()> {
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::create_dir(&dest)?;
+            for file in evidence {
+                fs::copy(file, dest.join(file.file_name().unwrap()))?;
+            }
+            File::open(&dest)?.sync_all()
+        };
+        if let Err(error) = copy() {
+            journal.append("evidence", &key, "failed", json!({"keep":true}))?;
+            return Err(error);
+        }
+        journal.append("evidence", &key, "created", json!({}))?;
+    }
+    journal.append("child", &id, "removing", json!({"failed":failed}))?;
+    for name in LEFTOVERS {
+        remove(&dir.join(name))?;
+    }
+    File::open(&dir)?.sync_all()?;
+    journal.append("child", &id, "removed", json!({}))?;
+    Ok(id)
+}
+
+pub fn read_state(root: &Path) -> io::Result<Ledger> {
+    ledger(&fs::read_to_string(root.join("ledger.jsonl"))?)
+}
+
+pub fn audit(root: &Path, commands: &mut impl Commands) -> io::Result<std::collections::BTreeSet<String>> {
+    let state = read_state(root)?;
+    let mut findings = std::collections::BTreeSet::new();
+    let domains = domains(commands)?;
+    let slot_mdevs: Vec<_> = state
+        .iter()
+        .filter_map(|(id, event)| Some((id.strip_prefix("slot/")?, event["mdev"].as_str()?)))
+        .collect();
+    for (name, status) in &domains {
+        if name.starts_with("vgpu-round-") {
+            if !state.get(&format!("domain/{name}")).is_some_and(live) {
+                findings.insert(format!("unledgered domain: {name} ({status})"));
+            }
+        } else if status == "running" {
+            let xml = output(commands, &["virsh", "dumpxml", name])?;
+            let document = roxmltree::Document::parse(&xml).map_err(io::Error::other)?;
+            for (slot, mdev) in &slot_mdevs {
+                if document
+                    .descendants()
+                    .any(|node| node.has_tag_name("address") && node.attribute("uuid") == Some(mdev))
+                {
+                    findings.insert(format!("slot {slot} mdev {mdev} attached to running {name}"));
+                }
+            }
+        }
+    }
+    let builder = domains.get("vgpu-round-c00").map_or("absent", String::as_str);
+    for (id, event) in &state {
+        if let Some(name) = id.strip_prefix("domain/")
+            && live(event)
+            && !domains.contains_key(name)
+        {
+            findings.insert(format!("ledgered domain missing from libvirt: {name}"));
+        }
+        if let Some(op @ ("intent" | "removing")) = event["op"].as_str() {
+            findings.insert(format!("unresolved {op}: {id}"));
+        }
+        if live(event) && event["kind"] == "child" && event["resetting"] == true {
+            findings.insert(format!("{id}: reset was interrupted; run child reset again"));
+        }
+        if super::pending_build(event) {
+            let label = if event["op"] == "failed" {
+                "retained failed"
+            } else {
+                "unfinished"
+            };
+            findings.insert(format!(
+                "{label} build: {id} (builder state: {builder}; run gc --apply once c00 is shut off)"
+            ));
+        }
+    }
+    super::audit(root, &state, commands, &mut findings)?;
+    Ok(findings)
+}
+
+fn domains(commands: &mut impl Commands) -> io::Result<std::collections::BTreeMap<String, String>> {
+    output(commands, &["virsh", "list", "--all", "--name"])?
+        .split_whitespace()
+        .map(|name| {
+            let state = output(commands, &["virsh", "domstate", name])?;
+            Ok((name.into(), state.trim().into()))
+        })
+        .collect()
+}
+
+/// Recover an interrupted or failed builder, keeping files outside its ledgered work area.
+pub fn gc_builds(
+    commands: &mut impl Commands,
+    root: &Path,
+    journal: &mut Journal,
+    apply: bool,
+) -> io::Result<Vec<String>> {
+    let builds: Vec<_> = journal
+        .state
+        .iter()
+        .filter(|(_, row)| super::pending_build(row))
+        .map(|(id, row)| (id.clone(), row.clone()))
+        .collect();
+    if builds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let domain = "vgpu-round-c00";
+    if domains(commands)?.get(domain).is_none_or(|state| state != "shut off") {
+        return Ok(Vec::new());
+    }
+    let dir = slot_dir(root, "c00")?;
+    let allowed = [
+        "disk.qcow2",
+        "nvram.fd",
+        "tpm-state",
+        "work.qcow2",
+        "domain.xml.tmp",
+        "media",
+    ];
+    let mut actions = Vec::new();
+    if apply {
+        stop_tpm(commands, domain)?;
+    }
+    for (id, row) in builds {
+        let mut existing = Vec::new();
+        for path in super::paths(&row) {
+            if path.parent() != Some(&dir)
+                || !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| allowed.contains(&name))
+            {
+                return Err(io::Error::other("invalid failed build path"));
+            }
+            if path.symlink_metadata().is_ok() {
+                existing.push(path);
+            }
+        }
+        let removing = row["op"] == "removing";
+        let action = if removing { "finish-remove" } else { "discard" };
+        actions.push(format!(
+            "{action} {id}: {}",
+            existing
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+        if apply {
+            for path in existing {
+                remove(path)?;
+            }
+            File::open(&dir)?.sync_all()?;
+            let op = if removing { "removed" } else { "failed" };
+            journal.append("build", &id, op, json!({"keep":false}))?;
+        }
+    }
+    Ok(actions)
+}
+
+pub fn round_close(commands: &mut impl Commands, root: &Path, journal: &mut Journal) -> io::Result<String> {
+    let id = replay_round(&journal.state)?
+        .ok_or_else(|| refuse("no round is open"))?
+        .to_owned();
+    for slot in &SLOTS[1..] {
+        if child_id(&journal.state, slot).is_ok() {
+            release(commands, root, journal, slot, &[], false)?;
+        }
+    }
+    journal.append("round", &id, "removed", json!({}))?;
+    Ok(id)
+}
+
+pub fn replay_round(state: &Ledger) -> io::Result<Option<&str>> {
+    if super::custody_taken(state) {
+        return Err(refuse("round operations are unavailable after custody"));
+    }
+    Ok(open_round(state))
+}
+
+pub fn round_open(commands: &mut impl Commands, root: &Path, journal: &mut Journal) -> io::Result<String> {
+    replay_round(&journal.state)?;
+    let findings = audit(root, commands)?;
+    if !findings.is_empty() {
+        return Err(refuse(format!(
+            "audit failed:\n  {}",
+            findings.into_iter().collect::<Vec<_>>().join("\n  ")
+        )));
+    }
+    no_open_round(&journal.state, "a round is already open")?;
+    let base = current_base(&journal.state)?;
+    let template = base_dir(root, &base)?;
+    if !template.join("work.qcow2").is_file() {
+        return Err(refuse("base has no work disk template"));
+    }
+    let last = journal
+        .state
+        .keys()
+        .filter_map(|id| id.strip_prefix("round/r")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    let next = last
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("round number overflow"))?;
+    let id = format!("round/r{next:04}");
+    let mut dirs = Vec::new();
+    for slot in &SLOTS[1..] {
+        if journal.state.get(&format!("slot/{slot}")).is_some_and(live) {
+            let dir = slot_dir(root, slot)?;
+            if LEFTOVERS.iter().any(|name| dir.join(name).symlink_metadata().is_ok()) {
+                return Err(refuse(format!("{slot}: leftover child state")));
+            }
+            dirs.push((*slot, dir));
+        }
+    }
+    if dirs.is_empty() {
+        return Err(refuse("no slots defined"));
+    }
+    journal.append("round", &id, "created", json!({"base":base}))?;
+    for (slot, dir) in dirs {
+        create_child(
+            commands,
+            journal,
+            &format!("child/{}/{slot}", &id[6..]),
+            slot,
+            &base,
+            &template,
+            &dir,
+        )?;
+    }
+    Ok(id)
+}
+
+/// Execute the native balloon-driver install after locating the support ISO.
+pub fn install_balloon_driver(
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    id: &str,
+    source: &str,
+) -> io::Result<()> {
+    let inf = format!(r"{}\balloon.inf", source.trim_end_matches('\\'));
+    let result = super::builder_exec(
+        commands,
+        r"C:\Windows\System32\pnputil.exe",
+        &["/add-driver", &inf, "/install"],
+        Duration::from_secs(300),
+    );
+    let failure = match result {
+        Ok((0 | 3010, _)) => return Ok(()),
+        Ok((exit, _)) => format!("vgpu-round-c00: pnputil exited {exit}"),
+        Err(error) => format!("vgpu-round-c00: pnputil failed: {error}"),
+    };
+    if journal
+        .state
+        .get(id)
+        .is_none_or(|record| record["kind"] != "build" || record["op"] != "created")
+    {
+        return Err(io::Error::other("no active builder record"));
+    }
+    let domain = "vgpu-round-c00";
+    let query = ["virsh", "domstate", domain];
+    if output(commands, &query)?.trim() != "shut off" {
+        output(commands, &["virsh", "destroy", domain])?;
+        if output(commands, &query)?.trim() != "shut off" {
+            return Err(io::Error::other(format!("{failure}; builder state is uncertain")));
+        }
+    }
+    stop_tpm(commands, domain)?;
+    journal.append("build", id, "failed", json!({"keep":true}))?;
+    Err(io::Error::other(failure))
+}
+
+/// Inputs to the support build before the guest-side installer starts.
+/// The caller supplies the managed c00 XML and holds the c01 and ledger locks.
+pub struct SupportBuild<'a> {
+    pub start: super::StartConfig<'a>,
+    pub iso: &'a Path,
+    pub domain_xml: &'a str,
+}
+
+pub fn prepare_support_build(
+    commands: &mut impl Commands,
+    journal: &mut Journal,
+    build: &SupportBuild<'_>,
+    socket_exists: impl FnMut(&Path) -> bool,
+    wait: impl FnMut(Duration),
+) -> io::Result<String> {
+    let root = build.start.root;
+    let domain = "vgpu-round-c00";
+    if build.start.slot != "c00" {
+        return Err(io::Error::other("support builder must be c00"));
+    }
+    builder_preflight(&journal.state)?;
+    let parent = current_base(&journal.state)?;
+    let states = domains(commands)?;
+    for slot in SLOTS {
+        if states
+            .get(&format!("vgpu-round-{slot}"))
+            .is_none_or(|state| state != "shut off")
+        {
+            return Err(refuse(format!("slot {slot} is not shut off")));
+        }
+    }
+    for (name, state) in states.iter().filter(|(_, state)| state.as_str() != "shut off") {
+        let xml = output(commands, &["virsh", "dumpxml", name])?;
+        let document = roxmltree::Document::parse(&xml).map_err(io::Error::other)?;
+        if document
+            .descendants()
+            .any(|node| node.has_tag_name("address") && node.attribute("uuid") == Some(build.start.mdev))
+        {
+            return Err(refuse(format!(
+                "mdev {} is in use by {name} ({state})",
+                build.start.mdev
+            )));
+        }
+    }
+    let dir = slot_dir(root, "c00")?;
+    let base = base_dir(root, &parent)?;
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let iso = build.iso.canonicalize()?;
+    let mut allowed = iso.starts_with(root.canonicalize()?);
+    if !allowed {
+        if let Some(paths) = config["input_roots"].as_array() {
+            for path in paths.iter().filter_map(Value::as_str) {
+                allowed |= Path::new(path).canonicalize().is_ok_and(|base| iso.starts_with(base));
+            }
+        } else {
+            allowed = Path::new("/mnt/support")
+                .canonicalize()
+                .is_ok_and(|base| iso.starts_with(base));
+        }
+    }
+    if !allowed || !iso.is_file() {
+        return Err(refuse("support ISO is outside the configured input roots"));
+    }
+    let names = [
+        "disk.qcow2",
+        "nvram.fd",
+        "tpm-state",
+        "work.qcow2",
+        "domain.xml.tmp",
+        "media",
+    ];
+    if names.iter().any(|name| dir.join(name).symlink_metadata().is_ok()) {
+        return Err(refuse("leftover builder state; run gc --apply"));
+    }
+    let gib = 1u64 << 30;
+    let amount = |key| {
+        config[key]
+            .as_u64()
+            .ok_or_else(|| io::Error::other(format!("config lacks {key}")))
+    };
+    let planned = amount("base_reserve_gib")?
+        .saturating_add(amount("overlay_reserve_gib")?)
+        .saturating_mul(gib);
+    let mut ignored = std::collections::BTreeSet::new();
+    let allocated = super::tree(root, root, &std::collections::BTreeSet::new(), &mut ignored)?;
+    let (free, _) = crate::sys_unix::statvfs(root)?;
+    if allocated.saturating_add(planned) > amount("budget_gib")?.saturating_mul(gib) || free < planned {
+        return Err(refuse("insufficient disk budget for support build"));
+    }
+    let number = journal
+        .state
+        .keys()
+        .filter_map(|id| {
+            id.strip_prefix("base/b")
+                .or_else(|| id.strip_prefix("build/b"))?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("base number overflow"))?;
+    let id = format!("build/b{number:04}");
+    let xml = super::runner_domain_xml(build.domain_xml)?;
+    let definition = roxmltree::Document::parse(&xml).map_err(io::Error::other)?;
+    let text = |tag| {
+        definition
+            .root_element()
+            .children()
+            .find(|child| child.has_tag_name(tag))?
+            .text()
+    };
+    if text("name") != Some(domain) {
+        return Err(refuse("support builder XML does not define c00"));
+    }
+    journal.append(
+        "build",
+        &id,
+        "intent",
+        json!({"parent":parent,"paths":names.map(|name| dir.join(name))}),
+    )?;
+    let mut prepare = || -> io::Result<()> {
+        make_child(commands, &base, &dir, false)?;
+        let work = dir.join("work.qcow2");
+        output(
+            commands,
+            &[
+                "qemu-img",
+                "convert",
+                "-O",
+                "qcow2",
+                base.join("work.qcow2").to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        )?;
+        output(
+            commands,
+            &["chown", "libvirt-qemu:libvirt-qemu", work.to_str().unwrap()],
+        )?;
+        let media = dir.join("media");
+        fs::create_dir(&media)?;
+        fs::copy(&iso, media.join("support.iso"))?;
+        let uuid = output(commands, &["virsh", "domuuid", domain])?;
+        if text("uuid") != Some(uuid.trim()) {
+            return Err(refuse("support builder XML does not preserve the c00 UUID"));
+        }
+        let path = dir.join("domain.xml.tmp");
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        file.write_all(xml.as_bytes())?;
+        file.sync_all()?;
+        output(commands, &["virsh", "define", path.to_str().unwrap()])?;
+        Ok(())
+    };
+    if let Err(error) = prepare() {
+        journal.append("build", &id, "failed", json!({"keep":true}))?;
+        return Err(error);
+    }
+    journal.append("build", &id, "created", json!({}))?;
+    match super::start::start_domain(commands, &build.start, socket_exists, wait) {
+        Ok(super::StartOutcome::Ready) => Ok(id),
+        Ok(super::StartOutcome::EndedBeforeAgent) => {
+            journal.append("build", &id, "failed", json!({"keep":true}))?;
+            Err(io::Error::other(
+                "support builder ended before the guest agent answered",
+            ))
+        }
+        Err(error) => {
+            journal.append("build", &id, "failed", json!({"keep":true}))?;
+            Err(error)
+        }
+    }
+}

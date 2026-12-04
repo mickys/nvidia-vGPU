@@ -350,3 +350,700 @@ fn recorded_start_and_retry_paths() {
         replay.finish().unwrap();
     }
 }
+
+mod mutations {
+    use super::*;
+    use host::{Commands, lifecycle as ops};
+    use serde_json::{Value, json};
+    use std::io;
+
+    const LEGACY: &str = "/mnt/vgpu";
+    const ROWS: &[&str] = &[
+        "02-audit",
+        "03-base-build-refused",
+        "04-round-open-refused",
+        "06-child-reset-c04",
+        "10-child-reset-c04-start",
+        "12-child-release-c04-evidence",
+        "13-child-start-c04-missing",
+        "14-child-reset-c04-missing",
+        "15-child-release-c04-missing",
+        "16-round-close",
+        "17-child-start-c04-noround",
+        "18-child-reset-c04-noround",
+        "19-child-release-c04-noround",
+        "20-base-build",
+        "21-gc-dry-run",
+        "22-gc-apply",
+        "23-audit-after-gc",
+        "24-round-open",
+        "26-child-release-c04-failed",
+        "28-round-close-final",
+    ];
+
+    struct Row<'a> {
+        export: &'a Export,
+        name: &'static str,
+        root: PathBuf,
+        before: Vec<u8>,
+        before_count: usize,
+    }
+
+    impl<'a> Row<'a> {
+        fn new(export: &'a Export, name: &'static str) -> Self {
+            let root = std::env::temp_dir().join(format!("pt18-r9-{}-{name}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let before_count = String::from_utf8(export.read(&format!("rec/{name}/obs-before/ledger.lines")))
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            let expected = export.read(&format!("rec/{name}/obs-before/ledger.sha256"));
+            let full = fs::read(export.root.join("../final-precondition1/ledger.jsonl")).unwrap();
+            let before: Vec<u8> = full
+                .split_inclusive(|byte| *byte == b'\n')
+                .take(before_count)
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(
+                stdin_digest(&before),
+                String::from_utf8(expected).unwrap().split_whitespace().next().unwrap()
+            );
+            let prefix = String::from_utf8(before.clone())
+                .unwrap()
+                .replace(LEGACY, root.to_str().unwrap());
+            fs::write(root.join("ledger.jsonl"), &prefix).unwrap();
+            fs::write(root.join("ledger.lock"), "").unwrap();
+            fs::write(root.join("config.json"), r#"{"evidence_cap_mib":10,"budget_gib":1}"#).unwrap();
+            for dir in [
+                "slots/c00",
+                "slots/c01",
+                "slots/c02",
+                "slots/c03",
+                "slots/c04",
+                "bases",
+                "evidence",
+            ] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            for event in host::ledger(&prefix).unwrap().values() {
+                if event["external"] == true
+                    || !(matches!(event["op"].as_str(), Some("created" | "published"))
+                        || event["op"] == "failed" && event["keep"] == true)
+                {
+                    continue;
+                }
+                let paths = event["path"].as_str().into_iter().chain(
+                    event["paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                );
+                for path in paths {
+                    let path = Path::new(path);
+                    if !path.starts_with(&root) {
+                        continue;
+                    }
+                    match event["kind"].as_str().unwrap() {
+                        "base" => {
+                            fs::create_dir_all(path.join("tpm-state")).unwrap();
+                            fs::write(path.join("tpm-state/template"), "base tpm").unwrap();
+                            for name in ["disk.qcow2", "work.qcow2", "nvram.fd"] {
+                                fs::write(path.join(name), format!("base {name}")).unwrap();
+                            }
+                        }
+                        "evidence" => fs::create_dir_all(path).unwrap(),
+                        _ if path.ends_with("tpm-state") || path.ends_with("media") => {
+                            fs::create_dir_all(path).unwrap()
+                        }
+                        _ => {
+                            fs::create_dir_all(path.parent().unwrap()).unwrap();
+                            fs::write(path, "retained").unwrap();
+                        }
+                    }
+                }
+            }
+            Self {
+                export,
+                name,
+                root,
+                before,
+                before_count,
+            }
+        }
+
+        fn read(&self, file: &str) -> Vec<u8> {
+            self.export.read(&format!("rec/{}/{file}", self.name))
+        }
+
+        fn check(&self, exit: u8) {
+            let meta: Value = serde_json::from_slice(&self.read("meta.json")).unwrap();
+            assert_eq!(meta["exit"], exit, "{}", self.name);
+            let normalize = |text: &[u8]| {
+                String::from_utf8_lossy(text)
+                    .replace(self.root.to_str().unwrap(), LEGACY)
+                    .lines()
+                    .map(|line| {
+                        let mut row: Value = serde_json::from_str(line).unwrap();
+                        for key in ["tool", "ts"] {
+                            row.as_object_mut().unwrap().remove(key);
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let output = fs::read_to_string(self.root.join("ledger.jsonl")).unwrap();
+            assert_eq!(
+                normalize(
+                    output
+                        .lines()
+                        .skip(self.before_count)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .as_bytes()
+                ),
+                normalize(&self.read("ledger.new")),
+                "{}",
+                self.name
+            );
+            let restored = output.lines().take(self.before_count).collect::<Vec<_>>().join("\n") + "\n";
+            assert_eq!(
+                restored.replace(self.root.to_str().unwrap(), LEGACY).as_bytes(),
+                self.before
+            );
+        }
+
+        fn strict(&self) -> DiskReplay<'_> {
+            DiskReplay {
+                replay: self.export.replay(self.name),
+                root: &self.root,
+            }
+        }
+
+        fn replay_subset(&self, calls: &[Exchange]) -> DiskReplay<'_> {
+            let header = self.read("log.jsonl");
+            let mut tape = header.split_inclusive(|byte| *byte == b'\n').next().unwrap().to_vec();
+            for call in calls {
+                serde_json::to_writer(&mut tape, call).unwrap();
+                tape.push(b'\n');
+            }
+            DiskReplay {
+                replay: Replay::read(tape.as_slice()).unwrap(),
+                root: &self.root,
+            }
+        }
+
+        fn exchange_subset(&self, mut include: impl FnMut(&Exchange) -> bool) -> Vec<Exchange> {
+            self.read("log.jsonl")
+                .split(|b| *b == b'\n')
+                .skip(1)
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<Exchange>(line).unwrap())
+                .filter(|exchange| exchange.depth == 0 && include(exchange))
+                .collect()
+        }
+    }
+
+    impl Drop for Row<'_> {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    struct DiskReplay<'a> {
+        replay: Replay,
+        root: &'a Path,
+    }
+
+    impl Commands for DiskReplay<'_> {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let translated = argv
+                .iter()
+                .map(|arg| arg.replace(self.root.to_str().unwrap(), LEGACY))
+                .collect::<Vec<_>>();
+            let reply = self.replay.run(&translated, b"")?;
+            if reply.exit == Some(0) {
+                match argv {
+                    ["qemu-img", "create", ..] => fs::write(argv.last().unwrap(), "new overlay")?,
+                    ["qemu-img", "convert", ..] => fs::write(argv.last().unwrap(), "flat work disk")?,
+                    _ => {}
+                }
+            }
+            Ok(reply)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PT-18 R1 recordings"]
+    fn recorded_refusals() {
+        let export = Export::open();
+        for &name in &ROWS[1..3] {
+            let row = Row::new(&export, name);
+            let state = ops::read_state(&row.root).unwrap();
+            let result = if name.starts_with("03") {
+                ops::builder_preflight(&state)
+            } else {
+                let mut commands = AuditReplay {
+                    calls: row.exchange_subset(|_| true),
+                    root: &row.root,
+                };
+                let result =
+                    ops::round_open(&mut commands, &row.root, &mut ops::Journal::open(&row.root).unwrap()).map(|_| ());
+                assert!(commands.calls.is_empty());
+                result
+            };
+            refusal(&row, result.unwrap_err());
+        }
+        for &name in ROWS
+            .iter()
+            .filter(|name| matches!(&name[..2], "13" | "14" | "15" | "17" | "18" | "19"))
+        {
+            let row = Row::new(&export, name);
+            let mut replay = row.strict();
+            let mut journal = ops::Journal::open(&row.root).unwrap();
+            let result = match &name[..2] {
+                "13" | "17" => ops::child_id(&journal.state, "c04"),
+                "14" | "18" => ops::reset(&mut replay, &row.root, &mut journal, "c04"),
+                _ => ops::release(&mut replay, &row.root, &mut journal, "c04", &[], false),
+            };
+            refusal(&row, result.unwrap_err());
+            replay.replay.finish().unwrap();
+        }
+    }
+
+    fn refusal(row: &Row<'_>, error: io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{}", row.name);
+        assert_eq!(format!("refused: {error}\n").as_bytes(), row.read("stderr"));
+        row.check(2);
+    }
+
+    #[test]
+    #[ignore = "requires PT-18 R1 recordings"]
+    fn recorded_reset_and_reset_start() {
+        let export = Export::open();
+        for &name in &ROWS[3..5] {
+            let row = Row::new(&export, name);
+            let mut replay = row.strict();
+            let mut journal = ops::Journal::open(&row.root).unwrap();
+            assert_eq!(
+                ops::reset(&mut replay, &row.root, &mut journal, "c04").unwrap(),
+                "child/r0010/c04"
+            );
+            let disk = row.root.join("slots/c04");
+            assert_eq!(fs::read(disk.join("work.qcow2")).unwrap(), b"retained");
+            assert_eq!(fs::read(disk.join("disk.qcow2")).unwrap(), b"new overlay");
+            assert_eq!(fs::read(disk.join("nvram.fd")).unwrap(), b"base nvram.fd");
+            assert_eq!(fs::read(disk.join("tpm-state/template")).unwrap(), b"base tpm");
+            let exit = if name.starts_with("10") {
+                let config = host::StartConfig {
+                    slot: "c04",
+                    root: &row.root,
+                    mdev: "6f73ca47-45cd-4d06-ba4c-318e9c42bacc",
+                    swtpm_root: Path::new("/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime"),
+                    agent_timeout: Duration::from_secs(900),
+                };
+                assert_eq!(
+                    host::start_child(&mut replay, &config, |_| true, |_| {}).unwrap(),
+                    host::StartOutcome::EndedBeforeAgent
+                );
+                3
+            } else {
+                0
+            };
+            row.check(exit);
+            replay.replay.finish().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PT-18 R1 recordings"]
+    fn recorded_releases_and_round_changes() {
+        let export = Export::open();
+        for &name in ROWS
+            .iter()
+            .filter(|name| matches!(&name[..2], "12" | "16" | "24" | "26" | "28"))
+        {
+            let row = Row::new(&export, name);
+            let mut journal = ops::Journal::open(&row.root).unwrap();
+            let prefix = &name[..2];
+            if prefix == "24" {
+                let mut commands = AuditReplay {
+                    calls: row.exchange_subset(|_| true),
+                    root: &row.root,
+                };
+                assert_eq!(
+                    ops::round_open(&mut commands, &row.root, &mut journal).unwrap(),
+                    "round/r0011"
+                );
+                assert!(row.root.join("slots/c01/work.qcow2").is_file());
+                assert!(commands.calls.is_empty());
+            } else {
+                let mut replay = row.strict();
+                if prefix == "12" || prefix == "26" {
+                    let evidence = if prefix == "12" {
+                        let source = row.root.join("PT-18-system.evtx");
+                        fs::write(&source, export.read("PT-18-system.evtx")).unwrap();
+                        vec![source]
+                    } else {
+                        Vec::new()
+                    };
+                    ops::release(&mut replay, &row.root, &mut journal, "c04", &evidence, prefix == "26").unwrap();
+                    for name in ["disk.qcow2", "nvram.fd", "tpm-state", "work.qcow2"] {
+                        assert!(!row.root.join("slots/c04").join(name).exists(), "{name}");
+                    }
+                    if prefix == "12" {
+                        assert_eq!(
+                            fs::read(row.root.join("evidence/r0010/c04/PT-18-system.evtx")).unwrap(),
+                            export.read("PT-18-system.evtx")
+                        );
+                    }
+                } else {
+                    ops::round_close(&mut replay, &row.root, &mut journal).unwrap();
+                    for slot in ["c01", "c02", "c03", "c04"] {
+                        assert!(!row.root.join("slots").join(slot).join("disk.qcow2").exists());
+                    }
+                }
+                replay.replay.finish().unwrap();
+            }
+            row.check(0);
+        }
+    }
+
+    // Audit groups image queries differently from legacy. Consume one recorded
+    // reply per exact argv and check that all captured calls were used.
+    struct AuditReplay<'a> {
+        calls: Vec<Exchange>,
+        root: &'a Path,
+    }
+
+    impl Commands for AuditReplay<'_> {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let translated = argv
+                .iter()
+                .map(|arg| arg.replace(self.root.to_str().unwrap(), LEGACY))
+                .collect::<Vec<_>>();
+            let index = self
+                .calls
+                .iter()
+                .position(|call| call.argv == translated)
+                .unwrap_or_else(|| panic!("no recorded query: {translated:?}"));
+            let mut call = self.calls.remove(index);
+            if let Some(text) = &mut call.stdout {
+                *text = text.replace(LEGACY, self.root.to_str().unwrap());
+            }
+            if argv.starts_with(&["qemu-img", "create"]) && call.exit == Some(0) {
+                fs::write(argv.last().unwrap(), "new overlay")?;
+            }
+            Ok(call)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PT-18 R1 recordings"]
+    fn recorded_audit_and_failed_builder_gc() {
+        let export = Export::open();
+        for &name in ROWS
+            .iter()
+            .filter(|name| matches!(&name[..2], "02" | "21" | "22" | "23"))
+        {
+            let row = Row::new(&export, name);
+            let audit = matches!(&name[..2], "02" | "23");
+            let mut commands = AuditReplay {
+                root: &row.root,
+                calls: row.exchange_subset(|_| true),
+            };
+            if audit {
+                assert!(ops::audit(&row.root, &mut commands).unwrap().is_empty());
+                assert_eq!(row.read("stdout"), b"audit: clean\n");
+            } else {
+                let apply = name.starts_with("22");
+                let mut journal = ops::Journal::open(&row.root).unwrap();
+                let actions = ops::gc_builds(&mut commands, &row.root, &mut journal, apply).unwrap();
+                let findings = ops::audit(&row.root, &mut commands).unwrap();
+                if apply {
+                    assert!(findings.is_empty(), "{findings:?}");
+                } else {
+                    assert_eq!(findings.len(), 1, "{findings:?}");
+                }
+                let out = String::from_utf8(row.read("stdout")).unwrap();
+                assert_eq!(
+                    actions,
+                    [out.lines().next().unwrap().replace(LEGACY, row.root.to_str().unwrap())]
+                );
+                for path in [
+                    "disk.qcow2",
+                    "nvram.fd",
+                    "tpm-state",
+                    "work.qcow2",
+                    "domain.xml.tmp",
+                    "media",
+                ] {
+                    assert_eq!(row.root.join("slots/c00").join(path).exists(), !apply, "{path}");
+                }
+            }
+            assert!(
+                commands.calls.is_empty(),
+                "{}: {} leftover queries",
+                row.name,
+                commands.calls.len()
+            );
+            row.check(0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PT-18 R1 recordings"]
+    fn recorded_support_build_failure() {
+        let export = Export::open();
+        let row = Row::new(&export, "20-base-build");
+        let exchanges = row.exchange_subset(|_| true);
+        let boundary = exchanges
+            .iter()
+            .rposition(|exchange| exchange.argv.get(1).is_some_and(|arg| arg == "qemu-agent-command"))
+            .unwrap();
+        let launch = exchanges
+            .iter()
+            .position(|exchange| {
+                exchange.argv.get(1).is_some_and(|arg| arg == "qemu-agent-command")
+                    && exchange
+                        .argv
+                        .last()
+                        .is_some_and(|request| request.contains(r#""execute": "guest-exec""#))
+            })
+            .unwrap();
+        let launch_reply: Value = serde_json::from_str(exchanges[launch].stdout.as_ref().unwrap()).unwrap();
+        let exchange = &exchanges[boundary];
+        let request: Value = serde_json::from_str(exchange.argv.last().unwrap()).unwrap();
+        assert_eq!(request["execute"], "guest-exec-status");
+        let reply: Value = serde_json::from_str(exchange.stdout.as_ref().unwrap()).unwrap();
+        assert_eq!(reply["return"]["exited"], true);
+        assert_eq!(reply["return"]["exitcode"], 1);
+        let stderr = rounds_core::exchange::decode_qga_output(reply["return"]["err-data"].as_str().unwrap()).unwrap();
+        let stderr = String::from_utf8(stderr).unwrap();
+        // The legacy PowerShell wrapper returned 1 and reported the native pnputil
+        // status in CLIXML. DESIGN 16.1 invokes pnputil directly.
+        let exit = stderr
+            .split_once(">pnputil ")
+            .unwrap()
+            .1
+            .split('_')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        struct SupportReplay<'a> {
+            host: DiskReplay<'a>,
+            pid: Value,
+            exit: u32,
+            calls: u8,
+        }
+
+        impl Commands for SupportReplay<'_> {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                self.host.run(argv)
+            }
+            fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+                assert_eq!(
+                    argv[..5],
+                    ["virsh", "qemu-agent-command", "vgpu-round-c00", "--timeout", "30"]
+                );
+                assert_eq!(timeout, Duration::from_secs(60));
+                let request: Value = serde_json::from_str(argv[5]).unwrap();
+                self.calls += 1;
+                let reply = match self.calls {
+                    1 => {
+                        assert_eq!(
+                            request,
+                            json!({"execute":"guest-exec","arguments":{
+                                "path":r"C:\Windows\System32\pnputil.exe",
+                                "arg":["/add-driver", r"E:\Balloon\w11\amd64\balloon.inf", "/install"],
+                                "capture-output":true
+                            }})
+                        );
+                        json!({"return":{"pid":self.pid}})
+                    }
+                    2 => {
+                        assert_eq!(
+                            request,
+                            json!({"execute":"guest-exec-status","arguments":{"pid":self.pid}})
+                        );
+                        json!({"return":{"exited":true,"exitcode":self.exit}})
+                    }
+                    _ => panic!("unexpected balloon request"),
+                };
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some(reply.to_string()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        assert_eq!(launch_reply["return"]["pid"], request["arguments"]["pid"]);
+        let mut setup = row.replay_subset(&exchanges[..launch]);
+        let dir = row.root.join("slots/c00");
+        let mut journal = ops::Journal::open(&row.root).unwrap();
+        let xml = String::from_utf8(row.read("obs-after/vgpu-round-c00.inactive.xml"))
+            .unwrap()
+            .replace(LEGACY, row.root.to_str().unwrap());
+        let iso = row.root.join("support.iso");
+        fs::write(&iso, "simulated support media").unwrap();
+        fs::write(
+            row.root.join("config.json"),
+            r#"{"base_reserve_gib":0,"overlay_reserve_gib":0,"budget_gib":1}"#,
+        )
+        .unwrap();
+        let mdev = journal.state["slot/c01"]["mdev"].as_str().unwrap().to_owned();
+        let build = ops::prepare_support_build(
+            &mut setup,
+            &mut journal,
+            &ops::SupportBuild {
+                start: host::StartConfig {
+                    slot: "c00",
+                    root: &row.root,
+                    mdev: &mdev,
+                    swtpm_root: Path::new("/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime"),
+                    agent_timeout: Duration::from_secs(900),
+                },
+                iso: &iso,
+                domain_xml: &xml,
+            },
+            |socket| {
+                assert_eq!(socket, Path::new("/run/vgpu-round-c00-tpm/swtpm.sock"));
+                true
+            },
+            |_| {},
+        )
+        .unwrap();
+        setup.replay.finish().unwrap();
+        assert_eq!(build, "build/b0005");
+        assert_eq!(fs::read(dir.join("work.qcow2")).unwrap(), b"flat work disk");
+        assert_eq!(
+            fs::read(dir.join("media/support.iso")).unwrap(),
+            b"simulated support media"
+        );
+        let actual_xml = fs::read_to_string(dir.join("domain.xml.tmp")).unwrap();
+        assert_eq!(actual_xml, host::runner_domain_xml(&xml).unwrap());
+
+        let mut commands = SupportReplay {
+            host: row.replay_subset(&exchanges[boundary + 1..]),
+            pid: request["arguments"]["pid"].clone(),
+            exit,
+            calls: 0,
+        };
+        let error =
+            ops::install_balloon_driver(&mut commands, &mut journal, &build, r"E:\Balloon\w11\amd64").unwrap_err();
+        assert_eq!(error.to_string(), "vgpu-round-c00: pnputil exited 259");
+        assert_eq!(commands.calls, 2);
+        commands.host.replay.finish().unwrap();
+        for path in [
+            "disk.qcow2",
+            "nvram.fd",
+            "tpm-state",
+            "work.qcow2",
+            "domain.xml.tmp",
+            "media",
+        ] {
+            assert!(dir.join(path).exists(), "{path}");
+        }
+        row.check(1);
+    }
+
+    #[test]
+    fn cancelled_lock_wait_does_not_acquire_lock() {
+        let path = std::env::temp_dir().join(format!("pt18-cancel-lock-{}", std::process::id()));
+        fs::write(&path, "").unwrap();
+        let held = ops::lock(&path, Duration::ZERO, &|| false).unwrap();
+        let cancelled = ops::lock(&path, Duration::ZERO, &|| true).unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        drop(held);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn custody_uses_rounds_child_and_disables_legacy_round() {
+        let ledger = BTreeMap::from([
+            ("custody/rounds".to_owned(), json!({"op":"created"})),
+            ("child/rounds/c04".to_owned(), json!({"op":"created"})),
+        ]);
+        assert_eq!(ops::child_id(&ledger, "c04").unwrap(), "child/rounds/c04");
+        assert_eq!(
+            ops::replay_round(&ledger).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+}
+
+#[test]
+fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
+    struct FailedStart {
+        state_after_start: Option<&'static str>,
+        started: bool,
+        tpm_running: bool,
+        reads_after_start: usize,
+    }
+
+    impl host::Commands for FailedStart {
+        fn run(&mut self, argv: &[&str]) -> std::io::Result<Exchange> {
+            let (exit, stdout) = match argv {
+                ["virsh", "list", "--all", "--name"] => (0, "vgpu-round-c04"),
+                ["virsh", "domstate", "vgpu-round-c04"] if !self.started => (0, "shut off"),
+                ["virsh", "domstate", "vgpu-round-c04"] => {
+                    self.reads_after_start += 1;
+                    self.state_after_start.map_or((1, ""), |state| (0, state))
+                }
+                ["virsh", "domstate", "vgpu-round-c04", "--reason"] => (0, "shut off (failed)"),
+                ["systemctl", "is-active", "--quiet", _] => (3, ""),
+                ["systemctl", "reset-failed", _] => (0, ""),
+                ["systemd-run", ..] => {
+                    self.tpm_running = true;
+                    (0, "")
+                }
+                ["virsh", "start", "vgpu-round-c04"] => {
+                    assert!(self.tpm_running);
+                    self.started = true;
+                    (1, "")
+                }
+                ["systemctl", "stop", _] => {
+                    self.tpm_running = false;
+                    (0, "")
+                }
+                _ => panic!("unexpected argv {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(exit),
+                stdout: Some(stdout.into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    let config = host::StartConfig {
+        slot: "c04",
+        root: Path::new("/mnt/vgpu"),
+        mdev: "unused",
+        swtpm_root: Path::new("/fixture/swtpm"),
+        agent_timeout: Duration::from_secs(900),
+    };
+    for (state_after_start, expected) in [
+        (Some("shut off"), "tpm-stopped"),
+        (Some("running"), "kept-running"),
+        (Some("paused"), "left"),
+        (None, "left"),
+    ] {
+        let mut commands = FailedStart {
+            state_after_start,
+            started: false,
+            tpm_running: false,
+            reads_after_start: 0,
+        };
+        let error = host::start_child(&mut commands, &config, |_| true, |_| {}).unwrap_err();
+        let failure = error.get_ref().unwrap().downcast_ref::<host::StartFailure>().unwrap();
+        assert_eq!(failure.outcome.cleanup, expected);
+        assert_eq!(failure.outcome.settled_state.as_deref(), state_after_start);
+        assert_eq!(commands.reads_after_start, 1);
+        assert_eq!(commands.tpm_running, expected != "tpm-stopped");
+    }
+}

@@ -1,6 +1,6 @@
-use super::{Commands, SLOTS, output};
+use super::{Commands, SLOTS, checked_output, output};
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Stop a managed slot. The caller must hold custody and the slot lock.
 pub fn stop_child(
@@ -15,35 +15,22 @@ pub fn stop_child(
     }
     let domain = format!("vgpu-round-{slot}");
     let state = |commands: &mut _| output(commands, &["virsh", "domstate", &domain]).map(|text| text.trim().to_owned());
-    let initial = state(commands)?;
-    if require_clean && !matches!(initial.as_str(), "running" | "idle") {
-        return Err(io::Error::other(format!(
-            "{domain}: expected running domain, got {initial}"
-        )));
+    if require_clean {
+        let began = Instant::now();
+        let elapsed = || began.elapsed();
+        return clean_shutdown(commands, &domain, budget, wait, elapsed).map(Some);
     }
+    let initial = state(commands)?;
     let mut message = None;
     if initial != "shut off" {
         output(commands, &["virsh", "shutdown", &domain])?;
         let mut elapsed = Duration::ZERO;
-        let mut stopped = false;
-        while elapsed < budget {
-            if state(commands)? == "shut off" {
-                stopped = true;
-                break;
-            }
+        while elapsed < budget && state(commands)? != "shut off" {
             let delay = Duration::from_secs(5).min(budget - elapsed);
             wait(delay);
             elapsed += delay;
         }
-        if require_clean {
-            if !stopped {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{domain}: clean shutdown timed out"),
-                ));
-            }
-            message = Some(format!("{domain}: clean shutdown confirmed"));
-        } else if state(commands)? == "shut off" {
+        if state(commands)? == "shut off" {
             message = Some(format!("{domain}: clean shutdown in {}s", elapsed.as_secs()));
         } else {
             output(commands, &["virsh", "destroy", &domain])?;
@@ -57,12 +44,132 @@ pub fn stop_child(
     Ok(message)
 }
 
-pub(super) fn stop_tpm(commands: &mut impl Commands, domain: &str) -> io::Result<()> {
-    let tpm = format!("{domain}-tpm");
-    for action in ["stop", "reset-failed"] {
-        let argv = ["systemctl", action, &tpm];
-        // An absent or already inactive unit is normal on these paths.
-        super::command_exit(&commands.run(&argv)?, &argv)?;
+fn clean_shutdown(
+    commands: &mut impl Commands,
+    domain: &str,
+    budget: Duration,
+    mut wait: impl FnMut(Duration),
+    elapsed: impl Fn() -> Duration,
+) -> io::Result<String> {
+    let remaining = || {
+        budget
+            .checked_sub(elapsed())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("{domain}: clean shutdown timed out")))
+    };
+    let run = |commands: &mut _, argv: &[&str]| -> io::Result<String> {
+        let reply = Commands::run_with_timeout(commands, argv, remaining()?)?;
+        remaining()?;
+        checked_output(reply, argv)
+    };
+    let query = ["virsh", "domstate", domain];
+    let initial = run(commands, &query)?;
+    if !matches!(initial.trim(), "running" | "idle") {
+        return Err(io::Error::other(format!(
+            "{domain}: expected running domain, got {}",
+            initial.trim()
+        )));
     }
+    run(commands, &["virsh", "shutdown", domain])?;
+    while run(commands, &query)?.trim() != "shut off" {
+        wait(Duration::from_secs(5).min(remaining()?));
+    }
+    tpm_commands(domain, |argv| {
+        let reply = commands.run_with_timeout(argv, remaining()?)?;
+        remaining()?;
+        Ok(reply)
+    })?;
+    Ok(format!("{domain}: clean shutdown confirmed"))
+}
+
+pub(super) fn stop_tpm(commands: &mut impl Commands, domain: &str) -> io::Result<()> {
+    tpm_commands(domain, |argv| commands.run(argv))
+}
+
+pub(super) fn stop_tpm_after_failure(commands: &mut impl Commands, domain: &str) -> io::Result<()> {
+    tpm_commands(domain, |argv| commands.cleanup(argv, Duration::from_secs(10)))
+}
+
+fn tpm_commands(domain: &str, mut run: impl FnMut(&[&str]) -> io::Result<crate::exchange::Exchange>) -> io::Result<()> {
+    let unit = format!("{domain}-tpm");
+    let stop = ["systemctl", "stop", &unit];
+    let status = run(&stop)?;
+    // An unloaded unit is already stopped.
+    if !matches!(super::command_exit(&status, &stop)?, 0 | 5) {
+        checked_output(status, &stop)?;
+    }
+    let reset = ["systemctl", "reset-failed", &unit];
+    super::command_exit(&run(&reset)?, &reset)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchange::Exchange;
+    use std::cell::Cell;
+
+    struct StopCommands<'a> {
+        time: &'a Cell<Duration>,
+        slow: &'static str,
+        requested: bool,
+        polls: usize,
+    }
+
+    impl Commands for StopCommands<'_> {
+        fn run(&mut self, _: &[&str]) -> io::Result<Exchange> {
+            panic!("clean shutdown command must receive the remaining budget")
+        }
+
+        fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+            let budget = Duration::from_secs(20);
+            assert_eq!(timeout, budget - self.time.get(), "{argv:?}");
+            let (step, stdout) = match argv[1] {
+                "domstate" if self.requested => {
+                    self.polls += 1;
+                    ("poll", "shut off")
+                }
+                "domstate" => ("initial", "running"),
+                "shutdown" => {
+                    self.requested = true;
+                    ("shutdown", "")
+                }
+                other => panic!("unexpected command {other}"),
+            };
+            let elapsed = if step == self.slow {
+                budget
+            } else {
+                Duration::from_secs(1)
+            };
+            self.time.set(self.time.get() + elapsed);
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout.into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    #[test]
+    fn clean_stop_rejects_late_shutdown_and_late_shut_off_poll() {
+        for slow in ["shutdown", "poll"] {
+            let time = Cell::new(Duration::ZERO);
+            let mut commands = StopCommands {
+                time: &time,
+                slow,
+                requested: false,
+                polls: 0,
+            };
+            let error = clean_shutdown(
+                &mut commands,
+                "vgpu-round-c04",
+                Duration::from_secs(20),
+                |_| panic!("unexpected sleep"),
+                || time.get(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(commands.polls, usize::from(slow == "poll"));
+        }
+    }
 }

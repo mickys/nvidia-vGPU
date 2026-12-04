@@ -21,7 +21,7 @@ impl Payload {
     }
 }
 
-pub(crate) fn decode(text: &str) -> io::Result<Vec<u8>> {
+pub fn decode(text: &str) -> io::Result<Vec<u8>> {
     fn value(byte: u8) -> Option<u8> {
         Some(match byte {
             b'A'..=b'Z' => byte - b'A',

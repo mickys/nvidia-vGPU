@@ -1,4 +1,4 @@
-use super::{Commands, SLOTS, command_exit, output, stop::stop_tpm};
+use super::{Commands, SLOTS, checked_output, command_exit, output, stop::stop_tpm};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -7,6 +7,69 @@ use std::time::{Duration, Instant};
 pub enum StartOutcome {
     Ready,
     EndedBeforeAgent,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct StartCleanup {
+    pub settled_state: Option<String>,
+    pub reason: Option<String>,
+    pub cleanup: &'static str,
+    pub done: &'static str,
+    pub waited_s: u64,
+}
+
+#[derive(Debug)]
+pub struct StartFailure {
+    cause: io::Error,
+    pub outcome: StartCleanup,
+}
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}; {}", self.cause, self.outcome.done)
+    }
+}
+
+impl std::error::Error for StartFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error) -> io::Error {
+    let now = Instant::now();
+    let read = |commands: &mut _, argv: &[&str]| {
+        checked_output(Commands::cleanup(commands, argv, Duration::from_secs(10))?, argv)
+    };
+    let settled_state = read(commands, &["virsh", "domstate", domain])
+        .ok()
+        .map(|state| state.trim().to_owned())
+        .filter(|state| matches!(state.as_str(), "shut off" | "running" | "idle" | "paused"));
+    let reason = if settled_state.as_deref() == Some("shut off") {
+        read(commands, &["virsh", "domstate", domain, "--reason"])
+            .ok()
+            .map(|text| text.trim().to_owned())
+    } else {
+        None
+    };
+    let (cleanup, done) = match settled_state.as_deref() {
+        Some("shut off") => match super::stop::stop_tpm_after_failure(commands, domain) {
+            Ok(()) => ("tpm-stopped", "TPM unit stopped"),
+            Err(_) => ("failed", "could not stop TPM unit"),
+        },
+        Some("running" | "idle") => ("kept-running", "TPM unit kept for the running guest"),
+        _ => ("left", "TPM unit left in place because domain state is uncertain"),
+    };
+    io::Error::other(StartFailure {
+        cause,
+        outcome: StartCleanup {
+            settled_state,
+            reason,
+            cleanup,
+            done,
+            waited_s: now.elapsed().as_secs(),
+        },
+    })
 }
 
 /// Start parameters from the managed slot and host configuration.
@@ -22,8 +85,8 @@ pub struct StartConfig<'a> {
 pub fn start_child(
     commands: &mut impl Commands,
     config: &StartConfig<'_>,
-    mut socket_exists: impl FnMut(&Path) -> bool,
-    mut wait: impl FnMut(Duration),
+    socket_exists: impl FnMut(&Path) -> bool,
+    wait: impl FnMut(Duration),
 ) -> io::Result<StartOutcome> {
     if !SLOTS[1..].contains(&config.slot) {
         return Err(io::Error::other("unknown guest slot"));
@@ -50,6 +113,16 @@ pub fn start_child(
             ));
         }
     }
+    start_domain(commands, config, socket_exists, wait)
+}
+
+pub(super) fn start_domain(
+    commands: &mut impl Commands,
+    config: &StartConfig<'_>,
+    mut socket_exists: impl FnMut(&Path) -> bool,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<StartOutcome> {
+    let domain = format!("vgpu-round-{}", config.slot);
     let domstate = ["virsh", "domstate", &domain];
     if output(commands, &domstate)?.trim() != "shut off" {
         return Err(io::Error::new(
@@ -104,7 +177,9 @@ pub fn start_child(
         }
     }
 
-    output(commands, &["virsh", "start", &domain])?;
+    if let Err(cause) = output(commands, &["virsh", "start", &domain]) {
+        return Err(failed_start(commands, &domain, cause));
+    }
     let deadline = Instant::now() + config.agent_timeout;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         let seconds = remaining.as_secs().min(5);

@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod admission;
 pub mod guest;
+pub mod lifecycle;
 mod start;
-pub use start::{StartConfig, StartOutcome, start_child};
+pub use start::{StartCleanup, StartConfig, StartFailure, StartOutcome, start_child};
 mod stop;
 pub use stop::stop_child;
 
@@ -213,6 +215,11 @@ pub trait Commands {
     fn run_with_timeout(&mut self, argv: &[&str], _timeout: Duration) -> io::Result<Exchange> {
         self.run(argv)
     }
+
+    /// Reconcile host state after a failed or cancelled command.
+    fn cleanup(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+        self.run_with_timeout(argv, timeout)
+    }
 }
 
 impl Commands for Replay {
@@ -247,7 +254,10 @@ fn command_exit(result: &Exchange, argv: &[&str]) -> io::Result<i32> {
 }
 
 fn output(commands: &mut impl Commands, argv: &[&str]) -> io::Result<String> {
-    let result = commands.run(argv)?;
+    checked_output(commands.run(argv)?, argv)
+}
+
+fn checked_output(result: Exchange, argv: &[&str]) -> io::Result<String> {
     match command_exit(&result, argv)? {
         0 => Ok(result.stdout.unwrap_or_default()),
         exit => Err(io::Error::other(format!(
@@ -1370,21 +1380,26 @@ const WINDOWS_UPDATE_VALUES: [(&str, &str, u32); 6] = [
     (r"HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc", "Start", 4),
 ];
 
-fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, Value)> {
+fn builder_exec(
+    commands: &mut impl Commands,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<(i64, Value)> {
     let exec = builder_qga_call(
         commands,
         30,
         serde_json::json!({
             "execute": "guest-exec",
             "arguments": {
-                "path": r"C:\Windows\System32\reg.exe", "arg": args, "capture-output": true
+                "path": program, "arg": args, "capture-output": true
             }
         }),
     )?;
     let pid = exec
         .and_then(|reply| reply["pid"].as_u64())
-        .ok_or_else(|| io::Error::other("QGA reg.exe launch failed or returned no PID"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        .ok_or_else(|| io::Error::other(format!("QGA {program} launch failed or returned no PID")))?;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         let reply = builder_qga_call(
             commands,
@@ -1393,21 +1408,30 @@ fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, 
                 "execute": "guest-exec-status", "arguments": {"pid": pid}
             }),
         )?
-        .ok_or_else(|| io::Error::other("QGA reg.exe status failed"))?;
+        .ok_or_else(|| io::Error::other(format!("QGA {program} status failed")))?;
         match reply["exited"].as_bool() {
             Some(true) => {
                 let exit = reply["exitcode"]
                     .as_i64()
-                    .ok_or_else(|| io::Error::other("QGA reg.exe terminated without an exit code"))?;
+                    .ok_or_else(|| io::Error::other(format!("QGA {program} terminated without an exit code")))?;
                 return Ok((exit, reply));
             }
             Some(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_secs(1));
             }
-            Some(false) => return Err(io::Error::new(io::ErrorKind::TimedOut, "QGA reg.exe timed out")),
+            Some(false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("QGA {program} timed out"),
+                ));
+            }
             None => return Err(io::Error::other("QGA reg.exe status lacks exited")),
         }
     }
+}
+
+fn builder_reg(commands: &mut impl Commands, args: &[&str]) -> io::Result<(i64, Value)> {
+    builder_exec(commands, r"C:\Windows\System32\reg.exe", args, Duration::from_secs(60))
 }
 
 /// Apply the mandatory base policy, run the builder's cold restart, then verify the policy.
