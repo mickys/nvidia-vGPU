@@ -2230,12 +2230,12 @@ mod pt22 {
             ("priority", "atomic-after-rename", Some(9), false),
             ("cancel", "queue-cancel-audited", None, false),
             ("lease", "intent", Some(5), false),
-            ("lease", "mkdir", None, false),
-            ("lease", "locked", None, false),
-            ("lease", "admitted", None, false),
-            ("lease", "created", None, false),
-            ("lease", "queue-resource-recorded", None, false),
-            ("lease", "queue-leased", None, false),
+            ("lease", "mkdir", None, true),
+            ("lease", "locked", None, true),
+            ("lease", "admitted", None, true),
+            ("lease", "created", None, true),
+            ("lease", "queue-resource-recorded", None, true),
+            ("lease", "queue-leased", None, true),
             ("lease", "queue-before-slot-release", None, true),
             ("lease", "end-5-locked", None, true),
             ("start-local", "mkdir", None, true),
@@ -2287,22 +2287,22 @@ mod pt22 {
             assert!(!release_unlocked, "slot release must hold scheduler");
             for _ in 0..2 {
                 let scheduler = state.scheduler().unwrap();
-                let unbound = operation == "lease" && checkpoint != "intent" && !finished;
-                if unbound {
-                    let id = queued(0).job_id;
-                    assert!(scheduler.recovery_errors.contains_key(&id), "{checkpoint}");
-                    assert!(state.path(format!("jobs/{id}")).unwrap().is_dir());
-                    let attention = super::super::status(&state).unwrap().attention;
-                    assert!(
-                        attention
-                            .iter()
-                            .any(|entry| entry.id == id && entry.reason == "internal")
-                    );
+                assert!(
+                    scheduler.recovery_errors.is_empty(),
+                    "{checkpoint}: {:?}",
+                    scheduler.recovery_errors
+                );
+                if operation == "lease"
+                    && finished
+                    && !matches!(checkpoint, "queue-before-slot-release" | "end-5-locked")
+                {
+                    let result = verified_run(&state, &queued(0).job_id);
+                    assert_unbound_run(&result);
+                    assert!(result.infra_events.iter().any(|event| event.kind == "tool-recovered"));
+                    assert!(!state.path(format!("jobs/{}", result.job_id)).unwrap().exists());
                     if checkpoint == "queue-resource-recorded" || checkpoint == "queue-leased" {
-                        assert_eq!(slot_state(&state, "c01")["state"], "needs-reset");
+                        assert!(slot_state(&state, "c01")["lease_job"].is_null());
                     }
-                } else {
-                    assert!(scheduler.recovery_errors.is_empty(), "{:?}", scheduler.recovery_errors);
                 }
                 let listing = serde_json::to_value(scheduler.listing(true).unwrap()).unwrap();
                 assert_eq!(
@@ -2324,7 +2324,7 @@ mod pt22 {
                             .collect();
                         assert_eq!(waits.len(), 1, "{checkpoint}");
                         assert_eq!(waits[0]["detail"]["count"], 1);
-                    } else if !unbound {
+                    } else if priority.is_some() {
                         assert_eq!(listing["waiting"][0]["wait"]["count"], 1, "{checkpoint}");
                     }
                 }
@@ -2706,6 +2706,81 @@ mod pt22 {
         let document = Document::decode(&fs::read(&path).unwrap()).unwrap();
         assert!(document.verify_evidence(path.parent().unwrap()).is_empty());
         document
+    }
+
+    fn assert_unbound_run(result: &Document) {
+        assert_eq!(result.status, Status::Infra);
+        assert_eq!(result.exit_code, 4);
+        assert!(result.binding.is_none());
+        let run = &result.block["run"];
+        assert_eq!(run["slot"], "c01");
+        assert_eq!(run["base_id"], "");
+        assert_eq!(run["cold"], false);
+        assert_eq!(run["tests"], json!([]));
+        assert_eq!(run["collectors"], json!([]));
+        for key in ["snapshot", "ring_log", "batch", "quarantine"] {
+            assert_eq!(run.get(key), Some(&Value::Null), "{key}");
+        }
+    }
+
+    #[test]
+    fn backend_error_before_binding_publishes_and_releases_slot() {
+        struct InstallError;
+        impl SlotBackend for InstallError {
+            fn slots(&self) -> &[&str] {
+                &["c01"]
+            }
+
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                Err(io::Error::other("install failed"))
+            }
+        }
+
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let id = queued(0).job_id;
+        state.scheduler().unwrap().submit(queued(0), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        schedule_with(&state, &InstallError, &Edi, || Ok(measurement(110)), &mut || {
+            assert!(Instant::now() < deadline);
+            Ok(slot_state(&state, "c01")["state"] != "needs-reset")
+        })
+        .unwrap();
+        let result = verified_run(&state, &id);
+        assert_unbound_run(&result);
+        assert_eq!(result.summary, "install failed");
+        assert!(slot_state(&state, "c01")["lease_job"].is_null());
+        let scheduler = state.scheduler().unwrap();
+        assert!(scheduler.recovery_errors.is_empty());
+        let listing = serde_json::to_value(scheduler.listing(true).unwrap()).unwrap();
+        assert_eq!(listing["running"], json!([]));
+        assert_eq!(listing["finished"][0]["job_id"], id);
+    }
+
+    #[test]
+    fn completion_status_checks_unbound_run_verdicts() {
+        let mut result: Document =
+            Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+        result.binding = None;
+        let test = &mut result.block.get_mut("run").unwrap()["tests"][0];
+        test["status"] = json!("not-run");
+        test["exit_code"] = Value::Null;
+        for status in [Status::Infra, Status::Quarantined] {
+            assert_eq!(result.completion_status(status, "early stop").unwrap().0, status);
+        }
+        for status in [Status::Pass, Status::Fail, Status::Invalid] {
+            assert!(
+                result.completion_status(status, "missing binding").is_err(),
+                "{status:?}"
+            );
+        }
+        result.block.get_mut("run").unwrap()["tests"][0]["status"] = json!("pass");
+        for status in [Status::Infra, Status::Quarantined] {
+            assert!(
+                result.completion_status(status, "missing binding").is_err(),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

@@ -161,8 +161,46 @@ fn is_result_kind(kind: &str) -> bool {
 
 impl Document {
     #[cfg(unix)]
+    pub(crate) fn initialize_unbound_run(&mut self) -> std::io::Result<()> {
+        if self.kind != "run"
+            || self.binding.is_some()
+            || self
+                .block
+                .get("run")
+                .is_some_and(|block| block.as_object().is_none_or(|fields| !fields.is_empty()))
+        {
+            return Ok(());
+        }
+        let slot = self
+            .admission
+            .edi
+            .as_ref()
+            .and_then(|edi| edi["slot"].as_str())
+            .or_else(|| self.request["slot"].as_str())
+            .unwrap_or_default();
+        let run = RunBlock {
+            slot: slot.into(),
+            // The schema requires a string, but no base has been observed yet.
+            base_id: String::new(),
+            snapshot: None,
+            cold: self.request["cold"].as_bool().unwrap_or_default(),
+            // The slot queue does not yet persist resolved test manifests.
+            tests: Vec::new(),
+            collectors: Vec::new(),
+            ring_log: None,
+            batch: None,
+            quarantine: None,
+        };
+        self.block.insert("run".into(), serde_json::to_value(run)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     pub(crate) fn completion_status<'a>(&self, status: Status, summary: &'a str) -> std::io::Result<(Status, &'a str)> {
         if self.kind != "run" {
+            return Ok((status, summary));
+        }
+        if self.binding.is_none() && self.run_block()?.allows_null_binding(status) {
             return Ok((status, summary));
         }
         let recorded = self

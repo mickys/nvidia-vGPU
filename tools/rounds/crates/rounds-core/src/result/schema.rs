@@ -340,6 +340,13 @@ object!(RunBlock {
     #[serde(deserialize_with = "nullable")]
     quarantine: Option<Quarantine>,
 });
+impl RunBlock {
+    pub(super) fn allows_null_binding(&self, status: Status) -> bool {
+        matches!(status, Status::Infra | Status::Quarantined)
+            && self.tests.iter().all(|test| test.status == TestStatus::NotRun)
+    }
+}
+
 object!(Snapshot {
     key: String,
     used: bool
@@ -622,7 +629,6 @@ impl Document {
 
     fn validate_run(&self) -> io::Result<()> {
         let run = self.run_block()?;
-        let external_status = matches!(self.status, Status::Infra | Status::Quarantined);
         let invalid_binding = if self.binding.is_some() {
             let binding = self.binding_block()?;
             !binding.base_recorded
@@ -631,7 +637,7 @@ impl Document {
                     .binaries
                     .iter()
                     .any(|binary| !binary.r#match || binary.guest_path.is_none() || binary.sha256.is_none())
-        } else if external_status && run.tests.iter().all(|test| test.status == TestStatus::NotRun) {
+        } else if run.allows_null_binding(self.status) {
             false
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, MissingRunBinding));

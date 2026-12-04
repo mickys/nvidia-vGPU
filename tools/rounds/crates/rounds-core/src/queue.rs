@@ -756,7 +756,7 @@ fn run_slot(
             kind: "cancelled".into(),
             at_utc: utc_now(),
             step: "slot-lease".into(),
-            detail: Value::Null,
+            detail: "cancelled".into(),
             evidence: None,
         });
     }
@@ -787,4 +787,79 @@ fn run_slot(
         }
         saved
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn cancel_before_backend_starts_publishes_and_releases_slot() {
+        struct NeverRun;
+        impl SlotBackend for NeverRun {
+            fn slots(&self) -> &[&str] {
+                &["c01"]
+            }
+
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                panic!("cancelled job reached the backend");
+            }
+        }
+
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "rounds-pre-run-cancel-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let mut draft = Document::decode(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+        draft.binding = None;
+        draft.admission.edi.as_mut().unwrap()["slot"] = json!("c01");
+        draft.block.insert("run".into(), json!({}));
+        draft.evidence.clear();
+        draft.infra_events.clear();
+        let id = draft.job_id.clone();
+        let mut caller = draft.caller.clone();
+        caller.role = Role::Coordinator;
+        let scheduler = state.scheduler().unwrap();
+        let mut lease = Lease::try_take(&state, "c01").unwrap().unwrap();
+        let mut job = scheduler.create_admitted(draft).unwrap();
+        job.record_resource(Resource {
+            kind: SLOT_LEASE.into(),
+            slot: "c01".into(),
+            since_utc: utc_now(),
+        })
+        .unwrap();
+        lease.record.set(SlotState::Leased, Some(&id));
+        lease.record.save(&state).unwrap();
+        scheduler.cancel(&caller, &id).unwrap();
+        drop(scheduler);
+
+        run_slot(&state, &NeverRun, "c01", job, lease).unwrap();
+        let path = state.path(format!("runs/{id}/result.json")).unwrap();
+        let result = Document::decode(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result.status, Status::Infra);
+        assert_eq!(result.exit_code, 4);
+        assert!(result.binding.is_none());
+        let run = result.run_block().unwrap();
+        assert_eq!(run.slot, "c01");
+        assert!(run.tests.is_empty());
+        assert!(result.infra_events.iter().any(|event| event.kind == "cancelled"));
+        assert!(result.verify_evidence(path.parent().unwrap()).is_empty());
+        let slot = SlotRecord::read(&state, "c01").unwrap();
+        assert!(slot.state == SlotState::NeedsReset);
+        assert!(slot.lease_job.is_none());
+    }
 }

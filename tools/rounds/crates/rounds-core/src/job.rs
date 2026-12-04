@@ -346,6 +346,7 @@ impl<'a> Scheduler<'a> {
     }
 
     fn create_admitted_inner(&self, mut spec: Document, artifact_keys: Option<Vec<String>>) -> io::Result<Job<'a>> {
+        spec.initialize_unbound_run()?;
         let id = &spec.job_id;
         let paths = JobPaths::new(self.state, id)?;
         if job_id_kind(id) != Some(spec.kind.as_str()) {
@@ -1978,7 +1979,9 @@ fn result_from_pending(spec: Pending) -> io::Result<Document> {
         .admission
         .clone()
         .ok_or_else(|| invalid("admitted job has no admission block"))?;
-    Ok(spec.result(admission))
+    let mut result = spec.result(admission);
+    result.initialize_unbound_run()?;
+    Ok(result)
 }
 
 pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
