@@ -827,6 +827,49 @@ mod requirements {
     }
 
     #[test]
+    fn verify_refusal_names_missing_bin_link() {
+        let temp = super::super::tests::Temporary::new();
+        let root = temp.0.join("toolchain");
+        for directory in inputs::DIRECTORIES {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let mut entries = Entries::new();
+        for path in required_staging_files().chain(["SYSTEM-VERSIONS", "wine-base/system.reg"].map(PathBuf::from)) {
+            let file = root.join(&path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            write_read_only(&file, b"fixture").unwrap();
+            entries.insert(("file", path), hash_mode(&file).unwrap());
+        }
+        let manifest = manifest_text(&entries).unwrap();
+        let digest = sha256(manifest.as_bytes()).unwrap();
+        write_read_only(&root.join(MANIFEST), manifest.as_bytes()).unwrap();
+        write_read_only(&root.join(DIGEST), digest.as_bytes()).unwrap();
+        seal(&root, true).unwrap();
+        let published = temp.0.join(&digest);
+        fs::rename(root, &published).unwrap();
+
+        // The inventory is valid; the refusal must come from the program check.
+        let inventory = Verified::open_inventory(&temp.0, &digest);
+        let verified = Verified::open(&temp.0, &digest);
+        walk(&published, &mut |path, metadata| {
+            if metadata.is_dir() {
+                set_mode(path, 0o700)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(inventory.is_ok());
+        let error = verified.map(|_| ()).expect_err("missing bin link must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let program = inputs::PROGRAMS.split_whitespace().next().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("refused: toolchain {digest} modified: bin/{program}")
+        );
+    }
+
+    #[test]
     fn import_requirements_refuse_a_recorded_program_chain_that_escapes() {
         use crate::toolchain::tests::Temporary;
         let temp = Temporary::new();

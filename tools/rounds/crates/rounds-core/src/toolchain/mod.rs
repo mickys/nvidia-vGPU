@@ -776,7 +776,7 @@ fn wait_step(
             };
         }
         if start.elapsed() >= timeout {
-            // Keep the child registered on failure so the EOF monitor can retry.
+            // Keep the child registered on failure so the EOF monitor can make its one stop attempt.
             terminate(child)?;
             *step = None;
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{command:?}")));
