@@ -14,7 +14,7 @@ use std::process::Command;
 pub(super) struct Declaration {
     schema: u32,
     card: u32,
-    gated: bool,
+    pub(super) gated: bool,
     new_tests: Vec<String>,
     test_paths: Vec<String>,
     #[serde(default, rename = "mutant")]

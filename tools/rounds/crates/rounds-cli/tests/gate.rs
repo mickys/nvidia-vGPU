@@ -408,6 +408,38 @@ fn invalid_declared_case_fails_the_suite_without_starting_a_trial() {
 }
 
 #[test]
+fn default_compare_rejects_invalid_change_declaration() {
+    let fixture = Fixture::new("compare-invalid-change", MANIFESTS);
+    let source = fixture.root.join("src");
+    fs::write(source.join("windrivers2/driver.c"), "int driver_version = 2;\n").unwrap();
+    git(&source, &["add", "windrivers2/driver.c"]);
+    fixture.declare_change("schema = 2\ncard = 454\ngated = false\nnew_tests = []\ntest_paths = []\n");
+    let result = fixture.result(
+        &[
+            "--suite",
+            "default-unchanged",
+            "--base",
+            "main~1",
+            "--card",
+            "454",
+            "--no-cache",
+        ],
+        1,
+    );
+    let suites = result["gate"]["suites"].as_array().unwrap();
+    assert_eq!(suites.len(), 1);
+    let suite = &suites[0];
+    assert_eq!(suite["name"], "default-unchanged");
+    assert_eq!(suite["status"], "fail");
+    assert_eq!(result["gate"]["default_unchanged"], Value::Null);
+    assert_eq!(timed_steps(&result), ["tree-check", "toolchain-verify"]);
+    let path = suite["log"]["path"].as_str().unwrap();
+    let job = result["job_id"].as_str().unwrap();
+    let log = fs::read_to_string(fixture.root.join("tmp/runs").join(job).join(path)).unwrap();
+    assert!(log.contains("invalid declaration schema or card"), "{log}");
+}
+
+#[test]
 fn default_compare_without_driver_toolchain_is_a_failed_gate_with_a_skip_reason() {
     let fixture = Fixture::new("compare", MANIFESTS);
     fixture.declare_change(EMPTY_CHANGE);

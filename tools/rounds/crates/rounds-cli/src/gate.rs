@@ -9,7 +9,7 @@ use rounds_core::job::{Job, LocalStep, Measurement, StepOutcome};
 use rounds_core::result::{Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Role, Status, Tool};
 use rounds_core::state::{State, utc_now};
 use rounds_core::toolchain::Verified;
-use rounds_core::work::{Error, git, parse_card};
+use rounds_core::work::{Error, parse_card};
 use rounds_core::{sha256, sha256_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -313,10 +313,6 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
     } else {
         suites.retain(|suite| !CHANGE_CHECKS.contains(&suite.name.as_str()));
     }
-    // PT-10's default-unchanged hook reads `gated` from the declaration blob itself.
-    let declaration_path = declaration
-        .is_some()
-        .then(|| format!("{tree}:changes/{}/change.toml", request.card.unwrap()));
     let change_needs_driver = |name: &str| {
         declaration
             .as_ref()
@@ -539,44 +535,40 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                 jobs,
                 tool: job.result_mut().tool.clone(),
             };
-            let inputs = base.as_deref().zip(declaration_path.as_deref());
-            let (status, skip, log_path, message) = if driver.is_none() {
-                let reason = "no-driver-toolchain";
-                ("skipped-missing", Some(reason), None, Some(reason.to_owned()))
-            } else if let Some((base, declaration)) = inputs {
-                match read_gated(&mirror, declaration) {
-                    Ok(Ok(gated)) => match default_unchanged(&mut job, &config, base, &tree, gated) {
-                        Ok(DefaultUnchangedOutcome::Compared(report)) => {
-                            let status = if report.accepted { "pass" } else { "fail" };
-                            block["default_unchanged"] = serde_json::to_value(report).map_err(infra)?;
-                            (status, None, None, None)
-                        }
-                        Ok(DefaultUnchangedOutcome::BuildFailed { log, .. }) => ("fail", None, Some(log), None),
-                        Ok(DefaultUnchangedOutcome::MissingDefault { .. }) => ("fail", None, None, None),
-                        Err(HookError::Unavailable) => (
-                            "skipped-missing",
-                            Some("compare-unavailable"),
-                            None,
-                            Some("compare-unavailable".into()),
-                        ),
-                        Err(HookError::WineStop(report)) => (
-                            "infra",
-                            None,
-                            None,
-                            Some(format!("Wine stop failed: {}", report.cause.unwrap_or("unknown"))),
-                        ),
-                        Err(HookError::Io(error)) => ("infra", None, None, Some(error.to_string())),
-                    },
-                    Ok(Err(reason)) => ("fail", None, None, Some(reason)),
-                    Err(error) => ("infra", None, None, Some(error.reason)),
+            let (status, skip, log_path, message) = match (base.as_deref(), declaration.as_ref()) {
+                (_, Some(Err(reason))) => ("fail", None, None, Some(reason.clone())),
+                (Some(_), Some(Ok(_))) if driver.is_none() => {
+                    let reason = "no-driver-toolchain";
+                    ("skipped-missing", Some(reason), None, Some(reason.to_owned()))
                 }
-            } else {
-                (
+                (Some(base), Some(Ok(decl))) => match default_unchanged(&mut job, &config, base, &tree, decl.gated) {
+                    Ok(DefaultUnchangedOutcome::Compared(report)) => {
+                        let status = if report.accepted { "pass" } else { "fail" };
+                        block["default_unchanged"] = serde_json::to_value(report).map_err(infra)?;
+                        (status, None, None, None)
+                    }
+                    Ok(DefaultUnchangedOutcome::BuildFailed { log, .. }) => ("fail", None, Some(log), None),
+                    Ok(DefaultUnchangedOutcome::MissingDefault { .. }) => ("fail", None, None, None),
+                    Err(HookError::Unavailable) => (
+                        "skipped-missing",
+                        Some("compare-unavailable"),
+                        None,
+                        Some("compare-unavailable".into()),
+                    ),
+                    Err(HookError::WineStop(report)) => (
+                        "infra",
+                        None,
+                        None,
+                        Some(format!("Wine stop failed: {}", report.cause.unwrap_or("unknown"))),
+                    ),
+                    Err(HookError::Io(error)) => ("infra", None, None, Some(error.to_string())),
+                },
+                _ => (
                     "fail",
                     None,
                     None,
                     Some("default-unchanged requires a base and change declaration".into()),
-                )
+                ),
             };
             let evidence = default_suite_log(state, &mut job, &run, log_path.as_deref(), message)?;
             let row = json!({
@@ -803,20 +795,6 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
     )
     .map_err(infra)?;
     Ok(doc)
-}
-
-fn read_gated(mirror: &Path, declaration: &str) -> Result<Result<bool, String>, Error> {
-    #[derive(Deserialize)]
-    struct Change {
-        gated: bool,
-    }
-
-    let bytes = git(mirror, ["show", declaration])?;
-    Ok(String::from_utf8(bytes)
-        .map_err(|error| error.to_string())
-        .and_then(|text| toml::from_str::<Change>(&text).map_err(|error| error.to_string()))
-        .map(|change| change.gated)
-        .map_err(|error| format!("change.toml: {error}")))
 }
 
 fn default_suite_log(
