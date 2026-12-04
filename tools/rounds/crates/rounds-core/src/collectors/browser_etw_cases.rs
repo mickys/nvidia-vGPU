@@ -15,8 +15,7 @@ struct CliResult {
     rc: u8,
     stdout: String,
     stderr: String,
-    #[serde(default)]
-    status_only: bool,
+    stderr_prefix: Option<String>,
 }
 
 impl CliResult {
@@ -28,10 +27,14 @@ impl CliResult {
             }
             Err(error) => {
                 assert_eq!(self.rc, 2, "{error:?}");
-                // Invalid JSON diagnostics come from different parser libraries.
                 assert!(self.stdout.is_empty());
-                if !self.status_only {
-                    assert_eq!(error.legacy_stderr(), self.stderr.into_bytes());
+                let stderr = error.legacy_stderr();
+                if let Some(prefix) = self.stderr_prefix {
+                    // JSON parser diagnostics differ after the CLI's common error prefix.
+                    assert!(!prefix.is_empty() && self.stderr.starts_with(&prefix));
+                    assert!(stderr.starts_with(prefix.as_bytes()), "{error:?}");
+                } else {
+                    assert_eq!(stderr, self.stderr.into_bytes());
                 }
             }
         }
