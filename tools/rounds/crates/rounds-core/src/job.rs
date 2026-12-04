@@ -273,6 +273,8 @@ pub struct JobRecord {
     )]
     pub admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    xid: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recovery_events: Vec<InfraEvent>,
     #[serde(
@@ -391,6 +393,8 @@ pub struct Job<'a> {
     tree_checked: bool,
     reset_slots: std::collections::BTreeSet<String>,
     base_host_refused: bool,
+    final_guest_stopped: bool,
+    pub(crate) journal_requests: Option<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
     _lock: crate::state::StateLock,
 }
 
@@ -500,6 +504,7 @@ impl<'a> Scheduler<'a> {
             resources: Vec::new(),
             artifact_keys,
             admitted_slot_states,
+            xid: None,
             recovery_events: std::mem::take(&mut spec.infra_events),
             completed: None,
         };
@@ -520,6 +525,8 @@ impl<'a> Scheduler<'a> {
             tree_checked: false,
             reset_slots: Default::default(),
             base_host_refused: false,
+            final_guest_stopped: false,
+            journal_requests: None,
             _lock: lock,
         })
     }
@@ -868,6 +875,23 @@ impl<'a> Scheduler<'a> {
                     state: self.state,
                     quarantine: None,
                 };
+                let completed_quarantine = result.status == Status::Quarantined && record.completed.is_some();
+                if let Some(incident) = crate::host::xid::incident(self.state, &record.spec.job_id)? {
+                    if incident.reason != "host-instability" {
+                        ctx.quarantine = Some(incident.reason.clone());
+                    }
+                    if record.completed.is_none() {
+                        crate::host::xid::apply(&mut result, incident);
+                    }
+                }
+                if completed_quarantine && ctx.quarantine.is_none() {
+                    let reason = result
+                        .block
+                        .get("run")
+                        .and_then(|run| run["quarantine"]["reason"].as_str())
+                        .unwrap_or(result.summary.as_str());
+                    ctx.quarantine = Some(reason.to_owned());
+                }
                 for (resource, hook) in hooks {
                     let outcome = hook.recover(&record, resource, &mut ctx)?;
                     result.infra_events.extend(outcome.infra_events);
@@ -882,7 +906,9 @@ impl<'a> Scheduler<'a> {
                     Status::Infra
                 };
                 let state = record.state.clone();
-                set_completion(&mut record, &mut result, status, "Recovered interrupted job");
+                if !completed_quarantine {
+                    set_completion(&mut record, &mut result, status, "Recovered interrupted job");
+                }
                 if let Err(error) = result.encode() {
                     record.state = state;
                     // Hooks already released the resources. Preserve the job
@@ -1249,6 +1275,25 @@ impl<'a> Job<'a> {
 
     pub(crate) fn base_host_refused(&self) -> bool {
         self.base_host_refused
+    }
+
+    pub(crate) fn record_final_guest_stop(&mut self) {
+        self.final_guest_stopped = true;
+    }
+
+    /// Sample the host journal tail and wait for the lease watcher to process it.
+    pub fn catch_up_host_journal(&self) -> io::Result<()> {
+        if let Some(requests) = &self.journal_requests {
+            let (reply, caught_up) = std::sync::mpsc::sync_channel(1);
+            let watcher_failed = || io::Error::other("journal watcher failed during catch-up");
+            requests.send(reply).map_err(|_| watcher_failed())?;
+            caught_up.recv().map_err(|_| watcher_failed())?;
+        }
+        Ok(())
+    }
+
+    pub fn host_interruption_requested(&self) -> io::Result<bool> {
+        Ok(crate::host::xid::incident(self.state, &self.record.spec.job_id)?.is_some())
     }
 
     pub fn cancellation_requested(&self) -> io::Result<bool> {
@@ -1777,6 +1822,11 @@ impl<'a> Job<'a> {
                     scheduler = Some(end_scheduler(self.state, || Ok(()))?);
                 }
                 if let Err(slot_error) = release(None) {
+                    let status = if self.result.status == Status::Quarantined {
+                        self.result.status
+                    } else {
+                        status
+                    };
                     self.preserve_quarantine_for_recovery(status)?;
                     return Err(slot_error);
                 }
@@ -1801,6 +1851,11 @@ impl<'a> Job<'a> {
             && let Some(run) = result.block.get_mut("run")
         {
             run["quarantine"] = quarantine.clone();
+            if let Some(path) = quarantine["journal"].as_str() {
+                result
+                    .evidence
+                    .extend(self.result.evidence.iter().filter(|row| row.path == path).cloned());
+            }
         }
         set_completion(
             &mut self.record,
@@ -1844,6 +1899,41 @@ impl<'a> Job<'a> {
                 },
             )
         })?);
+        let incident = crate::host::xid::incident(self.state, &self.record.spec.job_id)?;
+        let (status, summary) = match &incident {
+            Some(incident) => {
+                // Consume only under scheduler, alongside the terminal job record.
+                let host_status = crate::host::xid::apply(&mut self.result, incident.clone());
+                if host_status == Status::Quarantined {
+                    if self.final_guest_stopped {
+                        crate::host::xid::note(
+                            &mut self.result,
+                            "runner-lost",
+                            "Xid detected after final guest stop boundary; host evidence only for this incident",
+                            Some(incident.journal.path.clone()),
+                        );
+                    }
+                    self.record.xid = Some(serde_json::json!({
+                        "xid": incident.xid, "pid": incident.pid, "mdev": incident.mdev,
+                        "journal": incident.journal.path,
+                    }));
+                }
+                if status == Status::Quarantined && host_status != Status::Quarantined {
+                    (status, summary)
+                } else {
+                    (host_status, incident.reason.as_str())
+                }
+            }
+            None => (status, summary),
+        };
+        if self.state.path(self.paths.job.join("xid-known"))?.try_exists()? {
+            crate::host::xid::note(
+                &mut self.result,
+                "xid-known",
+                "guest VGX version is already initialized",
+                None,
+            );
+        }
         let cancelled = self.check_cancel("end-1")?;
         checkpoint("end-1-checked");
         let verdict = if self.result.kind == "run" {

@@ -2940,6 +2940,26 @@ mod pt22 {
                 let id = std::env::var("PT22_TEST_JOB_ID").unwrap();
                 state.scheduler().unwrap().create_admitted(spec(&id)).unwrap();
             }
+            "xid-lease" => {
+                struct Interrupted<'a>(&'a State);
+                impl SlotBackend for Interrupted<'_> {
+                    fn slots(&self) -> &[&str] {
+                        &["c01"]
+                    }
+                    fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                        bind_fixture(job, slot)?;
+                        crate::host::xid::preserve(
+                            self.0,
+                            &job.result_mut().job_id,
+                            "xid-unattributed",
+                            None,
+                            "test journal",
+                        )?;
+                        Ok((Status::Infra, "interrupted".into()))
+                    }
+                }
+                schedule_with(&state, &Interrupted(&state), || Ok(measurement(110)), &mut || Ok(true)).unwrap();
+            }
             "lease" => schedule_with(
                 &state,
                 &Fake {
@@ -2953,6 +2973,49 @@ mod pt22 {
             _ => panic!("unknown queue operation"),
         }
         panic!("checkpoint was not reached");
+    }
+
+    #[test]
+    fn recovers_completed_quarantine_after_end_one() {
+        for retained_resource in [false, true] {
+            let fixture = Fixture::new();
+            let state = state(&fixture);
+            let id = queued(0).job_id;
+            state.scheduler().unwrap().submit(queued(0), None).unwrap();
+            let paths = JobPaths::new(&state, &id).unwrap();
+            let marker = fixture.0.join("checkpoint");
+            let mut child = ChildCleanup(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "job::tests::pt22::queue_crash_child"])
+                    .env("PT22_TEST_ROOT", &fixture.0)
+                    .env("PT22_TEST_OPERATION", "xid-lease")
+                    .env("ROUNDS_TEST_CHECKPOINT", "end-1-written")
+                    .env("ROUNDS_TEST_MARKER", &marker)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            wait_marker(&mut child, &marker, "end-1-written");
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            assert!(!paths.run.join("result.json").exists());
+            let record_path = paths.job.join("job.json");
+            let mut record: JobRecord = read_json(&record_path).unwrap().unwrap();
+            assert_eq!(record.state, "done:quarantined");
+            if retained_resource {
+                record.resources.push(Resource {
+                    kind: "slot-lease".into(),
+                    slot: "c01".into(),
+                    since_utc: utc_now(),
+                });
+                state.json(&record_path, &record).unwrap();
+            }
+            let scheduler = state.scheduler().unwrap();
+            assert!(scheduler.recovery_errors.is_empty(), "{:?}", scheduler.recovery_errors);
+            let result = verified_run(&state, &id);
+            assert_eq!(result.status, Status::Quarantined);
+            assert_eq!(slot_state(&state, "c01")["state"], "quarantined");
+        }
     }
 
     #[test]

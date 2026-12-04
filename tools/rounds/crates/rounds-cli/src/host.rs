@@ -34,6 +34,23 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
             }
         };
     }
+    if let [command, follow, since, cursor] = args
+        && command == "journal"
+        && follow == "follow"
+        && since == "--since"
+    {
+        return match cursor
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid cursor"))
+            .and_then(|cursor| journal_follow(root, cursor))
+        {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("journal follow: {error}");
+                1
+            }
+        };
+    }
     let mut input = io::stdin().lock();
     let result = operands(args, &mut input).and_then(|operands| {
         let args: Vec<_> = operands.iter().map(String::as_str).collect();
@@ -58,7 +75,23 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
             });
         }
         let cancelled = || cancelled.load(Ordering::Acquire);
-        dispatch(root, &args, &mut Live, &cancelled)
+        let (exit, mut value) = dispatch(root, &args, &mut Live, &cancelled)?;
+        if exit == 0 && args == ["status"] {
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+            let active = Live.run_with_timeout(
+                &[
+                    "systemctl",
+                    "show",
+                    "nvidia-vgpu-mgr.service",
+                    "--property=ActiveState",
+                    "--value",
+                ],
+                Duration::from_secs(10),
+            )?;
+            value["boot"] = json!(boot.trim());
+            value["manager_state"] = json!(active.stdout.as_deref().map(str::trim));
+        }
+        Ok((exit, value))
     });
     let (exit, reply) = response(result);
     let data = &reply["data"];
@@ -86,6 +119,89 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         println!("{data}");
     }
     exit
+}
+
+fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    if cursor != "boot"
+        && (cursor.is_empty()
+            || cursor.len() > 1024
+            || !cursor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b";=_-".contains(&b)))
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid journal cursor"));
+    }
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let slots = host::SLOTS[1..]
+        .iter()
+        .map(|slot| {
+            let uuid = config["slots"][slot]["mdev"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing slot mdev"))?;
+            Ok((*slot, uuid.to_ascii_lowercase()))
+        })
+        .collect::<io::Result<std::collections::BTreeMap<_, _>>>()?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let tail = Live.run_with_timeout(
+        &[
+            "journalctl",
+            "--boot",
+            "--no-pager",
+            "--output=json",
+            "--lines=1",
+            "--output-fields=__CURSOR",
+        ],
+        Duration::from_secs(15),
+    )?;
+    if tail.exit != Some(0) {
+        return Err(io::Error::other("cannot read journal tail"));
+    }
+    let tail = tail.stdout.as_deref().unwrap_or_default().trim();
+    let tail = if tail.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_str::<Value>(tail)?["__CURSOR"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing journal tail cursor"))?
+                .to_owned(),
+        )
+    };
+    let mut command = Command::new("journalctl");
+    command.args(["--boot", "--follow", "--no-pager", "--output=json", "--lines=all"]);
+    if cursor != "boot" {
+        command.arg(format!("--after-cursor={cursor}"));
+    }
+    // Read-only journal stream. EOF on SSH stdin ends the remote follower.
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    println!("{}", json!({"slots": slots, "boot": boot.trim(), "tail": tail}));
+    let mut rows = child.stdout.take().expect("piped journal output");
+    let forward = std::thread::spawn(move || io::copy(&mut rows, &mut io::stdout().lock()));
+    let closed = Arc::new(AtomicBool::new(false));
+    let eof = Arc::clone(&closed);
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        eof.store(true, Ordering::Release);
+    });
+    loop {
+        if let Some(status) = child.try_wait()? {
+            forward
+                .join()
+                .map_err(|_| io::Error::other("journal relay panicked"))??;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("journalctl exited unsuccessfully"))
+            };
+        }
+        if closed.load(Ordering::Acquire) {
+            let _ = child.kill();
+            child.wait()?;
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn gc_text(data: &Value, actions: &[Value]) -> Vec<String> {

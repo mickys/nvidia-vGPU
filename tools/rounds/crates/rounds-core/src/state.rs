@@ -1,6 +1,7 @@
 //! Durable local state and confined output paths.
 
-pub(crate) use crate::utc::{parse_utc_seconds, utc_at};
+pub use crate::utc::parse_utc_seconds;
+pub(crate) use crate::utc::utc_at;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};

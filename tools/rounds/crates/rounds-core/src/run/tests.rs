@@ -1,4 +1,5 @@
 use super::*;
+use crate::host::xid;
 use crate::job::Measurement;
 use crate::queue;
 use crate::result::Document;
@@ -6,8 +7,8 @@ use crate::runner_client::send_stream;
 use crate::runner_session::{refusal, response};
 use crate::runner_wire::Frame;
 use std::io::Cursor;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
@@ -30,6 +31,11 @@ enum Case {
     BindingTimeout,
     Cancel,
     LateCancel,
+    XidAtRestart,
+    XidOnRestartDrop,
+    XidOnFinalDrop,
+    XidOnFinalDropWithEventlogTimeout,
+    XidAfterFinalStop,
     Timeout,
 }
 
@@ -37,6 +43,50 @@ struct Replay<'a> {
     input: Cursor<Vec<u8>>,
     calls: &'a Mutex<Vec<String>>,
     binding_elapsed: Option<&'a AtomicUsize>,
+    incident: Option<(&'a State, &'a str)>,
+    fault_on_drop: Option<Arc<AtomicBool>>,
+    connected: &'a AtomicBool,
+}
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        assert!(self.connected.swap(false, Ordering::Relaxed));
+        if let Some(published) = &self.fault_on_drop {
+            published.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct DelayedFeed {
+    slots: BTreeMap<String, String>,
+    published: Arc<AtomicBool>,
+    pending: Option<xid::Row>,
+}
+
+impl xid::Feed for DelayedFeed {
+    fn begin_boundary(&mut self) -> io::Result<()> {
+        if self.published.swap(false, Ordering::AcqRel) {
+            self.pending = Some(xid::Row {
+                message: include_str!("../../../../tests/fixtures/xid/fault.txt").into(),
+                historical: false,
+                timestamp_us: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn boundary_reached(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn slots(&self) -> &BTreeMap<String, String> {
+        &self.slots
+    }
+
+    fn next(&mut self) -> io::Result<Option<xid::Row>> {
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(self.pending.take())
+    }
 }
 
 impl Read for Replay<'_> {
@@ -69,6 +119,9 @@ impl Write for Replay<'_> {
                     request["args"],
                     json!({"package_guest_dir":GUEST_PACKAGE,"driver_ver":"1.0.0.0"})
                 );
+                if let Some((state, id)) = self.incident {
+                    crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
+                }
             }
             if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
@@ -97,6 +150,9 @@ struct Fake<'a> {
     base: &'a str,
     restored: std::sync::atomic::AtomicBool,
     binding_clock: Instant,
+    running: AtomicBool,
+    connected: AtomicBool,
+    published: Arc<AtomicBool>,
     binding_elapsed: AtomicUsize,
 }
 
@@ -137,6 +193,28 @@ impl<'a> Backend for &'a Fake<'a> {
 
     fn slots(&self) -> &[&str] {
         &["c01"]
+    }
+
+    fn journal(&self, _: &str) -> io::Result<Option<Box<dyn xid::Feed>>> {
+        if !matches!(
+            self.case,
+            Case::XidOnRestartDrop
+                | Case::XidOnFinalDrop
+                | Case::XidOnFinalDropWithEventlogTimeout
+                | Case::XidAfterFinalStop
+        ) {
+            return Ok(None);
+        }
+        let manager = include_str!("../../../../tests/fixtures/xid/first-manager.txt");
+        Ok(Some(Box::new(DelayedFeed {
+            slots: [("c01".into(), "d09191a1-9f2a-4b1e-aa85-1eb870637d73".into())].into(),
+            published: self.published.clone(),
+            pending: Some(xid::Row {
+                message: manager.into(),
+                historical: true,
+                timestamp_us: None,
+            }),
+        })))
     }
 
     fn gate_passed(&self, _: &Pending) -> io::Result<bool> {
@@ -206,7 +284,15 @@ impl<'a> Backend for &'a Fake<'a> {
 
     fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
         self.calls.lock().unwrap().push(format!("{action:?}"));
+        if action == Lifecycle::Stop {
+            assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
+            self.running.store(false, Ordering::Relaxed);
+            if self.case == Case::XidAfterFinalStop && self.starts.load(Ordering::Relaxed) == 2 {
+                self.published.store(true, Ordering::Release);
+            }
+        }
         if action == Lifecycle::Start {
+            self.running.store(true, Ordering::Relaxed);
             assert_eq!(timeout, Duration::from_secs(1080));
             let start = self.starts.fetch_add(1, Ordering::Relaxed);
             if start == 0 && self.case == Case::Boot {
@@ -221,6 +307,7 @@ impl<'a> Backend for &'a Fake<'a> {
 
     fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
         assert_eq!(timeout, Duration::from_secs(600));
+        assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
         self.calls.lock().unwrap().push("PullEvidence".into());
         if self.case == Case::LateCancel {
             self.state.scheduler()?.cancel(&self.caller, &self.id)?;
@@ -233,7 +320,15 @@ impl<'a> Backend for &'a Fake<'a> {
     }
 
     fn connect(&self, _: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>> {
-        assert_eq!(timeout, Duration::from_secs(120));
+        let reconnect = timeout == Duration::from_secs(30);
+        if reconnect {
+            self.calls.lock().unwrap().push("incident-reconnect".into());
+            if !self.running.load(Ordering::Relaxed) {
+                return Err(io::Error::other("fake guest is powered off"));
+            }
+        } else {
+            assert_eq!(timeout, Duration::from_secs(120));
+        }
         let boot = self.connections.fetch_add(1, Ordering::Relaxed);
         let mut wire = vec![];
         reply(
@@ -244,7 +339,33 @@ impl<'a> Backend for &'a Fake<'a> {
                 "boot_id":format!("{boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
             }),
         );
-        if boot == 0 && !self.restored.load(Ordering::Relaxed) {
+        if reconnect {
+            let mut id = 1;
+            refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+            id += 1;
+            if self.case != Case::XidOnFinalDrop {
+                let capture = send_stream(&mut wire, id, 0, b"recorded event data".as_slice())?;
+                reply(
+                    &mut wire,
+                    id,
+                    json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+                );
+                id += 1;
+            }
+            reply(
+                &mut wire,
+                id,
+                json!({"dumps":[{
+                    "mtime_utc": "2099-01-01T00:00:00Z", "guest_path": r"C:\Windows\MEMORY.DMP", "bytes": 9
+                }]}),
+            );
+            let capture = send_stream(&mut wire, id + 1, 0, b"fake dump".as_slice())?;
+            reply(
+                &mut wire,
+                id + 1,
+                json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+            );
+        } else if boot == 0 && !self.restored.load(Ordering::Relaxed) {
             reply(
                 &mut wire,
                 1,
@@ -258,6 +379,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
                 let capture = send_stream(&mut wire, 3, 0, EVENT_LOG_PAYLOAD)?;
                 reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
+            }
+            if self.case == Case::XidAtRestart {
+                refusal(2, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
+                let capture = send_stream(&mut wire, 3, 0, b"recorded event data".as_slice())?;
+                reply(&mut wire, 3, json!({"bytes":capture.bytes(),"sha256":capture.digest()}));
+                reply(&mut wire, 4, json!({"dumps":[]}));
             }
         } else {
             let mut id = 1;
@@ -303,18 +430,35 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
-            let capture = send_stream(&mut wire, id + 1, 0, EVENT_LOG_PAYLOAD)?;
-            reply(
-                &mut wire,
-                id + 1,
-                json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
-            );
+            if self.case == Case::XidOnFinalDropWithEventlogTimeout {
+                refusal(id + 1, ErrorCode::Timeout, "eventlog timed out", Value::Null).write(&mut wire)?;
+            } else {
+                let capture = send_stream(&mut wire, id + 1, 0, b"recorded event data".as_slice())?;
+                reply(
+                    &mut wire,
+                    id + 1,
+                    json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
+                );
+            }
         }
+        assert!(
+            !self.connected.swap(true, Ordering::Relaxed),
+            "runner already connected"
+        );
         Client::connect(
             Replay {
                 input: Cursor::new(wire),
                 calls: &self.calls,
+                connected: &self.connected,
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
+                incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
+                fault_on_drop: (!reconnect
+                    && matches!(
+                        (self.case, boot),
+                        (Case::XidOnRestartDrop, 0)
+                            | (Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout, 1)
+                    ))
+                .then(|| self.published.clone()),
             },
             tool_id,
             |_| Ok(()),
@@ -371,6 +515,9 @@ fn check_run(
         snapshots,
         restored: Default::default(),
         binding_clock: Instant::now(),
+        running: AtomicBool::new(false),
+        connected: AtomicBool::new(false),
+        published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
     let backend = &fake;
@@ -453,13 +600,50 @@ fn check_run(
     }
     assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
+    if matches!(
+        case,
+        Case::XidOnRestartDrop
+            | Case::XidOnFinalDrop
+            | Case::XidOnFinalDropWithEventlogTimeout
+            | Case::XidAfterFinalStop
+    ) {
+        assert_eq!(result.block["run"]["quarantine"]["reason"], "xid");
+        assert!(
+            result
+                .evidence
+                .iter()
+                .any(|entry| entry.path == result.block["run"]["quarantine"]["journal"])
+        );
+        let host_only = result.infra_events.iter().any(|event| {
+            event
+                .detail
+                .as_str()
+                .is_some_and(|detail| detail.contains("host evidence only"))
+        });
+        assert_eq!(host_only, case == Case::XidAfterFinalStop);
+    }
+    if matches!(
+        case,
+        Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+    ) {
+        assert_eq!(fs::read(path.join("evidence/guest/dump-0.dmp")).unwrap(), b"fake dump");
+    }
+    if matches!(
+        case,
+        Case::XidAtRestart | Case::XidOnRestartDrop | Case::XidOnFinalDrop | Case::XidOnFinalDropWithEventlogTimeout
+    ) {
+        assert_eq!(
+            fs::read(path.join("evidence/guest/eventlog/System.evtx")).unwrap(),
+            b"recorded event data"
+        );
+    }
     let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c01.json").unwrap()).unwrap()).unwrap();
     assert_eq!(
         slot["state"],
-        if matches!(status, Status::Pass | Status::Fail) {
-            "free"
-        } else {
-            "needs-reset"
+        match status {
+            Status::Pass | Status::Fail => "free",
+            Status::Quarantined => "quarantined",
+            _ => "needs-reset",
         }
     );
     written
@@ -650,6 +834,98 @@ fn cancel() {
 }
 
 #[test]
+fn xid_at_restart_captures_before_destructive_lifecycle() {
+    check(
+        Case::XidAtRestart,
+        Status::Quarantined,
+        TestStatus::NotRun,
+        &[],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "ringlog",
+            "eventlog",
+            "dumps",
+            "PullEvidence",
+        ],
+    );
+}
+
+#[test]
+fn xid_on_restart_runner_drop_captures_before_stop() {
+    check(
+        Case::XidOnRestartDrop,
+        Status::Quarantined,
+        TestStatus::NotRun,
+        &[],
+        &[
+            "artifact",
+            "prepare",
+            "Start",
+            "InsertMedia",
+            "hello",
+            "install",
+            "incident-reconnect",
+            "hello",
+            "ringlog",
+            "eventlog",
+            "dumps",
+            "get",
+            "PullEvidence",
+        ],
+    );
+}
+
+#[test]
+fn xid_on_final_runner_drop_captures_before_stop() {
+    let calls = [
+        &NORMAL[..NORMAL.len() - 2],
+        &["incident-reconnect", "hello", "ringlog", "dumps", "get", "PullEvidence"],
+    ]
+    .concat();
+    check(Case::XidOnFinalDrop, Status::Quarantined, TestStatus::Pass, &[], &calls);
+}
+
+#[test]
+fn xid_on_final_runner_drop_retries_failed_eventlog() {
+    let calls = [
+        &NORMAL[..NORMAL.len() - 2],
+        &[
+            "incident-reconnect",
+            "hello",
+            "ringlog",
+            "eventlog",
+            "dumps",
+            "get",
+            "PullEvidence",
+        ],
+    ]
+    .concat();
+    check(
+        Case::XidOnFinalDropWithEventlogTimeout,
+        Status::Quarantined,
+        TestStatus::Pass,
+        &["timeout"],
+        &calls,
+    );
+}
+
+#[test]
+fn xid_after_final_stop_quarantines_with_host_evidence_only() {
+    check(
+        Case::XidAfterFinalStop,
+        Status::Quarantined,
+        TestStatus::Pass,
+        &[],
+        NORMAL,
+    );
+}
+
+#[test]
 fn timeout() {
     check(Case::Timeout, Status::Fail, TestStatus::Fail, &["timeout"], NORMAL);
 }
@@ -763,6 +1039,9 @@ fn check_refusal(risky: bool) {
         snapshots: None,
         restored: Default::default(),
         binding_clock: Instant::now(),
+        running: AtomicBool::new(false),
+        connected: AtomicBool::new(false),
+        published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
     let backend = &fake;

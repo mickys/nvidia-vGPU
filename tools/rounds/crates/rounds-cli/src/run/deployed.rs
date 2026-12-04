@@ -92,6 +92,10 @@ impl<'a> Deployment<'a> {
     }
 }
 
+pub(crate) fn runner_check_journal(since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
+    host::Journal::open(host::Edi::runner_check(), since).map(Some)
+}
+
 fn job_id(kind: &str) -> io::Result<String> {
     let now = utc_now().replace(['-', ':'], "");
     let mut nonce = [0; 4];
@@ -283,6 +287,11 @@ pub(crate) struct DaemonBackend<'a> {
 }
 
 impl SlotBackend for DaemonBackend<'_> {
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
+        let deployment = Deployment::load(self.state).map_err(|error| io::Error::other(error.reason))?;
+        Backend::journal(&deployment, since)
+    }
+
     fn slots(&self) -> &[&str] {
         &rounds_core::host::SLOTS[1..]
     }
@@ -415,6 +424,10 @@ impl Backend for Deployment<'_> {
 
     fn post_result(&self, result: &rounds_core::result::Document) -> io::Result<()> {
         self.post_run_result(result)
+    }
+
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
+        host::Journal::open(self.settings.edi.clone(), since).map(Some)
     }
 
     fn slots(&self) -> &[&str] {

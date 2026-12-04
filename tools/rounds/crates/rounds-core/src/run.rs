@@ -242,6 +242,10 @@ pub struct PulledEvidence {
 pub trait Backend: Sync {
     type Transport: Read + Write;
 
+    fn journal(&self, _since: &str) -> io::Result<Option<Box<dyn crate::host::xid::Feed>>> {
+        Ok(None)
+    }
+
     fn slots(&self) -> &[&str];
     fn post_result(&self, _result: &result::Document) -> io::Result<()> {
         Ok(())
@@ -316,6 +320,10 @@ fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(),
 }
 
 impl<B: Backend> SlotBackend for Dispatcher<'_, B> {
+    fn journal(&self, since: &str) -> io::Result<Option<Box<dyn crate::host::xid::Feed>>> {
+        self.backend.journal(since)
+    }
+
     fn slots(&self) -> &[&str] {
         self.backend.slots()
     }
@@ -431,12 +439,14 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
     fn execute(mut self, reset: bool) -> io::Result<(Status, String)> {
         let mut outcome = self.work(reset);
-        if self.child_touched {
-            if let Err(error) = self.collect_logs() {
-                self.event("runner-lost", "collect-logs", error);
+        let interrupted = self.job.host_interruption_requested()?;
+        if self.child_touched || interrupted {
+            if interrupted {
+                self.reconnect_for_incident();
             }
+            self.collect_available_logs();
+            let stop = self.final_stop(interrupted);
             self.runner = None;
-            let stop = self.lifecycle("child-stop", Lifecycle::Stop, false);
             let pull = self.pull_evidence();
             if let Err(error) = stop.and(pull) {
                 outcome = Err(error);
@@ -468,6 +478,55 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok((status, summary))
     }
 
+    fn reconnect_for_incident(&mut self) {
+        if self.runner.is_none() {
+            match self
+                .dispatch
+                .backend
+                .connect(self.slot, &self.job.result_mut().tool.tool_id, Duration::from_secs(30))
+            {
+                Ok(runner) => self.runner = Some(runner),
+                Err(error) => self.event("runner-lost", "incident-connect", error),
+            }
+        }
+    }
+
+    fn collect_available_logs(&mut self) {
+        if let Err(error) = self.collect_logs() {
+            self.event("runner-lost", "collect-logs", error);
+        }
+    }
+
+    fn final_stop(&mut self, interrupted: bool) -> StepResult<()> {
+        let caught_up = self.stop_boundary();
+        if self.job.host_interruption_requested()? {
+            if !interrupted {
+                self.reconnect_for_incident();
+                self.collect_available_logs();
+            }
+            if let Some(client) = &mut self.runner
+                && let Err(error) = collect_guest_dumps(self.dispatch.state, self.job, client)
+            {
+                self.event("runner-lost", "collect-dumps", error);
+            }
+            return Ok(());
+        }
+        caught_up?;
+        self.lifecycle("child-stop", Lifecycle::Stop, false)?;
+        self.job.record_final_guest_stop();
+        Ok(())
+    }
+
+    // The host relay owns the slot lock. Close it before Stop, and catch up
+    // again to cover faults published during relay teardown.
+    fn stop_boundary(&mut self) -> io::Result<()> {
+        self.job.catch_up_host_journal()?;
+        if !self.job.host_interruption_requested()? && self.runner.take().is_some() {
+            self.job.catch_up_host_journal()?;
+        }
+        Ok(())
+    }
+
     fn save_block(&mut self) -> io::Result<()> {
         self.job
             .result_mut()
@@ -491,6 +550,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return Err(StepError::infra("artifact profile differs from requested profile"));
         }
 
+        self.package_dir = Some(package.guest_directory.clone());
+        self.job.catch_up_host_journal()?;
         self.boundary("child-prepare")?;
         let start = Instant::now();
         let snapshot_artifact = (!reset && !self.block.cold).then_some(package.artifact.key.as_str());
@@ -516,11 +577,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         self.lifecycle("child-start", Lifecycle::Start, true)?;
         if restored {
             self.connect("runner-hello")?;
-            self.package_dir = Some(package.guest_directory.clone());
         } else {
             self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
             self.connect("install-hello")?;
-            self.package_dir = Some(package.guest_directory.clone());
             self.install(&package)?;
             let boot_id = self.runner()?.hello.boot_id.clone();
             self.restart()?;
@@ -565,6 +624,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn boundary(&mut self, step: &str) -> StepResult<()> {
+        if self.job.host_interruption_requested()? {
+            return Err(StepError::infra("host journal interruption"));
+        }
         if self.job.check_cancel(step)? {
             return Err(StepError::infra("cancelled"));
         }
@@ -592,8 +654,10 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn restart(&mut self) -> StepResult<()> {
-        self.runner = None;
-        self.lifecycle("restart-stop", Lifecycle::Stop, true)?;
+        self.boundary("restart-stop")?;
+        self.stop_boundary()?;
+        self.boundary("restart-stop")?;
+        self.lifecycle("restart-stop", Lifecycle::Stop, false)?;
         self.lifecycle("restart-start", Lifecycle::Start, true)?;
         self.connect("runner-hello")
     }
@@ -1031,19 +1095,27 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     fn collect_logs(&mut self) -> io::Result<()> {
         let job_dir = self.run_dir();
         self.save_block()?;
-        if let (Some(client), Some(package)) = (&mut self.runner, &self.package_dir) {
-            crate::ringlog::collect(
+        if self.block.ring_log.is_none()
+            && let (Some(client), Some(package)) = (&mut self.runner, &self.package_dir)
+        {
+            let captured = crate::ringlog::collect(
                 client,
                 self.dispatch.state,
                 &job_dir,
                 self.job.result_mut(),
                 package,
                 |_| Ok(()),
-            )?;
+            );
+            if let Err(error) = captured {
+                self.event("runner-lost", "ringlog", error);
+            }
             self.block.ring_log = self.job.result_mut().run_block()?.ring_log;
         }
-        let since = self.job.result_mut().started_utc.clone();
-        if let Some(client) = &mut self.runner {
+        let eventlog = "evidence/guest/eventlog/System.evtx";
+        let result = self.job.result_mut();
+        let eventlog_collected = result.evidence.iter().any(|entry| entry.path == eventlog);
+        let since = result.started_utc.clone();
+        if !eventlog_collected && let Some(client) = &mut self.runner {
             let mut payload = Vec::new();
             let reply = call(
                 client,
@@ -1055,8 +1127,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                     ..Transfers::default()
                 },
             );
-            let collected =
-                reply.and_then(|_| self.evidence("evidence/guest/eventlog/System.evtx".into(), &payload, "eventlog"));
+            let collected = reply.and_then(|_| self.evidence(eventlog.into(), &payload, "eventlog"));
             if let Err(error) = collected {
                 self.event(
                     if error.kind() == io::ErrorKind::TimedOut {
@@ -1071,6 +1142,64 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
         Ok(())
     }
+}
+
+/// Download job-time dumps before an interrupted guest can be reset.
+pub fn collect_guest_dumps<T: Read + Write>(
+    state: &State,
+    job: &mut Job<'_>,
+    client: &mut Client<T>,
+) -> io::Result<()> {
+    let run_dir = PathBuf::from("runs").join(&job.result_mut().job_id);
+    let report = call(client, "dumps", json!({}), 30_000, Transfers::default())?;
+    let dumps = report["dumps"].as_array().ok_or_else(|| invalid("missing dump list"))?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut bytes_remaining = 8 * (1_u64 << 30);
+    for (index, dump) in dumps.iter().enumerate() {
+        let timestamp = dump["mtime_utc"].as_str().ok_or_else(|| invalid("missing dump time"))?;
+        if timestamp < job.result_mut().started_utc.as_str() {
+            continue;
+        }
+        let guest_path = dump["guest_path"]
+            .as_str()
+            .ok_or_else(|| invalid("missing dump path"))?;
+        let size = dump["bytes"].as_u64().ok_or_else(|| invalid("missing dump size"))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if size > bytes_remaining || remaining.is_zero() {
+            return Err(io::Error::other("dump collection budget exhausted"));
+        }
+        let relative = format!("evidence/guest/dump-{index}.dmp");
+        let path = state.path(run_dir.join(&relative))?;
+        let scratch = state.path(job.scratch())?;
+        fs::create_dir_all(&scratch)?;
+        let partial = scratch.join(format!("dump-{index}.partial"));
+        let mut file = fs::File::create(&partial)?;
+        call(
+            client,
+            "get",
+            json!({"guest_path":guest_path,"max_bytes":size}),
+            (remaining.as_millis() as u64).max(1),
+            Transfers {
+                payload: Some(&mut file),
+                ..Transfers::default()
+            },
+        )?;
+        if file.metadata()?.len() != size {
+            return Err(invalid("dump size changed during collection"));
+        }
+        file.sync_all()?;
+        let sha256 = crate::sha256_file(&partial)?;
+        fs::create_dir_all(path.parent().expect("dump parent"))?;
+        fs::rename(&partial, path)?;
+        job.result_mut().evidence.push(Evidence {
+            path: relative,
+            sha256,
+            bytes: size,
+            kind: "dump".into(),
+        });
+        bytes_remaining -= size;
+    }
+    Ok(())
 }
 
 fn binding_budget(now: Instant, deadline: Instant) -> io::Result<u64> {
