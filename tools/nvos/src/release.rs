@@ -1,6 +1,8 @@
 //! Offline NVOS publishing against a local site copy.
 use regex::Regex;
-use rounds_core::{artifact::Artifact, sha256, sha256_file, state::State, work};
+use rounds_core::{
+    artifact::Artifact, result::job_id_kind, sha256, sha256_file, state::State, versions::Allocation, work,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const INDEX: &str = "index.html";
 const CHANGELOG: &str = "Changelog.md";
 const SITE: &str = "nvos-site";
 const PREVIEW_SCHEMA: &str = "nvos.preview/1";
@@ -135,6 +138,30 @@ impl Change {
         }
         entry
     }
+
+    fn html_entry(&self, version: &str, files: &[FileDigest]) -> String {
+        let cards = self
+            .cards
+            .iter()
+            .map(|card| format!("#{card}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut entry = format!(
+            "<li data-commit=\"{}\"><time datetime=\"{}\">{}</time><small>Commit timestamp</small><h3>Release {} — {}</h3><p>Cards {cards}, commit <code>{}</code></p><p>{}</p><p>Artifact SHA-256 sums</p><pre>",
+            self.commit,
+            escape_html(&self.date),
+            escape_html(&self.date),
+            version,
+            escape_html(&self.title),
+            self.commit,
+            escape_html(&self.description),
+        );
+        for file in files {
+            entry.push_str(&format!("{}  {}\n", file.sha256, escape_html(&file.path)));
+        }
+        entry.push_str("</pre></li>\n");
+        entry
+    }
 }
 
 fn description(path: &Path) -> io::Result<String> {
@@ -174,6 +201,76 @@ fn escape_description(text: &str) -> String {
             escape.then_some('\\').into_iter().chain([ch])
         })
         .collect()
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn file_version(artifact: &Artifact) -> io::Result<&str> {
+    let invalid = || refuse("artifact file version, DriverVer, date and build number must agree");
+    let versions = &artifact.versions;
+    let allocation = Allocation {
+        date: versions["date"].as_str().ok_or_else(invalid)?.into(),
+        n: versions["n"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(invalid)?,
+        seq: 0,
+        key: String::new(),
+        tree: String::new(),
+        profile: String::new(),
+        allocated_utc: String::new(),
+    };
+    let version = versions["file_version"].as_str().ok_or_else(invalid)?;
+    if allocation.file_version()? != version
+        || versions["driver_ver"].as_str() != Some(allocation.driver_ver()?.as_str())
+    {
+        return Err(invalid());
+    }
+    Ok(version)
+}
+
+fn verify_build_commit(state: &State, artifact: &Artifact, revision: &str) -> io::Result<()> {
+    // The artifact store publishes the manifest itself. The original build job's separate
+    // result records the input commit. A cache hit can have a different commit for the same tree.
+    let mut matched = false;
+    for run in fs::read_dir(state.path("runs")?)? {
+        let run = run?;
+        let name = run.file_name();
+        let Some(id) = name.to_str().filter(|id| job_id_kind(id) == Some("build")) else {
+            continue;
+        };
+        let path = state.path(run.path().join("result.json"))?;
+        let bytes = match regular(path).and_then(fs::read) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let result: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let stored = &result["build"]["artifact"];
+        if result["schema"] != "rounds.result/1"
+            || result["kind"] != "build"
+            || result["job_id"] != id
+            || stored["key"] != artifact.key
+            || stored["reused"].as_bool() != Some(false)
+        {
+            continue;
+        }
+        if result["inputs"]["tree"] != artifact.tree || result["inputs"]["commit"] != revision {
+            return Err(refuse("artifact commit does not match the original build result"));
+        }
+        matched = true;
+    }
+    if !matched {
+        return Err(refuse(
+            "original build result is required to verify the artifact commit",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -216,14 +313,8 @@ impl Release {
         {
             return Err(refuse("artifact commit does not match its keyed Git tree"));
         }
-        let version = artifact.versions["file_version"]
-            .as_str()
-            .filter(|s| {
-                s.split('.').count() == 4
-                    && s.split('.')
-                        .all(|part| part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u16>().is_ok())
-            })
-            .ok_or_else(|| refuse("invalid artifact file version"))?;
+        verify_build_commit(state, &artifact, revision)?;
+        let version = file_version(&artifact)?.to_owned();
         let mut files = BTreeMap::new();
         for file in artifact.files {
             if file.path.split('/').any(|part| {
@@ -252,13 +343,35 @@ impl Release {
             change,
             artifact: key.into(),
             manifest_sha256: digest(&bytes)?,
-            version: version.into(),
+            version,
             files: files.into_values().collect(),
         })
     }
 
     fn entry(&self) -> String {
         self.change.entry(Some(&self.version), &self.files)
+    }
+
+    fn update_index(&self, old: &str) -> io::Result<String> {
+        let section = Regex::new(r#"<article\b[^>]*\bid="changelog"[^>]*>"#).unwrap();
+        let list = Regex::new(r"<ol\b[^>]*>").unwrap();
+        let start = section
+            .find(old)
+            .ok_or_else(|| refuse("missing page changelog section"))?
+            .end();
+        let (body, _) = old[start..]
+            .split_once("</article>")
+            .ok_or_else(|| refuse("unclosed page changelog section"))?;
+        let insert = start
+            + list
+                .find(body)
+                .ok_or_else(|| refuse("missing page changelog list"))?
+                .end();
+        let entry = self.change.html_entry(&self.version, &self.files);
+        if body.contains(&entry) {
+            return Err(refuse("page changelog already contains this entry"));
+        }
+        Ok(format!("{}\n{entry}{}", &old[..insert], &old[insert..]))
     }
 }
 
@@ -270,6 +383,7 @@ struct Preview {
     before: BTreeMap<String, String>,
     after: BTreeMap<String, String>,
     changelog: String,
+    index_html: String,
 }
 
 #[derive(Deserialize)]
@@ -301,16 +415,16 @@ impl<'a> Site<'a> {
         fs::read(regular(self.state.path(format!("{SITE}/{path}"))?)?)
     }
 
-    fn snapshot(&self, changelog: Option<&str>) -> io::Result<BTreeMap<String, String>> {
+    fn snapshot(&self, replacement: Option<(&str, &str)>) -> io::Result<BTreeMap<String, String>> {
         let matcher = asset_regex();
-        let mut inputs = vec![CHANGELOG.to_owned(), "index.html".into(), "evidence.html".into()];
+        let mut inputs = vec![CHANGELOG.to_owned(), INDEX.into(), "evidence.html".into()];
         let mut hashes = BTreeMap::new();
         while let Some(path) = inputs.pop() {
             if hashes.contains_key(&path) {
                 continue;
             }
-            let bytes = match (path.as_str(), changelog) {
-                (CHANGELOG, Some(text)) => text.as_bytes().to_vec(),
+            let bytes = match (path.as_str(), replacement) {
+                (CHANGELOG, Some((text, _))) | (INDEX, Some((_, text))) => text.as_bytes().to_vec(),
                 _ => self.read(&path)?,
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -328,13 +442,15 @@ impl<'a> Site<'a> {
         let entry = release.entry();
         let before = self.snapshot(None)?;
         let old = self.read(CHANGELOG)?;
-        if digest(&old)? != before[CHANGELOG] {
+        let old_index = self.read(INDEX)?;
+        if digest(&old)? != before[CHANGELOG] || digest(&old_index)? != before[INDEX] {
             return Err(refuse("site changelog changed during preparation"));
         }
         let old = String::from_utf8(old).map_err(io::Error::other)?;
         let changelog = prepend(&entry, &old)?;
-        let after = self.snapshot(Some(&changelog))?;
-        if !same_assets_and_pages(&before, &after) {
+        let index = release.update_index(&String::from_utf8(old_index).map_err(io::Error::other)?)?;
+        let after = self.snapshot(Some((&changelog, &index)))?;
+        if !same_unchanged_files(&before, &after) {
             return Err(refuse("site files or asset references changed during preparation"));
         }
         let document = Preview {
@@ -344,6 +460,7 @@ impl<'a> Site<'a> {
             before,
             after,
             changelog,
+            index_html: index,
         };
         let bytes = json(&document)?;
         let id = digest(&bytes)?;
@@ -385,7 +502,8 @@ impl<'a> Site<'a> {
         )?;
         if verified != preview.release
             || preview.entry != verified.entry()
-            || !same_assets_and_pages(&preview.before, &preview.after)
+            || preview.after.get(INDEX) != Some(&digest(preview.index_html.as_bytes())?)
+            || !same_unchanged_files(&preview.before, &preview.after)
         {
             return Err(refuse("preview no longer matches release inputs"));
         }
@@ -395,15 +513,37 @@ impl<'a> Site<'a> {
         if current == preview.after {
             return Ok(());
         }
-        if current != preview.before || self.snapshot(Some(&preview.changelog))? != preview.after {
+        let mut intermediate = preview.before.clone();
+        let changelog_hash = digest(preview.changelog.as_bytes())?;
+        intermediate.insert(CHANGELOG.into(), changelog_hash.clone());
+        if current != preview.before && current != intermediate {
             return Err(refuse("site changed since preview; prepare a new preview"));
         }
-        let old = String::from_utf8(self.read(CHANGELOG)?).map_err(io::Error::other)?;
-        if prepend(&preview.entry, &old)? != preview.changelog {
-            return Err(refuse("preview changelog does not match the entry and current site"));
+
+        // Reconstruct the approved change even when a previous publish stopped after
+        // replacing the Markdown. The HTML is always the last file written.
+        let old = preview
+            .changelog
+            .strip_prefix(&preview.entry)
+            .ok_or_else(|| refuse("preview changelog does not contain its entry"))?;
+        if preview.before.get(CHANGELOG) != Some(&digest(old.as_bytes())?)
+            || prepend(&preview.entry, old)? != preview.changelog
+        {
+            return Err(refuse("preview changelog does not match the entry and previous site"));
         }
-        self.state
-            .write(format!("{SITE}/{CHANGELOG}"), preview.changelog.as_bytes())
+        let old_index = self.read(INDEX)?;
+        if preview.before.get(INDEX) != Some(&digest(&old_index)?) {
+            return Err(refuse("page changed since preview; prepare a new preview"));
+        }
+        let index = verified.update_index(&String::from_utf8(old_index).map_err(io::Error::other)?)?;
+        if index != preview.index_html || self.snapshot(Some((&preview.changelog, &index)))? != preview.after {
+            return Err(refuse("regenerated site does not match preview"));
+        }
+        if current.get(CHANGELOG) != Some(&changelog_hash) {
+            self.state
+                .write(format!("{SITE}/{CHANGELOG}"), preview.changelog.as_bytes())?;
+        }
+        self.state.write(format!("{SITE}/{INDEX}"), index.as_bytes())
     }
 
     pub fn assets(&self, dry_run: bool) -> io::Result<Vec<u8>> {
@@ -422,11 +562,13 @@ impl<'a> Site<'a> {
     }
 }
 
-fn same_assets_and_pages(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> bool {
+fn same_unchanged_files(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> bool {
     before
         .iter()
-        .filter(|(path, _)| path.as_str() != CHANGELOG)
-        .eq(after.iter().filter(|(path, _)| path.as_str() != CHANGELOG))
+        .filter(|(path, _)| !matches!(path.as_str(), CHANGELOG | INDEX))
+        .eq(after
+            .iter()
+            .filter(|(path, _)| !matches!(path.as_str(), CHANGELOG | INDEX)))
 }
 
 fn asset_regex() -> Regex {

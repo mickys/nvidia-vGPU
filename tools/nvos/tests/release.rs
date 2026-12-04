@@ -9,6 +9,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const OLD: &str = "## Previous release\n\nPrevious text.\n";
+const INDEX: &str = concat!(
+    "<script src=\"assets/matrix-abcdefgh.js\"></script>",
+    "<article id=\"changelog\" hidden><ol aria-label=\"Accepted patches, newest first\">",
+    "<li>Previous release</li></ol></article>",
+);
 const DATE: &str = "2026-12-03T08:21:05+02:00";
 
 struct Fixture {
@@ -62,10 +67,7 @@ impl Fixture {
         let key = hash(key_text.as_bytes());
         let this = Self { root, commit, key };
         this.write("tmp/nvos-site/Changelog.md", OLD);
-        this.write(
-            "tmp/nvos-site/index.html",
-            "<script src=\"assets/matrix-abcdefgh.js\"></script>",
-        );
+        this.write("tmp/nvos-site/index.html", INDEX);
         this.write("tmp/nvos-site/evidence.html", "<p>Evidence</p>");
         this.write(
             "tmp/nvos-site/assets/matrix-abcdefgh.js",
@@ -81,11 +83,24 @@ impl Fixture {
         this.write(&this.artifact("driver.sys"), "driver bytes");
         this.write_manifest(&json!({
             "schema":"rounds.artifact/1", "key":this.key, "key_text":key_text, "tree":tree, "commit":this.commit,
-            "profile":{}, "toolchain":"sample", "recipe":1, "source_date_epoch":0, "versions":{"file_version":"2026.12.3.41"},
+            "profile":{}, "toolchain":"sample", "recipe":1, "source_date_epoch":0, "versions":{"file_version":"2026.12.3.41","driver_ver":"12/03/2026,2026.12.3.41","date":"2026-12-03","n":41},
             "files":[{"path":"driver.sys","sha256":hash(b"driver bytes"),"bytes":12,"role":"sys","unsigned_sha256":null}],
             "build_log":{}, "built_utc":"2026-12-04T00:00:00Z", "duration_ms":0
         }));
+        this.build_result("build-20261204T000000Z-00000001", &tree, &this.commit, false);
         this
+    }
+
+    fn build_result(&self, id: &str, tree: &str, commit: &str, reused: bool) {
+        self.write(
+            &format!("tmp/runs/{id}/result.json"),
+            serde_json::to_vec(&json!({
+                "schema":"rounds.result/1", "kind":"build", "job_id":id,
+                "inputs":{"tree":tree, "commit":commit},
+                "build":{"artifact":{"key":self.key,"reused":reused}}
+            }))
+            .unwrap(),
+        );
     }
 
     fn artifact(&self, path: &str) -> String {
@@ -208,6 +223,56 @@ fn refuses_inconsistent_manifest_and_description() {
 }
 
 #[test]
+fn rejects_substituted_manifest_version() {
+    let fixture = Fixture::new();
+    let original: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    for (field, replacement) in [
+        ("file_version", json!("9999.1.1.1")),
+        ("driver_ver", json!("12/04/2026,2026.12.3.41")),
+        ("date", json!("2026-12-04")),
+        ("n", json!(42)),
+    ] {
+        let mut manifest = original.clone();
+        manifest["versions"][field] = replacement;
+        fixture.write_manifest(&manifest);
+        failed(fixture.prepare(&[]), 2);
+    }
+    assert!(!fixture.root.join("tmp/state/nvos/previews").exists());
+}
+
+#[test]
+fn rejects_substituted_commit_with_same_tree() {
+    let fixture = Fixture::new();
+    let repo = fixture.root.join("src");
+    let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    git(&repo, &["commit", "--allow-empty", "-m", "Unrelated same-tree commit"]);
+    let replacement = git(&repo, &["rev-parse", "HEAD"]);
+    let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+    assert_eq!(manifest["tree"], tree);
+    fixture.build_result("build-20261204T000001Z-00000002", &tree, &replacement, true);
+    document(fixture.prepare(&[]));
+    manifest["commit"] = json!(replacement);
+    fixture.write_manifest(&manifest);
+    failed(fixture.prepare(&[]), 2);
+}
+
+#[test]
+fn retries_publish_after_markdown_replacement() {
+    let fixture = Fixture::new();
+    let id = fixture.preview_id();
+    let preview = document(fixture.run(&["release", "preview", &id]));
+    let approval = fixture.approval(&id, "owner");
+    fixture.write("tmp/nvos-site/Changelog.md", preview["changelog"].as_str().unwrap());
+    assert_eq!(fixture.read("tmp/nvos-site/index.html"), INDEX.as_bytes());
+    document(fixture.publish(&id, &approval));
+    assert_eq!(
+        hash(&fixture.read("tmp/nvos-site/index.html")),
+        preview["after"]["index.html"]
+    );
+    assert_ne!(preview["before"]["index.html"], preview["after"]["index.html"]);
+}
+
+#[test]
 fn approval_is_required_and_must_match() {
     let fixture = Fixture::new();
     let id = fixture.preview_id();
@@ -243,6 +308,19 @@ fn rehearsal_matches_preview_in_two_directories() {
             fixture.read("tmp/nvos-site/Changelog.md"),
             preview["changelog"].as_str().unwrap().as_bytes()
         );
+        let index = String::from_utf8(fixture.read("tmp/nvos-site/index.html")).unwrap();
+        let changelog = index
+            .split_once("<article id=\"changelog\"")
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert!(changelog.contains("<h3>Release 2026.12.3.41 — Fix fixture rendering</h3>"));
+        assert!(changelog.contains("Verified fixture rendering."));
+        assert!(changelog.contains("Previous release"));
+        assert_eq!(index, preview["index_html"]);
+        assert_eq!(hash(index.as_bytes()), preview["after"]["index.html"]);
         for (path, expected) in preview["after"].as_object().unwrap() {
             assert_eq!(hash(&fixture.read(&format!("tmp/nvos-site/{path}"))), *expected);
         }

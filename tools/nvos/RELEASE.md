@@ -8,15 +8,19 @@ line, at `tmp/nvos-assets.txt`. The rehearsal uses only local files.
 
 Run `nvos --root <workspace> release prepare --artifact <key> --card <card>
 --description <file>`. The artifact is read from `tmp/artifacts/<key>`. The
-manifest supplies the source commit and version. Git supplies the commit
-subject and committer timestamp and verifies the commit tree against the artifact
-key. The tool verifies each manifest file's length and SHA-256. The description
+manifest supplies the version, which must agree with the recorded DriverVer,
+date, and build number. Keep the original build's `tmp/runs/<job-id>/result.json`
+in the rehearsal workspace. It independently verifies the manifest's source
+commit. Git supplies the subject and committer timestamp and verifies the commit
+tree against the artifact key. The tool verifies each manifest file's length and
+SHA-256. The description
 file contains one plain-text paragraph of 1–2,000 characters, optionally followed
 by one newline. The generated entry follows the site's Markdown heading and
 body format and includes the artifact SHA-256 sums.
 
 Run `nvos --root <workspace> release preview <preview-id>` to review the exact
-entry, resulting changelog, and before and after SHA-256 sums of the site files.
+entry, resulting Markdown changelog and `index.html`, and before and after
+SHA-256 sums of the site files.
 The preview ID hashes the exact preview JSON bytes. The owner or coordinator
 records approval separately by saving an approval document in
 `tmp/state/nvos/approvals/<approval-id>.json`. Its fields are:
@@ -34,9 +38,10 @@ simulates this separate record writer. Authenticated approval issuance and the
 MCP transport are follow-ups.
 
 Run `nvos --root <workspace> release publish <preview-id> --approval
-<approval-id>` to apply the approved changelog atomically to the local site
-copy. Publish checks the current artifact and site against the approved preview
-and can be retried after a successful write. The artifact files stay in the
+<approval-id>` to apply the approved changelog to the local site copy. Publish
+checks the current artifact and site against the approved preview, then atomically
+replaces `Changelog.md` followed by `index.html`. Retrying the same approved
+preview can finish an interrupted publish. The artifact files stay in the
 artifact store.
 
 For a source-only entry, run `nvos --root <workspace> changelog add --card <card>
