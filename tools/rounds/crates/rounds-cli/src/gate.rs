@@ -618,7 +618,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
             (None, format!("{reason}\n").into_bytes())
         } else {
             let mut events = Vec::new();
-            let admitted = admit_suite(
+            let refusal = admit_suite(
                 &work.suite,
                 &mut events,
                 || {
@@ -641,7 +641,7 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                 },
             )?;
             job.result_mut().infra_events.extend(events);
-            if !admitted {
+            if refusal.is_some() {
                 return Ok(None);
             }
             #[cfg(test)]
@@ -660,15 +660,15 @@ pub(super) fn run(state: &State, caller: &Caller, args: &[OsString]) -> Result<D
                         |trial, name| {
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
-                            let admitted = admit_suite(
+                            let refusal = admit_suite(
                                 &trial.suite,
                                 &mut events,
                                 || job.check_admission(&step_name, bounds),
                                 std::thread::sleep,
                             )?;
                             job.result_mut().infra_events.extend(events);
-                            if !admitted {
-                                return Ok(StepOutcome::Cancelled);
+                            if let Some(reason) = refusal {
+                                return Err(infra(reason));
                             }
                             run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name)
                         },
@@ -946,34 +946,34 @@ fn admit_suite(
     events: &mut Vec<InfraEvent>,
     mut measure: impl FnMut() -> io::Result<Decision>,
     mut wait: impl FnMut(Duration),
-) -> Result<bool, Error> {
+) -> Result<Option<&'static str>, Error> {
     let mut waits: Option<AdmissionWait> = None;
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
-    let admitted = loop {
+    let refusal = loop {
         match measure().map_err(infra)? {
-            Decision::Admitted(_) => break true,
-            Decision::Cancelled => break false,
+            Decision::Admitted(_) => break None,
+            Decision::Cancelled => break Some("Cancelled"),
             Decision::DiskLimit { bytes, free_bytes } => {
                 events.push(suite_event(
                     "disk-limit",
                     suite,
                     json!({"bytes":bytes,"free_bytes":free_bytes}),
                 ));
-                break false;
+                break Some("DiskLimit");
             }
             Decision::Wait(reason) => AdmissionWait::record(&mut waits, reason),
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
-            break false;
+            break Some("Timeout: step admission deadline exceeded");
         }
         wait(remaining.min(Duration::from_secs(30)));
     };
     if let Some(summary) = waits {
         events.push(summary.event(&suite.name).map_err(infra)?);
     }
-    Ok(admitted)
+    Ok(refusal)
 }
 
 fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
@@ -1315,7 +1315,7 @@ results = "exit"
         let (rows, infra) = execute_suites(suites, |suite| match suite.name.as_str() {
             "manifests" => Ok(Some((json!({"name":suite.name,"status":"pass"}), false))),
             "inventory-live" => {
-                let admitted = admit_suite(
+                let refusal = admit_suite(
                     suite,
                     &mut events,
                     || {
@@ -1326,7 +1326,7 @@ results = "exit"
                     },
                     |_| panic!("disk refusal must stop the gate"),
                 )?;
-                assert!(!admitted);
+                assert_eq!(refusal, Some("DiskLimit"));
                 Ok(None)
             }
             _ => panic!("a suite started after the disk refusal"),
@@ -1339,6 +1339,43 @@ results = "exit"
         assert_eq!(rows[2], not_run(&suite::Suite::builtin("migration-ledger")));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "disk-limit");
+    }
+
+    #[test]
+    fn trial_admission_refusal_names_the_reason() {
+        let mut suite = suite::Suite::builtin("c-tests");
+        suite.timeout_s = 0;
+        for (decision, expected, kinds) in [
+            (
+                Decision::DiskLimit {
+                    bytes: 42,
+                    free_bytes: 0,
+                },
+                "DiskLimit",
+                &["disk-limit"][..],
+            ),
+            (Decision::Cancelled, "Cancelled", &[]),
+            (
+                Decision::Wait("memory"),
+                "Timeout: step admission deadline exceeded",
+                &["timeout", "admission-wait"],
+            ),
+        ] {
+            let mut decision = Some(decision);
+            let mut events = Vec::new();
+            let refusal = admit_suite(
+                &suite,
+                &mut events,
+                || Ok(decision.take().expect("single admission decision")),
+                |_| panic!("a refused trial must not wait"),
+            )
+            .unwrap();
+            assert_eq!(refusal, Some(expected));
+            assert_eq!(
+                events.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>(),
+                kinds
+            );
+        }
     }
 
     fn assert_wait_summary(event: &InfraEvent) {
@@ -1370,6 +1407,7 @@ results = "exit"
                 |delay| assert_eq!(delay, Duration::from_secs(30)),
             )
             .unwrap_or_else(|error| panic!("{}", error.reason))
+            .is_none()
         );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "admission-wait");

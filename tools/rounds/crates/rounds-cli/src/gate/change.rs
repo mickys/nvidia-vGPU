@@ -192,13 +192,16 @@ fn overlay(git: &mut Command, base: &str, candidate: &str, paths: &[String], pat
 }
 
 fn apply(mut git: Command, patch: &Path, stdout: &File, stderr: &File) -> io::Result<bool> {
-    Ok(git
+    let status = git
         .args(["apply", "--whitespace=nowarn", "--"])
         .arg(patch)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
-        .status()?
-        .success())
+        .status()?;
+    match status.code() {
+        Some(code) => Ok(code == 0),
+        None => Err(io::Error::other(format!("git apply terminated abnormally: {status}"))),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1009,6 +1012,46 @@ results = "rounds-ctest"
         assert_eq!(
             report,
             json!([{"name":"drop-check","test":CASE,"applied":true,"caught":false,"test_status":"pass","detail":null}])
+        );
+    }
+
+    #[test]
+    fn signalled_git_apply_is_infrastructure_failure() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::process::Stdio;
+
+        let (_fixture, work, _, _) = Fixture::new("signalled-apply", "candidate", "mutant");
+        let log = File::create(work.job_scratch.join("apply.log")).unwrap();
+        let (input, _keep_open) = UnixStream::pair().unwrap();
+        // Keep real git blocked reading its patch from stdin while the watchdog
+        // waits for exec and then kills that PID. TERM indicates a fixture timeout.
+        let mut git = Command::new("/bin/bash");
+        git.args([
+            "-c",
+            r#"
+pid=$$
+exec 3<&0
+(
+    for ((attempt=0; attempt<200; attempt++)); do
+        if [[ /proc/$pid/exe -ef /usr/bin/git ]]; then
+            kill -KILL "$pid"
+            exit
+        fi
+        /usr/bin/sleep 0.01
+    done
+    kill -TERM "$pid"
+) &
+exec /usr/bin/git "$@" <&3
+"#,
+            "git-fixture",
+        ])
+        .stdin(Stdio::from(OwnedFd::from(input)))
+        .current_dir(work.workspace.join("src"));
+        let err = apply(git, Path::new("-"), &log, &log).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("git apply terminated abnormally: {}", ExitStatus::from_raw(9))
         );
     }
 
