@@ -1,0 +1,19 @@
+Backend=hardware Family=bgra8-unorm Mode=fullscreen Session=1
+PrePresent=none SyncInterval=1
+ClientSize=1280x800
+CreateDXGIFactory1(IID_PPV_ARGS(&factory))=0x00000000
+AdapterOutput=\\.\DISPLAY1 Attached=1 WindowMonitor=1
+HardwareCompositionSupport=0x0 status=0x00000000
+D3D11CreateDevice(warp ? nullptr : adapter.Get(), warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &device, nullptr, &context)=0x00000000
+CreatedAdapter="Open Source vGPU WDDM Miniport (experimental)" Vendor=0x10de Device=0x26b1 Luid=00000000:00007f98 MatchRequested=1 QueryHr=0x00000000
+LoadedUmdPath=C:\WINDOWS\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_cd32a67f736a39a1\osvgpu-wddm-umd.dll
+D3D11Options status=0x00000000 ConstantBufferOffsetting=0 ConstantBufferPartialUpdate=0 FeatureLevel11_0Create=0x887a0004
+factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain)=0x00000000
+WindowDisplay=\\.\DISPLAY1 Visible=1 Minimized=0
+GetContainingOutput=0x00000000
+GetOutputDesc=0x00000000
+SwapChainDisplay=\\.\DISPLAY1 Attached=1
+chain->GetDesc1(&actual)=0x00000000
+SwapEffect=4 BufferCount=2 Format=87
+chain->GetContainingOutput(&output)=0x00000000
+chain->SetFullscreenState(TRUE, output.Get())=0x887a0022
