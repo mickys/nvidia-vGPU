@@ -639,3 +639,71 @@ fn batch_combines_independent_refs_and_names_the_conflicting_pair() {
     assert!(!f.root.join("combine").exists());
     f.mains(&f.base);
 }
+
+impl Fixture {
+    fn merge_without_push(&mut self, refs: &[String]) -> String {
+        let remote = std::mem::take(&mut self.settings.publication.push_remote);
+        let (result, code) = self.run(refs, |tree, base, card| Ok(gate_result(tree, base, card, Status::Pass)));
+        assert_eq!(code, 0, "{}", result.summary);
+        self.settings.publication.push_remote = remote;
+        assert_eq!(command(&self.remote, &["rev-parse", MAIN]), self.base);
+        command(&self.src, &["rev-parse", MAIN])
+    }
+
+    fn proof(&self, reference: &str, commit: &str) -> PathBuf {
+        let job = self.entry(reference).merge_job.unwrap();
+        self.state.path(proof_path(&job, commit)).unwrap()
+    }
+}
+
+#[test]
+fn retry_refuses_swapped_proof_archives() {
+    let mut f = Fixture::new();
+    let refs = [f.queue(1, "first", "one"), f.queue(2, "second", "two")];
+    let tip = f.merge_without_push(&refs);
+    let first = command(&f.src, &["rev-parse", "main^"]);
+    let first_path = f.proof(&refs[0], &first);
+    let tip_path = f.proof(&refs[1], &tip);
+    let first_proof = fs::read(&first_path).unwrap();
+    let tip_proof = fs::read(&tip_path).unwrap();
+    fs::write(first_path, tip_proof).unwrap();
+    fs::write(tip_path, first_proof).unwrap();
+
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 4, "{}", retry.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+}
+
+#[test]
+fn retry_refuses_proof_moved_to_another_train() {
+    let mut f = Fixture::new();
+    let refs = [f.queue(1, "first", "one"), f.queue(2, "second", "two")];
+    let old_tip = f.merge_without_push(&refs);
+    let next = f.queue(3, "third", "three");
+    f.merge_without_push(std::slice::from_ref(&next));
+    let old_proof = f.proof(&refs[1], &old_tip);
+    let moved_proof = f.proof(&next, &old_tip);
+    assert_ne!(old_proof, moved_proof);
+    fs::rename(old_proof, moved_proof).unwrap();
+
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 4, "{}", retry.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+}
+
+#[test]
+fn retry_publishes_pending_commits_from_distinct_trains() {
+    let mut f = Fixture::new();
+    let refs = [f.queue(1, "first", "one"), f.queue(2, "second", "two")];
+    let old_tip = f.merge_without_push(&refs);
+    let next = f.queue(3, "third", "three");
+    let tip = f.merge_without_push(std::slice::from_ref(&next));
+    assert_ne!(f.entry(&refs[1]).merge_job, f.entry(&next).merge_job);
+    assert_eq!(command(&f.src, &["rev-parse", "main^"]), old_tip);
+    assert_eq!(command(&f.src, &["rev-parse", "main~3"]), f.base);
+
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 0, "{}", retry.summary);
+    assert_eq!(retry.block["merge"]["pushed"], true);
+    f.mains(&tip);
+}
