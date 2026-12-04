@@ -1,3 +1,4 @@
+use rounds_core::job::{self, ShownResult};
 use rounds_core::recovery::Registry;
 use rounds_core::result::{Caller, Role};
 use rounds_core::state::State;
@@ -7,7 +8,7 @@ use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds gen list | <name> [--check] [--path <work-clone>]";
+pub const USAGE: &str = "rounds work start <card> [--ref <queue-ref>]\nrounds work status [<path>]\nrounds work list\nrounds work drop <path> [--discard]\nrounds build --which <version>\nrounds toolchain <import|verify|list>\nrounds recover --retry <job-id>\nrounds status\nrounds result show <job-id>\nrounds gen list | <name> [--check] [--path <work-clone>]";
 
 #[derive(Serialize)]
 struct ErrorDocument<'a> {
@@ -32,6 +33,9 @@ struct Version {
 
 enum Command<'a> {
     Which(&'a str),
+    Retry(&'a str),
+    Overview,
+    ResultShow(&'a str),
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -132,6 +136,28 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             return Err(error(64, "expected toolchain import"));
         }
         let result = match command {
+            Some(Command::Retry(id)) => rounds_core::job::recover_retry(&state, &caller, id).and_then(|result| {
+                let output = if json {
+                    json_output(&result)?
+                } else {
+                    format!("{} {id}\n", result.outcome)
+                };
+                Ok((output, result.exit_code))
+            }),
+            Some(Command::ResultShow(id)) => job::show_result(&state, id).and_then(|result| {
+                let (summary, code) = match &result {
+                    ShownResult::Complete(doc) => (doc.summary.as_str(), doc.exit_code),
+                    ShownResult::Pending { state, .. } => (*state, 7),
+                };
+                Ok((
+                    if json {
+                        json_output(&result)?
+                    } else {
+                        format!("{summary}\n")
+                    },
+                    code,
+                ))
+            }),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => match toolchain.unwrap() {
@@ -201,6 +227,9 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    if args == ["status"] {
+        return Ok(Command::Overview);
+    }
     let [command, sub, tail @ ..] = args else {
         return Err(error(64, "expected a subcommand"));
     };
@@ -210,6 +239,20 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         && let Some(version) = version.to_str().filter(|_| is_path(version))
     {
         return Ok(Command::Which(version));
+    }
+    if command == "recover"
+        && sub == "--retry"
+        && let [id] = tail
+        && let Some(id) = id.to_str().filter(|id| rounds_core::job::job_id_kind(id).is_some())
+    {
+        return Ok(Command::Retry(id));
+    }
+    if command == "result"
+        && sub == "show"
+        && let [id] = tail
+        && let Some(id) = id.to_str().filter(|id| job::job_id_kind(id).is_some())
+    {
+        return Ok(Command::ResultShow(id));
     }
     if command != "work" {
         return Err(error(64, "invalid command"));
@@ -301,6 +344,21 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
 
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
     match command {
+        Command::Retry(_) | Command::ResultShow(_) => unreachable!("command returns its own exit code"),
+        Command::Overview => {
+            let status = job::status(state)?;
+            if json {
+                json_output(&status)
+            } else if status.attention.is_empty() {
+                Ok("No entries need attention\n".into())
+            } else {
+                Ok(status
+                    .attention
+                    .iter()
+                    .map(|entry| format!("{} {} {}\n", entry.kind, entry.id, entry.reason))
+                    .collect())
+            }
+        }
         Command::Which(version) => {
             if caller.role == Role::Publisher {
                 return Err(error(2, "role publisher may not call build --which"));

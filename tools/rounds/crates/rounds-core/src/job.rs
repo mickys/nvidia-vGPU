@@ -7,19 +7,25 @@ use crate::sys_unix::{kill_group, statvfs};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+mod wine;
+use wine::stop_wine;
+pub use wine::{WineStop, WineStopDetail};
+
 const GIB: u64 = 1 << 30;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
+const DISK_LIMIT: u64 = 10 * GIB;
 const DISK_POLL: Duration = Duration::from_secs(10);
 
 pub struct Scheduler<'a> {
     state: &'a State,
-    _lock: File,
+    _lock: crate::state::StateLock,
     pub recovery_errors: std::collections::BTreeMap<String, io::Error>,
 }
 
@@ -170,7 +176,7 @@ impl JobKind {
     }
 }
 
-fn job_id_kind(id: &str) -> Option<&str> {
+pub fn job_id_kind(id: &str) -> Option<&str> {
     let (kind, tail) = id.split_once('-')?;
     JobKind::parse(kind)?;
     let (stamp, suffix) = tail.split_once('-')?;
@@ -223,6 +229,8 @@ struct Step {
     process: Option<Process>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -239,7 +247,8 @@ pub struct Job<'a> {
     record: JobRecord,
     result: Document,
     started: Instant,
-    _lock: File,
+    disk_limit: u64,
+    _lock: crate::state::StateLock,
 }
 
 impl<'a> Scheduler<'a> {
@@ -332,6 +341,7 @@ impl<'a> Scheduler<'a> {
             record,
             result: spec,
             started: Instant::now(),
+            disk_limit: DISK_LIMIT,
             _lock: lock,
         })
     }
@@ -520,7 +530,7 @@ impl<'a> Scheduler<'a> {
             }
             let lock_path = crate::work::reservation_path(self.state, &event.id)?;
             match self.state.lock_existing_path(&lock_path) {
-                Ok(lock) => lock.unlock()?,
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(true),
                 Err(error) => return Err(error),
@@ -571,18 +581,14 @@ impl<'a> Scheduler<'a> {
         {
             return Ok(());
         }
-        let published = paths.run.join("result.json");
-        if let Some(result) = read_json::<Document>(&published)? {
-            if result.job_id != event.id {
-                return Err(io::Error::other("published job ID mismatch"));
-            }
-            result.encode()?;
+        let evidence = classify_dead_job(&paths, event)?;
+        if let DeadJob::Published(result) = evidence {
             if paths.scratch.try_exists()? {
                 // The published run is immutable. Journal any Wine retry in
                 // the job directory, even when the archived journal exists.
                 let journal = paths.job.join("steps.jsonl");
-                stop_active_steps(&read_lines(&journal)?, &mut Vec::new(), |_| Ok(()))?;
-                cleanup_scratch(self.state, &paths, &result, &journal)?;
+                wine::stop_unfinished(&journal)?;
+                recover_wine(self.state, event, &paths, &result, &journal)?;
             }
             record_published_run(self.state, &paths, &result)?;
             if event.op == Op::Intent {
@@ -590,20 +596,11 @@ impl<'a> Scheduler<'a> {
             }
             return remove_job(self.state, event, &paths);
         }
-        let job_file = paths.job.join("job.json");
-        let archived_file = paths.log.join("job.json");
-        let record_path = if archived_file.try_exists()? {
-            &archived_file
-        } else {
-            &job_file
-        };
-        let record = read_json::<JobRecord>(record_path)?;
-        if let Some(mut record) =
-            record.filter(|record| event.op != Op::Intent || record_path != &job_file || record.state != "admitted")
-        {
-            if record_path == &archived_file {
-                completed_result(&record)?;
-            }
+        if let DeadJob::Archived(record) = evidence {
+            return finish(self.state, event, &paths, completed_result(&record)?, true);
+        }
+        let record_path = &paths.job.join("job.json");
+        if let DeadJob::Live(mut record) = evidence {
             let mut result = record.completed.clone().unwrap_or_else(|| record.spec.clone().result());
             let steps = steps_for(&paths)?;
             stop_job_steps(self.state, record_path, &mut record, &steps)?;
@@ -641,7 +638,7 @@ impl<'a> Scheduler<'a> {
                 event.bytes = Some(directory_size(&paths.job)?);
                 self.state.ledger()?.record(event, Op::Created)?;
             }
-            finish(self.state, event, &paths, &result)?;
+            finish(self.state, event, &paths, &result, true)?;
         } else if event.op == Op::Intent {
             let spec = {
                 let ledger = self.state.ledger()?;
@@ -653,10 +650,6 @@ impl<'a> Scheduler<'a> {
                     .and_then(|e| e.spec.clone())
                     .ok_or_else(|| io::Error::other("job intent has no spec"))?
             };
-            // A missing record cannot authorize removing evidence of a running step.
-            if !steps_for(&paths)?.is_empty() || paths.scratch.try_exists()? {
-                return Err(io::Error::other("job record missing after a step was recorded"));
-            }
             let pending: Pending = serde_json::from_value(spec)?;
             let mut result = pending.result();
             // An intent with no directory has no admitted job and normally needs only a failed line.
@@ -675,6 +668,191 @@ impl<'a> Scheduler<'a> {
         }
         Ok(())
     }
+}
+
+enum DeadJob {
+    Published(Box<Document>),
+    Archived(Box<JobRecord>),
+    Live(Box<JobRecord>),
+    BeforeStart,
+}
+
+fn classify_dead_job(paths: &JobPaths, event: &Event) -> io::Result<DeadJob> {
+    if event.path.as_deref() != Some(&paths.job) {
+        return Err(io::Error::other("job ledger path mismatch"));
+    }
+    if let Some(result) = read_json::<Document>(&paths.run.join("result.json"))? {
+        if result.job_id != event.id {
+            return Err(io::Error::other("published job ID mismatch"));
+        }
+        result.encode()?;
+        return Ok(DeadJob::Published(Box::new(result)));
+    }
+    if let Some(record) = read_json::<JobRecord>(&paths.log.join("job.json"))? {
+        if completed_result(&record)?.job_id != event.id {
+            return Err(io::Error::other("archived job ID mismatch"));
+        }
+        return Ok(DeadJob::Archived(Box::new(record)));
+    }
+    if let Some(record) = read_json::<JobRecord>(&paths.job.join("job.json"))? {
+        if record.state.starts_with("done:") || event.op != Op::Intent {
+            return Ok(DeadJob::Live(Box::new(record)));
+        }
+        if record.state != "admitted" {
+            return Err(io::Error::other("uncreated job has a running record"));
+        }
+    }
+    if event.op != Op::Intent {
+        return Err(io::Error::other(
+            "admitted job has no readable live or archived job record",
+        ));
+    }
+    if !steps_for(paths)?.is_empty() || paths.scratch.try_exists()? {
+        return Err(io::Error::other("job record missing after a step was recorded"));
+    }
+    Ok(DeadJob::BeforeStart)
+}
+
+#[derive(Serialize)]
+pub struct StatusReport {
+    schema: &'static str,
+    pub attention: Vec<Attention>,
+    exit_code: u8,
+}
+
+#[derive(Serialize)]
+pub struct Attention {
+    pub kind: String,
+    pub id: String,
+    path: Option<PathBuf>,
+    pub reason: &'static str,
+    detail: Option<serde_json::Value>,
+}
+
+pub fn status(state: &State) -> io::Result<StatusReport> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut created = BTreeSet::new();
+    let mut latest = BTreeMap::new();
+    for event in state.ledger_snapshot()? {
+        if event.kind == "job" && event.op == Op::Created {
+            created.insert(event.id.clone());
+        }
+        latest.insert((event.kind.clone(), event.id.clone()), event);
+    }
+    let mut attention = Vec::new();
+    for event in latest.into_values() {
+        let kept = event.op == Op::Failed && event.keep == Some(true);
+        let (reason, detail) = if kept {
+            (
+                "kept",
+                if event.kind == "job" {
+                    event.detail.as_ref().map(serde_json::to_value).transpose()?
+                } else {
+                    None
+                },
+            )
+        } else if event.kind == "job" && matches!(event.op, Op::Intent | Op::Created) {
+            let paths = JobPaths::new(state, &event.id)?;
+            if !paths.job.is_dir() {
+                continue;
+            }
+            let _lock = match state.lock_existing_path(&paths.job.join("job.lock")) {
+                Ok(lock) => Some(lock),
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && created.contains(&event.id) => continue,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            let Err(err) = classify_dead_job(&paths, &event) else {
+                continue;
+            };
+            ("internal", Some(serde_json::json!({"message": err.to_string()})))
+        } else {
+            continue;
+        };
+        attention.push(Attention {
+            kind: event.kind,
+            id: event.id,
+            path: event.path,
+            reason,
+            detail,
+        });
+    }
+    Ok(StatusReport {
+        schema: "rounds.status/1",
+        attention,
+        exit_code: 0,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ShownResult {
+    Complete(Box<Document>),
+    Pending {
+        schema: &'static str,
+        job_id: String,
+        exit_code: u8,
+        state: &'static str,
+        queue_position: Option<u64>,
+    },
+}
+
+pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::Error> {
+    let paths = JobPaths::new(state, id)?;
+    let path = paths.run.join("result.json");
+    if let Some(result) = read_json(&path)? {
+        return Ok(ShownResult::Complete(result));
+    }
+    let refuse = |reason| crate::work::Error {
+        code: 2,
+        reason,
+        detail: None,
+    };
+    let event = state
+        .ledger_snapshot()?
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "job" && event.id == id);
+    if event.as_ref().is_some_and(|event| {
+        event.op == Op::Failed
+            && event.keep == Some(true)
+            && event.detail.as_ref().is_some_and(|detail| detail.reason == "wine-stop")
+    }) {
+        if let Some(result) = read_json(&path)? {
+            return Ok(ShownResult::Complete(result));
+        }
+        return Err(refuse(format!(
+            "{id} is kept after a failed Wine stop (rounds recover --retry)"
+        )));
+    }
+    let record = read_json::<JobRecord>(&paths.job.join("job.json"))?;
+    if let Some(result) = read_json(&path)? {
+        return Ok(ShownResult::Complete(result));
+    }
+    let pending = if let Some(record) = record {
+        if record.state == "admitted" {
+            "admitted"
+        } else {
+            "running"
+        }
+    } else if state.path(format!("state/queue/{id}.json"))?.try_exists()? {
+        "queued"
+    } else if event.is_some_and(|event| matches!(event.op, Op::Intent | Op::Created)) {
+        "admitted"
+    } else if let Some(result) = read_json(&path)? {
+        return Ok(ShownResult::Complete(result));
+    } else {
+        return Err(refuse(format!("unknown job {id}")));
+    };
+    Ok(ShownResult::Pending {
+        schema: "rounds.pending/1",
+        job_id: id.into(),
+        exit_code: 7,
+        state: pending,
+        queue_position: None,
+    })
 }
 
 fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
@@ -709,6 +887,17 @@ impl Job<'_> {
         &self.paths.scratch
     }
 
+    /// Stop Wine using this job's prefix, toolchain and journal.
+    pub fn stop_wine(&mut self) -> io::Result<WineStop> {
+        stop_wine(
+            self.state,
+            &self.paths,
+            &self.record.spec.inputs.toolchain,
+            &self.record.spec.job_id,
+            &self.paths.job.join("steps.jsonl"),
+        )
+    }
+
     pub fn result_mut(&mut self) -> &mut Document {
         &mut self.result
     }
@@ -738,7 +927,16 @@ impl Job<'_> {
         if !step.program.is_absolute() || !gate.is_absolute() {
             return Err(invalid("step program and gate must be absolute"));
         }
-        let home = self.state.path(scratch.join("home"))?;
+        let home = step
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "HOME")
+            .map_or_else(|| scratch.join("home"), |(_, path)| PathBuf::from(path));
+        let home = self.state.path(home)?;
+        if !home.starts_with(&scratch) {
+            return Err(invalid("step HOME must be inside job scratch"));
+        }
         let temp = self.state.path(scratch.join("tmp"))?;
         let wine = self.state.path(scratch.join("wine"))?;
         let cargo = self.state.path(scratch.join("cargo-home"))?;
@@ -759,6 +957,7 @@ impl Job<'_> {
         append(
             &journal,
             &Step {
+                exit_code: None,
                 step: name.clone(),
                 op: StepOp::Spawning,
                 ts: utc_now(),
@@ -773,8 +972,16 @@ impl Job<'_> {
         #[cfg(not(test))]
         command.arg(STEP_GATE).arg(&step.program).args(&step.args);
         #[cfg(test)]
-        if gate == std::env::current_exe()? {
-            command.args(["--exact", "job::tests::step_child", "--nocapture"]);
+        if gate == Path::new("/bin/bash") {
+            // The test substitute executes on its main thread, like the CLI gate.
+            command
+                .args([
+                    "-c",
+                    r#"IFS= read -r -N 1 gate && [[ $gate == 1 ]] && exec "$@""#,
+                    "test-step-gate",
+                ])
+                .arg(&step.program)
+                .args(&step.args);
         } else {
             command.arg(STEP_GATE).arg(&step.program).args(&step.args);
         }
@@ -806,6 +1013,7 @@ impl Job<'_> {
             append(
                 &journal,
                 &Step {
+                    exit_code: None,
                     step: name.clone(),
                     op: StepOp::Start,
                     ts: started_utc.clone(),
@@ -828,10 +1036,11 @@ impl Job<'_> {
             match std::env::var("ROUNDS_TEST_CHECKPOINT").as_deref() {
                 Ok("multi-member") => {
                     let start = Instant::now();
-                    while group_members(pid)?.len() < 3 && start.elapsed() < Duration::from_secs(3) {
+                    while group_members(Path::new("/proc"), pid)?.len() < 3 && start.elapsed() < Duration::from_secs(3)
+                    {
                         std::thread::sleep(POLL);
                     }
-                    if group_members(pid)?.len() < 3 {
+                    if group_members(Path::new("/proc"), pid)?.len() < 3 {
                         return Err(io::Error::other("test group did not gain children"));
                     }
                     checkpoint("multi-member");
@@ -865,6 +1074,7 @@ impl Job<'_> {
         append(
             &journal,
             &Step {
+                exit_code: None,
                 step: name.clone(),
                 op: StepOp::End,
                 marker: None,
@@ -918,7 +1128,7 @@ impl Job<'_> {
             scope.spawn(move || {
                 loop {
                     let usage = self.disk_usage().or_else(|_| self.disk_usage());
-                    if !matches!(&usage, Ok((bytes, free)) if *bytes <= 10 * GIB && *free >= 100 * GIB) {
+                    if !matches!(&usage, Ok((bytes, free)) if *bytes <= self.disk_limit && *free >= 100 * GIB) {
                         let _ = report.send(usage);
                         break;
                     }
@@ -937,7 +1147,8 @@ impl Job<'_> {
     }
 
     fn disk_usage(&self) -> io::Result<(u64, u64)> {
-        let bytes = directory_size(&self.paths.job)?.saturating_add(directory_size(&self.paths.run)?);
+        let allocated = |metadata: &fs::Metadata| metadata.blocks().saturating_mul(512);
+        let bytes = tree_size(&self.paths.job, allocated)?.saturating_add(tree_size(&self.paths.run, allocated)?);
         Ok((bytes, statvfs(self.state.tmp())?.0))
     }
 
@@ -964,7 +1175,7 @@ impl Job<'_> {
                     stop_empty_group(group)?;
                 }
                 let (bytes, free_bytes) = self.disk_usage().or_else(|_| self.disk_usage())?;
-                if bytes > 10 * GIB || free_bytes < 100 * GIB {
+                if bytes > self.disk_limit || free_bytes < 100 * GIB {
                     return Ok(StepOutcome::DiskLimit { bytes, free_bytes });
                 }
                 return Ok(StepOutcome::Exited(status));
@@ -994,7 +1205,7 @@ impl Job<'_> {
         self.state.json(self.paths.job.join("job.json"), &self.record)?;
         checkpoint("done");
         let mut event = Event::path("job", &self.record.spec.job_id, &self.paths.job);
-        finish(self.state, &mut event, &self.paths, &self.result)?;
+        finish(self.state, &mut event, &self.paths, &self.result, false)?;
         Ok(self.result)
     }
 }
@@ -1031,12 +1242,16 @@ pub fn step_gate(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Erro
 }
 
 pub(crate) fn directory_size(path: &Path) -> io::Result<u64> {
+    tree_size(path, fs::Metadata::len)
+}
+
+fn tree_size(path: &Path, size_of: fn(&fs::Metadata) -> u64) -> io::Result<u64> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if vanished(&error) => return Ok(0),
         Err(error) => return Err(error),
     };
-    let mut size = metadata.len();
+    let mut size = size_of(&metadata);
     if metadata.is_dir() {
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
@@ -1045,7 +1260,7 @@ pub(crate) fn directory_size(path: &Path) -> io::Result<u64> {
         };
         for entry in entries {
             match entry {
-                Ok(entry) => size = size.saturating_add(directory_size(&entry.path())?),
+                Ok(entry) => size = size.saturating_add(tree_size(&entry.path(), size_of)?),
                 Err(error) if vanished(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -1060,26 +1275,33 @@ fn vanished(error: &io::Error) -> bool {
 
 pub(crate) struct ProcStat {
     pub(crate) pid: i32,
+    comm: String,
     pub(crate) pgid: i32,
     pub(crate) zombie: bool,
     pub(crate) starttime: u64,
 }
 
 pub(crate) fn proc_stat(pid: i32) -> io::Result<Option<ProcStat>> {
-    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+    proc_stat_at(Path::new("/proc"), pid)
+}
+
+fn proc_stat_at(proc_root: &Path, pid: i32) -> io::Result<Option<ProcStat>> {
+    let stat = match fs::read(proc_root.join(format!("{pid}/stat"))) {
         Ok(stat) => stat,
         Err(error) if vanished(&error) || error.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
         Err(error) => return Err(error),
     };
     let stat = String::from_utf8_lossy(&stat);
     let parsed = (|| {
-        let (_, fields) = stat.rsplit_once(") ")?;
+        let (name, fields) = stat.rsplit_once(") ")?;
+        let (_, comm) = name.split_once(" (")?;
         let mut fields = fields.split_whitespace();
         let zombie = fields.next()? == "Z";
         let pgid = fields.nth(1)?.parse().ok()?;
         let starttime = fields.nth(16)?.parse().ok()?;
         Some(ProcStat {
             pid,
+            comm: comm.into(),
             pgid,
             zombie,
             starttime,
@@ -1095,11 +1317,15 @@ fn proc_starttime(pid: i32) -> io::Result<Option<u64>> {
 }
 
 pub(crate) fn processes() -> io::Result<Vec<ProcStat>> {
+    processes_at(Path::new("/proc"))
+}
+
+fn processes_at(proc_root: &Path) -> io::Result<Vec<ProcStat>> {
     let mut processes = Vec::new();
-    for entry in fs::read_dir("/proc")? {
+    for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
         if let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok())
-            && let Some(stat) = proc_stat(pid)?
+            && let Some(stat) = proc_stat_at(proc_root, pid)?
         {
             processes.push(stat);
         }
@@ -1115,15 +1341,41 @@ pub(crate) fn signal_group(pgid: i32, signal: i32) -> io::Result<bool> {
     }
 }
 
-fn group_members(pgid: i32) -> io::Result<Vec<ProcStat>> {
-    Ok(processes()?.into_iter().filter(|stat| stat.pgid == pgid).collect())
+fn group_members(proc_root: &Path, pgid: i32) -> io::Result<Vec<ProcStat>> {
+    Ok(processes_at(proc_root)?
+        .into_iter()
+        .filter(|stat| stat.pgid == pgid)
+        .collect())
+}
+
+fn group_is_empty(proc_root: &Path, members: &[ProcStat]) -> io::Result<bool> {
+    for member in members {
+        if !member.zombie || !zombie_exited(proc_root, member.pid)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn zombie_exited(proc_root: &Path, pid: i32) -> io::Result<bool> {
+    match fs::read_dir(proc_root.join(format!("{pid}/task"))) {
+        Ok(mut tasks) => {
+            if tasks.nth(1).transpose()?.is_some() {
+                return Ok(false);
+            }
+        }
+        Err(error) if vanished(&error) => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    // A worker can become the leader between the group scan and the task count.
+    Ok(proc_stat_at(proc_root, pid)?.is_none_or(|stat| stat.zombie))
 }
 
 fn wait_empty(pgid: i32) -> io::Result<Vec<i32>> {
     let start = Instant::now();
     loop {
-        let members = group_members(pgid)?;
-        if members.iter().all(|member| member.zombie) {
+        let members = group_members(Path::new("/proc"), pgid)?;
+        if group_is_empty(Path::new("/proc"), &members)? {
             return Ok(members.into_iter().map(|member| member.pid).collect());
         }
         if start.elapsed() >= LOCK_WAIT {
@@ -1147,7 +1399,7 @@ pub(crate) fn terminate_group(pgid: i32) -> io::Result<()> {
     if signal_group(pgid, libc::SIGTERM)? {
         let started = Instant::now();
         while started.elapsed() < TERM_GRACE {
-            if group_members(pgid)?.iter().all(|member| member.zombie) {
+            if group_is_empty(Path::new("/proc"), &group_members(Path::new("/proc"), pgid)?)? {
                 return Ok(());
             }
             std::thread::sleep(POLL);
@@ -1169,26 +1421,30 @@ pub(crate) fn stop_child(child: &mut Child, graceful: bool) -> io::Result<()> {
 }
 
 fn recorded_group(process: &Process, marker: Option<&str>) -> io::Result<Option<i32>> {
+    recorded_group_at(Path::new("/proc"), process, marker)
+}
+
+fn recorded_group_at(proc_root: &Path, process: &Process, marker: Option<&str>) -> io::Result<Option<i32>> {
     if process.pid != process.pgid || process.pgid <= 1 {
         return Err(io::Error::other("invalid recorded process group"));
     }
-    let members = group_members(process.pgid)?;
-    if members.iter().all(|member| member.zombie) {
+    let members = group_members(proc_root, process.pgid)?;
+    if group_is_empty(proc_root, &members)? {
         return Ok(None);
     }
-    if let Some(leader) = proc_stat(process.pid)? {
+    if let Some(leader) = proc_stat_at(proc_root, process.pid)? {
         return Ok((leader.starttime == process.starttime && !members.is_empty()).then_some(process.pgid));
     }
     if let Some(marker) = marker
-        && marked_groups(marker)?.contains(&process.pgid)
+        && marked_groups_at(proc_root, marker)?.contains(&process.pgid)
     {
         return Ok(Some(process.pgid));
     }
-    let members: Vec<_> = group_members(process.pgid)?
+    let members: Vec<_> = group_members(proc_root, process.pgid)?
         .into_iter()
         .filter(|member| !member.zombie)
         .map(|member| {
-            let cmdline = fs::read(format!("/proc/{}/cmdline", member.pid))
+            let cmdline = fs::read(proc_root.join(format!("{}/cmdline", member.pid)))
                 .map(|bytes| {
                     String::from_utf8_lossy(&bytes)
                         .trim_end_matches('\0')
@@ -1209,19 +1465,23 @@ fn recorded_group(process: &Process, marker: Option<&str>) -> io::Result<Option<
 }
 
 fn marked_groups(marker: &str) -> io::Result<std::collections::BTreeSet<i32>> {
+    marked_groups_at(Path::new("/proc"), marker)
+}
+
+fn marked_groups_at(proc_root: &Path, marker: &str) -> io::Result<std::collections::BTreeSet<i32>> {
     let own_pid = i32::try_from(std::process::id()).map_err(io::Error::other)?;
-    let own_group = proc_stat(own_pid)?
+    let own_group = proc_stat_at(proc_root, own_pid)?
         .ok_or_else(|| io::Error::other("missing tool process"))?
         .pgid;
     let marker = format!("ROUNDS_STEP={marker}");
     let mut groups = std::collections::BTreeSet::new();
-    for stat in processes()? {
+    for stat in processes_at(proc_root)? {
         if stat.zombie || stat.pgid <= 1 || stat.pgid == own_group {
             continue;
         }
-        match fs::read(format!("/proc/{}/environ", stat.pid)) {
+        match fs::read(proc_root.join(format!("{}/environ", stat.pid))) {
             Ok(env) if env.split(|byte| *byte == 0).any(|entry| entry == marker.as_bytes()) => {
-                if proc_stat(stat.pid)?
+                if proc_stat_at(proc_root, stat.pid)?
                     .is_some_and(|current| current.starttime == stat.starttime && current.pgid == stat.pgid)
                 {
                     groups.insert(stat.pgid);
@@ -1335,73 +1595,6 @@ fn stop_active_steps(
     Ok(())
 }
 
-fn stop_wine(state: &State, paths: &JobPaths, document: &Document, journal: &Path) -> io::Result<()> {
-    let prefix = state.path(paths.scratch.join("wine"))?;
-    if !prefix.try_exists()? {
-        return Ok(());
-    }
-    let digest = &document.inputs.toolchain;
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err(io::Error::other("invalid Wine toolchain digest"));
-    }
-    let toolchains = state.path("toolchain")?;
-    state.path(toolchains.join(digest))?;
-    // Cleanup depends on the recorded executable inventory, including during recovery.
-    let server = crate::toolchain::Verified::open_inventory(&toolchains, digest)?.program("wineserver")?;
-    let journal = state.path(journal)?;
-    let marker = format!(
-        "{}:{}",
-        document.job_id,
-        read_lines::<Step>(&journal)?
-            .iter()
-            .filter(|s| s.op == StepOp::Spawning)
-            .count()
-    );
-    let mut entry = Step {
-        step: "wineserver -k".into(),
-        ts: utc_now(),
-        op: StepOp::Spawning,
-        marker: Some(marker.clone()),
-        process: None,
-    };
-    append(&journal, &entry)?;
-    let mut child = Command::new(server)
-        .arg("-k")
-        .env_clear()
-        .env("ROUNDS_STEP", marker)
-        .env("WINEPREFIX", &prefix)
-        .env("HOME", paths.scratch.join("home"))
-        .env("TMPDIR", paths.scratch.join("tmp"))
-        .current_dir(&paths.scratch)
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    checkpoint("wine-spawned");
-    let deadline = Instant::now() + LOCK_WAIT;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let group = i32::try_from(child.id()).map_err(io::Error::other)?;
-            if let Some(marker) = &entry.marker
-                && marked_groups(marker)?.contains(&group)
-            {
-                stop_empty_group(group)?;
-            }
-            return if status.success() {
-                entry.op = StepOp::End;
-                entry.ts = utc_now();
-                append(&journal, &entry)
-            } else {
-                Err(io::Error::other(format!("wineserver -k failed: {status}")))
-            };
-        }
-        if Instant::now() >= deadline {
-            stop_child(&mut child, false)?;
-            return Err(io::Error::other("wineserver -k timed out"));
-        }
-        std::thread::sleep(POLL);
-    }
-}
-
 fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
@@ -1477,14 +1670,14 @@ fn write_result(state: &State, paths: &JobPaths, document: &Document) -> io::Res
     record_published_run(state, paths, document)
 }
 
-fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Document) -> io::Result<()> {
+fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Document, recovery: bool) -> io::Result<()> {
     run_intent(state, paths, document)?;
     checkpoint("run-intent");
     fs::create_dir_all(&paths.log)?;
     for name in ["steps.jsonl", "job.json"] {
         let source = state.path(paths.job.join(name))?;
         let destination = state.path(paths.log.join(name))?;
-        if source.try_exists()? {
+        if source.try_exists()? && !(recovery && name == "steps.jsonl" && destination.try_exists()?) {
             fs::rename(source, destination)?;
             checkpoint(match name {
                 "job.json" => "job-archived",
@@ -1502,7 +1695,13 @@ fn finish(state: &State, event: &mut Event, paths: &JobPaths, document: &Documen
     if result.job_id != event.id {
         return Err(io::Error::other("archived job ID mismatch"));
     }
-    cleanup_scratch(state, paths, result, &paths.log.join("steps.jsonl"))?;
+    if recovery {
+        let journal = step_journal(paths)?;
+        wine::stop_unfinished(&journal)?;
+        recover_wine(state, event, paths, result, &journal)?;
+    } else {
+        cleanup_scratch(state, paths, result, &paths.log.join("steps.jsonl"))?;
+    }
     clean_temps(state, &paths.run)?;
     write_result(state, paths, result)?;
     checkpoint("result");
@@ -1517,8 +1716,61 @@ fn completed_result(record: &JobRecord) -> io::Result<&Document> {
         .ok_or_else(|| io::Error::other("archived job record is incomplete"))
 }
 
+fn recover_wine(
+    state: &State,
+    event: &mut Event,
+    paths: &JobPaths,
+    result: &Document,
+    journal: &Path,
+) -> io::Result<()> {
+    let digest = &result.inputs.toolchain;
+    let report = stop_wine(state, paths, digest, &result.job_id, journal)?;
+    if let Some(detail) = report.detail(digest, 0) {
+        event.keep = Some(true);
+        let error = detail.error();
+        event.detail = Some(detail);
+        state.ledger()?.record(event, Op::Failed)?;
+        return Err(error);
+    }
+    checkpoint("wine-stopped");
+    state.remove(&paths.scratch)?;
+    checkpoint("scratch-removed");
+    Ok(())
+}
+
+/// §4.0 error document for a job whose final Wine stop did not succeed.
+#[derive(Debug, Serialize)]
+pub struct WineStopError {
+    schema: &'static str,
+    exit_code: u8,
+    name: &'static str,
+    reason: String,
+    usage: Option<()>,
+    job_id: String,
+    detail: Option<()>,
+}
+
+impl std::fmt::Display for WineStopError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for WineStopError {}
+
 fn cleanup_scratch(state: &State, paths: &JobPaths, result: &Document, journal: &Path) -> io::Result<()> {
-    stop_wine(state, paths, result, journal)?;
+    let report = stop_wine(state, paths, &result.inputs.toolchain, &result.job_id, journal)?;
+    if let Some(detail) = report.detail(&result.inputs.toolchain, 0) {
+        return Err(io::Error::other(WineStopError {
+            schema: "rounds.error/1",
+            exit_code: 70,
+            name: "internal",
+            reason: detail.error().to_string(),
+            usage: None,
+            job_id: result.job_id.clone(),
+            detail: None,
+        }));
+    }
     checkpoint("wine-stopped");
     state.remove(&paths.scratch)?;
     checkpoint("scratch-removed");
@@ -1557,3 +1809,139 @@ pub(crate) fn checkpoint(_stage: &str) {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug, Serialize)]
+pub struct RecoverRetry {
+    schema: &'static str,
+    job_id: String,
+    pub outcome: &'static str,
+    case: u8,
+    wine_stop: WineStop,
+    result: Option<RetryResult>,
+    retries: u64,
+    pub exit_code: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct RetryResult {
+    path: PathBuf,
+    sha256: String,
+}
+
+pub fn recover_retry(
+    state: &State,
+    caller: &crate::result::Caller,
+    id: &str,
+) -> Result<RecoverRetry, crate::work::Error> {
+    use crate::result::Role;
+    use crate::work::Error;
+
+    let error = |code, reason: String| Error {
+        code,
+        reason,
+        detail: None,
+    };
+    if job_id_kind(id).is_none() {
+        return Err(error(64, "invalid job ID".into()));
+    }
+    if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return Err(error(2, "role may not call recover --retry".into()));
+    }
+    let _scheduler = state.scheduler()?;
+    let paths = JobPaths::new(state, id)?;
+    let (mut event, pending) = {
+        let ledger = state.ledger()?;
+        let entries = || {
+            ledger
+                .events()
+                .iter()
+                .rev()
+                .filter(|event| event.kind == "job" && event.id == id)
+        };
+        let event = entries()
+            .next()
+            .filter(|event| {
+                event.op == Op::Failed
+                    && event.keep == Some(true)
+                    && event.detail.as_ref().is_some_and(|detail| detail.reason == "wine-stop")
+            })
+            .cloned()
+            .ok_or_else(|| error(2, format!("{id} is not a job kept after a failed Wine stop")))?;
+        let pending = entries()
+            .find(|event| event.op == Op::Intent)
+            .and_then(|event| event.spec.clone());
+        (event, pending)
+    };
+    if !paths.job.try_exists()? {
+        return Err(error(2, format!("tmp/jobs/{id} is missing")));
+    }
+    let _job_lock = match state.lock_existing_path(&paths.job.join("job.lock")) {
+        Ok(lock) => Some(lock),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(error(2, "job lock held".into())),
+        Err(err) => return Err(err.into()),
+    };
+    let run = || -> io::Result<RecoverRetry> {
+        if event.path.as_deref() != Some(&paths.job) {
+            return Err(invalid("job ledger path mismatch"));
+        }
+        let path = paths.run.join("result.json");
+        let (case, document) = if let Some(result) = read_json::<Document>(&path)? {
+            (1, result)
+        } else {
+            let record = read_json::<JobRecord>(&paths.log.join("job.json"))?
+                .ok_or_else(|| invalid("archived job record missing"))?;
+            (2, completed_result(&record)?.clone())
+        };
+        if document.job_id != id {
+            return Err(invalid("completed job ID mismatch"));
+        }
+        document.encode()?;
+        let pending: Pending = serde_json::from_value(pending.ok_or_else(|| invalid("job intent has no spec"))?)?;
+        if pending.job_id != id {
+            return Err(invalid("pending job ID mismatch"));
+        }
+        let digest = &pending.inputs.toolchain;
+        let journal = if case == 1 {
+            paths.job.join("steps.jsonl")
+        } else {
+            step_journal(&paths)?
+        };
+        wine::stop_unfinished(&journal)?;
+        let report = wine::attempt(state, &paths, digest, id, &journal, wine::RETRY_STEP)?;
+        let retries = event.detail.as_ref().expect("eligible event has detail").retries;
+        let mut output = RecoverRetry {
+            schema: "rounds.recover/1",
+            job_id: id.into(),
+            outcome: "released",
+            case,
+            wine_stop: report,
+            result: None,
+            retries,
+            exit_code: 0,
+        };
+        if output.wine_stop.cause.is_some() {
+            output.retries = retries.checked_add(1).ok_or_else(|| invalid("Wine retries overflow"))?;
+            event.detail = output.wine_stop.detail(digest, output.retries);
+            state.ledger()?.record(&mut event, Op::Failed)?;
+            output.outcome = "kept";
+            output.exit_code = 4;
+        } else {
+            state.remove(&paths.scratch)?;
+            checkpoint("scratch-removed");
+            if case == 2 {
+                write_result(state, &paths, &document)?;
+            } else {
+                record_published_run(state, &paths, &document)?;
+            }
+            checkpoint("result");
+            output.result = Some(RetryResult {
+                sha256: crate::sha256_file(&path)?,
+                path,
+            });
+            remove_job(state, &mut event, &paths)?;
+        }
+        Ok(output)
+    };
+    run().map_err(|err| error(70, err.to_string()))
+}

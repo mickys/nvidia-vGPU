@@ -47,6 +47,7 @@ fn reports_version() {
 mod work {
     use serde_json::Value;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
@@ -132,6 +133,31 @@ mod work {
                     "args: {args:?}, agent: {agent:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn recover_retry_audits_role_and_eligibility_refusals() {
+        let test = Fixture::new("recover-retry");
+        let id = "gate-20261204T041000Z-12345678";
+        for (role, expected) in [("worker", "role may not call"), ("coordinator", "is not a job kept")] {
+            let output = test
+                .command("alice")
+                .env("ROUNDS_ROLE", role)
+                .args(["--json", "recover", "--retry", id])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["schema"], "rounds.error/1");
+            assert!(json["reason"].as_str().unwrap().contains(expected));
+        }
+        let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
+        let rows: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["exit_code"], 2);
+            assert!(row["job_id"].is_null());
         }
     }
 
@@ -730,6 +756,31 @@ mod work {
         assert_eq!(rows[0]["name"], digest);
     }
 
+    fn step_gate_with_byte(byte: u8, program: &str, args: &[&str]) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rounds"))
+            .args(["__rounds-local-step", program])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&[byte]).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn step_gate_rejects_zero() {
+        let output = step_gate_with_byte(b'0', "/usr/bin/true", &[]);
+        assert_eq!(output.status.code(), Some(4));
+    }
+
+    #[test]
+    fn released_step_gate_uses_null_stdin() {
+        let output = step_gate_with_byte(b'1', "/usr/bin/readlink", &["/proc/self/fd/0"]);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"/dev/null\n");
+    }
+
     #[test]
     fn unopened_step_gate_never_executes() {
         let status = Command::new(env!("CARGO_BIN_EXE_rounds"))
@@ -851,4 +902,17 @@ mod generator_multicall {
         assert!(String::from_utf8_lossy(&result.stderr).contains("missing/out"));
         assert!(!scratch.0.join("missing").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn recover_retry_malformed_id_is_a_usage_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+        .args(["--json", "recover", "--retry", "../bad"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(64));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["schema"], "rounds.error/1");
+    assert_eq!(json["exit_code"], 64);
 }

@@ -1345,4 +1345,124 @@ mod tests {
             ]
         );
     }
+
+    /// Build a toolchain under `parent/toolchains/` from `entries`; `inside` creates root-relative files and links.
+    fn review_toolchain(parent: &Path, entries: &Entries, inside: &[(&str, Option<&str>, &[u8])]) -> (PathBuf, String) {
+        let toolchains = parent.join("toolchains");
+        fs::create_dir_all(&toolchains).unwrap();
+        let manifest = manifest_text(entries).unwrap();
+        let digest = sha256(manifest.as_bytes()).unwrap();
+        let root = toolchains.join(&digest);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for (path, link, bytes) in inside {
+            let full = root.join(path);
+            match link {
+                Some(target) => symlink(target, &full).unwrap(),
+                None => {
+                    fs::write(&full, bytes).unwrap();
+                    fs::set_permissions(&full, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+        }
+        for (name, bytes) in [(MANIFEST, manifest.as_bytes()), (DIGEST, digest.as_bytes())] {
+            let path = root.join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+        (toolchains, digest)
+    }
+
+    fn review_cleanup(toolchains: &Path) {
+        for entry in fs::read_dir(toolchains).unwrap().flatten() {
+            if entry.path().is_dir() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700)).unwrap();
+                let _ = fs::set_permissions(entry.path().join("bin"), fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    fn sys(path: &Path, bytes: &[u8], mode: u32) -> ((&'static str, PathBuf), String) {
+        (
+            ("system", path.into()),
+            format!("{}  {mode:03o}", sha256(bytes).unwrap()),
+        )
+    }
+
+    #[test]
+    fn review_chain_length_matches_kernel_limit() {
+        for (links, ok) in [(40usize, true), (41, false)] {
+            let temp = Temporary::new();
+            let bytes = b"#!/bin/sh\nexit 0\n";
+            let hash = sha256(&bytes[..]).unwrap();
+            let mut entries = Entries::from([(("file", "bin/end".into()), format!("{hash}  555"))]);
+            let mut inside: Vec<(String, Option<String>)> = vec![("bin/end".into(), None)];
+            // bin/wineserver -> l1 -> l2 ... -> end ; `links` symlinks in total.
+            let names: Vec<String> = std::iter::once("wineserver".to_string())
+                .chain((1..links).map(|i| format!("l{i}")))
+                .collect();
+            for (i, name) in names.iter().enumerate() {
+                let target = names.get(i + 1).cloned().unwrap_or_else(|| "end".into());
+                entries.insert(("link", format!("bin/{name}").into()), target.clone());
+                inside.push((format!("bin/{name}"), Some(target)));
+            }
+            let borrowed: Vec<(&str, Option<&str>, &[u8])> = inside
+                .iter()
+                .map(|(p, l)| (p.as_str(), l.as_deref(), &bytes[..]))
+                .collect();
+            let (toolchains, digest) = review_toolchain(&temp.0, &entries, &borrowed);
+            let verified = Verified::open_inventory(&toolchains, &digest).unwrap();
+            let program = verified.program("wineserver");
+            assert_eq!(program.is_ok(), ok, "links={links}");
+            review_cleanup(&toolchains);
+        }
+    }
+
+    #[test]
+    fn review_unlisted_directory_link_outside_root_is_refused() {
+        let temp = Temporary::new();
+        let host = temp.0.join("host");
+        fs::create_dir_all(host.join("real")).unwrap();
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        fs::write(host.join("real/ws"), bytes).unwrap();
+        fs::set_permissions(host.join("real/ws"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("real", host.join("alias")).unwrap();
+        let via = host.join("alias/ws");
+        let entries = Entries::from([
+            (("link", "bin/wineserver".into()), via.to_str().unwrap().into()),
+            sys(&host.join("real/ws"), bytes, 0o755),
+        ]);
+        let (toolchains, digest) = review_toolchain(
+            &temp.0,
+            &entries,
+            &[("bin/wineserver", Some(via.to_str().unwrap()), b"")],
+        );
+        let verified = Verified::open_inventory(&toolchains, &digest).unwrap();
+        assert!(verified.program("wineserver").is_err(), "unlisted dir link accepted");
+        review_cleanup(&toolchains);
+    }
+
+    #[test]
+    fn review_non_executable_terminal_is_refused() {
+        let temp = Temporary::new();
+        let host = temp.0.join("host");
+        fs::create_dir_all(&host).unwrap();
+        let bytes = b"#!/bin/sh\nexit 0\n";
+        let target = host.join("ws");
+        fs::write(&target, bytes).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let entries = Entries::from([
+            (("link", "bin/wineserver".into()), target.to_str().unwrap().into()),
+            sys(&target, bytes, 0o644),
+        ]);
+        let (toolchains, digest) = review_toolchain(
+            &temp.0,
+            &entries,
+            &[("bin/wineserver", Some(target.to_str().unwrap()), b"")],
+        );
+        let verified = Verified::open_inventory(&toolchains, &digest).unwrap();
+        assert!(verified.program("wineserver").is_err());
+        review_cleanup(&toolchains);
+    }
 }

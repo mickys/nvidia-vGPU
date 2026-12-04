@@ -92,7 +92,7 @@ impl State {
         Ok(resolved)
     }
 
-    pub fn lock(&self, name: &str, wait: Duration) -> io::Result<File> {
+    pub fn lock(&self, name: &str, wait: Duration) -> io::Result<StateLock> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(invalid("invalid lock name"));
         }
@@ -101,7 +101,7 @@ impl State {
 
     /// One nonblocking attempt at the lock shared by import, recovery and GC.
     /// A caller must keep the returned file open while accessing toolchain state.
-    pub fn try_toolchain_lock(&self) -> io::Result<Option<File>> {
+    pub fn try_toolchain_lock(&self) -> io::Result<Option<StateLock>> {
         match self.lock("toolchain", Duration::ZERO) {
             Ok(lock) => Ok(Some(lock)),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
@@ -109,14 +109,14 @@ impl State {
         }
     }
 
-    pub fn lock_path(&self, path: &Path, wait: Duration) -> io::Result<File> {
+    pub fn lock_path(&self, path: &Path, wait: Duration) -> io::Result<StateLock> {
         let path = self.path(path)?;
         fs::create_dir_all(parent(&path)?)?;
         let file = open_state(&path)?;
         Self::lock_file(file, &path, wait)
     }
 
-    pub(crate) fn lock_existing_path(&self, path: &Path) -> io::Result<File> {
+    pub(crate) fn lock_existing_path(&self, path: &Path) -> io::Result<StateLock> {
         let path = self.path(path)?;
         let file = OpenOptions::new()
             .read(true)
@@ -126,11 +126,11 @@ impl State {
         Self::lock_file(file, &path, Duration::ZERO)
     }
 
-    fn lock_file(file: File, path: &Path, wait: Duration) -> io::Result<File> {
+    fn lock_file(file: File, path: &Path, wait: Duration) -> io::Result<StateLock> {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(StateLock(file)),
                 Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -192,7 +192,7 @@ impl State {
         }
     }
 
-    pub fn publish(&self, partial: &Path, destination: &Path, lock: &File) -> io::Result<bool> {
+    pub fn publish(&self, partial: &Path, destination: &Path, lock: &StateLock) -> io::Result<bool> {
         let _publication_lock = lock;
         let partial = self.path(partial)?;
         let destination = self.path(destination)?;
@@ -209,10 +209,14 @@ impl State {
         Ok(true)
     }
 
+    pub(crate) fn ledger_snapshot(&self) -> io::Result<Vec<Event>> {
+        read_lines(&self.path("state/ledger.jsonl")?)
+    }
+
     pub fn ledger(&self) -> io::Result<Ledger<'_>> {
         let lock = self.lock("ledger", Duration::from_secs(30))?;
         let path = self.path("state/ledger.jsonl")?;
-        let events = read_lines(&path)?;
+        let events = self.ledger_snapshot()?;
         Ok(Ledger {
             path,
             events,
@@ -338,6 +342,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<crate::job::WineStopDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card: Option<u32>,
@@ -360,6 +366,7 @@ impl Event {
             git_ref: None,
             spec: None,
             keep: None,
+            detail: None,
             bytes: None,
             card: None,
             owner: None,
@@ -367,10 +374,32 @@ impl Event {
     }
 }
 
+/// An exclusive state lock. Unlock the open description even if a concurrent
+/// fork inherited it before the child's close-on-exec ran.
+#[derive(Debug)]
+pub struct StateLock(File);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+impl StateLock {
+    pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inherited_file(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
+}
+
 pub struct Ledger<'a> {
     path: PathBuf,
     events: Vec<Event>,
-    _lock: File,
+    _lock: StateLock,
     state: &'a State,
 }
 
@@ -415,6 +444,7 @@ impl Ledger<'_> {
         }
         if op != Op::Failed {
             event.keep = None;
+            event.detail = None;
         }
         if !matches!(op, Op::Created | Op::Removed) {
             event.bytes = None;

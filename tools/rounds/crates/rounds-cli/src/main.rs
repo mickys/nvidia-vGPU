@@ -99,8 +99,18 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         [first, ..]
-            if ["--json", "--root", "work", "build", "toolchain", "gen"]
-                .contains(&first.to_str().unwrap_or_default()) =>
+            if [
+                "--json",
+                "--root",
+                "work",
+                "build",
+                "toolchain",
+                "recover",
+                "status",
+                "result",
+                "gen",
+            ]
+            .contains(&first.to_str().unwrap_or_default()) =>
         {
             return ExitCode::from(local::run(&args));
         }

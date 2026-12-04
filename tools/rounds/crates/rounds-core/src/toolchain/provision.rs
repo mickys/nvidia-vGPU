@@ -131,7 +131,7 @@ fn publish(
     state: &State,
     scratch: &Path,
     toolchains: &Path,
-    lock: &File,
+    lock: &crate::state::StateLock,
     root: &Path,
     digest: String,
 ) -> io::Result<String> {
