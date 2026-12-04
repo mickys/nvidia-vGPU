@@ -1,5 +1,5 @@
 $(BUILD)/fake-wdk/test_wddm_ringlog.o: tests/host/test_wddm_ringlog.c \
-		$(BUILD)/fake-wdk/switch.config
+		src/um/osvgpu_ringlog_snapshot.h $(BUILD)/fake-wdk/switch.config
 	$(fake-wdk-compile) -pthread
 
 $(BUILD)/c_test_wddm_ringlog: $(BUILD)/fake-wdk/test_wddm_ringlog.o $(FAKE_WDK_OBJECTS)

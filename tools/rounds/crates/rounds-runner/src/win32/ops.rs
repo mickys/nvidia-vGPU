@@ -46,6 +46,58 @@ pub(super) fn tool_failed(output: &Execution) -> Failure {
     failure
 }
 
+fn read_ringlog(path: &Path, output: &Execution) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| tool_failed(output))?
+        .take(rounds_core::ringlog::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn collect_ringlog(
+    package: &Path,
+    scratch_dir: &Path,
+    id: u64,
+    run: impl FnOnce(String, Vec<String>) -> Result<Execution, Failure>,
+) -> Result<Reply, Failure> {
+    let program = package.join("osvgpu-ringlog.exe");
+    check_reparse(&program)?;
+    match fs::metadata(&program) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Failure::new(ErrorCode::NoProvider, "ringlog provider absent"));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(Failure::new(ErrorCode::ToolFailed, "ringlog provider is not a file"));
+        }
+        Ok(_) => {}
+    }
+    let scratch = ScratchFile {
+        file: None,
+        path: scratch_dir.join(format!("ringlog-{id}.bin")),
+    };
+    match fs::remove_file(&scratch.path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let output = run(
+        program.to_string_lossy().into_owned(),
+        vec!["--out".into(), scratch.path.to_string_lossy().into_owned()],
+    )?;
+    let events = rounds_runner::portable::ringlog_events(output.exit_code, &output.stdout)
+        .ok_or_else(|| tool_failed(&output))?;
+    let bytes = read_ringlog(&scratch.path, &output)?;
+    if !rounds_core::ringlog::decode(&bytes).is_ok_and(|(count, _)| count == events) {
+        return Err(tool_failed(&output));
+    }
+    Ok(Reply {
+        result: json!({"events":events}),
+        payload: Some(Box::new(io::Cursor::new(bytes))),
+    })
+}
+
 pub(super) fn text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.get(1) == Some(&0) {
         let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
@@ -449,28 +501,9 @@ impl Windows {
             "ringlog" => {
                 let args: Ringlog = arguments(args)?;
                 let package = self.allowed_path(&args.package_guest_dir, false)?;
-                let program = package.join("osvgpu-ringlog.exe");
-                check_reparse(&program)?;
-                if !program.is_file() {
-                    return Err(Failure::new(ErrorCode::NoProvider, "ringlog provider absent"));
-                }
-                let path = self.scratch.join("ringlog");
-                let output = self.run_system(
-                    program.to_string_lossy().into_owned(),
-                    vec!["--out".into(), path.to_string_lossy().into_owned()],
-                    started,
-                    timeout,
-                )?;
-                if output.exit_code != 0 {
-                    return Err(tool_failed(&output));
-                }
-                let raw = text(&output.stdout);
-                let events: u32 = raw
-                    .trim_end()
-                    .strip_prefix("EVENTS ")
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(|| tool_failed(&output))?;
-                scratch_result(path, json!({"events":events}))
+                collect_ringlog(&package, &self.scratch, id, |program, args| {
+                    self.run_system(program, args, started, timeout)
+                })
             }
             "cleanup" => {
                 if args.get("keep_job_id").is_none() {
@@ -734,4 +767,106 @@ fn dumps() -> Result<Value, Failure> {
         result.push(json!({"guest_path":path,"kind":kind,"bytes":meta.len(),"mtime_utc":mtime}));
     }
     Ok(json!({"dumps":result}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(stdout: &[u8]) -> Execution {
+        Execution {
+            exit_code: 0,
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    struct RinglogDir(PathBuf);
+
+    impl RinglogDir {
+        fn new(case: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("ringlog-{case}-{}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for RinglogDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ringlog_provider_lookup_errors() {
+        let dir = RinglogDir::new("lookup");
+        let run = |_, _| panic!("unusable provider launched");
+        let absent = collect_ringlog(&dir.0, &dir.0, 1, run).err().unwrap();
+        assert_eq!(absent.code, ErrorCode::NoProvider);
+
+        fs::create_dir(dir.0.join("osvgpu-ringlog.exe")).unwrap();
+        let directory = collect_ringlog(&dir.0, &dir.0, 1, run).err().unwrap();
+        assert_eq!(directory.code, ErrorCode::ToolFailed);
+
+        let invalid = dir.0.join("bad\0path");
+        let error = collect_ringlog(&invalid, &dir.0, 1, run).err().unwrap();
+        assert_eq!(
+            error.code,
+            Failure::from(fs::symlink_metadata(invalid.join("osvgpu-ringlog.exe")).unwrap_err()).code
+        );
+        assert_ne!(error.code, ErrorCode::NoProvider);
+    }
+
+    #[test]
+    fn ringlog_output_and_scratch() {
+        let dir = RinglogDir::new("output");
+        let provider = dir.0.join("osvgpu-ringlog.exe");
+        fs::write(&provider, []).unwrap();
+        let scratch = dir.0.join("ringlog-17.bin");
+        let other = dir.0.join("ringlog-16.bin");
+        fs::write(&other, b"other request").unwrap();
+        let mut raw = b"OSVGRING".to_vec();
+        for field in [1u32, 32, 32, 0, 0, 0] {
+            raw.extend(field.to_le_bytes());
+        }
+        for (case, stdout) in [
+            ("missing", b"EVENTS 0\r\n".as_slice()),
+            ("count", b"EVENTS 1\r\n"),
+            ("ok", b"EVENTS 0\r\n"),
+        ] {
+            fs::write(&scratch, &raw).unwrap();
+            let reply = collect_ringlog(&dir.0, &dir.0, 17, |program, args| {
+                assert_eq!(Path::new(&program), provider);
+                assert_eq!(args[0], "--out");
+                assert_eq!(Path::new(&args[1]), scratch);
+                assert!(!scratch.exists(), "stale output for {case}");
+                if case != "missing" {
+                    fs::write(&scratch, &raw).unwrap();
+                }
+                Ok(output(stdout))
+            });
+            if case == "ok" {
+                let reply = reply.unwrap();
+                assert_eq!(reply.result, json!({"events":0}));
+                let mut bytes = Vec::new();
+                reply.payload.unwrap().read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, raw);
+            } else {
+                assert_eq!(reply.err().unwrap().code, ErrorCode::ToolFailed, "{case}");
+            }
+            assert!(!scratch.exists());
+        }
+        assert_eq!(fs::read(other).unwrap(), b"other request");
+    }
+
+    #[test]
+    fn ringlog_read_is_bounded() {
+        let dir = RinglogDir::new("bounded");
+        let path = dir.0.join("ringlog.bin");
+        let limit = rounds_core::ringlog::MAX_BYTES;
+        fs::write(&path, vec![0; limit * 2]).unwrap();
+        assert_eq!(read_ringlog(&path, &output(b"EVENTS 0\r\n")).unwrap().len(), limit + 1);
+    }
 }

@@ -298,9 +298,55 @@ static void test_fault_before_worker(void)
     fake_reset();
 }
 
+#include "../../src/um/osvgpu_ringlog_snapshot.h"
+
+enum provider_reply { VALID, TRUNCATED, GARBLED, RESERVED };
+
+static int provider_query(void *context, osvgpu_ringlog_escape *packet, size_t capacity)
+{
+    const enum provider_reply reply = *(enum provider_reply *)context;
+    const DXGKARG_ESCAPE args = {
+        .pPrivateDriverData = packet,
+        .PrivateDriverDataSize = (ULONG)capacity - (reply == TRUNCATED),
+    };
+    const NTSTATUS status = osvgpu_wddm_escape(&adapter, &args);
+    if (reply == GARBLED)
+        packet->records[0].sequence++;
+    if (reply == RESERVED)
+        packet->records[0].reserved = 1;
+    return status == STATUS_SUCCESS;
+}
+
+static void test_provider_privilege(void)
+{
+    initialize();
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, 42, 0);
+    enum provider_reply reply = VALID;
+    osvgpu_ringlog_escape packet;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 64);
+    CHECK(packet.header.count == 1 && packet.records[0].a == 42);
+    fake_set_privilege_granted(FALSE);
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+}
+
+static void test_provider_malformed(void)
+{
+    initialize();
+    osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, 42, 0);
+    osvgpu_ringlog_escape packet;
+    enum provider_reply reply = TRUNCATED;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    reply = GARBLED;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    reply = RESERVED;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+}
+
 int main(int argc, char **argv)
 {
     const ctest_case cases[] = {
+        {"provider_privilege", test_provider_privilege, 0},
+        {"provider_malformed", test_provider_malformed, 0},
         {"export_and_wrap", test_export_and_wrap, 0},
         {"sequence_rollover", test_sequence_rollover, 0},
         {"concurrent_export", test_concurrent_export, 0},

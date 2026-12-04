@@ -160,10 +160,14 @@ impl State {
                 Err(error) => return Err(error),
             }
         };
-        file.write_all(data)?;
-        file.sync_all()?;
-        crate::job::checkpoint("atomic-before-rename");
-        fs::rename(temp, &path)?;
+        let publish = file.write_all(data).and_then(|()| file.sync_all()).and_then(|()| {
+            crate::job::checkpoint("atomic-before-rename");
+            fs::rename(&temp, &path)
+        });
+        if let Err(error) = publish {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
         crate::job::checkpoint("atomic-after-rename");
         File::open(parent)?.sync_all()
     }

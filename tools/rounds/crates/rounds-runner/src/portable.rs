@@ -22,6 +22,18 @@ pub fn service_pipe_closed(result: &io::Result<()>) -> bool {
         .is_err_and(|error| matches!(error.raw_os_error(), Some(109 | 233)))
 }
 
+pub fn ringlog_events(exit_code: u32, stdout: &[u8]) -> Option<u32> {
+    if exit_code != 0 {
+        return None;
+    }
+    let count = str::from_utf8(stdout).ok()?.strip_prefix("EVENTS ")?;
+    let count = count.strip_suffix("\r\n").or_else(|| count.strip_suffix('\n'))?;
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    count.parse().ok()
+}
+
 pub fn capture(mut file: impl Read, stream: u8, sink: Option<&dyn Output>) -> io::Result<(Vec<u8>, bool)> {
     let mut output = Vec::new();
     let mut buffer = [0; 65536];
@@ -389,5 +401,20 @@ mod tests {
         Box::new(partial).commit().unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ringlog_tests {
+    use super::ringlog_events;
+
+    #[test]
+    fn ringlog_provider_response() {
+        assert_eq!(ringlog_events(0, b"EVENTS 64\r\n"), Some(64));
+        assert_eq!(ringlog_events(0, b"EVENTS 0\n"), Some(0));
+        assert_eq!(ringlog_events(1, b"EVENTS 64\r\n"), None);
+        for malformed in [b"EVENTS 4\nextra\n".as_slice(), b"EVENTS +4\n", b"EVENTS 4294967296\n"] {
+            assert_eq!(ringlog_events(0, malformed), None);
+        }
     }
 }

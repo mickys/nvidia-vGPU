@@ -482,7 +482,7 @@ $(BUILD)/select.exe: tools/select_wddm_deferred.c
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o "$@" "$<" -lsetupapi
 
-wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
+wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
 	python3 tools/verify_vulkan_argv_record.py $(BUILD)/vulkan-icd-argv.record
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
@@ -492,6 +492,7 @@ wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/o
 	cp $(BUILD)/osvgpu-install-wddm.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-install-wddm.exe"
 	cp $(BUILD)/osvgpu-wddm-status.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-status.exe"
 	cp $(BUILD)/osvgpu-copy-escape.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-copy-escape.exe"
+	cp $(BUILD)/osvgpu-ringlog.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-ringlog.exe"
 	cp $(BUILD)/osvgpu-graphics-clear-test.exe "$(OSVGPU_PACKAGE_DIR)/osvgpu-graphics-clear-test.exe"
 	# Strip the COFF symbol/string overlay from the staged helpers so the
 	# catalog generator and verifier hash the same aligned unsigned PE bytes.
@@ -773,6 +774,10 @@ $(BUILD)/osvgpu-wddm-status.exe: src/um/wddm_status.c
 $(BUILD)/osvgpu-copy-escape.exe: src/um/osvgpu_copy_escape.c include/osvgpu/escape.h
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -o $@ $< -luuid
+
+$(BUILD)/osvgpu-ringlog.exe: src/um/osvgpu_ringlog.c src/um/osvgpu_ringlog_snapshot.h include/osvgpu/escape.h include/osvgpu/ringlog.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -municode -Wl,--no-insert-timestamp -o $@ $< -lgdi32
 
 $(BUILD)/osvgpu-umd-probe.exe: src/um/osvgpu_umd_probe.c include/osvgpu/umd_protocol.h
 	mkdir -p $(BUILD)
