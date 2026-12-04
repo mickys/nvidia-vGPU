@@ -90,6 +90,22 @@ fn verify_run_with_job_level_status_and_passed_tests() {
 }
 
 #[test]
+fn verify_refuses_passing_run_with_failed_test() {
+    let workspace = Workspace::new();
+    let mut run: Value = serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+    run["run"]["tests"][0]["status"] = serde_json::json!("fail");
+    let id = run["job_id"].as_str().unwrap();
+    workspace.install(id, &serde_json::to_vec(&run).unwrap());
+
+    let result = workspace.result(&["verify", id], 3);
+    assert_eq!(result["bad"][0]["path"], "result.json");
+    assert_eq!(
+        result["bad"][0]["actual"],
+        "run status disagrees with verdicts or binding"
+    );
+}
+
+#[test]
 fn cli_show_pending_diff_and_verify() {
     let workspace = Workspace::new();
     let evidence = workspace.install(GATE, include_bytes!("../../../tests/fixtures/results/gate.json"));

@@ -992,6 +992,39 @@ mod tests {
     }
 
     #[test]
+    fn quarantined_run_accepts_passing_tests_with_bad_binding() {
+        let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+        raw["status"] = json!("quarantined");
+        raw["exit_code"] = json!(5);
+        raw["binding"]["binaries"][0]["match"] = json!(false);
+        decode_value(&raw).unwrap();
+    }
+
+    #[test]
+    fn invalid_run_rejects_quarantined_test_with_bad_binding() {
+        let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+        raw["status"] = json!("invalid");
+        raw["exit_code"] = json!(3);
+        raw["run"]["tests"][0]["status"] = json!("quarantined");
+        raw["binding"]["binaries"][0]["match"] = json!(false);
+        assert_eq!(
+            decode_value(&raw).unwrap_err().to_string(),
+            "run status disagrees with verdicts or binding"
+        );
+    }
+
+    #[test]
+    fn invalid_run_rejects_passing_tests_with_clean_binding() {
+        let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+        raw["status"] = json!("invalid");
+        raw["exit_code"] = json!(3);
+        assert_eq!(
+            decode_value(&raw).unwrap_err().to_string(),
+            "run status disagrees with verdicts or binding"
+        );
+    }
+
+    #[test]
     fn r11_zero_infra_events_line() {
         let gate = Document::decode(GATE).unwrap();
         assert_eq!(comment(&gate, GATE).unwrap().lines().nth(1), Some("infra: 0 events"));

@@ -2552,7 +2552,16 @@ mod pt22 {
 
     #[test]
     fn result_encoding_failure_releases_slot_for_reset() {
-        struct InvalidResult;
+        check_result_encoding_failure(Status::Pass, "needs-reset");
+    }
+
+    #[test]
+    fn quarantined_result_encoding_failure_quarantines_slot() {
+        check_result_encoding_failure(Status::Quarantined, "quarantined");
+    }
+
+    fn check_result_encoding_failure(status: Status, expected_slot_state: &str) {
+        struct InvalidResult(Status);
 
         impl SlotBackend for InvalidResult {
             fn slots(&self) -> &[&str] {
@@ -2562,7 +2571,7 @@ mod pt22 {
             fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
                 bind_fixture(job, slot)?;
                 job.result_mut().block.get_mut("run").unwrap()["tests"] = Value::Null;
-                Ok((Status::Pass, "invalid result".into()))
+                Ok((self.0, "invalid result".into()))
             }
         }
 
@@ -2571,13 +2580,23 @@ mod pt22 {
         let id = queued(0).job_id;
         state.scheduler().unwrap().submit(queued(0), None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        let outcome = schedule_with(&state, &InvalidResult, &Edi, || Ok(measurement(110)), &mut || {
-            assert!(Instant::now() < deadline);
-            Ok(slot_state(&state, "c01")["state"] != "needs-reset")
-        });
-        assert!(outcome.is_err());
+        let error = schedule_with(
+            &state,
+            &InvalidResult(status),
+            &Edi,
+            || Ok(measurement(110)),
+            &mut || {
+                assert!(Instant::now() < deadline);
+                Ok(!matches!(
+                    slot_state(&state, "c01")["state"].as_str(),
+                    Some("needs-reset" | "quarantined")
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("expected a sequence"), "{error}");
         let slot = slot_state(&state, "c01");
-        assert_eq!(slot["state"], "needs-reset");
+        assert_eq!(slot["state"], expected_slot_state);
         assert!(slot["lease_job"].is_null());
         assert!(!state.path(format!("runs/{id}/result.json")).unwrap().exists());
     }
