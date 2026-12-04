@@ -327,10 +327,10 @@ fn job_id() -> io::Result<String> {
     Ok(format!("build-{}Z-{:08x}", &stamp[..15], u32::from_be_bytes(nonce)))
 }
 
-fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Option<String>, Profile), Error> {
-    let (repo, tree, commit) =
-        if request.tree == "." || request.tree.starts_with("./") || Path::new(request.tree).is_absolute() {
-            let (repo, tree, commit) = work::build_tree(state, request.tree)?;
+pub fn resolve_source(state: &State, reference: &str) -> Result<(PathBuf, String, Option<String>), Error> {
+    Ok(
+        if reference == "." || reference.starts_with("./") || Path::new(reference).is_absolute() {
+            let (repo, tree, commit) = work::build_tree(state, reference)?;
             (repo, tree, Some(commit))
         } else {
             let _mirror = state.lock("mirror", Duration::from_secs(300))?;
@@ -342,36 +342,50 @@ fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Opt
                     "rev-parse",
                     "--verify",
                     "--end-of-options",
-                    &format!("{}^{{tree}}", request.tree),
+                    &format!("{}^{{tree}}", reference),
                 ],
             )
-            .map_err(|_| refused(format!("unknown tree {}", request.tree)))?;
+            .map_err(|_| refused(format!("unknown tree {}", reference)))?;
             let commit = work::git_text(
                 &repo,
                 [
                     "rev-parse",
                     "--verify",
                     "--end-of-options",
-                    &format!("{}^{{commit}}", request.tree),
+                    &format!("{}^{{commit}}", reference),
                 ],
             )
             .ok();
             (repo, tree, commit)
-        };
+        },
+    )
+}
+
+fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Option<String>, Profile), Error> {
+    let (repo, tree, commit) = resolve_source(state, request.tree)?;
     let _mirror = state.lock("mirror", Duration::from_secs(300))?;
-    let read = |path| work::git_text(&repo, ["show", &format!("{tree}:{path}")]);
+    let profiles = source_profiles(&repo, &tree)?;
+    let profile = profiles
+        .get(request.profile)
+        .cloned()
+        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
+    Ok((repo, tree, commit, profile))
+}
+
+pub(crate) fn source_profiles(repo: &Path, tree: &str) -> Result<Profiles, Error> {
+    let read = |path| work::git_text(repo, ["show", &format!("{tree}:{path}")]);
     let text = read("windrivers2/profiles.toml")?;
-    let mk = work::git_text(&repo, ["ls-tree", &tree, "--", "windrivers2/mk"])?;
-    let profiles = if mk.starts_with("040000 tree ") {
+    let mk = work::git_text(repo, ["ls-tree", tree, "--", "windrivers2/mk"])?;
+    if mk.starts_with("040000 tree ") {
         let makefiles = work::git_text(
-            &repo,
+            repo,
             [
                 "grep",
                 "-h",
                 "-I",
                 "-e",
                 "",
-                &tree,
+                tree,
                 "--",
                 "windrivers2/Makefile",
                 ":(glob)windrivers2/mk/**/*.mk",
@@ -384,12 +398,7 @@ fn resolve(state: &State, request: &Request<'_>) -> Result<(PathBuf, String, Opt
         // Resolve the build key and create a job so candidate validation can report this path.
         Profiles::parse_without_declarations(&text)
     }
-    .map_err(|error| refused(error.to_string()))?;
-    let profile = profiles
-        .get(request.profile)
-        .cloned()
-        .ok_or_else(|| refused(format!("unknown profile {}", request.profile)))?;
-    Ok((repo, tree, commit, profile))
+    .map_err(|error| refused(error.to_string()))
 }
 
 struct RunInputs<'a> {

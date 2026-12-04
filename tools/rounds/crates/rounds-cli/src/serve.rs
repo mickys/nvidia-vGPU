@@ -1,7 +1,10 @@
 use crate::local::{error, json_output};
+#[cfg(not(target_os = "linux"))]
 use rounds_core::job::Job;
 use rounds_core::queue::{self, SlotBackend};
-use rounds_core::result::{Caller, Status};
+use rounds_core::result::Caller;
+#[cfg(not(target_os = "linux"))]
+use rounds_core::result::Status;
 use rounds_core::state::State;
 use rounds_core::work::Error;
 use serde::{Deserialize, Serialize};
@@ -76,7 +79,7 @@ pub(super) fn is_cancel(argv: &[impl AsRef<OsStr>]) -> bool {
     matches!(argv, [queue, cancel, _] if queue.as_ref() == "queue" && cancel.as_ref() == "cancel")
 }
 
-fn queue_error(err: io::Error) -> Error {
+pub(super) fn queue_error(err: io::Error) -> Error {
     let code = match err.kind() {
         io::ErrorKind::PermissionDenied => 2,
         io::ErrorKind::TimedOut => 4,
@@ -86,10 +89,10 @@ fn queue_error(err: io::Error) -> Error {
     error(code, err.to_string())
 }
 
-// PT-21 supplies execution. Until then the command exposes the queue and
-// performs recovery, while admitting no native jobs.
+#[cfg(not(target_os = "linux"))]
 struct Offline;
 
+#[cfg(not(target_os = "linux"))]
 impl SlotBackend for Offline {
     fn slots(&self) -> &[&str] {
         &[]
@@ -219,6 +222,14 @@ pub(super) fn serve(state: &State) -> Result<String, Error> {
 }
 
 fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Error> {
+    #[cfg(target_os = "linux")]
+    let backend = super::run::DaemonBackend(state);
+    #[cfg(not(target_os = "linux"))]
+    let backend = Offline;
+    serve_with_backend(state, &backend, shutdown)
+}
+
+fn serve_with_backend(state: &State, backend: &impl SlotBackend, shutdown: impl Fn() -> bool) -> Result<String, Error> {
     let _lock = state.lock("serve", Duration::ZERO).map_err(|err| {
         if err.kind() == io::ErrorKind::TimedOut {
             error(2, "serve lock held")
@@ -243,7 +254,7 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
     let result = std::thread::scope(|scope| {
         listener.set_nonblocking(true)?;
         let mut connections = Vec::new();
-        queue::schedule(state, &Offline, || {
+        queue::schedule(state, backend, || {
             if shutdown() {
                 return Ok(false);
             }

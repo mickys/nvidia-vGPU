@@ -180,6 +180,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             }
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
+            Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
             Some(Command::Gc(apply)) => execute_gc(&state, &caller, apply, json),
             Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
@@ -504,9 +505,10 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             }
         }
         Command::Queue(args) => super::serve::queue_command(state, caller, args, json),
-        Command::Run(args) => super::run::execute(state, caller, args),
         Command::Serve => super::serve::serve(state),
-        Command::Migration { .. } | Command::Handoff(_) => unreachable!("migration has its own verdict exit code"),
+        Command::Run(_) | Command::Migration { .. } | Command::Handoff(_) => {
+            unreachable!("migration has its own verdict exit code")
+        }
         #[cfg(target_os = "linux")]
         Command::Build(_) => unreachable!("build jobs use their own result envelope"),
         Command::Which(version) => {

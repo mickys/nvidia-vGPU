@@ -269,7 +269,6 @@ fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected
         plan: &plan,
     };
     let spec = Pending::from(&fixture);
-    dispatcher.preflight(&spec).unwrap();
     let result = queue::run_local_with(
         &state,
         &dispatcher,
@@ -425,4 +424,112 @@ EXIT 0
         exit: Some(0),
     };
     assert_eq!(judge_prerequisite(reference, &capture).status, verdict::Status::Pass);
+}
+
+#[test]
+fn preflight_refuses_unreviewed_risky_tree() {
+    check_refusal(true);
+}
+
+#[test]
+fn preflight_refuses_wrong_pinned_tree() {
+    check_refusal(false);
+}
+
+fn check_refusal(risky: bool) {
+    const CHILD: &str = "ROUNDS_RUN_REFUSAL_INSTALLED";
+    let name = if risky {
+        "preflight_refuses_unreviewed_risky_tree"
+    } else {
+        "preflight_refuses_wrong_pinned_tree"
+    };
+    let root = std::env::temp_dir().join(format!("rounds-{name}-{}", std::process::id()));
+    fs::create_dir_all(root.join("src/.git")).unwrap();
+    let mirror = root.join("tmp/mirror/vgpu-drivers.git");
+    fs::create_dir_all(&mirror).unwrap();
+    let state = State::open(&root).unwrap();
+    if std::env::var_os(CHILD).is_none() {
+        let installed = state.tmp().join("tool/test");
+        fs::create_dir_all(installed.join("config")).unwrap();
+        fs::write(
+            installed.join("config/risk.toml"),
+            include_str!("../../../../risk.toml"),
+        )
+        .unwrap();
+        let executable = installed.join("rounds-test");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let output = std::process::Command::new(executable)
+            .env(CHILD, "1")
+            .args(["--exact", &format!("run::tests::{name}")])
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+    use crate::work::{git, git_text};
+    git(&mirror, ["init", "-q"]).unwrap();
+    let base = git_text(&mirror, ["write-tree"]).unwrap();
+    let changed = if risky {
+        "windrivers2/src/kmd/osvgpu_wddm_gpuva_host.inc"
+    } else {
+        "readme"
+    };
+    let file = mirror.join(changed);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "candidate\n").unwrap();
+    git(&mirror, ["add", "--", changed]).unwrap();
+    let tree = git_text(&mirror, ["write-tree"]).unwrap();
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+    let plan = plans(source, Selection::Tests(TEST), None, false)
+        .unwrap()
+        .remove("default")
+        .unwrap();
+    let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    let fake = Fake {
+        state: &state,
+        case: Case::Pass,
+        caller: fixture.caller.clone(),
+        id: fixture.job_id.clone(),
+        starts: AtomicUsize::new(0),
+        connections: AtomicUsize::new(0),
+        calls: Mutex::new(vec![]),
+    };
+    let backend = &fake;
+    let dispatcher = Dispatcher {
+        state: &state,
+        backend: &backend,
+        plan: &plan,
+    };
+    let mut spec = Pending::from(&fixture);
+    spec.inputs.base_tree = Some(base.clone());
+    spec.inputs.tree = tree;
+    state.json("state/custody.json", &json!({})).unwrap();
+    if !risky {
+        let artifact_key = "b".repeat(64);
+        state
+            .json(
+                format!("artifacts/{artifact_key}/manifest.json"),
+                &json!({
+                    "schema":"rounds.artifact/1", "key":artifact_key, "key_text":"", "tree":base, "commit":null,
+                    "profile":{"name":"default"}, "toolchain":spec.inputs.toolchain, "recipe":1, "source_date_epoch":0,
+                    "versions":{}, "files":[], "build_log":{}, "built_utc":utc_now(), "duration_ms":0
+                }),
+            )
+            .unwrap();
+        spec.request["artifact_key"] = json!(artifact_key);
+    }
+    let refusal = dispatcher.preflight(&spec).unwrap_err();
+    assert_eq!(refusal.code, 2);
+    let expected = if risky {
+        "accepted review"
+    } else {
+        "differs from requested tree"
+    };
+    assert!(refusal.reason.contains(expected), "{}", refusal.reason);
+    assert!(fake.calls.lock().unwrap().is_empty());
+    assert!(!state.path("jobs").unwrap().exists());
+    assert!(!state.path("state/queue").unwrap().exists());
+    fs::remove_dir_all(root).unwrap();
 }

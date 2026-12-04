@@ -157,6 +157,28 @@ fn save(state: &State, entry: &Entry) -> io::Result<()> {
     state.json(format!("{QUEUE}/{}/{}.json", entry.card, entry.n), entry)
 }
 
+/// Attach a run to the exact queue ref used to submit it.
+pub(crate) fn record_native_job(state: &State, result: &crate::result::Document) -> io::Result<()> {
+    let Some(reference) = result.request["tree"]
+        .as_str()
+        .filter(|name| crate::work::valid_queue_ref(name))
+    else {
+        return Ok(());
+    };
+    let _mirror = state.lock("mirror", Duration::from_secs(300))?;
+    let Some(mut entry) = entries(state)?.into_iter().find(|entry| entry.reference == reference) else {
+        return Err(crate::state::invalid("run queue ref no longer exists"));
+    };
+    if entry.tree != result.inputs.tree || Some(&entry.commit) != result.inputs.commit.as_ref() {
+        return Err(crate::state::invalid("run queue ref changed"));
+    }
+    if !entry.native_jobs.contains(&result.job_id) {
+        entry.native_jobs.push(result.job_id.clone());
+        save(state, &entry)?;
+    }
+    Ok(())
+}
+
 fn ref_event(state: &State, kind: &str, reference: &str) -> Event {
     let mut event = Event::path(kind, reference, state.tmp());
     event.path = None;

@@ -1189,7 +1189,12 @@ fn run_leased(
     let ran = if job.cancellation_requested()? {
         Ok((Status::Infra, "cancelled".into()))
     } else {
-        backend.execute(&slots, &mut job)
+        let result = job.result_mut();
+        if result.kind == "run" {
+            crate::handoff::record_native_job(state, result).and_then(|()| backend.execute(&slots, &mut job))
+        } else {
+            backend.execute(&slots, &mut job)
+        }
     };
     let (status, summary) = ran.unwrap_or_else(|error| (Status::Infra, error.to_string()));
     let final_states: Vec<_> = slots

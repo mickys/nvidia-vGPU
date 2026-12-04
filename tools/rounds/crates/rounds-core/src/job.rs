@@ -392,7 +392,12 @@ impl<'a> Scheduler<'a> {
         if admitted_slot_states.is_empty() {
             return self.create_admitted(spec);
         }
-        self.create_admitted_inner(spec, None, Some(admitted_slot_states))
+        let artifact_keys = if spec.kind == "run" {
+            spec.request["artifact_key"].as_str().map(|key| vec![key.to_owned()])
+        } else {
+            None
+        };
+        self.create_admitted_inner(spec, artifact_keys, Some(admitted_slot_states))
     }
 
     fn create_admitted_inner(

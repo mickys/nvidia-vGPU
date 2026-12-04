@@ -5,15 +5,16 @@ use rounds_core::work::{Error, parse_card};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 
-/// Validate command syntax even on an offline installation. The deployment
-/// adapter is required before we can resolve a tree or submit a slot job.
-pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString]) -> Result<String, Error> {
+#[cfg(target_os = "linux")]
+mod deployed;
+
+pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
     let bad = || error(64, "invalid run arguments");
     let args: Vec<_> = args
         .iter()
         .map(|arg| arg.to_str().ok_or_else(bad))
         .collect::<Result<_, _>>()?;
-    let (batch, mut options) = match args.as_slice() {
+    let (tree, batch, mut options) = match args.as_slice() {
         ["--batch", refs @ ..] => {
             let count = refs
                 .iter()
@@ -22,17 +23,18 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString]) -> Resu
             if count < 2 {
                 return Err(bad());
             }
-            (true, &refs[count..])
+            ("", true, &refs[count..])
         }
-        [tree, tail @ ..] if !tree.starts_with('-') && !tree.is_empty() => (false, tail),
+        [tree, tail @ ..] if !tree.starts_with('-') && !tree.is_empty() => (*tree, false, tail),
         _ => return Err(bad()),
     };
     let mut seen = BTreeSet::new();
+    let mut values = std::collections::BTreeMap::new();
     while let [flag, tail @ ..] = options {
         if !seen.insert(*flag) {
             return Err(bad());
         }
-        options = match (*flag, tail) {
+        let rest = match (*flag, tail) {
             ("--no-wait", _) => tail,
             ("--priority", [value, rest @ ..]) if value.parse::<u8>().is_ok_and(|value| value <= 9) => rest,
             ("--cold" | "--no-post", _) if !batch => tail,
@@ -46,6 +48,10 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString]) -> Resu
             ("--profile", [value, rest @ ..]) if !batch && !value.is_empty() && !value.starts_with('-') => rest,
             _ => return Err(bad()),
         };
+        if rest.len() != tail.len() {
+            values.insert(*flag, tail[0]);
+        }
+        options = rest;
     }
     if !batch && seen.contains("--card") == seen.contains("--tests") {
         return Err(bad());
@@ -61,5 +67,17 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString]) -> Resu
     if !state.path("state/custody.json")?.try_exists()? {
         return Err(error(2, "custody not taken (10.2)"));
     }
-    Err(error(2, "run backend unavailable in this offline build"))
+    if batch {
+        return Err(error(2, "batch execution is pending PT-28"));
+    }
+    #[cfg(target_os = "linux")]
+    return deployed::execute(state, caller, tree, &values, &seen, json);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tree, json);
+        Err(error(2, "run execution requires Linux"))
+    }
 }
+
+#[cfg(target_os = "linux")]
+pub(super) use deployed::DaemonBackend;

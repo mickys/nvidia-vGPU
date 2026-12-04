@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub enum Selection<'a> {
@@ -27,9 +29,14 @@ pub struct Plan {
     tests: Vec<String>,
     manifests: BTreeMap<String, (TestManifest, String)>,
     pub cold: bool,
+    pub profile: crate::profile::Profile,
 }
 
 impl Plan {
+    pub fn tests(&self) -> &[String] {
+        &self.tests
+    }
+
     /// Artifact inputs include prerequisite programs, deduplicated across modes.
     pub fn programs(&self) -> BTreeSet<&str> {
         self.manifests.values().map(|(test, _)| test.program.as_str()).collect()
@@ -38,6 +45,7 @@ impl Plan {
 
 /// Resolve all selections before submitting any job. Prerequisites remain in
 /// the manifest map and are never added to the result's test list.
+#[cfg(test)]
 pub fn plans(
     source: &Path,
     selection: Selection<'_>,
@@ -46,12 +54,71 @@ pub fn plans(
 ) -> io::Result<BTreeMap<String, Plan>> {
     let windrivers = source.join("windrivers2");
     let profiles = crate::profile::Profiles::load(&windrivers).map_err(|error| invalid(error.to_string()))?;
+    let manifests = manifests::load_plan_inputs(&windrivers).map_err(|error| invalid(error.to_string()))?;
+    group_plans(&profiles, &manifests, selection, profile, cold, |name| {
+        let bytes = fs::read(windrivers.join("tests").join(format!("{name}.test.toml")))?;
+        crate::sha256(bytes.as_slice())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn plans_from_tree(
+    state: &State,
+    repo: &Path,
+    tree: &str,
+    selection: Selection<'_>,
+    profile: Option<&str>,
+    cold: bool,
+) -> Result<BTreeMap<String, Plan>, crate::work::Error> {
+    let _mirror = state.lock("mirror", Duration::from_secs(300))?;
+    let profiles = crate::build::source_profiles(repo, tree)?;
+    let listing = crate::work::git(repo, ["ls-tree", "-z", &format!("{tree}:windrivers2/tests")])?;
+    let tests = Path::new("windrivers2/tests");
+    let refuse = |reason| crate::work::Error::new(2, reason);
+    let mut manifests = Vec::new();
+    let mut digests = BTreeMap::new();
+    for row in listing.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+        let row = std::str::from_utf8(row).map_err(|err| refuse(format!("invalid manifest listing: {err}")))?;
+        let (entry, name) = row
+            .split_once('\t')
+            .ok_or_else(|| refuse("invalid tree listing".into()))?;
+        if !name.ends_with(".test.toml") {
+            continue;
+        }
+        let (mode, oid) = entry
+            .split_once(" blob ")
+            .ok_or_else(|| refuse(format!("invalid manifest {name}")))?;
+        if !matches!(mode, "100644" | "100755") {
+            return Err(refuse(format!("manifest {name} is not a regular file")));
+        }
+        let bytes = crate::work::git(repo, ["cat-file", "blob", oid])?;
+        let text = std::str::from_utf8(&bytes).map_err(|err| refuse(format!("invalid manifest {name}: {err}")))?;
+        let manifest =
+            TestManifest::parse(&tests.join(name), text, &profiles).map_err(|err| refuse(err.to_string()))?;
+        digests.insert(manifest.name.clone(), crate::sha256(bytes.as_slice())?);
+        manifests.push(manifest);
+    }
+    let manifests = manifests::validate_plan_inputs(tests, manifests).map_err(|err| refuse(err.to_string()))?;
+    group_plans(&profiles, &manifests, selection, profile, cold, |name| {
+        Ok(digests[name].clone())
+    })
+    .map_err(|err| refuse(err.to_string()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn group_plans(
+    profiles: &crate::profile::Profiles,
+    manifests: &[TestManifest],
+    selection: Selection<'_>,
+    profile: Option<&str>,
+    cold: bool,
+    digest: impl Fn(&str) -> io::Result<String>,
+) -> io::Result<BTreeMap<String, Plan>> {
     if let Some(profile) = profile {
         profiles
             .get(profile)
             .ok_or_else(|| invalid(format!("unknown profile {profile}")))?;
     }
-    let manifests = manifests::load_plan_inputs(&windrivers).map_err(|error| invalid(error.to_string()))?;
     let mut groups = BTreeMap::<String, Vec<String>>::new();
     let mut seen = BTreeSet::new();
     let selected: Vec<_> = match selection {
@@ -92,20 +159,20 @@ pub fn plans(
                 if entries.contains_key(name) {
                     continue;
                 }
-                let path = windrivers.join("tests").join(format!("{name}.test.toml"));
-                let bytes = fs::read(&path)?;
-                let manifest = TestManifest::parse(
-                    &path,
-                    std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?,
-                    &profiles,
-                )
-                .map_err(|error| invalid(error.to_string()))?;
+                let manifest = manifests
+                    .iter()
+                    .find(|test| test.name == name)
+                    .ok_or_else(|| invalid(format!("unknown test {name}")))?;
                 cold |= manifest.cold;
-                entries.insert(name.into(), (manifest, crate::sha256(bytes.as_slice())?));
+                entries.insert(name.into(), (manifest.clone(), digest(name)?));
             }
             Ok((
-                profile,
+                profile.clone(),
                 Plan {
+                    profile: profiles
+                        .get(&profile)
+                        .ok_or_else(|| invalid("unknown manifest profile"))?
+                        .clone(),
                     tests,
                     manifests: entries,
                     cold,
@@ -114,9 +181,6 @@ pub fn plans(
         })
         .collect()
 }
-
-// TODO(PT-14): replace with rounds_core::risk::check_run_allowed before native admission.
-fn check_run_allowed(_tree: &str) {}
 
 /// Inputs resolved by the offline or native adapter after obtaining the lease.
 pub struct Package {
@@ -180,36 +244,54 @@ pub struct Dispatcher<'a, B> {
 }
 
 impl<B: Backend> Dispatcher<'_, B> {
-    pub fn submit(&self, spec: Pending, priority: Option<u8>, no_wait: bool) -> io::Result<Value> {
-        self.preflight(&spec)?;
-        if no_wait {
-            crate::queue::submit_background(self.state, spec, priority)
-        } else {
-            Ok(serde_json::to_value(crate::queue::run_local(
-                self.state, self, spec, priority,
-            )?)?)
-        }
-    }
-
-    fn preflight(&self, spec: &Pending) -> io::Result<()> {
-        if spec.kind != "run" || spec.inputs.profile.is_none() {
-            return Err(invalid("expected a run request with a resolved profile"));
-        }
-        check_run_allowed(&spec.inputs.tree);
-        if !self.backend.gate_passed(spec)? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "tree has no current gate pass",
+    pub fn preflight(&self, spec: &Pending) -> Result<(), crate::work::Error> {
+        if spec.kind != "run" || spec.inputs.profile.as_deref() != Some(self.plan.profile.name()) {
+            return Err(crate::work::Error::new(
+                2,
+                "expected a run request with a resolved profile",
             ));
+        }
+        let refuse = |reason| crate::work::Error::new(2, reason);
+        let base = spec
+            .inputs
+            .base_tree
+            .as_deref()
+            .ok_or_else(|| refuse("missing run base tree"))?;
+        crate::risk::check_run_allowed(self.state, &spec.inputs.tree, base, self.plan.profile.risk())?;
+        if let Some(key) = spec.request.get("artifact_key") {
+            let key = key.as_str().ok_or_else(|| refuse("invalid pinned artifact key"))?;
+            check_pinned_artifact(self.state, spec, key)?;
+        }
+        if !self.backend.gate_passed(spec)? {
+            return Err(refuse("tree has no current gate pass"));
         }
         if !self.state.path("state/custody.json")?.try_exists()? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "custody not taken (10.2)",
-            ));
+            return Err(refuse("custody not taken (10.2)"));
         }
         Ok(())
     }
+}
+
+fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(), crate::work::Error> {
+    let refuse = |reason: String| crate::work::Error::new(2, reason);
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(refuse("invalid pinned artifact key".into()));
+    }
+    let path = state.path(format!("artifacts/{key}/manifest.json"))?;
+    let artifact: Artifact = serde_json::from_slice(
+        &fs::read(path).map_err(|error| refuse(format!("cannot read pinned artifact {key}: {error}")))?,
+    )
+    .map_err(|error| refuse(format!("invalid pinned artifact {key}: {error}")))?;
+    binding::require_requested_tree(&artifact, &spec.inputs.tree).map_err(|error| refuse(error.to_string()))?;
+    if artifact.key != key
+        || artifact.profile["name"].as_str() != spec.inputs.profile.as_deref()
+        || artifact.toolchain != spec.inputs.toolchain
+    {
+        return Err(refuse(
+            "pinned artifact does not match the requested key, profile or toolchain".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl<B: Backend> SlotBackend for Dispatcher<'_, B> {
@@ -384,7 +466,6 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
 
         self.boundary("child-prepare")?;
-        self.child_touched = true;
         let start = Instant::now();
         let child = self.dispatch.backend.prepare(
             self.slot,
@@ -392,6 +473,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             self.block.cold,
             Duration::from_secs(if reset || self.block.cold { 300 } else { 900 }),
         );
+        self.child_touched = !child
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported);
         let child = self.io_step("child-prepare", start, child, "host-command-failed")?;
         if (reset || self.block.cold) && child.snapshot.as_ref().is_some_and(|snapshot| snapshot.used) {
             return Err(StepError::infra("unexpected snapshot restore"));
