@@ -1,7 +1,7 @@
 //! Replay Firefox GPU Engine attribution against process and DXGI observations.
 
 use super::{flip_order::csv_row, split_lines};
-use crate::state::parse_utc_seconds;
+use crate::utc::parse_utc_seconds;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
