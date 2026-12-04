@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,9 +109,8 @@ pub fn apply(
             fixed_dir(root, &path)?;
             let manifest = read_manifest(&path, &record)?;
             verify(&path, &manifest)?;
-            let stage = stage_path(&dir);
-            remove(&stage)?;
-            fs::create_dir(&stage)?;
+            discard_stage(&dir)?;
+            let (stage, stage_handle) = create_stage(&dir)?;
             let prepared = prepare_restore(commands, &dir, &path, &stage, &manifest)
                 .and_then(|()| super::stop::stop_tpm(commands, &domain));
             if let Err(error) = prepared {
@@ -124,6 +123,7 @@ pub fn apply(
                 "created",
                 json!({"resetting":true,"restoring_snapshot":true}),
             )?;
+            check_stage(&stage, &stage_handle)?;
             let exchange = commands.run_with_timeout(
                 &[
                     "mv",
@@ -143,8 +143,9 @@ pub fn apply(
                     detail.trim()
                 )));
             }
+            verify(&dir, &manifest)?;
+            remove(&stage)?;
             File::open(dir.parent().unwrap())?.sync_all()?;
-            discard_stage(&dir)?;
             journal.append(
                 "child",
                 &child,
@@ -227,13 +228,51 @@ fn verify(path: &Path, manifest: &Manifest) -> io::Result<()> {
     Ok(())
 }
 
-fn stage_path(dir: &Path) -> std::path::PathBuf {
-    dir.with_extension("snapshot-restore")
+fn create_stage(dir: &Path) -> io::Result<(PathBuf, File)> {
+    // Never reuse a pathname that a surviving exchange helper may still hold.
+    let mut nonce = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let stage = dir.with_extension(format!("snapshot-restore-{:032x}", u128::from_be_bytes(nonce)));
+    fs::create_dir(&stage)?;
+    let handle = File::open(&stage)?;
+    Ok((stage, handle))
 }
 
-pub(super) fn discard_stage(dir: &Path) -> io::Result<()> {
-    remove(&stage_path(dir))?;
-    File::open(dir.parent().unwrap())?.sync_all()
+fn check_stage(stage: &Path, handle: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let expected = handle.metadata()?;
+    let actual = stage.symlink_metadata()?;
+    if !actual.is_dir() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(refuse("snapshot restore staging directory changed"));
+    }
+    Ok(())
+}
+
+/// Remove interrupted restore stages while the caller holds the slot lock.
+pub fn discard_stage(dir: &Path) -> io::Result<()> {
+    let legacy = dir.with_extension("snapshot-restore");
+    let name = legacy.file_name().unwrap().to_string_lossy();
+    let prefix = format!("{name}-");
+    let parent = dir.parent().unwrap();
+    let mut removed = false;
+    for entry in parent.read_dir()? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let filename = filename.to_string_lossy();
+        if filename == name
+            || filename.strip_prefix(&prefix).is_some_and(|nonce| {
+                nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            remove(&entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn prepare_restore(
@@ -424,13 +463,13 @@ mod tests {
         assert!(error.to_string().contains("checksum"), "{error}");
         assert_eq!(inventory(&slot).unwrap(), current);
         assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
-        assert!(!stage_path(&slot).exists());
+        assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
         let lock = lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).unwrap();
         assert!(act(&mut journal, Action::Restore).unwrap());
         assert_eq!(inventory(&slot).unwrap(), inventory(&snapshot).unwrap());
         assert!(lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).is_err());
         drop(lock);
-        assert!(!stage_path(&slot).exists());
+        assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
         assert!(gc_keys(&journal.state).is_empty());
         journal.append("base", "base/b0003", "removed", json!({})).unwrap();
         assert_eq!(gc_keys(&journal.state), std::slice::from_ref(&key));

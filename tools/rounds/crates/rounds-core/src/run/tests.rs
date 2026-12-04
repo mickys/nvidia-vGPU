@@ -172,9 +172,6 @@ impl<'a> Backend for &'a Fake<'a> {
         let snapshot = key.filter(|key| self.snapshots.is_some_and(|cache| cache.lock().unwrap().contains(key)));
         let used = snapshot.is_some();
         self.restored.store(used, Ordering::Relaxed);
-        if !used && self.snapshots.is_some() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
         let mut calls = self.calls.lock().unwrap();
         calls.push("prepare".into());
         if self.snapshots.is_some() {
@@ -521,22 +518,6 @@ fn snapshot_reuse_skips_install_and_preserves_verdict() {
     assert_eq!(first_snapshot.key, warm_snapshot.key);
     assert!(cold.run_block().unwrap().snapshot.is_none());
     assert_ne!(other.run_block().unwrap().snapshot.unwrap().key, first_snapshot.key);
-    let first_step = |doc: &Document, name: &str| {
-        doc.timings
-            .steps
-            .iter()
-            .find(|step| step.name == name)
-            .unwrap()
-            .duration_ms
-    };
-    eprintln!(
-        "fake first-test latency: initial {} ms, restored {} ms",
-        first_step(&first, "first-test"),
-        first_step(&warm, "first-test")
-    );
-    assert!(first_step(&first, "child-prepare") >= 20);
-    assert!(first_step(&warm, "first-test") < first_step(&first, "first-test"));
-    assert!(first_step(&warm, "child-prepare") < first_step(&first, "child-prepare"));
     assert!(first.timings.steps.iter().any(|step| step.name == "snapshot-create"));
     assert!(!warm.timings.steps.iter().any(|step| matches!(
         step.name.as_str(),

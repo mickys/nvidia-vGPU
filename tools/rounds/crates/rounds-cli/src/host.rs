@@ -586,6 +586,7 @@ fn child(
         lifecycle::check_cancel(cancelled)?;
         return Ok((0, json!({"child":id})));
     }
+    host::snapshot::discard_stage(&dir)?;
     if journal.state[&id]["restoring_snapshot"] == true {
         return Err(lifecycle::refuse("child snapshot restore is incomplete"));
     }
@@ -704,6 +705,179 @@ mod tests {
         }
     }
 
+    // Adapted from the independent reviewer's probe. Both subprocesses use the
+    // real directory exchange, with a rendezvous before the stale helper runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_retry_fences_late_exchange_and_verifies_active_files() {
+        use std::{os::unix::process::CommandExt, process::Command, time::Instant};
+
+        const TEST: &str = "host::tests::snapshot_retry_fences_late_exchange_and_verifies_active_files";
+        const MEMBERS: [&str; 4] = ["disk.qcow2", "work.qcow2", "nvram.fd", "tpm-state/persistent"];
+        let key = "a".repeat(64);
+
+        fn wait_for_file(path: &Path) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if path.exists() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
+
+        fn exchange(stage: &Path, slot: &Path) -> io::Result<bool> {
+            Command::new("mv")
+                .args(["--exchange", "--no-copy", "-T", "--"])
+                .arg(stage)
+                .arg(slot)
+                .status()
+                .map(|status| status.success())
+        }
+
+        struct Probe<'a> {
+            root: &'a Path,
+            phase: &'a str,
+            stage: Option<PathBuf>,
+        }
+
+        impl host::Commands for Probe<'_> {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let stdout = match argv {
+                    ["virsh", "list", "--all", "--name"]
+                    | ["systemctl", "stop" | "reset-failed", "vgpu-round-c01-tpm"] => "",
+                    ["virsh", "domstate", "vgpu-round-c01"] => "shut off",
+                    ["cp", ..] => {
+                        assert!(Command::new("cp").args(&argv[1..]).status()?.success());
+                        ""
+                    }
+                    ["mv", "--exchange", "--no-copy", "-T", "--", stage, slot] => {
+                        let (stage, slot) = (Path::new(stage), Path::new(slot));
+                        self.stage = Some(stage.to_owned());
+                        if self.phase == "interrupted" {
+                            let mut helper = Command::new(std::env::current_exe()?)
+                                .args(["--exact", TEST])
+                                .env("ROUNDS_SNAPSHOT_HELPER_STAGE", stage)
+                                .env("ROUNDS_SNAPSHOT_TEST_ROOT", self.root)
+                                .process_group(0)
+                                .spawn()?;
+                            helper.wait()?;
+                            panic!("interrupted parent survived");
+                        }
+                        if self.phase == "retry" {
+                            fs::write(self.root.join("helper-go"), b"")?;
+                            assert!(wait_for_file(&self.root.join("helper-done")));
+                        }
+                        assert!(exchange(stage, slot)?);
+                        if self.phase == "wrong-active-files" {
+                            assert!(exchange(stage, slot)?);
+                        }
+                        ""
+                    }
+                    _ => return Err(io::Error::other(format!("admission probe reached: {argv:?}"))),
+                };
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let slot_dir = |root: &Path| root.join("slots/c01");
+        let run = |root: &Path, action, phase| {
+            let mut probe = Probe {
+                root,
+                phase,
+                stage: None,
+            };
+            let result = dispatch(root, &["snapshot", action, "c01", &key], &mut probe, &|| false);
+            (result, probe.stage)
+        };
+
+        if let Some(root) = std::env::var_os("ROUNDS_SNAPSHOT_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            if let Some(stage) = std::env::var_os("ROUNDS_SNAPSHOT_HELPER_STAGE") {
+                let stage = PathBuf::from(stage);
+                fs::write(root.join("helper-ready"), stage.as_os_str().as_encoded_bytes()).unwrap();
+                assert!(wait_for_file(&root.join("helper-go")));
+                let swapped = exchange(&stage, &slot_dir(&root)).unwrap();
+                fs::write(root.join("helper-done"), if swapped { b"yes" } else { b"no " }).unwrap();
+            } else {
+                let result = run(&root, "restore", "interrupted").0;
+                panic!("restore returned before parent was killed: {result:?}");
+            }
+            return;
+        }
+
+        let (root, _) = gc_fixture("snapshot-retry");
+        let slot = slot_dir(&root);
+        fs::create_dir_all(slot.join("tpm-state")).unwrap();
+        fs::create_dir_all(root.join("bases/b0003")).unwrap();
+        let mut ledger = lifecycle::Journal::open(&root).unwrap();
+        ledger.append("base", "base/b0003", "published", json!({})).unwrap();
+        ledger
+            .append("child", "child/rounds/c01", "created", json!({"base":"base/b0003"}))
+            .unwrap();
+        drop(ledger);
+        fs::write(slot.join("slot.json"), b"{}").unwrap();
+        let write_state = |bytes: &[u8]| {
+            for member in MEMBERS {
+                fs::write(slot.join(member), bytes).unwrap();
+            }
+        };
+        let read_state = || MEMBERS.map(|member| fs::read(slot.join(member)).unwrap());
+        let installed = || MEMBERS.map(|_| b"installed".to_vec());
+        let guarded =
+            || lifecycle::Journal::open(&root).unwrap().state["child/rounds/c01"]["restoring_snapshot"] == true;
+
+        write_state(b"installed");
+        assert_eq!(run(&root, "create", "").0.unwrap().1["found"], true);
+        write_state(b"old");
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("ROUNDS_SNAPSHOT_TEST_ROOT", &root)
+            .spawn()
+            .unwrap();
+        let ready = root.join("helper-ready");
+        let reached = wait_for_file(&ready);
+        let kill = parent.kill();
+        let status = parent.wait().unwrap();
+        assert!(reached, "no helper before restore parent exited: {status}");
+        kill.unwrap();
+        assert!(!status.success());
+        assert!(guarded());
+        let old_stage = PathBuf::from(fs::read_to_string(ready).unwrap());
+        let (retry, retry_stage) = run(&root, "restore", "retry");
+        // Even when the post-exchange guard catches the corruption, a retry
+        // must never offer the previous helper its old pathname again.
+        assert_ne!(
+            retry_stage.as_deref(),
+            Some(old_stage.as_path()),
+            "retry reused staging path"
+        );
+        match retry {
+            Ok((0, value)) => {
+                assert_eq!(value["found"], true);
+                assert_eq!(read_state(), installed());
+                assert!(!guarded());
+            }
+            Err(_) => assert!(guarded()),
+            other => panic!("unexpected retry response: {other:?}"),
+        }
+        assert_eq!(fs::read(root.join("helper-done")).unwrap(), b"no ");
+
+        write_state(b"old");
+        let result = run(&root, "restore", "wrong-active-files").0;
+        assert!(result.unwrap_err().to_string().contains("checksum"));
+        assert!(guarded());
+        assert_eq!(run(&root, "restore", "").0.unwrap().1["found"], true);
+        assert_eq!(read_state(), installed());
+        assert!(!guarded());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn host_start_refuses_interrupted_snapshot_restore() {
         let (root, _) = gc_fixture("interrupted-restore");
@@ -719,7 +893,13 @@ mod tests {
                 json!({"restoring_snapshot": true}),
             )
             .unwrap();
+        let stale = slot.with_extension(format!("snapshot-restore-{}", "a".repeat(32)));
+        fs::create_dir(&stale).unwrap();
+        let other_slot = slot.with_file_name(format!("c02.snapshot-restore-{}", "a".repeat(32)));
+        fs::create_dir(&other_slot).unwrap();
         let result = dispatch(&root, &["child", "start", "c01"], &mut NoDomains, &|| false);
+        assert!(!stale.exists());
+        assert!(other_slot.is_dir());
         fs::remove_dir_all(&root).unwrap();
         let error = result.unwrap_err();
         assert_eq!(error.to_string(), "child snapshot restore is incomplete");
