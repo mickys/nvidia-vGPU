@@ -72,6 +72,116 @@ fn pending_build(event: &Value) -> bool {
             || (event["op"] == "failed" && event["keep"] == true))
 }
 
+/// Retire runner inputs once no pending base build names them.
+pub fn gc_runner_inputs(root: &Path) -> io::Result<Vec<String>> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let lock = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("ledger.lock"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "host ledger lock timed out"));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    let path = root.join("ledger.jsonl");
+    let source = fs::read_to_string(&path)?;
+    let records = ledger(&source)?;
+    if !custody_taken(&records) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "custody not taken (10.2)",
+        ));
+    }
+    let mut seq = source
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .filter_map(|row| row["seq"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    let mut append = |op, id| -> io::Result<()> {
+        seq = seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("host ledger sequence overflow"))?;
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "seq": seq, "ts": crate::state::utc_now(), "op": op, "kind": "input", "id": id
+        }))?;
+        bytes.push(b'\n');
+        file.write_all(&bytes)?;
+        file.sync_all()
+    };
+    let mut removed = Vec::new();
+    for (id, event) in &records {
+        let Some(tool) = id.strip_prefix("input/runner/") else {
+            continue;
+        };
+        if event["kind"] != "input"
+            || !matches!(event["op"].as_str(), Some("created" | "removing"))
+            || records
+                .values()
+                .any(|build| pending_build(build) && build["runner_input"] == id.as_str())
+        {
+            continue;
+        }
+        if tool.is_empty() || !tool.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err(io::Error::other("invalid runner input ID"));
+        }
+        let dirs = [
+            root.join("inputs"),
+            root.join("inputs/runner"),
+            root.join("inputs/runner").join(tool),
+        ];
+        let runner = dirs[2].join("rounds-runner.exe");
+        if !event["paths"]
+            .as_array()
+            .is_some_and(|paths| paths.len() == 1 && paths[0].as_str().is_some_and(|p| Path::new(p) == runner))
+        {
+            return Err(io::Error::other("runner path does not match ledger ID"));
+        }
+        for directory in &dirs {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) if !metadata.is_dir() => return Err(io::Error::other("invalid runner input directory")),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+        }
+        if event["op"] != "removing" {
+            append("removing", id)?;
+        }
+        match fs::remove_file(&runner) {
+            Ok(()) => File::open(&dirs[2])?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        for directory in dirs.iter().rev() {
+            match fs::remove_dir(directory) {
+                Ok(()) => File::open(directory.parent().unwrap())?.sync_all()?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => break,
+                Err(error) => return Err(error),
+            }
+        }
+        append("removed", id)?;
+        removed.push(id.clone());
+    }
+    Ok(removed)
+}
+
 pub fn ledger_findings(state: &Ledger) -> BTreeSet<String> {
     let mut findings = BTreeSet::new();
     for (id, event) in state {

@@ -186,6 +186,7 @@ pub(crate) fn remove_partial(state: &State, path: &Path) -> io::Result<()> {
         Ok(())
     }
     let path = state.path(path)?;
+    state.check_removal(&path)?;
     unseal(&path)?;
     state.remove(path)
 }

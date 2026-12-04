@@ -45,7 +45,7 @@ impl Drop for Fixture {
     }
 }
 
-fn spec(id: &str) -> Document {
+pub(crate) fn spec(id: &str) -> Document {
     let planned = Bounds { cpus: 4, mem_gib: 8 };
     let (_, admission) = Measurement {
         cpu_percent: 5.0,
@@ -5215,4 +5215,139 @@ fn recent_admissions_only_counts_fresh_live_jobs() {
     let (_, side_a) = crate::build::measure_build(&scheduler, &measured, planned, 0).unwrap();
     assert_eq!(side_a.recent_admitted, std::slice::from_ref(&fixture.1));
     drop((live_job, old_job));
+}
+
+#[test]
+fn admission_refuses_symlinked_outputs() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let scheduler = state.scheduler().unwrap();
+    let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    fs::create_dir_all(&paths.run).unwrap();
+    symlink(fixture.0.join("src"), &paths.log).unwrap();
+    let error = scheduler.create_admitted(spec(&fixture.1)).err().unwrap();
+    assert_eq!(error.to_string(), "symlink in output path");
+    assert_eq!(crate::work::Error::from(error).code, 2);
+    assert!(!paths.job.exists());
+    assert!(state.ledger_snapshot().unwrap().is_empty());
+}
+
+#[test]
+fn removal_refuses_symlink_and_parent_escapes() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let outside = fixture.0.join("src");
+    fs::write(outside.join("evidence"), b"keep").unwrap();
+    symlink(&outside, state.tmp().join("escape")).unwrap();
+    for target in ["escape", "escape/evidence", "../src/evidence"] {
+        assert_eq!(state.remove(target).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(fs::read(outside.join("evidence")).unwrap(), b"keep");
+}
+
+#[test]
+fn disk_usage_counts_sparse_blocks_and_shared_inodes() {
+    let fixture = Fixture::new();
+    let job = fixture.0.join("tmp/job");
+    let run = fixture.0.join("tmp/run");
+    fs::create_dir(&job).unwrap();
+    fs::create_dir(&run).unwrap();
+
+    let data = job.join("data");
+    let mut file = File::create(&data).unwrap();
+    file.write_all(&[1; 4096]).unwrap();
+    file.set_len(GIB).unwrap();
+    fs::hard_link(&data, run.join("linked")).unwrap();
+    symlink(&data, run.join("symlink")).unwrap();
+    let measure = || allocated_size([&job, &run]).unwrap();
+    let allocated = [&job, &run, &data, &run.join("symlink")]
+        .iter()
+        .map(|path| fs::symlink_metadata(path).unwrap().blocks() * 512)
+        .sum::<u64>();
+    assert_eq!(measure(), allocated);
+    assert!(measure() < 1 << 20);
+    file.write_all(&vec![1; 2 << 20]).unwrap();
+    file.sync_all().unwrap();
+    assert!(measure() > 1 << 20);
+}
+
+#[test]
+fn usage_report_uses_ledger_sizes_and_terminal_state() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let mut ledger = state.ledger().unwrap();
+    let mut add = |kind, id, path, bytes| {
+        let mut event = Event::path(kind, id, &state.tmp().join(path));
+        ledger.record(&mut event, Op::Intent).unwrap();
+        event.bytes = Some(bytes);
+        ledger.record(&mut event, Op::Created).unwrap();
+        event
+    };
+    let mut kept = add("job", "kept", "jobs/kept", 100);
+    let mut removed = add("job", "removed", "jobs/removed", 200);
+    let mut removing = add("run", "removing", "runs/removing", 300);
+    add("reference", "ref", "artifacts/references/ref", 400);
+    add("artifact", "artifact", "artifacts/artifact", 500);
+    kept.keep = Some(true);
+    ledger.record(&mut kept, Op::Failed).unwrap();
+    ledger.record(&mut removed, Op::Removing).unwrap();
+    removed.bytes = Some(250);
+    ledger.record_removed(&mut removed).unwrap();
+    ledger.record(&mut removing, Op::Removing).unwrap();
+    drop(ledger);
+
+    fs::create_dir(state.tmp().join("jobs")).unwrap();
+    fs::write(state.tmp().join("jobs/unrecorded"), [1; 1024]).unwrap();
+    let usage = state.usage_by_category().unwrap();
+    assert_eq!(usage["jobs"], 100);
+    assert_eq!(usage["runs"], 300);
+    assert_eq!(usage["artifacts/references"], 400);
+    assert_eq!(usage["artifacts"], 500);
+    assert_eq!(usage["toolchain"], 0);
+}
+
+#[test]
+fn legacy_wine_stop_detail_defaults_missing_retries() {
+    let detail: WineStopDetail = serde_json::from_value(serde_json::json!({
+        "reason": "wine-stop",
+        "cause": "scan-error",
+        "digest": "example",
+        "processes": [],
+        "message": "failed",
+        "future_field": true,
+    }))
+    .unwrap();
+    assert_eq!(detail.retries, 0);
+    assert_eq!(serde_json::to_value(detail).unwrap()["retries"], 0);
+}
+
+#[test]
+fn removed_tree_prevents_first_build_step() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let mut document = spec("build-20261204T041000Z-12345678");
+    document.kind = "build".into();
+    document.block = std::collections::BTreeMap::from([("build".into(), serde_json::json!({}))]);
+    let scheduler = state.scheduler().unwrap();
+    let mut job = scheduler.create_admitted(document).unwrap();
+    drop(scheduler);
+    let output = job.paths.scratch.join("unexpected-build");
+    let step = LocalStep {
+        name: "build".into(),
+        wine: false,
+        program: "/usr/bin/touch".into(),
+        args: vec![output.clone().into_os_string()],
+        env: Vec::new(),
+        timeout: Duration::from_secs(3),
+        failure: Status::Infra,
+    };
+    assert!(matches!(
+        job.run_step(&step, Path::new("/bin/bash")).unwrap(),
+        StepOutcome::TreeRemoved
+    ));
+    assert!(!output.exists());
+    let result = job.finish(Status::Pass, "passed").unwrap();
+    assert_eq!(result.status, Status::Infra);
+    assert_eq!(result.infra_events[0].kind, "tree-removed");
+    assert_eq!(result.infra_events[0].detail["tree"], result.inputs.tree);
 }

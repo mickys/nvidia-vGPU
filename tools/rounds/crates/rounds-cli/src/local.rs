@@ -1,3 +1,4 @@
+use rounds_core::gc;
 use rounds_core::job;
 use rounds_core::recovery::Registry;
 use rounds_core::result::{Caller, Role};
@@ -45,6 +46,8 @@ enum Command<'a> {
     },
     #[cfg(target_os = "linux")]
     Build(rounds_core::build::Request<'a>),
+    UsageReport,
+    Gc(bool),
     Start(u32, Option<&'a str>),
     Status(Option<&'a OsStr>),
     List,
@@ -175,6 +178,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             }
             #[cfg(target_os = "linux")]
             Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
+            Some(Command::Gc(apply)) => execute_gc(&state, &caller, apply, json),
             Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
             #[cfg(target_os = "linux")]
             None => match gate {
@@ -275,6 +279,12 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    if args == ["gc"] || args == ["gc", "--apply"] {
+        return Ok(Command::Gc(args.len() == 2));
+    }
+    if args == ["gc", "--report"] {
+        return Ok(Command::UsageReport);
+    }
     match args {
         [command] if command == "status" => return Ok(Command::Overview),
         [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
@@ -455,6 +465,21 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
     match command {
         Command::Retry(_) | Command::Result(_) => unreachable!("command returns its own exit code"),
+        Command::Gc(_) => unreachable!("command returns its own exit code"),
+        Command::UsageReport => {
+            let bytes = state.usage_by_category()?;
+            if json {
+                json_output(&GcDocument {
+                    bytes: Some(bytes),
+                    ..GcDocument::new(0)
+                })
+            } else {
+                Ok(bytes
+                    .into_iter()
+                    .map(|(category, bytes)| format!("{category}\t{bytes}\n"))
+                    .collect())
+            }
+        }
         Command::Overview => {
             let status = job::status(state)?;
             if json {
@@ -586,4 +611,92 @@ fn execute_build(
         format!("{}\n", document.summary)
     };
     Ok((output, document.exit_code))
+}
+
+#[derive(Serialize)]
+struct GcDocument {
+    schema: &'static str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    report: Option<gc::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<std::collections::BTreeMap<&'static str, u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board_error: Option<work::BoardErrorDetail>,
+    exit_code: u8,
+}
+
+impl GcDocument {
+    fn new(exit_code: u8) -> Self {
+        Self {
+            schema: "rounds.gc/1",
+            report: None,
+            bytes: None,
+            board_error: None,
+            exit_code,
+        }
+    }
+}
+
+fn execute_gc(state: &State, caller: &Caller, apply: bool, json: bool) -> Result<(String, u8), Error> {
+    if apply && !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return Err(error(2, "role may not call gc --apply"));
+    }
+    let report = match gc::collect_report(state, &ConfiguredBoard, &gc::References::default(), apply) {
+        Ok(report) => report,
+        Err(error) => {
+            if json && let Some(work::ErrorDetail::Board { board_error }) = error.detail {
+                let document = GcDocument {
+                    report: Some(gc::Report {
+                        removals: Vec::new(),
+                        main_moved: None,
+                    }),
+                    board_error: Some(board_error),
+                    ..GcDocument::new(error.code)
+                };
+                return Ok((json_output(&document)?, error.code));
+            }
+            return Err(error);
+        }
+    };
+    let output = if json {
+        json_output(&GcDocument {
+            report: Some(report),
+            ..GcDocument::new(0)
+        })?
+    } else {
+        let mut output = String::new();
+        if let Some(moved) = report.main_moved {
+            output.push_str(&format!(
+                "skip artifacts and build results: main-moved {} {}\n",
+                moved.before,
+                moved.after.as_deref().unwrap_or("absent")
+            ));
+        }
+        output.extend(
+            report
+                .removals
+                .iter()
+                .map(|item| format!("{}\t{}\n", item.target(), item.reason)),
+        );
+        output
+    };
+    Ok((output, 0))
+}
+
+struct ConfiguredBoard;
+
+impl rounds_core::board::Board for ConfiguredBoard {
+    fn card_column(&self, card: u32) -> Result<rounds_core::board::CardRead, rounds_core::board::BoardError> {
+        #[derive(serde::Deserialize)]
+        struct Config {
+            board: rounds_core::board::T3KbBoard,
+        }
+        let error = |detail| rounds_core::board::BoardError::Unparsable { detail };
+        let executable = std::env::current_exe().map_err(|cause| error(cause.to_string()))?;
+        installed_root(&executable).ok_or_else(|| error("board reads require an installed binary".into()))?;
+        let source = std::fs::read_to_string(executable.with_file_name("config").join("rounds.toml"))
+            .map_err(|cause| error(cause.to_string()))?;
+        let config: Config = toml::from_str(&source).map_err(|cause| error(cause.to_string()))?;
+        config.board.card_column(card)
+    }
 }

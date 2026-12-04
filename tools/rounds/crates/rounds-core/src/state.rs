@@ -71,6 +71,76 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FOREIGN_DEVICE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn mount_boundary(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::CrossesDevices,
+        format!(
+            "removal blocked by filesystem mount at {}; unmount it before retrying",
+            path.display()
+        ),
+    )
+}
+
+// Walk the whole tree before unlinking anything. Do not follow symlinks.
+fn check_device(path: &Path, expected: u64, device: &impl Fn(&Path, &fs::Metadata) -> u64) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if device(path, &metadata) != expected {
+        return Err(mount_boundary(path));
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            check_device(&entry?.path(), expected, device)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_mounts(root: &Path, path: &Path, mounts: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    for line in mounts.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        let field = line
+            .split(|byte| *byte == b' ')
+            .nth(4)
+            .ok_or_else(|| invalid("invalid mountinfo record"))?;
+        let mut bytes = Vec::with_capacity(field.len());
+        let mut rest = field;
+        while let Some((&byte, tail)) = rest.split_first() {
+            if byte == b'\\' {
+                let (escape, after) = tail
+                    .split_at_checked(3)
+                    .ok_or_else(|| invalid("invalid mountinfo escape"))?;
+                bytes.push(match escape {
+                    b"040" => b' ',
+                    b"011" => b'\t',
+                    b"012" => b'\n',
+                    b"134" => b'\\',
+                    _ => return Err(invalid("invalid mountinfo escape")),
+                });
+                rest = after;
+            } else {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+        let mount = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+        if mount != root && mount.starts_with(root) && (mount.starts_with(path) || path.starts_with(mount)) {
+            return Err(mount_boundary(mount));
+        }
+    }
+    Ok(())
+}
+
 pub struct State {
     tmp: PathBuf,
     pub(crate) recovery: crate::recovery::Registry,
@@ -248,8 +318,30 @@ impl State {
         self.write(path, &data)
     }
 
+    pub(crate) fn check_removal(&self, path: &Path) -> io::Result<()> {
+        let path = self.path(path)?;
+        if path == self.tmp {
+            return Err(invalid("refusing to remove the workspace tmp root"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Bind mounts can have the same st_dev as their parent.
+            let mounts = fs::read("/proc/self/mountinfo")?;
+            check_mounts(&self.tmp, &path, &mounts)?;
+        }
+        use std::os::unix::fs::MetadataExt;
+        check_device(&path, fs::metadata(&self.tmp)?.dev(), &|_path, metadata| {
+            #[cfg(test)]
+            if TEST_FOREIGN_DEVICE.with(|path| path.borrow().as_deref() == Some(_path)) {
+                return metadata.dev().wrapping_add(1);
+            }
+            metadata.dev()
+        })
+    }
+
     pub fn remove(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = self.path(path)?;
+        self.check_removal(&path)?;
         let removed = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path),
             Ok(_) => fs::remove_file(&path),
@@ -277,6 +369,61 @@ impl State {
             File::open(parent(&partial)?)?.sync_all()?;
         }
         Ok(true)
+    }
+
+    /// Last recorded size by workspace category. Until removal is durable, the
+    /// preceding created size still counts, including for a kept failed job.
+    pub fn usage_by_category(&self) -> io::Result<BTreeMap<&'static str, u64>> {
+        let mut totals: BTreeMap<_, u64> = [
+            "mirror",
+            "work",
+            "artifacts",
+            "artifacts/references",
+            "toolchain",
+            "nvos-inputs",
+            "tool",
+            "cache",
+            "jobs",
+            "runs",
+            "state",
+            "rehearsal",
+        ]
+        .into_iter()
+        .map(|category| (category, 0))
+        .collect();
+        let mut objects = BTreeMap::new();
+        for event in self.ledger_snapshot()? {
+            let key = (event.kind, event.id);
+            match event.op {
+                Op::Created => {
+                    if let (Some(path), Some(bytes)) = (event.path, event.bytes) {
+                        objects.insert(key, (path, bytes));
+                    }
+                }
+                Op::Removed | Op::Failed if event.keep != Some(true) => {
+                    objects.remove(&key);
+                }
+                _ => {}
+            }
+        }
+        for (path, bytes) in objects.into_values() {
+            let relative = path.strip_prefix(&self.tmp).unwrap_or(&path);
+            if relative
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+            {
+                continue;
+            }
+            let category = if relative.starts_with("artifacts/references") {
+                Some("artifacts/references")
+            } else {
+                relative.iter().next().and_then(|part| part.to_str())
+            };
+            if let Some(total) = category.and_then(|category| totals.get_mut(category)) {
+                *total = total.saturating_add(bytes);
+            }
+        }
+        Ok(totals)
     }
 
     pub(crate) fn ledger_snapshot(&self) -> io::Result<Vec<Event>> {
@@ -553,7 +700,9 @@ impl Ledger<'_> {
             self.state.path(path)?;
         }
         event.seq = self.events.last().map_or(1, |last| last.seq + 1);
-        event.ts = utc_now();
+        if op != Op::CardDone {
+            event.ts = utc_now();
+        }
         event.op = op;
         if op != Op::Intent {
             event.spec = None;
@@ -586,4 +735,24 @@ fn ledger_reader_defaults_absent_boundary_and_retries() {
     });
     let event: Event = serde_json::from_value(line).unwrap();
     assert_eq!(event.detail.unwrap().retries, 0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn mountinfo_rejects_same_device_binds_under_or_above_removal() {
+    let root = Path::new("/workspace/tmp");
+    let target = root.join("runs/job name");
+    for mount in [
+        "/workspace/tmp/runs",
+        r"/workspace/tmp/runs/job\040name",
+        r"/workspace/tmp/runs/job\040name/nested",
+    ] {
+        let mounts = format!("11 10 1:1 / {mount} rw - ext4 /dev/test rw\n");
+        assert_eq!(
+            check_mounts(root, &target, mounts.as_bytes()).unwrap_err().kind(),
+            io::ErrorKind::CrossesDevices
+        );
+    }
+    let unrelated = br"12 10 1:1 / /workspace/tmp/runs/job\040name-extra rw - ext4 /dev/test rw";
+    check_mounts(root, &target, unrelated).unwrap();
 }

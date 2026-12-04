@@ -4,3 +4,8 @@ schema = 1
 name = "repro-main-default"
 at_utc = "03:00"
 argv = ["build", "main", "--profile", "default", "--verify-repro"]
+
+[[schedule]]
+name = "gc-daily"
+at_utc = "04:00"
+argv = ["gc", "--apply"]
