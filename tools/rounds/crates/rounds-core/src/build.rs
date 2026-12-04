@@ -555,14 +555,14 @@ struct RunInputs<'a> {
 
 fn run_job(state: &State, config: &Config<'_>, job: &mut Job<'_>, args: RunInputs<'_>) -> io::Result<Status> {
     run_job_with(state, config, job, args, compile, |state, job| {
-        let start = Instant::now();
+        let started = job.started();
         admit_build_side(
             state,
             job,
             config.jobs,
             "build-verify",
             (|| Measurement::sample_cpu(state), Measurement::read),
-            || start.elapsed(),
+            || started.elapsed(),
             std::thread::sleep,
         )
     })
@@ -806,48 +806,63 @@ fn admit_build_side(
         impl FnMut() -> io::Result<CpuSample>,
         impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
     ),
-    elapsed: impl Fn() -> Duration,
+    job_elapsed: impl Fn() -> Duration,
     mut sleep: impl FnMut(Duration),
 ) -> io::Result<()> {
     let timeout = format!("{step} admission timed out");
     let id = job.result_mut().job_id.clone();
     let bounds = Bounds { cpus: jobs, mem_gib: 8 };
+    let wait_started = job_elapsed();
+    let remaining = || BUILD_TIMEOUT.saturating_sub(job_elapsed());
     let mut wait = None;
     let mut timed_out = false;
+    let mut check_deadline = || {
+        if remaining().is_zero() {
+            timed_out = true;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout.clone()));
+        }
+        Ok(())
+    };
     let outcome = (|| {
         loop {
-            if elapsed() >= BUILD_TIMEOUT {
-                timed_out = true;
-                return Err(io::Error::new(io::ErrorKind::TimedOut, timeout.clone()));
-            }
+            check_deadline()?;
             if job.check_cancel(step)? {
                 return Err(io::Error::other("build cancelled"));
             }
-            match admission::check_with(
-                state,
-                &id,
-                step,
-                bounds,
-                Some(&id),
-                &mut sample_cpu,
-                &mut read_measurement,
-            )? {
+            match admission::check_with(state, &id, step, bounds, Some(&id), &mut sample_cpu, |path, cpu| {
+                let measured = read_measurement(path, cpu)?;
+                check_deadline()?;
+                Ok(measured)
+            })? {
                 Decision::Admitted(mut admission) => {
-                    admission.waited_ms = elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+                    admission.waited_ms = job_elapsed()
+                        .saturating_sub(wait_started)
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
                     return job.record_build_admission(step, &admission);
                 }
-                Decision::Wait(reason) => AdmissionWait::record(&mut wait, reason),
+                Decision::Wait(reason) => {
+                    AdmissionWait::record(&mut wait, reason);
+                    if let Some(wait) = &wait {
+                        job.record_admission_wait(step, wait)?;
+                    }
+                }
                 Decision::Cancelled => {
                     job.check_cancel(step)?;
                     return Err(io::Error::other("build cancelled"));
                 }
-                Decision::DiskLimit { .. } => unreachable!("check_with returns disk refusals as waits"),
+                Decision::DiskLimit { .. } => {
+                    return Err(io::Error::other(format!("{step} admission hit a disk limit")));
+                }
             }
-            sleep(Duration::from_secs(30));
+            let delay = remaining().min(Duration::from_secs(30));
+            if !delay.is_zero() {
+                sleep(delay);
+            }
         }
     })();
     let events = &mut job.result_mut().infra_events;
-    events.extend(wait.map(|wait| wait.event(step)).transpose()?);
     if timed_out {
         events.push(InfraEvent {
             kind: "timeout".into(),
@@ -1805,15 +1820,25 @@ mod tests {
                 || Ok(CpuSample::fixture(5.0)),
                 |_: &Path, _: &CpuSample| Ok(measurement(if attempts.get() == 0 { 4 } else { 6 })),
             ),
-            || Duration::from_secs(30 * attempts.get()),
+            || Duration::from_secs(600 + 30 * attempts.get()),
             |delay| {
                 assert_eq!(delay, Duration::from_secs(30));
                 assert_eq!(attempts.replace(1), 0);
                 assert_eq!(read_recent()["entries"].as_array().unwrap().len(), 1);
+                let record = fs::read(state.path(format!("jobs/{id}/job.json")).unwrap()).unwrap();
+                let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+                let events: Vec<InfraEvent> = serde_json::from_value(record["recovery_events"].clone()).unwrap();
+                assert_wait_event(&events, "build-verify");
             },
         )
         .unwrap();
-        assert_wait_event(&job.result_mut().infra_events, "build-verify");
+        let journal = fs::read_to_string(state.path(format!("jobs/{id}/steps.jsonl")).unwrap()).unwrap();
+        let admission = journal
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["op"] == "admission" && line["step"] == "build-verify")
+            .expect("side B admission note");
+        assert_eq!(admission["admission"]["waited_ms"], 30_000);
         let recent = read_recent();
         let entries = recent["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
@@ -1832,7 +1857,9 @@ mod tests {
         let bounds = Bounds { cpus: 4, mem_gib: 8 };
         let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
         let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
-        let clock = std::cell::Cell::new(Duration::ZERO);
+        let id = job.result_mut().job_id.clone();
+        let prior_work = BUILD_TIMEOUT - Duration::from_secs(5);
+        let clock = std::cell::Cell::new(prior_work);
         let error = admit_build_side(
             &state,
             &mut job,
@@ -1844,18 +1871,86 @@ mod tests {
             ),
             || clock.get(),
             |delay| {
-                assert_eq!(delay, Duration::from_secs(30));
-                assert_eq!(clock.replace(BUILD_TIMEOUT), Duration::ZERO);
+                assert_eq!(delay, Duration::from_secs(5));
+                assert_eq!(clock.replace(clock.get() + delay), prior_work);
             },
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(build_error_status(&error), Status::Infra);
         let events = &job.result_mut().infra_events;
-        assert_wait_event(events, "build-verify");
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[1].kind, "timeout");
-        assert_eq!(events[1].step, "build-verify");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "timeout");
+        assert_eq!(events[0].step, "build-verify");
+        let record = fs::read(state.path(format!("jobs/{id}/job.json")).unwrap()).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        let events: Vec<InfraEvent> = serde_json::from_value(record["recovery_events"].clone()).unwrap();
+        assert_wait_event(&events, "build-verify");
+    }
+
+    #[test]
+    fn verify_admission_checks_deadline_after_sampling() {
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let bounds = Bounds { cpus: 4, mem_gib: 8 };
+        let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
+        let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
+        let recent = state.path(admission::RECENT_PATH).unwrap();
+        let before = fs::read(&recent).unwrap();
+        let clock = std::cell::Cell::new(BUILD_TIMEOUT - Duration::from_millis(1));
+        let error = admit_build_side(
+            &state,
+            &mut job,
+            bounds.cpus,
+            "build-verify",
+            (
+                || {
+                    clock.set(BUILD_TIMEOUT);
+                    Ok(CpuSample::fresh_for_test())
+                },
+                |_, _| Ok(measurement(6)),
+            ),
+            || clock.get(),
+            |_| panic!("expired admission should not retry"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(fs::read(recent).unwrap(), before);
+        assert_eq!(job.result_mut().infra_events[0].kind, "timeout");
+    }
+
+    #[test]
+    fn verify_admission_honors_cancel_during_shared_check() {
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let bounds = Bounds { cpus: 4, mem_gib: 8 };
+        let spec = pending(TREE).result(measurement(6).evaluate(bounds, &[], 0).1);
+        let cancel = state.path(format!("jobs/{}/cancel", spec.job_id)).unwrap();
+        let mut job = state.scheduler().unwrap().create_admitted(spec).unwrap();
+        let recent = state.path(admission::RECENT_PATH).unwrap();
+        let before = fs::read(&recent).unwrap();
+        let error = admit_build_side(
+            &state,
+            &mut job,
+            bounds.cpus,
+            "build-verify",
+            (
+                || {
+                    fs::write(&cancel, [])?;
+                    Ok(CpuSample::fresh_for_test())
+                },
+                |_, _| panic!("measurement must not follow cancellation"),
+            ),
+            || Duration::ZERO,
+            |_| panic!("cancelled admission should not retry"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "build cancelled");
+        let events = &job.result_mut().infra_events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "cancelled");
+        assert_eq!(events[0].step, "build-verify");
+        assert_eq!(fs::read(recent).unwrap(), before);
     }
 
     #[test]
