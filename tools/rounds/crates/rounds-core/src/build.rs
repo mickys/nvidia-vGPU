@@ -101,6 +101,7 @@ fn seal(path: &Path) -> io::Result<()> {
 }
 
 use crate::admission::AdmissionWait;
+use crate::artifact::{Artifact, ArtifactFile};
 use crate::job::{Job, LocalStep, StepOutcome};
 use crate::profile::{Profile, Profiles};
 use crate::repro::{self, FileDigest, ScratchBuild};
@@ -108,40 +109,12 @@ use crate::result::{Admission, Bounds, Caller, Document, InfraEvent, Inputs, Pen
 use crate::toolchain::Verified;
 use crate::versions::{self, Allocation};
 use crate::work::{self, Error};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Read;
 use std::process::Command;
 use std::time::Instant;
-
-#[derive(Deserialize, Serialize)]
-struct ArtifactFile {
-    path: String,
-    sha256: String,
-    bytes: u64,
-    role: String,
-    unsigned_sha256: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Artifact {
-    schema: String,
-    key: String,
-    key_text: String,
-    tree: String,
-    commit: Option<String>,
-    profile: Value,
-    toolchain: String,
-    recipe: u32,
-    source_date_epoch: u64,
-    versions: Value,
-    files: Vec<ArtifactFile>,
-    build_log: Value,
-    built_utc: String,
-    duration_ms: u64,
-}
 
 pub struct Request<'a> {
     pub tree: &'a str,
@@ -1370,8 +1343,10 @@ mod tests {
             Some("cpu")
         );
         let read_recent = || {
-            serde_json::from_slice::<Value>(&fs::read(state.path(crate::admission::RECENT_PATH).unwrap()).unwrap())
-                .unwrap()
+            serde_json::from_slice::<serde_json::Value>(
+                &fs::read(state.path(crate::admission::RECENT_PATH).unwrap()).unwrap(),
+            )
+            .unwrap()
         };
         assert_eq!(read_recent()["entries"].as_array().unwrap().len(), 1);
         // Four of six CPUs fit. Counting the first side's four again would refuse this step.

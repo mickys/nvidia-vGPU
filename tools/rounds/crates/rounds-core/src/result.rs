@@ -203,13 +203,14 @@ impl Document {
         if self.binding.is_none() && self.run_block()?.allows_null_binding(status) {
             return Ok((status, summary));
         }
-        let recorded = self
-            .binding
-            .as_ref()
-            .and_then(|binding| binding["base_recorded"].as_bool())
-            .ok_or_else(|| std::io::Error::other("run result lacks base binding"))?;
-        if !recorded && status != Status::Quarantined {
-            return Ok((Status::Invalid, "base is unrecorded"));
+        let binding = self.binding_block()?;
+        if !matches!(status, Status::Infra | Status::Quarantined) {
+            if !binding.base_recorded {
+                return Ok((Status::Invalid, "base is unrecorded"));
+            }
+            if binding.invalid_for(&self.inputs.tree) {
+                return Ok((Status::Invalid, "binary binding mismatch"));
+            }
         }
         Ok((status, summary))
     }
