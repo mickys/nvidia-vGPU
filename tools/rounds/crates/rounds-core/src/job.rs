@@ -1226,6 +1226,7 @@ impl Job<'_> {
         self.state.json(self.paths.job.join("job.json"), &self.record)?;
         checkpoint("finishing");
         self.result.infra_events.append(&mut self.record.recovery_events);
+        let (status, summary) = self.result.completion_status(status, summary)?;
         set_completion(&mut self.record, &mut self.result, status, summary);
         self.result.timings.total_ms = millis(self.started.elapsed());
         self.result.encode()?;
@@ -1700,7 +1701,11 @@ fn record_published_run(state: &State, paths: &JobPaths, document: &Document) ->
 fn write_result(state: &State, paths: &JobPaths, document: &Document) -> io::Result<()> {
     run_intent(state, paths, document)?;
     if !paths.run.join("result.json").try_exists()? {
-        state.write(paths.run.join("result.json"), &document.encode()?)?;
+        let bytes = document.encode()?;
+        if let Some(bad) = document.verify_evidence(&paths.run).first() {
+            return Err(invalid(format!("result evidence failed verification: {}", bad.path)));
+        }
+        state.write(paths.run.join("result.json"), &bytes)?;
     }
     checkpoint("result-published");
     record_published_run(state, paths, document)

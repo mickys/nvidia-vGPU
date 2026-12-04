@@ -281,12 +281,28 @@ object!(MergedRef {
     gate_job: String,
     commit: String
 });
-object!(BaseBlock { base_id: String, recipe: Value, recipe_sha256: String, components: BaseComponents, gate: BTreeMap<String, Value> });
-object!(BaseComponents {
-    windows_build: String,
-    virtio_win: String,
-    balloon_driver: String,
-    runner_tool_id: String
+object!(BaseBlock {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    base_id: Option<String>,
+    recipe: String,
+    recipe_sha256: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    components: Option<crate::base::Components>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    gate: Option<BaseGate>,
+});
+object!(BaseGate {
+    result: BaseGateResult,
+    ts: String,
+    detail: BaseGateDetail,
+    mismatches: Vec<BasePin>,
+});
+names!(BaseGateResult { Pass, Fail });
+object!(BaseGateDetail { pins: Vec<BasePin> });
+object!(BasePin {
+    pin: String,
+    expected: Value,
+    actual: Value
 });
 object!(ChildBlock { slot: String, action: ChildAction, domain_state_before: String, domain_state_after: String, attempts: u32, host_exit: i32, runner_check: Option<RunnerCheck> });
 names!(ChildAction {
@@ -350,7 +366,7 @@ impl Document {
         typed(self.block.get("run").ok_or_else(|| invalid("missing run block"))?)
     }
 
-    fn validate(&self) -> io::Result<()> {
+    pub(super) fn validate(&self) -> io::Result<()> {
         self.validate_envelope()?;
         if job_id_kind(&self.job_id) != Some(self.kind.as_str()) || !self.request.is_object() {
             return Err(invalid("invalid result job ID, kind or request"));
@@ -421,6 +437,8 @@ impl Document {
             "self" => {
                 typed::<SelfBlock>(block)?;
             }
+            #[cfg(test)]
+            "test" => {}
             _ => return Err(invalid("unknown result kind")),
         }
         Ok(())
@@ -456,7 +474,8 @@ impl Document {
         } else {
             status
         };
-        if self.status != expected {
+        // Job-level infrastructure failures and quarantine preserve the recorded test verdicts.
+        if !matches!(self.status, Status::Infra | Status::Quarantined) && self.status != expected {
             return Err(invalid("run status disagrees with verdicts or binding"));
         }
         for path in run

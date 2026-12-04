@@ -17,7 +17,11 @@ const OLD_TRIGGERS: [&str; 3] = ["run_forced.py", "vgpu-rounds", "vgpu_c04_broke
 pub type Ledger = BTreeMap<String, Value>;
 
 pub fn ledger(input: &str) -> io::Result<Ledger> {
-    fn merge(state: &mut Ledger, event: Value) -> io::Result<()> {
+    parse_ledger(input, |_| {})
+}
+
+fn parse_ledger(input: &str, mut observe: impl FnMut(&Value)) -> io::Result<Ledger> {
+    fn merge(state: &mut Ledger, event: &Value) -> io::Result<()> {
         let id = event["id"]
             .as_str()
             .ok_or_else(|| io::Error::other("ledger event lacks id"))?
@@ -38,14 +42,17 @@ pub fn ledger(input: &str) -> io::Result<Ledger> {
         let event: Value = serde_json::from_str(line)?;
         if event["op"] == "snapshot" {
             state.clear();
+            observe(&event);
             for entry in event["events"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("invalid ledger snapshot"))?
             {
-                merge(&mut state, entry.clone())?;
+                merge(&mut state, entry)?;
+                observe(entry);
             }
         } else {
-            merge(&mut state, event)?;
+            merge(&mut state, &event)?;
+            observe(&event);
         }
     }
     Ok(state)
@@ -86,6 +93,10 @@ pub fn ledger_findings(state: &Ledger) -> BTreeSet<String> {
 
 pub trait Commands {
     fn run(&mut self, argv: &[&str]) -> io::Result<Exchange>;
+
+    fn run_with_timeout(&mut self, argv: &[&str], _timeout: Duration) -> io::Result<Exchange> {
+        self.run(argv)
+    }
 }
 
 impl Commands for Replay {
@@ -98,14 +109,13 @@ pub struct Live;
 
 impl Commands for Live {
     fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+        self.run_with_timeout(argv, Duration::from_secs(30))
+    }
+
+    fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
         let mut command = Command::new(argv[0]);
         command.args(&argv[1..]).env("LC_ALL", "C");
-        process::run(
-            command,
-            argv.iter().map(|arg| (*arg).into()).collect(),
-            b"",
-            Duration::from_secs(30),
-        )
+        process::run(command, argv.iter().map(|arg| (*arg).into()).collect(), b"", timeout)
     }
 }
 
@@ -315,6 +325,71 @@ pub fn status(commands: &mut impl Commands, state: &Ledger, slot: &str) -> io::R
     })
 }
 
+const RUNNER_CHANNEL: &str = concat!(
+    "    <channel type='unix'>\n",
+    "      <source mode='bind'/>\n",
+    "      <target type='virtio' name='org.osvgpu.runner.0'/>\n",
+    "      <address type='virtio-serial' controller='0' bus='0' port='2'/>\n",
+    "    </channel>\n",
+);
+
+/// Extend the inactive PT-18 definition without rewriting UUID or device addresses.
+pub fn runner_domain_xml(xml: &str) -> io::Result<String> {
+    const AGENT: &str = concat!(
+        "      <target type='virtio' name='org.qemu.guest_agent.0'/>\n",
+        "      <address type='virtio-serial' controller='0' bus='0' port='1'/>\n",
+        "    </channel>\n",
+    );
+    let (before, after) = xml
+        .split_once(AGENT)
+        .ok_or_else(|| io::Error::other("inactive domain XML lacks the PT-18 guest agent channel"))?;
+    if xml.contains(RUNNER_CHANNEL) && xml.matches("<channel ").count() == 2 {
+        return Ok(xml.to_owned());
+    }
+    if xml.matches("<channel ").count() != 1 || xml.contains("org.osvgpu.runner.0") || after.contains(AGENT) {
+        return Err(io::Error::other("unexpected channel in inactive domain XML"));
+    }
+    Ok(format!("{before}{AGENT}{RUNNER_CHANNEL}{after}"))
+}
+
+pub fn inactive_runner_domain(commands: &mut impl Commands, slot: &str) -> io::Result<String> {
+    if !SLOTS.contains(&slot) {
+        return Err(io::Error::other("unknown slot"));
+    }
+    runner_domain_xml(&output(
+        commands,
+        &["virsh", "dumpxml", "--inactive", &format!("vgpu-round-{slot}")],
+    )?)
+}
+
+/// Prepare domain XML after the scheduler has checked (and reserved) the slot.
+pub fn prepare_runner_domain(
+    commands: &mut impl Commands,
+    state: &Ledger,
+    slot: &str,
+    leased: bool,
+) -> io::Result<Result<String, &'static str>> {
+    if !custody_taken(state) {
+        return Ok(Err("custody not taken (10.2)"));
+    }
+    let builder = slot == "c00";
+    if leased {
+        return Ok(Err(if builder { "c01 is leased" } else { "slot is leased" }));
+    }
+    let checked = status(commands, state, if builder { "c01" } else { slot })?;
+    if checked.domain_state != "shut off" {
+        return Ok(Err(if builder {
+            "c01 is not shut off"
+        } else {
+            "slot is not shut off"
+        }));
+    }
+    if !builder && checked.child.is_some() {
+        return Ok(Err("slot has a child"));
+    }
+    inactive_runner_domain(commands, slot).map(Ok)
+}
+
 pub fn custody_check(root: &Path, commands: &mut impl Commands) -> io::Result<BTreeSet<String>> {
     custody_check_with(
         root,
@@ -521,6 +596,133 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const INVENTORY: &str = include_str!("../../../tests/fixtures/host/edi-inventory.jsonl");
+
+    #[test]
+    fn runner_extension_preserves_recorded_pci_balloon_and_uuid() {
+        let header = INVENTORY.lines().next().unwrap();
+        for slot in SLOTS {
+            let capture = INVENTORY
+                .lines()
+                .find(|line| {
+                    serde_json::from_str::<Value>(line).unwrap()["argv"]
+                        == json!(["virsh", "dumpxml", "--inactive", format!("vgpu-round-{slot}")])
+                })
+                .unwrap();
+            let baseline = serde_json::from_str::<Exchange>(capture).unwrap().stdout.unwrap();
+            let mut replay = Replay::read(Cursor::new(format!("{header}\n{capture}\n"))).unwrap();
+            let xml = inactive_runner_domain(&mut replay, slot).unwrap();
+            replay.finish().unwrap();
+            let channel = concat!(
+                "    <channel type='unix'>\n",
+                "      <source mode='bind'/>\n",
+                "      <target type='virtio' name='org.osvgpu.runner.0'/>\n",
+                "      <address type='virtio-serial' controller='0' bus='0' port='2'/>\n",
+                "    </channel>\n",
+            );
+            assert_eq!(xml.matches("<channel ").count(), 2);
+            assert_eq!(xml.matches(channel).count(), 1);
+            assert_eq!(xml.replacen(channel, "", 1), baseline);
+            let balloon = xml
+                .split_once("<memballoon model='virtio'>")
+                .unwrap()
+                .1
+                .split_once("</memballoon>")
+                .unwrap()
+                .0;
+            assert!(balloon.contains("<stats period='5'/>"));
+            assert!(balloon.contains("bus='0x05'"));
+            assert!(xml.contains("<memory unit='KiB'>8388608</memory>"));
+            assert!(xml.contains("<currentMemory unit='KiB'>8388608</currentMemory>"));
+            assert_eq!(runner_domain_xml(&xml).unwrap(), xml);
+        }
+    }
+
+    #[test]
+    fn old_source_domains_only_gain_the_runner_channel() {
+        for baseline in [
+            include_str!("../../../tests/fixtures/base/old-builder.xml"),
+            include_str!("../../../tests/fixtures/base/old-slot.xml"),
+        ] {
+            let extended = runner_domain_xml(baseline).unwrap();
+            assert_eq!(extended.replacen(RUNNER_CHANNEL, "", 1), baseline);
+            assert_eq!(extended.matches("org.osvgpu.runner.0").count(), 1);
+            assert_eq!(
+                extended.matches("<address type='pci'").count(),
+                baseline.matches("<address type='pci'").count()
+            );
+            assert!(extended.contains("<stats period='5'/>"));
+        }
+    }
+
+    #[test]
+    fn runner_domain_preflight_refuses_before_reading_xml() {
+        let header = INVENTORY.lines().next().unwrap();
+        let reply = |stdout: &str| {
+            json!({
+                "argv":["virsh", "domstate", "vgpu-round-c01"],
+                "call":"1234567890abcdef",
+                "stdin_sha256":null,
+                "exit":0,
+                "signal":null,
+                "cancelled":null,
+                "stdout":stdout,
+                "stderr":"",
+                "duration_ms":0,
+                "depth":0
+            })
+        };
+        let mut no_commands = Replay::read(Cursor::new(format!("{header}\n"))).unwrap();
+        let mut state = Ledger::new();
+        assert_eq!(
+            prepare_runner_domain(&mut no_commands, &state, "c00", false).unwrap(),
+            Err("custody not taken (10.2)")
+        );
+        state = ledger(r#"{"kind":"custody","id":"custody/rounds","op":"created"}"#).unwrap();
+        assert_eq!(
+            prepare_runner_domain(&mut no_commands, &state, "c00", true).unwrap(),
+            Err("c01 is leased")
+        );
+        no_commands.finish().unwrap();
+        let mut busy = Replay::read(Cursor::new(format!("{header}\n{}\n", reply("running\n")))).unwrap();
+        assert_eq!(
+            prepare_runner_domain(&mut busy, &state, "c00", false).unwrap(),
+            Err("c01 is not shut off")
+        );
+        busy.finish().unwrap();
+    }
+
+    #[test]
+    fn offline_domain_and_base_record_are_byte_identical_across_directories() {
+        use crate::base::{Record, fixture_components, recipe::Recipe};
+        use crate::state::State;
+
+        let (sandbox, _) = clean_custody_sandbox();
+        let generate = |name| {
+            let workspace = sandbox.0.join(name);
+            fs::create_dir_all(workspace.join("src/.git")).unwrap();
+            fs::create_dir(workspace.join("tmp")).unwrap();
+            let state = State::open(&workspace).unwrap();
+            let recipe = Recipe::parse("fake", include_str!("../../../tests/fixtures/base/fake-recipe.toml")).unwrap();
+            let record = Record::new(
+                "b0004".into(),
+                "fake".into(),
+                &recipe,
+                fixture_components(),
+                json!({"result":"pass"}),
+            )
+            .unwrap();
+            record.write(&state, Path::new("base.json")).unwrap();
+            let baseline = include_str!("../../../tests/fixtures/base/old-builder.xml");
+            state
+                .write("domain.xml", runner_domain_xml(baseline).unwrap().as_bytes())
+                .unwrap();
+            (
+                fs::read(state.tmp().join("domain.xml")).unwrap(),
+                fs::read(state.tmp().join("base.json")).unwrap(),
+            )
+        };
+        assert_eq!(generate("a"), generate("b"));
+    }
 
     #[test]
     fn replays_edi_inventory_in_order() {
@@ -898,5 +1100,335 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(ledger_path).unwrap(), input);
+    }
+}
+
+/// Format the read-only base inventory in ledger ID order.
+pub fn base_list(root: &Path, input: &str) -> io::Result<Value> {
+    let mut created = BTreeMap::new();
+    let state = parse_ledger(input, |event| {
+        if event["op"] == "snapshot" {
+            created.clear();
+        } else if event["kind"] == "base"
+            && event["op"] == "created"
+            && let Some(id) = event["id"].as_str().and_then(|id| id.strip_prefix("base/"))
+        {
+            created.insert(id.to_owned(), event["ts"].as_str().map(str::to_owned));
+        }
+    })?;
+    let bases: Vec<_> = state
+        .iter()
+        .filter_map(|(key, event)| {
+            let id = key.strip_prefix("base/")?;
+            (event["kind"] == "base" && live(event) && crate::base::base_id(id)).then_some((id, event))
+        })
+        .collect();
+    let current = bases
+        .iter()
+        .filter(|(_, event)| event["op"] == "published")
+        .max_by_key(|(_, event)| event["seq"].as_u64())
+        .map(|(id, _)| *id);
+    let bases = bases
+        .into_iter()
+        .map(|(id, event)| {
+            let record = crate::base::read_record(root, id)?.unwrap_or(Value::Null);
+            let recipe = &record["recipe"];
+            Ok(serde_json::json!({
+                "base_id": id,
+                "parent": record["parent"].as_str().or_else(|| event["parent"].as_str()),
+                "published": event["op"] == "published",
+                "current": current == Some(id),
+                "recorded": !record.is_null(),
+                "recipe": recipe,
+                "recipe_sha256": record["recipe_sha256"],
+                "components": if recipe.is_null() { &Value::Null } else { &record["components"] },
+                "created_utc": created.get(id).and_then(|ts| ts.as_deref()),
+            }))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(serde_json::json!({"schema": "rounds.base-list/1", "bases": bases, "exit_code": 0}))
+}
+
+pub trait BalloonProbe {
+    fn open(&mut self, path: &str) -> io::Result<Option<u64>>;
+    fn ping(&mut self) -> io::Result<()>;
+    fn close(&mut self, handle: u64) -> io::Result<()>;
+}
+
+pub struct BuilderBalloonProbe<'a, C>(pub &'a mut C);
+
+impl<C: Commands> BuilderBalloonProbe<'_, C> {
+    fn call(&mut self, timeout: u64, request: Value) -> io::Result<Option<Value>> {
+        let budget = timeout.to_string();
+        let body = request.to_string();
+        let argv = [
+            "virsh",
+            "qemu-agent-command",
+            "vgpu-round-c00",
+            "--timeout",
+            &budget,
+            &body,
+        ];
+        let result = self.0.run_with_timeout(&argv, Duration::from_secs(timeout + 30))?;
+        if command_exit(&result, &argv)? != 0 {
+            return Ok(None);
+        }
+        let reply: Value = serde_json::from_str(result.stdout.as_deref().unwrap_or_default())?;
+        reply
+            .get("return")
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| io::Error::other("QGA reply lacks return"))
+    }
+}
+
+impl<C: Commands> BalloonProbe for BuilderBalloonProbe<'_, C> {
+    fn open(&mut self, path: &str) -> io::Result<Option<u64>> {
+        self.call(
+            30,
+            serde_json::json!({"execute":"guest-file-open","arguments":{"path":path,"mode":"rb"}}),
+        )?
+        .map(|handle| {
+            handle
+                .as_u64()
+                .ok_or_else(|| io::Error::other("QGA returned invalid file handle"))
+        })
+        .transpose()
+    }
+
+    fn ping(&mut self) -> io::Result<()> {
+        self.call(5, serde_json::json!({"execute":"guest-ping"}))?
+            .ok_or_else(|| io::Error::other("guest-ping failed"))?;
+        Ok(())
+    }
+
+    fn close(&mut self, handle: u64) -> io::Result<()> {
+        self.call(
+            30,
+            serde_json::json!({"execute":"guest-file-close","arguments":{"handle":handle}}),
+        )?
+        .ok_or_else(|| io::Error::other("guest-file-close failed"))?;
+        Ok(())
+    }
+}
+
+pub fn balloon_locate(probe: &mut impl BalloonProbe) -> io::Result<String> {
+    let mut hits = Vec::new();
+    for letter in 'D'..='Z' {
+        for suffix in [r"Balloon\w11\amd64", r"Balloon\w10\amd64", ""] {
+            let directory = format!(r"{letter}:\{suffix}");
+            let path = format!(r"{}\balloon.inf", directory.trim_end_matches('\\'));
+            if let Some(handle) = probe.open(&path)? {
+                probe.close(handle)?;
+                hits.push(directory);
+                break;
+            }
+            probe.ping()?;
+        }
+    }
+
+    if hits.len() != 1 {
+        return Err(io::Error::other(format!("balloon media not found ({})", hits.len())));
+    }
+    Ok(hits.pop().expect("exactly one balloon disk"))
+}
+
+pub fn slot_define_argv<'a>(slot: &'a str, job: &'a str) -> io::Result<[&'a str; 6]> {
+    if !SLOTS[1..].contains(&slot) || crate::result::job_id_kind(job) != Some("child") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected slot and child job ID",
+        ));
+    }
+    Ok(["slot", "define", "--slot", slot, "--job", job])
+}
+
+#[cfg(test)]
+mod base_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Probe {
+        opens: Vec<String>,
+        pings: usize,
+        closes: Vec<u64>,
+        second_hit: bool,
+        dead: bool,
+    }
+
+    impl BalloonProbe for Probe {
+        fn open(&mut self, path: &str) -> io::Result<Option<u64>> {
+            self.opens.push(path.into());
+            Ok(
+                (path == r"E:\Balloon\w11\amd64\balloon.inf" || (self.second_hit && path == r"Z:\balloon.inf"))
+                    .then_some(17),
+            )
+        }
+
+        fn ping(&mut self) -> io::Result<()> {
+            self.pings += 1;
+            if self.dead {
+                return Err(io::Error::other("QGA stopped responding"));
+            }
+            Ok(())
+        }
+
+        fn close(&mut self, handle: u64) -> io::Result<()> {
+            self.closes.push(handle);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeQga {
+        opens: usize,
+        pings: usize,
+        closes: usize,
+    }
+
+    impl Commands for FakeQga {
+        fn run(&mut self, _: &[&str]) -> io::Result<Exchange> {
+            panic!("balloon requests must set explicit process limits");
+        }
+
+        fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+            assert_eq!(
+                argv[..4],
+                ["virsh", "qemu-agent-command", "vgpu-round-c00", "--timeout"]
+            );
+            let request: Value = serde_json::from_str(argv[5]).unwrap();
+            let arguments = &request["arguments"];
+            let (limit, reply) = match request["execute"].as_str().unwrap() {
+                "guest-file-open" => {
+                    self.opens += 1;
+                    assert_eq!(arguments["mode"], "rb");
+                    let hit = arguments["path"] == r"E:\Balloon\w11\amd64\balloon.inf";
+                    (30, hit.then_some(serde_json::json!({"return":17})))
+                }
+                "guest-ping" => {
+                    self.pings += 1;
+                    (5, Some(serde_json::json!({"return":{}})))
+                }
+                "guest-file-close" => {
+                    self.closes += 1;
+                    assert_eq!(arguments["handle"], 17);
+                    (30, Some(serde_json::json!({"return":{}})))
+                }
+                other => panic!("unexpected QGA operation {other}"),
+            };
+            assert_eq!(argv[4], limit.to_string());
+            assert_eq!(timeout, Duration::from_secs(limit + 30));
+            Ok(Exchange {
+                exit: Some(i32::from(reply.is_none())),
+                stdout: reply.map(|value| value.to_string()),
+                ..Exchange::default()
+            })
+        }
+    }
+
+    #[test]
+    fn balloon_qga_passes_exact_timeouts_and_open_mode() {
+        let mut qga = FakeQga::default();
+        assert_eq!(
+            balloon_locate(&mut BuilderBalloonProbe(&mut qga)).unwrap(),
+            r"E:\Balloon\w11\amd64"
+        );
+        assert_eq!((qga.opens, qga.pings, qga.closes), (67, 66, 1));
+    }
+
+    #[test]
+    fn balloon_probes_every_letter_and_stops_at_first_hit_per_letter() {
+        let mut probe = Probe::default();
+        assert_eq!(balloon_locate(&mut probe).unwrap(), r"E:\Balloon\w11\amd64");
+        assert_eq!(probe.opens.len(), 67);
+        assert_eq!(probe.pings, 66);
+        assert_eq!(probe.closes, [17]);
+        assert_eq!(probe.opens.last().unwrap(), r"Z:\balloon.inf");
+    }
+
+    #[test]
+    fn balloon_probe_distinguishes_agent_failure_from_a_miss() {
+        let mut probe = Probe {
+            dead: true,
+            ..Probe::default()
+        };
+        assert_eq!(
+            balloon_locate(&mut probe).unwrap_err().to_string(),
+            "QGA stopped responding"
+        );
+        assert_eq!(probe.opens.len(), 1);
+    }
+
+    #[test]
+    fn balloon_refuses_more_than_one_matching_letter() {
+        let mut probe = Probe {
+            second_hit: true,
+            ..Probe::default()
+        };
+        assert_eq!(
+            balloon_locate(&mut probe).unwrap_err().to_string(),
+            "balloon media not found (2)"
+        );
+    }
+
+    #[test]
+    fn base_list_keeps_order_creation_time_and_legacy_records() {
+        let root = std::env::temp_dir().join(format!("pt29-base-list-{}", std::process::id()));
+        fs::create_dir_all(root.join("bases/b0003")).unwrap();
+        fs::write(root.join("bases/b0003/base.json"), r#"{"id":"b0003","parent":"b0002"}"#).unwrap();
+        let input = concat!(
+            r#"{"id":"base/b0003","kind":"base","op":"created","seq":1,"ts":"created"}"#,
+            "\n",
+            r#"{"id":"base/b0003","kind":"base","op":"published","seq":2,"ts":"published"}"#,
+            "\n",
+            r#"{"id":"base/b0002","kind":"base","op":"published","seq":3}"#,
+            "\n",
+            r#"{"id":"base/b0005","kind":"base","op":"published","seq":4}"#,
+            "\n",
+            r#"{"id":"base/b0004","kind":"base","op":"published","seq":5}"#,
+            "\n",
+            r#"{"id":"base/b0006","kind":"base","op":"created","seq":6}"#,
+            "\n",
+        );
+        let state = ledger(input).unwrap();
+        assert!(state["base/b0003"].get("created_utc").is_none());
+        let list = base_list(&root, input).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(list["schema"], "rounds.base-list/1");
+        let bases = list["bases"].as_array().unwrap();
+        assert_eq!(
+            bases
+                .iter()
+                .map(|base| base["base_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["b0002", "b0003", "b0004", "b0005", "b0006"]
+        );
+        assert_eq!(
+            bases
+                .iter()
+                .filter(|base| base["current"] == true)
+                .map(|base| base["base_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["b0004"]
+        );
+        assert_eq!(list["bases"][0]["recorded"], false);
+        assert_eq!(
+            list["bases"][1],
+            serde_json::json!({
+                "base_id":"b0003", "parent":"b0002", "published":true, "current":false,
+                "recorded":true, "recipe":null, "recipe_sha256":null, "components":null,
+                "created_utc":"created"
+            })
+        );
+    }
+
+    #[test]
+    fn define_uses_single_slot_and_job_operands() {
+        let id = "child-20261204T161500Z-12345678";
+        assert_eq!(
+            slot_define_argv("c02", id).unwrap(),
+            ["slot", "define", "--slot", "c02", "--job", id]
+        );
+        assert!(slot_define_argv("c00", id).is_err());
     }
 }

@@ -1961,11 +1961,22 @@ mod pt22 {
         job.record_run_evidence(&doc.binding_block()?, &run)
     }
 
-    struct Edi(Value);
+    struct Edi;
 
     impl EdiAdmission for Edi {
-        fn snapshot(&self, _: &str) -> io::Result<Option<Value>> {
-            Ok(Some(self.0.clone()))
+        fn snapshot(&self, slot: &str) -> io::Result<Option<Value>> {
+            Ok(Some(serde_json::to_value(crate::result::EdiAdmission {
+                checked_utc: "2026-12-04T18:00:00Z".into(),
+                slot: slot.into(),
+                mem_available_gib: 16.0,
+                slice_cpu_quota: 4_000_000,
+                slice_cpu_period: 100_000,
+                slice_memory_max_gib: 64.0,
+                planned_vcpus_total: 4,
+                planned_mem_gib_total: 16.0,
+                gpu_free_mib: 4096,
+                disk_free_gib: 110.0,
+            })?))
         }
     }
 
@@ -2021,7 +2032,7 @@ mod pt22 {
             }
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        let edi = Edi(json!({"mem_available_gib": 16}));
+        let edi = Edi;
         schedule_with(&state, &fake, &edi, || Ok(measurement(110)), &mut || {
             let count = fake.start.lock().unwrap().len();
             if count == 4 && !fake.release.load(Ordering::Acquire) {
@@ -2046,7 +2057,8 @@ mod pt22 {
         let listing = serde_json::to_value(state.scheduler().unwrap().listing(true).unwrap()).unwrap();
         let results = listing["finished"].as_array().unwrap();
         assert_eq!(results.len(), 5);
-        assert!(results.iter().all(|result| result["admission"]["edi"] == edi.0
+        assert!(results.iter().all(|result| result["admission"]["edi"]
+            == edi.snapshot(result["run"]["slot"].as_str().unwrap()).unwrap().unwrap()
             && result["admission"]["job_dir_gib_max"] == 10.0
             && result["exit_code"] == 0));
     }
@@ -2070,7 +2082,7 @@ mod pt22 {
             fake.release.store(true, Ordering::Release);
             state.scheduler().unwrap().submit(queued(0), None).unwrap();
             let mut polls = 0;
-            schedule_with(&state, &fake, &Edi(json!({})), || Ok(measured.clone()), &mut || {
+            schedule_with(&state, &fake, &Edi, || Ok(measured.clone()), &mut || {
                 polls += 1;
                 Ok(polls < 3)
             })
@@ -2159,7 +2171,7 @@ mod pt22 {
                     release: AtomicBool::new(true),
                     ..Fake::default()
                 },
-                &Edi(json!({})),
+                &Edi,
                 || Ok(measurement(110)),
                 &mut || Ok(true),
             )
@@ -2205,13 +2217,9 @@ mod pt22 {
             }
             if operation == "lease" {
                 let mut first = true;
-                schedule_with(
-                    &state,
-                    &Fake::default(),
-                    &Edi(json!({})),
-                    || Ok(measurement(5)),
-                    &mut || Ok(std::mem::take(&mut first)),
-                )
+                schedule_with(&state, &Fake::default(), &Edi, || Ok(measurement(5)), &mut || {
+                    Ok(std::mem::take(&mut first))
+                })
                 .unwrap();
             }
             let marker = fixture.0.join("checkpoint");
@@ -2359,7 +2367,7 @@ mod pt22 {
                 drop(held);
                 done.store(true, Ordering::Release);
             });
-            schedule_with(&state, &fake, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+            schedule_with(&state, &fake, &Edi, || Ok(measurement(110)), &mut || {
                 Ok(!done.load(Ordering::Acquire))
             })
             .unwrap();
@@ -2390,7 +2398,7 @@ mod pt22 {
             checkpoint: None,
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
             assert!(Instant::now() < deadline, "dispatch stalled");
             Ok(backend.order.lock().unwrap().len() < 4)
         })
@@ -2411,10 +2419,7 @@ mod pt22 {
             order: Mutex::new(Vec::new()),
             checkpoint: Some("review-in-run"),
         };
-        schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
-            Ok(true)
-        })
-        .unwrap();
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || Ok(true)).unwrap();
         panic!("checkpoint was not reached");
     }
 
@@ -2464,8 +2469,14 @@ mod pt22 {
                 assert!(listing["running"].as_array().unwrap().is_empty(), "{stage}: {listing}");
                 let finished = listing["finished"].as_array().unwrap();
                 assert_eq!(finished.len(), 1, "{stage}");
+                let result = verified_run(&state, &queued(0).job_id);
                 if stage == "review-in-run" || stage == "finishing" {
-                    assert_eq!(finished[0]["status"], "infra", "{stage}");
+                    assert_eq!(result.status, Status::Infra, "{stage}");
+                    assert!(result.infra_events.iter().any(|event| event.kind == "tool-recovered"));
+                    assert_eq!(
+                        result.run_block().unwrap().tests[0].status,
+                        crate::result::TestStatus::Pass
+                    );
                 }
                 let slot = slot_state(&state, "c01");
                 assert_eq!(slot["state"], "needs-reset", "{stage} pass {pass}: {slot}");
@@ -2483,7 +2494,7 @@ mod pt22 {
                 checkpoint: None,
             };
             let deadline = Instant::now() + Duration::from_secs(10);
-            schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+            schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
                 assert!(Instant::now() < deadline, "{stage}: next job not dispatched");
                 Ok(backend.order.lock().unwrap().is_empty())
             })
@@ -2532,6 +2543,45 @@ mod pt22 {
         assert!(crate::queue::recent(&state).unwrap().is_empty());
     }
 
+    fn verified_run(state: &State, id: &str) -> Document {
+        let path = state.path(format!("runs/{id}/result.json")).unwrap();
+        let document = Document::decode(&fs::read(&path).unwrap()).unwrap();
+        assert!(document.verify_evidence(path.parent().unwrap()).is_empty());
+        document
+    }
+
+    #[test]
+    fn result_encoding_failure_releases_slot_for_reset() {
+        struct InvalidResult;
+
+        impl SlotBackend for InvalidResult {
+            fn slots(&self) -> &[&str] {
+                &["c01"]
+            }
+
+            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                bind_fixture(job, slot)?;
+                job.result_mut().block.get_mut("run").unwrap()["tests"] = Value::Null;
+                Ok((Status::Pass, "invalid result".into()))
+            }
+        }
+
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let id = queued(0).job_id;
+        state.scheduler().unwrap().submit(queued(0), None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let outcome = schedule_with(&state, &InvalidResult, &Edi, || Ok(measurement(110)), &mut || {
+            assert!(Instant::now() < deadline);
+            Ok(slot_state(&state, "c01")["state"] != "needs-reset")
+        });
+        assert!(outcome.is_err());
+        let slot = slot_state(&state, "c01");
+        assert_eq!(slot["state"], "needs-reset");
+        assert!(slot["lease_job"].is_null());
+        assert!(!state.path(format!("runs/{id}/result.json")).unwrap().exists());
+    }
+
     #[test]
     fn running_cancel_publishes_infra_and_needs_reset() {
         let fixture = Fixture::new();
@@ -2540,7 +2590,7 @@ mod pt22 {
         let id = queued(0).job_id;
         state.scheduler().unwrap().submit(queued(0), None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        schedule_with(&state, &fake, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+        schedule_with(&state, &fake, &Edi, || Ok(measurement(110)), &mut || {
             assert!(Instant::now() < deadline);
             if fake.start.lock().unwrap().is_empty() {
                 return Ok(true);
@@ -2555,6 +2605,11 @@ mod pt22 {
         let result = &listing["finished"][0];
         assert_eq!(result["status"], "infra");
         assert_eq!(result["infra_events"][0]["kind"], "cancelled");
+        let verified = verified_run(&state, &id);
+        assert_eq!(
+            verified.run_block().unwrap().tests[0].status,
+            crate::result::TestStatus::Pass
+        );
         assert_eq!(slot_state(&state, "c01")["state"], "needs-reset");
     }
 
@@ -2572,7 +2627,7 @@ mod pt22 {
             order: Mutex::new(Vec::new()),
             checkpoint: None,
         };
-        let edi = Edi(json!({}));
+        let edi = Edi;
         for _ in 0..2 {
             let state = State::open(&fixture.0).unwrap();
             let samples = std::cell::Cell::new(0);
@@ -2675,7 +2730,7 @@ mod pt22 {
             order: Mutex::new(Vec::new()),
             checkpoint: None,
         };
-        let edi = Edi(json!({}));
+        let edi = Edi;
         for _ in 0..2 {
             let mut first = true;
             schedule_with(&state, &backend, &edi, || Ok(measurement(5)), &mut || {
@@ -2712,10 +2767,7 @@ mod pt22 {
             order: Mutex::new(Vec::new()),
             checkpoint: None,
         };
-        schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(5)), &mut || {
-            Ok(true)
-        })
-        .unwrap();
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(5)), &mut || Ok(true)).unwrap();
         panic!("checkpoint was not reached");
     }
 
@@ -2732,7 +2784,7 @@ mod pt22 {
                 checkpoint: None,
             };
             let mut first = true;
-            schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(5)), &mut || {
+            schedule_with(&state, &backend, &Edi, || Ok(measurement(5)), &mut || {
                 Ok(std::mem::take(&mut first))
             })
             .unwrap();
@@ -2804,7 +2856,7 @@ mod pt22 {
             checkpoint: None,
         };
         let deadline = Instant::now() + Duration::from_secs(3);
-        let outcome = schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+        let outcome = schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
             Ok(Instant::now() < deadline && backend.order.lock().unwrap().is_empty())
         });
         outcome.unwrap();
@@ -2825,7 +2877,7 @@ mod pt22 {
             checkpoint: None,
         };
         let mut polls = 0;
-        schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
             polls += 1;
             Ok(polls < 3)
         })
@@ -2864,7 +2916,7 @@ mod pt22 {
             checkpoint: None,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        schedule_with(&state, &backend, &Edi(json!({})), || Ok(measurement(110)), &mut || {
+        schedule_with(&state, &backend, &Edi, || Ok(measurement(110)), &mut || {
             assert!(Instant::now() < deadline, "not dispatched again");
             Ok(backend.order.lock().unwrap().is_empty())
         })
@@ -2913,5 +2965,198 @@ mod pt22 {
             assert_eq!(row["wait"]["last_reason"], reason, "{row}");
         }
         assert_eq!(listing["waiting"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn unrecorded_base_invalidates_run_completion() {
+    let fixture = Fixture::new();
+    let mut document = spec(&fixture.1);
+    document.kind = "run".into();
+    assert!(document.completion_status(Status::Pass, "passed").is_err());
+    document.binding = Some(serde_json::json!({"base_recorded": false}));
+    for status in [Status::Pass, Status::Fail, Status::Infra, Status::Invalid] {
+        assert_eq!(
+            document.completion_status(status, "completed").unwrap(),
+            (Status::Invalid, "base is unrecorded")
+        );
+    }
+    assert_eq!(
+        document.completion_status(Status::Quarantined, "Xid").unwrap(),
+        (Status::Quarantined, "Xid")
+    );
+    document.binding = Some(serde_json::json!({"base_recorded": true}));
+    assert_eq!(
+        document.completion_status(Status::Pass, "passed").unwrap(),
+        (Status::Pass, "passed")
+    );
+}
+
+#[test]
+fn unrecorded_run_publishes_only_a_verifiable_result() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let mut document = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    let id = fixture.1.replacen("test-", "run-", 1);
+    document.job_id.clone_from(&id);
+    document.evidence.clear();
+    document.binding.as_mut().unwrap()["base_recorded"] = serde_json::json!(false);
+    document.block.get_mut("run").unwrap()["tests"][0]["status"] = serde_json::json!("fail");
+    document.status = Status::Fail;
+    document.exit_code = Status::Fail.exit_code();
+    assert!(document.encode().is_err());
+
+    let job = state.scheduler().unwrap().create_admitted(document).unwrap();
+    job.finish(Status::Fail, "test failed").unwrap();
+    let path = state.path(format!("runs/{id}/result.json")).unwrap();
+    let written = Document::decode(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(written.status, Status::Invalid);
+    assert_eq!(written.summary, "base is unrecorded");
+}
+
+fn base_refusal_document(id: &str) -> Document {
+    let mut document = spec(id);
+    document.kind = "base".into();
+    document.block = std::collections::BTreeMap::from([(
+        "base".into(),
+        serde_json::json!({
+            "base_id": null, "recipe": "fake", "recipe_sha256": "0".repeat(64),
+            "components": null, "gate": null,
+        }),
+    )]);
+    document.infra_events.push(InfraEvent {
+        kind: "host-command-failed".into(),
+        at_utc: utc_now(),
+        step: "host base build".into(),
+        detail: serde_json::json!("slot c03 is not shut off"),
+        evidence: None,
+    });
+    document
+}
+
+fn publish_base_refusal(state: &State, id: &str) -> Document {
+    let job = state
+        .scheduler()
+        .unwrap()
+        .create_admitted(base_refusal_document(id))
+        .unwrap();
+    job.finish(Status::Infra, "Host refused base build").unwrap()
+}
+
+#[test]
+fn base_refusal_publishes_an_infra_result_with_nullable_base_fields() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = fixture.1.replacen("test-", "base-", 1);
+    let result = publish_base_refusal(&state, &id);
+    let path = state.path(format!("runs/{id}/result.json")).unwrap();
+    let from_disk = Document::decode(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(from_disk.exit_code, 4);
+    assert_eq!(from_disk.infra_events[0].detail, "slot c03 is not shut off");
+    assert_eq!(from_disk.block, result.block);
+}
+
+#[test]
+fn result_writer_requires_verifiable_evidence_before_publication() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let id = fixture.1.replacen("test-", "base-", 1);
+    let paths = JobPaths::new(&state, &id).unwrap();
+    let mut result = base_refusal_document(&id);
+    let payload = b"host refusal evidence";
+    let path = "evidence/host/refusal.txt";
+    result.evidence.push(crate::result::Evidence {
+        path: path.into(),
+        sha256: crate::sha256(&payload[..]).unwrap(),
+        bytes: payload.len() as u64,
+        kind: "log".into(),
+    });
+    let result_path = paths.run.join("result.json");
+    for bytes in [None, Some(b"wrong".as_slice())] {
+        if let Some(bytes) = bytes {
+            state.write(paths.run.join(path), bytes).unwrap();
+        }
+        assert!(
+            write_result(&state, &paths, &result)
+                .unwrap_err()
+                .to_string()
+                .contains(path)
+        );
+        assert!(!result_path.exists());
+    }
+    state.write(paths.run.join(path), payload).unwrap();
+    write_result(&state, &paths, &result).unwrap();
+    let written = Document::decode(&fs::read(result_path).unwrap()).unwrap();
+    assert!(written.verify_evidence(&paths.run).is_empty());
+}
+
+#[test]
+fn base_refusal_checkpoint_child() {
+    let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+        return;
+    };
+    let state = State::open(Path::new(&root)).unwrap();
+    let id = std::env::var("ROUNDS_TEST_JOB_ID").unwrap();
+    publish_base_refusal(&state, &id);
+}
+
+#[test]
+fn killed_base_refusal_job_recovers_at_durable_boundaries() {
+    for stage in [
+        "intent",
+        "mkdir",
+        "locked",
+        "atomic-before-rename",
+        "atomic-after-rename",
+        "admitted",
+        "created",
+        "finishing",
+        "done",
+        "run-intent",
+        "steps-archived",
+        "job-archived",
+        "scratch-removed",
+        "result-published",
+        "result",
+        "removing",
+        "job-removed",
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.1 = fixture.1.replacen("test-", "base-", 1);
+        let id = &fixture.1;
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("checkpoint").unwrap();
+        let mut child = checkpoint_child(&fixture, "base_refusal_checkpoint_child", stage, &marker);
+        wait_marker(&mut child, &marker, stage);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let path = state.path(format!("runs/{id}/result.json")).unwrap();
+        let already_published = fs::read(&path).ok();
+        for _ in 0..2 {
+            let scheduler = state.scheduler().unwrap();
+            assert!(
+                scheduler.recovery_errors.is_empty(),
+                "{stage}: {:?}",
+                scheduler.recovery_errors
+            );
+        }
+        assert!(!state.path(format!("jobs/{id}")).unwrap().exists(), "{stage}");
+        if let Some(bytes) = already_published {
+            assert_eq!(bytes, fs::read(&path).unwrap(), "{stage}");
+        }
+        if stage == "intent" {
+            assert!(!path.exists());
+            continue;
+        }
+        let doc = Document::decode(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(doc.exit_code, 4, "{stage}");
+        if doc.summary == "Host refused base build" {
+            assert_eq!(doc.infra_events[0].detail, "slot c03 is not shut off", "{stage}");
+        } else {
+            assert!(
+                doc.infra_events.iter().any(|event| event.kind == "tool-recovered"),
+                "{stage}"
+            );
+        }
     }
 }

@@ -740,7 +740,21 @@ fn run_slot(
         });
     }
     job.release_resource(SLOT_LEASE, slot)?;
-    let result = job.finish(status, &summary)?;
+    let result = match job.finish(status, &summary) {
+        Ok(result) => result,
+        Err(error) => {
+            // The slot lock is still held even if the result could not be published.
+            if status == Status::Quarantined {
+                lease
+                    .record
+                    .quarantine(&summary, lease.record.lease_job.clone().as_deref());
+            } else {
+                lease.record.set(SlotState::NeedsReset, None);
+            }
+            lease.record.save(state)?;
+            return Err(error);
+        }
+    };
     checkpoint("queue-before-slot-release");
     match status {
         Status::Quarantined => lease.record.quarantine(&summary, Some(&result.job_id)),

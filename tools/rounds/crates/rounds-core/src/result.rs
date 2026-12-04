@@ -140,6 +140,22 @@ fn is_result_kind(kind: &str) -> bool {
 }
 
 impl Document {
+    #[cfg(unix)]
+    pub(crate) fn completion_status<'a>(&self, status: Status, summary: &'a str) -> std::io::Result<(Status, &'a str)> {
+        if self.kind != "run" {
+            return Ok((status, summary));
+        }
+        let recorded = self
+            .binding
+            .as_ref()
+            .and_then(|binding| binding["base_recorded"].as_bool())
+            .ok_or_else(|| std::io::Error::other("run result lacks base binding"))?;
+        if !recorded && status != Status::Quarantined {
+            return Ok((Status::Invalid, "base is unrecorded"));
+        }
+        Ok((status, summary))
+    }
+
     fn validate_envelope(&self) -> std::io::Result<()> {
         if self.schema != "rounds.result/1"
             || self.exit_code != self.status.exit_code()
@@ -157,11 +173,7 @@ impl Document {
     }
 
     pub fn encode(&self) -> std::io::Result<Vec<u8>> {
-        self.validate_envelope()?;
-        if self.kind == "run" {
-            self.run_block()?;
-            self.binding_block()?;
-        }
+        self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
         Ok(bytes)

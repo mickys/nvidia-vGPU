@@ -52,6 +52,7 @@ mod tests {
     }
 }
 
+pub mod base;
 pub mod result;
 
 #[cfg(unix)]

@@ -40,6 +40,9 @@ fn dispatch(root: &Path, args: &[&str], commands: &mut impl host::Commands) -> i
             .and_then(|contents| host::ledger(&contents))
             .and_then(|state| host::status(commands, &state, slot))
             .map(|status| (0, json!(status))),
+        ["base", "list"] => fs::read_to_string(root.join("ledger.jsonl"))
+            .and_then(|contents| host::base_list(root, &contents))
+            .map(|bases| (0, bases)),
         ["status"] => fs::read_to_string(root.join("ledger.jsonl"))
             .and_then(|contents| host::ledger(&contents))
             .and_then(|state| {

@@ -66,6 +66,30 @@ impl Drop for Workspace {
 }
 
 #[test]
+fn verify_run_with_job_level_status_and_passed_tests() {
+    let workspace = Workspace::new();
+    let fixture = include_bytes!("../../../tests/fixtures/results/run.json");
+    for (status, exit, event, mismatch) in [
+        ("infra", 4, "cancelled", false),
+        ("infra", 4, "tool-recovered", false),
+        ("infra", 4, "cancelled", true),
+        ("quarantined", 5, "xid-known", false),
+    ] {
+        let mut result: Value = serde_json::from_slice(fixture).unwrap();
+        assert_eq!(result["run"]["tests"][0]["status"], "pass");
+        result["status"] = serde_json::json!(status);
+        result["exit_code"] = serde_json::json!(exit);
+        result["infra_events"][0]["kind"] = serde_json::json!(event);
+        if mismatch {
+            result["binding"]["binaries"][0]["match"] = serde_json::json!(false);
+        }
+        let id = result["job_id"].as_str().unwrap();
+        workspace.install(id, &serde_json::to_vec(&result).unwrap());
+        workspace.result(&["verify", id], 0);
+    }
+}
+
+#[test]
 fn cli_show_pending_diff_and_verify() {
     let workspace = Workspace::new();
     let evidence = workspace.install(GATE, include_bytes!("../../../tests/fixtures/results/gate.json"));

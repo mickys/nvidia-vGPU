@@ -1,0 +1,252 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::io;
+
+const SCHEMA: &str = "rounds.base-recipe/1";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recipe {
+    schema: String,
+    parent: String,
+    windows: Windows,
+    virtio_win: VirtioWin,
+    runner: Runner,
+    signing: Signing,
+    autologon: Autologon,
+    power: Power,
+    registry: Vec<Registry>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Windows {
+    build: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ubr: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioWin {
+    pub iso: String,
+    pub sha256: String,
+    balloon_driver_version: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Runner {
+    tool_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Signing {
+    testsigning: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Autologon {
+    user: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Power {
+    fast_startup: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    hive: String,
+    key: String,
+    name: String,
+    #[serde(rename = "type")]
+    kind: RegistryType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+enum RegistryType {
+    #[serde(rename = "REG_DWORD")]
+    Dword,
+    #[serde(rename = "REG_SZ")]
+    Sz,
+}
+
+fn refusal(name: &str, problem: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("recipe {name}: {problem}"))
+}
+
+fn toml_refusal(name: &str, mut error: toml::de::Error) -> io::Error {
+    // Without a source excerpt, TOML displays its deserialization key path.
+    error.set_input(None);
+    let diagnostic = error.to_string();
+    let message = error.message();
+    let table = diagnostic
+        .strip_prefix(message)
+        .and_then(|rest| rest.strip_prefix("\nin `"))
+        .and_then(|rest| rest.strip_suffix("`\n"));
+    let field = ["missing field `", "unknown field `"]
+        .into_iter()
+        .find_map(|prefix| message.strip_prefix(prefix)?.split_once('`').map(|(key, _)| key));
+    let key = match (table, field) {
+        (Some(table), Some(field)) => format!("{table}.{field}"),
+        (Some(key), None) | (None, Some(key)) => key.into(),
+        (None, None) => "TOML".into(),
+    };
+    refusal(name, format!("{key}: {message}"))
+}
+
+fn hex(value: &str, digits: usize) -> bool {
+    value.len() == digits
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+impl Recipe {
+    pub fn parse(name: &str, contents: &str) -> io::Result<Self> {
+        if !(1..=40).contains(&name.len())
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(refusal(name, "name: expected a lowercase recipe stem"));
+        }
+        let recipe: Self = toml::from_str(contents).map_err(|error| toml_refusal(name, error))?;
+        recipe.validate(name)?;
+        Ok(recipe)
+    }
+
+    pub fn parse_canonical(name: &str, contents: &[u8]) -> io::Result<Self> {
+        let recipe: Self = serde_json::from_slice(contents).map_err(|error| refusal(name, error))?;
+        recipe.validate(name)?;
+        if recipe.canonical()? != contents {
+            return Err(refusal(name, "expected canonical JSON"));
+        }
+        Ok(recipe)
+    }
+
+    pub fn canonical(&self) -> io::Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
+    }
+
+    pub fn parent(&self) -> &str {
+        &self.parent
+    }
+
+    pub fn runner_tool_id(&self) -> &str {
+        &self.runner.tool_id
+    }
+
+    fn validate(&self, name: &str) -> io::Result<()> {
+        for (valid, problem) in [
+            (self.schema == SCHEMA, "schema: expected rounds.base-recipe/1"),
+            (
+                super::base_id(&self.parent),
+                "parent: expected b followed by four digits",
+            ),
+            (
+                hex(&self.virtio_win.sha256, 64),
+                "virtio_win.sha256: expected 64 hex digits",
+            ),
+            (hex(self.runner_tool_id(), 40), "runner.tool_id: expected 40 hex digits"),
+            (!self.power.fast_startup, "power.fast_startup: expected false"),
+        ] {
+            if !valid {
+                return Err(refusal(name, problem));
+            }
+        }
+        for (index, pin) in self.registry.iter().enumerate() {
+            let problem = match (&pin.value, pin.absent) {
+                _ if pin.hive != "HKLM" => "hive: expected HKLM",
+                (Some(_), Some(_)) => "value: cannot be combined with absent",
+                (None, Some(false)) => "absent: expected true",
+                (Some(value), None)
+                    if !match pin.kind {
+                        RegistryType::Dword => value.as_u64().is_some_and(|number| u32::try_from(number).is_ok()),
+                        RegistryType::Sz => value.is_string(),
+                    } =>
+                {
+                    "value: does not match type"
+                }
+                _ => continue,
+            };
+            return Err(refusal(name, format!("registry[{index}].{problem}")));
+        }
+        // TODO(Q1): confirm Windows Update's inherited pin record-then-check policy.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECIPE: &str = include_str!("../../../../tests/fixtures/base/fake-recipe.toml");
+
+    #[test]
+    fn rejects_missing_required_and_unknown_keys() {
+        for line in RECIPE.lines().filter(|line| !line.is_empty()) {
+            assert!(Recipe::parse("test", &RECIPE.replace(line, "")).is_err(), "{line}");
+        }
+        assert!(Recipe::parse("test", &format!("{RECIPE}set = true")).is_err());
+    }
+
+    #[test]
+    fn rejects_conflicting_and_mistyped_registry_pins() {
+        for extra in ["value = 1\nabsent = true", "value = '1'", "absent = false"] {
+            assert!(Recipe::parse("test", &format!("{RECIPE}{extra}")).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn refuses_unsupported_recipe_pins() {
+        for (original, invalid, path) in [
+            ("fast_startup = false", "fast_startup = true", "power.fast_startup"),
+            ("HKLM", "HKCU", "registry[0].hive"),
+        ] {
+            let error = Recipe::parse("test", &RECIPE.replace(original, invalid)).unwrap_err();
+            assert!(error.to_string().starts_with(&format!("recipe test: {path}: ")));
+        }
+    }
+
+    #[test]
+    fn toml_refusal_names_the_full_key() {
+        for (original, replacement, path) in [
+            ("build = 26300", "", "windows.build"),
+            ("build = 26300", "build = 'wrong'", "windows.build"),
+            (
+                "build = 26300",
+                "build = 26300\nunexpected = true",
+                "windows.unexpected",
+            ),
+        ] {
+            let error = Recipe::parse("test", &RECIPE.replace(original, replacement)).unwrap_err();
+            assert!(
+                error.to_string().starts_with(&format!("recipe test: {path}: ")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_recipe_rejects_noncanonical_wire_encoding() {
+        let bytes = Recipe::parse("test", RECIPE).unwrap().canonical().unwrap();
+        let golden = r#"{"autologon":{"user":"micky"},"parent":"b0003","power":{"fast_startup":false},"registry":[{"hive":"HKLM","key":"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU","name":"NoAutoUpdate","type":"REG_DWORD"}],"runner":{"tool_id":"0123456789abcdef0123456789abcdef01234567"},"schema":"rounds.base-recipe/1","signing":{"testsigning":true},"virtio_win":{"balloon_driver_version":"100.103.104.30200","iso":"/mnt/support/virtio-win-0.1.302.iso","sha256":"303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"},"windows":{"build":26300}}"#;
+        assert_eq!(bytes, golden.as_bytes());
+        assert_eq!(
+            Recipe::parse_canonical("test", &bytes).unwrap().canonical().unwrap(),
+            bytes
+        );
+        assert!(Recipe::parse_canonical("test", &[bytes, vec![b'\n']].concat()).is_err());
+    }
+}
