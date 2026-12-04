@@ -74,6 +74,8 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
 pub struct State {
     tmp: PathBuf,
     pub(crate) recovery: crate::recovery::Registry,
+    #[cfg(unix)]
+    pub(crate) queue_recovered: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -87,7 +89,12 @@ impl State {
         if !root.join("src/.git").exists() || !tmp.is_dir() || tmp.canonicalize()? != tmp {
             return Err(invalid("workspace requires src/.git and a real tmp directory"));
         }
-        Ok(Self { tmp, recovery })
+        Ok(Self {
+            tmp,
+            recovery,
+            #[cfg(unix)]
+            queue_recovered: false.into(),
+        })
     }
 
     pub fn tmp(&self) -> &Path {
