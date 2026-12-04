@@ -1,11 +1,11 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.4 revision 8, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
+Status: contract v7.4 revision 9, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
 PT-33-2, the review PT-01-22 gap and the deferred N2 and N5, the PT-12-3 review items a–f, PT-10-2, PT-11-1, PT-18-6, PT-09-2,
 PT-07-8, PT-35-1 and PT-23-6; revision 2 after review PT-01-23 and PT-12-4; revision 3 after review PT-01-24 (A1–A3,
 S1–S7, nits 1–8), the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11; revision 4 after review
 PT-01-25 (B1–B4, S1–S5, nits 1–7), PT-38-10 F1/F5, PT-34-2 (lock `post-<job-id>`, ancestry) and PT-12-5 (F12, F14); revision 5 after review PT-01-26 (B1, B2,
-S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; revision 8 after review PT-01-29 (S1, nits 1–5); v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; revision 8 after review PT-01-29 (S1, nits 1–5); revision 9 after review PT-01-30 (nits 1–4) and PT-34-4 review F4; v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
 after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
@@ -1945,14 +1945,16 @@ statistics on (3.4).
 ### 4.13 `rounds result` (PT-34)
 
 ```
-rounds result show <job>
-rounds result diff <job-a> <job-b>        -> {schema:"rounds.result-diff/1", tests:[{name, a, b}], binding:{..}, judged:[..]}
+rounds result show <job> [--candidate <commit>]
+rounds result diff <job-a> <job-b> [--candidate <commit>]   -> {schema:"rounds.result-diff/1", tests:[{name, a, b}], binding:{..}, judged:[..]}
 rounds result post <job> [--card <card>]  (coordinator, and the tool itself; agents never post result comments by hand)
 rounds result verify <job>                -> schema check plus every evidence digest; 0 or 3
 ```
 
 - `post` writes one generated comment through `t3-kb` on the card (7.3) and attaches `result.json`. It is refused (2)
-  for a run result without a binding block.
+  for a run result without a binding block, unless its status is `infra` or `quarantined` with every test `not-run`
+  (6.1 "Run status" check 2, 6.3, 16.6; v7.4 r9, review PT-01-30 nit 1).
+- v7.4 r9 (PT-34-4 review F4): `--candidate` names a commit (16.6 "Ancestry"), never a work-clone path.
 - v7.4 r3 (PT-34-1 review D1–D9): reader strictness, the board argv and target, exit codes for unknown, pending,
   kept and removed jobs, rehearsal roots and the ancestry candidate are in 16.10.
 - `show` of an unfinished job prints the pending document and exits 7.
@@ -3008,8 +3010,11 @@ for `toolchain_check`, through a PT-07 verifier entry point that returns the ful
 
 v7.4 r7 (PT-09-5 review F2): `artifact` is nullable. It is null when the job published and reused no artifact for
 its key, for example a `fail` from a side A or plain-build compile error, or a `fail` because the candidate tree's
-`windrivers2/profiles.toml` (6.6) or its build inputs could not be read or parsed once the job existed (nothing
-built; v7.4 r8, review PT-01-29 nit 3: PT-09-5's "candidate validation"). `repro`, `compare` and
+`windrivers2/profiles.toml` (6.6) or its build inputs are missing, are not regular files, or could not be parsed or
+validated once the job existed (nothing built; v7.4 r8, review PT-01-29 nit 3: PT-09-5's "candidate validation").
+v7.4 r9 (review PT-01-30 nit 4, PT-09-5 review N2): an I/O error while reading such a file that exists as a regular
+file in the extracted tree is an environment failure, not candidate validation: the job ends `infra` (4), with no
+new infra event kind. `repro`, `compare` and
 `compare_unmatched` are then null unless 4.3 already recorded them. In a `--compare` job (v7.4 r8, nit 3; PT-10)
 the compare build is never an artifact (4.3), so `artifact` is the base side's artifact of the first `compare[]`
 entry, published or reused in the job; it is null when `compare` is `[]` or that base side published and reused
@@ -3085,7 +3090,7 @@ Run status (v7.4 r8, review PT-01-29 S1, coordinator decision; replaces "the run
   It makes no check between an `infra` or `quarantined` status and the test statuses or the binding.
 - Other kinds follow the same rule: `infra` and `quarantined` may carry suites or sides with any recorded status. The
   `gate` check ("a passing gate contains only passing suites") constrains only `pass`; the `build` block has no
-  status check.
+  status check beyond the `{}` rule above (`{}` accepted only for `infra`; v7.4 r9, review PT-01-30 nit 3).
 
 `merge` block: `{refs: [{ref, old_tree, new_tree, patch_id, review_id, carried_review: bool, gate_job, commit}], main_before, main_after, pushed: bool}`.
 
@@ -6549,9 +6554,16 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   computes it. Recovery copies it into the result. A run recovered without `binding.json` ends `infra` with
   `tool-recovered`, `binding` null, every test `not-run`: the 6.3 writer rule allows a null binding exactly for
   status `infra` or `quarantined` with no test run. `result post` posts such a result (it carries no verdict).
-- **Ancestry.** `result show <job> [--candidate <tree>]` and `result diff` compute `tree_is_ancestor_of_candidate`
-  against `--candidate` (resolved as 4.0) or, by default, the mirror's `main` at the time of the command; null when
-  the result has no tree.
+- **Ancestry.** `result show <job> [--candidate <commit>]` and `result diff <job-a> <job-b> [--candidate <commit>]`
+  compute `tree_is_ancestor_of_candidate` against `--candidate` or, by default, the mirror's `main` at the time of
+  the command; null when the result has no tree. v7.4 r9 (PT-34-4 review F4): ancestry is defined between commits
+  (`git merge-base --is-ancestor <inputs.commit> <candidate>` in the mirror), so `--candidate` is not resolved as
+  4.0. It accepts only a 40-hex ID, `main` or a queue ref, read in the mirror; `.`, a work-clone path or any other
+  form is a usage error (64), so a display command never writes a tree or pushes a WIP ref. A 40-hex ID that is not
+  a commit in the mirror (a tree ID, a missing object) is a failed read: null plus `warning: ancestry unavailable:
+  <reason>`, exit unchanged (16.10 D3). A result whose `inputs.commit` is null (a work-clone tree) gives null plus
+  `warning: ancestry unavailable: result has no commit`, exit unchanged. To compare against work in progress, submit
+  it and name its queue ref.
 
 ### 16.7 Recorder (PT-18-6, review Q1, Q2 and the 9.8 N4 ruling)
 
@@ -6656,11 +6668,13 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | **r7** PT-15 | `retry` note line form `{step: "end-1-scheduler", op: "retry", ts}` adopted as in PT-15-9 (3.3); `tree-check` also checks a non-null `inputs.base_tree` after `inputs.tree` in the same `mirror` hold (16.3); test: a `--compare` job whose base tree is missing ends `infra` `tree-removed` with `detail.tree` the base tree; mutant: base tree unchecked. Whichever of PT-09 and PT-15 lands second keeps both note ops in one `StepOp` and skips both wherever steps are read (3.3). |
 | **r7** PT-33 | The `gc --apply` ref re-read under `mirror` keeps a ref whose tree is a job's `inputs.base_tree` (16.3); no change if it already reads both. |
 | **r7** PT-22 | D2 wording only: the waiter defers in D4 dispatch order (priority first); the D2 ordering test frees memory for one build only (16.11 D2). |
-| **r8** PT-34 | `validate_run` per 6.1 "Run status": `pass`/`fail`/`invalid` equal the verdict status; `infra` and `quarantined` accepted with any test statuses and any binding match; null binding only for `infra`/`quarantined` with every test `not-run`; evidence and type checks unchanged. Tests: a cancelled run (`infra`, event `cancelled`, every test `pass`) decodes and `show` exits as for any readable `infra` result (16.10 D5); a recovered run (`infra`, `tool-recovered`, a `pass` test, binding present) decodes; a cancelled run with a binding mismatch (`infra`, a `match: false`) decodes; a `pass` run with a `fail` test is still refused (exit 3). Mutant: the old rule (status equals the worst test status for every status), caught by the cancelled-with-pass test. **Ownership:** PT-29-4 is making this shared validation change now (`tmp/qualification-queue/PT-29/`, in progress); whichever of PT-29-4 and PT-34 lands first owns it, and the other drops its copy. |
+| **r8** PT-34 | `validate_run` per 6.1 "Run status": `pass`/`fail`/`invalid` equal the verdict status; `infra` and `quarantined` accepted with any test statuses and any binding match; null binding only for `infra`/`quarantined` with every test `not-run`; evidence and type checks unchanged. Tests: a cancelled run (`infra`, event `cancelled`, every test `pass`) decodes and `show` exits as for any readable `infra` result (16.10 D5); a recovered run (`infra`, `tool-recovered`, a `pass` test, binding present) decodes; a cancelled run with a binding mismatch (`infra`, a `match: false`) decodes; a `pass` run with a `fail` test is still refused (exit 3). Mutant: the old rule (status equals the worst test status for every status), caught by the cancelled-with-pass test. **Ownership:** PT-29-4 is making this shared validation change now (`tmp/qualification-queue/PT-29/`, in progress); whichever of PT-29-4 and PT-34 lands first owns it, and the other drops its copy. v7.4 r9 (review PT-01-30 nit 2): "it" is check 1 (the status-equals-verdict relaxation) with this row's four tests and mutant; "lands" means merged on main by X01. Check 2 (null binding only for `infra`/`quarantined` with every test `not-run`; the r1 PT-34 row, PT-34-4 review F1) stays with PT-34 (PT-34-5) whichever lands first. |
 | **r8** PT-10 | `--compare` `build.artifact` is the first `compare[]` entry's base-side artifact, null when `compare` is `[]` or that side published and reused nothing (6.1); no change if PT-10-2's writer already does this. |
 | **r8** PT-09 | None: "candidate validation" is now defined in 6.1 (profiles or build inputs unreadable after the job exists, `fail`, `artifact: null`). |
 | **r8** PT-33 | The ref keep rule of 4.14 also counts a queued job's `inputs.base_tree` (as 16.3 r7 for live jobs); no change if the re-read already reads both fields of queue files. |
 | **r8** PT-22 | `queue list` `step` skips note lines when it reads the journal (3.3); no change while it does not read the journal. |
+| **r9** PT-34 | `result post`'s binding refusal (4.13) lets through a run result that check 2 accepts (`infra`/`quarantined`, every test `not-run`, binding null); no change once PT-34-5 reads it so. `--candidate` on `show` and `diff` per 16.6 "Ancestry" (PT-34-4's subset): 40-hex, `main` or a queue ref; `.`, a path or another form → 64; a non-commit 40-hex ID → null plus the warning; a result with null `inputs.commit` → null plus `warning: ancestry unavailable: result has no commit` (today a silent null). Tests: `show --candidate .` exits 64 and leaves `refs/wip/` unchanged; a tree ID as candidate gives null, the warning and exit 0; a result with null `inputs.commit` gives null, the warning and exit 0. Mutant: no warning for a null `inputs.commit` (caught by the last test). |
+| **r9** PT-09 | Candidate validation (6.1) counts a missing file, a non-regular file and a parse or validation error as `fail`; an I/O error reading an existing regular file is `infra` (4), no new infra event kind (PT-09-5 review N2). Test: an injected read error on `windrivers2/profiles.toml` after the job exists ends `infra` (4); a malformed `profiles.toml` still ends `fail` with `artifact: null`. Mutant: every read error classified `fail` (caught by the first test). In PT-09-5 if X01 returns it, else the next PT-09 patch. |
 
 ### 16.10 Result readers, the board and `result` exit codes (PT-34-1 review D1–D9)
 
@@ -7507,3 +7521,13 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   4.14's ref keep rule counts a queued or live job's `inputs.base_tree`. Builder rows in 16.9 r8 (PT-34 owns the
   `validate_run` change unless PT-29-4 lands it first). No new field, enum, command or file names ("verdict status" is a
   prose term). Q1 stays pending owner confirmation.
+- 2026-12-04, v7.4 revision 9 (PT-01-31, card #443, on base `35e93c9f2`): review PT-01-30 nits 1–4 and PT-34-4 review
+  F4. **Nit 1:** 4.13 `post`'s binding refusal names the check-2 exception (6.1, 6.3, 16.6). **Nit 2:** the 16.9 r8
+  PT-34 ownership note covers check 1 and its tests only; check 2 stays with PT-34 (PT-34-5); "lands" means merged
+  by X01. **Nit 3:** 6.1 "the `build` block has no status check" now names the `{}`-only-for-`infra` rule. **Nit 4:**
+  candidate validation is narrowed to missing, non-regular, unparsable or invalid files; an I/O error reading an
+  existing file is `infra` (PT-09-5 review N2). **PT-34-4 F4:** `result show`/`diff` `--candidate` takes a commit
+  (40-hex, `main` or a queue ref), not a 4.0 tree argument; a path is 64, so no display command pushes a WIP ref; a
+  non-commit ID and a result without `inputs.commit` give null plus the warning (16.6); 4.13's grammar lists
+  `--candidate`. Builder rows in 16.9 r9. No new field, enum, command, exit code or file names. Q1 stays pending owner
+  confirmation.
