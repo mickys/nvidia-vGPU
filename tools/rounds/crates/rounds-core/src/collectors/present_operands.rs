@@ -511,10 +511,12 @@ fn read_events(lines: &[&str]) -> Result<Vec<Event>, InvalidExport> {
             fields.add("line", line_number);
         }
         fields.add("kind", kind);
+        // Python's split(maxsplit=...) also treats the unit separator as whitespace.
+        let word_separator = |ch: char| ch.is_whitespace() || ch == '\x1f';
         let mut rest = rest;
         let mut take_word = || {
-            let word = rest.trim_start();
-            let end = word.find(char::is_whitespace).unwrap_or(word.len());
+            let word = rest.trim_start_matches(word_separator);
+            let end = word.find(word_separator).unwrap_or(word.len());
             rest = &word[end..];
             decimal(&word[..end])
         };
@@ -527,7 +529,7 @@ fn read_events(lines: &[&str]) -> Result<Vec<Event>, InvalidExport> {
         if !matches!(kind, "ALLOCATION" | "ALLOCATION_V1" | "SOURCE_IDENTITY") {
             fields.add("line", line_number);
         }
-        let payload = rest.trim_start();
+        let payload = rest.trim_start_matches(word_separator);
         let clock = match kind {
             "ALLOCATION_V1" => {
                 allocation(payload, tick, 1, &mut fields)?;

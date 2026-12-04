@@ -796,10 +796,31 @@ pub fn collect(input: Input<'_>) -> Result<Output, InvalidTrace> {
             Ok((lines(raw)?, payload))
         })
         .transpose()?;
+    let mut boot_ids: BTreeSet<_> = text(&meta, "boot_id").map(str::to_owned).into_iter().collect();
+    let stamp = |value: &Json| text_tick(value.text().ok_or_else(|| invalid("invalid timestamp"))?);
+    let mut read_events = |with_native| {
+        let computer = required(&meta, "computer")?
+            .text()
+            .ok_or_else(|| invalid("invalid computer"))?;
+        let boot = stamp(required(&meta, "boot")?)?;
+        events(&kernel, &computer.to_lowercase(), boot, &mut boot_ids, with_native)
+    };
+    // Legacy ingest checks native replay before it checks the export bounds and counts.
+    let native_events = if let Some((lines, payload)) = native {
+        let events = read_events(true)?;
+        verify_native(
+            &events,
+            &lines,
+            payload,
+            numeric(&meta, "provider_records").unwrap_or_default(),
+        )?;
+        Some(events)
+    } else {
+        None
+    };
     let start_text = required(&meta, "start")?.clone();
     let end_text = required(&meta, "end")?.clone();
     let boot_text = required(&meta, "boot")?.clone();
-    let stamp = |value: &Json| text_tick(value.text().ok_or_else(|| invalid("invalid timestamp"))?);
     let (start, end, boot) = (stamp(&start_text)?, stamp(&end_text)?, stamp(&boot_text)?);
     let image = nt_path(input.browser_image)?.to_ascii_lowercase();
     if start >= end
@@ -817,25 +838,10 @@ pub fn collect(input: Input<'_>) -> Result<Output, InvalidTrace> {
         return Err(invalid("ETL lost data or completeness is unknown"));
     }
     let computer = required(&meta, "computer")?.clone();
-    let mut boot_ids: BTreeSet<_> = text(&meta, "boot_id").map(str::to_owned).into_iter().collect();
-    let events = events(
-        &kernel,
-        &computer
-            .text()
-            .ok_or_else(|| invalid("invalid computer"))?
-            .to_lowercase(),
-        boot,
-        &mut boot_ids,
-        native.is_some(),
-    )?;
-    if let Some((lines, payload)) = native {
-        verify_native(
-            &events,
-            &lines,
-            payload,
-            numeric(&meta, "provider_records").unwrap_or_default(),
-        )?;
-    }
+    let events = match native_events {
+        Some(events) => events,
+        None => read_events(false)?,
+    };
     if numeric(&meta, "provider_records") != Some(events.len() as u64) {
         return Err(invalid("provider replay and exported event counts disagree"));
     }

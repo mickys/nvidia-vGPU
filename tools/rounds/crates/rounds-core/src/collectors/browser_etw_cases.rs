@@ -235,3 +235,14 @@ named_cases!(replay_existing;
     test_lost_trace_fails_closed,
     test_overlapping_identity_fails_closed,
 );
+
+fn replay_pt35_488(name: &str) {
+    replay(
+        include_str!("../../../../tests/fixtures/collectors/browser_etw/pt35-488-cases.jsonl"),
+        name,
+    );
+}
+
+named_cases!(replay_pt35_488;
+    native_header_count_precedes_export_count,
+);

@@ -97,3 +97,16 @@ named_cases!(replay_existing;
     test_repeated_and_missing_ids_fail_closed,
     test_malformed_close_preserves_live_identity,
 );
+
+fn replay_pt35_488(name: &str) {
+    replay(
+        include_str!("../../../../tests/fixtures/collectors/present_operands/pt35-488-cases.jsonl"),
+        name,
+    );
+}
+
+named_cases!(replay_pt35_488;
+    tab_is_not_line_boundary,
+    unit_separator_is_word_whitespace,
+    empty_record_line_is_counted,
+);

@@ -198,9 +198,15 @@ fn ci_records(lines: &[&str]) -> Result<Vec<CiRecord>, InvalidEvidence> {
             continue;
         }
         let doc = Document::parse(line).map_err(|error| match error {
-            // ElementTree reports the end of the input for an unclosed root.
             roxmltree::Error::UnclosedRootNode => {
-                invalid(format!("no element found: line 1, column {}", line.chars().count()))
+                // A truncated start tag can also leave the root unclosed.
+                let (prefix, message) = match line.rsplit_once(['<', '>']) {
+                    Some((prefix, suffix)) if line.as_bytes()[prefix.len()] == b'<' && !suffix.is_empty() => {
+                        (prefix, "unclosed token")
+                    }
+                    _ => (*line, "no element found"),
+                };
+                invalid(format!("{message}: line 1, column {}", prefix.chars().count()))
             }
             _ => invalid(error.to_string()),
         })?;
