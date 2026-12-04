@@ -14,7 +14,7 @@ $(BUILD)/fake-wdk/test_wddm_lifecycle.o: tests/host/test_wddm_lifecycle.c \
 		$(BUILD)/fake-wdk/lifecycle-miniport.inc $(BUILD)/fake-wdk/switch.config
 	$(subst $(FAKE_WDK_CFLAGS),$(FAKE_WDK_CFLAGS) -Isrc/kmd -I$(BUILD)/fake-wdk,$(fake-wdk-compile))
 
-$(BUILD)/c_test_wddm_lifecycle: $(BUILD)/fake-wdk/test_wddm_lifecycle.o $(FAKE_WDK_OBJECTS)
+$(BUILD)/c_test_wddm_lifecycle: $(BUILD)/fake-wdk/test_wddm_lifecycle.o $(FAKE_WDK_OBJECTS) $(CTEST_OBJECT)
 	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_lifecycle

@@ -12,7 +12,7 @@ $(BUILD)/fake-wdk/test_wddm_fence_notification.o: tests/host/test_wddm_fence_not
 		$(BUILD)/fake-wdk/fence-miniport.inc $(BUILD)/fake-wdk/switch.config
 	$(subst $(FAKE_WDK_CFLAGS),$(FAKE_WDK_CFLAGS) -pthread -Isrc/kmd -I$(BUILD)/fake-wdk,$(fake-wdk-compile))
 
-$(BUILD)/c_test_wddm_fence_notification: $(BUILD)/fake-wdk/test_wddm_fence_notification.o $(FAKE_WDK_OBJECTS)
+$(BUILD)/c_test_wddm_fence_notification: $(BUILD)/fake-wdk/test_wddm_fence_notification.o $(FAKE_WDK_OBJECTS) $(CTEST_OBJECT)
 	$(CC) -pthread $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_fence_notification

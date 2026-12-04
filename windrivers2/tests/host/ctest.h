@@ -15,7 +15,7 @@
  * (repeatable); --root DIR is where ctest_path() resolves repository paths
  * (default: the current directory, which make sets to windrivers2).
  *
- * Header-only: include it in exactly one translation unit per binary. */
+ * All translation units in a suite share the report pipe. */
 #ifndef OSVGPU_CTEST_H
 #define OSVGPU_CTEST_H
 
@@ -42,28 +42,11 @@ typedef struct ctest_case {
 #define CTEST_DEFAULT_TIMEOUT 120u
 #endif
 
-static int ctest_report_fd = -1;
+extern int ctest_report_fd;
 static const char *ctest_root_dir = ".";
 
 /* Fail the running case with a printf-style reason; does not return. */
-static void ctest_fail(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn, unused));
-static void ctest_fail(const char *format, ...)
-{
-    char reason[400];
-    va_list args;
-    va_start(args, format);
-    int n = vsnprintf(reason, sizeof(reason), format, args);
-    va_end(args);
-    if (n < 0)
-        n = 0;
-    if ((size_t)n >= sizeof(reason))
-        n = (int)sizeof(reason) - 1;
-    if (ctest_report_fd >= 0)
-        (void)!write(ctest_report_fd, reason, (size_t)n);
-    else
-        fprintf(stderr, "%s\n", reason);
-    _exit(1);
-}
+void ctest_fail(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn));
 
 #define CTEST_STR2(x) #x
 #define CTEST_STR(x) CTEST_STR2(x)

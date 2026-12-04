@@ -147,6 +147,13 @@ SUITE <suite> total=<n> passed=<n> failed=<n>
 (Unity, greatest, cmocka) would bring its own output format to adapt, and
 none of them isolates cases by process. The runner depends only on POSIX.
 
+Every C test binary using `ctest.h` must link `$(CTEST_OBJECT)` and
+`$(CTEST_LSAN_FLAGS)`. AddressSanitizer also provides the LeakSanitizer
+runtime. `make check-host-test` audits the link recipes. LeakSanitizer needs
+ptrace for its per-case check. If ptrace is unavailable, the check fails
+and the case reports exit status 23. `LSAN_OPTIONS=detect_leaks=0` silently
+disables leak checking.
+
 The passing `c_test_ctest_runner` suite runs the deadline and cleanup probes
 under `make test-c`. It captures the inner results and checks the timeout,
 signal, and descendant exit status. A descendant that leaves the case's

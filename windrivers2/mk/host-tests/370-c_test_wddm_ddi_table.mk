@@ -15,7 +15,7 @@ $(BUILD)/fake-wdk/test_wddm_ddi_table_trace.o: tests/host/test_wddm_ddi_table.c 
 		-Dosvgpu_wddm_stage_grass_texture_pool=ddi_trace_stage_grass_texture_pool,$(fake-wdk-compile))
 
 $(BUILD)/c_test_wddm_ddi_table: $(BUILD)/fake-wdk/test_wddm_ddi_table.o \
-		$(BUILD)/fake-wdk/test_wddm_ddi_table_trace.o $(FAKE_WDK_OBJECTS)
+		$(BUILD)/fake-wdk/test_wddm_ddi_table_trace.o $(FAKE_WDK_OBJECTS) $(CTEST_OBJECT)
 	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_ddi_table

@@ -38,9 +38,9 @@ $(BUILD)/tessellation_fixtures.exe: tools/tessellation_fixtures.c src/compiler/o
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ $<
 
 $(BUILD)/c_run_umd_sweep: tests/host/run_umd_sweep.c tests/host/ctest.h \
-    tests/host/test_umd_sweep_cases.h
+    tests/host/test_umd_sweep_cases.h $(CTEST_OBJECT)
 	@mkdir -p "$(@D)"
-	$(CC) $(CFLAGS) $(CTEST_LSAN_FLAGS) -o "$@" $<
+	$(CC) $(CFLAGS) $(CTEST_LSAN_FLAGS) -o "$@" $< $(CTEST_OBJECT)
 
 .PHONY: umd-sweep
 umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd.dll \

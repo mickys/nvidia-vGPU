@@ -64,7 +64,7 @@ $(BUILD)/fake-wdk/allocation-shader.o: src/shader.c | $(BUILD)/fake-wdk/allocati
 $(BUILD)/fake-wdk/test_wddm_allocation_formats.o: tests/host/test_wddm_allocation_formats.c $(BUILD)/fake-wdk/switch.config
 	$(ALLOCATION_COMPILE)
 
-$(BUILD)/c_test_wddm_allocation_formats: $(BUILD)/fake-wdk/test_wddm_allocation_formats.o 		$(addprefix $(BUILD)/fake-wdk/allocation-formats-,$(addsuffix .o,$(ALLOCATION_VARIANTS))) 		$(addprefix $(BUILD)/fake-wdk/,allocation-paging.o allocation-residency.o allocation-program.o allocation-triangle.o allocation-shader.o) 		$(FAKE_WDK_OBJECTS)
+$(BUILD)/c_test_wddm_allocation_formats: $(BUILD)/fake-wdk/test_wddm_allocation_formats.o 		$(addprefix $(BUILD)/fake-wdk/allocation-formats-,$(addsuffix .o,$(ALLOCATION_VARIANTS))) 		$(addprefix $(BUILD)/fake-wdk/,allocation-paging.o allocation-residency.o allocation-program.o allocation-triangle.o allocation-shader.o) 		$(FAKE_WDK_OBJECTS) $(CTEST_OBJECT)
 	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
 
 test test-c: $(BUILD)/c_test_wddm_allocation_formats
