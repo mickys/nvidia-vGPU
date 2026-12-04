@@ -1785,14 +1785,15 @@ impl<'a> Job<'a> {
 
     /// One heavy-step admission attempt for this job.
     pub fn check_admission(&mut self, step: &str, planned: Bounds) -> io::Result<crate::admission::Decision> {
-        self.check_admission_until(step, planned, || Duration::MAX)
+        self.check_admission_until(step, planned, || Ok(Duration::MAX))
     }
 
+    /// Poll the caller for the remaining budget or an interruption during admission.
     pub fn check_admission_until(
         &mut self,
         step: &str,
         planned: Bounds,
-        remaining: impl Fn() -> Duration,
+        remaining: impl Fn() -> io::Result<Duration>,
     ) -> io::Result<crate::admission::Decision> {
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);

@@ -830,7 +830,7 @@ fn admit_build_side(
                 step,
                 bounds,
                 Some(&id),
-                remaining,
+                || Ok(remaining()),
                 (&mut sampling.0, &mut sampling.1),
             )? {
                 Decision::Admitted(mut admission) => {

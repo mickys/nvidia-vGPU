@@ -2882,7 +2882,7 @@ mod pt22 {
                 "build",
                 Bounds { cpus: 4, mem_gib: 8 },
                 None,
-                || Duration::MAX,
+                || Ok(Duration::MAX),
                 (
                     |_| {
                         Ok(CpuSample {
@@ -5170,7 +5170,7 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
             "compile",
             planned,
             None,
-            || Duration::MAX,
+            || Ok(Duration::MAX),
             (|_| sample(), Measurement::read)
         )
         .unwrap(),
@@ -5201,7 +5201,7 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
             "compile",
             planned,
             None,
-            || Duration::MAX,
+            || Ok(Duration::MAX),
             (|_| stale(), Measurement::read)
         )
         .unwrap(),
@@ -5215,7 +5215,7 @@ fn heavy_step_admission_counts_live_reservations_and_prunes_by_age() {
         "compile",
         planned,
         None,
-        || Duration::MAX,
+        || Ok(Duration::MAX),
         (|_| sample(), Measurement::read),
     )
     .unwrap() else {
@@ -5471,7 +5471,7 @@ fn heavy_step_admission_refuses_incompatible_lock_before_sampling() {
             "build",
             Bounds { cpus: 1, mem_gib: 1 },
             None,
-            || Duration::MAX,
+            || Ok(Duration::MAX),
             (
                 |_| {
                     panic!("sampled while holding {lock}");

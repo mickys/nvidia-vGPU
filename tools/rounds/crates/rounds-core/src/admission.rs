@@ -144,7 +144,7 @@ impl Recent {
 
 /// Check and record a heavy step for an existing job.
 pub fn check(state: &State, job_id: &str, step: &str, planned: Bounds) -> io::Result<Decision> {
-    check_until(state, job_id, step, planned, || Duration::MAX)
+    check_until(state, job_id, step, planned, || Ok(Duration::MAX))
 }
 
 pub(crate) fn check_until(
@@ -152,7 +152,7 @@ pub(crate) fn check_until(
     job_id: &str,
     step: &str,
     planned: Bounds,
-    remaining: impl Fn() -> Duration,
+    remaining: impl Fn() -> io::Result<Duration>,
 ) -> io::Result<Decision> {
     check_with(
         state,
@@ -171,7 +171,7 @@ pub(crate) fn check_with(
     step: &str,
     planned: Bounds,
     exclude_recent_job: Option<&str>,
-    remaining: impl Fn() -> Duration,
+    remaining: impl Fn() -> io::Result<Duration>,
     (mut sample, mut read): (
         impl FnMut(Duration) -> io::Result<CpuSample>,
         impl FnMut(&Path, &CpuSample) -> io::Result<Measurement>,
@@ -182,7 +182,7 @@ pub(crate) fn check_with(
     }
     state.require_job_lock_order()?;
     let budget = || {
-        let budget = remaining();
+        let budget = remaining()?;
         if budget.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
