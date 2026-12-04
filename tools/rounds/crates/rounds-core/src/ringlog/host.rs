@@ -196,6 +196,9 @@ mod tests {
             "no-provider",
             "timeout",
             "wrong-count",
+            "missing-events",
+            "digest-mismatch",
+            "io",
             "oversize",
             "tool-failed",
             "deadline",
@@ -224,17 +227,22 @@ mod tests {
                 let reply = match case {
                     "no-provider" => refusal(1, ErrorCode::NoProvider, "absent", Value::Null),
                     "timeout" => refusal(1, ErrorCode::Timeout, "expired", Value::Null),
+                    "io" => refusal(1, ErrorCode::Io, "provider lookup failed", Value::Null),
                     "tool-failed" => refusal(1, ErrorCode::ToolFailed, "escape failed", json!({"exit_code":1})),
                     _ => {
                         let payload = if case == "oversize" { &oversized } else { &raw };
                         let stream = send_stream(&mut replies, 1, 0, payload.as_slice()).unwrap();
-                        response(
-                            1,
-                            json!({
-                                "bytes": stream.bytes(), "sha256": stream.digest(),
-                                "events": if case == "wrong-count" { 1 } else { events },
-                            }),
-                        )
+                        let digest = if case == "digest-mismatch" {
+                            crate::sha256(b"other payload".as_slice()).unwrap()
+                        } else {
+                            stream.digest().to_string()
+                        };
+                        let mut result = json!({"bytes": stream.bytes(), "sha256": digest});
+                        // §9.4.4: "The runner streams the file and returns `events = n`."
+                        if case != "missing-events" {
+                            result["events"] = json!(if case == "wrong-count" { 1 } else { events });
+                        }
+                        response(1, result)
                     }
                 };
                 reply.write(&mut replies).unwrap();
@@ -268,7 +276,9 @@ mod tests {
             assert_eq!(document.exit_code, 0);
             let expected_failure = match case {
                 "oversize" => Some(("protocol", None, "ring log too large")),
-                "wrong-count" => Some(("decode", None, "ring log event count mismatch")),
+                "digest-mismatch" => Some(("protocol", None, "runner stream length or digest mismatch")),
+                "io" => Some(("io", None, "provider lookup failed")),
+                "wrong-count" | "missing-events" => Some(("decode", None, "ring log event count mismatch")),
                 "invalid-snapshot" => Some(("decode", None, "")),
                 "tool-failed" => Some(("tool-failed", Some(1), "escape failed")),
                 "text-write" => Some(("write", None, "")),
@@ -311,7 +321,10 @@ mod tests {
                     assert_eq!(entry.sha256, crate::sha256_file(&path).unwrap());
                     assert_eq!(entry.bytes, fs::metadata(path).unwrap().len());
                 }
-            } else if matches!(case, "text-write" | "wrong-count" | "invalid-snapshot") {
+            } else if matches!(
+                case,
+                "text-write" | "wrong-count" | "missing-events" | "invalid-snapshot"
+            ) {
                 assert_eq!(document.block["run"]["ring_log"], Value::Null);
                 assert_eq!(document.evidence.len(), 1);
                 let entry = &document.evidence[0];
