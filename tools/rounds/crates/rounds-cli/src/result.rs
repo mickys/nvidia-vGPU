@@ -1,4 +1,5 @@
 use crate::local::{error, json_output};
+use rounds_core::board::{PostRecord, PostState};
 use rounds_core::exchange::{process, stdin_digest};
 use rounds_core::job::ShownResult;
 use rounds_core::result::{Document, MissingRunBinding, ReferenceKind, Role, job_id_kind};
@@ -13,7 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub const USAGE: &str = "rounds result show <job> [--candidate <commit>]\nrounds result diff <job-a> <job-b> [--candidate <commit>]\nrounds result post <job> [--card <card>]\nrounds result verify <job>";
 
@@ -398,12 +399,33 @@ pub(crate) fn dispatch_post(state: &State, root: &Path, id: &str, card: Option<u
     dispatch_post_with_board(state, id, card, || T3Board::load(&config, state, id))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn post_run(state: &State, result: &Document) -> io::Result<()> {
+    let root = state.tmp().parent().expect("tmp has a workspace root");
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let Some(own_root) = crate::local::installed_root(&executable) else {
+        return Err(io::Error::other("result post requires an installed binary"));
+    };
+    if !crate::local::same_root(own_root, root)? {
+        eprintln!("post: skipped (rehearsal root)");
+        return Ok(());
+    }
+    dispatch_post(state, root, &result.job_id, None)
+        .map(|_| ())
+        .map_err(|error| io::Error::other(error.reason))
+}
+
 fn dispatch_post_with_board<B: Board>(
     state: &State,
     id: &str,
     card: Option<u32>,
     board: impl FnOnce() -> Result<B, Error>,
 ) -> Result<Posted, Error> {
+    let (doc, bytes) = post_input(state, id)?;
+    post(state, &board()?, &doc, card, &bytes)
+}
+
+fn post_input(state: &State, id: &str) -> Result<(Document, Vec<u8>), Error> {
     if job_state(state, id)?.is_some() {
         return Err(error(2, format!("{id} has no result yet")));
     }
@@ -416,7 +438,7 @@ fn dispatch_post_with_board<B: Board>(
         }
     })?;
     let doc = check_id(id, &path, doc)?;
-    post(state, &board()?, &doc, card, &bytes)
+    Ok((doc, bytes))
 }
 
 fn authorize_post(role: Role) -> Result<(), Error> {
@@ -469,42 +491,18 @@ impl PostStep {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum PostState {
-    Pending,
-    Started,
-    Done,
+fn save_post(record: &mut PostRecord, state: &State, path: &Path) -> Result<(), Error> {
+    record.updated_utc = utc_now();
+    state.json(path, record)?;
+    #[cfg(test)]
+    tests::post_checkpoint(record);
+    Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
-struct PostRecord {
-    schema: String,
-    job_id: String,
-    card: u32,
-    result_sha256: String,
-    comment: PostState,
-    attachment: PostState,
-    attempts: u64,
-    #[serde(deserialize_with = "rounds_core::result::nullable")]
-    last_error: Option<String>,
-    updated_utc: String,
-}
-
-impl PostRecord {
-    fn save(&mut self, state: &State, path: &Path) -> Result<(), Error> {
-        self.updated_utc = utc_now();
-        state.write(path, json_output(self)?.as_bytes())?;
-        #[cfg(test)]
-        tests::post_checkpoint(self);
-        Ok(())
-    }
-
-    fn step(&mut self, step: PostStep) -> &mut PostState {
-        match step {
-            PostStep::Comment => &mut self.comment,
-            PostStep::Attachment => &mut self.attachment,
-        }
+fn post_step(record: &mut PostRecord, step: PostStep) -> &mut PostState {
+    match step {
+        PostStep::Comment => &mut record.comment,
+        PostStep::Attachment => &mut record.attachment,
     }
 }
 
@@ -549,8 +547,18 @@ fn post_with_wait(
     bytes: &[u8],
     wait: Duration,
 ) -> Result<Posted, Error> {
-    let path = state.path(format!("state/posts/{}.json", doc.job_id))?;
     let _lock = post_lock(state, &doc.job_id, wait)?;
+    post_locked(state, board, doc, card, bytes)
+}
+
+fn post_locked(
+    state: &State,
+    board: &impl Board,
+    doc: &Document,
+    card: Option<u32>,
+    bytes: &[u8],
+) -> Result<Posted, Error> {
+    let path = state.path(format!("state/posts/{}.json", doc.job_id))?;
     let hash = stdin_digest(bytes);
     let mut record = match fs::read(&path) {
         Ok(data) => {
@@ -563,20 +571,18 @@ fn post_with_wait(
             }
             record
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => PostRecord {
-            schema: "rounds.post/1".into(),
-            job_id: doc.job_id.clone(),
-            card: card.or(doc.caller.card).ok_or_else(|| error(2, "result has no card"))?,
-            result_sha256: hash,
-            comment: PostState::Pending,
-            attachment: PostState::Pending,
-            attempts: 0,
-            last_error: None,
-            updated_utc: String::new(),
-        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let card = card.or(doc.caller.card).ok_or_else(|| error(2, "result has no card"))?;
+            PostRecord::pending(doc, card, bytes)
+        }
         Err(err) => return Err(err.into()),
     };
     let body = comment(doc, bytes)?;
+    if record.attempts == 0 {
+        // Keep the first-attempt clock on the permanent, empty post lock.
+        // The atomic post record is replaced on every step.
+        fs::File::open(post_lock_path(state, &doc.job_id)?)?.set_modified(SystemTime::now())?;
+    }
     let name = format!("result-{}.json", doc.job_id);
     let mut outcomes = ["already-present"; 2];
     if record.comment != PostState::Done || record.attachment != PostState::Done {
@@ -584,12 +590,12 @@ fn post_with_wait(
     }
     let mut proved = false;
     for (index, step) in [PostStep::Comment, PostStep::Attachment].into_iter().enumerate() {
-        let previous = *record.step(step);
+        let previous = *post_step(&mut record, step);
         if previous == PostState::Done {
             continue;
         }
-        *record.step(step) = PostState::Started;
-        record.save(state, &path)?;
+        *post_step(&mut record, step) = PostState::Started;
+        save_post(&mut record, state, &path)?;
         let result = (|| {
             let expected = match step {
                 PostStep::Comment => body.lines().next().expect("comment has a header"),
@@ -614,15 +620,15 @@ fn post_with_wait(
         })();
         match result {
             Ok(outcome) => {
-                *record.step(step) = PostState::Done;
+                *post_step(&mut record, step) = PostState::Done;
                 record.last_error = None;
-                record.save(state, &path)?;
+                save_post(&mut record, state, &path)?;
                 outcomes[index] = outcome;
             }
             Err(err) => {
                 let err: Error = err;
                 record.last_error = Some(err.reason.clone());
-                record.save(state, &path)?;
+                save_post(&mut record, state, &path)?;
                 return Err(err);
             }
         }
@@ -636,6 +642,117 @@ fn post_with_wait(
         attempts: record.attempts,
         exit_code: 0,
     })
+}
+
+const RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const RETRY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn post_lock_path(state: &State, id: &str) -> io::Result<PathBuf> {
+    state.path(format!("state/locks/post-{id}.lock"))
+}
+
+fn posts(state: &State) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(state.path("state/posts")?) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(id) = entry.file_name().to_str().and_then(|name| name.strip_suffix(".json"))
+            && job_id_kind(id).is_some()
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[derive(PartialEq)]
+enum Retry {
+    Wait,
+    Due,
+    Expired,
+}
+
+fn retry_state(state: &State, id: &str, now: SystemTime) -> Result<(PostRecord, Retry), Error> {
+    let path = state.path(format!("state/posts/{id}.json"))?;
+    let file = fs::File::open(path)?;
+    let record: PostRecord = serde_json::from_reader(&file).map_err(|err| error(70, err.to_string()))?;
+    if record.schema != "rounds.post/1" || record.job_id != id {
+        return Err(error(70, "invalid post record identity"));
+    }
+    let timing = if record.comment == PostState::Done && record.attachment == PostState::Done {
+        Retry::Wait
+    } else if record.attempts == 0 {
+        Retry::Due
+    } else {
+        let latest = file.metadata()?.modified()?;
+        let first = fs::metadata(post_lock_path(state, id)?)?.modified()?;
+        if now.duration_since(first).unwrap_or_default() >= RETRY_WINDOW {
+            Retry::Expired
+        } else if now.duration_since(latest).unwrap_or_default() >= RETRY_INTERVAL {
+            Retry::Due
+        } else {
+            Retry::Wait
+        }
+    };
+    Ok((record, timing))
+}
+
+fn retry_post<B: Board>(
+    state: &State,
+    id: &str,
+    now: SystemTime,
+    board: impl FnOnce() -> Result<B, Error>,
+) -> Result<(), Error> {
+    let _lock = match post_lock(state, id, Duration::ZERO) {
+        Ok(lock) => lock,
+        Err(err) if err.code == 4 => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let (record, timing) = retry_state(state, id, now)?;
+    if timing == Retry::Due {
+        let (doc, bytes) = post_input(state, id)?;
+        post_locked(state, &board()?, &doc, Some(record.card), &bytes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn retry_posts(state: &State, stopping: impl Fn() -> bool) -> Result<(), Error> {
+    let executable = std::env::current_exe()?.canonicalize()?;
+    let root = state.tmp().parent().expect("tmp has a workspace root");
+    let Some(own_root) = crate::local::installed_root(&executable) else {
+        return Ok(());
+    };
+    if !crate::local::same_root(own_root, root)? {
+        return Ok(());
+    }
+    let config = post_config(root, &executable)?;
+    for id in posts(state)? {
+        if stopping() {
+            break;
+        }
+        if let Err(err) = retry_post(state, &id, SystemTime::now(), || T3Board::load(&config, state, &id)) {
+            eprintln!("{id}: card post retry: {}", err.reason);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn expired_posts(state: &State) -> Result<Vec<rounds_core::job::Attention>, Error> {
+    let now = SystemTime::now();
+    let mut expired = Vec::new();
+    for id in posts(state)? {
+        let (record, timing) = retry_state(state, &id, now)?;
+        if timing == Retry::Expired {
+            let path = state.path(format!("state/posts/{id}.json"))?;
+            expired.push(rounds_core::job::Attention::expired_post(id, path, record.last_error));
+        }
+    }
+    Ok(expired)
 }
 
 fn short(text: &str) -> &str {
@@ -1016,7 +1133,10 @@ mod tests {
     }
 
     impl Board for FakeBoard {
-        fn prove(&self, _: u32, _: PostStep) -> Result<(), Error> {
+        fn prove(&self, _: u32, step: PostStep) -> Result<(), Error> {
+            if self.0.join("board-unavailable").exists() {
+                return Err(step.failure("fake board unavailable", None));
+            }
             Ok(())
         }
 
@@ -1095,6 +1215,105 @@ mod tests {
         assert_eq!(retried.attachment, "posted");
         assert_eq!(retried.attempts, 2);
         FakeBoard(scratch.0.clone()).check(&doc);
+        assert_eq!(fs::read(path).unwrap(), RUN);
+    }
+
+    #[test]
+    fn saved_run_verdicts_each_post_one_comment_and_attachment() {
+        for verdict in ["pass", "fail"] {
+            let scratch = Scratch::new(verdict);
+            let state = State::open(&scratch.0).unwrap();
+            let mut raw: Value = serde_json::from_slice(RUN).unwrap();
+            if verdict == "fail" {
+                raw["status"] = json!("fail");
+                raw["exit_code"] = json!(1);
+                raw["run"]["tests"][0]["status"] = json!("fail");
+            }
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let doc = Document::decode(&bytes).unwrap();
+            let path = state.path(format!("runs/{}/result.json", doc.job_id)).unwrap();
+            state.write(&path, &bytes).unwrap();
+            let board = || Ok(FakeBoard(scratch.0.clone()));
+            let posted = dispatch_post_with_board(&state, &doc.job_id, None, board).unwrap();
+            assert_eq!(posted.comment, "posted");
+            assert_eq!(posted.attachment, "posted");
+            let fake = board().unwrap();
+            assert_eq!(
+                fs::read_to_string(fake.entry("comment")).unwrap(),
+                comment(&doc, &bytes).unwrap()
+            );
+            assert_eq!(
+                fs::read(fake.entry(&format!("result-{}.json", doc.job_id))).unwrap(),
+                bytes
+            );
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn serve_retry_waits_reconciles_and_expires() {
+        let scratch = Scratch::new("serve-retry");
+        let state = State::open(&scratch.0).unwrap();
+        let doc = Document::decode(RUN).unwrap();
+        let id = &doc.job_id;
+        let path = state.path(format!("runs/{id}/result.json")).unwrap();
+        state.write(&path, RUN).unwrap();
+        let board = || Ok(FakeBoard(scratch.0.clone()));
+        let failure = scratch.0.join("fail-attachment");
+        fs::write(&failure, "").unwrap();
+        assert_eq!(dispatch_post_with_board(&state, id, None, board).err().unwrap().code, 4);
+        fs::remove_file(failure).unwrap();
+
+        let now = SystemTime::now();
+        let first = fs::metadata(post_lock_path(&state, id).unwrap())
+            .unwrap()
+            .modified()
+            .unwrap();
+        let fake = board().unwrap();
+        let attachment = fake.entry(&format!("result-{id}.json"));
+        retry_post(&state, id, now, board).unwrap();
+        assert!(!attachment.exists());
+
+        let held = post_lock(&state, id, Duration::ZERO).unwrap();
+        retry_post(&state, id, now + RETRY_INTERVAL, board).unwrap();
+        drop(held);
+        assert!(!attachment.exists());
+
+        // The attachment landed despite the first attempt reporting failure.
+        fake.append(&format!("result-{id}.json"), RUN);
+        let expired_at = first + RETRY_WINDOW + Duration::from_secs(60 * 60);
+        let (expired, timing) = retry_state(&state, id, expired_at).unwrap();
+        assert!(timing == Retry::Expired);
+        retry_post(&state, id, expired_at, || -> Result<FakeBoard, Error> {
+            panic!("expired post loaded the board")
+        })
+        .unwrap();
+        assert_eq!(expired.attempts, 1);
+        retry_post(&state, id, now + RETRY_INTERVAL, board).unwrap();
+        assert_eq!(retry_state(&state, id, now + RETRY_INTERVAL).unwrap().0.attempts, 2);
+        fake.check(&doc);
+        assert_eq!(fs::read(path).unwrap(), RUN);
+    }
+
+    #[test]
+    fn unavailable_board_leaves_result_and_retry_record() {
+        let scratch = Scratch::new("board-unavailable");
+        let state = State::open(&scratch.0).unwrap();
+        let doc = Document::decode(RUN).unwrap();
+        let path = state.path(format!("runs/{}/result.json", doc.job_id)).unwrap();
+        state.write(&path, RUN).unwrap();
+        fs::write(scratch.0.join("board-unavailable"), "").unwrap();
+        let board = || Ok(FakeBoard(scratch.0.clone()));
+        assert_eq!(
+            dispatch_post_with_board(&state, &doc.job_id, None, board)
+                .err()
+                .unwrap()
+                .code,
+            4
+        );
+        let (record, _) = retry_state(&state, &doc.job_id, SystemTime::now()).unwrap();
+        assert_eq!(record.last_error.as_deref(), Some("fake board unavailable"));
+        assert!(record.comment == PostState::Started && record.attachment == PostState::Pending);
         assert_eq!(fs::read(path).unwrap(), RUN);
     }
 
