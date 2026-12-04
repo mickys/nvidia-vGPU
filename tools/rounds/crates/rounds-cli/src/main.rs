@@ -24,6 +24,8 @@ const COMMAND_HELP: &[&str] = &[
     "rounds review <ref> --verdict accepted|changes --findings <file>",
     "rounds review show <ref|tree>",
     "rounds review override <tree> --reason <text>",
+    "rounds run <tree> (--tests <names> | --card <card>) [--profile <name>] [--slot c0N] [--cold] [--priority <0-9>] [--no-post] [--no-wait]",
+    "rounds run --batch <ref> <ref> [<ref>...] [--priority <0-9>] [--no-wait]",
     "rounds queue [list] [--all] | priority <job> <0-9> | cancel <job>",
     "rounds queue refs [--card <card>] [--all]",
     "rounds result show <job> [--candidate <commit>]",
@@ -62,6 +64,8 @@ mod runner_check;
 use rounds_core::record;
 #[cfg(unix)]
 mod result;
+#[cfg(unix)]
+mod run;
 #[cfg(unix)]
 mod serve;
 #[cfg(target_os = "linux")]

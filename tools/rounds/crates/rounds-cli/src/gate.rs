@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 pub use suite::{SUITE_WORKER, deny_stub, worker};
 pub const VERIFY_WORKER: &str = "__rounds-gate-verify";
 
-const RUST: &str = "rust-1.100.0";
+pub(crate) const RUST: &str = "rust-1.100.0";
 const CHANGE_CHECKS: &[&str] = &["fails-on-base", "mutants", "default-unchanged"];
 
 #[derive(Default, Serialize)]

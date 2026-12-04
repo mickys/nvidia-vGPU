@@ -196,15 +196,20 @@ impl Document {
     }
 
     #[cfg(unix)]
-    pub(crate) fn completion_status<'a>(&self, status: Status, summary: &'a str) -> std::io::Result<(Status, &'a str)> {
-        if self.kind != "run" {
-            return Ok((status, summary));
-        }
-        if self.binding.is_none() && self.run_block()?.allows_null_binding(status) {
-            return Ok((status, summary));
+    pub(crate) fn completion_status<'a>(
+        &self,
+        verdict: Status,
+        job_status: Status,
+        summary: &'a str,
+    ) -> std::io::Result<(Status, &'a str)> {
+        if self.kind != "run" || self.binding.is_none() && self.run_block()?.allows_null_binding(job_status) {
+            return Ok((job_status, summary));
         }
         let binding = self.binding_block()?;
-        if !matches!(status, Status::Infra | Status::Quarantined) {
+        if matches!(job_status, Status::Infra | Status::Quarantined) {
+            return Ok((job_status, summary));
+        }
+        if verdict != Status::Quarantined {
             if !binding.base_recorded {
                 return Ok((Status::Invalid, "base is unrecorded"));
             }
@@ -212,7 +217,7 @@ impl Document {
                 return Ok((Status::Invalid, "binary binding mismatch"));
             }
         }
-        Ok((status, summary))
+        Ok((verdict, summary))
     }
 
     fn validate_envelope(&self) -> std::io::Result<()> {

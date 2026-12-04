@@ -392,41 +392,56 @@ fn resolve_tree(state: &State, reference: &str) -> Result<Tree, Error> {
 
 impl Tree {
     fn profiles(&self, state: &State, comparison: bool) -> Result<Profiles, Error> {
-        let Self { repo, tree, .. } = self;
         let _mirror = state.lock("mirror", Duration::from_secs(300))?;
-        let read = |path| work::git_text(repo, ["show", &format!("{tree}:{path}")]);
-        let text = read("windrivers2/profiles.toml")?;
-        let mk = work::git_text(repo, ["ls-tree", tree, "--", "windrivers2/mk"])?;
-        if mk.starts_with("040000 tree ") {
-            let makefiles = work::git_text(
-                repo,
-                [
-                    "grep",
-                    "-h",
-                    "-I",
-                    "-e",
-                    "",
-                    tree,
-                    "--",
-                    "windrivers2/Makefile",
-                    ":(glob)windrivers2/mk/**/*.mk",
-                ],
-            )?;
-            let mut declarations = BTreeSet::new();
-            crate::profile::collect_assignments(&makefiles, &mut declarations);
-            if comparison {
-                Profiles::parse_for_comparison(&text, Some(&declarations))
-            } else {
-                Profiles::parse(&text, &declarations)
-            }
-        } else if comparison {
-            // Resolve the build key and create a job so candidate validation can report this path.
-            Profiles::parse_for_comparison(&text, None)
-        } else {
-            Profiles::parse_without_declarations(&text)
-        }
-        .map_err(|error| refused(error.to_string()))
+        tree_profiles(&self.repo, &self.tree, comparison)
     }
+}
+
+/// PT-21-2 entry point: resolve a reference to (repository, tree, commit).
+pub fn resolve_source(state: &State, reference: &str) -> Result<(PathBuf, String, Option<String>), Error> {
+    let Tree { repo, tree, commit } = resolve_tree(state, reference)?;
+    Ok((repo, tree, commit))
+}
+
+/// PT-21-2 entry point: the build profiles of `tree`. The caller holds the mirror lock.
+pub(crate) fn source_profiles(repo: &Path, tree: &str) -> Result<Profiles, Error> {
+    tree_profiles(repo, tree, false)
+}
+
+/// Profiles of `tree` in `repo`; the caller holds the mirror lock.
+fn tree_profiles(repo: &Path, tree: &str, comparison: bool) -> Result<Profiles, Error> {
+    let read = |path| work::git_text(repo, ["show", &format!("{tree}:{path}")]);
+    let text = read("windrivers2/profiles.toml")?;
+    let mk = work::git_text(repo, ["ls-tree", tree, "--", "windrivers2/mk"])?;
+    if mk.starts_with("040000 tree ") {
+        let makefiles = work::git_text(
+            repo,
+            [
+                "grep",
+                "-h",
+                "-I",
+                "-e",
+                "",
+                tree,
+                "--",
+                "windrivers2/Makefile",
+                ":(glob)windrivers2/mk/**/*.mk",
+            ],
+        )?;
+        let mut declarations = BTreeSet::new();
+        crate::profile::collect_assignments(&makefiles, &mut declarations);
+        if comparison {
+            Profiles::parse_for_comparison(&text, Some(&declarations))
+        } else {
+            Profiles::parse(&text, &declarations)
+        }
+    } else if comparison {
+        // Resolve the build key and create a job so candidate validation can report this path.
+        Profiles::parse_for_comparison(&text, None)
+    } else {
+        Profiles::parse_without_declarations(&text)
+    }
+    .map_err(|error| refused(error.to_string()))
 }
 
 struct RunInputs<'a> {

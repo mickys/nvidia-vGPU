@@ -38,7 +38,7 @@ pub enum Precondition {
 }
 
 /// Inputs for the planner, ordered by test name when loaded from a tree.
-#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TestManifest {
     schema: u32,
@@ -262,13 +262,17 @@ pub fn load_plan_inputs(windrivers: &Path) -> Result<Vec<TestManifest>, Error> {
         }
     }
     paths.sort_unstable();
-    let mut manifests = paths
+    let manifests = paths
         .iter()
         .map(|path| {
             let text = profile::read_regular_text(path).map_err(|error| Error::read(path, error))?;
             TestManifest::parse(path, &text, &profiles)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    validate_plan_inputs(&tests, manifests)
+}
+
+pub(crate) fn validate_plan_inputs(tests: &Path, mut manifests: Vec<TestManifest>) -> Result<Vec<TestManifest>, Error> {
     manifests.sort_unstable_by(|left, right| left.name.cmp(&right.name));
 
     let by_name: BTreeMap<_, _> = manifests.iter().map(|test| (test.name.as_str(), test)).collect();

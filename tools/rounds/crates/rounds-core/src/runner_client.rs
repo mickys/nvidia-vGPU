@@ -155,6 +155,31 @@ impl<T: Read + Write> Client<T> {
         args: Value,
         timeout_ms: u64,
         transfers: Transfers<'_>,
+        event: impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<Result<Value, Refusal>> {
+        self.call_inner(op, args, timeout_ms, transfers, None, event)
+    }
+
+    /// Calls a binding operation within the shared step deadline, including
+    /// request transmission and the normal relay grace period.
+    #[cfg(unix)]
+    pub(crate) fn call_until(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        deadline: Instant,
+    ) -> io::Result<Result<Value, Refusal>> {
+        self.call_inner(op, args, timeout_ms, Transfers::default(), Some(deadline), |_| Ok(()))
+    }
+
+    fn call_inner(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        transfers: Transfers<'_>,
+        limit: Option<Instant>,
         mut event: impl FnMut(Value) -> io::Result<()>,
     ) -> io::Result<Result<Value, Refusal>> {
         let mut transport = self
@@ -179,17 +204,25 @@ impl<T: Read + Write> Client<T> {
         }
         let budget = Duration::from_millis(timeout_ms);
         let grace = Duration::from_secs(30);
-        if let Some(deadline) = self.deadline {
-            deadline(&mut transport, budget + grace)?;
-        }
-        request(id, op, args, timeout_ms).write(&mut transport)?;
-        let sent = Instant::now();
-        let arm = |transport: &mut T| {
+        let arm_for = |transport: &mut T, duration: Duration| {
+            let duration = limit.map_or(duration, |limit| {
+                duration.min(limit.saturating_duration_since(Instant::now()))
+            });
+            if duration.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "runner operation deadline expired",
+                ));
+            }
             if let Some(deadline) = self.deadline {
-                deadline(transport, budget.saturating_sub(sent.elapsed()) + grace)?;
+                deadline(transport, duration)?;
             }
             Ok(())
         };
+        arm_for(&mut transport, budget + grace)?;
+        request(id, op, args, timeout_ms).write(&mut transport)?;
+        let sent = Instant::now();
+        let arm = |transport: &mut T| arm_for(transport, budget.saturating_sub(sent.elapsed()) + grace);
         arm(&mut transport)?;
         let uploaded = if let (Some(stream), Some(source)) = (upload, transfers.upload) {
             Some(send_stream_with(&mut transport, id, stream, source, arm)?)

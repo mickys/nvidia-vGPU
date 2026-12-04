@@ -352,6 +352,28 @@ object!(RunBlock {
     quarantine: Option<Quarantine>,
 });
 impl RunBlock {
+    pub(crate) fn verdict_status(&self) -> Status {
+        let worst = self
+            .tests
+            .iter()
+            .map(|test| match test.status {
+                TestStatus::Pass | TestStatus::NotRun => 0,
+                TestStatus::Fail => 1,
+                TestStatus::Infra => 2,
+                TestStatus::Invalid => 3,
+                TestStatus::Quarantined => 4,
+            })
+            .max()
+            .unwrap_or(0);
+        [
+            Status::Pass,
+            Status::Fail,
+            Status::Infra,
+            Status::Invalid,
+            Status::Quarantined,
+        ][worst]
+    }
+
     pub(super) fn allows_null_binding(&self, status: Status) -> bool {
         matches!(status, Status::Infra | Status::Quarantined)
             && self.tests.iter().all(|test| test.status == TestStatus::NotRun)
@@ -647,25 +669,7 @@ impl Document {
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, MissingRunBinding));
         };
-        let worst = run
-            .tests
-            .iter()
-            .map(|test| match test.status {
-                TestStatus::Pass | TestStatus::NotRun => 0,
-                TestStatus::Fail => 1,
-                TestStatus::Infra => 2,
-                TestStatus::Invalid => 3,
-                TestStatus::Quarantined => 4,
-            })
-            .max()
-            .unwrap_or(0);
-        let status = [
-            Status::Pass,
-            Status::Fail,
-            Status::Infra,
-            Status::Invalid,
-            Status::Quarantined,
-        ][worst];
+        let status = run.verdict_status();
         let expected = if invalid_binding && status != Status::Quarantined {
             Status::Invalid
         } else {
