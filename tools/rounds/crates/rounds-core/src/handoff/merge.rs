@@ -4,7 +4,7 @@ use super::{Entry, Lifecycle, MIRROR, Result, Review, Verdict, WAIT};
 use crate::job::{Job, Measurement};
 use crate::result::{Bounds, Caller, Document, InfraEvent, Inputs, Pending, Role, Status, Tool};
 use crate::state::{State, StateLock, utc_now};
-use crate::work::{Error, git, git_identity, git_push, git_text, git_with_input};
+use crate::work::{Error, git, git_identity, git_ls_remote, git_push, git_text, git_with_input};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,23 +201,75 @@ fn retry_push(state: &State, mirror: &Path, settings: &Settings, report: &mut Re
         return Err(Error::new(2, "src main differs from mirror main"));
     }
     report.main_after = main;
-    if settings.publication.push_remote.is_empty() {
+    let remote = &settings.publication.push_remote;
+    if remote.is_empty() {
         return Ok(());
     }
+
+    let push_url = git_text(&src, ["remote", "get-url", "--push", "--all", "--", remote]).map_err(push_failure)?;
+    if push_url.is_empty() || push_url.contains('\n') {
+        return Err(Error::new(4, "push failed: retry requires one push URL"));
+    }
+    let advertised = git_ls_remote(&src, &push_url, MAIN).map_err(push_failure)?;
+    let remote_tip = std::str::from_utf8(&advertised)
+        .ok()
+        .and_then(|output| output.strip_suffix("\trefs/heads/main\n"))
+        .filter(|tip| tip.len() == report.main_after.len() && tip.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::new(4, "push failed: invalid remote main advertisement"))?;
+    if git(
+        &src,
+        [
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            remote_tip,
+            &report.main_after,
+        ],
+    )
+    .is_err()
+    {
+        return Err(Error::new(
+            4,
+            "push failed: remote main is not an ancestor of local main",
+        ));
+    }
+
+    let mut journals = BTreeMap::new();
     for record in super::children(state, &state.path("state/merge")?)? {
         if record.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
         let journal: Journal = super::read(&state.path(&record)?)?;
-        if journal.step == JournalStep::Done && journal.new_commit == report.main_after {
-            report.pushed = push(&src, settings, &journal, &src_lock)?;
-            return Ok(());
+        if journal.step == JournalStep::Done && journals.insert(journal.new_commit.clone(), journal).is_some() {
+            return Err(Error::new(4, "push failed: duplicate publication journal for a commit"));
         }
     }
-    Err(Error::new(
-        4,
-        "current main has no gated publication; merge reviewed refs again",
-    ))
+
+    // Follow exact single-parent commits so no side history can bypass the journal.
+    let mut commit = report.main_after.as_str();
+    loop {
+        let journal = journals
+            .get(commit)
+            .ok_or_else(|| Error::new(4, format!("push failed: {commit} has no completed gated publication")))?;
+        let details =
+            git_text(&src, ["--no-replace-objects", "show", "-s", "--format=%T%n%P", commit]).map_err(push_failure)?;
+        let (tree, parent) = details.split_once('\n').unwrap_or_default();
+        if journal.gated_tree.as_deref() != Some(tree)
+            || parent.is_empty()
+            || parent.contains(' ')
+            || parent != journal.main_before
+        {
+            return Err(Error::new(4, "push failed: commit has no matching gated publication"));
+        }
+        // Keep requiring a gated local tip even when it has already been published.
+        if commit == remote_tip || parent == remote_tip {
+            break;
+        }
+        commit = &journal.main_before;
+    }
+    publish(&src, remote, &report.main_after, remote_tip, &src_lock)?;
+    report.pushed = true;
+    Ok(())
 }
 
 fn accepted_ref(state: &State, mirror: &Path, reference: &str, settings: &Settings) -> Result<Accepted> {
@@ -662,15 +714,17 @@ fn push(src: &Path, settings: &Settings, journal: &Journal, lock: &StateLock) ->
     {
         return Err(Error::new(4, "push failed: commit has no matching gated publication"));
     }
-    git_push(
-        src,
-        remote,
-        commit,
-        &journal.main_before,
-        Stdio::from(lock.inherited_file()?),
-    )
-    .map_err(|error| Error::new(4, format!("push failed: {}", error.reason)))?;
+    publish(src, remote, commit, &journal.main_before, lock)?;
     Ok(true)
+}
+
+fn push_failure(error: Error) -> Error {
+    Error::new(4, format!("push failed: {}", error.reason))
+}
+
+fn publish(src: &Path, remote: &str, commit: &str, lease: &str, lock: &StateLock) -> Result<()> {
+    git_push(src, remote, commit, lease, Stdio::from(lock.inherited_file()?)).map_err(push_failure)?;
+    Ok(())
 }
 
 fn finish_publication(

@@ -350,6 +350,9 @@ fn rejected_push_keeps_merge_and_retry_pushes_current_main() {
     assert_eq!(command(&f.mirror, &["rev-parse", MAIN]), commit);
     assert_eq!(command(&f.remote, &["rev-parse", MAIN]), divergent);
     assert_eq!(f.entry(&reference).state, Lifecycle::Merged);
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 4, "{}", retry.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), divergent);
     command(&f.remote, &["update-ref", MAIN, &f.base, &divergent]);
     let (retried, code) = f.run(&[], |_, _, _| panic!("push retry ran a gate"));
     assert_eq!(code, 0, "{}", retried.summary);
@@ -528,4 +531,52 @@ fn first_candidate_infra_does_not_publish() {
         assert_eq!(f.entry(&reference).state, Lifecycle::Gated);
         f.mains(&f.base);
     }
+}
+
+#[test]
+fn retry_can_publish_pending_gated_chain_after_transport_recovers() {
+    let f = Fixture::new();
+    let first = f.queue(459, "first", "one");
+    let second = f.queue(460, "second", "two");
+    let pass = |tree: &str, base: &str, card| Ok(gate_result(tree, base, card, Status::Pass));
+    command(&f.src, &["config", "remote.origin.pushurl", "missing-bare.git"]);
+    let (_, code) = f.run(&[first], pass);
+    assert_eq!(code, 4);
+    let first_local = command(&f.src, &["rev-parse", MAIN]);
+    command(&f.src, &["config", "--unset", "remote.origin.pushurl"]);
+
+    let (result, code) = f.run(&[second], pass);
+    assert_eq!(code, 4, "{}", result.summary);
+    let tip = command(&f.src, &["rev-parse", MAIN]);
+    assert_eq!(command(&f.src, &["rev-parse", "main^"]), first_local);
+    assert_eq!(command(&f.mirror, &["rev-parse", MAIN]), tip);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
+
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 0, "{}", retry.summary);
+    assert_eq!(retry.block["merge"]["pushed"], true);
+    f.mains(&tip);
+}
+
+#[test]
+fn retry_lease_refuses_remote_rollback_after_validation() {
+    let f = Fixture::new();
+    let refs = [f.queue(459, "first", "one"), f.queue(460, "second", "two")];
+    let pass = |tree: &str, base: &str, card| Ok(gate_result(tree, base, card, Status::Pass));
+    assert_eq!(f.run(&refs[..1], pass).1, 0);
+    let first = command(&f.remote, &["rev-parse", MAIN]);
+    command(&f.src, &["config", "remote.origin.pushurl", "missing-bare.git"]);
+    assert_eq!(f.run(&refs[1..], pass).1, 4);
+    command(&f.src, &["config", "--unset", "remote.origin.pushurl"]);
+
+    // Change the remote after ls-remote, before receive-pack advertises its refs.
+    let receive_pack = format!(
+        "git --git-dir='{}' update-ref {MAIN} {} {first} && git-receive-pack",
+        f.remote.display(),
+        f.base
+    );
+    command(&f.src, &["config", "remote.origin.receivepack", &receive_pack]);
+    let (retry, code) = f.run(&[], |_, _, _| panic!("retry ran a gate"));
+    assert_eq!(code, 4, "{}", retry.summary);
+    assert_eq!(command(&f.remote, &["rev-parse", MAIN]), f.base);
 }
