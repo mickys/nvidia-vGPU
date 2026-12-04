@@ -11,6 +11,7 @@ mod gl_fragment;
 pub use gate::{gen_parity, generated};
 mod vulkan_catalog_sweep;
 mod vulkan_icd_argv;
+pub use vulkan_icd_argv::read_vulkan_icd_argv;
 mod vulkan_registry;
 mod vulkan_unsupported;
 

@@ -1,0 +1,62 @@
+[
+  {
+    "case": "amd64_umd",
+    "kind": "UMD",
+    "report": "Arch: x86_64\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OpenAdapter12\n}\n",
+    "error": null
+  },
+  {
+    "case": "missing_umd_exports",
+    "kind": "UMD",
+    "report": "Arch: x86_64\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10_2\n}\n",
+    "error": "Missing UMD exports: OpenAdapter10, OpenAdapter12"
+  },
+  {
+    "case": "wow64_umd",
+    "kind": "WoW64 UMD",
+    "report": "  Machine: IMAGE_FILE_MACHINE_I386 (0x14C)\n  Magic: 0x10B\n  IMAGE_FILE_DLL (0x2000)\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OsvgpuWow64DrawReceipt\n}\n",
+    "error": null
+  },
+  {
+    "case": "wow64_machine",
+    "kind": "WoW64 UMD",
+    "report": "  Machine: IMAGE_FILE_MACHINE_AMD64 (0x14C)\n  Magic: 0x10B\n  IMAGE_FILE_DLL (0x2000)\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OsvgpuWow64DrawReceipt\n}\n",
+    "error": "Expected an x86 PE32 DLL: driver.dll"
+  },
+  {
+    "case": "wow64_magic",
+    "kind": "WoW64 UMD",
+    "report": "  Machine: IMAGE_FILE_MACHINE_I386 (0x14C)\n  Magic: 0x20B\n  IMAGE_FILE_DLL (0x2000)\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OsvgpuWow64DrawReceipt\n}\n",
+    "error": "Expected an x86 PE32 DLL: driver.dll"
+  },
+  {
+    "case": "wow64_dll",
+    "kind": "WoW64 UMD",
+    "report": "  Machine: IMAGE_FILE_MACHINE_I386 (0x14C)\n  Magic: 0x10B\n  IMAGE_FILE_EXECUTABLE_IMAGE (0x2000)\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OsvgpuWow64DrawReceipt\n}\n",
+    "error": "Expected an x86 PE32 DLL: driver.dll"
+  },
+  {
+    "case": "unexpected_wow64_exports",
+    "kind": "WoW64 UMD",
+    "report": "  Machine: IMAGE_FILE_MACHINE_I386 (0x14C)\n  Magic: 0x10B\n  IMAGE_FILE_DLL (0x2000)\nExport {\n  Name: OpenAdapter\n}\nExport {\n  Name: OpenAdapter10\n}\nExport {\n  Name: OpenAdapter10_2\n}\nExport {\n  Name: OpenAdapter12\n}\nExport {\n  Name: OpenAdapter@8\n}\nExport {\n  Name: OsvgpuWow64DrawReceipt\n}\n",
+    "error": "Unexpected WoW64 UMD exports: OpenAdapter12, OpenAdapter@8"
+  },
+  {
+    "case": "amd64_icd",
+    "kind": "ICD",
+    "report": "Arch: x86_64\nExport {\n  Name: DrvCopyContext\n}\nExport {\n  Name: DrvCreateContext\n}\nExport {\n  Name: DrvCreateLayerContext\n}\nExport {\n  Name: DrvDeleteContext\n}\nExport {\n  Name: DrvDescribeLayerPlane\n}\nExport {\n  Name: DrvDescribePixelFormat\n}\nExport {\n  Name: DrvGetLayerPaletteEntries\n}\nExport {\n  Name: DrvGetProcAddress\n}\nExport {\n  Name: DrvRealizeLayerPalette\n}\nExport {\n  Name: DrvReleaseContext\n}\nExport {\n  Name: DrvSetCallbackProcs\n}\nExport {\n  Name: DrvSetContext\n}\nExport {\n  Name: DrvSetLayerPaletteEntries\n}\nExport {\n  Name: DrvSetPixelFormat\n}\nExport {\n  Name: DrvShareLists\n}\nExport {\n  Name: DrvSwapBuffers\n}\nExport {\n  Name: DrvSwapLayerBuffers\n}\nExport {\n  Name: DrvValidateVersion\n}\n",
+    "error": null
+  },
+  {
+    "case": "wrong_icd_arch",
+    "kind": "ICD",
+    "report": "Arch: i386\nExport {\n  Name: DrvCopyContext\n}\nExport {\n  Name: DrvCreateContext\n}\nExport {\n  Name: DrvCreateLayerContext\n}\nExport {\n  Name: DrvDeleteContext\n}\nExport {\n  Name: DrvDescribeLayerPlane\n}\nExport {\n  Name: DrvDescribePixelFormat\n}\nExport {\n  Name: DrvGetLayerPaletteEntries\n}\nExport {\n  Name: DrvGetProcAddress\n}\nExport {\n  Name: DrvRealizeLayerPalette\n}\nExport {\n  Name: DrvReleaseContext\n}\nExport {\n  Name: DrvSetCallbackProcs\n}\nExport {\n  Name: DrvSetContext\n}\nExport {\n  Name: DrvSetLayerPaletteEntries\n}\nExport {\n  Name: DrvSetPixelFormat\n}\nExport {\n  Name: DrvShareLists\n}\nExport {\n  Name: DrvSwapBuffers\n}\nExport {\n  Name: DrvSwapLayerBuffers\n}\nExport {\n  Name: DrvValidateVersion\n}\n",
+    "error": "Expected an amd64 ICD: driver.dll"
+  },
+  {
+    "case": "missing_icd_export",
+    "kind": "ICD",
+    "report": "Arch: x86_64\nExport {\n  Name: DrvCopyContext\n}\nExport {\n  Name: DrvCreateContext\n}\nExport {\n  Name: DrvCreateLayerContext\n}\nExport {\n  Name: DrvDeleteContext\n}\nExport {\n  Name: DrvDescribeLayerPlane\n}\nExport {\n  Name: DrvDescribePixelFormat\n}\nExport {\n  Name: DrvGetLayerPaletteEntries\n}\nExport {\n  Name: DrvGetProcAddress\n}\nExport {\n  Name: DrvRealizeLayerPalette\n}\nExport {\n  Name: DrvReleaseContext\n}\nExport {\n  Name: DrvSetCallbackProcs\n}\nExport {\n  Name: DrvSetContext\n}\nExport {\n  Name: DrvSetLayerPaletteEntries\n}\nExport {\n  Name: DrvSetPixelFormat\n}\nExport {\n  Name: DrvShareLists\n}\nExport {\n  Name: DrvSwapLayerBuffers\n}\nExport {\n  Name: DrvValidateVersion\n}\n",
+    "error": "Missing ICD exports: DrvSwapBuffers"
+  }
+]

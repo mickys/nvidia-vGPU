@@ -11,6 +11,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod driver_exports;
+mod miniport_sections;
+pub use driver_exports::{DriverExports, check_driver_exports};
+pub use miniport_sections::check_miniport_sections;
+
 pub const BUILD_RECIPE: u32 = 1;
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
 
