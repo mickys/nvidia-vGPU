@@ -161,8 +161,12 @@ pub(super) fn objects(state: &State, inventory: &Inventory, main: Option<&str>) 
                 if result.status != crate::result::Status::Infra || build.as_object().is_none_or(|b| !b.is_empty()) {
                     let build: crate::result::BuildBlock = serde_json::from_value(build.clone())?;
                     if let Some(artifact) = build.artifact {
-                        if !artifact.reused && result.schema == "rounds.result/1" && digest(&artifact.key) {
-                            let path = state.path(format!("artifacts/{}", artifact.key))?;
+                        if !artifact.reused
+                            && result.schema == "rounds.result/1"
+                            && let Some(package) = inventory.latest.get(&("artifact".into(), artifact.key.clone()))
+                            && package.op == Op::Created
+                        {
+                            let path = checked_path(state, package)?;
                             if path.try_exists()?
                                 && !state
                                     .path(path.join(crate::artifact::BuildProvenance::FILE))?

@@ -641,3 +641,88 @@ fn releases_published_artifact_before_result_exists() {
     let id = fixture.preview_id();
     document(fixture.publish(&id, &fixture.approval(&id, "owner")));
 }
+
+#[test]
+fn legacy_release_gc_unledgered_package_does_not_pin_original() {
+    let (fixture, state, _) = gc_release_fixture(true);
+    let path = state.path(format!("artifacts/{}", fixture.key)).unwrap();
+    // Model an orphaned directory: the ledger no longer owns this package.
+    let mut event = Event::path("artifact", &fixture.key, &path);
+    {
+        let mut ledger = state.ledger().unwrap();
+        ledger.record(&mut event, Op::Removing).unwrap();
+        ledger.record(&mut event, Op::Removed).unwrap();
+    }
+    let ledger_before = fs::read(state.path("state/ledger.jsonl").unwrap()).unwrap();
+    let result_path = state.path(format!("runs/{ORIGINAL}/result.json")).unwrap();
+    let result_before = fs::read(&result_path).unwrap();
+    let report = collect_live(
+        &state,
+        &LocalBoard { reuse_done: true },
+        &fixture.root.join("absent.toml"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(state.path("state/ledger.jsonl").unwrap()).unwrap(),
+        ledger_before
+    );
+    assert_eq!(fs::read(&result_path).unwrap(), result_before);
+    assert!(!state.path("state/cards/483.json").unwrap().exists());
+    assert!(path.exists());
+    assert!(
+        !report
+            .removals
+            .iter()
+            .any(|entry| entry.target().contains(&fixture.key))
+    );
+
+    apply_release_gc(&fixture, &state);
+    assert!(path.exists(), "GC must leave the unledgered directory alone");
+    assert!(
+        !result_path.exists(),
+        "an orphaned package must not pin its original result"
+    );
+}
+
+#[test]
+fn legacy_release_gc_kept_original_retains_distinct_compare_base() {
+    let (fixture, state, tree) = gc_release_fixture(true);
+    let repo = fixture.root.join("src");
+    let base_commit = git(&repo, &["rev-parse", &format!("{}^", fixture.commit)]);
+    let base_tree = git(&repo, &["rev-parse", &format!("{base_commit}^{{tree}}")]);
+    let mut manifest: Value = serde_json::from_slice(&fixture.read(&fixture.artifact("manifest.json"))).unwrap();
+    let base_key_text = manifest["key_text"].as_str().unwrap().replace(&tree, &base_tree);
+    let base_key = hash(base_key_text.as_bytes());
+    manifest["key"] = json!(base_key);
+    manifest["key_text"] = json!(base_key_text);
+    manifest["tree"] = json!(base_tree);
+    manifest["commit"] = json!(base_commit);
+    fixture.write(&format!("tmp/artifacts/{base_key}/driver.sys"), "driver bytes");
+    fixture.write(
+        &format!("tmp/artifacts/{base_key}/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let base_path = state.path(format!("artifacts/{base_key}")).unwrap();
+    let mut event = Event::path("artifact", &base_key, &base_path);
+    state.ledger().unwrap().record(&mut event, Op::Created).unwrap();
+
+    let result_file = format!("tmp/runs/{ORIGINAL}/result.json");
+    let mut original: Value = serde_json::from_slice(&fixture.read(&result_file)).unwrap();
+    original["inputs"]["base_tree"] = json!(base_tree);
+    original["build"]["compare"] = json!([{
+        "profile":"default", "base_key":base_key,
+        "base_identity":{"seq":1,"driver_ver":"fixture","source_date_epoch":0},
+        "candidate_tree":tree, "files":[], "differs":[], "reason":null, "reason_detail":null
+    }]);
+    fixture.write(&result_file, serde_json::to_vec(&original).unwrap());
+
+    add_reuse(&fixture, &state, &tree);
+    apply_release_gc(&fixture, &state);
+    assert!(fixture.root.join(&result_file).exists());
+    fixture.preview_id();
+    assert!(
+        base_path.exists(),
+        "a kept build result still references this compare base"
+    );
+}

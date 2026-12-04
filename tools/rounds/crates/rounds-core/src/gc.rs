@@ -393,20 +393,35 @@ fn plan(
         }
     }
 
-    // The original result is provenance for a retained legacy package. Use
-    // independent artifact references so this edge cannot keep its own package alive.
-    removals.retain(|removal| {
-        if let Some(key) = &removal.legacy_artifact
-            && !collectible_artifacts.contains(key.as_str())
-        {
-            if let Some(inputs) = legacy_inputs.remove(&removal.entry.id) {
-                kept_trees.insert(inputs.tree);
-                kept_trees.extend(inputs.base_tree);
+    if let Some(objects) = &refs.objects {
+        // Start with independently retained packages. Each original result can
+        // then keep the other packages it used, including their provenance.
+        loop {
+            let previous = collectible_artifacts.len();
+            removals.retain(|removal| {
+                let id = &removal.entry.id;
+                if let Some(key) = &removal.legacy_artifact
+                    && !collectible_artifacts.contains(key.as_str())
+                {
+                    kept_runs.insert(id.clone());
+                    if let Some(inputs) = legacy_inputs.remove(id) {
+                        kept_trees.insert(inputs.tree);
+                        kept_trees.extend(inputs.base_tree);
+                    }
+                    if let Some(keys) = objects.artifacts_by_run.get(id) {
+                        for reference in keys {
+                            collectible_artifacts.remove(reference.as_str());
+                        }
+                    }
+                    return false;
+                }
+                true
+            });
+            if collectible_artifacts.len() == previous {
+                break;
             }
-            return false;
         }
-        true
-    });
+    }
 
     let removed_jobs = removals
         .iter()
