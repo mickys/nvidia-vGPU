@@ -1,0 +1,13 @@
+CreateDevice entered
+Rejected SRV dimension 0x00000001 PID=0x000004a8
+Rejected SRV format 0x00000022 PID=0x000004a8
+Refused size osvgpu_umd_pipeline.inc line 0x0000016b PID=0x000004a8
+Refused size osvgpu_umd_pipeline.inc line 0x0000016b PID=0x000004a8
+ResourceCalc rejected format
+SetErrorCb status 0x887b0001 PID=0x000004a8
+SetErrorCb status 0x8876086c PID=0x000004a8
+RenderCb 0x00000000 PID=0x000004a8
+DrawIndexed submit 0x88760870 PID=0x000004a8
+ResourceCalc bind 0x80000000 PID=0x000004a8
+MakeResidentCb 0x8000000a PID=0x000004a8
+ResourceMap LockCb 0x8876021c PID=0x000004a8

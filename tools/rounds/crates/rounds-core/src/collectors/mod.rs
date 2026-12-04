@@ -4,11 +4,15 @@ pub mod browser_module_identity;
 pub mod desktop_baseline;
 pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
+pub mod framebuffer_profile_pair;
+pub mod logon_ddi_trace;
 pub mod present_operands;
 pub mod present_ratio;
 pub mod raw_etl;
 mod replay_json;
+pub mod tutorial07_paired_frames;
 pub mod wddm_debug_snapshot;
+pub mod wow64_native_run_identity;
 
 /// Split decoded text using Python's str.splitlines() boundaries.
 fn split_lines(mut text: &str) -> impl Iterator<Item = &str> {
