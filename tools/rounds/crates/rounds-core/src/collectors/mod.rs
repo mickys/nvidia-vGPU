@@ -1,6 +1,8 @@
 pub mod bc_decode;
 pub mod browser_etw;
 pub mod browser_module_identity;
+pub mod desktop_baseline;
+pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
 pub mod present_operands;
 pub mod present_ratio;

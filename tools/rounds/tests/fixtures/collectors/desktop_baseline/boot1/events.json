@@ -1,0 +1,112 @@
+{
+ "boot_utc": 1795979560500,
+ "logon_utc": [
+  1795979576371
+ ],
+ "dwm_exits": [],
+ "app_faults": [
+  {
+   "module": "Windows.UI.Xaml.dll",
+   "app": "LogonUI.exe",
+   "utc": 1795979572413,
+   "code": "c000027b",
+   "offset": "000000000090e1a3"
+  },
+  {
+   "module": "Windows.UI.Xaml.dll",
+   "app": "TextInputHost.exe",
+   "utc": 1795979593821,
+   "code": "c000027b",
+   "offset": "000000000013df08"
+  }
+ ],
+ "process_start": [
+  {
+   "cpu_s": 101.5,
+   "utc": 1795979569405,
+   "name": "dwm",
+   "id": 1172
+  },
+  {
+   "cpu_s": 192.22,
+   "utc": 1795979577354,
+   "name": "explorer",
+   "id": 5736
+  },
+  {
+   "cpu_s": 3.48,
+   "utc": 1795979579968,
+   "name": "SearchHost",
+   "id": 6844
+  },
+  {
+   "cpu_s": 5.2,
+   "utc": 1795979580016,
+   "name": "StartMenuExperienceHost",
+   "id": 6856
+  },
+  {
+   "cpu_s": 0.27,
+   "utc": 1795979568367,
+   "name": "winlogon",
+   "id": 860
+  }
+ ],
+ "display_modules": [
+  "d3d10warp.dll",
+  "d3d11.dll",
+  "osvgpu-shader-compiler.dll",
+  "osvgpu-wddm-umd.dll"
+ ],
+ "video": [
+  {
+   "width": 800,
+   "name": "Open Source vGPU WDDM Miniport (experimental)",
+   "driver": "2026.11.29.5108",
+   "height": 600,
+   "status": "OK",
+   "error": 0,
+   "refresh": 60,
+   "pnp": "PCI\\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&REV_A1\\4&28AA03CD&0&0012"
+  },
+  {
+   "width": 800,
+   "name": "Microsoft Basic Display Adapter",
+   "driver": "10.0.26100.1",
+   "height": 600,
+   "status": "Error",
+   "error": 22,
+   "refresh": 60,
+   "pnp": "PCI\\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\\3&11583659&0&08"
+  }
+ ],
+ "boot_performance": [
+  {
+   "MainPathBootTime": "14387",
+   "BootTime": "100318",
+   "BootPostBootTime": "85931",
+   "BootExplorerInitTime": "5097",
+   "BootUserProfileProcessingTime": "282"
+  }
+ ],
+ "umd_processes": [
+  "CrossDeviceResume",
+  "dwm",
+  "explorer",
+  "msedgewebview2",
+  "PhoneExperienceHost",
+  "SearchHost",
+  "ShellHost",
+  "StartMenuExperienceHost",
+  "TextInputHost"
+ ],
+ "explorer_wait": [
+  "Wait/Unknown=3",
+  "Wait/UserRequest=40",
+  "Wait/EventPairLow=12",
+  "Wait/ExecutionDelay=1",
+  "Wait/Executive=1",
+  "Running/=1"
+ ],
+ "bugchecks": 0
+}
