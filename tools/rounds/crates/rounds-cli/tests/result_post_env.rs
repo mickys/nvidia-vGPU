@@ -170,7 +170,7 @@ fn main() {
         json!({"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin", "T3_KB_THREAD": "fake-thread"})
     );
     #[cfg(target_os = "linux")]
-    for (suffix, crash) in [("00000002", true), ("00000003", false)] {
+    for (suffix, crash, hours) in [("00000002", true, 0), ("00000003", true, 25), ("00000004", false, 25)] {
         use std::time::{Duration, Instant, SystemTime};
         let id = format!("run-20261203T233000Z-{suffix}");
         let mut publisher = Command::new(env::current_exe().unwrap());
@@ -189,6 +189,7 @@ fn main() {
             let status = child.wait().unwrap();
             assert!(marker.exists(), "publication child: {status}");
             killed.unwrap();
+            fs::remove_file(marker).unwrap();
         } else {
             assert!(publisher.status().unwrap().success());
         }
@@ -196,6 +197,8 @@ fn main() {
         let saved = fs::read(root.join(format!("tmp/runs/{id}/result.json"))).unwrap();
         let intent = root.join(format!("tmp/state/posts/{id}.json"));
         let initial = fs::read(&intent).expect("publication persisted the post intent");
+        let record: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+        assert_eq!(record["attempts"], 0, "{id}: {record}");
         fs::remove_file(home.join("calls")).unwrap();
         let cli = || {
             let mut command = Command::new(&binary);
@@ -221,7 +224,7 @@ fn main() {
 
         fs::File::open(&intent)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(11 * 60))
+            .set_modified(SystemTime::now() - Duration::from_secs(hours * 60 * 60))
             .unwrap();
         let mut daemon = cli().arg("serve").spawn().unwrap();
         let start = Instant::now();
@@ -237,7 +240,7 @@ fn main() {
         };
         let _ = daemon.kill();
         daemon.wait().unwrap();
-        assert_eq!(done["comment"], "done", "{done}");
+        assert_eq!(done["comment"], "done", "{id}: {done}");
         assert_eq!(done["attachment"], "done", "{done}");
         assert_eq!(done["attempts"], 1, "{done}");
         assert_eq!(

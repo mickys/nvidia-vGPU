@@ -686,14 +686,11 @@ fn retry_state(state: &State, id: &str, now: SystemTime) -> Result<(PostRecord, 
     }
     let timing = if record.comment == PostState::Done && record.attachment == PostState::Done {
         Retry::Wait
+    } else if record.attempts == 0 {
+        Retry::Due
     } else {
         let latest = file.metadata()?.modified()?;
-        // A prepublication intent has no dispatch attempt or lock timestamp yet.
-        let first = if record.attempts == 0 {
-            latest
-        } else {
-            fs::metadata(post_lock_path(state, id)?)?.modified()?
-        };
+        let first = fs::metadata(post_lock_path(state, id)?)?.modified()?;
         if now.duration_since(first).unwrap_or_default() >= RETRY_WINDOW {
             Retry::Expired
         } else if now.duration_since(latest).unwrap_or_default() >= RETRY_INTERVAL {
@@ -1284,8 +1281,14 @@ mod tests {
 
         // The attachment landed despite the first attempt reporting failure.
         fake.append(&format!("result-{id}.json"), RUN);
-        retry_post(&state, id, first + RETRY_WINDOW, board).unwrap();
-        assert_eq!(retry_state(&state, id, first + RETRY_WINDOW).unwrap().0.attempts, 1);
+        let expired_at = first + RETRY_WINDOW + Duration::from_secs(60 * 60);
+        let (expired, timing) = retry_state(&state, id, expired_at).unwrap();
+        assert!(timing == Retry::Expired);
+        retry_post(&state, id, expired_at, || -> Result<FakeBoard, Error> {
+            panic!("expired post loaded the board")
+        })
+        .unwrap();
+        assert_eq!(expired.attempts, 1);
         retry_post(&state, id, now + RETRY_INTERVAL, board).unwrap();
         assert_eq!(retry_state(&state, id, now + RETRY_INTERVAL).unwrap().0.attempts, 2);
         fake.check(&doc);
