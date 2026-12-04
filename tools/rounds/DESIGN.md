@@ -1,11 +1,11 @@
 # `rounds`: design note and command contract (PT-01, card #443)
 
-Status: contract v7.4 revision 6, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
+Status: contract v7.4 revision 7, 2026-12-04, draft for review (v7.4 amends v7.3 revision 11 in section 16 for PT-29-1, PT-27-1,
 PT-33-2, the review PT-01-22 gap and the deferred N2 and N5, the PT-12-3 review items a–f, PT-10-2, PT-11-1, PT-18-6, PT-09-2,
 PT-07-8, PT-35-1 and PT-23-6; revision 2 after review PT-01-23 and PT-12-4; revision 3 after review PT-01-24 (A1–A3,
 S1–S7, nits 1–8), the PT-34-1 review questions D1–D9 and the PT-22-1 review questions D1–D11; revision 4 after review
 PT-01-25 (B1–B4, S1–S5, nits 1–7), PT-38-10 F1/F5, PT-34-2 (lock `post-<job-id>`, ancestry) and PT-12-5 (F12, F14); revision 5 after review PT-01-26 (B1, B2,
-S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
+S1–S3, nits 1–6), PT-09-4 review F1 and PT-07-10 review N3; revision 6 after review PT-01-27 (S1, S2, nits 1–7); revision 7 after review PT-01-28 (nits 1–4), PT-09-5 review F1/F2 and PT-15-9's questions; v7.3 amends v7.2 for PT-40-1, PT-12-1, PT-15 and the PT-20-4 review, revision 2
 after the coordinator answers of 23:05Z and review PT-15-4 note 3, revision 3 after review PT-01-13 and the contract items of PT-31-2, PT-39-1, PT-34-1 and PT-22-1, revision 4 after review PT-15-5 (findings 1, 3, 4, 5), revision 5 for the coordinator decision on 15.2 O3 and the contract questions of PT-13-1 and PT-16-1, revision 6 after review PT-01-16 and the coordinator decisions on PT-12-2, PT-09-1, PT-08-2, PT-23-4 and PT-07-5, revision 7 after review PT-01-17 (R1–R4, N1–N7) and the contract questions of PT-10-1 and PT-09-1 (review finding 4), revision 8 after review PT-01-18 (F1, F2, N1–N5) and the PT-06-3 (F1) and PT-18-4 (F4) review questions, revision 9 after review PT-01-19 (F1–F4, N1–N4), review PT-08-3 nit 4 and the PT-33-1 contract questions, revision 10 after review PT-01-20 (F1–F3, N1–N5), revision 11 after review PT-01-21 (F1, F2, N1, N3, N4); v7.2 amends v7.1 for PT-39's generators, PT-07-1r review finding 3, PT-08-1,
 PT-23-2, PT-06-2, PT-18-2, PT-19-5 and PT-20-3; revision 2 after review PT-01-9, revision 3 after review PT-01-10; see the changelog). Revised after reviews PT-01-1 (findings 1–30), PT-01-2 (B1–B9, N1–N15), PT-01-3
 (B1, N1–N9), PT-01-4 (R1–R2, S1–S9, N1–N8), PT-01-5 (R1–R3, N1–N6), PT-01-6 (R1–R5, N1–N5) and PT-01-7 (F1–F4, N2, N3, N5), review PT-15-3 (findings 1, 3, 4, 6, 7), PT-19's contract
@@ -540,6 +540,14 @@ steps.jsonl       one line per step start and end, appended and fsynced. A start
                   The stop after a build (4.3 "Wine stop after a build") or after a gate Wine suite (6.4)
                   has the step name `wineserver -k` too (v7.3 revision 10, review PT-01-20 N1).
                   A host step also carries {edi_slot_lock: true|false} (10.1).
+                  Note lines (v7.4 r7, review PT-01-28 nit 1): every line has {step, op, ts}; `op` is
+                  `spawning`, `start` or `end`, or one of two note ops that neither open nor close a step:
+                  `admission`, {step: <heavy step name>, op: "admission", ts: <admission.checked_utc>,
+                  admission: <the 6.1 admission object of that check>}, one per admitted heavy step (8.6;
+                  PT-09-5's form), and `retry`, {step: "end-1-scheduler", op: "retry", ts}, one per timed-out
+                  30 s `scheduler` attempt of end step 1 (PT-15-9's form). Every rule that reads steps from
+                  the journal (8.3 b case 4 step 1, the `tool-recovered` step, a new step's "previous step
+                  ended" check) skips note lines.
 scratch/          TMPDIR=TMP=TEMP=scratch/tmp and WINEPREFIX=scratch/wine: the job's only Wine TMPDIR and
                   prefix (8.5), shared by every build side and gate suite of the job; CARGO_HOME,
                   CARGO_TARGET_DIR, build dirs, clones; logs/multicall.jsonl of a build (6.2, v7.2).
@@ -571,7 +579,7 @@ directory any more. Then it:
    write `result.json`. This step runs under `scheduler`, after a last check for the cancel marker
    `tmp/jobs/<job-id>/cancel`, which then sets the status (v7.4 r5, review PT-01-26 B2; 16.11 D5). The job waits
    for `scheduler` here, and in step 5, without the 30 s limit of 8.2: it keeps retrying the wait (v7.4 r6, review
-   PT-01-27 S1; 16.11 D5);
+   PT-01-27 S1; 16.11 D5), and in step 1 appends one `retry` note line per timed-out attempt (v7.4 r7);
 2. moves `steps.jsonl`, then `job.json`, into `tmp/runs/<job-id>/logs/` (each a `rename` on the same file system);
    `logs/job.json` therefore exists only when step 1 is complete and `steps.jsonl` has moved. Step 2 is idempotent
    (v6, review PT-01-5 N6): a source that is already gone while its destination exists is skipped; a source that is
@@ -2996,6 +3004,15 @@ for `toolchain_check`, through a PT-07 verifier entry point that returns the ful
   "compare_unmatched": {"candidate_only": [str], "base_only": [str]} | null }
 ```
 
+v7.4 r7 (PT-09-5 review F2): `artifact` is nullable. It is null when the job published and reused no artifact for
+its key, for example a `fail` from a side A or plain-build compile error or a failed candidate validation (nothing
+built). `repro`, `compare` and `compare_unmatched` are then null unless 4.3 already recorded them. A failed compile
+therefore writes `{"artifact": null, "compare": null, "compare_unmatched": null, "repro": null}`, never `{}`. A
+`build` job has no `invalid` path in 4.3; the same rule would apply. The reader accepts `{}` only for `infra`
+(recovery before the producer wrote a block), as before. No result with a null `artifact` was written before r7, so
+widening the type breaks no stored document (16.10 D1). Build logs (`evidence/build/*.log`, 4.3, 7.1) are evidence
+`kind` `log` (PT-09-5 review F1).
+
 v7.2 (PT-08-1): `repro.outcome`, and `masked` on every `differences` and `differs` entry (`false` except under the
 CodeView mask of 6.2); `masked_sha256_*` are `null` except on the signed SYS entry under 6.2's mask, where they are
 the masked digests of the two unsigned images (6.2 step 1). v7.3 revision 6 (review PT-08-2 F2; made to agree with 6.2 item 5 in
@@ -4063,7 +4080,7 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
 
   For case 4:
     1. **Stop orphaned step processes first** (v4, PT-15 request 3). For each step whose last line in `steps.jsonl`
-       is not an end line, the tool decides which process group is the step's, kills it, and waits for it to empty.
+       is not an end line (note lines skipped, 3.3; v7.4 r7), the tool decides which process group is the step's, kills it, and waits for it to empty.
        Nothing under `scratch/` is touched while a step process may still write there.
        - **Start line with `{pgid, pid, starttime}`** (`pid == pgid`, because of `process_group(0)`). Read
          `/proc/<pgid>/stat`:
@@ -4428,7 +4445,7 @@ starts. Refused: the job releases `scheduler`, keeps its slot lease, and retries
 step's waits are summarised in one `admission-wait` infra event with `step` = the step name and the same `detail`
 shape. A heavy-step wait counts against the job's own timeout; when the job's deadline passes while waiting, the
 step ends with infra event `timeout` and the job is `infra`. The job's `admission` block keeps its start
-admission; step admissions are lines in the job's `steps.jsonl` (archived to `logs/`). The job's cancellation (4.10) is checked at every retry.
+admission; step admissions are `admission` note lines (3.3; v7.4 r7) in the job's `steps.jsonl` (archived to `logs/`). The job's cancellation (4.10) is checked at every retry.
 
 **Edi.** Before every `child start` on any slot, `rounds host child start` runs the capacity check ported from the c04
 broker (`vgpu_c04_broker.py` `effective_limits` and `capacity`) for that slot:
@@ -6346,6 +6363,10 @@ is `infra` (`runner-lost`).
     `gc` took `mirror` and was created after the deletion finds the tree missing at its first mirror read: every job
     whose request names a tree (resolved as 4.0; `child`, `base` and `self` jobs name none) runs as its first step `tree-check`, `git cat-file -e <tree>^{tree}` under `mirror`; a missing tree ends the job
     `infra` (4) with the new infra event `tree-removed` (`detail: {tree}`), never a partial build.
+    A job whose `inputs.base_tree` is non-null (`--compare`, a gate's `default-unchanged`) checks it in the same step
+    and `mirror` hold, after `inputs.tree`; `detail.tree` names the first missing tree (v7.4 r7, PT-15-9 question:
+    a base tree can be a removable WIP ref too, and the check is the same one `cat-file`). The `gc --apply` re-read
+    under `mirror` counts a job's `base_tree` as a tree it names.
   - **Toolchains.** `gc --apply` takes `scheduler`, then `toolchain` `LOCK_NB` (held: no toolchain removed in this
     pass). Holding both, it reads `tmp/jobs/` again (4.14 item 8), and for each toolchain to remove appends
     `removing` and renames `tmp/toolchain/<digest>/` to `tmp/toolchain/.removing-<digest>/` (one `rename`). It then
@@ -6600,6 +6621,11 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | **r6** PT-15 | End steps 1 and 5 wait for `scheduler` without the 30 s limit, retrying (end step 1 logs each retry in `steps.jsonl`); 40 s hook test ends `pass`, mutant: generic 30 s acquire (3.3, 8.2, 16.11 D5). At most one `cancelled` event per job (D5). |
 | **r6** PT-22 | The in-process waiter's `queue_seq` is a local ordering only (after a queue file with an equal `queue_seq`); no fairness claim; the D2 ordering test uses the non-dispatching listener; in-process `child stop` refusal texts are `slot <slot> is <state>` or `admission <reason>` (16.11 D2). |
 | **r6** PT-09 | A `--verify-repro` job ended by `toolchain-unverified` before side B is compared, or by a side B compile error, has `build.repro` null; the side B compile error adds no infra event (4.3); 8.4 lists the `unverified:` summary. |
+| **r7** PT-09 | Build log evidence `kind` `log`; a build with no artifact (a compile error, a failed validation) writes `artifact: null` and the other three fields null or as recorded, never `{}` (6.1); test: a `fail` compile-error result and a compiled result decode with the 6.1 reader. Heavy-step `admission` note lines unchanged (3.3). |
+| **r7** PT-34 | `BuildBlock.artifact` becomes `Option<Artifact>`; `{}` stays accepted only for `infra` (6.1); tests: a `fail` build with `artifact: null` decodes; mutant: `artifact` required. |
+| **r7** PT-15 | `retry` note line form `{step: "end-1-scheduler", op: "retry", ts}` adopted as in PT-15-9 (3.3); `tree-check` also checks a non-null `inputs.base_tree` after `inputs.tree` in the same `mirror` hold (16.3); test: a `--compare` job whose base tree is missing ends `infra` `tree-removed` with `detail.tree` the base tree; mutant: base tree unchecked. Whichever of PT-09 and PT-15 lands second keeps both note ops in one `StepOp` and skips both wherever steps are read (3.3). |
+| **r7** PT-33 | The `gc --apply` ref re-read under `mirror` keeps a ref whose tree is a job's `inputs.base_tree` (16.3); no change if it already reads both. |
+| **r7** PT-22 | D2 wording only: the waiter defers in D4 dispatch order (priority first); the D2 ordering test frees memory for one build only (16.11 D2). |
 
 ### 16.10 Result readers, the board and `result` exit codes (PT-34-1 review D1–D9)
 
@@ -6771,8 +6797,9 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     decision every 30 s, with no queue file; at its first refusal it takes a `queue_seq` from `host.json`
     `queue_seq_next` under `scheduler` (incremented and written as D4) and keeps it, in memory only, for every
     retry (v7.4 r5, nit 5). That number is a **local ordering only** (v7.4 r6, review PT-01-27 S2): in its own
-    decision the waiter defers only to queue files with a lower `queue_seq` (and goes after a queue file with an
-    equal one, possible after D4's fallback for a lost `host.json`); `serve` does not see in-process waiters, so a
+    decision the waiter defers only to queue files before it in D4 dispatch order: a higher `priority`, or the same
+    priority and no `queue_seq` or a lower or equal one (equal is possible after D4's fallback for a lost
+    `host.json`; v7.4 r7, review PT-01-28 nit 3); `serve` does not see in-process waiters, so a
     job queued later may still be dispatched first, and an in-process waiter can be passed repeatedly by a fed
     queue (as 4.12 says, it has no queue position). A job that needs a fair queue position is submitted with
     `--no-wait` (4.0, 4.12). Before its first refusal it is ordered above every waiting job's
@@ -6782,7 +6809,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     freed, an in-process `child reset c03` is refused (2) `wanted by waiting job`; with `serve` stopped and the same
     queue file, it is admitted; with a `base` waiting for c03, an in-process `child stop c02` is admitted; with the
     same non-dispatching listener (so no queued job is admitted by anyone), an in-process `build` refused on
-    memory, then a queued `build` of the same priority, then memory freed: the in-process one is admitted at its
+    memory, then a queued `build` of the same priority, then memory freed enough for one build only (v7.4 r7, nit 4): the in-process one is admitted at its
     next retry, ahead of the later queue file in its own decision (v7.4 r6, S2: this tests the local ordering only;
     with a dispatching `serve` the order depends on timing and is not asserted). Mutants: in-process decisions ignore the queue; `child stop` ordered after
     the queue; the in-process waiter re-sequenced above the queue at every retry (each caught).
@@ -6883,11 +6910,13 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     `tmp/jobs/<job>/`, a slotless job for the removal only (PT-15).
   - **No wait limit at end steps 1 and 5 (v7.4 r6, review PT-01-27 S1).** A job's end steps 1 and 5 wait for
     `scheduler` without the 30 s limit of 8.2: they retry the wait (each 30 s attempt), and end step 1 logs each
-    retry in `steps.jsonl` (end step 5 runs after `steps.jsonl` has moved and `result.json` exists, so its retries
-    are not logged). This cannot
-    deadlock: the job then holds only its own `slot-<slot>` locks, which are never waited for (8.2, taken only
-    `LOCK_NB`), so no `scheduler` holder can be waiting on the job, and every `scheduler` holder (recovery,
-    `recover --retry`, `gc --apply`, a scheduler pass) is bounded by its own 8.4 limits. The generic limit is not
+    retry as a `retry` note line `{step: "end-1-scheduler", op: "retry", ts}` in `steps.jsonl` (3.3; v7.4 r7, review
+    PT-01-28 nit 1, PT-15-9's form; end step 5 runs after `steps.jsonl` has moved and `result.json` exists, so its
+    retries are not logged). This cannot deadlock (v7.4 r7, nit 2): the waiting job holds no lock that any
+    `scheduler` holder waits for (its `slot-<slot>` locks, its `job.lock` and, in a `serve` worker, `serve` are only
+    taken `LOCK_NB` by others, 8.2), and every `scheduler` holder (recovery, `recover --retry`, `gc --apply`, a
+    scheduler pass) finishes without waiting on the job: its waits are bounded by 8.4 and 8.3 b/f (recovery's orphan
+    wait and hooks), and `gc --apply`'s local removals are finite work. The generic limit is not
     used because a holder may keep `scheduler` past 30 s (recovery's or `recover --retry`'s Wine stop, 8.4), and a
     finished job that gave up at end step 1 would be ended `infra` `tool-recovered` by the next recovery, losing
     its status. A kill while waiting is 8.3 b case 4 (step 1) or case 1 (step 5).
@@ -7419,3 +7448,13 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   after a side B compile error, which adds no infra event (4, 4.3); in-process `child stop` refusal texts (5, D2);
   15.2 headings (6); `rounds.toml` intervals are not 8.4 limits (7, 8.4). No new names. Q1 stays pending owner
   confirmation.
+- 2026-12-04, v7.4 revision 7 (PT-01-29, card #443, on base `fb54c5065`): review PT-01-28 nits 1–4, PT-09-5 review
+  F1/F2 and PT-15-9's open question. **Nit 1:** `steps.jsonl` note lines (`op` `admission`, PT-09-5's form, and
+  `retry` with step `end-1-scheduler`, PT-15-9's form) neither open nor close a step and are skipped by 8.3 b case 4
+  step 1 and every step reader (3.3, 8.3, 8.6, D5). **Nit 2:** the no-deadlock sentence names `job.lock` and
+  `serve` and points recovery's limits at 8.3 b/f (D5). **Nit 3:** the in-process waiter defers in D4 dispatch
+  order, priority first (D2). **Nit 4:** the D2 test frees memory for one build only. **PT-09-5 F2:** the `build`
+  block's `artifact` is nullable, null when no artifact was published or reused (a compile-error `fail`), never `{}`
+  outside `infra`; **F1:** build logs are evidence `kind` `log` (6.1). **PT-15-9:** `tree-check` also checks a
+  non-null `inputs.base_tree` (16.3). Builder rows in 16.9 r7. New names: note ops `admission`, `retry`; step
+  `end-1-scheduler`. Q1 stays pending owner confirmation.
