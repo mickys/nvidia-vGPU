@@ -53,6 +53,10 @@ impl State {
     }
 
     fn recovered_scheduler(&self, registry: &Registry, local_only: bool) -> io::Result<Scheduler<'_>> {
+        // Queue recovery needs Git and the mirror lock, outside the scheduler lock.
+        if !local_only {
+            crate::handoff::recover(self)?;
+        }
         let lock = self.lock("scheduler", LOCK_WAIT)?;
         let mut scheduler = Scheduler {
             state: self,
@@ -657,7 +661,18 @@ impl<'a> Scheduler<'a> {
             } else if let Some(reference) = event.git_ref.as_deref()
                 && matches!(event.op, Op::Intent | Op::Removing)
             {
+                if event.kind == "queue-ref" && event.op == Op::Intent {
+                    continue;
+                }
                 let _mirror = self.state.lock("mirror", Duration::from_secs(300))?;
+                if !self
+                    .state
+                    .ledger()?
+                    .current(&event)
+                    .is_some_and(|current| current.seq == event.seq)
+                {
+                    continue;
+                }
                 let exists = crate::work::recover_ref(self.state, reference, event.op == Op::Removing)?;
                 if event.op == Op::Removing {
                     event.bytes = Some(0);
@@ -1093,7 +1108,7 @@ pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::
     })
 }
 
-fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
+pub(crate) fn clean_temps(state: &State, path: &Path) -> io::Result<()> {
     if !path.is_dir() {
         return Ok(());
     }

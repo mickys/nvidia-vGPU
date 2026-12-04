@@ -323,6 +323,35 @@ switches = {}
         }
     }
 
+    #[test]
+    fn review_override_requires_owner_and_records_the_exact_tree() {
+        let fixture = Fixture::new("risk-override");
+        let src = fixture.0.join("src");
+        let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+        let mirror = fixture.0.join("tmp/mirror/vgpu-drivers.git");
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        git(&src, &["clone", "--bare", ".", mirror.to_str().unwrap()]);
+        let path = fixture.0.join(format!("tmp/state/overrides/{tree}.json"));
+        for role in ["worker", "reviewer", "coordinator", "owner"] {
+            let output = fixture
+                .command("test-owner")
+                .env("ROUNDS_ROLE", role)
+                .args(["review", "override", &tree, "--reason", "examine a restart"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(if role == "owner" { 0 } else { 2 }),
+                "{output:?}"
+            );
+            assert_eq!(path.exists(), role == "owner");
+        }
+        let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(record["tree"], tree);
+        assert_eq!(record["owner"], "test-owner");
+        assert_eq!(record["reason"], "examine a restart");
+    }
+
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
             .current_dir(cwd)
@@ -662,9 +691,11 @@ preserved = "{}"
         git(a, &["commit", "-m", "submission fixture"]);
         assert_eq!(drop("alice", a, false), Some(6));
         git(&mirror, &["fetch", a.to_str().unwrap(), "HEAD:refs/queue/457/1"]);
-        let clean = document(json_drop("alice", a, false));
+        assert_eq!(drop("alice", a, false), Some(6), "a mirror ref alone is not a handoff");
+        assert!(a.exists());
+        let clean = document(json_drop("alice", a, true));
         assert_eq!(clean["schema"], "rounds.work-drop/1");
-        assert_eq!(clean["discarded"], false);
+        assert_eq!(clean["discarded"], true);
         assert_eq!(clean["card"], 457);
         assert_eq!(clean["n"], alice["n"]);
         assert!(clean["removed_bytes"].as_u64().unwrap() > 0);
@@ -680,7 +711,7 @@ preserved = "{}"
         }
         assert!(src.exists() && mirror.exists());
         let audit = fs::read_to_string(test.0.join("tmp/state/audit.jsonl")).unwrap();
-        assert_eq!(audit.lines().count(), 10);
+        assert_eq!(audit.lines().count(), 11);
     }
 
     #[cfg(target_os = "linux")]

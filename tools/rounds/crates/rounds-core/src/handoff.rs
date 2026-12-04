@@ -1,0 +1,743 @@
+//! Queue handoffs and tree-bound reviews stored in the workspace.
+use crate::result::{Caller, Document, Role, Status, job_id_kind};
+use crate::state::{Event, Op, State, utc_now};
+use crate::work::{Error, git, git_text, git_with_input, parse_card};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+const MIRROR: &str = "mirror/vgpu-drivers.git";
+const QUEUE: &str = "state/queue-refs";
+const WAIT: Duration = Duration::from_secs(300);
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lifecycle {
+    Submitting,
+    Gated,
+    Merging,
+    Merged,
+    Returned,
+    Withdrawn,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Entry {
+    schema: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    card: u32,
+    n: u32,
+    pub commit: String,
+    pub tree: String,
+    pub base_commit: String,
+    submitter: String,
+    pub state: Lifecycle,
+    state_reason: Option<String>,
+    pub gate_job: String,
+    pub reviews: Vec<String>,
+    pub native_jobs: Vec<String>,
+    pub merge_job: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Accepted,
+    Changes,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Reviewer {
+    role: Role,
+    agent: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Review {
+    schema: String,
+    pub review_id: String,
+    tree: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    commit: String,
+    patch_id: String,
+    pub(crate) verdict: Verdict,
+    reviewer: Reviewer,
+    submitter: String,
+    findings_sha256: String,
+    findings: String,
+    gate_job: String,
+    native_jobs: Vec<String>,
+    created_utc: String,
+    carried_from: Option<String>,
+}
+
+pub(crate) fn oid(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+    serde_json::from_reader(File::open(path)?).map_err(io::Error::other)
+}
+
+fn children(state: &State, directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let directory = state.path(directory)?;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    entries.map(|entry| state.path(entry?.path())).collect()
+}
+
+fn records<T: DeserializeOwned>(state: &State, directory: &Path) -> io::Result<Vec<(u32, T)>> {
+    let mut records = Vec::new();
+    for path in children(state, directory)? {
+        if let Some(n) = path.file_stem().and_then(|s| s.to_str()).and_then(parse_card)
+            && n <= 9999
+            && path.extension().is_some_and(|ext| ext == "json")
+        {
+            records.push((n, read(&path)?));
+        }
+    }
+    records.sort_by_key(|(n, _)| *n);
+    Ok(records)
+}
+
+fn next(last: Option<u32>) -> Result<u32> {
+    let n = last.unwrap_or(0) + 1;
+    if n > 9999 {
+        return Err(Error::new(2, "record number limit reached"));
+    }
+    Ok(n)
+}
+
+fn entries(state: &State) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for path in children(state, Path::new(QUEUE))? {
+        let Some(card) = path.file_name().and_then(|s| s.to_str()).and_then(parse_card) else {
+            continue;
+        };
+        for (n, entry) in records::<Entry>(state, &path)? {
+            if entry.card != card
+                || entry.n != n
+                || entry.reference != format!("refs/queue/{card}/{n}")
+                || !oid(&entry.tree)
+                || !oid(&entry.commit)
+                || !oid(&entry.base_commit)
+                || entry.schema != "rounds.queue-ref/1"
+            {
+                return Err(io::Error::other("invalid queue record"));
+            }
+            entries.push(entry);
+        }
+    }
+    entries.sort_by_key(|entry| (entry.card, entry.n));
+    Ok(entries)
+}
+
+pub(crate) fn reviews(state: &State, tree: &str) -> io::Result<Vec<(u32, Review)>> {
+    let directory = state.path(format!("state/reviews/{tree}"))?;
+    let records = records::<Review>(state, &directory)?;
+    for (n, review) in &records {
+        if review.tree != tree || review.review_id != format!("{tree}/{n}") || review.schema != "rounds.review/1" {
+            return Err(io::Error::other("invalid review record"));
+        }
+    }
+    Ok(records)
+}
+
+fn save(state: &State, entry: &Entry) -> io::Result<()> {
+    state.json(format!("{QUEUE}/{}/{}.json", entry.card, entry.n), entry)
+}
+
+fn ref_event(state: &State, kind: &str, reference: &str) -> Event {
+    let mut event = Event::path(kind, reference, state.tmp());
+    event.path = None;
+    event.git_ref = Some(reference.into());
+    event
+}
+
+fn ref_commit(mirror: &Path, reference: &str) -> Result<Option<String>> {
+    let output = git_text(mirror, ["for-each-ref", "--format=%(refname) %(objectname)", reference])?;
+    Ok(output
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(name, hash)| (name == reference).then(|| hash.to_owned())))
+}
+
+fn apply_review(entry: &mut Entry, review: &Review) {
+    entry.reviews.push(review.review_id.clone());
+    if review.verdict == Verdict::Changes {
+        entry.state = Lifecycle::Returned;
+        entry.state_reason = Some(format!("review {}", review.review_id));
+    }
+}
+
+fn recover_entries(state: &State) -> Result<Vec<Entry>> {
+    for path in children(state, Path::new(QUEUE))?
+        .into_iter()
+        .chain(children(state, Path::new("state/reviews"))?)
+    {
+        crate::job::clean_temps(state, &path)?;
+    }
+    let mut entries = entries(state)?;
+    for entry in &mut entries {
+        if entry.state == Lifecycle::Submitting {
+            let mirror = state.path(MIRROR)?;
+            let published =
+                mirror.try_exists()? && ref_commit(&mirror, &entry.reference)?.as_ref() == Some(&entry.commit);
+            let mut event = ref_event(state, "queue-ref", &entry.reference);
+            let mut ledger = state.ledger()?;
+            let op = if published { Op::Created } else { Op::Failed };
+            if !ledger.current(&event).is_some_and(|event| event.op == op) {
+                if published {
+                    event.bytes = Some(0);
+                }
+                ledger.record(&mut event, op)?;
+            }
+            drop(ledger);
+            if published {
+                entry.state = Lifecycle::Gated;
+            } else {
+                entry.state = Lifecycle::Withdrawn;
+                entry.state_reason = Some("interrupted-submit".into());
+            }
+            save(state, entry)?;
+        }
+        if matches!(entry.state, Lifecycle::Gated | Lifecycle::Returned) {
+            for (_, review) in reviews(state, &entry.tree)? {
+                if review.reference == entry.reference
+                    && review.commit == entry.commit
+                    && !entry.reviews.contains(&review.review_id)
+                {
+                    apply_review(entry, &review);
+                    save(state, entry)?;
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+pub(crate) fn recover(state: &State) -> io::Result<()> {
+    if state.path(QUEUE)?.try_exists()? {
+        let _mirror = state.lock("mirror", WAIT)?;
+        recover_entries(state).map_err(|e| io::Error::other(e.reason))?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Listing {
+    schema: &'static str,
+    pub refs: Vec<ListedRef>,
+    exit_code: u8,
+}
+
+#[derive(Serialize)]
+pub struct ListedRef {
+    pub record: Entry,
+    pub latest_review: Option<LatestReview>,
+    pub native: Vec<NativeStatus>,
+    pub merge_status: Option<Status>,
+}
+
+#[derive(Serialize)]
+pub struct LatestReview {
+    review_id: String,
+    pub verdict: Verdict,
+    reviewer_agent: String,
+}
+
+#[derive(Serialize)]
+pub struct NativeStatus {
+    job_id: String,
+    pub status: Option<Status>,
+}
+
+pub fn list(state: &State, card: Option<u32>, all: bool) -> Result<Listing> {
+    let mut refs = Vec::new();
+    for record in entries(state)? {
+        if card.is_some_and(|card| card != record.card)
+            || (!all && matches!(record.state, Lifecycle::Merged | Lifecycle::Withdrawn))
+        {
+            continue;
+        }
+        let latest_review = reviews(state, &record.tree)?.pop().map(|(_, review)| LatestReview {
+            review_id: review.review_id,
+            verdict: review.verdict,
+            reviewer_agent: review.reviewer.agent,
+        });
+        let native = record
+            .native_jobs
+            .iter()
+            .map(|job| {
+                Ok(NativeStatus {
+                    job_id: job.clone(),
+                    status: result_status(state, job, "run")?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let merge_status = match &record.merge_job {
+            Some(job) => result_status(state, job, "merge")?,
+            None => None,
+        };
+        refs.push(ListedRef {
+            record,
+            latest_review,
+            native,
+            merge_status,
+        });
+    }
+    Ok(Listing {
+        schema: "rounds.queue-refs/1",
+        refs,
+        exit_code: 0,
+    })
+}
+
+fn result_status(state: &State, job: &str, kind: &str) -> Result<Option<Status>> {
+    if job_id_kind(job) != Some(kind) {
+        return Err(Error::new(70, "invalid job ID in queue record"));
+    }
+    let path = state.path(format!("runs/{job}/result.json"))?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let result = Document::decode(&bytes)?;
+    if result.job_id != job || result.kind.as_str() != kind {
+        return Err(Error::new(70, "result does not match queue job"));
+    }
+    Ok(Some(result.status))
+}
+
+pub(crate) fn has_submission(state: &State, mirror: &Path, card: u32, tree: &str) -> Result<bool> {
+    for entry in entries(state)? {
+        if entry.card == card
+            && entry.tree == tree
+            && !matches!(entry.state, Lifecycle::Submitting | Lifecycle::Withdrawn)
+            && job_id_kind(&entry.gate_job) == Some("gate")
+            && ref_commit(mirror, &entry.reference)?.as_ref() == Some(&entry.commit)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn lookup(entries: Vec<Entry>, reference: &str) -> Result<Entry> {
+    entries
+        .into_iter()
+        .find(|entry| entry.reference == reference)
+        .ok_or_else(|| Error::new(2, "unknown queue ref"))
+}
+
+pub fn show(state: &State, reference_or_tree: &str) -> Result<Vec<Review>> {
+    let tree = if oid(reference_or_tree) {
+        reference_or_tree.to_owned()
+    } else {
+        lookup(entries(state)?, reference_or_tree)?.tree
+    };
+    Ok(reviews(state, &tree)?.into_iter().map(|(_, record)| record).collect())
+}
+
+pub fn review(state: &State, caller: &Caller, reference: &str, verdict: Verdict, findings: &Path) -> Result<String> {
+    if !matches!(caller.role, Role::Reviewer | Role::Owner) {
+        return Err(Error::new(2, "role may not record a review"));
+    }
+    let mut bytes = Vec::new();
+    File::open(findings)?.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err(Error::new(2, "findings exceed 64 KiB"));
+    }
+    let digest = crate::sha256(bytes.as_slice())?;
+    let findings = String::from_utf8(bytes).map_err(|_| Error::new(2, "findings must be UTF-8"))?;
+
+    let _mirror = state.lock("mirror", WAIT)?;
+    let mut entry = lookup(recover_entries(state)?, reference)?;
+    if !matches!(entry.state, Lifecycle::Gated | Lifecycle::Returned) {
+        return Err(Error::new(2, "queue ref cannot be reviewed in its current state"));
+    }
+    if caller.agent == entry.submitter {
+        return Err(Error::new(2, "reviewer is the submitter"));
+    }
+    let mirror = state.path(MIRROR)?;
+    if ref_commit(&mirror, reference)?.as_ref() != Some(&entry.commit) {
+        return Err(Error::new(2, "queue ref differs from its recorded commit"));
+    }
+    let tree = git_text(&mirror, ["rev-parse", &format!("{}^{{tree}}", entry.commit)])?;
+    if tree != entry.tree {
+        return Err(Error::new(70, "queue commit differs from its recorded tree"));
+    }
+    let parent = git_text(&mirror, ["rev-parse", &format!("{}^", entry.commit)])?;
+    if parent != entry.base_commit {
+        return Err(Error::new(70, "queue commit differs from its recorded base"));
+    }
+    let diff = git(&mirror, ["diff", "--binary", &parent, &entry.commit, "--"])?;
+    let output = git_with_input(&mirror, ["patch-id", "--verbatim"], Stdio::piped(), Some(diff))?;
+    let patch_id = String::from_utf8_lossy(&output)
+        .split_whitespace()
+        .next()
+        .filter(|value| oid(value))
+        .ok_or_else(|| Error::new(70, "queue commit has no valid patch ID"))?
+        .to_owned();
+    let n = next(reviews(state, &tree)?.last().map(|(n, _)| *n))?;
+    let review_id = format!("{tree}/{n}");
+    let review = Review {
+        schema: "rounds.review/1".into(),
+        review_id: review_id.clone(),
+        tree,
+        reference: reference.into(),
+        commit: entry.commit.clone(),
+        patch_id,
+        verdict,
+        reviewer: Reviewer {
+            role: caller.role,
+            agent: caller.agent.clone(),
+        },
+        submitter: entry.submitter.clone(),
+        findings_sha256: digest,
+        findings,
+        gate_job: entry.gate_job.clone(),
+        native_jobs: entry.native_jobs.clone(),
+        created_utc: utc_now(),
+        carried_from: None,
+    };
+    state.json(format!("state/reviews/{review_id}.json"), &review)?;
+    crate::job::checkpoint("review-recorded");
+    apply_review(&mut entry, &review);
+    save(state, &entry)?;
+    Ok(review_id)
+}
+
+#[derive(Serialize)]
+pub struct Submitted {
+    schema: &'static str,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    commit: String,
+    tree: String,
+    base_commit: String,
+    gate_job: String,
+}
+
+pub enum Gated {
+    Passed(String),
+    Failed(String, u8),
+}
+
+pub fn submit(
+    state: &State,
+    caller: &Caller,
+    path: &Path,
+    title: &str,
+    card: Option<u32>,
+    gate: impl FnOnce(&str, &str, u32) -> Result<Gated>,
+) -> Result<std::result::Result<Submitted, (String, u8)>> {
+    if !matches!(
+        caller.role,
+        Role::Worker | Role::Fixer | Role::Coordinator | Role::Owner
+    ) {
+        return Err(Error::new(2, "role may not submit"));
+    }
+    if title.chars().count() > 100
+        || title.contains(['\n', '\r'])
+        || !title.contains(": ")
+        || caller.agent.contains(['\n', '\r'])
+    {
+        return Err(Error::new(2, "submit requires a single-line Area: title and submitter"));
+    }
+    let (clone, base_commit) = crate::work::submission(state, caller, path)?;
+    let card = card
+        .or(clone.card)
+        .ok_or_else(|| Error::new(70, "work clone has no card"))?;
+    let path = clone.path.unwrap();
+    let tree = git_text(&path, ["write-tree"])?;
+    let base_tree = git_text(&path, ["rev-parse", &format!("{base_commit}^{{tree}}")])?;
+    if tree == base_tree {
+        return Err(Error::new(2, "nothing to submit (the index tree equals the base tree)"));
+    }
+    let (name, email) = crate::work::git_identity(state)?;
+    let message = format!(
+        "{title} (#{card})\n\nRounds-Card: {card}\nRounds-Base: {base_commit}\nRounds-Submitted-By: {}\n",
+        caller.agent
+    );
+    let commit = String::from_utf8(git_with_input(
+        &path,
+        [
+            "-c",
+            &format!("user.name={name}"),
+            "-c",
+            &format!("user.email={email}"),
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "-p",
+            &base_commit,
+            "-F",
+            "-",
+        ],
+        Stdio::piped(),
+        Some(message.into_bytes()),
+    )?)
+    .map_err(|error| Error::new(70, error.to_string()))?
+    .trim()
+    .to_owned();
+    let mirror = state.path(MIRROR)?;
+    {
+        let lock = state.lock("mirror", WAIT)?;
+        // Gate resolves its input in the mirror. Import the objects without
+        // advertising a ref or changing FETCH_HEAD before the gate passes.
+        git_with_input(
+            &mirror,
+            [
+                "fetch".as_ref(),
+                "--no-write-fetch-head".as_ref(),
+                "--no-tags".as_ref(),
+                "--".as_ref(),
+                path.as_os_str(),
+                commit.as_ref(),
+            ],
+            Stdio::from(lock.inherited_file()?),
+            None,
+        )?;
+    }
+    crate::job::checkpoint("submit-before-gate");
+    let gate_job = match gate(&tree, &base_tree, card)? {
+        Gated::Passed(job) => job,
+        Gated::Failed(output, code) => return Ok(Err((output, code))),
+    };
+    crate::job::checkpoint("submit-after-gate");
+
+    let lock = state.lock("mirror", WAIT)?;
+    let entries = recover_entries(state)?;
+    let mut n = next(
+        entries
+            .iter()
+            .filter(|entry| entry.card == card)
+            .map(|entry| entry.n)
+            .max(),
+    )?;
+    let reference = loop {
+        let reference = format!("refs/queue/{card}/{n}");
+        if ref_commit(&mirror, &reference)?.is_none() {
+            break reference;
+        }
+        n = next(Some(n))?;
+    };
+    let mut entry = Entry {
+        schema: "rounds.queue-ref/1".into(),
+        reference: reference.clone(),
+        card,
+        n,
+        commit: commit.clone(),
+        tree: tree.clone(),
+        base_commit: base_commit.clone(),
+        submitter: caller.agent.clone(),
+        state: Lifecycle::Submitting,
+        state_reason: None,
+        gate_job: gate_job.clone(),
+        reviews: Vec::new(),
+        native_jobs: Vec::new(),
+        merge_job: None,
+    };
+    save(state, &entry)?;
+    crate::job::checkpoint("submit-state-written");
+    let mut event = ref_event(state, "queue-ref", &reference);
+    state.ledger()?.record(&mut event, Op::Intent)?;
+    crate::job::checkpoint("submit-intent");
+    let destination = format!("{commit}:{reference}");
+    let lease = format!("--force-with-lease={reference}:");
+    // The Git subprocess inherits the mirror lock through its unused stdin.
+    // Recovery waits even if the submitting process dies during the push.
+    git_with_input(
+        &path,
+        [
+            "push".as_ref(),
+            lease.as_ref(),
+            "--".as_ref(),
+            mirror.as_os_str(),
+            destination.as_ref(),
+        ],
+        Stdio::from(lock.inherited_file()?),
+        None,
+    )?;
+    crate::job::checkpoint("submit-ref-written");
+    event.bytes = Some(0);
+    state.ledger()?.record(&mut event, Op::Created)?;
+    crate::job::checkpoint("submit-ref-ledgered");
+    entry.state = Lifecycle::Gated;
+    save(state, &entry)?;
+    crate::job::checkpoint("submit-gated");
+    Ok(Ok(Submitted {
+        schema: "rounds.submit/1",
+        reference,
+        commit,
+        tree,
+        base_commit,
+        gate_job,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::time::Instant;
+
+    const JOB: &str = "gate-20261204T020500Z-12345678";
+    const REF: &str = "refs/queue/458/1";
+
+    fn caller(role: Role, agent: &str) -> Caller {
+        Caller {
+            role,
+            agent: agent.into(),
+            card: None,
+        }
+    }
+
+    fn submit_fixture(state: &State, path: &Path) -> Submitted {
+        submit(
+            state,
+            &caller(Role::Worker, "builder"),
+            path,
+            "Tools: queue fixture",
+            None,
+            |_, _, _| Ok(Gated::Passed(JOB.into())),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn queue_child() {
+        let Some(root) = std::env::var_os("ROUNDS_TEST_QUEUE_ROOT") else {
+            return;
+        };
+        let state = State::open(Path::new(&root)).unwrap();
+        if std::env::var("ROUNDS_TEST_CHECKPOINT").as_deref() == Ok("review-recorded") {
+            review(
+                &state,
+                &caller(Role::Reviewer, "reviewer"),
+                REF,
+                Verdict::Changes,
+                &Path::new(&root).join("findings.md"),
+            )
+            .unwrap();
+        } else {
+            submit_fixture(&state, &state.path("work/458-1").unwrap());
+        }
+    }
+
+    fn killed_at(root: &Path, checkpoint: &str) {
+        let marker = root.join("checkpoint");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "handoff::tests::queue_child"])
+            .env("ROUNDS_TEST_QUEUE_ROOT", root)
+            .env("ROUNDS_TEST_CHECKPOINT", checkpoint)
+            .env("ROUNDS_TEST_MARKER", &marker)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !marker.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "child exited before {checkpoint}");
+            if start.elapsed() >= Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("timed out waiting for {checkpoint}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    fn fixture(root: &Path) -> (State, PathBuf) {
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        git(&src, ["init", "-b", "main"]).unwrap();
+        git(&src, ["config", "user.email", "fixture@example.invalid"]).unwrap();
+        git(&src, ["config", "user.name", "Fixture"]).unwrap();
+        fs::write(src.join("source"), b"base\n").unwrap();
+        git(&src, ["add", "source"]).unwrap();
+        git(&src, ["commit", "-m", "Base"]).unwrap();
+        let state = State::open(root).unwrap();
+        let started = crate::work::start(&state, &caller(Role::Worker, "builder"), 458, None).unwrap();
+        fs::write(started.path.join("source"), b"candidate\n").unwrap();
+        git(&started.path, ["add", "source"]).unwrap();
+        (state, started.path)
+    }
+
+    #[test]
+    fn scheduler_recovers_submit_after_kill_at_each_publication_boundary() {
+        for (checkpoint, expected) in [
+            ("submit-before-gate", None),
+            ("submit-after-gate", None),
+            ("atomic-before-rename", None),
+            ("atomic-after-rename", Some(Lifecycle::Withdrawn)),
+            ("submit-state-written", Some(Lifecycle::Withdrawn)),
+            ("submit-intent", Some(Lifecycle::Withdrawn)),
+            ("submit-ref-written", Some(Lifecycle::Gated)),
+            ("submit-ref-ledgered", Some(Lifecycle::Gated)),
+            ("submit-gated", Some(Lifecycle::Gated)),
+        ] {
+            let root = std::env::temp_dir().join(format!("rounds-queue-{}-{checkpoint}", std::process::id()));
+            let (state, work) = fixture(&root);
+            killed_at(&root, checkpoint);
+            drop(state.scheduler().unwrap());
+            let mirror = state.path(MIRROR).unwrap();
+            let found = ref_commit(&mirror, REF).unwrap();
+            // Read the file directly so list recovery cannot hide a scheduler regression.
+            let record = state.path(format!("{QUEUE}/458/1.json")).unwrap();
+            if let Some(expected) = expected {
+                let entry: Entry = read(&record).unwrap();
+                assert_eq!(entry.state, expected, "{checkpoint}");
+                if expected == Lifecycle::Gated {
+                    assert_eq!(found, Some(entry.commit));
+                    assert_eq!(entry.gate_job, JOB);
+                    let event = ref_event(&state, "queue-ref", REF);
+                    assert_eq!(state.ledger().unwrap().current(&event).unwrap().op, Op::Created);
+                } else {
+                    assert_eq!(entry.state_reason.as_deref(), Some("interrupted-submit"));
+                    assert!(found.is_none());
+                }
+            } else {
+                assert!(!record.exists(), "{checkpoint}");
+                assert!(found.is_none());
+            }
+            let expected_ref = if expected.is_some() { "refs/queue/458/2" } else { REF };
+            assert_eq!(submit_fixture(&state, &work).reference, expected_ref);
+            let before = state.ledger().unwrap().events().len();
+            drop(state.scheduler().unwrap());
+            assert_eq!(state.ledger().unwrap().events().len(), before);
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduler_repairs_review_link_after_kill() {
+        let root = std::env::temp_dir().join(format!("rounds-review-recovery-{}", std::process::id()));
+        let (state, work) = fixture(&root);
+        let submission = submit_fixture(&state, &work);
+        fs::write(root.join("findings.md"), b"Changes needed.\n").unwrap();
+        killed_at(&root, "review-recorded");
+        for _ in 0..2 {
+            drop(state.scheduler().unwrap());
+            let entry: Entry = read(&state.path(format!("{QUEUE}/458/1.json")).unwrap()).unwrap();
+            assert_eq!(entry.state, Lifecycle::Returned);
+            assert_eq!(entry.reviews, [format!("{}/1", submission.tree)]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
