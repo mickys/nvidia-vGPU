@@ -37,6 +37,8 @@ enum Command<'a> {
     RunnerCheck(super::runner_check::Options<'a>),
     Result(super::result::Action<'a>),
     Queue(&'a [OsString]),
+    #[cfg(target_os = "linux")]
+    SelfTool(super::self_tool::Action<'a>),
     Handoff(super::handoff::Command<'a>),
     #[cfg(target_os = "linux")]
     Merge(&'a [OsString]),
@@ -107,9 +109,9 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             schema: "rounds.version/1",
             binary: "rounds",
             crate_version: env!("CARGO_PKG_VERSION"),
-            tool_id: None,
-            commit: None,
-            rust_toolchain: None,
+            tool_id: option_env!("ROUNDS_TOOL_ID"),
+            commit: option_env!("ROUNDS_TOOL_COMMIT"),
+            rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
         }) {
             Ok(()) => 0,
             Err(error) => report(json, &error, &usage),
@@ -175,6 +177,8 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         }
         let mut job_id = None;
         let result = match command {
+            #[cfg(target_os = "linux")]
+            Some(Command::SelfTool(action)) => super::self_tool::execute(&state, &caller, action, json, &mut job_id),
             Some(Command::Retry(id)) => rounds_core::job::recover_retry(&state, &caller, id).and_then(|result| {
                 let output = if json {
                     json_output(&result)?
@@ -335,6 +339,12 @@ fn is_quarantine_release(args: &[OsString]) -> bool {
 }
 
 fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
+    #[cfg(target_os = "linux")]
+    if let [command, rest @ ..] = args
+        && command == "self"
+    {
+        return super::self_tool::parse(rest).map(Command::SelfTool);
+    }
     #[cfg(target_os = "linux")]
     if let [command, rest @ ..] = args
         && command == "merge"
@@ -598,6 +608,8 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             unreachable!("command returns its own exit code")
         }
         #[cfg(target_os = "linux")]
+        Command::SelfTool(_) => unreachable!("self has its own exit code"),
+        #[cfg(target_os = "linux")]
         Command::Merge(_) => unreachable!("merge has its own verdict exit code"),
         #[cfg(target_os = "linux")]
         Command::Managed(_) => unreachable!("managed jobs use their own result envelope"),
@@ -770,7 +782,10 @@ impl BuildSettings {
             .ok_or_else(|| error(2, "invalid [budget].build_jobs"))?;
         let tool = Tool {
             tool_id: installed.file_name().unwrap_or_default().to_string_lossy().into(),
-            commit: option_env!("ROUNDS_COMMIT").unwrap_or_default().into(),
+            commit: option_env!("ROUNDS_TOOL_COMMIT")
+                .or(option_env!("ROUNDS_COMMIT"))
+                .unwrap_or_default()
+                .into(),
             binary_sha256: rounds_core::sha256_file(&rounds)?,
             rust_toolchain: toml::from_str::<toml::Value>(include_str!("../../../../rust-toolchain.toml"))
                 .map_err(|err| error(70, err.to_string()))?["toolchain"]["channel"]

@@ -922,7 +922,7 @@ fn cargo_command(work: &Work, tools: &Path, args: &[impl AsRef<std::ffi::OsStr>]
     Ok(cargo)
 }
 
-fn rust_flags(tools: &Path, cargo_home: &Path, target: &str) -> Vec<String> {
+pub(crate) fn rust_flags(tools: &Path, cargo_home: &Path, target: &str) -> Vec<String> {
     let mut flags = vec!["-D".into(), "warnings".into()];
     if target == WINDOWS {
         flags.extend(

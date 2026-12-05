@@ -120,7 +120,10 @@ fn tool_identity(executable: &Path) -> io::Result<Tool> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
             binary_sha256[..40].to_owned(),
-            option_env!("ROUNDS_COMMIT").unwrap_or_default().to_owned(),
+            option_env!("ROUNDS_TOOL_COMMIT")
+                .or(option_env!("ROUNDS_COMMIT"))
+                .unwrap_or_default()
+                .to_owned(),
         ),
         Err(error) => return Err(error),
     };

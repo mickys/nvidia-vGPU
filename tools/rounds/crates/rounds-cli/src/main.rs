@@ -1,7 +1,6 @@
 use std::ffi::OsStr;
 use std::process::ExitCode;
 
-const VERSION: &str = concat!("rounds ", env!("CARGO_PKG_VERSION"), " (dev)");
 const USAGE: &str = "Usage: rounds [--help | --version]";
 
 #[cfg(target_os = "linux")]
@@ -37,6 +36,10 @@ const COMMAND_HELP: &[&str] = &[
     "rounds migration check [--cutover] [--tree <tree>]",
     "rounds --version",
     "rounds status",
+    #[cfg(target_os = "linux")]
+    "rounds self install <commit>",
+    #[cfg(target_os = "linux")]
+    "rounds self deploy-host",
     "rounds gc [--apply] [--report]",
     "rounds serve",
     "rounds recover --retry <job-id>",
@@ -79,6 +82,8 @@ use rounds_core::record;
 mod result;
 #[cfg(unix)]
 mod run;
+#[cfg(target_os = "linux")]
+mod self_tool;
 #[cfg(unix)]
 mod serve;
 #[cfg(target_os = "linux")]
@@ -142,7 +147,19 @@ fn main() -> ExitCode {
         [arg, request] if arg == gate::SUITE_WORKER => {
             return ExitCode::from(gate::worker(std::path::Path::new(request)));
         }
-        [arg] if arg == OsStr::new("--version") => println!("{VERSION}"),
+        #[cfg(target_os = "linux")]
+        [arg, root, driver] if arg == self_tool::VERIFY_WORKER => {
+            return ExitCode::from(self_tool::verify_worker(root.as_ref(), driver));
+        }
+        #[cfg(target_os = "linux")]
+        [arg, jobs] if arg == self_tool::BUILD_WORKER => {
+            return ExitCode::from(self_tool::build_worker(jobs));
+        }
+        [arg] if arg == OsStr::new("--version") => println!(
+            "rounds {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("ROUNDS_TOOL_ID").unwrap_or("dev")
+        ),
         [arg] if arg == OsStr::new("--help") => {
             println!("{USAGE}");
             #[cfg(unix)]
@@ -196,6 +213,8 @@ fn main() -> ExitCode {
                 "recover",
                 "gc",
                 "status",
+                #[cfg(target_os = "linux")]
+                "self",
                 "result",
                 "gen",
                 #[cfg(target_os = "linux")]

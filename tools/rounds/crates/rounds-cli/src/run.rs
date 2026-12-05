@@ -8,6 +8,8 @@ use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 mod deployed;
 #[cfg(target_os = "linux")]
+pub(super) use deployed::Edi;
+#[cfg(target_os = "linux")]
 pub(crate) use deployed::runner_check_journal;
 #[cfg(target_os = "linux")]
 pub(super) use deployed::{boot, managed};
