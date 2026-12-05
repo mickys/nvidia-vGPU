@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use super::refusal;
 
 const MESA_26_3: &str = "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4";
 const TIMEOUT: Duration = Duration::from_secs(600);
+const LIBCLANG: &str = "libclang";
 const MESON_HOST_TOOLS: [&str; 3] = ["ninja", "bindgen", "cbindgen"];
 const PATCH: &str = "tools/patches/mesa-26.3-nak-only.patch";
 const PATCH_SHA: &str = "cae9ba6863e136148227c286ca3cd40e967c10aa8bdfb2a2161cf3aee6abab51";
@@ -204,6 +205,7 @@ fn resolve_tools(recipe: &mut Recipe, mode: Mode, verified: Option<&Verified>, d
     if mode != Mode::Attach {
         needed.extend(["meson", "rustc", "pkg-config"].map(str::to_owned));
         needed.extend(MESON_HOST_TOOLS.map(str::to_owned));
+        needed.insert(LIBCLANG.into());
         needed.extend(["gcc-posix", "g++-posix", "ar", "strip", "windres"].map(|tool| format!("{mingw}-{tool}")));
     }
     if mode == Mode::Standalone {
@@ -217,7 +219,8 @@ fn resolve_tools(recipe: &mut Recipe, mode: Mode, verified: Option<&Verified>, d
         return Err(refusal("recipe lists tools outside the preparation mode"));
     }
     for name in needed {
-        if let Some(inventory) = verified
+        if name != LIBCLANG
+            && let Some(inventory) = verified
             && inventory.root().join("bin").join(&name).symlink_metadata().is_ok()
         {
             let path = inventory.program(&name)?;
@@ -284,6 +287,11 @@ impl Preparation<'_> {
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_ALLOW_PROTOCOL", "");
+        if matches!(tool, "meson" | "bindgen" | "cbindgen")
+            && let Some(libclang) = self.recipe.tools.get(LIBCLANG)
+        {
+            command.env("LIBCLANG_PATH", &libclang.path);
+        }
         self.argv.push(argv.clone());
         writeln!(self.log, "{}", serde_json::json!({"argv": argv, "cwd": cwd}))?;
         let exchange = process::run_bounded(command, argv, remaining(self.deadline)?, 256 * 1024).map_err(|error| {
@@ -538,33 +546,65 @@ fn meson_args(out: &Path, mode: Mode) -> Vec<String> {
     args
 }
 
-fn collect(dir: &Path, root: &Path, entries: &mut BTreeMap<PathBuf, String>, deadline: Instant) -> io::Result<()> {
+fn source_link(path: &Path, tree: &Path) -> io::Result<PathBuf> {
+    let bad_link = || refusal(&format!("unsafe symlink in Mesa preparation tree: {}", path.display()));
+    let relative = path.strip_prefix(tree).map_err(io::Error::other)?;
+    let target = fs::read_link(path)?;
+    let mut depth = relative.components().count() - 1;
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return Err(bad_link()),
+        }
+    }
+    // A chain of otherwise relative links must still resolve inside this archive.
+    if !path.canonicalize().map_err(|_| bad_link())?.starts_with(tree) {
+        return Err(bad_link());
+    }
+    Ok(target)
+}
+
+fn collect(
+    dir: &Path,
+    tree: &Path,
+    root: &Path,
+    entries: &mut BTreeMap<PathBuf, String>,
+    deadline: Instant,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
+        remaining(deadline)?;
         let entry = entry?;
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            collect(&path, root, entries, deadline)?;
-        } else if kind.is_file() {
-            entries.insert(
-                path.strip_prefix(root).map_err(io::Error::other)?.to_owned(),
-                digest(&path, deadline)?,
-            );
-        } else {
-            return Err(refusal("unexpected link or special file in Mesa preparation tree"));
+            collect(&path, tree, root, entries, deadline)?;
+            continue;
         }
+        let hash = if kind.is_file() {
+            digest(&path, deadline)?
+        } else if kind.is_symlink() {
+            // Hash the link text without opening or walking its referent.
+            sha256(source_link(&path, tree)?.as_os_str().as_encoded_bytes())?
+        } else {
+            return Err(refusal("unexpected special file in Mesa preparation tree"));
+        };
+        entries.insert(path.strip_prefix(root).map_err(io::Error::other)?.to_owned(), hash);
     }
     Ok(())
 }
 
-fn ensure_regular_tree(dir: &Path) -> io::Result<()> {
+fn ensure_source_tree(dir: &Path, tree: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            ensure_regular_tree(&entry.path())?;
+            ensure_source_tree(&entry.path(), tree)?;
+        } else if kind.is_symlink() {
+            source_link(&entry.path(), tree)?;
         } else if !kind.is_file() || entry.metadata()?.nlink() != 1 {
-            return Err(refusal("unexpected link or special file in archived source"));
+            return Err(refusal("unexpected hard link or special file in archived source"));
         }
     }
     Ok(())
@@ -604,7 +644,8 @@ fn prepare(prep: &mut Preparation<'_>, mode: Mode, project: &Path, mesa: &Path, 
         (mesa, &recipe.mesa_commit, "mesa-source", &[][..]),
     ] {
         prep.archive(repo, commit, dest, paths)?;
-        ensure_regular_tree(&out.join(dest))?;
+        let tree = out.join(dest);
+        ensure_source_tree(&tree, &tree)?;
     }
     let source = out.join("mesa-source");
     let project = out.join("project-source/windrivers2");
@@ -733,7 +774,9 @@ fn execute_verified(
         fs::create_dir(out.join("scratch"))?;
         fs::create_dir(out.join("bin"))?;
         for (tool, pin) in &recipe.tools {
-            symlink(&pin.path, out.join("bin").join(tool))?;
+            if tool != LIBCLANG {
+                symlink(&pin.path, out.join("bin").join(tool))?;
+            }
         }
         prepare(&mut prep, mode, &project, &mesa, &vkd3d)?;
         fs::remove_dir_all(out.join("scratch"))?;
@@ -749,7 +792,7 @@ fn execute_verified(
         ] {
             let dir = out.join(dir);
             if dir.exists() {
-                collect(&dir, &out, &mut files, deadline)?;
+                collect(&dir, &dir, &out, &mut files, deadline)?;
             }
         }
         remaining(deadline)?;

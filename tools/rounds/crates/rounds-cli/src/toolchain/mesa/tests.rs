@@ -68,15 +68,20 @@ impl Fixture {
             &format!(
                 r#"case "$4" in
           */mesa-source)
-            /bin/mkdir -p "$4/src/nouveau/compiler"
-            printf '# scratch Mesa\n' > "$4/src/nouveau/compiler/meson.build" ;;
+            /bin/mkdir -p "$4/src/nouveau/compiler" "$4/.gitlab-ci" "$4/bin/ci"
+            printf '# scratch Mesa\n' > "$4/src/nouveau/compiler/meson.build"
+            /bin/ln -s ../bin/ci "$4/.gitlab-ci/bin" ;;
           */project-source)
             /bin/mkdir -p "$4/windrivers2/tools/patches" "$4/windrivers2/src/compiler" "$4/windrivers2/include"
             /bin/cp '{}' "$4/windrivers2/tools/patches/mesa-26.3-nak-only.patch"
             for file in src/compiler/compiler.c src/compiler/compiler.def src/compiler/osvgpu_ubo.inc src/shader.c tools/nak_shader_probe.c; do
                 printf 'fixture\n' > "$4/windrivers2/$file"
             done ;;
-          */vkd3d-source) /bin/mkdir -p "$4/include"; printf 'fixture\n' > "$4/include/vkd3d_shader.h" ;;
+          */vkd3d-source)
+            IFS= read -r revision < "$2"
+            test "$revision" = 2222222222222222222222222222222222222222
+            /bin/mkdir -p "$4/include"
+            printf 'fixture from %s\n' "$revision" > "$4/include/vkd3d_shader.h" ;;
           *) exit 12 ;;
         esac"#,
                 patch.display()
@@ -103,6 +108,9 @@ printf '# patched\n' >> src/nouveau/compiler/meson.build"#,
         add(
             "meson",
             r#"test "$1" = setup && test -f "$3/src/nouveau/compiler/meson.build"
+test "$LIBCLANG_PATH" = "${0%/*}/libclang.so"
+IFS= read -r library < "$LIBCLANG_PATH"
+test "$library" = 'pinned libclang fixture'
 test -f "$5" && test -f "$7"
 /bin/mkdir -p "$2/meson-private"
 printf 'setup fixture\n' > "$2/meson-private/coredata.dat"
@@ -132,6 +140,11 @@ printf 'meson fixture ran\n'"#,
             Mode::Full => key != "patch" && !key.ends_with("-objdump") && !key.ends_with("-dlltool"),
             Mode::Standalone => !matches!(key.as_str(), "mesa_clc" | "spirv-as" | "spirv-val"),
         });
+        if mode != Mode::Attach {
+            let path = self.0.join("tools/libclang.so");
+            fs::write(&path, "pinned libclang fixture\n").unwrap();
+            tools.insert(LIBCLANG.into(), self.pin(path));
+        }
         Recipe {
             project_commit: "1".repeat(40),
             mesa_commit: MESA_26_3.into(),
@@ -524,6 +537,65 @@ fn meson_setup_requires_pinned_working_host_tools() {
         let error = fixture.run(Mode::Full, &out, &recipe).unwrap_err();
         assert!(error.to_string().contains(&format!("{tool} failed (Some(21)")));
         assert!(!out.exists());
+    }
+}
+
+#[test]
+fn meson_setup_requires_pinned_libclang_in_both_modes() {
+    let fixture = Fixture::new();
+    let out = fixture.0.join("tmp/output");
+    for mode in [Mode::Full, Mode::Standalone] {
+        let mut recipe = fixture.recipe(mode, Arch::Amd64);
+        let pin = recipe.tools.remove(LIBCLANG).unwrap();
+        let error = fixture.run(mode, &out, &recipe).unwrap_err();
+        assert!(error.to_string().contains("missing pinned tool libclang"));
+        fs::write(&pin.path, "changed libclang fixture\n").unwrap();
+        recipe.tools.insert(LIBCLANG.into(), pin);
+        let error = fixture.run(mode, &out, &recipe).unwrap_err();
+        assert!(error.to_string().contains("invalid input pin"));
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn archived_mesa_link_and_vkd3d_revision_are_preserved() {
+    let fixture = Fixture::new();
+    let out = fixture.0.join("tmp/output");
+    let recipe = fixture.recipe(Mode::Attach, Arch::Amd64);
+    let receipt = fixture.run(Mode::Attach, &out, &recipe).unwrap();
+    let link = "mesa-source/.gitlab-ci/bin";
+    assert_eq!(fs::read_link(out.join(link)).unwrap(), Path::new("../bin/ci"));
+    assert!(out.join(link).is_dir());
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(receipt["files"][link], sha256(&b"../bin/ci"[..]).unwrap());
+    assert_eq!(
+        fs::read_to_string(out.join("vkd3d-source/include/vkd3d_shader.h")).unwrap(),
+        format!("fixture from {}\n", recipe.vkd3d_commit)
+    );
+}
+
+#[test]
+fn refuses_absolute_and_escaping_archive_links() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("mesa");
+    let nested = root.join(".gitlab-ci");
+    fs::create_dir(&nested).unwrap();
+    let link = nested.join("bin");
+    symlink(".", root.join("alias")).unwrap();
+    for target in [
+        root.join(".gitlab-ci"),
+        PathBuf::from("../../vkd3d"),
+        PathBuf::from("../alias/../vkd3d"),
+    ] {
+        symlink(target, &link).unwrap();
+        assert!(
+            ensure_source_tree(&root, &root)
+                .unwrap_err()
+                .to_string()
+                .contains("unsafe symlink")
+        );
+        assert!(collect(&root, &root, &fixture.0, &mut BTreeMap::new(), Instant::now() + TIMEOUT).is_err());
+        fs::remove_file(&link).unwrap();
     }
 }
 
