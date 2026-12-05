@@ -200,6 +200,8 @@ mod tests {
 
     fn fake_host(remote: &Path, id: &str, digest: &str, bytes: &[u8], timeout: Duration) -> io::Result<Exchange> {
         let mut command = Command::new("/bin/bash");
+        // The fake receiver uses Edi system tools.
+        command.env("PATH", "/usr/bin:/bin");
         command
             .args(["-c", RECEIVE, "rounds-deploy"])
             .arg(remote)
