@@ -659,7 +659,8 @@ pub(super) fn run_until(
                     }
                     std::thread::sleep(delay);
                 },
-            )?;
+            )
+            .map_err(infra)?;
             job.result_mut().infra_events.extend(events);
             if refusal.is_some() {
                 return Ok(None);
@@ -678,6 +679,10 @@ pub(super) fn run_until(
                         base.as_deref().unwrap(),
                         declaration,
                         |trial, name| {
+                            #[cfg(test)]
+                            if let Some(hook) = tests::BEFORE_TRIAL_ADMISSION.take() {
+                                hook();
+                            }
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
                             let refusal = admit_suite(
@@ -690,12 +695,13 @@ pub(super) fn run_until(
                                     })
                                 },
                                 std::thread::sleep,
-                            )?;
+                            )
+                            .map_err(change::TrialError::from_admission)?;
                             job.result_mut().infra_events.extend(events);
                             if let Some(reason) = refusal {
-                                return Err(infra(reason));
+                                return Err(infra(reason).into());
                             }
-                            run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name)
+                            run_change_trial(state, &mut job, &exe, &run, trial, &suite.name, name).map_err(Into::into)
                         },
                     )?,
                     Err(reason) => change::Report {
@@ -971,7 +977,7 @@ fn admit_suite(
     events: &mut Vec<InfraEvent>,
     mut measure: impl FnMut(Instant) -> io::Result<Decision>,
     mut wait: impl FnMut(Duration),
-) -> Result<Option<&'static str>, Error> {
+) -> io::Result<Option<&'static str>> {
     let mut waits: Option<AdmissionWait> = None;
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
     let refusal = loop {
@@ -980,7 +986,7 @@ fn admit_suite(
                 events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
                 break Some("Timeout: step admission deadline exceeded");
             }
-            outcome => outcome.map_err(infra)?,
+            outcome => outcome?,
         };
         match decision {
             Decision::Admitted(_) => break None,
@@ -1003,7 +1009,7 @@ fn admit_suite(
         wait(remaining.min(Duration::from_secs(30)));
     };
     if let Some(summary) = waits {
-        events.push(summary.event(&suite.name).map_err(infra)?);
+        events.push(summary.event(&suite.name)?);
     }
     Ok(refusal)
 }
@@ -1165,7 +1171,7 @@ mod tests {
             |_| Err(io::Error::new(io::ErrorKind::TimedOut, "lock scheduler")),
             |_| panic!("expired admission should not retry"),
         )
-        .unwrap_or_else(|error| panic!("{}", error.reason));
+        .unwrap();
         assert_eq!(refusal, Some("Timeout: step admission deadline exceeded"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "timeout");
@@ -1258,6 +1264,11 @@ mod tests {
 
     thread_local! {
         pub(super) static BEFORE_SUITES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        pub(super) static BEFORE_TRIAL_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -1492,7 +1503,8 @@ results = "exit"
                         })
                     },
                     |_| panic!("disk refusal must stop the gate"),
-                )?;
+                )
+                .map_err(infra)?;
                 assert_eq!(refusal, Some("DiskLimit"));
                 Ok(None)
             }
@@ -1573,7 +1585,7 @@ results = "exit"
                 |_| Ok(decisions.next().expect("bounded decisions")),
                 |delay| assert_eq!(delay, Duration::from_secs(30)),
             )
-            .unwrap_or_else(|error| panic!("{}", error.reason))
+            .unwrap()
             .is_none()
         );
         assert_eq!(events.len(), 1);
