@@ -1,5 +1,4 @@
 use super::*;
-use std::cell::RefCell;
 
 const BOOT: &str = "boot";
 const DEVICE: &str = "PCI\\VGPU";
@@ -236,113 +235,12 @@ fn fault_window_is_inclusive_and_unrelated_crashes_are_retained() {
     }
 }
 
-fn result(id: &str, status: Status) -> Vec<u8> {
-    let mut document: Document =
-        serde_json::from_str(include_str!("../../../../../../tests/fixtures/results/run.json")).unwrap();
-    document.job_id = id.into();
-    document.status = status;
-    document.exit_code = status.exit_code();
-    serde_json::to_vec(&document).unwrap()
-}
-
 #[test]
-fn caller_reads_three_distinct_cold_job_results_in_order() {
-    let runs = Path::new("tmp/runs");
-    let calls = RefCell::new(Vec::new());
-    let ids = (1..=3)
-        .map(|n| format!("run-20261205T010101Z-{n:08x}"))
-        .collect::<Vec<_>>();
-    for middle in [Status::Pass, Status::Fail, Status::Infra] {
-        calls.borrow_mut().clear();
-        let results = RefCell::new(Vec::new());
-        let report = qualify(
-            runs,
-            "tree",
-            "dwm-soak.toml",
-            |args| {
-                assert_eq!(args, ["run", "tree", "--tests", "dwm-soak.toml", "--cold"]);
-                let mut trace = calls.borrow_mut();
-                let index = trace.len() / 2;
-                trace.push("submit");
-                let mut record = receipt();
-                if index == 1 {
-                    record.end.dwm[0].adapters.get_mut(&5).unwrap().engine_time = match middle {
-                        Status::Pass => Some(200),
-                        Status::Fail => Some(0),
-                        Status::Infra => None,
-                        other => panic!("unexpected fixture status {other:?}"),
-                    };
-                }
-                let status = match judge_receipt(&record, &installation(&umd())) {
-                    Ok(verdict) if verdict.problems.is_empty() => Status::Pass,
-                    Ok(_) => Status::Fail,
-                    Err(_) => Status::Infra,
-                };
-                results.borrow_mut().push(result(&ids[index], status));
-                Ok(ids[index].clone())
-            },
-            |path| {
-                let mut trace = calls.borrow_mut();
-                let index = trace.len() / 2;
-                assert_eq!(path, runs.join(&ids[index]).join("result.json"));
-                trace.push("read");
-                Ok(results.borrow()[index].clone())
-            },
-        );
-        assert_eq!(*calls.borrow(), ["submit", "read", "submit", "read", "submit", "read"]);
-        assert_eq!(
-            report.boots.each_ref().map(|boot| boot.as_ref().unwrap().status),
-            [Status::Pass, middle, Status::Pass]
-        );
-        assert_eq!(report.passed(), middle == Status::Pass);
-    }
-}
-
-#[test]
-fn caller_rejects_reused_job_and_substituted_result() {
-    let mut ids = [
-        "run-20261205T010101Z-00000001",
-        "run-20261205T010101Z-00000001",
-        "run-20261205T010101Z-00000002",
-    ]
-    .into_iter();
-    let report = qualify(
-        Path::new("tmp/runs"),
-        "tree",
-        "dwm-soak.toml",
-        |_| Ok(ids.next().unwrap().into()),
-        |_| Ok(result("run-20261205T010101Z-00000003", Status::Pass)),
-    );
-    assert!(
-        report.boots[0]
-            .as_ref()
-            .unwrap_err()
-            .to_string()
-            .contains("does not belong")
-    );
-    assert!(report.boots[1].as_ref().unwrap_err().to_string().contains("reused"));
-    assert!(!report.passed());
-}
-
-#[test]
-fn caller_rejects_an_invalid_result_envelope() {
-    let mut ids = (1..=3).map(|n| format!("run-20261205T010101Z-{n:08x}"));
-    let report = qualify(
-        Path::new("tmp/runs"),
-        "tree",
-        "dwm-soak.toml",
-        |_| Ok(ids.next().unwrap()),
-        |path| {
-            let id = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
-            let mut document: Value = serde_json::from_slice(&result(id, Status::Pass)).unwrap();
-            document["exit_code"] = json!(1);
-            Ok(serde_json::to_vec(&document).unwrap())
-        },
-    );
-    assert!(
-        report
-            .boots
-            .iter()
-            .all(|boot| boot.as_ref().unwrap_err().to_string().contains("result envelope"))
-    );
+fn uses_wmi_offset_and_subseconds_for_utc_boot_time() {
+    let utc = boot_filetime("20261205084212.123456+000").unwrap();
+    assert_eq!(utc, 134_409_337_321_234_560);
+    assert_eq!(boot_filetime("20261205104212.123456+120"), Some(utc));
+    assert_eq!(boot_filetime("20261205081212.123456-030"), Some(utc));
+    assert_eq!(boot_filetime("20261205084212.123456+***"), None);
+    assert_eq!(boot_filetime("20260230084212.123456+000"), None);
 }

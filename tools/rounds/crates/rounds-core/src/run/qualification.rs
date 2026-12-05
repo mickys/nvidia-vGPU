@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::Instant;
 
+mod dwm;
+pub use dwm::Phase as DwmPhase;
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Custody {
     pub job: String,
@@ -349,7 +352,11 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 program,
             };
             super::binding_budget(Instant::now(), deadline)?;
-            let capture = backend.acquire_qualification(runner, &request)?;
+            let capture = if plan == Qualification::DwmSoak {
+                dwm::acquire(backend, runner, &request, child)?
+            } else {
+                backend.acquire_qualification(runner, &request)?
+            };
             self.boundary("qualification-collectors")?;
             let Dispatch {
                 mut judgment,
@@ -358,7 +365,10 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             } = dispatch(
                 &request,
                 capture,
-                |kind, inputs| backend.judge_qualification(&request, kind, inputs),
+                |kind, inputs| match kind {
+                    CollectorKind::DwmSoak => dwm::judge(&request, child, package, inputs),
+                    _ => backend.judge_qualification(&request, kind, inputs),
+                },
                 |path, data, kind| {
                     evidence.push(self.evidence(path, data, kind)?);
                     Ok(())

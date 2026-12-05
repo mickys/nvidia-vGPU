@@ -1,24 +1,22 @@
-//! Managed DWM soak bracket and qualification caller (DESIGN §§6.9, 16.8).
+//! Managed DWM soak bracket (DESIGN §§6.9, 16.8).
 
 use super::{ADAPTER, UMD, Verdict, judge};
-use crate::result::{Document, Status, job_id_kind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// UTC Windows FILETIME ticks, including for LastBootUpTime and event timestamps.
 pub type FileTime = u64;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Stamp {
     pub boot_id: String,
     pub utc: FileTime,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Dwm {
     pub pid: u32,
     pub birth: FileTime,
@@ -31,13 +29,13 @@ impl Dwm {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Logon {
     pub at: Stamp,
     pub dwm: Vec<Dwm>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ShellStep {
     pub at: Stamp,
     pub name: String,
@@ -47,25 +45,25 @@ pub struct ShellStep {
     pub dwm: Vec<Dwm>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Timed<T> {
     pub utc: FileTime,
     pub value: T,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Counters {
     pub committed: Option<i64>,
     pub engine_time: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Module {
     pub path: String,
     pub sha256: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct EndProcess {
     pub dwm: Dwm,
     pub modules: Vec<Module>,
@@ -73,13 +71,13 @@ pub struct EndProcess {
     pub adapters: BTreeMap<u64, Counters>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct SystemEvent {
     pub source: String,
     pub id: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct End {
     pub at: Stamp,
     pub device_instance: String,
@@ -109,7 +107,7 @@ pub trait Console {
     fn end(&mut self, deadline: Instant) -> io::Result<End>;
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Receipt {
     pub boot_start: Stamp,
     pub logon: Logon,
@@ -250,45 +248,37 @@ pub fn judge_receipt(receipt: &Receipt, installed: &Installation<'_>) -> io::Res
     Ok(verdict)
 }
 
-#[derive(Debug)]
-pub struct Qualification {
-    pub boots: [io::Result<Document>; 3],
-}
-
-impl Qualification {
-    pub fn passed(&self) -> bool {
-        self.boots
+/// Convert the complete WMI CIM_DATETIME value to UTC FILETIME ticks.
+pub fn boot_filetime(cim: &str) -> Option<FileTime> {
+    let sign = match cim.as_bytes().get(21)? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    if cim.len() != 25
+        || cim.as_bytes()[14] != b'.'
+        || !cim.as_bytes()[..14]
             .iter()
-            .all(|boot| boot.as_ref().is_ok_and(|result| result.status == Status::Pass))
+            .chain(&cim.as_bytes()[15..21])
+            .chain(&cim.as_bytes()[22..])
+            .all(u8::is_ascii_digit)
+    {
+        return None;
     }
-}
-
-/// Caller boundary for three ordinary cold runs. Submit waits for a job to finish
-/// and returns its identity even when the job reports a non-pass result.
-pub fn qualify(
-    runs: &Path,
-    tree: &str,
-    manifest: &str,
-    mut submit: impl FnMut(&[&str]) -> io::Result<String>,
-    mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>,
-) -> Qualification {
-    let mut seen = Vec::new();
-    let boots = std::array::from_fn(|_| {
-        let id = submit(&["run", tree, "--tests", manifest, "--cold"])?;
-        if job_id_kind(&id) != Some("run") || seen.contains(&id) {
-            return Err(invalid("invalid or reused DWM cold job ID"));
-        }
-        seen.push(id.clone());
-        let result: Document = serde_json::from_slice(&read(&runs.join(&id).join("result.json"))?)?;
-        if result.job_id != id || result.kind != "run" {
-            return Err(invalid("DWM cold result does not belong to the submitted run"));
-        }
-        if result.schema != "rounds.result/1" || result.exit_code != result.status.exit_code() {
-            return Err(invalid("invalid DWM cold job result envelope"));
-        }
-        Ok(result)
-    });
-    Qualification { boots }
+    let timestamp = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &cim[..4],
+        &cim[4..6],
+        &cim[6..8],
+        &cim[8..10],
+        &cim[10..12],
+        &cim[12..14]
+    );
+    let local = i64::try_from(crate::utc::parse_utc_seconds(&timestamp)?.as_secs()).ok()?;
+    let minutes: i64 = cim[22..].parse().ok()?;
+    let micros: u64 = cim[15..21].parse().ok()?;
+    let utc = u64::try_from(local + 11_644_473_600 - sign * minutes * 60).ok()?;
+    Some(utc * 10_000_000 + micros * 10)
 }
 
 #[cfg(test)]
