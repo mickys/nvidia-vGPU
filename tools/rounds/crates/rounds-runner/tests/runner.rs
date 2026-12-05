@@ -71,6 +71,7 @@ impl Platform for Fixture {
         output.chunk(2, &[])?;
         Ok(Execution {
             exit_code: 0xc0000005,
+            watchdog_expired: false,
             stdout: Vec::new(),
             stderr: Vec::new(),
             stdout_truncated: false,
@@ -143,6 +144,7 @@ impl Platform for Fixture {
         Ok((
             Execution {
                 exit_code: 0,
+                watchdog_expired: false,
                 stdout: b"browser stdout".to_vec(),
                 stderr: b"browser stderr".to_vec(),
                 stdout_truncated: false,
@@ -1255,5 +1257,49 @@ fn post_upload_grace_is_armed_after_the_end_frame() {
             )
             .unwrap()
             .unwrap();
+    });
+}
+
+#[test]
+fn paint_exec_receipt_preserves_exit_and_stream_proof() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let digest = "a".repeat(64);
+        let mut args = exec_args("interactive", Value::Null);
+        args["args"] = json!(["display-1", "25", "out/result.frames"]);
+        args["paint"] = json!({"expected_sha256":digest,"watchdog_ms":0});
+        let refusal = client
+            .call("exec", args.clone(), 3000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::BadRequest);
+        args["paint"]["watchdog_ms"] = json!(1000);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let response = client
+            .call(
+                "exec",
+                args,
+                3000,
+                Transfers {
+                    stdout: Some(&mut stdout),
+                    stderr: Some(&mut stderr),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response["paint"],
+            json!({
+                "task_result":0,"launched":true,"exit_code":0xc0000005_u32,
+                "watchdog_expired":false,"worker_error":false,"image_sha256":digest
+            })
+        );
+        assert_eq!(stdout, b"interactive");
+        assert_eq!(stderr, [0, 255, 10]);
     });
 }

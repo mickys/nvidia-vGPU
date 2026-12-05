@@ -300,11 +300,19 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
         let mut identity = None;
         let judged = (|| {
             manifest.validate_qualification().map_err(super::StepError::infra)?;
+            if plan == Qualification::DesktopPaint
+                && !self.plan_steps(manifest, package, &mut evidence, Some(deadline))?
+            {
+                return Ok(Judgment::new(Outcome::Fail, "desktop paint prerequisite failed"));
+            }
             self.precondition(manifest, package, child, Some(deadline))?;
             let document = self.job.result_mut();
             let binding = document.binding_block()?;
             let job = document.job_id.clone();
-            let runner = self.runner()?;
+            let runner = self
+                .runner
+                .as_mut()
+                .ok_or_else(|| super::StepError::infra("runner session unavailable"))?;
             let custody = Custody {
                 job,
                 test: name.clone(),
@@ -352,6 +360,46 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 program,
             };
             super::binding_budget(Instant::now(), deadline)?;
+            if plan == Qualification::DesktopPaint {
+                let attempt = crate::paint::bind(&request, runner)?;
+                let tool = runner.hello.runner_tool_id.clone();
+                let mut wire = crate::paint::WireRunner::execution(runner)
+                    .with_reopen(Box::new(|remaining| backend.connect(slot, &tool, remaining)));
+                let result = self.job.dispatch_paint(attempt, &mut wire);
+                drop(wire);
+                let journal = crate::job::paint_journal(self.dispatch.state, &custody.job)?;
+                let prefix = format!("evidence/tests/{name}/paint/");
+                let mut outputs = Vec::new();
+                for item in crate::paint::evidence(&journal)? {
+                    if item.path.starts_with(&prefix) {
+                        outputs.push(item.path.clone());
+                        evidence.push(item.path.clone());
+                        self.job.result_mut().evidence.push(item);
+                    }
+                }
+                let judgment = match result {
+                    Ok(outcome) if !outcome.launched => {
+                        Judgment::new(Outcome::Infra, "desktop paint refused before launch")
+                    }
+                    Ok(outcome) if outcome.qualification_exit_code == 0 => {
+                        Judgment::new(Outcome::Pass, "verified desktop paint")
+                    }
+                    Ok(outcome) => Judgment::new(
+                        Outcome::Fail,
+                        format!("desktop paint exited {}", outcome.qualification_exit_code),
+                    ),
+                    Err(error) => Judgment::new(Outcome::Infra, error.to_string()),
+                };
+                if outputs.iter().any(|path| path.ends_with("/judgment.json")) {
+                    self.block.collectors.push(Collector {
+                        name: CollectorKind::DesktopPaintRecovery.name().into(),
+                        version: "1".into(),
+                        status: judgment.outcome.name().into(),
+                        outputs,
+                    });
+                }
+                return Ok(judgment);
+            }
             let capture = if plan == Qualification::DwmSoak {
                 dwm::acquire(backend, runner, &request, child)?
             } else {
@@ -431,6 +479,12 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             super::record_execution(test, verdict);
         }
         self.timing(&format!("test:{name}"), start, status);
+        if plan == Qualification::DesktopPaint {
+            let id = self.job.result_mut().job_id.clone();
+            if crate::job::paint_disposition(self.dispatch.state, &id)? == crate::paint::Disposition::Unresolved {
+                return Err(super::StepError::infra("paint disposition is unresolved"));
+            }
+        }
         Ok(())
     }
 }

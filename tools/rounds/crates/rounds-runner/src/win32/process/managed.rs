@@ -166,6 +166,7 @@ impl ManagedWorker {
             Ok((
                 Execution {
                     exit_code: reply.code,
+                    watchdog_expired: false,
                     stdout,
                     stderr,
                     stdout_truncated: reply.stdout_truncated,
@@ -257,6 +258,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
             cwd,
             session: Session::System,
             stdin: None,
+            paint: None,
         },
         false,
         rounds_runner::portable::PROCESS_FLAGS,

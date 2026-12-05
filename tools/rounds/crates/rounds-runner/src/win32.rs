@@ -53,6 +53,7 @@ mod process {
         #[derive(Serialize, Deserialize)]
         struct WorkerOutput {
             exit_code: u32,
+            watchdog_expired: bool,
             stdout_truncated: bool,
             stderr_truncated: bool,
         }
@@ -325,6 +326,7 @@ mod process {
             let [stdout, stderr] = buffers;
             Ok(Execution {
                 exit_code: output.exit_code,
+                watchdog_expired: output.watchdog_expired,
                 stdout,
                 stderr,
                 stdout_truncated: output.stdout_truncated,
@@ -455,6 +457,7 @@ mod process {
                             cwd: dir.to_str().unwrap().into(),
                             session: Session::Interactive,
                             stdin: None,
+                            paint: None,
                         },
                         input_bytes: None,
                         timeout_ms: 20_000,
@@ -556,6 +559,7 @@ mod process {
             )
             .map(|output| WorkerOutput {
                 exit_code: output.exit_code,
+                watchdog_expired: output.watchdog_expired,
                 stdout_truncated: output.stdout_truncated,
                 stderr_truncated: output.stderr_truncated,
             })
@@ -986,6 +990,10 @@ mod process {
         flags: u32,
         poll: impl Fn(),
     ) -> Result<Execution, Failure> {
+        let watchdog = args
+            .paint
+            .as_ref()
+            .map(|paint| started + Duration::from_millis(paint.watchdog_ms));
         let LocalChild {
             process,
             job,
@@ -1010,6 +1018,7 @@ mod process {
                     }
                 })
             });
+            let mut watchdog_expired = false;
             let exit = loop {
                 poll();
                 if stopped() || started.elapsed() >= timeout || sink.is_some_and(Output::failed) {
@@ -1027,6 +1036,12 @@ mod process {
                             .map(|()| code)
                             .map_err(Failure::from);
                     }
+                    258 if !watchdog_expired && watchdog.is_some_and(|deadline| Instant::now() >= deadline) => {
+                        // SAFETY: this is the owned probe process assigned to our job.
+                        // A terminal exit is reported only after the next successful wait.
+                        checked(unsafe { TerminateProcess(process.as_raw_handle(), 124) })?;
+                        watchdog_expired = true;
+                    }
                     258 => {}
                     _ => break Err(io::Error::last_os_error().into()),
                 }
@@ -1040,6 +1055,7 @@ mod process {
             let (stderr, stderr_truncated) = join(stderr)?;
             Ok(Execution {
                 exit_code,
+                watchdog_expired,
                 stdout,
                 stderr,
                 stdout_truncated,
@@ -1242,6 +1258,49 @@ mod registry {
         Ok(format!("{}.{ubr}", rounds_runner::portable::as_text(&build)))
     }
 }
+pub(crate) fn paint_displays() -> io::Result<()> {
+    #[repr(C)]
+    struct DisplayDevice {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        flags: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayDevicesW(device: *const u16, index: u32, result: *mut DisplayDevice, flags: u32) -> i32;
+    }
+
+    let mut displays = Vec::new();
+    let mut primary = None;
+    for index in 0.. {
+        let mut device = DisplayDevice {
+            size: std::mem::size_of::<DisplayDevice>() as u32,
+            name: [0; 32],
+            description: [0; 128],
+            flags: 0,
+            id: [0; 128],
+            key: [0; 128],
+        };
+        // SAFETY: null selects display adapters and device is writable DISPLAY_DEVICEW storage.
+        if unsafe { EnumDisplayDevicesW(null(), index, &mut device, 0) } == 0 {
+            break;
+        }
+        if device.flags & 1 == 0 || device.flags & 8 != 0 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(device.name.split(|unit| *unit == 0).next().unwrap_or_default());
+        if device.flags & 4 != 0 {
+            primary = Some(name.clone());
+        }
+        displays.push(name);
+    }
+    serde_json::to_writer(io::stdout().lock(), &json!({"primary":primary,"displays":displays}))?;
+    Ok(())
+}
+
 pub(crate) use capture::helper as capture_screen;
 
 pub(super) use process::{managed_worker, worker};
@@ -1719,6 +1778,16 @@ impl Platform for Windows {
         timeout: Duration,
         output: &dyn Output,
     ) -> Result<Execution, Failure> {
+        let _image = match &args.paint {
+            Some(paint) => Some(self.paint_image(&args, &paint.expected_sha256).map_err(|mut error| {
+                error.detail = json!({"paint":{
+                    "task_result":1,"launched":false,"exit_code":null,
+                    "watchdog_expired":false,"worker_error":true,"image_sha256":null,
+                }});
+                error
+            })?),
+            None => None,
+        };
         args.path = normalize(&args.path)?.to_string_lossy().into_owned();
         args.cwd = normalize(&args.cwd)?.to_string_lossy().into_owned();
         process::execute(args, stdin, received, timeout, Some(output))
@@ -2206,6 +2275,7 @@ mod capture {
                 cwd: guest.scratch.to_string_lossy().into_owned(),
                 session: Session::Interactive,
                 stdin: None,
+                paint: None,
             },
             None,
             started,
@@ -2735,6 +2805,7 @@ mod tests {
                     cwd: r"C:\Windows".into(),
                     session: Session::System,
                     stdin: None,
+                    paint: None,
                 },
                 None,
                 Instant::now(),
@@ -2777,6 +2848,7 @@ mod tests {
                 cwd: r"C:\Windows".into(),
                 session: Session::System,
                 stdin: None,
+                paint: None,
             },
             None,
             Instant::now(),

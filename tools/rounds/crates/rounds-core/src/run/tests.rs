@@ -33,12 +33,12 @@ enum QualificationCase {
     MissingWorkload,
     UnboundExec,
     PaintPass,
-    PaintNoExit,
-    PaintBadExit,
-    PaintDeadline,
-    PaintExpired,
-    PaintMissingFrames,
-    PaintDeadlineWrongDigest,
+    PaintPrelaunch,
+    PaintSoak,
+    PaintExplicit,
+    PaintWrongHash,
+    PaintWrongDisplay,
+    PaintBadWatchdog,
     Missing,
     CollectorError,
     Deadline,
@@ -73,12 +73,12 @@ impl Q {
         matches!(
             self,
             Self::PaintPass
-                | Self::PaintNoExit
-                | Self::PaintBadExit
-                | Self::PaintDeadline
-                | Self::PaintExpired
-                | Self::PaintMissingFrames
-                | Self::PaintDeadlineWrongDigest
+                | Self::PaintPrelaunch
+                | Self::PaintSoak
+                | Self::PaintExplicit
+                | Self::PaintWrongHash
+                | Self::PaintWrongDisplay
+                | Self::PaintBadWatchdog
         )
     }
 }
@@ -116,6 +116,7 @@ struct Replay<'a> {
     binding_elapsed: Option<&'a AtomicUsize>,
     incident: Option<(&'a State, &'a str)>,
     transport_timeout: bool,
+    explicit_paint: bool,
     fault_on_drop: Option<Arc<AtomicBool>>,
     connected: &'a AtomicBool,
 }
@@ -206,6 +207,18 @@ impl Write for Replay<'_> {
                 assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
                 assert_eq!(request["args"]["session"], "system");
                 self.calls.lock().unwrap().push("dwm-logon".into());
+            } else if request["op"] == "exec" && request["args"]["paint"].is_object() {
+                assert_eq!(request["args"]["path"], PAINT_PROBE);
+                assert_eq!(request["args"]["session"], "interactive");
+                assert_eq!(request["args"]["paint"]["expected_sha256"], DIGEST);
+                assert_eq!(request["args"]["args"][0], r"\\.\DISPLAY2");
+                let (budget, watchdog) = if self.explicit_paint {
+                    ("120", 1000)
+                } else {
+                    ("5000", 15000)
+                };
+                assert_eq!(request["args"]["args"][1], budget);
+                assert_eq!(request["args"]["paint"]["watchdog_ms"], watchdog);
             } else if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
                 assert_eq!(request["args"]["session"], "system");
@@ -410,15 +423,8 @@ impl<'a> Backend for &'a Fake<'a> {
             panic!("unexpected qualification")
         };
         self.calls.lock().unwrap().push("acquire".into());
-        if case.is_paint() {
-            assert_eq!(request.plan, Qualification::DesktopPaint);
-            let program = request.program.unwrap();
-            assert_eq!(program.guest_path, PAINT_PROBE);
-            assert_eq!(program.sha256, DIGEST);
-        } else {
-            assert_eq!(request.plan, Qualification::Firefox);
-            assert!(request.program.is_none());
-        }
+        assert_eq!(request.plan, Qualification::Firefox);
+        assert!(request.program.is_none());
         assert_eq!(request.binding.artifact_key, DIGEST);
         assert_eq!(request.custody.job, self.id);
         assert_eq!(request.custody.console_session, 1);
@@ -446,7 +452,7 @@ impl<'a> Backend for &'a Fake<'a> {
             Q::WrongBoot => input.custody.boot.push('x'),
             Q::WrongConsole => input.custody.console_session += 1,
             Q::WrongSize => input.inventory.bytes += 1,
-            Q::WrongDigest | Q::InvalidQuarantined | Q::PaintDeadlineWrongDigest => input.bytes[2] ^= 1,
+            Q::WrongDigest | Q::InvalidQuarantined => input.bytes[2] ^= 1,
             Q::WrongPath => input.inventory.path.push_str("/../escaped"),
             Q::Missing => input
                 .collectors
@@ -460,29 +466,19 @@ impl<'a> Backend for &'a Fake<'a> {
                 request.plan
             },
             custody: request.custody.clone(),
-            workload: if case == Q::MissingWorkload || case.is_paint() {
+            workload: if case == Q::MissingWorkload {
                 None
             } else if case == Q::Deadline {
                 Some(Judgment::new(Outcome::Fail, "confirmed workload deadline"))
             } else {
                 Some(Judgment::new(Outcome::Pass, "verified workload"))
             },
-            inputs: if case == Q::PaintMissingFrames {
-                vec![]
-            } else {
-                vec![input]
-            },
-            exec: match case {
-                Q::UnboundExec | Q::PaintPass | Q::PaintBadExit => Some(Execution::Exited {
-                    exit_code: i32::from(case == Q::PaintBadExit),
-                    stdout: b"EXIT 0\n".to_vec(),
-                    stderr: vec![],
-                }),
-                Q::PaintDeadline | Q::PaintExpired | Q::PaintMissingFrames | Q::PaintDeadlineWrongDigest => {
-                    Some(Execution::Deadline)
-                }
-                _ => None,
-            },
+            inputs: vec![input],
+            exec: (case == Q::UnboundExec).then(|| Execution::Exited {
+                exit_code: 0,
+                stdout: b"EXIT 0\n".to_vec(),
+                stderr: vec![],
+            }),
         };
         if case == Q::WrongCapture {
             capture.custody.attempt += 1;
@@ -495,9 +491,6 @@ impl<'a> Backend for &'a Fake<'a> {
                 bytes: input.bytes.clone(),
                 collectors: vec![],
             });
-        }
-        if case == Q::PaintExpired {
-            std::thread::sleep(request.deadline.saturating_duration_since(Instant::now()));
         }
         Ok(capture)
     }
@@ -686,6 +679,85 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             }
             if let Case::Qualification(case) = self.case
+                && case.is_paint()
+            {
+                if case != Q::PaintBadWatchdog {
+                    let sha = if case == Q::PaintWrongHash {
+                        "0".repeat(64)
+                    } else {
+                        DIGEST.into()
+                    };
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"files":[{"path":PAINT_PROBE,"bytes":1,"sha256":sha}]}),
+                    );
+                    id += 1;
+                }
+                if !matches!(case, Q::PaintWrongHash | Q::PaintBadWatchdog) {
+                    let display = r"\\.\DISPLAY2";
+                    let primary = if case == Q::PaintExplicit {
+                        r"\\.\DISPLAY1"
+                    } else {
+                        display
+                    };
+                    reply(&mut wire, id, json!({"primary":primary,"displays":[primary,display]}));
+                    id += 1;
+                }
+                if case == Q::PaintPrelaunch {
+                    let absent = json!({"present":false,"files":[]});
+                    reply(&mut wire, id, absent.clone());
+                    refusal(
+                        id + 1,
+                        ErrorCode::AccessDenied,
+                        "paint image refused",
+                        json!({
+                            "paint": {"task_result":1,"launched":false,"exit_code":null,
+                                "watchdog_expired":false,"worker_error":true,"image_sha256":null}
+                        }),
+                    )
+                    .write(&mut wire)?;
+                    reply(&mut wire, id + 2, absent.clone());
+                    reply(&mut wire, id + 3, absent);
+                    id += 4;
+                } else if matches!(case, Q::PaintPass | Q::PaintExplicit | Q::PaintSoak) {
+                    let frames = include_str!(
+                        "../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl"
+                    )
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .find(|receipt| receipt["expected"]["qualification_exit_code"] == 0)
+                    .unwrap();
+                    let frames = frames["input"].as_str().unwrap().as_bytes();
+                    let file = json!({"name":"result.frames","bytes":frames.len(),"sha256":crate::sha256(frames)?});
+                    let inventory = json!({"present":true,"files":[file]});
+                    let absent = json!({"present":false,"files":[]});
+                    reply(&mut wire, id, absent.clone());
+                    let stdout = send_stream(&mut wire, id + 1, 1, b"".as_slice())?;
+                    let stderr = send_stream(&mut wire, id + 1, 2, b"".as_slice())?;
+                    reply(
+                        &mut wire,
+                        id + 1,
+                        json!({
+                            "exit_code":0, "stdout_truncated":false, "stderr_truncated":false,
+                            "stdout_bytes":0, "stderr_bytes":0, "stdout_sha256":stdout.digest(), "stderr_sha256":stderr.digest(),
+                            "paint":{"task_result":0,"launched":true,"exit_code":0,"watchdog_expired":false,"worker_error":false,"image_sha256":DIGEST}
+                        }),
+                    );
+                    reply(&mut wire, id + 2, inventory.clone());
+                    let frames = send_stream(&mut wire, id + 3, 0, frames)?;
+                    reply(
+                        &mut wire,
+                        id + 3,
+                        json!({"bytes":frames.bytes(),"sha256":frames.digest()}),
+                    );
+                    reply(&mut wire, id + 4, inventory);
+                    reply(&mut wire, id + 5, absent.clone());
+                    reply(&mut wire, id + 6, absent);
+                    id += 7;
+                }
+            }
+            if let Case::Qualification(case) = self.case
                 && case.is_dwm()
             {
                 let observed_boot = if case == Q::DwmWrongBoot { boot + 1 } else { boot };
@@ -779,6 +851,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 connected: &self.connected,
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
                 incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
+                explicit_paint: self.case == Case::Qualification(Q::PaintExplicit),
                 transport_timeout: !reconnect && boot == 1 && self.case == Case::XidOnFinalDropWithTransportTimeout,
                 fault_on_drop: (!reconnect
                     && matches!(
@@ -869,8 +942,26 @@ collectors = ["dwm_soak"]
         let text = if case.is_dwm() {
             text.replace("cold = false", "cold = true")
                 .replace("\nargs = []", "\nargs = [\"--seconds\", \"30\"]")
-        } else if case == Q::PaintExpired {
-            text.replace("timeout_s = 600", "timeout_s = 1")
+        } else if case.is_paint() {
+            let args = match case {
+                Q::PaintExplicit => r#"["--display", '\\.\DISPLAY2', "--budget-ms", "120", "--watchdog-ms", "1000"]"#,
+                Q::PaintWrongDisplay => r#"["--display", '\\.\DISPLAY3']"#,
+                Q::PaintBadWatchdog => r#"["--watchdog-ms", "121000"]"#,
+                _ => "[]",
+            };
+            let mut lines: Vec<_> = text
+                .lines()
+                .filter(|line| !line.starts_with("args ="))
+                .map(str::to_owned)
+                .collect();
+            lines.push(format!("args = {args}"));
+            lines.join("\n")
+        } else {
+            text
+        };
+        let text = if case == Q::PaintSoak {
+            assert!(text.contains("steps = []"));
+            text.replace("steps = []", "steps = [\"soak:1\"]")
         } else {
             text
         };
@@ -989,6 +1080,15 @@ collectors = ["dwm_soak"]
     assert_eq!(written.status, status);
     assert!(written.verify_evidence(&path).is_empty());
     assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    if case == Case::Qualification(Q::PaintPrelaunch) {
+        let judgment: Value =
+            serde_json::from_slice(&fs::read(path.join(format!("evidence/tests/{TEST}/paint/judgment.json"))).unwrap())
+                .unwrap();
+        assert_eq!(judgment["qualification_exit_code"], 1);
+        assert_eq!(judgment["cleanup_allowed"], true);
+        let collector = &run.collectors[0];
+        assert_eq!(collector.status, "infra");
+    }
     if case == Case::InstallFailed {
         let event_log = "evidence/guest/eventlog/System.evtx";
         assert!(
@@ -1083,13 +1183,6 @@ fn qualification_fake_dispatch() {
         Q::LaunchNegative,
         Q::MissingWorkload,
         Q::UnboundExec,
-        Q::PaintPass,
-        Q::PaintNoExit,
-        Q::PaintBadExit,
-        Q::PaintDeadline,
-        Q::PaintExpired,
-        Q::PaintMissingFrames,
-        Q::PaintDeadlineWrongDigest,
         Q::Missing,
         Q::CollectorError,
         Q::Deadline,
@@ -1111,28 +1204,15 @@ fn qualification_fake_dispatch() {
         Q::InvalidQuarantined,
     ] {
         let (status, test) = match case {
-            Q::Pass | Q::PaintPass => (Status::Pass, TestStatus::Pass),
-            Q::Negative
-            | Q::LaunchNegative
-            | Q::Deadline
-            | Q::PaintBadExit
-            | Q::PaintDeadline
-            | Q::PaintExpired
-            | Q::PaintMissingFrames => (Status::Fail, TestStatus::Fail),
-            Q::Missing | Q::CollectorError | Q::MissingWorkload | Q::PaintNoExit => (Status::Infra, TestStatus::Infra),
+            Q::Pass => (Status::Pass, TestStatus::Pass),
+            Q::Negative | Q::LaunchNegative | Q::Deadline => (Status::Fail, TestStatus::Fail),
+            Q::Missing | Q::CollectorError | Q::MissingWorkload => (Status::Infra, TestStatus::Infra),
             Q::InvalidQuarantined => (Status::Quarantined, TestStatus::Invalid),
             _ => (Status::Invalid, TestStatus::Invalid),
         };
         let mut calls = NORMAL.to_vec();
         calls.splice(11..13, ["desktop", "acquire"]);
-        if case.is_paint() {
-            if !matches!(
-                case,
-                Q::PaintExpired | Q::PaintMissingFrames | Q::PaintDeadlineWrongDigest
-            ) {
-                calls.insert(13, "desktop_paint_recovery");
-            }
-        } else if test != TestStatus::Invalid {
+        if test != TestStatus::Invalid {
             calls.splice(13..13, ["visible_canvas", "firefox_launch_boundary"]);
             if !matches!(case, Q::Missing | Q::LaunchNegative) {
                 calls.insert(15, "firefox_gpu_activity");
@@ -1152,15 +1232,13 @@ fn qualification_fake_dispatch() {
             assert!(run.collectors.is_empty(), "{case:?}");
             assert_eq!(run.tests[0].evidence.len(), 1, "{case:?}");
         } else {
-            assert_eq!(run.collectors.len(), if case.is_paint() { 1 } else { 3 }, "{case:?}");
+            assert_eq!(run.collectors.len(), 3, "{case:?}");
             for collector in &run.collectors {
                 assert_eq!(
                     collector.outputs[0],
                     format!("evidence/collectors/{}/{TEST}.json", collector.name)
                 );
-                if case == Q::PaintMissingFrames {
-                    assert_eq!(collector.outputs.len(), 1);
-                } else if case != Q::Missing || collector.name != "firefox_gpu_activity" {
+                if case != Q::Missing || collector.name != "firefox_gpu_activity" {
                     assert_eq!(
                         collector.outputs[1],
                         format!("evidence/tests/{TEST}/qualification/raw.xml")
@@ -1210,6 +1288,85 @@ fn dwm_soak_ordinary_manifest_dispatch() {
             assert!(run.collectors.is_empty());
         }
     }
+}
+
+#[test]
+fn registered_paint_uses_wire_preflight_before_exec() {
+    for case in [
+        Q::PaintPass,
+        Q::PaintExplicit,
+        Q::PaintWrongHash,
+        Q::PaintWrongDisplay,
+        Q::PaintBadWatchdog,
+    ] {
+        let ops: &[&str] = match case {
+            Q::PaintPass | Q::PaintExplicit => &[
+                "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
+            ],
+            Q::PaintWrongHash => &["desktop", "hash"],
+            Q::PaintWrongDisplay => &["desktop", "hash", "desktop"],
+            _ => &["desktop"],
+        };
+        let mut calls = NORMAL.to_vec();
+        calls.splice(11..13, ops.iter().copied());
+        let (status, test) = if matches!(case, Q::PaintPass | Q::PaintExplicit) {
+            (Status::Pass, TestStatus::Pass)
+        } else {
+            (Status::Infra, TestStatus::Infra)
+        };
+        check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+    }
+}
+
+#[test]
+fn registered_paint_prelaunch_refusal_is_infra() {
+    let mut calls = NORMAL.to_vec();
+    calls.splice(
+        11..13,
+        ["desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "cleanup"],
+    );
+    check_run(
+        Case::Qualification(Q::PaintPrelaunch),
+        Status::Infra,
+        TestStatus::Infra,
+        &[],
+        &calls,
+        ("b0003", true, None),
+    );
+}
+
+#[test]
+fn registered_paint_runs_manifest_soak_before_exec() {
+    let mut calls = NORMAL.to_vec();
+    calls.splice(
+        11..13,
+        [
+            "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
+        ],
+    );
+    let result = check_run(
+        Case::Qualification(Q::PaintSoak),
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        &calls,
+        ("b0003", true, None),
+    );
+    let steps = &result.timings.steps;
+    let soak = steps
+        .iter()
+        .position(|step| step.name == "soak:1")
+        .expect("registered paint skipped its manifest soak step");
+    let precondition = steps.iter().position(|step| step.name == "precondition").unwrap();
+    assert!(soak < precondition);
+    assert!(steps[soak].duration_ms >= 1_000);
 }
 
 const NORMAL: &[&str] = &[

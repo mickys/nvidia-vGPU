@@ -1752,8 +1752,8 @@ fn wine_stop_wrong_tmpdir_keeps_job_until_retry_releases_case_two() {
         assert_eq!(latest_job(&state, id).seq, before);
         let retry = recover_retry(&state, &coordinator(), id).unwrap();
         assert_eq!((retry.exit_code, retry.outcome, retry.retries), (4, "kept", retries));
-        assert_eq!(retry.wine_stop.exit_code, Some(1));
-        assert_eq!(retry.wine_stop.cause, Some("server-alive"));
+        assert_eq!(retry.wine_stop.as_ref().unwrap().exit_code, Some(1));
+        assert_eq!(retry.wine_stop.as_ref().unwrap().cause, Some("server-alive"));
         let output = serde_json::to_value(&retry).unwrap();
         assert_eq!(output["schema"], "rounds.recover/1");
         assert_eq!(output["job_id"], *id);
@@ -1769,7 +1769,7 @@ fn wine_stop_wrong_tmpdir_keeps_job_until_retry_releases_case_two() {
     let expected = completed_result(&record).unwrap().encode().unwrap();
     let retry = recover_retry(&state, &coordinator(), id).unwrap();
     assert_eq!((retry.exit_code, retry.outcome, retry.case), (0, "released", 2));
-    assert!(!retry.wine_stop.ran_wineserver);
+    assert!(!retry.wine_stop.as_ref().unwrap().ran_wineserver);
     let output = serde_json::to_value(&retry).unwrap();
     assert_eq!(output["wine_stop"]["processes"], serde_json::json!([]));
     assert!(output["wine_stop"]["exit_code"].is_null());
@@ -6049,3 +6049,5 @@ fn job_root_bind_refuses_archival_until_unmounted() {
         [Op::Intent, Op::Created, Op::Removing, Op::Removed]
     );
 }
+
+mod paint_recovery;

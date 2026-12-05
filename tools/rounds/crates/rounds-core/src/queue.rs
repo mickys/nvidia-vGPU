@@ -624,6 +624,34 @@ pub fn quarantine_release(state: &State, caller: &Caller, slot: &str, reason: &s
     }
     let _slot = state.lock(&format!("slot-{slot}"), Duration::ZERO)?;
     let quarantine = record.quarantine.as_mut().expect("validated quarantine");
+    if let Some(id) = &quarantine.job_id {
+        let disposition = crate::job::paint_disposition(state, id);
+        let ledger = state.ledger()?;
+        let mut job_events = ledger
+            .events()
+            .iter()
+            .rev()
+            .filter(|event| event.kind == "job" && event.id == *id);
+        let retained = |event: &crate::state::Event| {
+            event.keep == Some(true)
+                && event
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.reason == "paint-retained")
+        };
+        let latest = job_events.next();
+        let kept = latest.is_some_and(retained);
+        let had_paint = kept || job_events.any(retained) || quarantine.reason == "paint-retained";
+        if kept
+            || match disposition {
+                Ok(crate::paint::Disposition::Removed) => false,
+                Ok(crate::paint::Disposition::None) => had_paint,
+                _ => true,
+            }
+        {
+            return Err(denied("paint disposition is unresolved"));
+        }
+    }
     quarantine.released_utc = Some(utc_now());
     quarantine.released_by = Some(caller.agent.clone());
     quarantine.release_reason = Some(reason.into());
@@ -698,10 +726,40 @@ impl RecoveryHook for SlotLeaseRecovery {
 
     fn recover(&self, job: &JobRecord, res: &Resource, ctx: &mut RecoveryCtx<'_>) -> io::Result<HookOutcome> {
         let _lease = ctx.state.lock(&format!("slot-{}", res.slot), Duration::ZERO)?;
-        let Some(mut slot) = readable_slot(ctx.state, &res.slot)? else {
-            return Ok(HookOutcome::default());
-        };
         let id = job.spec.job_id.as_str();
+        let mut disposition = crate::job::paint_disposition(ctx.state, id);
+        let Some(mut slot) = readable_slot(ctx.state, &res.slot)? else {
+            return Ok(HookOutcome {
+                keep: ctx.paint_retry || !matches!(disposition, Ok(crate::paint::Disposition::None)),
+                ..Default::default()
+            });
+        };
+        let owns_slot = slot.lease_job.as_deref() == Some(id)
+            || slot.quarantine.as_ref().and_then(|item| item.job_id.as_deref()) == Some(id);
+        if matches!(disposition, Ok(crate::paint::Disposition::Unresolved))
+            && owns_slot
+            && xid::incident(ctx.state, id)?.is_none()
+            && let Some(reconnect) = ctx.paint
+            && let Ok(journal) = crate::job::paint_journal(ctx.state, id)
+            && crate::paint::recover(ctx.state, &journal, &res.slot, id, reconnect).is_ok()
+        {
+            disposition = crate::job::paint_disposition(ctx.state, id);
+        }
+        let safe = match disposition {
+            Ok(crate::paint::Disposition::Removed) => true,
+            Ok(crate::paint::Disposition::None) => !ctx.paint_retry,
+            _ => false,
+        };
+        if !safe {
+            if owns_slot && slot.state != SlotState::Quarantined {
+                slot.quarantine(ctx.quarantine.as_deref().unwrap_or("paint-retained"), Some(id));
+                slot.save(ctx.state)?;
+            }
+            return Ok(HookOutcome {
+                keep: true,
+                ..Default::default()
+            });
+        }
         if slot.lease_job.as_deref() == Some(id) || (slot.lease_job.is_none() && slot.state != SlotState::Quarantined) {
             let incident = xid::incident(ctx.state, id)?;
             if let Some(reason) = &ctx.quarantine
@@ -837,6 +895,14 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => return Err(error),
         };
+        if !matches!(
+            crate::job::paint_disposition(state, &id),
+            Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed)
+        ) {
+            record.quarantine("paint-retained", Some(&id));
+            record.save(state)?;
+            continue;
+        }
         let result = match released_slot_result(state, &id) {
             Ok(Some(result)) => result,
             // DESIGN 3.3/D8: a failed recovery must leave the lease intact.
@@ -1709,6 +1775,17 @@ fn run_leased(
             )
         })
         .collect();
+    if !matches!(
+        crate::job::paint_disposition(state, &job.result_mut().job_id),
+        Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed)
+    ) {
+        for record in &mut records {
+            record.quarantine("paint-retained", Some(&job.result_mut().job_id));
+            record.save(state)?;
+        }
+        job.retain_paint()?;
+        return Err(io::Error::other("paint disposition is unresolved"));
+    }
     for record in &records {
         job.release_resource(SLOT_LEASE, &record.slot)?;
     }

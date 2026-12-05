@@ -94,6 +94,43 @@ impl<'a> Deployment<'a> {
     }
 }
 
+pub(crate) fn register_paint_recovery(
+    registry: rounds_core::recovery::Registry,
+    root: PathBuf,
+) -> rounds_core::recovery::Registry {
+    registry.with_paint_reconnect(Box::new(move |attempt| {
+        // SlotLeaseRecovery holds the slot lock and verifies the journal's job
+        // lease. The relay hello must still identify the same runner boot and console.
+        let runner = rounds_core::paint::WireRunner::reconnect(attempt, |slot, tool, remaining| {
+            let started = std::time::Instant::now();
+            let state = State::open(&root)?;
+            let deployment = Deployment::load(&state).map_err(|error| io::Error::other(error.reason))?;
+            let remaining_start = started.elapsed();
+            let remaining = remaining.saturating_sub(remaining_start);
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let status = deployment
+                .settings
+                .edi
+                .request(&["child", "status", slot], &[], remaining)?;
+            if status.exit != 0 || status.data["slot"] != slot || status.data["child"]["id"] != attempt.custody.child {
+                return Err(invalid("paint managed child changed"));
+            }
+            let remaining = remaining.saturating_sub(started.elapsed().saturating_sub(remaining_start));
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let client = host::connect(&deployment.settings.edi, slot, tool, remaining)?;
+            let child = status.data["child"]["id"]
+                .as_str()
+                .ok_or_else(|| invalid("missing paint child ID"))?;
+            Ok((client, child.to_owned()))
+        })?;
+        Ok(Box::new(runner))
+    }))
+}
+
 pub(crate) fn runner_check_journal(since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
     host::Journal::open(host::Edi::runner_check(), since).map(Some)
 }
