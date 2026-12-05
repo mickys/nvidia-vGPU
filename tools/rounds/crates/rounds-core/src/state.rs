@@ -446,8 +446,8 @@ impl State {
         self.append_audit(Some(caller), job_id, argv, exit_code, cancelled)
     }
 
-    pub fn audit_unauthenticated(&self, argv: &[String]) -> io::Result<()> {
-        self.append_audit(None, None, argv, 2, None)
+    pub fn audit_unauthenticated(&self, job_id: Option<&str>, argv: &[String], exit_code: u8) -> io::Result<()> {
+        self.append_audit(None, job_id, argv, exit_code, None)
     }
 
     fn append_audit(
