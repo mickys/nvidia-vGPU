@@ -2,7 +2,7 @@ use super::Deployment;
 use rounds_core::base::build::HostReply;
 use rounds_core::host::StartFailureKind;
 use rounds_core::job::Job;
-use rounds_core::queue::{JobRetirement, LeasedSlot};
+use rounds_core::queue::{ForeignChange, JobRetirement, LeasedSlot, foreign_change};
 use rounds_core::result::{Evidence, InfraEvent, Status, StepTiming};
 use rounds_core::state::{State, invalid, utc_now};
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,7 @@ impl Class {
 fn classify(reply: &io::Result<HostReply>) -> Class {
     let reply = match reply {
         Ok(reply) => reply,
+        Err(error) if foreign_change(error).is_some() => return Class::Foreign,
         Err(error) if error.kind() == io::ErrorKind::TimedOut => return Class::Timeout,
         Err(_) => return Class::Reconcile,
     };
@@ -89,6 +90,26 @@ fn classify(reply: &io::Result<HostReply>) -> Class {
 }
 
 type Request<'a> = dyn FnMut(&[&str], Duration) -> io::Result<HostReply> + 'a;
+
+fn remember_refusal(
+    request: &mut Request<'_>,
+    refusal: &mut Option<InfraEvent>,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<HostReply> {
+    if let Some(refusal) = refusal {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ForeignChange(refusal.detail.clone()),
+        ));
+    }
+    request(args, timeout).inspect_err(|error| {
+        if let Some(detail) = foreign_change(error) {
+            let step = format!("host {}", args[..2].join(" "));
+            *refusal = Some(event("foreign-change", &step, detail.clone(), None));
+        }
+    })
+}
 
 fn unfinished(boot: &Boot) -> bool {
     boot.attempts.last().is_some_and(|attempt| attempt.class.is_none())
@@ -363,7 +384,10 @@ impl Deployment<'_> {
         };
         start_leased(
             self.state,
-            &mut |args, timeout| self.settings.edi.request(args, &[], timeout),
+            &mut |args, timeout| match args {
+                ["child", ..] => self.settings.edi.child_request(self.state, &lease.slot, args, timeout),
+                _ => self.settings.edi.request(args, &[], timeout),
+            },
             lease,
             job,
         )
@@ -416,12 +440,14 @@ fn start_leased(
         slot: slot.clone(),
         since_utc: utc_now(),
     })?;
+    let mut refusal = None;
+    let request = &mut |args: &[&str], timeout| remember_refusal(request, &mut refusal, args, timeout);
     let reset_exit = if lease.reset && !job.cancellation_requested()? {
         reset_child(state, request, &id, slot, job)?
     } else {
         0
     };
-    let (class, outcome) = if reset_exit == 0 {
+    let (mut class, mut outcome) = if reset_exit == 0 {
         let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
         let mut retirement = None;
         start(
@@ -471,10 +497,18 @@ fn start_leased(
             },
         )
     };
+    let guard_refused = refusal.is_some();
+    if let Some(refusal) = refusal {
+        class = Class::Foreign;
+        outcome.host_exit = 2;
+        outcome.events.retain(|event| event.kind != "foreign-change");
+        outcome.events.push(refusal);
+    }
     job.release_resource("host-step", slot)?;
     let result = job.result_mut();
     let status = completion_status(class);
     let after = match class {
+        Class::Foreign if guard_refused => "unknown",
         Class::Ready => "running",
         Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile | Class::Destroyed => {
             "shut off"
@@ -521,15 +555,30 @@ impl rounds_core::recovery::RecoveryHook for BootRecovery {
         if !unfinished(&boot) {
             return Ok(HookOutcome::default());
         }
+        let mut refusal = None;
         let stopped = Deployment::load(ctx.state).is_ok_and(|deployment| {
+            let request = &mut |args: &[&str], timeout| {
+                deployment
+                    .settings
+                    .edi
+                    .child_request(ctx.state, &resource.slot, args, timeout)
+            };
             reconcile(
-                &mut |args, timeout| deployment.settings.edi.request(args, &[], timeout),
+                &mut |args, timeout| remember_refusal(request, &mut refusal, args, timeout),
                 &resource.slot,
                 true,
             )
         });
         Ok(HookOutcome {
-            quarantine: (!stopped).then(|| "uncertain-guest".into()),
+            quarantine: (!stopped).then(|| {
+                if refusal.is_some() {
+                    "foreign-change"
+                } else {
+                    "uncertain-guest"
+                }
+                .into()
+            }),
+            infra_events: refusal.into_iter().collect(),
             ..HookOutcome::default()
         })
     }
@@ -1279,6 +1328,56 @@ mod tests {
         .unwrap();
         assert_eq!(published["exit_code"], 70);
         assert_eq!(published["summary"], "internal");
+    }
+
+    #[test]
+    fn guarded_boot_refusal_quarantines_without_retry_or_cleanup() {
+        for reset in [false, true] {
+            let fixture = Fixture::new(if reset { "guard-reset" } else { "guard-start" });
+            let mut spec: rounds_core::result::Document =
+                serde_json::from_str(include_str!("../../../../../tests/fixtures/results/build.json")).unwrap();
+            spec.kind = "child".into();
+            spec.job_id = JOB.into();
+            spec.request = json!({"action":"start","slot":"c04"});
+            spec.block.clear();
+            spec.evidence.clear();
+            spec.infra_events.clear();
+            spec.timings.steps.clear();
+            spec.block.insert("child".into(), json!({}));
+            let mut job = fixture.1.scheduler().unwrap().create_admitted(spec).unwrap();
+            let lease = LeasedSlot {
+                slot: "c04".into(),
+                reset,
+            };
+            let detail = json!({"expected":"prior","observed":"foreign"});
+            let mut calls = 0;
+            let (status, summary) = start_leased(
+                &fixture.1,
+                &mut |args, _| {
+                    calls += 1;
+                    assert_eq!(&args[..3], ["child", if reset { "reset" } else { "start" }, "c04"]);
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        ForeignChange(detail.clone()),
+                    ))
+                },
+                &lease,
+                &mut job,
+            )
+            .unwrap();
+            assert_eq!(calls, 1);
+            let result = job.finish(status, &summary).unwrap();
+            assert_eq!(result.status, Status::Quarantined);
+            assert_eq!(result.exit_code, 5);
+            assert_eq!(result.block["child"]["host_exit"], 2);
+            assert_eq!(result.block["child"]["domain_state_after"], "unknown");
+            assert!(
+                result
+                    .infra_events
+                    .iter()
+                    .any(|event| event.kind == "foreign-change" && event.detail == detail)
+            );
+        }
     }
 
     #[test]
