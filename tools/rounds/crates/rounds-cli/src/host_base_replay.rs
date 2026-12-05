@@ -716,6 +716,10 @@ fn retention_refuses_unusable_image_inspection() {
     missing_filename.as_object_mut().unwrap().remove("backing-filename");
     let mut invalid_full = valid.clone();
     invalid_full["full-backing-filename"] = json!(false);
+    let mut mismatched_full = valid.clone();
+    mismatched_full["full-backing-filename"] = json!(root.join("bases/b0003/work.qcow2"));
+    let mut mismatched_format = valid.clone();
+    mismatched_format["backing-filename-format"] = json!("raw");
     let mut invalid_backing = valid;
     invalid_backing["backing-filename"] = Value::Null;
     let missing_parent = image_info(&overlay, Some(Path::new("missing")));
@@ -729,6 +733,8 @@ fn retention_refuses_unusable_image_inspection() {
         (0, invalid_full.to_string()),
         (0, invalid_backing.to_string()),
         (0, missing_parent),
+        (0, mismatched_format.to_string()),
+        (0, mismatched_full.to_string()),
     ] {
         fake.image_info.insert(overlay.clone(), (exit, stdout.clone()));
         let (exit, result) = publish_for_retention(root, &mut fake);
