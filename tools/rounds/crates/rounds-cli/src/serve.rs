@@ -8,7 +8,7 @@ use rounds_core::queue::{self, SlotBackend};
 use rounds_core::result::Caller;
 #[cfg(not(target_os = "linux"))]
 use rounds_core::result::Status;
-use rounds_core::state::State;
+use rounds_core::state::{State, parse_utc_seconds};
 use rounds_core::work::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -114,10 +114,50 @@ const STDERR_LIMIT: usize = 64 * 1024;
 #[derive(Deserialize)]
 struct Request {
     schema: String,
-    caller: Caller,
+    token: Option<String>,
+    card: Option<u32>,
     argv: Vec<String>,
     #[serde(rename = "json")]
     _json: bool,
+}
+
+#[derive(Deserialize)]
+struct RoleToken {
+    role: rounds_core::result::Role,
+    subject: String,
+    issued_utc: String,
+    expires_utc: String,
+}
+
+fn token_path(state: &State, token: &str) -> io::Result<PathBuf> {
+    let digest = rounds_core::sha256(token.as_bytes())?;
+    state.path(format!("state/tokens/{digest}.json"))
+}
+
+fn authenticated_caller(state: &State, token: Option<&str>, card: Option<u32>) -> Option<Caller> {
+    let token = token.filter(|token| {
+        token.len() == 64
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    })?;
+    let path = token_path(state, token).ok()?;
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+        return None;
+    }
+    let record: RoleToken = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+    let issued = parse_utc_seconds(&record.issued_utc)?;
+    let expires = parse_utc_seconds(&record.expires_utc)?;
+    if issued > now || expires <= now || record.subject.trim().is_empty() {
+        return None;
+    }
+    Some(Caller {
+        role: record.role,
+        agent: record.subject,
+        card,
+    })
 }
 
 #[derive(Serialize)]
@@ -171,24 +211,38 @@ fn request(state: &State, mut socket: UnixStream, timeout: Duration) -> io::Resu
     let outcome = match read_request(&mut socket, timeout) {
         Ok(request) => {
             usage = crate::local::command_usage(request.argv.first().map(String::as_str));
-            let outcome = if request.schema != "rounds.serve-request/1" || request.caller.agent.trim().is_empty() {
-                Err(error(64, "invalid socket request schema or caller"))
-            } else if request.argv.first().is_some_and(|command| command == "queue") {
-                let args = request.argv[1..].iter().map(OsString::from).collect::<Vec<_>>();
-                queue_command(state, &request.caller, &args, true)
+            let caller = authenticated_caller(state, request.token.as_deref(), request.card);
+            let job_id = match request.argv.as_slice() {
+                [queue, action, id, ..]
+                    if queue == "queue"
+                        && matches!(action.as_str(), "priority" | "cancel")
+                        && rounds_core::result::job_id_kind(id).is_some() =>
+                {
+                    Some(id.as_str())
+                }
+                _ => None,
+            };
+            let outcome = if request.schema != "rounds.serve-request/1" {
+                Err(error(64, "invalid socket request schema"))
+            } else if let Some(caller) = &caller {
+                match request.argv.as_slice() {
+                    [command, rest @ ..] if command == "queue" => {
+                        let args = rest.iter().map(OsString::from).collect::<Vec<_>>();
+                        queue_command(state, caller, &args, true)
+                    }
+                    [command] if command == "status" => super::local::socket_status(state, caller),
+                    _ => Err(error(64, "unsupported socket command")),
+                }
             } else {
-                Err(error(64, "unsupported socket command"))
+                Err(error(2, "invalid or missing role token"))
             };
             let code = outcome.as_ref().map_or_else(|err| err.code, |_| 0);
-            let audit = if code == 0 && is_cancel(&request.argv) {
-                Ok(())
-            } else {
-                state.audit(&request.caller, None, &request.argv, code)
+            let audit = match &caller {
+                Some(_) if code == 0 && is_cancel(&request.argv) => Ok(()),
+                Some(caller) => state.audit(caller, job_id, &request.argv, code),
+                None => state.audit_unauthenticated(job_id, &request.argv, code),
             };
-            match audit {
-                Ok(()) => outcome,
-                Err(err) => Err(err.into()),
-            }
+            audit.map_err(Error::from).and(outcome)
         }
         Err(err) => Err(error(64, err.to_string())),
     };
@@ -369,12 +423,183 @@ mod tests {
 
     const FIXTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
+    const WORKER_TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COORDINATOR_TOKEN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn write_token(state: &State, token: &str, role: &str, expires: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = token_path(state, token).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(
+            file,
+            &serde_json::json!({
+                "role": role, "subject": "fixture", "issued_utc": "2000-01-01T00:00:00Z", "expires_utc": expires,
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn serve_refuses_unauthenticated_callers() {
+        let (root, state) = review2_state("auth");
+        write_token(&state, COORDINATOR_TOKEN, "coordinator", "2001-01-01T00:00:00Z");
+        let bad_token = "c".repeat(64);
+        for token in [None, Some(bad_token.as_str()), Some(COORDINATOR_TOKEN)] {
+            let reply = socket_call(&state, token, &["queue", "list"], false);
+            assert_eq!(reply["exit_code"], 2);
+            assert!(
+                reply["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid or missing role token")
+            );
+        }
+        let path = token_path(&state, WORKER_TOKEN).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            socket_call(&state, Some(WORKER_TOKEN), &["queue", "list"], false)["exit_code"],
+            2
+        );
+        let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
+        assert_eq!(audit.lines().count(), 4);
+        for line in audit.lines() {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            assert!(entry["role"].is_null());
+            assert!(entry["agent"].is_null());
+            assert_eq!(entry["exit_code"], 2);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_authorizes_the_token_role() {
+        let (root, state) = review2_state("roles");
+        write_token(&state, COORDINATOR_TOKEN, "coordinator", "9999-01-01T00:00:00Z");
+        let command = ["queue", "priority", "build-20261204T000000Z-00000000", "3"];
+        assert_eq!(
+            socket_call(&state, Some(WORKER_TOKEN), &["queue", "list"], false)["exit_code"],
+            0
+        );
+        let refused = socket_call(&state, Some(WORKER_TOKEN), &command, false);
+        assert_eq!(refused["exit_code"], 2);
+        assert!(
+            refused["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("queue priority requires coordinator")
+        );
+        let authorized = socket_call(&state, Some(COORDINATOR_TOKEN), &command, false);
+        assert_eq!(authorized["exit_code"], 2);
+        assert!(authorized["stderr"].as_str().unwrap().contains("job is not waiting"));
+        let forged = socket_call(&state, Some(WORKER_TOKEN), &command, true);
+        assert_eq!(forged, refused);
+
+        let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
+        let entry: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+        assert_eq!(entry["role"], "worker");
+        assert_eq!(entry["agent"], "fixture");
+        assert_eq!(entry["card"], 503);
+        assert!(!audit.contains(WORKER_TOKEN));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_token_paths_do_not_disclose_the_bearer() {
+        let (root, state) = review2_state("token-path");
+        let tokens = state.path("state/tokens").unwrap();
+        for entry in fs::read_dir(tokens).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(!path.to_string_lossy().contains(WORKER_TOKEN));
+        }
+        assert_eq!(
+            socket_call(&state, Some(WORKER_TOKEN), &["queue", "list"], false)["exit_code"],
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_audits_targeted_jobs_and_unsupported_schema() {
+        use rounds_core::result::{Document, Pending};
+
+        let (root, state) = review2_state("job-audit");
+        write_token(&state, COORDINATOR_TOKEN, "coordinator", "9999-01-01T00:00:00Z");
+        let fixture: Document =
+            serde_json::from_str(include_str!("../../../tests/fixtures/results/build.json")).unwrap();
+        let pending = Pending::from(&fixture);
+        let id = pending.job_id.clone();
+        state.scheduler().unwrap().submit(pending, None).unwrap();
+
+        let priority = ["queue", "priority", &id, "3"];
+        assert_eq!(
+            socket_call(&state, Some(COORDINATOR_TOKEN), &priority, false)["exit_code"],
+            0
+        );
+        assert_eq!(
+            socket_call(&state, Some(WORKER_TOKEN), &priority, false)["exit_code"],
+            2
+        );
+        assert_eq!(socket_call(&state, None, &priority, false)["exit_code"], 2);
+        let reply = socket_frame(
+            &state,
+            serde_json::json!({
+                "schema": "unsupported", "json": true, "argv": priority, "card": 503, "token": COORDINATOR_TOKEN,
+            }),
+        );
+        assert_eq!(reply["exit_code"], 64);
+        assert_eq!(
+            socket_call(&state, Some(COORDINATOR_TOKEN), &["queue", "cancel", &id], false)["exit_code"],
+            0
+        );
+
+        let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
+        let entries: Vec<Value> = audit.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(entries.len(), 5);
+        for (entry, code) in entries.iter().zip([0, 2, 2, 64, 0]) {
+            assert_eq!(entry["job_id"], id);
+            assert_eq!(entry["exit_code"], code);
+        }
+        assert_eq!(entries[3]["argv"], serde_json::json!(priority));
+        assert_eq!(entries[3]["role"], "coordinator");
+        assert_eq!(entries[3]["agent"], "fixture");
+        assert_eq!(entries[3]["card"], 503);
+        assert_eq!(entries[4]["cancelled"], "waiting");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn socket_call(state: &State, token: Option<&str>, argv: &[&str], forged: bool) -> Value {
+        let mut frame = serde_json::json!({
+            "schema": "rounds.serve-request/1", "json": true, "argv": argv, "card": 503,
+        });
+        if let Some(token) = token {
+            frame["token"] = serde_json::json!(token);
+        }
+        if forged {
+            frame["caller"] = serde_json::json!({"role": "coordinator", "agent": "spoofed", "card": null});
+        }
+        socket_frame(state, frame)
+    }
+
+    fn socket_frame(state: &State, frame: Value) -> Value {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        writeln!(client, "{frame}").unwrap();
+        request(state, server, FIXTURE_TIMEOUT).unwrap();
+        serde_json::from_reader(client).unwrap()
+    }
+
     #[test]
     fn private_single_socket_serves_queue_and_shuts_down() {
         let root = std::env::temp_dir().join(format!("rounds-socket-{}", std::process::id()));
         fs::create_dir_all(root.join("src/.git")).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
+        write_token(&state, WORKER_TOKEN, "worker", "9999-01-01T00:00:00Z");
         let path = state.path("state/rounds.sock").unwrap();
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -393,7 +618,7 @@ mod tests {
                 socket.set_read_timeout(Some(FIXTURE_TIMEOUT)).unwrap();
                 socket
                     .write_all(
-                        br#"{"schema":"rounds.serve-request/1","json":false,"caller":{"role":"worker","agent":"fixture","card":null},"argv":["queue","list","--all"]}
+                        br#"{"schema":"rounds.serve-request/1","json":false,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","argv":["queue","list","--all"]}
 "#,
                     )
                     .unwrap();
@@ -419,7 +644,8 @@ mod tests {
         fs::create_dir_all(root.join("src/.git")).unwrap();
         fs::create_dir(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
-        let command = br#"{"schema":"rounds.serve-request/1","json":true,"caller":{"role":"worker","agent":"fixture","card":null},"argv":["bogus"]}"#;
+        write_token(&state, WORKER_TOKEN, "worker", "9999-01-01T00:00:00Z");
+        let command = br#"{"schema":"rounds.serve-request/1","json":true,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","argv":["bogus"]}"#;
         for (frame, audited) in [
             (None, false),
             (Some((REQUEST_LIMIT, false)), false),
@@ -465,10 +691,11 @@ mod tests {
         fs::create_dir_all(root.join("src/.git")).unwrap();
         fs::create_dir_all(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
+        write_token(&state, WORKER_TOKEN, "worker", "9999-01-01T00:00:00Z");
         (root, state)
     }
 
-    const REVIEW2_LIST: &[u8] = br#"{"schema":"rounds.serve-request/1","json":true,"caller":{"role":"worker","agent":"fixture","card":null},"argv":["queue","list"]}
+    const REVIEW2_LIST: &[u8] = br#"{"schema":"rounds.serve-request/1","json":true,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","argv":["queue","list"]}
 "#;
 
     /// 4.16: at most 16 connections at a time; the 17th waits in the backlog
@@ -588,7 +815,7 @@ mod tests {
             let frame = serde_json::json!({
                 "schema": "rounds.serve-request/1",
                 "json": true,
-                "caller": {"role":"worker", "agent":"fixture", "card":null},
+                "token": WORKER_TOKEN,
                 "argv": argv,
             });
             writeln!(client, "{frame}").unwrap();

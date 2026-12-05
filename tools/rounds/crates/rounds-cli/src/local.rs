@@ -609,6 +609,10 @@ pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
     Ok(output)
 }
 
+pub(super) fn socket_status(state: &State, caller: &Caller) -> Result<String, Error> {
+    execute(state, caller, Command::Overview, true)
+}
+
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
     match command {
         Command::Retry(_) | Command::Result(_) | Command::RunnerCheck(_) => {

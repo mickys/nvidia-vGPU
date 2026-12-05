@@ -338,7 +338,7 @@ impl Scheduler<'_> {
     }
 
     pub fn priority(&self, caller: &Caller, id: &str, priority: u8) -> io::Result<()> {
-        if caller.role != Role::Coordinator {
+        if !matches!(caller.role, Role::Coordinator | Role::Owner) {
             return Err(denied("queue priority requires coordinator"));
         }
         if priority > 9 {
@@ -356,8 +356,9 @@ impl Scheduler<'_> {
         let path = queue_path(id)?;
         let state = self.state();
         let queued: Option<Value> = read_json(&state.path(&path)?)?;
-        if caller.role != Role::Coordinator && !queued.as_ref().is_some_and(|entry| entry["submitter"] == caller.agent)
-        {
+        let can_cancel_own = matches!(caller.role, Role::Worker | Role::Fixer | Role::Reviewer)
+            && queued.as_ref().is_some_and(|entry| entry["submitter"] == caller.agent);
+        if !matches!(caller.role, Role::Coordinator | Role::Owner) && !can_cancel_own {
             return Err(denied("cancellation requires coordinator or waiting-job submitter"));
         }
         if queued.is_none() {
