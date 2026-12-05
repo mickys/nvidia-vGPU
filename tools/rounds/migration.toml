@@ -898,10 +898,10 @@ lines = 161
 purpose = "Exercise title-bar dragging and attribute failures to hit testing, input or move-loop state."
 callers = ["doc:windrivers2/notes/g03-flip-soak-20261129.md", "doc:windrivers2/notes/g03-only-display-drag-20261130.md"]
 dest_kind = "guest-runner"
+# Offline coverage in window_drag_checked_manifest_dispatch and failed_drag_with_delivered_input_is_retained_and_fails.
 dest_detail = "desktop window drag qualification"
 owner_card = "PT-36"
 status = "ported"
-evidence = "window_drag_checked_manifest_dispatch; failed_drag_with_delivered_input_is_retained_and_fails"
 
 [[script]]
 path = "windrivers2/tools/compare_tutorial07_paired_frames.py"
