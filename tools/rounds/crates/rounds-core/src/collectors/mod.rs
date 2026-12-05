@@ -1,6 +1,7 @@
 pub mod bc_decode;
 pub mod browser_etw;
 pub mod browser_module_identity;
+pub mod ci_bookmark;
 pub mod desktop_baseline;
 pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
@@ -16,6 +17,7 @@ pub mod present_phase;
 pub mod present_ratio;
 pub mod raw_etl;
 mod replay_json;
+pub mod strict_firefox;
 pub mod tutorial07_paired_frames;
 pub mod va_history;
 pub mod visible_canvas;

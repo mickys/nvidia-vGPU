@@ -1613,6 +1613,7 @@ fn run() -> io::Result<()> {
             continue;
         }
         let mut guest = Windows {
+            boot_id: boot_id.clone(),
             root: root.into(),
             scratch,
             trace_names: Vec::new(),
@@ -1663,6 +1664,7 @@ fn run() -> io::Result<()> {
 }
 
 struct Windows {
+    boot_id: String,
     root: PathBuf,
     scratch: PathBuf,
     trace_names: Vec<String>,

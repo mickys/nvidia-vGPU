@@ -421,6 +421,7 @@ impl Windows {
                 };
                 Ok(json!({"installer_exit":output.exit_code,"reboot_required":output.exit_code == 3,"published_name":published}).into())
             }
+            "eventlog" if args.get("action").is_some() => self.ci_eventlog(arguments(args)?, started, timeout),
             "eventlog" => portable::export_eventlog(args, &self.scratch, |program, args| {
                 self.successful(program, args, started, timeout).map(|_| ())
             }),
@@ -567,6 +568,54 @@ impl Windows {
             return Ok(json!({"reboot_required":true,"raw_sha256":raw_sha256}));
         }
         rounds_runner::portable::verifier_query(&text(&output.stdout), raw_sha256).map_err(|_| tool_failed(&output))
+    }
+
+    fn ci_eventlog(
+        &self,
+        request: portable::CiEventlog,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
+        use portable::CiEventlog;
+        use rounds_core::collectors::ci_bookmark::{Bookmark, CHANNEL};
+        use std::time::SystemTime;
+
+        let read = |limit| {
+            let output = self.successful(
+                "wevtutil.exe",
+                vec![
+                    "qe".into(),
+                    CHANNEL.into(),
+                    "/rd:true".into(),
+                    "/c:1".into(),
+                    "/f:xml".into(),
+                ],
+                started,
+                limit,
+            )?;
+            let bookmark = Bookmark::from_xml(self.boot_id.clone(), &text(&output.stdout))
+                .ok_or_else(|| Failure::new(ErrorCode::ToolFailed, "missing or invalid CI bookmark"))?;
+            Ok::<_, Failure>((bookmark, SystemTime::now()))
+        };
+        let bookmark = match request {
+            CiEventlog::Bookmark {
+                before: None,
+                capture_end_utc: None,
+            } => read(timeout)?.0,
+            CiEventlog::Bookmark {
+                before: Some(before),
+                capture_end_utc: Some(end),
+            } if before.valid() && before.boot_id == self.boot_id => {
+                portable::ending_ci_bookmark(&before, &end, || started.elapsed(), timeout, read, std::thread::sleep)?
+            }
+            CiEventlog::Export { before, after } if before.boot_id == self.boot_id => {
+                return portable::export_ci(&before, &after, &self.scratch, |args| {
+                    self.successful("wevtutil.exe", args, started, timeout).map(|_| ())
+                });
+            }
+            _ => return Err(bad("invalid CI bookmark arguments or boot")),
+        };
+        Ok(json!(bookmark).into())
     }
 
     fn trace(&mut self, trace: Trace, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
