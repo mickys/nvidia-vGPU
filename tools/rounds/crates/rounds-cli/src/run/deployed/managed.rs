@@ -1,4 +1,4 @@
-use super::{Deployment, job_id};
+use super::{Deployment, host::Edi, job_id};
 use crate::local::{error, json_output};
 use rounds_core::base::{
     build::{BuildRequest, HostReply, SLOTS},
@@ -8,8 +8,8 @@ use rounds_core::job::Job;
 use rounds_core::queue::{self, LeasedSlot};
 use rounds_core::result::{Caller, Evidence, InfraEvent, Inputs, Pending, Role, Status};
 use rounds_core::state::{State, invalid, utc_now};
-use rounds_core::work::Error;
-use serde_json::json;
+use rounds_core::work::{Error, ErrorDetail};
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -23,12 +23,18 @@ pub(crate) enum Action<'a> {
     },
     Define(&'a str),
     Start(&'a str),
+    Reset(&'a str),
+    Stop(&'a str, Option<&'a str>),
+    ChildStatus(&'a str),
+    SlotStatus(Option<&'a str>),
+    CustodyTake(&'a str),
+    CustodyShow,
     Publish(&'a str),
     List,
 }
 
 pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, Error> {
-    let bad = || error(64, "invalid base or slot arguments");
+    let bad = || error(64, "invalid base, child, custody or slot arguments");
     let args = args
         .iter()
         .map(|arg| arg.to_str().ok_or_else(bad))
@@ -48,6 +54,17 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, Error> {
         }
         ["slot", "define", slot] if SLOTS.contains(slot) => Ok(Action::Define(slot)),
         ["child", "start", slot] if SLOTS.contains(slot) => Ok(Action::Start(slot)),
+        ["child", "reset", slot] if SLOTS.contains(slot) => Ok(Action::Reset(slot)),
+        ["child", "stop", slot, opts @ ..]
+            if SLOTS.contains(slot) && matches!(opts, [] | ["--hard"] | ["--require-clean"]) =>
+        {
+            Ok(Action::Stop(slot, opts.first().copied()))
+        }
+        ["child", "status", slot] if SLOTS.contains(slot) => Ok(Action::ChildStatus(slot)),
+        ["slot", "status", slot] if SLOTS.contains(slot) => Ok(Action::SlotStatus(Some(slot))),
+        ["slot", "status"] => Ok(Action::SlotStatus(None)),
+        ["custody", "take", "--reason", reason] if !reason.trim().is_empty() => Ok(Action::CustodyTake(reason)),
+        ["custody", "show"] => Ok(Action::CustodyShow),
         ["base", "publish", id] => Ok(Action::Publish(id)),
         ["base", "list"] => Ok(Action::List),
         _ => Err(bad()),
@@ -70,9 +87,49 @@ pub(crate) fn execute(
     caller: &Caller,
     action: Action<'_>,
     json_mode: bool,
+    completed_job: &mut Option<String>,
 ) -> Result<(String, u8), Error> {
-    if !matches!(action, Action::List) && !matches!(caller.role, Role::Coordinator | Role::Owner) {
-        return Err(error(2, "base and slot mutations require a coordinator"));
+    if !matches!(action, Action::List | Action::CustodyShow | Action::SlotStatus(_))
+        && !matches!(caller.role, Role::Coordinator | Role::Owner)
+    {
+        let reason = match action {
+            Action::Build { .. } | Action::Publish(_) | Action::Define(_) | Action::Start(_) => {
+                "base and slot mutations require a coordinator"
+            }
+            _ => "command requires a coordinator",
+        };
+        return Err(error(2, reason));
+    }
+    match action {
+        Action::CustodyShow => {
+            let custody = custody_record(state)?;
+            if !json_mode {
+                let summary = match &custody {
+                    Some(record) => format!(
+                        "Custody taken by {} (Edi seq {})\n",
+                        record["agent"].as_str().unwrap_or("unknown"),
+                        record["edi_seq"]
+                    ),
+                    None => "Custody not taken\n".into(),
+                };
+                return Ok((summary, 0));
+            }
+            return Ok((
+                json_output(&json!({
+                    "schema":"rounds.custody-show/1","taken":custody.is_some(),"custody":custody,"exit_code":0
+                }))?,
+                0,
+            ));
+        }
+        Action::Reset(_) | Action::Stop(..) => {
+            if !state.path("state/custody.json")?.try_exists()? {
+                return Err(error(2, "custody not taken (10.2)"));
+            }
+        }
+        Action::CustodyTake(_) | Action::ChildStatus(_) | Action::SlotStatus(_) => {
+            return coordinator_host(state, caller, action, &Deployment::load_edi(state)?, json_mode);
+        }
+        _ => {}
     }
     let deployment = Deployment::load(state)?;
     let (kind, request, no_wait) = match action {
@@ -92,6 +149,11 @@ pub(crate) fn execute(
         }
         Action::Define(slot) => ("child", json!({"slot":slot,"action":"define"}), false),
         Action::Start(slot) => ("child", json!({"slot":slot,"action":"start"}), false),
+        Action::Reset(slot) => ("child", json!({"slot":slot,"action":"reset"}), false),
+        Action::Stop(slot, option) => ("child", json!({"slot":slot,"action":"stop","option":option}), false),
+        Action::CustodyTake(_) | Action::CustodyShow | Action::ChildStatus(_) | Action::SlotStatus(_) => {
+            unreachable!("handled before job creation")
+        }
         Action::Publish(id) => {
             let reply = deployment
                 .settings
@@ -135,12 +197,111 @@ pub(crate) fn execute(
         ));
     }
     let result = queue::run_local(state, &deployment, spec, None).map_err(job_error)?;
+    if matches!(action, Action::Reset(_) | Action::Stop(..)) {
+        *completed_job = Some(result.job_id.clone());
+    }
     let text = if json_mode {
         json_output(&result)?
     } else {
         format!("{} {}\n", result.job_id, result.summary)
     };
     Ok((text, result.exit_code))
+}
+
+fn custody_record(state: &State) -> Result<Option<Value>, Error> {
+    match fs::read(state.path("state/custody.json")?) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|err| error(70, format!("invalid custody record: {err}"))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn coordinator_host(
+    state: &State,
+    caller: &Caller,
+    action: Action<'_>,
+    edi: &Edi,
+    json_mode: bool,
+) -> Result<(String, u8), Error> {
+    let request = |args: &[&str]| edi.request(args, &[], Duration::from_secs(120)).map_err(job_error);
+    match action {
+        Action::CustodyTake(reason) => take_custody(state, caller, reason, json_mode, request),
+        Action::ChildStatus(slot) | Action::SlotStatus(Some(slot)) => {
+            let reply = request(&["child", "status", slot])?;
+            if !json_mode && reply.exit == 0 {
+                return Ok((slot_summary(&reply.data), 0));
+            }
+            host_output(reply, json_mode)
+        }
+        Action::SlotStatus(None) => {
+            let mut reply = request(&["status"])?;
+            if reply.exit == 0 {
+                let slots = reply.data["slots"]
+                    .as_array_mut()
+                    .ok_or_else(|| error(4, "missing host slots"))?;
+                slots.retain(|entry| entry["slot"] != "c00");
+                if !json_mode {
+                    return Ok((slots.iter().map(slot_summary).collect(), 0));
+                }
+            }
+            host_output(reply, json_mode)
+        }
+        _ => unreachable!("not a coordinator host command"),
+    }
+}
+
+fn slot_summary(data: &Value) -> String {
+    let slot = data["slot"].as_str().unwrap_or("unknown");
+    let domain_state = data["domain_state"].as_str().unwrap_or("unknown");
+    let child = data["child"]["id"].as_str().unwrap_or("no child");
+    format!("{slot}: {domain_state} ({child})\n")
+}
+
+fn take_custody(
+    state: &State,
+    caller: &Caller,
+    reason: &str,
+    json_mode: bool,
+    request: impl FnOnce(&[&str]) -> Result<HostReply, Error>,
+) -> Result<(String, u8), Error> {
+    let _lock = state.lock("custody", Duration::from_secs(120)).map_err(job_error)?;
+    let reply = request(&["custody", "take", "--reason", reason, "--agent", &caller.agent])?;
+    if reply.exit == 2 && reply.data["findings"].is_array() {
+        let findings: Vec<String> = serde_json::from_value(reply.data["findings"].clone())
+            .map_err(|err| error(4, format!("invalid host custody findings: {err}")))?;
+        let mut refused = error(2, format!("custody check failed\n{}", findings.join("\n")));
+        refused.detail = Some(ErrorDetail::Custody { findings });
+        return Err(refused);
+    }
+    if reply.exit != 0 {
+        return host_output(reply, json_mode);
+    }
+    let seq = reply.data["seq"]
+        .as_u64()
+        .filter(|seq| *seq > 0)
+        .ok_or_else(|| error(4, "missing host custody event sequence"))?;
+    let custody = match custody_record(state)? {
+        Some(record) if reply.data["already"] == true && record["edi_seq"] == seq => record,
+        Some(_) => return Err(error(70, "local custody record differs from the host event")),
+        None => {
+            let record = json!({
+                "schema":"rounds.custody/1","taken_utc":utc_now(),"agent":caller.agent,"reason":reason,
+                "edi_seq":seq,"slots":SLOTS,"builder":"c00"
+            });
+            state.json("state/custody.json", &record)?;
+            record
+        }
+    };
+    Ok((
+        if json_mode {
+            json_output(&custody)?
+        } else {
+            format!("custody taken (Edi seq {seq})\n")
+        },
+        0,
+    ))
 }
 
 fn host_output(reply: HostReply, json_mode: bool) -> Result<(String, u8), Error> {

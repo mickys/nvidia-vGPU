@@ -386,38 +386,60 @@ fn completion_status(class: Class) -> Status {
 }
 
 impl Deployment<'_> {
-    pub(super) fn execute_start(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+    pub(super) fn execute_child(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
         let [lease] = slots else {
-            return Err(invalid("child start requires one slot lease"));
+            return Err(invalid("child operation requires one slot lease"));
         };
         let since = job.slot_journal_since(&lease.slot).to_owned();
         let mut stop_fault = None;
-        let result = start_leased(
-            self.state,
-            &mut |args, timeout| match args {
-                ["child", "reset", slot, released_utc] => self.settings.edi.mutate_child(
-                    self.state,
-                    slot,
-                    "reset",
-                    Some(*released_utc).filter(|time| !time.is_empty()),
-                    timeout,
-                ),
-                ["child", "stop", slot, "--hard"] => {
-                    let reply = self
-                        .settings
+        let request = &mut |args: &[&str], timeout| match args {
+            ["child", "reset", slot, released_utc] => self.settings.edi.mutate_child(
+                self.state,
+                slot,
+                "reset",
+                Some(*released_utc).filter(|time| !time.is_empty()),
+                timeout,
+            ),
+            ["child", "stop", slot, modes @ ..] => {
+                let reply =
+                    self.settings
                         .edi
-                        .stop_request(self.state, slot, &since, "--hard", timeout)?;
-                    if reply.exit == 2 && !reply.data["stop_fault"].is_null() {
-                        stop_fault = Some(serde_json::from_value(reply.data["stop_fault"].clone())?);
-                    }
-                    Ok(reply)
+                        .stop_request(self.state, slot, &since, modes.first().copied(), timeout)?;
+                if reply.exit == 2 && !reply.data["stop_fault"].is_null() {
+                    stop_fault = Some(serde_json::from_value(reply.data["stop_fault"].clone())?);
                 }
-                ["child", ..] => self.settings.edi.child_request(self.state, &lease.slot, args, timeout),
-                _ => self.settings.edi.request(args, &[], timeout),
-            },
-            lease,
-            job,
-        );
+                Ok(reply)
+            }
+            ["child", ..] => self.settings.edi.child_request(self.state, &lease.slot, args, timeout),
+            _ => self.settings.edi.request(args, &[], timeout),
+        };
+        let doc = job.result_mut();
+        if doc.request["slot"] != lease.slot {
+            return Err(invalid("child request does not match the slot lease"));
+        }
+        let option = match &doc.request["option"] {
+            Value::Null => None,
+            Value::String(option) if matches!(option.as_str(), "--hard" | "--require-clean") => Some(option.clone()),
+            _ => return Err(invalid("invalid child stop option")),
+        };
+        let result = match doc.request["action"].as_str() {
+            Some("start") => start_leased(self.state, request, lease, job),
+            Some("reset") => child_leased(request, lease, job, "reset", |request, id, slot, job| {
+                let exit = reset_child(self.state, request, id, slot, job)?;
+                Ok((
+                    one_step_class(exit),
+                    Outcome {
+                        host_exit: exit,
+                        attempts: 1,
+                        ..Outcome::default()
+                    },
+                ))
+            }),
+            Some("stop") => child_leased(request, lease, job, "stop", |request, _, slot, _| {
+                Ok(stop_child(request, slot, option.as_deref()))
+            }),
+            _ => Err(invalid("invalid child action")),
+        };
         if let Some(fault) = stop_fault {
             job.record_stop_fault(fault)?;
             crate::runner_check::capture_stop_veto(self.state, &lease.slot, job)?;
@@ -470,6 +492,113 @@ fn start_leased(
     lease: &LeasedSlot,
     job: &mut Job<'_>,
 ) -> io::Result<(Status, String)> {
+    child_leased(request, lease, job, "start", |request, id, slot, job| {
+        let reset_exit = if lease.reset && !job.cancellation_requested()? {
+            reset_child(state, request, id, slot, job)?
+        } else {
+            0
+        };
+        let (class, outcome) = if reset_exit == 0 {
+            let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
+            let mut retirement = None;
+            start(
+                state,
+                request,
+                id,
+                slot,
+                deadline,
+                |delay| {
+                    if delay.is_zero() {
+                        // Subscribe before child start so a retirement during the refusal is visible.
+                        drop(retirement.take());
+                        retirement = JobRetirement::watch(state, id).ok();
+                    }
+                    let until = Instant::now() + delay;
+                    while Instant::now() < until {
+                        if job.cancellation_requested()? || job.host_interruption_requested()? {
+                            return Ok(false);
+                        }
+                        let interval = Duration::from_secs(1).min(until.saturating_duration_since(Instant::now()));
+                        if interval.is_zero() {
+                            break;
+                        }
+                        if let Some(watch) = &retirement {
+                            match watch.wait(interval) {
+                                Ok(true) => break,
+                                Ok(false) => {}
+                                Err(_) => retirement = None,
+                            }
+                        } else {
+                            std::thread::sleep(interval);
+                        }
+                    }
+                    Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
+                },
+                || {
+                    job.catch_up_host_journal()?;
+                    Ok(!job.host_interruption_requested()?)
+                },
+            )?
+        } else {
+            (
+                Class::Failed,
+                Outcome {
+                    host_exit: reset_exit,
+                    ..Outcome::default()
+                },
+            )
+        };
+        Ok((class, outcome))
+    })
+}
+
+fn one_step_class(exit: u8) -> Class {
+    match exit {
+        0 => Class::Ready,
+        64 => Class::Internal,
+        _ => Class::Failed,
+    }
+}
+
+fn stop_child(request: &mut Request<'_>, slot: &str, option: Option<&str>) -> (Class, Outcome) {
+    let mut args = vec!["child", "stop", slot];
+    args.extend(option);
+    let hard = option == Some("--hard");
+    let limit = if hard { HOST_LIMIT } else { Duration::from_secs(300) };
+    let reply = request(&args, limit);
+    let exit = reply.as_ref().map_or(1, |reply| reply.exit);
+    let mut outcome = Outcome {
+        host_exit: exit,
+        attempts: 1,
+        ..Outcome::default()
+    };
+    if reply.as_ref().err().and_then(foreign_change).is_some() {
+        return (Class::Foreign, outcome);
+    }
+    let class = if hard && exit == 1 {
+        Class::Uncertain
+    } else {
+        one_step_class(exit)
+    };
+    if exit != 0 {
+        let timed_out = reply.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut);
+        let detail = match reply {
+            Ok(reply) => json!(reply.refused_reason.or(reply.error)),
+            Err(err) => json!(err.to_string()),
+        };
+        let kind = if timed_out { "timeout" } else { "host-command-failed" };
+        outcome.events.push(event(kind, "host child stop", detail, None));
+    }
+    (class, outcome)
+}
+
+fn child_leased(
+    request: &mut Request<'_>,
+    lease: &LeasedSlot,
+    job: &mut Job<'_>,
+    action: &str,
+    run: impl FnOnce(&mut Request<'_>, &str, &str, &mut Job<'_>) -> io::Result<(Class, Outcome)>,
+) -> io::Result<(Status, String)> {
     let slot = &lease.slot;
     let id = job.result_mut().job_id.clone();
     job.record_resource(rounds_core::recovery::Resource {
@@ -479,61 +608,7 @@ fn start_leased(
     })?;
     let mut refusal = None;
     let request = &mut |args: &[&str], timeout| remember_refusal(request, &mut refusal, args, timeout);
-    let reset_exit = if lease.reset && !job.cancellation_requested()? {
-        reset_child(state, request, &id, slot, job)?
-    } else {
-        0
-    };
-    let (mut class, mut outcome) = if reset_exit == 0 {
-        let deadline = Instant::now() + START_LIMIT * ATTEMPTS;
-        let mut retirement = None;
-        start(
-            state,
-            request,
-            &id,
-            slot,
-            deadline,
-            |delay| {
-                if delay.is_zero() {
-                    // Subscribe before child start so a retirement during the refusal is visible.
-                    drop(retirement.take());
-                    retirement = JobRetirement::watch(state, &id).ok();
-                }
-                let until = Instant::now() + delay;
-                while Instant::now() < until {
-                    if job.cancellation_requested()? || job.host_interruption_requested()? {
-                        return Ok(false);
-                    }
-                    let interval = Duration::from_secs(1).min(until.saturating_duration_since(Instant::now()));
-                    if interval.is_zero() {
-                        break;
-                    }
-                    if let Some(watch) = &retirement {
-                        match watch.wait(interval) {
-                            Ok(true) => break,
-                            Ok(false) => {}
-                            Err(_) => retirement = None,
-                        }
-                    } else {
-                        std::thread::sleep(interval);
-                    }
-                }
-                Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
-            },
-            || {
-                job.catch_up_host_journal()?;
-                Ok(!job.host_interruption_requested()?)
-            },
-        )?
-    } else {
-        (
-            Class::Failed,
-            Outcome {
-                host_exit: reset_exit,
-                ..Outcome::default()
-            },
-        )
-    };
+    let (mut class, mut outcome) = run(request, &id, slot, job)?;
     let guard_refused = refusal.is_some();
     if let Some(refusal) = refusal {
         class = Class::Foreign;
@@ -546,7 +621,8 @@ fn start_leased(
     let status = completion_status(class);
     let after = match class {
         Class::Foreign if guard_refused => "unknown",
-        Class::Ready => "running",
+        Class::Ready if action == "start" => "running",
+        Class::Ready => "shut off",
         Class::Ended | Class::Running | Class::Foreign | Class::Timeout | Class::Reconcile | Class::Destroyed => {
             "shut off"
         }
@@ -555,7 +631,7 @@ fn start_leased(
     result.block.insert(
         "child".into(),
         json!({
-            "slot":slot,"action":"start","domain_state_before":"unknown","domain_state_after":after,
+            "slot":slot,"action":action,"domain_state_before":"unknown","domain_state_after":after,
             "attempts":outcome.attempts,"host_exit":outcome.host_exit,"runner_check":null
         }),
     );
@@ -674,6 +750,26 @@ mod tests {
             0,
             json!({"contents":data,"sha256":rounds_core::sha256(data.as_bytes()).unwrap()}),
         )
+    }
+
+    #[test]
+    fn stop_timeout_quarantines_only_a_hard_stop() {
+        for (option, limit, expected) in [
+            ("--hard", Duration::from_secs(120), Status::Quarantined),
+            ("--require-clean", Duration::from_secs(300), Status::Infra),
+        ] {
+            let (class, outcome) = stop_child(
+                &mut |args, timeout| {
+                    assert_eq!(args, ["child", "stop", "c04", option]);
+                    assert_eq!(timeout, limit);
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "deadline"))
+                },
+                "c04",
+                Some(option),
+            );
+            assert_eq!(completion_status(class), expected);
+            assert_eq!(outcome.events[0].kind, "timeout");
+        }
     }
 
     #[test]

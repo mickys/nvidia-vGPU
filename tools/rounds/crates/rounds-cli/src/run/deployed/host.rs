@@ -152,7 +152,7 @@ impl Edi {
         since: &str,
         timeout: Duration,
     ) -> io::Result<Option<rounds_core::host::xid::StopFault>> {
-        let reply = self.stop_request(state, slot, since, "--require-clean", timeout)?;
+        let reply = self.stop_request(state, slot, since, Some("--require-clean"), timeout)?;
         stop_fault(reply)
     }
 
@@ -161,24 +161,15 @@ impl Edi {
         state: &State,
         slot: &str,
         since: &str,
-        mode: &str,
+        mode: Option<&str>,
         timeout: Duration,
-    ) -> io::Result<rounds_core::base::build::HostReply> {
+    ) -> io::Result<HostReply> {
         let since =
             rounds_core::state::parse_utc_seconds(since).ok_or_else(|| invalid("invalid job journal boundary"))?;
-        self.child_request(
-            state,
-            slot,
-            &[
-                "child",
-                "stop",
-                slot,
-                "--since-us",
-                &since.as_micros().to_string(),
-                mode,
-            ],
-            timeout,
-        )
+        let since_us = since.as_micros().to_string();
+        let mut args = vec!["child", "stop", slot, "--since-us", &since_us];
+        args.extend(mode);
+        self.child_request(state, slot, &args, timeout)
     }
 }
 

@@ -26,6 +26,9 @@ pub struct Error {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ErrorDetail {
+    Custody {
+        findings: Vec<String>,
+    },
     InvalidResult {
         path: PathBuf,
         problem: String,
