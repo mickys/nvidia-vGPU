@@ -1,0 +1,11 @@
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Display"/>
+      <EventID>4101</EventID>
+      <Level>3</Level>
+      <TimeCreated SystemTime="2026-12-05T05:10:00.0000000Z"/>
+    </System>
+    <EventData><Data>osvgpu</Data></EventData>
+  </Event>
+</Events>

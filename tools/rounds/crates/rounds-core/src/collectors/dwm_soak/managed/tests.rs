@@ -244,3 +244,47 @@ fn uses_wmi_offset_and_subseconds_for_utc_boot_time() {
     assert_eq!(boot_filetime("20261205084212.123456+***"), None);
     assert_eq!(boot_filetime("20260230084212.123456+000"), None);
 }
+
+#[test]
+fn end_verdict_requires_matching_umd_path() {
+    let mut record = receipt();
+    record.end.dwm[0].modules[0].path = r"C:\Other\osvgpu-wddm-umd.dll".into();
+    assert!(
+        problems(&record)
+            .iter()
+            .any(|message| message.contains("has not loaded"))
+    );
+}
+
+#[test]
+fn end_verdict_requires_matching_umd_digest() {
+    let mut record = receipt();
+    record.end.dwm[0].modules[0].sha256 = "b".repeat(64);
+    assert!(
+        problems(&record)
+            .iter()
+            .any(|message| message.contains("has not loaded"))
+    );
+}
+
+#[test]
+fn end_verdict_requires_matching_driver_version() {
+    let mut record = receipt();
+    record.end.driver_version = "old".into();
+    assert!(
+        problems(&record)
+            .iter()
+            .any(|message| message.contains("driver version"))
+    );
+}
+
+#[test]
+fn end_verdict_requires_zero_problem_code() {
+    let mut record = receipt();
+    record.end.problem_code = 43;
+    assert!(
+        problems(&record)
+            .iter()
+            .any(|message| message.contains("problem code 43"))
+    );
+}

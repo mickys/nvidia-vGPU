@@ -1,0 +1,25 @@
+Source inspection of windrivers2/tools/dwm_soak_shell.ps1 and dwm_soak_collect.ps1 at 781185e31.
+No guest execution. Judge-side sample records already exist in dwm-soak.jsonl.
+
+Console: emit begin, then execute at least one full cycle of start, search, settings, drag.
+Repeat full cycles until the elapsed time meets Seconds, then emit end with the cycle count.
+Start sends Win and checks StartMenuExperienceHost or SearchHost. Search sends Win+S,
+waits for SearchHost, types NOTEPAD and dismisses it. Display Settings opens
+ms-settings:display and checks the foreground owner and SystemSettings process.
+Drag opens charmap and drags its title bar on every attached screen, after checking ownership.
+A successful drag moves at least 45 px right and 25 px down. Every record includes
+the step outcome, detail, UTC and DWM identities. Taskbar WM_NULL uses a 1 s timeout.
+The shell records -2 for missing taskbar, -1 for no response and elapsed ms otherwise.
+
+System: sample the display device's driver version and problem code. Enumerate DWM
+PID, creation time, session and loaded graphics modules. Sum Total Committed and
+Running Time by PID and adapter LUID, then label the LUIDs with registry descriptions.
+Application Error/1000, Application Hang and DWM warnings/errors since LastBootUpTime
+are collected with application identity. System Display/4101 and WER-SystemErrorReporting/1001
+and files written under Windows LiveKernelReports since this boot are recorded.
+
+Representative offline inputs are synthesized from the legacy Get-Counter sample paths,
+instance keys and values and Get-WinEvent provider, event ID, timestamp and property shape.
+dwm-provider-counters.csv represents those samples in typeperf CSV.
+dwm-provider-application.xml and dwm-provider-system.xml represent the corresponding records in RenderedXml.
+Actual Windows exchange replay is assigned to #500 (option A).

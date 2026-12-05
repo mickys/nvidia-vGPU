@@ -7,7 +7,6 @@ use std::io;
 use std::time::Instant;
 
 mod dwm;
-pub use dwm::Phase as DwmPhase;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Custody {
@@ -448,7 +447,7 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 return Ok(judgment);
             }
             let capture = if plan == Qualification::DwmSoak {
-                dwm::acquire(backend, runner, &request, child)?
+                dwm::acquire(runner, &request, child)?
             } else {
                 backend.acquire_qualification(runner, &request)?
             };

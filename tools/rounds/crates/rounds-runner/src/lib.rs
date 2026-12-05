@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod dwm;
 pub mod edge_activity;
 pub mod portable;
 pub mod qualification;

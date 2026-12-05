@@ -10,7 +10,7 @@ pub struct BrowserLauncher {
     pub birth_filetime: u64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "observe", rename_all = "lowercase", deny_unknown_fields)]
 pub enum DesktopObservation {
     Processes {
@@ -30,6 +30,15 @@ pub enum DesktopObservation {
     Invoke {
         start_id: u64,
         hwnd: u64,
+    },
+    #[serde(rename = "dwm-shell")]
+    DwmShell {
+        duration_ms: u64,
+    },
+    #[serde(rename = "dwm-end")]
+    DwmEnd {
+        instance_id: String,
+        boot_start: u64,
     },
 }
 

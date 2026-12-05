@@ -27,6 +27,7 @@ enum QualificationCase {
     DwmZero,
     DwmMissing,
     DwmWrongBoot,
+    DwmWrongSession,
     Pass,
     Negative,
     LaunchNegative,
@@ -65,7 +66,7 @@ impl Q {
     fn is_dwm(self) -> bool {
         matches!(
             self,
-            Self::DwmPass | Self::DwmZero | Self::DwmMissing | Self::DwmWrongBoot
+            Self::DwmPass | Self::DwmZero | Self::DwmMissing | Self::DwmWrongBoot | Self::DwmWrongSession
         )
     }
 
@@ -208,6 +209,15 @@ impl Write for Replay<'_> {
                 assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
                 assert_eq!(request["args"]["session"], "system");
                 self.calls.lock().unwrap().push("dwm-logon".into());
+            } else if request["op"] == "desktop" && request["args"]["observe"] == "dwm-shell" {
+                assert_eq!(request["args"], json!({"observe":"dwm-shell","duration_ms":30_000}));
+                self.calls.lock().unwrap().push("dwm-shell".into());
+            } else if request["op"] == "desktop" && request["args"]["observe"] == "dwm-end" {
+                assert_eq!(
+                    request["args"],
+                    json!({"observe":"dwm-end","instance_id":"PCI","boot_start":10})
+                );
+                self.calls.lock().unwrap().push("dwm-end".into());
             } else if request["op"] == "exec" && request["args"]["paint"].is_object() {
                 assert_eq!(request["args"]["path"], PAINT_PROBE);
                 assert_eq!(request["args"]["session"], "interactive");
@@ -521,48 +531,6 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(Judgment::new(Outcome::Pass, "verified"))
     }
 
-    fn observe_dwm(
-        &self,
-        runner: &mut Client<Self::Transport>,
-        custody: &qualification::Custody,
-        phase: qualification::DwmPhase,
-        deadline: Instant,
-    ) -> io::Result<Value> {
-        use qualification::DwmPhase;
-        assert!(deadline > Instant::now());
-        assert_eq!(custody.boot, runner.hello.boot_id);
-        let stamp = |utc| json!({"boot_id":custody.boot,"utc":utc});
-        let dwm = json!({"pid":42,"birth":11,"session":custody.console_session});
-        let (label, observed) = match phase {
-            DwmPhase::Shell(duration) => {
-                assert_eq!(duration, Duration::from_secs(30));
-                let steps = ["begin","start","search","settings","drag","end"].into_iter()
-                    .zip(21..).map(|(name, time)| {
-                        json!({"at":stamp(time),"name":name,"ok":true,"detail":"","taskbar_ms":1,"dwm":[dwm]})
-                    }).collect::<Vec<_>>();
-                ("dwm-shell", json!(steps))
-            }
-            DwmPhase::End => {
-                let engine = match self.case {
-                    Case::Qualification(Q::DwmZero) => Some(0),
-                    Case::Qualification(Q::DwmMissing) => None,
-                    _ => Some(20),
-                };
-                (
-                    "dwm-end",
-                    json!({
-                        "at":stamp(30),"device_instance":"PCI","driver_version":"1.0.0.0","problem_code":0,
-                        "dwm":[{"dwm":dwm,"modules":[{"path":UMD,"sha256":DIGEST}],
-                                "adapters":{"5":{"committed":10,"engine_time":engine},"6":{"committed":11,"engine_time":21}}}],
-                        "application_faults":[],"system_faults":[],"live_kernel_reports":[]
-                    }),
-                )
-            }
-        };
-        self.calls.lock().unwrap().push(label.into());
-        Ok(observed)
-    }
-
     fn stop(&self, slot: &str, since: &str, timeout: Duration) -> io::Result<Option<xid::StopFault>> {
         if self.case == Case::XidVetoAtFinalStop && self.starts.load(Ordering::Relaxed) == 2 {
             assert!(self.running.load(Ordering::Relaxed));
@@ -807,15 +775,42 @@ impl<'a> Backend for &'a Fake<'a> {
                         "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
                     );
                     id += 1;
-                    reply(
-                        &mut wire,
-                        id,
-                        json!({"adapters":[
-                            {"instance_id":"pci","luid":"00000000:00000005","luid_error":null},
-                            {"instance_id":"other","luid":"00000000:00000006","luid_error":null}
-                        ]}),
-                    );
+                    let stamp = |utc| json!({"boot_id":format!("{boot:032x}"),"utc":utc});
+                    let dwm = json!({"pid":42,"birth":11,"session":1});
+                    let steps = ["begin","start","search","settings","drag","end"].into_iter()
+                        .zip(21..).map(|(name, time)| {
+                            json!({"at":stamp(time),"name":name,"ok":true,"detail":"","taskbar_ms":1,"dwm":[dwm]})
+                        }).collect::<Vec<_>>();
+                    let session_id = if case == Q::DwmWrongSession { 2 } else { 1 };
+                    reply(&mut wire, id, json!({"session_id":session_id,"steps":steps}));
                     id += 1;
+                    if case != Q::DwmWrongSession {
+                        let engine = match case {
+                            Q::DwmZero => Some(0),
+                            Q::DwmMissing => None,
+                            _ => Some(20),
+                        };
+                        reply(
+                            &mut wire,
+                            id,
+                            json!({
+                                "at":stamp(30),"device_instance":"PCI","driver_version":"1.0.0.0","problem_code":0,
+                                "dwm":[{"dwm":dwm,"modules":[{"path":UMD,"sha256":DIGEST}],
+                                        "adapters":{"5":{"committed":10,"engine_time":engine},"6":{"committed":11,"engine_time":21}}}],
+                                "application_faults":[],"system_faults":[],"live_kernel_reports":[]
+                            }),
+                        );
+                        id += 1;
+                        reply(
+                            &mut wire,
+                            id,
+                            json!({"adapters":[
+                                {"instance_id":"pci","luid":"00000000:00000005","luid_error":null},
+                                {"instance_id":"other","luid":"00000000:00000006","luid_error":null}
+                            ]}),
+                        );
+                        id += 1;
+                    }
                 }
             } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
@@ -1281,11 +1276,25 @@ fn dwm_soak_ordinary_manifest_dispatch() {
         (Q::DwmZero, Status::Fail, TestStatus::Fail, Some("fail")),
         (Q::DwmMissing, Status::Infra, TestStatus::Infra, Some("infra")),
         (Q::DwmWrongBoot, Status::Infra, TestStatus::Infra, None),
+        (Q::DwmWrongSession, Status::Infra, TestStatus::Infra, None),
     ] {
         let mut calls = NORMAL.to_vec();
         calls[11] = "desktop";
-        if collector.is_some() {
-            calls.splice(13..13, ["exec", "dwm-logon", "dwm-shell", "dwm-end", "adapters"]);
+        if case == Q::DwmWrongSession {
+            calls.splice(13..13, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
+        } else if collector.is_some() {
+            calls.splice(
+                13..13,
+                [
+                    "exec",
+                    "dwm-logon",
+                    "desktop",
+                    "dwm-shell",
+                    "desktop",
+                    "dwm-end",
+                    "adapters",
+                ],
+            );
         }
         let doc = check_run(
             Case::Qualification(case),

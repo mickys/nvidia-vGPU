@@ -1,0 +1,2 @@
+"(PDH-CSV 4.0) (UTC)(0)","\\HOST\GPU Process Memory(pid_42_luid_0x00000001_0x00000005_phys_0)\Total Committed","\\HOST\GPU Engine(pid_42_luid_0x00000001_0x00000005_phys_0_eng_0_engtype_3D)\Running Time","\\HOST\GPU Engine(pid_42_luid_0x00000001_0x00000005_phys_0_eng_1_engtype_Copy)\Running Time","\\HOST\GPU Engine(pid_42_luid_0x00000000_0x00000005_phys_0_eng_0_engtype_3D)\Running Time","\\HOST\GPU Engine(pid_43_luid_0x00000001_0x00000005_phys_0_eng_0_engtype_3D)\Running Time"
+"12/05/2026 05:10:00.000","10.000000","15.000000","5.000000","0.000000","3.000000"
