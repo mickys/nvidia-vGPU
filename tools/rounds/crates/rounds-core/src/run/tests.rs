@@ -18,11 +18,15 @@ const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
 const EVENT_LOG_PAYLOAD: &[u8] = b"recorded event data";
 const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
-const UMD: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\display.dll";
+const UMD: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu-wddm-umd.dll";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QualificationCase {
+    DwmPass,
+    DwmZero,
+    DwmMissing,
+    DwmWrongBoot,
     Pass,
     Negative,
     LaunchNegative,
@@ -58,6 +62,13 @@ enum QualificationCase {
 use QualificationCase as Q;
 
 impl Q {
+    fn is_dwm(self) -> bool {
+        matches!(
+            self,
+            Self::DwmPass | Self::DwmZero | Self::DwmMissing | Self::DwmWrongBoot
+        )
+    }
+
     fn is_paint(self) -> bool {
         matches!(
             self,
@@ -187,7 +198,15 @@ impl Write for Replay<'_> {
                     crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
                 }
             }
-            if request["op"] == "exec" {
+            if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-boot-time"]) {
+                assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
+                assert_eq!(request["args"]["session"], "system");
+                assert_eq!(request["timeout_ms"], 30_000);
+            } else if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-logon-sample"]) {
+                assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
+                assert_eq!(request["args"]["session"], "system");
+                self.calls.lock().unwrap().push("dwm-logon".into());
+            } else if request["op"] == "exec" {
                 assert_eq!(request["args"]["path"], PROBE);
                 assert_eq!(request["args"]["session"], "system");
                 assert_eq!(request["timeout_ms"], 600_000);
@@ -295,7 +314,7 @@ impl<'a> Backend for &'a Fake<'a> {
             if self.case == Case::EmptyInf {
                 b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\n".as_slice()
             } else {
-                b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\nAddReg=Drivers\n[Drivers]\nHKR,,UserModeDriverName,0,%13%\\display.dll\n".as_slice()
+                b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\nAddReg=Drivers\n[Drivers]\nHKR,,UserModeDriverName,0,%13%\\osvgpu-wddm-umd.dll\n".as_slice()
             },
         )?;
         let (program, guest_path) = if matches!(self.case, Case::Qualification(case) if case.is_paint()) {
@@ -310,7 +329,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 "commit":null,"profile":{"name":"default"},"toolchain":DIGEST,"recipe":1,"source_date_epoch":0,
                 "versions":{"driver_ver":"1.0.0.0"},"build_log":null,"built_utc":utc_now(),"duration_ms":0,
                 "files":[{"path":"package/osvgpu.sys","sha256":DIGEST,"bytes":1,"role":"sys"},
-                         {"path":"package/display.dll","sha256":DIGEST,"bytes":1,"role":"umd"},
+                         {"path":"package/osvgpu-wddm-umd.dll","sha256":DIGEST,"bytes":1,"role":"umd"},
                          {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]
             }))?,
             directory,
@@ -508,6 +527,48 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(Judgment::new(Outcome::Pass, "verified"))
     }
 
+    fn observe_dwm(
+        &self,
+        runner: &mut Client<Self::Transport>,
+        custody: &qualification::Custody,
+        phase: qualification::DwmPhase,
+        deadline: Instant,
+    ) -> io::Result<Value> {
+        use qualification::DwmPhase;
+        assert!(deadline > Instant::now());
+        assert_eq!(custody.boot, runner.hello.boot_id);
+        let stamp = |utc| json!({"boot_id":custody.boot,"utc":utc});
+        let dwm = json!({"pid":42,"birth":11,"session":custody.console_session});
+        let (label, observed) = match phase {
+            DwmPhase::Shell(duration) => {
+                assert_eq!(duration, Duration::from_secs(30));
+                let steps = ["begin","start","search","settings","drag","end"].into_iter()
+                    .zip(21..).map(|(name, time)| {
+                        json!({"at":stamp(time),"name":name,"ok":true,"detail":"","taskbar_ms":1,"dwm":[dwm]})
+                    }).collect::<Vec<_>>();
+                ("dwm-shell", json!(steps))
+            }
+            DwmPhase::End => {
+                let engine = match self.case {
+                    Case::Qualification(Q::DwmZero) => Some(0),
+                    Case::Qualification(Q::DwmMissing) => None,
+                    _ => Some(20),
+                };
+                (
+                    "dwm-end",
+                    json!({
+                        "at":stamp(30),"device_instance":"PCI","driver_version":"1.0.0.0","problem_code":0,
+                        "dwm":[{"dwm":dwm,"modules":[{"path":UMD,"sha256":DIGEST}],
+                                "adapters":{"5":{"committed":10,"engine_time":engine},"6":{"committed":11,"engine_time":21}}}],
+                        "application_faults":[],"system_faults":[],"live_kernel_reports":[]
+                    }),
+                )
+            }
+        };
+        self.calls.lock().unwrap().push(label.into());
+        Ok(observed)
+    }
+
     fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
         assert_eq!(timeout, Duration::from_secs(600));
         assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
@@ -624,7 +685,45 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(&mut wire, id, precondition);
                 id += 1;
             }
-            if self.case == Case::Timeout {
+            if let Case::Qualification(case) = self.case
+                && case.is_dwm()
+            {
+                let observed_boot = if case == Q::DwmWrongBoot { boot + 1 } else { boot };
+                let stamp = serde_json::to_vec(&json!({"boot_id":format!("{observed_boot:032x}"),"utc":10}))?;
+                let out = send_stream(&mut wire, id, 1, stamp.as_slice())?;
+                let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
+                reply(
+                    &mut wire,
+                    id,
+                    json!({"exit_code":0,"stdout_truncated":false,
+                    "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),
+                    "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
+                );
+                id += 1;
+                if case != Q::DwmWrongBoot {
+                    let logon = serde_json::to_vec(&json!({"at":{"boot_id":format!("{boot:032x}"),"utc":20},
+                        "dwm":[{"pid":42,"birth":11,"session":1}]}))?;
+                    let out = send_stream(&mut wire, id, 1, logon.as_slice())?;
+                    let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"exit_code":0,"stdout_truncated":false,
+                        "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),
+                        "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
+                    );
+                    id += 1;
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"adapters":[
+                            {"instance_id":"pci","luid":"00000000:00000005","luid_error":null},
+                            {"instance_id":"other","luid":"00000000:00000006","luid_error":null}
+                        ]}),
+                    );
+                    id += 1;
+                }
+            } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
             } else if !matches!(
@@ -757,11 +856,20 @@ legacy_exit_line = false
 judged = []
 collectors = ["desktop_paint_recovery"]
 "#
+        } else if case.is_dwm() {
+            r#"
+qualification = "dwm-soak"
+judged = []
+collectors = ["dwm_soak"]
+"#
         } else {
             FIREFOX_FIELDS
         };
         let text = format!("{text}\n{fields}");
-        let text = if case == Q::PaintExpired {
+        let text = if case.is_dwm() {
+            text.replace("cold = false", "cold = true")
+                .replace("\nargs = []", "\nargs = [\"--seconds\", \"30\"]")
+        } else if case == Q::PaintExpired {
             text.replace("timeout_s = 600", "timeout_s = 1")
         } else {
             text
@@ -1059,6 +1167,47 @@ fn qualification_fake_dispatch() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn dwm_soak_ordinary_manifest_dispatch() {
+    for (case, status, test, collector) in [
+        (Q::DwmPass, Status::Pass, TestStatus::Pass, Some("pass")),
+        (Q::DwmZero, Status::Fail, TestStatus::Fail, Some("fail")),
+        (Q::DwmMissing, Status::Infra, TestStatus::Infra, Some("infra")),
+        (Q::DwmWrongBoot, Status::Infra, TestStatus::Infra, None),
+    ] {
+        let mut calls = NORMAL.to_vec();
+        calls[11] = "desktop";
+        if collector.is_some() {
+            calls.splice(13..13, ["exec", "dwm-logon", "dwm-shell", "dwm-end", "adapters"]);
+        }
+        let doc = check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+        let run = doc.run_block().unwrap();
+        assert_eq!(run.tests[0].attempt, 1);
+        assert!(run.cold);
+        if let Some(expected) = collector {
+            let item = &run.collectors[0];
+            assert_eq!(item.name, "dwm_soak");
+            assert_eq!(item.status, expected);
+            assert_eq!(
+                item.outputs,
+                [
+                    format!("evidence/collectors/dwm_soak/{TEST}.json"),
+                    format!("evidence/tests/{TEST}/qualification/dwm-soak.json")
+                ]
+            );
+        } else {
+            assert!(run.collectors.is_empty());
         }
     }
 }

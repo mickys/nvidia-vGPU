@@ -188,6 +188,18 @@ impl<T: Read + Write> Client<T> {
         self.call_with_limit(op, args, timeout_ms, deadline)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn call_with_transfers_until(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        deadline: Instant,
+        transfers: Transfers<'_>,
+    ) -> io::Result<Result<Value, Refusal>> {
+        self.call_inner(op, args, timeout_ms, transfers, Some(deadline), |_| Ok(()))
+    }
+
     fn call_inner(
         &mut self,
         op: &str,

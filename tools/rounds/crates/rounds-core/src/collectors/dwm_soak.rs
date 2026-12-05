@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 const ADAPTER: &str = "Open Source vGPU";
-const UMD: &str = "osvgpu-wddm-umd.dll";
+pub(crate) const UMD: &str = "osvgpu-wddm-umd.dll";
 const STEPS: [&str; 4] = ["start", "search", "settings", "drag"];
 
 fn one_or_many<'de, D, T>(source: D) -> Result<Vec<T>, D::Error>
@@ -268,3 +268,5 @@ fn legacy_json(value: &Value) -> serde_json::Result<String> {
 #[cfg(test)]
 #[path = "dwm_soak_cases.rs"]
 mod cases;
+
+pub mod managed;

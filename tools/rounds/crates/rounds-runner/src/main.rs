@@ -6,6 +6,8 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [] => win32::service(),
+        [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
+        [mode] if mode == "--dwm-logon-sample" => win32::write_dwm_logon(),
         [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen()),
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())

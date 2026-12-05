@@ -12,6 +12,11 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+mod boot_time;
+pub(super) use boot_time::write as write_boot_time;
+pub(super) fn write_dwm_logon() -> io::Result<()> {
+    desktop::dwm_logon()
+}
 mod ops;
 mod process {
     use super::*;
@@ -1867,6 +1872,21 @@ mod capture {
 mod desktop {
     use super::*;
 
+    use rounds_core::collectors::dwm_soak::managed::Dwm;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn ticks(self) -> u64 {
+            (u64::from(self.high) << 32) | u64::from(self.low)
+        }
+    }
+
     #[repr(C)]
     struct ProcessEntry {
         size: u32,
@@ -1888,6 +1908,15 @@ mod desktop {
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry) -> i32;
         fn ProcessIdToSessionId(pid: u32, id: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        fn GetProcessTimes(
+            process: RawHandle,
+            birth: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn GetSystemTimeAsFileTime(time: *mut FileTime);
+        fn QueryFullProcessImageNameW(process: RawHandle, flags: u32, name: *mut u16, len: *mut u32) -> i32;
         fn K32EnumProcessModulesEx(
             process: RawHandle,
             modules: *mut RawHandle,
@@ -1964,36 +1993,101 @@ mod desktop {
         Ok(false)
     }
 
-    pub(super) fn inspect(name: &str, logs: &mut Vec<String>) -> Result<Value, Failure> {
-        let console = process::console();
-        let account = console.map(user).transpose()?.flatten();
-        let mut explorer = false;
-        let mut dwm = Vec::new();
+    fn processes(mut visit: impl FnMut(&str, u32) -> io::Result<()>) -> io::Result<()> {
         // SAFETY: TH32CS_SNAPPROCESS ignores pid and returns a fresh snapshot handle.
         let snapshot = handle(unsafe { CreateToolhelp32Snapshot(2, 0) })?;
         // SAFETY: the C structure contains only integer fields; set dwSize before use.
         let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
         entry.size = std::mem::size_of::<ProcessEntry>() as u32;
         // SAFETY: snapshot is valid and entry has the required size.
-        let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
-        while present != 0 {
+        checked(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
+        loop {
             let filename = String::from_utf16_lossy(&entry.executable);
-            let filename = filename.trim_end_matches('\0');
+            visit(filename.trim_end_matches('\0'), entry.pid)?;
+            // SAFETY: snapshot and entry are still live, and this advances enumeration.
+            if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(18) {
+                    Ok(())
+                } else {
+                    Err(error)
+                };
+            }
+        }
+    }
+
+    pub(super) fn dwm_logon() -> io::Result<()> {
+        use rounds_core::collectors::dwm_soak::managed::{Logon, Stamp};
+        let boot_id = registry::boot_id()?;
+        let mut dwm = Vec::new();
+        processes(|name, pid| {
+            if !name.eq_ignore_ascii_case("dwm.exe") {
+                return Ok(());
+            }
+            // SAFETY: pid came from the snapshot; successful open yields an owned handle.
+            let process = handle(unsafe { OpenProcess(0x1000, 0, pid) })?;
+            let mut path = vec![0; 32768];
+            let mut len = path.len() as u32;
+            // SAFETY: the process is open and len gives the size of the writable buffer.
+            checked(unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) })?;
+            if !String::from_utf16_lossy(&path[..len as usize])
+                .rsplit('\\')
+                .next()
+                .is_some_and(|file| file.eq_ignore_ascii_case("dwm.exe"))
+            {
+                return Err(io::Error::other("DWM process was replaced during enumeration"));
+            }
+            let mut session = 0;
+            // SAFETY: session points to writable memory and the process handle remains open.
+            checked(unsafe { ProcessIdToSessionId(pid, &mut session) })?;
+            let [mut birth, mut exit, mut kernel, mut user] = std::array::from_fn(|_| FileTime::default());
+            // SAFETY: the process handle and all four distinct out parameters are live.
+            checked(unsafe {
+                GetProcessTimes(process.as_raw_handle(), &mut birth, &mut exit, &mut kernel, &mut user)
+            })?;
+            if exit.ticks() != 0 {
+                return Err(io::Error::other("DWM exited during enumeration"));
+            }
+            dwm.push(Dwm {
+                pid,
+                birth: birth.ticks(),
+                session,
+            });
+            Ok(())
+        })?;
+        let mut now = FileTime::default();
+        // SAFETY: now is valid writable FILETIME storage.
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        let sample = Logon {
+            at: Stamp {
+                boot_id,
+                utc: now.ticks(),
+            },
+            dwm,
+        };
+        serde_json::to_writer(io::stdout().lock(), &sample).map_err(io::Error::from)
+    }
+
+    pub(super) fn inspect(name: &str, logs: &mut Vec<String>) -> Result<Value, Failure> {
+        let console = process::console();
+        let account = console.map(user).transpose()?.flatten();
+        let mut explorer = false;
+        let mut dwm = Vec::new();
+        processes(|filename, pid| {
             let mut id = 0;
             // SAFETY: id is a writable session-ID output location.
-            if unsafe { ProcessIdToSessionId(entry.pid, &mut id) } != 0 {
+            if unsafe { ProcessIdToSessionId(pid, &mut id) } != 0 {
                 explorer |= filename.eq_ignore_ascii_case("explorer.exe") && Some(id) == console;
                 if filename.eq_ignore_ascii_case("dwm.exe") {
-                    let umd_loaded = module_loaded(entry.pid, name).unwrap_or_else(|error| {
-                        logs.push(format!("cannot inspect dwm.exe PID {}: {error}", entry.pid));
+                    let umd_loaded = module_loaded(pid, name).unwrap_or_else(|error| {
+                        logs.push(format!("cannot inspect dwm.exe PID {pid}: {error}"));
                         false
                     });
-                    dwm.push(json!({"pid":entry.pid,"session_id":id,"umd_loaded":umd_loaded}));
+                    dwm.push(json!({"pid":pid,"session_id":id,"umd_loaded":umd_loaded}));
                 }
             }
-            // SAFETY: snapshot and entry are still live, and this advances enumeration.
-            present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
-        }
+            Ok(())
+        })?;
         let ready = account.is_some() && explorer && !dwm.is_empty();
         Ok(json!({"console_session":console,"user":account,"explorer":explorer,"dwm":dwm,"ready":ready}))
     }
