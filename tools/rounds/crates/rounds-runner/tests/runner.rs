@@ -278,6 +278,10 @@ impl Platform for Fixture {
                 payload: Some(Box::new(b"prefix".as_slice().chain(BrokenPayload))),
             }),
             "hash" => Ok(json!({"files": []}).into()),
+            "base_browser_pin" => rounds_runner::file_policy::base_browser_pin(args, |path| {
+                Ok(json!({"file":{"path":path,"bytes":123,"sha256":"a".repeat(64)}}))
+            })
+            .map(Reply::from),
             _ => Err(Failure::new(ErrorCode::BadRequest, "unsupported test operation")),
         }
     }
@@ -366,6 +370,50 @@ fn stdin_meta(data: &[u8]) -> Value {
 
 fn exec_args(session: &str, stdin: Value) -> Value {
     json!({"path":"fixture","args":[],"env":{},"cwd":"fixture","session":session,"stdin":stdin})
+}
+
+#[test]
+fn ordinary_session_refuses_caller_selected_browser_files() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let other = r"C:\Program Files\Other\msedge.exe";
+        let fixture = include_str!("../../../tests/fixtures/base/fake-recipe.toml");
+        let text = format!(
+            "{fixture}\n[browsers.edge]\npath = '{other}'\nsha256 = '{}'\n",
+            "a".repeat(64)
+        );
+        let recipe = rounds_core::base::recipe::Recipe::parse("test", &text).unwrap();
+        let canonical = String::from_utf8(recipe.canonical().unwrap()).unwrap();
+        let installed = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        for (args, code) in [
+            (
+                json!({"browser":"edge","path":installed,"recipe":canonical}),
+                ErrorCode::BadRequest,
+            ),
+            (json!({"browser":"edge","path":other}), ErrorCode::AccessDenied),
+        ] {
+            let refusal = client
+                .call("base_browser_pin", args, 3000, Transfers::default(), |_| Ok(()))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, code);
+        }
+        let measured = client
+            .call(
+                "base_browser_pin",
+                json!({"browser":"edge","path":installed}),
+                3000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(measured["file"]["path"], installed);
+        drop(client);
+        runner.join().unwrap();
+    });
 }
 
 #[test]

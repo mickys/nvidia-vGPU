@@ -119,7 +119,10 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
     let manifests = load_plan_inputs(&rounds.join("../../windrivers2")).unwrap();
     assert!(!manifests.is_empty(), "no probe manifests discovered");
 
-    for manifest in manifests {
+    for manifest in manifests
+        .into_iter()
+        .filter(|manifest| manifest.qualification.is_none())
+    {
         let recording = RECORDINGS
             .iter()
             .find(|recording| recording.manifest == manifest.name)

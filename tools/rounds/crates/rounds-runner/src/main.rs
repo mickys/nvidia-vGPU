@@ -16,6 +16,7 @@ fn main() -> std::process::ExitCode {
         [mode, pipe, pid] if mode == "--managed-worker" => {
             win32::managed_worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
         }
+        [mode] if mode == "--edge-displays" => win32::displays(true),
         [mode] if mode == "--paint-displays" => win32::paint_displays(),
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())

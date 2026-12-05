@@ -16,6 +16,8 @@ pub struct Recipe {
     pub(crate) autologon: Autologon,
     pub(crate) power: Power,
     pub(crate) registry: Vec<Registry>,
+    #[serde(default, skip_serializing_if = "super::Browsers::is_empty")]
+    pub(crate) browsers: super::Browsers,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -132,6 +134,10 @@ impl Recipe {
         Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
     }
 
+    pub fn browsers(&self) -> &super::Browsers {
+        &self.browsers
+    }
+
     pub fn parent(&self) -> &str {
         &self.parent
     }
@@ -169,6 +175,19 @@ impl Recipe {
         ] {
             if !valid {
                 return Err(refusal(name, problem));
+            }
+        }
+        for (browser, pin) in [("firefox", &self.browsers.firefox), ("edge", &self.browsers.edge)] {
+            if let Some(pin) = pin
+                && (!pin.path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    || !pin.path.get(1..).is_some_and(|path| path.starts_with(":\\"))
+                    || pin.path.contains('\0')
+                    || !hex(&pin.sha256, 64))
+            {
+                return Err(refusal(
+                    name,
+                    format!("browsers.{browser}: expected absolute DOS path and 64 hex digits"),
+                ));
             }
         }
         for (index, pin) in self.registry.iter().enumerate() {
@@ -311,5 +330,25 @@ mod tests {
             bytes
         );
         assert!(Recipe::parse_canonical("test", &[bytes, vec![b'\n']].concat()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn recipes_keep_optional_browser_pins_and_reject_bad_digests() {
+        let recipe = include_str!("../../../../tests/fixtures/base/fake-recipe.toml");
+        let text = format!(
+            "{recipe}\n[browsers.edge]\npath = 'C:\\Edge\\msedge.exe'\nsha256 = '{}'\n",
+            "a".repeat(64)
+        );
+        let parsed = Recipe::parse("test", &text).unwrap();
+        let canonical = parsed.canonical().unwrap();
+        let round_trip = Recipe::parse_canonical("test", &canonical).unwrap();
+        assert_eq!(round_trip.browsers.edge.unwrap().path, r"C:\Edge\msedge.exe");
+        assert!(round_trip.browsers.firefox.is_none());
+        assert!(Recipe::parse("test", &text.replace(&"a".repeat(64), "bad")).is_err());
     }
 }

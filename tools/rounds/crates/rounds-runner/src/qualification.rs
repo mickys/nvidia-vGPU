@@ -7,6 +7,37 @@ use serde_json::{Value, json};
 
 pub use rounds_core::browser_checkpoint::{CheckpointCapture, capture, window_handles};
 
+#[derive(serde::Serialize)]
+pub struct EdgeWindowReceipt {
+    pub hwnd: u64,
+    pub foreground_hwnd: u64,
+    pub title: String,
+    pub display: Value,
+    pub window: [i32; 4],
+    pub dpi_awareness: i32,
+    pub visible: bool,
+    pub minimized: bool,
+    pub cloaked: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn edge_window_receipt_contains_physical_bounds_and_dpi() {
+    let receipt = json!(EdgeWindowReceipt {
+        hwnd: 42,
+        foreground_hwnd: 42,
+        title: "Edge".into(),
+        display: json!({"device":"display2","x":-1280,"y":0,"width":1280,"height":720}),
+        window: [-1270, 20, -40, 660],
+        dpi_awareness: 2,
+        visible: true,
+        minimized: false,
+        cloaked: false,
+    });
+    assert_eq!(receipt["window"], json!([-1270, 20, -40, 660]));
+    assert_eq!(receipt["dpi_awareness"], 2);
+}
+
 pub fn engine_sample(text: &str) -> Result<Value, Failure> {
     let mut rows = text.lines().filter(|line| line.starts_with('"') && line.ends_with('"'));
     let fields = |line: &str| {

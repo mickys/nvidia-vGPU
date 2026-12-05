@@ -93,7 +93,7 @@ fn repository_plan_inputs_are_valid_and_ordered() {
         Ok::<(), &str>(())
     })
     .unwrap();
-    assert_eq!(goals.len(), inputs.len());
+    assert_eq!(goals.len(), inputs.iter().filter(|test| test.program.is_some()).count());
     let failure = check_manifests(&root, build, |_, _| Err("no rule to make target")).unwrap_err();
     assert!(failure.to_string().contains("no rule to make target"));
 }

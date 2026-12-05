@@ -107,6 +107,21 @@ fn routes_the_bound_diagnostic_through_the_runner_client() {
     let reply = launch
         .observe(request(73), sample(), deadline, FakeWorker::collect)
         .unwrap();
+    let mut foreign = EdgeActivity::new(74, FakeWorker::default());
+    let foreign_reply = foreign
+        .observe(request(74), sample(), deadline, FakeWorker::collect)
+        .unwrap();
+    let wire_activity = |reply: Value| {
+        let root = json!({"pid":100,"birth_filetime":20,"image":"edge","parent":99,"role":"root","command":"edge"});
+        json!({
+            "boot_id": "boot1", "session_id": 2, "utc": "now", "engine_utc": "now",
+            "display": {"device":"display","x":0,"y":0,"width":640,"height":480},
+            "dxgi": [], "gpu_engine": [],
+            "processes": {"launcher":{"pid":99,"birth_filetime":19,"image":"edge","session_id":2,
+                "parent":98,"role":"launcher"}, "root":root,"related":[],"profile":"profile"},
+            "gpu_processes": [], "system_info": reply["system_info"]
+        })
+    };
     let mut transport = Transport {
         input: Cursor::new(Vec::new()),
         output: Vec::new(),
@@ -116,20 +131,24 @@ fn routes_the_bound_diagnostic_through_the_runner_client() {
         "windows_build":"26100.1", "boot_id":"a".repeat(32), "session_ids":{"console":2}, "work_volume":"W"
     });
     response(0, hello).write(transport.input.get_mut()).unwrap();
-    response(1, reply.clone()).write(transport.input.get_mut()).unwrap();
-    response(2, reply).write(transport.input.get_mut()).unwrap();
+    response(1, wire_activity(reply))
+        .write(transport.input.get_mut())
+        .unwrap();
+    response(2, wire_activity(foreign_reply))
+        .write(transport.input.get_mut())
+        .unwrap();
     let mut client = Client::connect(&mut transport, "c00000000000", |_| Ok(())).unwrap();
     assert_eq!(
         runner_activity(&mut client, 73, deadline).unwrap().system_info.result["modelName"],
         "demo"
     );
     assert_eq!(
-        runner_activity(&mut client, 74, deadline).err().unwrap().kind(),
+        runner_activity(&mut client, 73, deadline).err().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
     let mut outbound = transport.output.as_slice();
     Frame::read(&mut outbound).unwrap().unwrap(); // hello
-    for start_id in [73, 74] {
+    for start_id in [73, 73] {
         let Some(Frame::Request(frame)) = Frame::read(&mut outbound).unwrap() else {
             panic!("missing desktop request");
         };

@@ -301,7 +301,7 @@ pub(super) fn invoke(member: &Member, hwnd: u64) -> Result<Value, Failure> {
     Ok(json!({"invoked":true,"hwnd":hwnd,"utc":utc}))
 }
 
-pub(super) fn window(member: &Member) -> Result<Value, Failure> {
+pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     // SAFETY: -4 is the per-monitor-v2 pseudo-handle for this worker thread.
     if unsafe { SetThreadDpiAwarenessContext(-4isize as RawHandle) }.is_null() {
         return Err(io::Error::last_os_error().into());
@@ -310,6 +310,33 @@ pub(super) fn window(member: &Member) -> Result<Value, Failure> {
     let (_apartment, automation) = automation()?;
     let root = element(&automation, window)?;
     let title = name(&root)?;
+    if edge {
+        let mut window_rect = Rect::default();
+        // SAFETY: HWND was verified above and the output is writable.
+        checked(unsafe { GetWindowRect(window, &mut window_rect) })?;
+        let display = capture::window_display(window)?;
+        let cloaked = cloaked(window)?;
+        let foreground = front(member)?;
+        // SAFETY: HWND was verified above and the DPI context is an opaque pseudo-handle.
+        let (visible, minimized, dpi_awareness) = unsafe {
+            (
+                IsWindowVisible(window) != 0,
+                IsIconic(window) != 0,
+                GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window)),
+            )
+        };
+        return Ok(json!(rounds_runner::qualification::EdgeWindowReceipt {
+            hwnd: window as u64,
+            foreground_hwnd: foreground as u64,
+            title,
+            display,
+            window: window_rect.bounds(),
+            dpi_awareness,
+            visible,
+            minimized,
+            cloaked,
+        }));
+    }
     let record = rounds_runner::qualification::page_record(&title);
     let canvas = named(&automation, &root, "vGPU canvas capture surface")?;
     // SAFETY: these slots are CurrentIsOffscreen and CurrentBoundingRectangle.

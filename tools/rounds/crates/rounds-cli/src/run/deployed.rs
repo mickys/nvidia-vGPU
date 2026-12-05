@@ -607,6 +607,31 @@ impl Backend for Deployment<'_> {
         Err(host::unsupported("PT-18 host child preparation is unavailable"))
     }
 
+    fn verified_browsers(&self, child: &Child, timeout: Duration) -> io::Result<rounds_core::base::Browsers> {
+        if !child.base_recorded || timeout.is_zero() {
+            return Err(invalid(
+                "browser pins require a recorded leased base and remaining budget",
+            ));
+        }
+        let reply = self
+            .settings
+            .edi
+            .request(&["base", "list"], &[], timeout.min(Duration::from_secs(120)))?;
+        if reply.exit != 0 {
+            return Err(io::Error::other("cannot read recorded base browser pins"));
+        }
+        let base = reply.data["bases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["base_id"] == child.base_id && row["recorded"] == true)
+            .ok_or_else(|| invalid("leased base missing from recorded bases"))?;
+        match base.pointer("/components/browsers") {
+            Some(browsers) => Ok(serde_json::from_value(browsers.clone())?),
+            None => Ok(rounds_core::base::Browsers::default()),
+        }
+    }
+
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()> {
         let reply = self
             .settings

@@ -223,7 +223,7 @@ impl<'a> Observer<'a> {
         Ok(root)
     }
 
-    pub(super) fn observe(&self, selector: DesktopObservation) -> Result<Value, Failure> {
+    pub(super) fn observe(&self, selector: DesktopObservation, edge: bool) -> Result<Value, Failure> {
         use DesktopObservation::*;
         let members = self.members()?;
         let root = self.root(&members)?;
@@ -244,14 +244,29 @@ impl<'a> Observer<'a> {
                     .ok_or_else(|| Failure::new(ErrorCode::NotFound, "browser process birth mismatch"))?;
                 json!({"process":member.observation(self.role(member, root)),"modules":desktop::mapped_modules(&member.handle, pid, birth_filetime)?})
             }
-            Window { .. } => uia::window(root)?,
+            Window { .. } => uia::window(root, edge)?,
             Invoke { hwnd, .. } => uia::invoke(root, hwnd)?,
             Activity { .. } => {
                 let mut activity = uia::activity(root)?;
+                if edge {
+                    let mut gpu = Vec::new();
+                    for member in members.iter().filter(|member| self.role(member, root) == "gpu") {
+                        let modules = desktop::mapped_modules(&member.handle, member.pid, member.birth)?;
+                        let args = uia::command_args(&member.command);
+                        let use_gl = args.iter().find_map(|arg| arg.strip_prefix("--use-gl="));
+                        gpu.push(json!({"process":member.observation("gpu"),
+                            "modules":modules.iter().map(|module| &module.path).collect::<Vec<_>>(),
+                            "use_gl":use_gl}));
+                    }
+                    activity["gpu_processes"] = json!(gpu);
+                }
                 activity["processes"] = json!(self.processes(&members, root));
                 activity
             }
         };
+        if edge && matches!(selector, Window { .. }) {
+            result["owner"] = json!(root.observation("root"));
+        }
         result["session_id"] = json!(self.launcher.session_id);
         if result["utc"].is_null() {
             result["utc"] = json!(utc_now());

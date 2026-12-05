@@ -62,9 +62,6 @@ impl ManagedWorker for Fake {
         assert_eq!(
             args,
             [
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-features=msEdgeWelcomePage",
                 "--window-position=-640,80",
                 "--window-size=640,420",
                 "--app=file:///C:/job/desktop_browser_probe.html",
@@ -282,4 +279,21 @@ fn counts_every_pixel_outside_the_selected_display() {
     .unwrap();
     assert_eq!(capture.origin, Some((6, 12)));
     assert_eq!(capture.wrong, [("background", 1040)]);
+}
+
+#[test]
+fn managed_edge_start_only_accepts_plan_arguments() {
+    let args = [
+        "--window-position=-640,80",
+        "--window-size=640,420",
+        "--app=file:///W:/rounds/media/run/edge.html",
+    ]
+    .map(str::to_owned);
+    assert!(valid_launch_args(&args));
+    let mut invalid = args.clone();
+    invalid[2] = "--app=https://example.invalid".into();
+    assert!(!valid_launch_args(&invalid));
+    assert!(!valid_launch_args(
+        &[args.as_slice(), &["--remote-debugging-port=9222".into()]].concat()
+    ));
 }

@@ -7,6 +7,7 @@ use std::io;
 use std::time::Instant;
 
 mod dwm;
+mod edge;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Custody {
@@ -448,6 +449,15 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             }
             let capture = if plan == Qualification::DwmSoak {
                 dwm::acquire(runner, &request, child)?
+            } else if plan == Qualification::EdgeDesktop {
+                let page = self
+                    .dispatch
+                    .plan
+                    .edge_page
+                    .as_deref()
+                    .ok_or_else(|| super::StepError::infra("missing Edge page from job tree"))?;
+                let browsers = backend.verified_browsers(child, deadline.saturating_duration_since(Instant::now()))?;
+                edge::acquire(runner, &request, child, page, &browsers)?
             } else {
                 backend.acquire_qualification(runner, &request)?
             };
