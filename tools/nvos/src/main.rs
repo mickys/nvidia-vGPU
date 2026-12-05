@@ -13,7 +13,11 @@ mod cli;
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--version"] {
-        println!("nvos {} (dev)", nvos::VERSION);
+        println!(
+            "nvos {} ({})",
+            nvos::VERSION,
+            option_env!("ROUNDS_TOOL_ID").unwrap_or("dev")
+        );
         return ExitCode::SUCCESS;
     }
     if args == ["--help"] {

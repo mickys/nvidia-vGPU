@@ -20,6 +20,8 @@ use std::time::Duration;
 pub(super) mod batch;
 pub(crate) mod boot;
 mod host;
+#[cfg(target_os = "linux")]
+pub(crate) use host::Edi;
 pub(crate) mod managed;
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 mod change;
 mod ctest;
 mod suite;
+pub(super) use suite::rust_flags;
 
 use crate::local::{error, json_output};
 use rounds_core::admission::{AdmissionWait, Decision};
@@ -1024,7 +1025,7 @@ fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
     }
 }
 
-fn admit_gate<'a, S>(
+pub(super) fn admit_gate<'a, S>(
     state: &'a State,
     document: impl Fn(Admission) -> Document,
     mut sample: impl FnMut() -> io::Result<S>,

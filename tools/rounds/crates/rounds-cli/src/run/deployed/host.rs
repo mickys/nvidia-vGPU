@@ -11,20 +11,20 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Deserialize)]
-pub(super) struct Edi {
+pub(crate) struct Edi {
     ssh_host: String,
     tool_dir: String,
 }
 
 impl Edi {
-    pub(super) fn runner_check() -> Self {
+    pub(crate) fn runner_check() -> Self {
         Self {
             ssh_host: "edi".into(),
             tool_dir: "/usr/local/libexec/rounds".into(),
         }
     }
 
-    pub(super) fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if self.ssh_host.starts_with('-')
             || self.ssh_host.is_empty()
             || !self
@@ -38,11 +38,15 @@ impl Edi {
         Ok(())
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn ssh(&self) -> Command {
         let mut ssh = Command::new("ssh");
-        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", &self.ssh_host])
-            .arg(format!("{}/current/rounds", self.tool_dir))
-            .args(args);
+        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", &self.ssh_host]);
+        ssh
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut ssh = self.ssh();
+        ssh.arg(format!("{}/current/rounds", self.tool_dir)).args(args);
         ssh
     }
 
