@@ -2,7 +2,7 @@ use super::*;
 use std::mem::size_of;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 struct Luid {
     low: u32,
     high: i32,
@@ -15,7 +15,7 @@ impl Luid {
 }
 
 #[repr(C)]
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 struct PathSource {
     adapter: Luid,
     id: u32,
@@ -24,7 +24,7 @@ struct PathSource {
 }
 
 #[repr(C)]
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 struct PathTarget {
     adapter: Luid,
     id: u32,
@@ -39,7 +39,7 @@ struct PathTarget {
 }
 
 #[repr(C)]
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 struct PathInfo {
     source: PathSource,
     target: PathTarget,
@@ -47,7 +47,7 @@ struct PathInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 struct ModeInfo {
     kind: u32,
     id: u32,
@@ -65,9 +65,24 @@ struct SourceName {
     name: [u16; 32],
 }
 
+#[repr(C)]
+struct TargetName {
+    kind: u32,
+    size: u32,
+    adapter: Luid,
+    id: u32,
+    flags: u32,
+    technology: u32,
+    manufacturer: u16,
+    product: u16,
+    connector: u32,
+    friendly_name: [u16; 64],
+    device_path: [u16; 128],
+}
+
 // DEVMODEW's first union uses the display arm (position, orientation, fixed output).
 #[repr(C)]
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct DevMode {
     name: [u16; 32],
     spec_version: u16,
@@ -91,6 +106,7 @@ const _: () = {
     assert!(size_of::<PathInfo>() == 72);
     assert!(size_of::<ModeInfo>() == 64);
     assert!(size_of::<SourceName>() == 84);
+    assert!(size_of::<TargetName>() == 420);
     assert!(size_of::<DevMode>() == 220);
 };
 
@@ -112,7 +128,7 @@ unsafe extern "system" {
         mode_info: *const ModeInfo,
         flags: u32,
     ) -> i32;
-    fn DisplayConfigGetDeviceInfo(info: *mut SourceName) -> i32;
+    fn DisplayConfigGetDeviceInfo(info: *mut std::ffi::c_void) -> i32;
     fn EnumDisplaySettingsW(device: *const u16, index: u32, mode: *mut DevMode) -> i32;
     fn ChangeDisplaySettingsExW(
         device: *const u16,
@@ -131,7 +147,7 @@ fn status(result: i32) -> io::Result<()> {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Configuration {
     paths: Vec<PathInfo>,
     modes: Vec<ModeInfo>,
@@ -175,17 +191,41 @@ impl Configuration {
         self.paths
             .iter()
             .filter(|path| path.source.adapter.bits() == adapter)
+            .map(|path| source_name(&path.source))
+            .collect()
+    }
+
+    pub(super) fn active_modes(&self) -> io::Result<Vec<(String, DevMode)>> {
+        self.paths
+            .iter()
             .map(|path| {
-                let mut name = SourceName {
-                    kind: 1,
-                    size: size_of::<SourceName>() as u32,
-                    adapter: path.source.adapter,
-                    id: path.source.id,
-                    name: [0; 32],
+                let source = source_name(&path.source)?;
+                let mode = DevMode::current(&source)?;
+                Ok((source, mode))
+            })
+            .collect()
+    }
+
+    pub(super) fn targets(&self) -> io::Result<Vec<String>> {
+        self.paths
+            .iter()
+            .map(|path| {
+                let mut target = TargetName {
+                    kind: 2,
+                    size: size_of::<TargetName>() as u32,
+                    adapter: path.target.adapter,
+                    id: path.target.id,
+                    flags: 0,
+                    technology: 0,
+                    manufacturer: 0,
+                    product: 0,
+                    connector: 0,
+                    friendly_name: [0; 64],
+                    device_path: [0; 128],
                 };
-                // SAFETY: the tagged header and trailing name match DISPLAYCONFIG_SOURCE_DEVICE_NAME.
-                status(unsafe { DisplayConfigGetDeviceInfo(&mut name) })?;
-                Ok(display_name(&name.name))
+                // SAFETY: the tagged header and trailing fields match DISPLAYCONFIG_TARGET_DEVICE_NAME.
+                status(unsafe { DisplayConfigGetDeviceInfo((&raw mut target).cast()) })?;
+                Ok(display_name(&target.device_path))
             })
             .collect()
     }
@@ -203,6 +243,19 @@ impl Configuration {
             )
         })
     }
+}
+
+fn source_name(source: &PathSource) -> io::Result<String> {
+    let mut name = SourceName {
+        kind: 1,
+        size: size_of::<SourceName>() as u32,
+        adapter: source.adapter,
+        id: source.id,
+        name: [0; 32],
+    };
+    // SAFETY: the tagged header and trailing name match DISPLAYCONFIG_SOURCE_DEVICE_NAME.
+    status(unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) })?;
+    Ok(display_name(&name.name))
 }
 
 pub(super) fn set_topology(topology: Topology) -> i32 {

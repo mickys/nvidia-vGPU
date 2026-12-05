@@ -1,5 +1,5 @@
 use super::*;
-use crate::display_worker_checks::{budget, validate_console, worker_output_usable};
+use crate::display_worker_checks::{DisplayRecovery, DisplayState, budget, validate_console, worker_output_usable};
 use rounds_core::desktop_qualification::{
     self as plan, Desktop, Display, DisplayConsole, Mode, Observations, PaintConsole, Resolution, Topology,
     WorkerReceipt, Workload,
@@ -17,6 +17,7 @@ struct WorkerRequest {
     adapter: Option<u64>,
     budget_ms: u64,
     recovery: PathBuf,
+    boot: String,
 }
 
 impl Windows {
@@ -57,7 +58,8 @@ impl Windows {
             adapter,
             session_id,
             budget_ms: budget.as_millis() as u64,
-            recovery: self.root.join(format!("display-{}-{session_id}", self.boot_id)),
+            recovery: self.root.join("display-recovery.json"),
+            boot: self.boot_id.clone(),
         };
         let output = process::execute(
             Exec {
@@ -110,6 +112,9 @@ fn run_worker(input: &str) -> io::Result<()> {
         adapter: request.adapter,
         deadline: start + Duration::from_millis(request.budget_ms),
         recovery: request.recovery,
+        boot: request.boot,
+        session: session_id,
+        record: None,
     };
     console.recover()?;
     let observations = match request.workload {
@@ -131,44 +136,86 @@ fn run_worker(input: &str) -> io::Result<()> {
     Ok(())
 }
 
+type TopologyState = (configuration::Configuration, Vec<String>);
+type Modes = Vec<(String, configuration::DevMode)>;
+type Snapshot = DisplayState<TopologyState, Modes>;
+type Recovery = DisplayRecovery<TopologyState, Modes, SavedDisplay>;
+
+#[derive(Deserialize, Serialize)]
+struct SavedDisplay {
+    original: Snapshot,
+    mode: Option<(String, configuration::DevMode)>,
+}
+
 struct Console {
     adapter: Option<u64>,
     deadline: Instant,
     recovery: PathBuf,
+    boot: String,
+    session: u32,
+    record: Option<Recovery>,
 }
 
 impl Console {
-    fn recover(&mut self) -> io::Result<()> {
-        let saved = match fs::read(self.recovery.with_extension("topology")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let mode = (|| {
-            let bytes = match fs::read(self.recovery.with_extension("mode")) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error),
-            };
-            let (device, saved): (String, configuration::DevMode) = serde_json::from_slice(&bytes)?;
-            self.restore_mode(&device, saved)
-        })();
-        self.restore_configuration(saved).and(mode)
+    fn snapshot() -> io::Result<Snapshot> {
+        let config = configuration::Configuration::read()?;
+        let modes = config.active_modes()?;
+        let targets = config.targets()?;
+        Ok(DisplayState {
+            topology: (config, targets),
+            modes,
+        })
     }
 
-    fn save_recovery(&self, extension: &str, state: &impl Serialize) -> io::Result<()> {
+    fn recover(&self) -> io::Result<()> {
+        Recovery::recover(
+            &self.recovery,
+            &self.boot,
+            || {
+                let current = Self::snapshot()?;
+                Ok((process::console(), current))
+            },
+            |saved| {
+                let mode = match saved.mode {
+                    Some((device, mode)) => Self::apply_saved_mode(&device, mode),
+                    None => Ok(()),
+                };
+                saved.original.topology.0.restore().and(mode)
+            },
+        )
+    }
+
+    fn save_recovery(&self) -> io::Result<()> {
         let staged = self.recovery.with_extension("new");
         let mut file = fs::File::create(&staged)?;
-        serde_json::to_writer(&mut file, state)?;
+        serde_json::to_writer(&mut file, self.record.as_ref().expect("display configuration saved"))?;
         file.sync_all()?;
         drop(file);
-        fs::rename(staged, self.recovery.with_extension(extension))
+        fs::rename(staged, &self.recovery)
     }
 
-    fn remove_recovery(&self, extension: &str) -> io::Result<()> {
-        match fs::remove_file(self.recovery.with_extension(extension)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+    fn before_change(&mut self, mode: Option<(String, configuration::DevMode)>) -> io::Result<()> {
+        let record = self.record.as_mut().expect("display configuration saved");
+        // Until a successful call is observed, a killed worker leaves an ambiguous record.
+        record.applied = None;
+        record.saved.mode = mode;
+        self.save_recovery()
+    }
+
+    fn record_applied(&mut self) -> io::Result<()> {
+        let current = Self::snapshot()?;
+        let record = self.record.as_mut().expect("display configuration saved");
+        // A no-op topology or a completed mode restoration can return to the original state.
+        record.applied = current.outstanding(&record.saved.original);
+        self.save_recovery()
+    }
+
+    fn apply_saved_mode(device: &str, mut saved: configuration::DevMode) -> io::Result<()> {
+        let result = saved.restore(device);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("mode restoration returned {result}")))
         }
     }
 }
@@ -198,15 +245,22 @@ impl DisplayConsole for Console {
 
     fn save_configuration(&mut self) -> io::Result<Self::Configuration> {
         budget(self.deadline, Duration::ZERO)?;
-        let saved = configuration::Configuration::read()?;
-        self.save_recovery("topology", &saved)?;
+        let original = Self::snapshot()?;
+        let saved = original.topology.0.clone();
+        self.record = Some(Recovery {
+            boot: self.boot.clone(),
+            session: self.session,
+            applied: None,
+            saved: SavedDisplay { original, mode: None },
+        });
+        self.save_recovery()?;
         Ok(saved)
     }
 
     fn restore_configuration(&mut self, saved: Self::Configuration) -> io::Result<()> {
+        self.before_change(None)?;
         saved.restore()?;
-        self.remove_recovery("mode")?;
-        self.remove_recovery("topology")
+        fs::remove_file(&self.recovery)
     }
 
     fn observe(&mut self) -> io::Result<Desktop> {
@@ -253,7 +307,12 @@ impl DisplayConsole for Console {
 
     fn set_topology(&mut self, topology: Topology) -> io::Result<i32> {
         budget(self.deadline, Duration::ZERO)?;
-        Ok(configuration::set_topology(topology))
+        self.before_change(None)?;
+        let result = configuration::set_topology(topology);
+        if result == 0 {
+            self.record_applied()?;
+        }
+        Ok(result)
     }
 
     fn settle(&mut self, duration: Duration) -> io::Result<()> {
@@ -264,23 +323,26 @@ impl DisplayConsole for Console {
 
     fn save_mode(&mut self, device: &str) -> io::Result<Self::SavedMode> {
         budget(self.deadline, Duration::ZERO)?;
-        let saved = configuration::DevMode::current(device)?;
-        self.save_recovery("mode", &(device, &saved))?;
-        Ok(saved)
+        configuration::DevMode::current(device)
     }
 
     fn change_mode(&mut self, device: &str, size: Resolution, test: bool) -> io::Result<i32> {
         budget(self.deadline, Duration::ZERO)?;
         let mut mode = configuration::DevMode::current(device)?;
-        Ok(mode.request(device, size, test))
+        if test {
+            return Ok(mode.request(device, size, true));
+        }
+        self.before_change(Some((device.to_owned(), mode.clone())))?;
+        let result = mode.request(device, size, false);
+        if result == 0 {
+            self.record_applied()?;
+        }
+        Ok(result)
     }
 
-    fn restore_mode(&mut self, device: &str, mut saved: Self::SavedMode) -> io::Result<()> {
-        let result = saved.restore(device);
-        if result == 0 {
-            self.remove_recovery("mode")
-        } else {
-            Err(io::Error::other(format!("mode restoration returned {result}")))
-        }
+    fn restore_mode(&mut self, device: &str, saved: Self::SavedMode) -> io::Result<()> {
+        self.before_change(None)?;
+        Self::apply_saved_mode(device, saved)?;
+        self.record_applied()
     }
 }

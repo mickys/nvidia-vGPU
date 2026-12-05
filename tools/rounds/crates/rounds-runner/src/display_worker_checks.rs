@@ -22,9 +22,151 @@ pub(crate) fn budget(deadline: Instant, required: Duration) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct DisplayState<T, M> {
+    pub(crate) topology: T,
+    pub(crate) modes: M,
+}
+
+impl<T: PartialEq, M: PartialEq> DisplayState<T, M> {
+    pub(crate) fn outstanding(self, original: &Self) -> Option<Self> {
+        (self != *original).then_some(self)
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct DisplayRecovery<T, M, S> {
+    pub(crate) boot: String,
+    pub(crate) session: u32,
+    pub(crate) applied: Option<DisplayState<T, M>>,
+    pub(crate) saved: S,
+}
+
+impl<T, M, S> DisplayRecovery<T, M, S>
+where
+    T: PartialEq + serde::de::DeserializeOwned,
+    M: PartialEq + serde::de::DeserializeOwned,
+    S: serde::de::DeserializeOwned,
+{
+    pub(crate) fn recover(
+        path: &std::path::Path,
+        boot: &str,
+        observe: impl FnOnce() -> io::Result<(Option<u32>, DisplayState<T, M>)>,
+        restore: impl FnOnce(S) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Consume even ambiguous records. A later worker must never retry a partial restore.
+        std::fs::remove_file(path)?;
+        let record: Self = serde_json::from_slice(&bytes)?;
+        let mismatch = || io::Error::other("display recovery state mismatch");
+        if record.boot != boot {
+            return Err(mismatch());
+        }
+        let applied = record.applied.ok_or_else(mismatch)?;
+        let (session, current) = observe()?;
+        if session != Some(record.session) {
+            return Err(mismatch());
+        }
+        if current.topology != applied.topology {
+            return Err(mismatch());
+        }
+        if current.modes != applied.modes {
+            return Err(mismatch());
+        }
+        restore(record.saved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_consumes_record_and_restores_only_exact_matches() {
+        let path = std::env::temp_dir().join(format!("rounds-display-recovery-{}.json", std::process::id()));
+        for (boot, session, target, width, applied, should_restore) in [
+            ("boot", Some(1), "vGPU", 800, true, true),
+            ("other boot", Some(1), "vGPU", 800, true, false),
+            ("boot", Some(2), "vGPU", 800, true, false),
+            ("boot", None, "vGPU", 800, true, false),
+            ("boot", Some(1), "foreign target", 800, true, false),
+            ("boot", Some(1), "vGPU", 1024, true, false),
+            ("boot", Some(1), "vGPU", 800, false, false),
+        ] {
+            let state = DisplayState {
+                topology: target.to_owned(),
+                modes: width,
+            };
+            recovery_case(&path, boot, (session, state), applied, should_restore);
+        }
+        DisplayRecovery::<String, u32, u32>::recover(
+            &path,
+            "boot",
+            || panic!("observed without a recovery file"),
+            |_| panic!("restored without a recovery file"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn original_state_does_not_arm_recovery() {
+        let original = DisplayState {
+            topology: "vGPU",
+            modes: 1024,
+        };
+        assert!(
+            DisplayState {
+                topology: "vGPU",
+                modes: 1024
+            }
+            .outstanding(&original)
+            .is_none()
+        );
+        assert!(
+            DisplayState {
+                topology: "vGPU",
+                modes: 800
+            }
+            .outstanding(&original)
+            .is_some()
+        );
+    }
+
+    fn recovery_case(
+        path: &std::path::Path,
+        boot: &str,
+        observation: (Option<u32>, DisplayState<String, u32>),
+        applied: bool,
+        should_restore: bool,
+    ) {
+        let record = DisplayRecovery {
+            boot: "boot".to_owned(),
+            session: 1,
+            applied: applied.then(|| DisplayState {
+                topology: "vGPU".to_owned(),
+                modes: 800_u32,
+            }),
+            saved: 1024_u32,
+        };
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let mut restored = None;
+        let result = DisplayRecovery::<String, u32, u32>::recover(
+            path,
+            boot,
+            || Ok(observation),
+            |saved| {
+                restored = Some(saved);
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), should_restore);
+        assert_eq!(restored, should_restore.then_some(1024));
+        assert!(!path.exists());
+    }
 
     #[test]
     fn requires_bound_console_after_worker_exit() {
