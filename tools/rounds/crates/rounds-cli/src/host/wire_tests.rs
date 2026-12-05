@@ -87,7 +87,7 @@ impl HostFixture {
         // On stdout the harness contributes only its blank line and running count.
         let mut command = Command::new("/usr/bin/bash");
         command
-            .args(["-c", r#"set -o pipefail; "$@" | sed '1,2d'"#, "host-entry"])
+            .args(["-c", r#"set -o pipefail; "$@" | /usr/bin/sed '1,2d'"#, "host-entry"])
             .env("PATH", "/usr/bin:/bin")
             .current_dir(&self.0)
             .arg(std::env::current_exe()?)
@@ -168,7 +168,7 @@ impl Commands for Fake {
                 String::new()
             }
             ["chown" | "systemctl", ..] => String::new(),
-            ["ssh-keygen", "-Y", "match-principals", ..] => return self.run_with_input(argv, b"", TIMEOUT),
+            ["ssh-keygen" | "/usr/bin/ssh-keygen", ..] => return self.run_with_input(argv, b"", TIMEOUT),
             _ => panic!("unexpected host transport call {argv:?}"),
         };
         Ok(Exchange {
@@ -179,18 +179,29 @@ impl Commands for Fake {
     }
 
     fn run_with_input(&mut self, argv: &[&str], input: &[u8], timeout: Duration) -> io::Result<Exchange> {
-        assert_eq!(argv[0], "ssh-keygen");
+        assert!(matches!(argv[0], "ssh-keygen" | "/usr/bin/ssh-keygen"));
         let allowed = self.0.join("allowed");
-        let args = argv
-            .iter()
-            .map(|arg| {
-                if *arg == "/etc/rounds/scheduler-signers" {
-                    allowed.to_str().unwrap()
-                } else {
-                    *arg
-                }
-            })
-            .collect::<Vec<_>>();
+        let mut args = argv.to_vec();
+        args[0] = "/usr/bin/ssh-keygen";
+        // Keep this mapping so reverting to match-principals still exercises
+        // the fixture with the modern executable.
+        for arg in &mut args[1..] {
+            if *arg == "/etc/rounds/scheduler-signers" {
+                *arg = allowed.to_str().unwrap();
+            }
+        }
+        if self.0.join("ssh81").is_file() {
+            if matches!(&args[1..], ["-Y", "match-principals" | "find-principals", ..]) {
+                return Ok(Exchange {
+                    exit: Some(1),
+                    stderr: Some("Too few arguments for sign/verify: missing namespace".into()),
+                    ..Exchange::default()
+                });
+            }
+            if args.starts_with(&["/usr/bin/ssh-keygen", "-Y", "verify"]) {
+                fs::write(self.0.join("verified"), b"")?;
+            }
+        }
         Live.run_with_input(&args, input, timeout)
     }
 }
@@ -227,6 +238,55 @@ fn documented_host_entry_completes_signed_reset() {
     let reset = host.mutate(SLOT, "reset", None, TIMEOUT).unwrap();
     assert_eq!(reset.exit, 0, "{reset:?}");
     assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
+}
+
+#[test]
+fn ssh81_preflight_and_signed_reset() {
+    let host = HostFixture::new();
+    fs::write(host.0.join("ssh81"), b"").unwrap();
+    host.configure_signer();
+    let scope = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+    assert_eq!(scope.exit, 0, "{scope:?}");
+    let reset = host.mutate(SLOT, "reset", None, TIMEOUT).unwrap();
+    assert_eq!(reset.exit, 0, "{reset:?}");
+    assert!(host.0.join("verified").is_file(), "reset skipped SSHSIG verification");
+    assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
+}
+
+#[test]
+fn ssh81_preflight_refuses_invalid_signer_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host = HostFixture::new();
+    fs::write(host.0.join("ssh81"), b"").unwrap();
+    host.configure_signer();
+    let public = fs::read_to_string(host.0.join("scheduler.pub")).unwrap();
+    let allowed = host.0.join("allowed");
+    for (name, contents, mode) in [
+        ("absent principal", "# no signers\n".into(), 0o644),
+        ("wrong principal", format!("other {public}"), 0o644),
+        (
+            "malformed key",
+            "rounds-scheduler ssh-ed25519 not-a-key\n".into(),
+            0o644,
+        ),
+        (
+            "malformed extra line",
+            format!("rounds-scheduler {public}invalid\n"),
+            0o644,
+        ),
+        ("writable mode", format!("rounds-scheduler {public}"), 0o664),
+        ("unreadable mode", format!("rounds-scheduler {public}"), 0o000),
+    ] {
+        if allowed.exists() {
+            fs::remove_file(&allowed).unwrap();
+        }
+        fs::write(&allowed, contents).unwrap();
+        fs::set_permissions(&allowed, fs::Permissions::from_mode(mode)).unwrap();
+        let reply = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+        assert_eq!(reply.exit, 2, "{name}: {reply:?}");
+        assert!(reply.refused_reason.unwrap().contains("scheduler-signers"), "{name}");
+    }
 }
 
 #[test]
