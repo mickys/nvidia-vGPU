@@ -1928,7 +1928,7 @@ mod start_tests {
                 agent_timeout: timeout,
             },
             |_| panic!("TPM is already active"),
-            |_| panic!("no wait is needed"),
+            |wait| assert!(wait <= Duration::from_secs(2)),
         )
     }
 
@@ -1953,7 +1953,7 @@ mod start_tests {
             ("crashed", "crashed (panicked)", "", "destroyed"),
             ("paused", "paused (user)", "", "left"),
             ("paused", "paused (crashed)", "destroy", "failed"),
-            ("paused", "paused (crashed)", "confirm", "failed"),
+            ("paused", "paused (crashed)", "confirm", "left"),
         ] {
             let mut commands = Boot {
                 state,

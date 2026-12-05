@@ -1,0 +1,327 @@
+{
+  "retry_initial": {
+    "state": "shut off",
+    "reason": "shut off (failed)",
+    "done": "TPM unit stopped",
+    "transition": null,
+    "elapsed": 14,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "shut off (failed)"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "unreadable": {
+    "state": null,
+    "reason": null,
+    "done": "domain state unknown (virsh failed); domain and TPM unit left as they are",
+    "transition": null,
+    "elapsed": 14,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null]
+    ]
+  },
+  "shutdown": {
+    "state": "shut off",
+    "reason": "shut off (shutdown)",
+    "done": "TPM unit stopped",
+    "transition": null,
+    "elapsed": 6,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "shut off (shutdown)"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "pause_then_shutdown": {
+    "state": "shut off",
+    "reason": "shut off (shutdown)",
+    "done": "TPM unit stopped",
+    "transition": "paused",
+    "elapsed": 28,
+    "trace": [
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "shut off (shutdown)"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "shutdown_deadline": {
+    "state": "shut off",
+    "reason": "in shutdown (unknown)",
+    "done": "domain was in shutdown, destroyed; TPM unit stopped",
+    "transition": "in shutdown",
+    "elapsed": 44,
+    "trace": [
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "in shutdown (unknown)"],
+      [["virsh", "destroy", "vgpu-round-c04"], 10, ""],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "off_at_reason": {
+    "state": "shut off",
+    "reason": "shut off (shutdown)",
+    "done": "TPM unit stopped",
+    "transition": "paused",
+    "elapsed": 32,
+    "trace": [
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "in shutdown"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "shut off (shutdown)"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "not_off_after_destroy": {
+    "state": "paused",
+    "reason": "paused (I/O error)",
+    "done": "domain was paused, still paused after destroy; TPM unit left as it is",
+    "transition": null,
+    "elapsed": 14,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "paused (I/O error)"],
+      [["virsh", "destroy", "vgpu-round-c04"], 10, ""],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"]
+    ]
+  },
+  "readiness_recovers": {
+    "budget": 60,
+    "ready": true,
+    "elapsed": 18,
+    "trace": [
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "5", "{\"execute\": \"guest-ping\"}"], 5, false],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "5", "{\"execute\": \"guest-ping\"}"], 5, false],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "5", "{\"execute\": \"guest-ping\"}"], 5, false],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "running"],
+      ["wait", 2],
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "5", "{\"execute\": \"guest-ping\"}"], 5, true]
+    ]
+  },
+  "readiness_deadline": {
+    "budget": 10,
+    "done": "vgpu-round-c04: guest agent not up after 10s; domain still running; TPM unit kept for it",
+    "state": "running",
+    "elapsed": 22,
+    "trace": [
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "5", "{\"execute\": \"guest-ping\"}"], 5, "timeout"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "3", "{\"execute\": \"guest-ping\"}"], 3, "timeout"],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "running"]
+    ]
+  },
+  "readiness_keeps_running": {
+    "budget": 4,
+    "done": "vgpu-round-c04: guest agent not up after 4s; domain still running; TPM unit kept for it",
+    "state": "running",
+    "elapsed": 16,
+    "trace": [
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "4", "{\"execute\": \"guest-ping\"}"], 4, false],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "qemu-agent-command", "vgpu-round-c04", "--timeout", "2", "{\"execute\": \"guest-ping\"}"], 2, false],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, null],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "timeout"],
+      ["wait", 2],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "running"]
+    ]
+  },
+  "off_without_reason": {
+    "state": "shut off",
+    "reason": "shut off",
+    "done": "TPM unit stopped",
+    "elapsed": 10,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "timeout"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "operator_pause": {
+    "state": "paused",
+    "reason": "paused (user)",
+    "done": "domain and TPM unit left as they are",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "paused (user)"]
+    ]
+  },
+  "libvirt_pause": {
+    "state": "paused",
+    "reason": "paused (migration)",
+    "done": "domain and TPM unit left as they are",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "paused (migration)"]
+    ]
+  },
+  "pause_reason_timeout": {
+    "state": "paused",
+    "reason": "paused (reason unreadable)",
+    "done": "domain and TPM unit left as they are",
+    "elapsed": 10,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "timeout"]
+    ]
+  },
+  "pause_reason_error": {
+    "state": "paused",
+    "reason": "paused (reason unreadable)",
+    "done": "domain and TPM unit left as they are",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "paused"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, null]
+    ]
+  },
+  "destroy_pmsuspended": {
+    "state": "shut off",
+    "reason": "pmsuspended (unknown)",
+    "done": "domain was pmsuspended, destroyed; TPM unit stopped",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "pmsuspended"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "pmsuspended (unknown)"],
+      [["virsh", "destroy", "vgpu-round-c04"], 10, ""],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  },
+  "destroy_preserved": {
+    "state": "shut off",
+    "reason": "preserved (unknown)",
+    "done": "domain was preserved, destroyed; TPM unit stopped",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "preserved"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "preserved (unknown)"],
+      [["virsh", "destroy", "vgpu-round-c04"], 10, ""],
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "shut off"],
+      [["systemctl", "stop", "vgpu-round-c04-tpm"], 10, ""],
+      [["systemctl", "reset-failed", "vgpu-round-c04-tpm"], 10, ""]
+    ]
+  }
+}

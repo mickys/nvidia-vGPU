@@ -48,28 +48,102 @@ fn cleanup_output(commands: &mut impl Commands, argv: &[&str]) -> io::Result<Str
     checked_output(commands.cleanup(argv, Duration::from_secs(10))?, argv)
 }
 
-fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) -> StartCleanup {
-    let now = Instant::now();
-    let mut settled_state = state;
+const STATE_INTERVAL: Duration = Duration::from_secs(2);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+
+struct Timing<'a> {
+    now: &'a dyn Fn() -> Instant,
+    wait: &'a mut dyn FnMut(Duration),
+}
+
+fn poll_state(commands: &mut impl Commands, domain: &str) -> Option<String> {
+    cleanup_output(commands, &["virsh", "domstate", domain])
+        .ok()
+        .map(|state| state.trim().to_owned())
+        .filter(|state| !state.is_empty())
+}
+
+fn read_state(commands: &mut impl Commands, domain: &str, timing: &mut Timing<'_>) -> Option<String> {
+    for attempt in 0..3 {
+        if attempt != 0 {
+            (timing.wait)(STATE_INTERVAL);
+        }
+        if let Some(state) = poll_state(commands, domain) {
+            return Some(state);
+        }
+    }
+    None
+}
+
+fn wait_transition(
+    commands: &mut impl Commands,
+    domain: &str,
+    mut state: String,
+    shutdown_deadline: &mut Option<Instant>,
+    timing: &mut Timing<'_>,
+) -> String {
+    // Start the grace on the first observation of shutdown, even after a transient pause.
+    let transient_deadline = (timing.now)() + STATE_INTERVAL;
+    while !matches!(state.as_str(), "shut off" | "running" | "idle") {
+        let deadline = if state == "in shutdown" {
+            *shutdown_deadline.get_or_insert_with(|| (timing.now)() + SHUTDOWN_GRACE)
+        } else {
+            transient_deadline
+        };
+        let remaining = deadline.saturating_duration_since((timing.now)());
+        if remaining.is_zero() {
+            break;
+        }
+        (timing.wait)(STATE_INTERVAL.min(remaining));
+        if let Some(observed) = poll_state(commands, domain) {
+            state = observed;
+            if state != "in shutdown" {
+                break;
+            }
+        }
+    }
+    state
+}
+
+fn reconcile(
+    commands: &mut impl Commands,
+    domain: &str,
+    mut shutdown_deadline: Option<Instant>,
+    timing: &mut Timing<'_>,
+) -> StartCleanup {
+    let started = (timing.now)();
+    let mut settled_state = read_state(commands, domain, timing);
+    if settled_state.as_deref() == Some("in shutdown")
+        && shutdown_deadline.is_none_or(|deadline| (timing.now)() < deadline)
+    {
+        wait_transition(
+            commands,
+            domain,
+            settled_state.take().expect("observed shutdown"),
+            &mut shutdown_deadline,
+            timing,
+        );
+        settled_state = read_state(commands, domain, timing);
+    }
     let reason = match settled_state.as_deref() {
         Some("running" | "idle") | None => None,
         Some(_) => cleanup_output(commands, &["virsh", "domstate", domain, "--reason"])
             .ok()
-            .map(|text| text.trim().to_owned()),
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
     };
-    let query = ["virsh", "domstate", domain];
     if settled_state.as_deref() != Some("shut off")
         && reason
             .as_deref()
             .is_some_and(|text| text.starts_with("shut off (") && text.ends_with(')'))
-        && cleanup_output(commands, &query).is_ok_and(|text| text.trim() == "shut off")
+        && poll_state(commands, domain).as_deref() == Some("shut off")
     {
         settled_state = Some("shut off".into());
     }
     if settled_state.as_deref() == Some("shut off")
-        && !reason
+        && reason
             .as_deref()
-            .is_some_and(|text| text == "shut off" || (text.starts_with("shut off (") && text.ends_with(')')))
+            .is_some_and(|text| text != "shut off" && !(text.starts_with("shut off (") && text.ends_with(')')))
     {
         settled_state = None;
     }
@@ -83,9 +157,9 @@ fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) 
         if cleanup_output(commands, &["virsh", "destroy", domain]).is_err() {
             ("failed", "could not destroy domain")
         } else {
-            settled_state = cleanup_output(commands, &query).ok().map(|text| text.trim().to_owned());
+            settled_state = read_state(commands, domain, timing);
             if settled_state.as_deref() != Some("shut off") {
-                ("failed", "could not confirm domain is shut off after destroy")
+                ("left", "could not confirm domain is shut off after destroy")
             } else if super::stop::stop_tpm_after_failure(commands, domain).is_err() {
                 ("failed", "could not stop TPM unit")
             } else {
@@ -109,15 +183,18 @@ fn reconcile(commands: &mut impl Commands, domain: &str, state: Option<String>) 
         reason,
         cleanup,
         done,
-        waited_s: now.elapsed().as_secs(),
+        waited_s: ((timing.now)() - started).as_secs(),
     }
 }
 
-fn failed_start(commands: &mut impl Commands, domain: &str, cause: io::Error, kind: StartFailureKind) -> io::Error {
-    let state = cleanup_output(commands, &["virsh", "domstate", domain])
-        .ok()
-        .map(|state| state.trim().to_owned());
-    start_failure(cause, kind, reconcile(commands, domain, state))
+fn failed_start(
+    commands: &mut impl Commands,
+    domain: &str,
+    cause: io::Error,
+    kind: StartFailureKind,
+    timing: &mut Timing<'_>,
+) -> io::Error {
+    start_failure(cause, kind, reconcile(commands, domain, None, timing))
 }
 
 fn start_failure(cause: io::Error, kind: StartFailureKind, outcome: StartCleanup) -> io::Error {
@@ -236,14 +313,24 @@ pub(super) fn start_domain(
         }
     }
 
+    let mut timing = Timing {
+        now: &Instant::now,
+        wait: &mut wait,
+    };
     if let Err(cause) = output(commands, &["virsh", "start", &domain]) {
-        return Err(failed_start(commands, &domain, cause, StartFailureKind::Command));
+        return Err(failed_start(
+            commands,
+            &domain,
+            cause,
+            StartFailureKind::Command,
+            &mut timing,
+        ));
     }
-    await_agent(commands, &domain, config.agent_timeout, &mut wait).map_err(|error| {
+    await_agent(commands, &domain, config.agent_timeout, &mut timing).map_err(|error| {
         if error.get_ref().is_some_and(|cause| cause.is::<StartFailure>()) {
             error
         } else {
-            failed_start(commands, &domain, error, StartFailureKind::Command)
+            failed_start(commands, &domain, error, StartFailureKind::Command, &mut timing)
         }
     })
 }
@@ -252,13 +339,12 @@ fn await_agent(
     commands: &mut impl Commands,
     domain: &str,
     timeout: Duration,
-    mut wait: impl FnMut(Duration),
+    timing: &mut Timing<'_>,
 ) -> io::Result<StartOutcome> {
-    let domstate = ["virsh", "domstate", domain];
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let deadline = (timing.now)() + timeout;
+    while (timing.now)() < deadline {
         let remaining = deadline
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since((timing.now)())
             .min(Duration::from_secs(5));
         if remaining.is_zero() {
             break;
@@ -276,7 +362,7 @@ fn await_agent(
         match commands.run_with_timeout(&ping, remaining) {
             Ok(reply) if command_exit(&reply, &ping)? == 0 => {
                 let body: serde_json::Value = serde_json::from_str(reply.stdout.as_deref().unwrap_or_default())?;
-                if body.get("return").is_some() && Instant::now() <= deadline {
+                if body.get("return").is_some() && (timing.now)() <= deadline {
                     return Ok(StartOutcome::Ready);
                 }
             }
@@ -284,23 +370,25 @@ fn await_agent(
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
             Err(error) => return Err(error),
         }
-        let state = output(commands, &domstate)?;
-        if matches!(state.trim(), "running" | "idle") {
-            wait(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())));
-            continue;
+        if (timing.now)() >= deadline {
+            break;
         }
-        let state = state.trim();
-        let confirmed = if state == "shut off" {
-            let second = output(commands, &domstate)?;
-            (second.trim() == state).then(|| state.to_owned())
-        } else {
-            Some(state.to_owned())
+        let state = poll_state(commands, domain);
+        let mut shutdown_deadline = None;
+        let state = state.map(|state| wait_transition(commands, domain, state, &mut shutdown_deadline, timing));
+        let Some(state) = state.filter(|state| !matches!(state.as_str(), "running" | "idle")) else {
+            let remaining = deadline.saturating_duration_since((timing.now)());
+            if !remaining.is_zero() {
+                (timing.wait)(STATE_INTERVAL.min(remaining));
+            }
+            continue;
         };
-        let outcome = reconcile(commands, domain, confirmed);
+        // Cleanup inherits the same deadline if readiness polling already waited for shutdown.
+        let outcome = reconcile(commands, domain, shutdown_deadline, timing);
         if outcome.cleanup == "tpm-stopped" && outcome.reason.as_deref() == Some("shut off (shutdown)") {
             return Ok(StartOutcome::EndedBeforeAgent);
         }
-        let detail = outcome.reason.as_deref().unwrap_or(state);
+        let detail = outcome.reason.as_deref().unwrap_or(&state);
         return Err(start_failure(
             io::Error::other(format!("{domain}: {detail}")),
             StartFailureKind::Command,
@@ -312,5 +400,10 @@ fn await_agent(
         domain,
         io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"),
         StartFailureKind::ReadinessDeadline,
+        timing,
     ))
 }
+
+#[cfg(test)]
+#[path = "start_replay.rs"]
+mod tests;
