@@ -171,10 +171,9 @@ impl Console {
         Recovery::recover(
             &self.recovery,
             &self.boot,
-            || {
-                let current = Self::snapshot()?;
-                Ok((process::console(), current))
-            },
+            self.session,
+            process::console,
+            Self::snapshot,
             |saved| {
                 let mode = match saved.mode {
                     Some((device, mode)) => Self::apply_saved_mode(&device, mode),

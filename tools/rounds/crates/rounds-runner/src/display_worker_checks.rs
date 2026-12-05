@@ -51,7 +51,9 @@ where
     pub(crate) fn recover(
         path: &std::path::Path,
         boot: &str,
-        observe: impl FnOnce() -> io::Result<(Option<u32>, DisplayState<T, M>)>,
+        session: u32,
+        console: impl Fn() -> Option<u32>,
+        snapshot: impl FnOnce() -> io::Result<DisplayState<T, M>>,
         restore: impl FnOnce(S) -> io::Result<()>,
     ) -> io::Result<()> {
         let bytes = match std::fs::read(path) {
@@ -67,8 +69,11 @@ where
             return Err(mismatch());
         }
         let applied = record.applied.ok_or_else(mismatch)?;
-        let (session, current) = observe()?;
-        if session != Some(record.session) {
+        if session != record.session || console() != Some(session) {
+            return Err(mismatch());
+        }
+        let current = snapshot()?;
+        if console() != Some(session) {
             return Err(mismatch());
         }
         if current.topology != applied.topology {
@@ -106,10 +111,52 @@ mod tests {
         DisplayRecovery::<String, u32, u32>::recover(
             &path,
             "boot",
+            1,
+            || panic!("checked console without a recovery file"),
             || panic!("observed without a recovery file"),
             |_| panic!("restored without a recovery file"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn console_switch_during_snapshot_consumes_record_without_restoring() {
+        let path = std::env::temp_dir().join(format!("rounds-display-console-switch-{}.json", std::process::id()));
+        let record = DisplayRecovery {
+            boot: "boot".to_owned(),
+            session: 1,
+            applied: Some(DisplayState {
+                topology: 1_u32,
+                modes: 800_u32,
+            }),
+            saved: 1024_u32,
+        };
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        let active = std::cell::Cell::new(1);
+        let mut mode_restores = 0;
+        let mut topology_restores = 0;
+        let result = DisplayRecovery::<u32, u32, u32>::recover(
+            &path,
+            "boot",
+            1,
+            || Some(active.get()),
+            || {
+                active.set(2);
+                Ok(record.applied.unwrap())
+            },
+            |_| {
+                mode_restores += 1;
+                topology_restores += 1;
+                Ok(())
+            },
+        );
+
+        assert_eq!(active.get(), 2);
+        assert!(!path.exists());
+        // A recovery error fails the worker and is reported as qualification infra.
+        assert_eq!(result.unwrap_err().to_string(), "display recovery state mismatch");
+        assert_eq!((mode_restores, topology_restores), (0, 0));
     }
 
     #[test]
@@ -157,7 +204,9 @@ mod tests {
         let result = DisplayRecovery::<String, u32, u32>::recover(
             path,
             boot,
-            || Ok(observation),
+            1,
+            || observation.0,
+            || Ok(observation.1),
             |saved| {
                 restored = Some(saved);
                 Ok(())
