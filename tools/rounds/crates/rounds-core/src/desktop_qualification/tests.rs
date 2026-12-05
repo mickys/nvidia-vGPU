@@ -45,8 +45,11 @@ impl PaintWindow for Window<'_> {
         assert_eq!(damage.x, [8, 88, 168, 248, 328, 408, 488, 568][step % 8]);
         assert_eq!(damage.y, [6, 66, 126, 186, 246, 306, 366, 426][step / 8]);
         assert_eq!((damage.width, damage.height), (64, 48));
-        if step == 63 {
-            assert_eq!(damage.rgb, [229, 31, 27]);
+        // Legacy RGB values at steps 0 and 63, independent of the paint request.
+        match step {
+            0 => assert_eq!(damage.rgb, [40, 220, 0]),
+            63 => assert_eq!(damage.rgb, [229, 31, 27]),
+            _ => {}
         }
         for y in damage.y..damage.y + damage.height {
             self.0.pixels[y * 640 + damage.x..y * 640 + damage.x + damage.width].fill(damage.rgb);
@@ -281,8 +284,20 @@ fn failed_mode_switch_is_observed_but_not_painted() {
     let mode = &result.modes[0];
     assert_eq!((mode.tested, mode.applied), (-2, -2));
     assert!(mode.updates.is_none());
-    assert!(!fake.events.iter().any(|event| event == "restore mode"));
-    assert_eq!(fake.events.last().unwrap(), "restore topology");
+    assert_eq!(
+        fake.events,
+        [
+            "observe",
+            "save topology",
+            "observe",
+            "save mode",
+            "test mode",
+            "apply mode",
+            "settle 5",
+            "observe",
+            "restore topology",
+        ]
+    );
 }
 
 #[test]
