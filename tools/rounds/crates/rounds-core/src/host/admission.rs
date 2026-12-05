@@ -84,6 +84,28 @@ pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &s
             "effective Edi limits exceed half of the machine",
         ));
     }
+    let (cpus, kib, active) = domain_allocations(commands, slot)?;
+    let (disk, _) = crate::sys_unix::statvfs(&root.join("slots").join(slot))?;
+    let gpu = output(
+        commands,
+        &["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+    )?;
+    let gpu = gpu.trim().parse::<u64>().map_err(io::Error::other)?;
+    let admitted = cpus.saturating_mul(period) <= quota
+        && kib <= max / 1024
+        && available_kib >= 8 * (1 << 20)
+        && disk >= threshold("min_disk_gib")?.saturating_mul(1 << 30)
+        && gpu >= threshold("min_gpu_mib")?;
+    Ok((
+        admitted,
+        json!({"slot":slot,"active":active,"quota":quota,"period":period,"memory_high":high,
+        "memory_max":max,"mem_available_kib":available_kib,"disk_free":disk,"gpu_free_mib":gpu}),
+    ))
+}
+
+type Allocations = (u64, u64, serde_json::Map<String, Value>);
+
+pub(super) fn domain_allocations(commands: &mut impl Commands, slot: &str) -> io::Result<Allocations> {
     let domain = format!("vgpu-round-{slot}");
     let names = output(commands, &["virsh", "list", "--name"])?;
     if names.lines().any(|line| line == domain) {
@@ -127,20 +149,59 @@ pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &s
         kib = kib.saturating_add(allocated);
         active.insert(name.into(), json!({"vcpus":vcpus,"kib":allocated}));
     }
-    let (disk, _) = crate::sys_unix::statvfs(&root.join("slots").join(slot))?;
-    let gpu = output(
-        commands,
-        &["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-    )?;
-    let gpu = gpu.trim().parse::<u64>().map_err(io::Error::other)?;
-    let admitted = cpus.saturating_mul(period) <= quota
-        && kib <= max / 1024
-        && available_kib >= 8 * (1 << 20)
-        && disk >= threshold("min_disk_gib")?.saturating_mul(1 << 30)
-        && gpu >= threshold("min_gpu_mib")?;
-    Ok((
-        admitted,
-        json!({"slot":slot,"active":active,"quota":quota,"period":period,"memory_high":high,
-        "memory_max":max,"mem_available_kib":available_kib,"disk_free":disk,"gpu_free_mib":gpu}),
-    ))
+    Ok((cpus, kib, active))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exchange::Exchange;
+
+    struct FakeHost {
+        running: &'static str,
+        starting: &'static str,
+    }
+
+    impl Commands for FakeHost {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let stdout = match argv {
+                ["virsh", "list", "--name"] => "vgpu-round-c01\nunrelated\n".into(),
+                ["virsh", "dumpxml", domain @ ("vgpu-round-c01" | "vgpu-round-c04")] => {
+                    let resource = if *domain == "vgpu-round-c01" {
+                        self.running
+                    } else {
+                        self.starting
+                    };
+                    format!(
+                        "<domain><vcpu>2</vcpu><memory unit='KiB'>4096</memory>\
+                         <currentMemory unit='KiB'>4096</currentMemory>{resource}</domain>"
+                    )
+                }
+                _ => panic!("unexpected command: {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn admission_requires_approved_partition_for_running_and_starting_slots() {
+        let approved = "<resource><partition>/machine/vgpuwork</partition></resource>";
+        let wrong = "<resource><partition>/vgpuwork</partition></resource>";
+        let mut host = FakeHost {
+            running: approved,
+            starting: approved,
+        };
+        let (cpus, kib, domains) = domain_allocations(&mut host, "c04").unwrap();
+        assert_eq!((cpus, kib), (6, 8192));
+        assert_eq!(domains.keys().collect::<Vec<_>>(), ["vgpu-round-c01", "vgpu-round-c04"]);
+        for (running, starting) in [(wrong, approved), (approved, wrong), ("", approved), (approved, "")] {
+            let error = domain_allocations(&mut FakeHost { running, starting }, "c04").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(error.to_string(), "unverified domain allocation or partition");
+        }
+    }
 }

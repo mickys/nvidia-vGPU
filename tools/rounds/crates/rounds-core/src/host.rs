@@ -21,7 +21,7 @@ mod stop;
 pub use stop::stop_child;
 mod base_guest;
 mod define;
-pub use define::define_slot;
+pub use define::{define_slot, display_slot, gc_defines, plan_gc_defines};
 mod recipe_build;
 pub use base_guest::{apply_update_policy, bootstrap_runner, configure_base_guest, verify_update_policy};
 pub use recipe_build::{build_recipe, publish_base};
@@ -394,12 +394,20 @@ fn audit(
     findings: &mut BTreeSet<String>,
 ) -> io::Result<Value> {
     let config: Value = serde_json::from_str(&fs::read_to_string(root.join("config.json"))?)?;
+    let pending_xml: Vec<_> = state
+        .iter()
+        .filter_map(|(id, event)| define::pending_xml(root, id, event))
+        .collect();
     let owned = state
-        .values()
-        .filter(|v| {
-            (live(v) && v["external"] != true) || pending_build(v) || (v["op"] == "failed" && v["keep"] == true)
+        .iter()
+        .filter(|(id, v)| {
+            (live(v) && v["external"] != true)
+                || pending_build(v)
+                || (v["op"] == "failed" && v["keep"] == true)
+                || define::pending_xml(root, id, v).is_some()
         })
-        .flat_map(paths)
+        .flat_map(|(_, v)| paths(v))
+        .chain(pending_xml.iter().map(PathBuf::as_path))
         .collect();
     let bytes = tree(root, root, &owned, findings)?;
     let limit = config["budget_gib"]

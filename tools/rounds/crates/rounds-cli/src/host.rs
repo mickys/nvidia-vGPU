@@ -69,6 +69,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
                     | ["ledger", "compact"]
                     | ["custody", "take", ..]
                     | ["base", "build", ..]
+                    | ["slot", "display", ..]
                     | ["snapshot", "create" | "restore" | "remove", ..]
             )
         {
@@ -495,7 +496,8 @@ fn dispatch_inner(
                 if apply {
                     let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
                     let mut journal = lifecycle::Journal::open(root)?;
-                    let actions = lifecycle::gc_builds(&mut commands, root, &mut journal, true)?;
+                    let mut actions = lifecycle::gc_builds(&mut commands, root, &mut journal, true)?;
+                    actions.extend(host::gc_defines(root, &mut journal)?);
                     let mut removed = Vec::new();
                     for key in host::snapshot::gc_keys(&journal.state) {
                         lifecycle::check_cancel(cancelled)?;
@@ -516,7 +518,8 @@ fn dispatch_inner(
                     (actions, removed, Vec::new())
                 } else {
                     // Both plans are advisory. Apply recomputes eligibility under its locks.
-                    let actions = lifecycle::plan_gc_builds(&mut commands, root)?;
+                    let mut actions = lifecycle::plan_gc_builds(&mut commands, root)?;
+                    actions.extend(host::plan_gc_defines(root, &lifecycle::read_state(root)?));
                     let mut removals: Vec<_> = host::plan_runner_inputs(root)?
                         .into_iter()
                         .map(|id| json!({"id": id, "reason": "no pending build names runner input"}))
@@ -662,6 +665,41 @@ fn dispatch_inner(
             };
             host::publish_base(root, &mut commands, &mut lifecycle::Journal::open(root)?, id)?;
             Ok((0, json!({"message":format!("published {id}")})))
+        }
+        ["slot", "display", slot, display] => {
+            if !matches!(*display, "vga" | "ramfb") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected vga or ramfb"));
+            }
+            if !host::SLOTS[1..].contains(slot) {
+                return Err(lifecycle::refuse("unknown slot"));
+            }
+            let limit = Duration::from_secs(120);
+            let _slot = (|| {
+                let dir = lifecycle::slot_dir(root, slot)?;
+                lifecycle::lock(&dir.join("slot.json"), limit, cancelled)
+            })()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    lifecycle::refuse("slot is not defined")
+                } else {
+                    error
+                }
+            })?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), limit, cancelled)?;
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::display_slot(
+                root,
+                &mut commands,
+                &mut lifecycle::Journal::open(root)?,
+                slot,
+                display,
+                cancelled,
+            )
+            .map(|data| (0, data))
         }
         ["slot", "define", "--slot", slot, "--job", job] => {
             host::slot_define_argv(slot, job)?;

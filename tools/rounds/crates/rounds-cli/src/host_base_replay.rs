@@ -322,7 +322,7 @@ impl Commands for Fake {
             ["virsh", "define", file] => {
                 self.xml = fs::read_to_string(file)?;
                 if let Some(rewrite) = self.redefine_xml {
-                    self.xml = rewrite(std::mem::take(&mut self.xml));
+                    self.xml = rewrite(self.xml.clone());
                 }
                 self.definitions += 1;
                 reply(0, "")
@@ -1404,4 +1404,388 @@ fn reviewer_missing_or_changed_base_payload() {
     }
     let (exit, result) = response(dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false));
     assert_eq!(exit, 0, "{result}");
+}
+
+fn slot_fixture(root: &Path) {
+    fixture(root);
+    let mut journal = lifecycle::Journal::open(root).unwrap();
+    journal
+        .append("domain", "domain/vgpu-round-c04", "created", json!({"external":true}))
+        .unwrap();
+}
+
+#[test]
+fn test_slot_display_redefines_only_that_slot() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    let legacy: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/host/slot-display-legacy.json")).unwrap();
+    let partition = legacy["ramfb"]["resource"].as_str().unwrap();
+    fake.xml = fake.xml.replace("  <os>", &format!("  {partition}\n  <os>"));
+    let power = legacy["ramfb"]["power"].as_str().unwrap();
+    let hyperv = legacy["ramfb"]["hyperv"].as_str().unwrap();
+    fake.xml = fake.xml.replace("  <os>", &format!("  {power}\n  <os>"));
+    fake.xml = fake.xml.replace("</features>", &format!("{hyperv}\n  </features>"));
+    let initial = fake.xml.clone();
+    let before = lifecycle::read_state(&root.0).unwrap();
+
+    for display in ["vga", "ramfb"] {
+        let start = fake.virsh_calls.len();
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "display", "c04", display],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, 0, "{result}");
+        assert_eq!(
+            fake.virsh_calls[start..],
+            [
+                vec!["virsh", "domstate", "vgpu-round-c04"],
+                vec!["virsh", "domuuid", "vgpu-round-c04"],
+                vec!["virsh", "dumpxml", "--inactive", "vgpu-round-c04"],
+                vec![
+                    "virsh",
+                    "define",
+                    root.0.join("slots/c04/domain.xml.tmp").to_str().unwrap(),
+                ],
+                vec!["virsh", "dumpxml", "--inactive", "vgpu-round-c04"],
+            ]
+        );
+        for field in ["video", "hostdev", "resource", "power", "hyperv"] {
+            assert!(
+                fake.xml.contains(legacy[display][field].as_str().unwrap()),
+                "{field}: {}",
+                fake.xml
+            );
+        }
+        assert!(!root.0.join("slots/c04/domain.xml.tmp").exists());
+    }
+    assert_eq!(fake.definitions, 2);
+    assert_eq!(fake.xml, initial);
+    let mut after = lifecycle::read_state(&root.0).unwrap();
+    let staging = after.remove("slot-display/c04").unwrap();
+    assert_eq!(staging["op"], "removed");
+    assert_eq!(staging["define_xml"], Value::Null);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn test_slot_display_refusals() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.running_slot = Some("vgpu-round-c04");
+    for (slot, display, expected) in [
+        ("c09", "ramfb", 2),
+        ("c04", "qxl", 64),
+        ("c01", "ramfb", 2),
+        ("c04", "ramfb", 2),
+    ] {
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "display", slot, display],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, expected, "{result}");
+    }
+    fs::remove_file(root.0.join("slots/c01/slot.json")).unwrap();
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c01", "vga"],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(fake.definitions, 0);
+    assert_eq!(fake.virsh_calls, [vec!["virsh", "domstate", "vgpu-round-c04"]]);
+}
+
+#[test]
+fn slot_display_requires_custody() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    lifecycle::Journal::open(&root.0)
+        .unwrap()
+        .append("custody", "custody/rounds", "removed", json!({}))
+        .unwrap();
+    let mut fake = Fake::new("c04");
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c04", "vga"],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(result["refused_reason"], "custody not taken (10.2)");
+    assert!(fake.virsh_calls.is_empty());
+}
+
+#[test]
+fn slot_display_refuses_missing_configuration_and_changed_xml() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let config = root.0.join("config.json");
+    let saved = fs::read(&config).unwrap();
+    fs::write(&config, "{}").unwrap();
+    let display = ["slot", "display", "c04", "vga"];
+    let mut fake = Fake::new("c04");
+    let (exit, result) = response(dispatch(&root.0, &display, &mut fake, &|| false));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(result["refused_reason"], "slot is not configured");
+    assert!(fake.virsh_calls.is_empty());
+    fs::write(config, saved).unwrap();
+
+    fake.xml = fake.xml.replace("vgpu-round-c04", "vgpu-round-c03");
+    let (exit, result) = response(dispatch(&root.0, &display, &mut fake, &|| false));
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(fake.definitions, 0);
+
+    let mut fake = Fake::new("c04");
+    fake.redefine_xml = Some(|xml| xml.replace("vgpu-round-c04", "vgpu-round-c03"));
+    let (exit, result) = response(dispatch(&root.0, &display, &mut fake, &|| false));
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(
+        result["error"],
+        "inactive slot display differs from the submitted definition"
+    );
+    assert_eq!(fake.definitions, 1);
+}
+
+#[test]
+fn slot_display_interrupted_xml_is_collectible_without_removing_evidence() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    let define = ["slot", "define", "--slot", "c04", "--job", JOB];
+    dispatch(&root.0, &define, &mut fake, &|| false).unwrap();
+    let evidence = root.0.join(format!("evidence/jobs/{JOB}/c04/define/before.xml"));
+    let before = fs::read(&evidence).unwrap();
+    fake.redefine_xml = Some(|_| panic!("interrupt after receiving display definition"));
+    let display = ["slot", "display", "c04", "vga"];
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(&root.0, &display, &mut fake, &|| false)
+    }));
+    assert!(interrupted.is_err());
+    let staged = root.0.join("slots/c04/domain.xml.tmp");
+    assert!(staged.is_file());
+    let unowned = root.0.join("slots/c03/domain.xml.tmp");
+    fs::write(&unowned, "unowned").unwrap();
+
+    let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
+    dispatch(&root.0, &["gc", "--apply"], &mut fake, &|| false).unwrap();
+    assert!(!staged.exists(), "host gc leaves display XML behind");
+    assert!(plan["actions"].to_string().contains(staged.to_str().unwrap()));
+    assert_eq!(fs::read(unowned).unwrap(), b"unowned");
+    assert_eq!(fs::read(evidence).unwrap(), before);
+    fake.redefine_xml = None;
+    dispatch(&root.0, &display, &mut fake, &|| false).unwrap();
+}
+
+#[test]
+fn slot_display_cancellation_after_preflight_leaves_ledger_unchanged() {
+    struct CancelAfterRead<'a> {
+        fake: Fake,
+        cancelled: &'a std::cell::Cell<bool>,
+    }
+
+    impl Commands for CancelAfterRead<'_> {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let result = self.fake.run(argv);
+            if argv == ["virsh", "dumpxml", "--inactive", "vgpu-round-c04"] {
+                self.cancelled.set(true);
+            }
+            result
+        }
+    }
+
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let ledger = root.0.join("ledger.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    let staged = root.0.join("slots/c04/domain.xml.tmp");
+    let cancelled = std::cell::Cell::new(false);
+    let mut commands = CancelAfterRead {
+        fake: Fake::new("c04"),
+        cancelled: &cancelled,
+    };
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c04", "vga"],
+        &mut commands,
+        &|| {
+            if cancelled.get() {
+                assert!(!staged.exists(), "display XML was staged after EOF");
+            }
+            cancelled.get()
+        },
+    ));
+    assert!(cancelled.get());
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(fs::read(ledger).unwrap(), before);
+    assert!(!staged.exists());
+    assert_eq!(commands.fake.definitions, 0);
+}
+
+#[test]
+fn slot_display_cancellation_before_define_records_failed_intent() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    let checks = std::cell::Cell::new(0);
+    let cancelled = || {
+        checks.set(checks.get() + 1);
+        // Two locks, three read-only commands and the pre-write check precede virsh define.
+        checks.get() >= 7
+    };
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c04", "vga"],
+        &mut fake,
+        &cancelled,
+    ));
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(fake.definitions, 0);
+    assert!(!root.0.join("slots/c04/domain.xml.tmp").exists());
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state["slot-display/c04"]["op"], "failed");
+    assert_eq!(state["slot-display/c04"]["define_xml"], Value::Null);
+}
+
+#[test]
+fn test_interrupted_define_xml_is_ledgered_and_collectible() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.redefine_xml = Some(|_| panic!("interrupt after receiving definition"));
+    let define = ["slot", "define", "--slot", "c04", "--job", JOB];
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch(&root.0, &define, &mut fake, &|| false)
+    }));
+    assert!(interrupted.is_err());
+    let id = format!("evidence/jobs/{JOB}");
+    let evidence = root.0.join(&id).join("c04/define");
+    let staged = root.0.join("slots/c04/domain.xml.tmp");
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state[&id]["op"], "intent");
+    assert_eq!(state[&id]["define_xml"], json!(staged));
+    assert!(staged.is_file());
+    assert!(evidence.join("before.xml").is_file());
+    assert!(!evidence.join("after.xml").exists());
+
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c04", "vga"],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(result["refused_reason"], "slot has a pending definition; run host gc");
+
+    let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
+    assert!(plan["actions"][0].as_str().unwrap().contains(&id));
+    for path in [&staged, &evidence] {
+        assert!(!plan["orphans"].to_string().contains(path.to_str().unwrap()));
+        assert!(path.exists());
+    }
+    let untouched = root.0.join("slots/c03/domain.xml.tmp");
+    fs::write(&untouched, "unledgered").unwrap();
+    dispatch(&root.0, &["gc", "--apply"], &mut fake, &|| false).unwrap();
+    assert!(!staged.exists());
+    assert!(untouched.is_file());
+    assert!(evidence.join("before.xml").is_file());
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state[&id]["op"], "failed");
+    assert_eq!(state[&id]["keep"], true);
+    assert_eq!(state[&id]["define_xml"], Value::Null);
+    let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
+    assert_eq!(plan["actions"], json!([]));
+}
+
+#[test]
+fn interrupted_builder_definition_keeps_ledgered_xml_until_gc() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c00");
+    fake.redefine_xml = Some(|_| panic!("interrupt after receiving builder definition"));
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_adapter(&root.0, &mut fake, false)));
+    assert!(interrupted.is_err());
+
+    let build = "build/b0004";
+    let staged = root.0.join("slots/c00/domain.xml.tmp");
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state[build]["op"], "intent");
+    assert!(state[build]["paths"].as_array().unwrap().contains(&json!(staged)));
+    assert!(staged.is_file());
+    let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
+    assert!(!plan["orphans"].to_string().contains(staged.to_str().unwrap()));
+    assert!(staged.is_file());
+    dispatch(&root.0, &["gc", "--apply"], &mut fake, &|| false).unwrap();
+    assert!(!staged.exists());
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(state[build]["op"], "failed");
+    assert_eq!(state[build]["keep"], false);
+}
+
+#[test]
+fn slot_define_cancellation_records_failed_job_evidence() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    // EOF becomes visible after virsh define and before inactive readback.
+    let checks = std::cell::Cell::new(0);
+    let mut cancellation = Cancellable {
+        commands: &mut fake,
+        cancelled: &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 6
+        },
+        start_lock: None,
+    };
+    let mut journal = lifecycle::Journal::open(&root.0).unwrap();
+    let error = host::define_slot(&root.0, &mut cancellation, &mut journal, "c04", JOB).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let id = format!("evidence/jobs/{JOB}");
+    assert_eq!(journal.state[&id]["op"], "failed");
+    assert_eq!(journal.state[&id]["keep"], true);
+    assert!(root.0.join(id).join("c04/define/before.xml").is_file());
+    assert!(!root.0.join("slots/c04/domain.xml.tmp").exists());
+    assert_eq!(fake.definitions, 1);
+}
+
+#[test]
+fn slot_define_preserves_approved_top_level_partition() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    let partition = "<resource><partition>/machine/vgpuwork</partition></resource>";
+    fake.xml = fake.xml.replace("  <os>", &format!("  {partition}\n  <os>"));
+    dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    )
+    .unwrap();
+    assert!(fake.xml.contains(partition));
+
+    // Keep the correct identity and runner channel while returning a wrong
+    // partition in inactive readback.
+    let job = "child-20261204T161500Z-12345679";
+    fake.redefine_xml = Some(|xml| xml.replace("/machine/vgpuwork", "/vgpuwork"));
+    let (exit, reply) = response(dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", job],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 1, "{reply}");
+    assert_eq!(
+        reply["error"],
+        "inactive slot definition differs from the submitted definition"
+    );
 }

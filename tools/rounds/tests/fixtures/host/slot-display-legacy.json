@@ -1,0 +1,16 @@
+{
+  "ramfb": {
+    "video": "<video>\n      <model type='none'/>\n    </video>",
+    "hostdev": "<hostdev mode='subsystem' type='mdev' managed='no' model='vfio-pci' display='on' ramfb='on'>",
+    "resource": "<resource><partition>/machine/vgpuwork</partition></resource>",
+    "power": "<pm><suspend-to-mem enabled='no'/><suspend-to-disk enabled='no'/></pm>",
+    "hyperv": "<hyperv>\n      <relaxed state='on'/>\n      <vapic state='on'/>\n      <spinlocks state='on' retries='8191'/>\n      <vpindex state='on'/>\n      <runtime state='on'/>\n      <synic state='on'/>\n      <stimer state='on'/>\n      <reset state='on'/>\n      <frequencies state='on'/>\n      <tlbflush state='on'/>\n      <ipi state='on'/>\n    </hyperv>"
+  },
+  "vga": {
+    "video": "<video>\n      <model type='vga' vram='16384' heads='1' primary='yes'/>\n      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>\n    </video>",
+    "hostdev": "<hostdev mode='subsystem' type='mdev' managed='no' model='vfio-pci' display='off'>",
+    "resource": "<resource><partition>/machine/vgpuwork</partition></resource>",
+    "power": "<pm><suspend-to-mem enabled='no'/><suspend-to-disk enabled='no'/></pm>",
+    "hyperv": "<hyperv>\n      <relaxed state='on'/>\n      <vapic state='on'/>\n      <spinlocks state='on' retries='8191'/>\n      <vpindex state='on'/>\n      <runtime state='on'/>\n      <synic state='on'/>\n      <stimer state='on'/>\n      <reset state='on'/>\n      <frequencies state='on'/>\n      <tlbflush state='on'/>\n      <ipi state='on'/>\n    </hyperv>"
+  }
+}
