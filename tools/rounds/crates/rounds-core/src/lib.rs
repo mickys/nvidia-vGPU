@@ -4,6 +4,7 @@ pub mod binding;
 pub mod build;
 #[cfg(any(target_os = "linux", test))]
 pub mod catgen;
+pub mod desktop_qualification;
 pub mod r#gen;
 pub mod png;
 pub mod ringlog;
