@@ -88,7 +88,7 @@ fn repository_plan_inputs_are_valid_and_ordered() {
     let build = Path::new("gate-build");
     let mut goals = Vec::new();
     check_manifests(&root, build, |test, goal| {
-        assert_eq!(goal, build.join(&test.program));
+        assert_eq!(goal, build.join(test.program.as_deref().unwrap()));
         goals.push(goal.to_path_buf());
         Ok::<(), &str>(())
     })
@@ -174,7 +174,7 @@ fn accepts_subdirectory_program_and_rejects_bad_components() {
     for program in ["wow64/osvgpu-wow64-probe.exe", "_dir.1+/prog_v2.exe"] {
         let manifest = parse(program).unwrap();
         assert_eq!(
-            manifest.make_target(Path::new("../../build")),
+            manifest.make_target(Path::new("../../build")).unwrap(),
             Path::new("../../build").join(program)
         );
     }
@@ -322,7 +322,7 @@ fn every_recorded_windows_test_recipe_is_accounted_for() {
     let sources: BTreeSet<_> = SOURCE_ONLY.lines().collect();
     let mut covered_sources = BTreeSet::new();
     let manifests = load_plan_inputs(&windrivers()).unwrap();
-    let mut covered: BTreeSet<_> = manifests.iter().map(|test| test.program.as_str()).collect();
+    let mut covered: BTreeSet<_> = manifests.iter().filter_map(|test| test.program.as_deref()).collect();
     for (program, disposition, _) in inventory_rows() {
         if program.starts_with("tests/") {
             assert!(matches!(disposition, "host" | "source-only"));
@@ -555,6 +555,235 @@ mod live_inventory {
                     "make goal {goal} does not run offline program {program}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn qualification_gate_uses_registered_plans_and_artifact_targets() {
+    let root = fixture("qualification");
+    let tests = root.join("tests");
+    let path = tests.join("firefox.test.toml");
+    let mut firefox = REAL_MANIFEST
+        .lines()
+        .filter(|line| {
+            !["program", "expected_exit", "legacy_exit_line", "judged", "collectors"]
+                .iter()
+                .any(|key| line.starts_with(key))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("d3d11-bgra-vertex", "firefox")
+        .replace("session = \"system\"", "session = \"interactive\"")
+        .replace("precondition = \"driver-code0\"", "precondition = \"desktop\"");
+    firefox.push_str(
+        r#"
+qualification = "firefox"
+judged = []
+collectors = ["firefox_gpu_activity", "visible_canvas", "firefox_launch_boundary"]
+"#,
+    );
+    let build = Path::new("../../build");
+    let checked = || {
+        let mut names = Vec::new();
+        check_manifests(&root, build, |test, target| {
+            assert_eq!(target, build.join("osvgpu-desktop-paint.exe"));
+            names.push(test.name.clone());
+            Ok::<_, String>(())
+        })?;
+        Ok::<_, rounds_core::manifests::Error>(names)
+    };
+    fs::write(&path, &firefox).unwrap();
+    assert!(checked().unwrap().is_empty());
+
+    for (from, to, reason) in [
+        (
+            "qualification = \"firefox\"",
+            "qualification = \"unknown\"",
+            "unknown variant",
+        ),
+        (
+            "\nargs = []",
+            "\nargs = [\"-Firefox\", \"C:/unapproved.exe\"]",
+            "argument",
+        ),
+        ("\nargs = []", "\nargs = [\"--webgl\", \"3\"]", "argument"),
+        ("\nargs = []", "\nargs = [\"--webgl\"]", "option/value"),
+        (
+            "\nargs = []",
+            "\nargs = [\"--webgl\", \"2\", \"--webgl\", \"1\"]",
+            "duplicate",
+        ),
+        ("judged = []", "judged = [\"^EXIT\"]", "no-program"),
+        ("judged = []", "judged = []\nexpected_exit = 0", "no-program"),
+        ("judged = []", "judged = []\nlegacy_exit_line = false", "no-program"),
+        ("judged = []", "judged = []\nprogram = \"injected.exe\"", "no-program"),
+        (
+            "session = \"interactive\"",
+            "session = \"system\"",
+            "interactive desktop",
+        ),
+        (
+            "precondition = \"desktop\"",
+            "precondition = \"none\"",
+            "interactive desktop",
+        ),
+        ("reference = \"none\"", "reference = \"warp\"", "interactive desktop"),
+        ("\"visible_canvas\", ", "", "collectors"),
+        ("\"visible_canvas\", ", "\"dwm_soak\", ", "collectors"),
+        (
+            "\"visible_canvas\", ",
+            "\"visible_canvas\", \"visible_canvas\", ",
+            "collectors",
+        ),
+    ] {
+        fs::write(&path, firefox.replace(from, to)).unwrap();
+        let error = checked().unwrap_err().to_string();
+        assert!(error.contains(reason), "{to:?}: {error}");
+    }
+    fs::write(&path, firefox.replace("\nargs = []", "\nargs = [\"--webgl\", \"1\"]")).unwrap();
+    assert!(checked().unwrap().is_empty());
+    let other_path = tests.join("other.test.toml");
+    let other = firefox.replace("name = \"firefox\"", "name = \"other\"");
+    fs::write(&other_path, &other).unwrap();
+    assert!(checked().unwrap().is_empty());
+    fs::write(&path, &firefox).unwrap();
+    assert!(checked().unwrap_err().to_string().contains("duplicate invocation"));
+    let edge = other
+        .replace("qualification = \"firefox\"", "qualification = \"edge-desktop\"")
+        .replace(
+            "[\"firefox_gpu_activity\", \"visible_canvas\", \"firefox_launch_boundary\"]",
+            "[]",
+        );
+    fs::write(&other_path, &edge).unwrap();
+    assert!(checked().unwrap().is_empty());
+    fs::write(&other_path, edge.replace("steps = []", "steps = [\"run:firefox\"]")).unwrap();
+    assert!(
+        checked()
+            .unwrap_err()
+            .to_string()
+            .contains("prerequisite has no program")
+    );
+
+    let paint = edge
+        .replace("qualification = \"edge-desktop\"", "qualification = \"desktop-paint\"")
+        .replace("collectors = []", "collectors = [\"desktop_paint_recovery\"]");
+    fs::write(&other_path, &paint).unwrap();
+    assert!(checked().unwrap_err().to_string().contains("artifact tests require"));
+    let paint =
+        format!("{paint}\nprogram = \"osvgpu-desktop-paint.exe\"\nexpected_exit = 0\nlegacy_exit_line = true\n");
+    fs::write(&other_path, paint.replace("osvgpu-desktop-paint.exe", "wrong.exe")).unwrap();
+    assert!(checked().unwrap_err().to_string().contains("built probe"));
+    fs::write(&other_path, paint).unwrap();
+    assert_eq!(checked().unwrap(), ["other"]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qualification_registry_matches_design() {
+    use rounds_core::manifests::VerdictOwner;
+    let profiles = Profiles::load(&windrivers()).unwrap();
+    let path = Path::new("x.test.toml");
+    let base = r#"
+schema = 1
+name = "x"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+timeout_s = 600
+risk = "user-mode"
+judged = []
+cards = []
+steps = []
+"#;
+    let rows = [
+        (
+            "firefox",
+            r#"["--webgl", "1"]"#,
+            false,
+            r#"["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity"]"#,
+        ),
+        (
+            "edge-desktop",
+            r#"['--display', '\\.\DISPLAY2', '--seconds', '25']"#,
+            false,
+            "[]",
+        ),
+        ("desktop-updates", r#"['--display', '\\.\DISPLAY2']"#, false, "[]"),
+        (
+            "display-changes",
+            r#"["--topologies", "clone,extend", "--resolutions", "640x480,800x600"]"#,
+            false,
+            "[]",
+        ),
+        (
+            "window-drag",
+            r#"["--attempts", "20", "--method", "sendinput", "--settle-ms", "800"]"#,
+            false,
+            "[]",
+        ),
+        (
+            "flip-logon",
+            r#"["--per-arm", "50", "--block", "10", "--logon-limit-s", "600"]"#,
+            true,
+            "[]",
+        ),
+        ("dwm-soak", r#"["--seconds", "180"]"#, true, r#"["dwm_soak"]"#),
+        (
+            "desktop-paint",
+            r#"['--display', '\\.\DISPLAY2', '--budget-ms', '5000', '--watchdog-ms', '15000']"#,
+            false,
+            r#"["desktop_paint_recovery"]"#,
+        ),
+    ];
+    for (name, args, cold, collectors) in rows {
+        let artifact = name == "desktop-paint";
+        let program = if artifact {
+            "program = \"osvgpu-desktop-paint.exe\"\nexpected_exit = 0\nlegacy_exit_line = false\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "{base}{program}qualification = {name:?}\nargs = {args}\ncold = {cold}\ncollectors = {collectors}\n"
+        );
+        let manifest = TestManifest::parse(path, &text, &profiles).unwrap();
+        let plan = manifest.qualification.unwrap();
+        assert_eq!(plan.has_program(), artifact, "{name}");
+        assert_eq!(
+            plan.verdict_owner(),
+            if artifact || name == "dwm-soak" {
+                VerdictOwner::Collector
+            } else {
+                VerdictOwner::Plan
+            },
+            "{name}"
+        );
+        if cold {
+            assert!(
+                TestManifest::parse(path, &text.replace("cold = true", "cold = false"), &profiles)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cold boot")
+            );
+        }
+        let invalid = match name {
+            "edge-desktop" => Some(("'25'", "'601'")),
+            "desktop-updates" => Some(("DISPLAY2", "DISPLAY0")),
+            "display-changes" => Some(("clone,extend", "clone,unknown")),
+            "window-drag" => Some(("\"20\"", "\"0\"")),
+            "desktop-paint" => Some(("'15000'", "'600001'")),
+            _ => None,
+        };
+        if let Some((from, to)) = invalid {
+            assert!(
+                TestManifest::parse(path, &text.replace(from, to), &profiles)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("argument")
+            );
         }
     }
 }

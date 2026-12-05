@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
+const PAINT: &str = "osvgpu-desktop-paint.exe";
+const PAINT_PROBE: &str = r"W:\tests\osvgpu-desktop-paint.exe";
 const PROBE: &str = r"W:\tests\test_d3d11_bgra_vertex.exe";
 const EVENT_LOG_PAYLOAD: &[u8] = b"recorded event data";
 const GUEST_PACKAGE: &str = r"W:\selected-package";
@@ -19,8 +21,51 @@ const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.i
 const UMD: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\display.dll";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QualificationCase {
+    Pass,
+    Negative,
+    LaunchNegative,
+    MissingWorkload,
+    UnboundExec,
+    PaintPass,
+    PaintNoExit,
+    PaintBadExit,
+    PaintDeadline,
+    Missing,
+    CollectorError,
+    Deadline,
+    WrongPlan,
+    WrongCollector,
+    DuplicateCollector,
+    WrongCapture,
+    WrongAttempt,
+    WrongJob,
+    WrongTest,
+    WrongManifest,
+    WrongChild,
+    WrongBoot,
+    WrongConsole,
+    WrongSize,
+    WrongDigest,
+    WrongPath,
+    DuplicatePath,
+    InvalidQuarantined,
+}
+use QualificationCase as Q;
+
+impl Q {
+    fn is_paint(self) -> bool {
+        matches!(
+            self,
+            Self::PaintPass | Self::PaintNoExit | Self::PaintBadExit | Self::PaintDeadline
+        )
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
+    Qualification(Q),
     Pass,
     Batch,
     BoardUnavailable,
@@ -244,7 +289,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\nAddReg=Drivers\n[Drivers]\nHKR,,UserModeDriverName,0,%13%\\display.dll\n".as_slice()
             },
         )?;
-        let test = format!("tests/{PROGRAM}");
+        let (program, guest_path) = if matches!(self.case, Case::Qualification(case) if case.is_paint()) {
+            (PAINT, PAINT_PROBE)
+        } else {
+            (PROGRAM, PROBE)
+        };
+        let test = format!("tests/{program}");
         Ok(Package {
             artifact: serde_json::from_value(json!({
                 "schema":"rounds.artifact/1","tree":job.result_mut().inputs.tree,"key":DIGEST,"key_text":"",
@@ -256,7 +306,7 @@ impl<'a> Backend for &'a Fake<'a> {
             }))?,
             directory,
             guest_directory: GUEST_PACKAGE.into(),
-            test_paths: [(test, PROBE.into())].into(),
+            test_paths: [(test, guest_path.into())].into(),
         })
     }
 
@@ -273,6 +323,7 @@ impl<'a> Backend for &'a Fake<'a> {
             calls.push(if used { "restore" } else { "reset" }.into());
         }
         Ok(Child {
+            id: "child-1".into(),
             base_id: self.base.into(),
             base_recorded: true,
             snapshot: snapshot.map(|key| result::Snapshot { key, used }),
@@ -321,10 +372,131 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(())
     }
 
+    fn acquire_qualification(
+        &self,
+        _: &mut Client<Self::Transport>,
+        request: &qualification::Request<'_>,
+    ) -> io::Result<qualification::Capture> {
+        use qualification::*;
+        let Case::Qualification(case) = self.case else {
+            panic!("unexpected qualification")
+        };
+        self.calls.lock().unwrap().push("acquire".into());
+        if case.is_paint() {
+            assert_eq!(request.plan, Qualification::DesktopPaint);
+            let program = request.program.unwrap();
+            assert_eq!(program.guest_path, PAINT_PROBE);
+            assert_eq!(program.sha256, DIGEST);
+        } else {
+            assert_eq!(request.plan, Qualification::Firefox);
+            assert!(request.program.is_none());
+        }
+        assert_eq!(request.binding.artifact_key, DIGEST);
+        assert_eq!(request.custody.job, self.id);
+        assert_eq!(request.custody.console_session, 1);
+        assert!(request.deadline > Instant::now());
+        let bytes = b"\xff\xfeR\0".to_vec();
+        let mut input = Input {
+            custody: request.custody.clone(),
+            inventory: Evidence {
+                path: format!("evidence/tests/{TEST}/qualification/raw.xml"),
+                bytes: bytes.len() as u64,
+                sha256: crate::sha256(bytes.as_slice())?,
+                kind: "capture".into(),
+            },
+            bytes,
+            collectors: request.plan.collectors().to_vec(),
+        };
+        match case {
+            Q::WrongCollector => input.collectors.push(CollectorKind::DwmSoak),
+            Q::DuplicateCollector => input.collectors.push(CollectorKind::VisibleCanvas),
+            Q::WrongAttempt => input.custody.attempt += 1,
+            Q::WrongJob => input.custody.job.push('x'),
+            Q::WrongTest => input.custody.test.push('x'),
+            Q::WrongManifest => input.custody.manifest_sha256.push('x'),
+            Q::WrongChild => input.custody.child.push('x'),
+            Q::WrongBoot => input.custody.boot.push('x'),
+            Q::WrongConsole => input.custody.console_session += 1,
+            Q::WrongSize => input.inventory.bytes += 1,
+            Q::WrongDigest | Q::InvalidQuarantined => input.bytes[2] ^= 1,
+            Q::WrongPath => input.inventory.path.push_str("/../escaped"),
+            Q::Missing => input
+                .collectors
+                .retain(|kind| *kind != CollectorKind::FirefoxGpuActivity),
+            _ => {}
+        }
+        let mut capture = qualification::Capture {
+            plan: if case == Q::WrongPlan {
+                Qualification::EdgeDesktop
+            } else {
+                request.plan
+            },
+            custody: request.custody.clone(),
+            workload: if case == Q::MissingWorkload || case.is_paint() {
+                None
+            } else if case == Q::Deadline {
+                Some(Judgment::new(Outcome::Fail, "confirmed workload deadline"))
+            } else {
+                Some(Judgment::new(Outcome::Pass, "verified workload"))
+            },
+            inputs: vec![input],
+            exec: match case {
+                Q::UnboundExec | Q::PaintPass | Q::PaintBadExit => Some(Execution::Exited {
+                    exit_code: i32::from(case == Q::PaintBadExit),
+                    stdout: b"EXIT 0\n".to_vec(),
+                    stderr: vec![],
+                }),
+                Q::PaintDeadline => Some(Execution::Deadline),
+                _ => None,
+            },
+        };
+        if case == Q::WrongCapture {
+            capture.custody.attempt += 1;
+        }
+        if case == Q::DuplicatePath {
+            let input = &capture.inputs[0];
+            capture.inputs.push(Input {
+                custody: input.custody.clone(),
+                inventory: input.inventory.clone(),
+                bytes: input.bytes.clone(),
+                collectors: vec![],
+            });
+        }
+        Ok(capture)
+    }
+
+    fn judge_qualification(
+        &self,
+        _: &qualification::Request<'_>,
+        kind: qualification::CollectorKind,
+        inputs: &[qualification::SealedInput<'_>],
+    ) -> io::Result<qualification::Judgment> {
+        use qualification::*;
+        self.calls.lock().unwrap().push(kind.name().into());
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].bytes, b"\xff\xfeR\0");
+        assert_eq!(inputs[0].inventory.sha256, crate::sha256(inputs[0].bytes)?);
+        if kind == CollectorKind::FirefoxLaunchBoundary && self.case == Case::Qualification(Q::LaunchNegative) {
+            return Ok(Judgment::new(Outcome::Fail, "launch boundary refused"));
+        }
+        if kind == CollectorKind::FirefoxGpuActivity {
+            if self.case == Case::Qualification(Q::CollectorError) {
+                return Err(io::Error::other("collector fixture failed to read"));
+            }
+            if self.case == Case::Qualification(Q::Negative) {
+                return Ok(Judgment::new(Outcome::Fail, "verified negative verdict"));
+            }
+        }
+        Ok(Judgment::new(Outcome::Pass, "verified"))
+    }
+
     fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
         assert_eq!(timeout, Duration::from_secs(600));
         assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
         self.calls.lock().unwrap().push("PullEvidence".into());
+        if self.case == Case::Qualification(Q::InvalidQuarantined) {
+            xid::preserve(self.state, &self.id, "foreign-change", None, "test journal")?;
+        }
         if self.case == Case::LateCancel {
             self.state.scheduler()?.cancel(&self.caller, &self.id)?;
         }
@@ -418,7 +590,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(
                     &mut wire,
                     2,
-                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":UMD,"bytes":1,"sha256":DIGEST}]}),
+                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":UMD,"bytes":1,"sha256":DIGEST}]}),
                 );
                 id = 3;
             }
@@ -426,7 +598,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 self.case,
                 Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
             ) {
-                reply(&mut wire, id, json!({"problem_code":0}));
+                let precondition = if matches!(self.case, Case::Qualification(_)) {
+                    json!({"ready":true})
+                } else {
+                    json!({"problem_code":0})
+                };
+                reply(&mut wire, id, precondition);
                 id += 1;
             }
             if self.case == Case::Timeout {
@@ -434,7 +611,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             } else if !matches!(
                 self.case,
-                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
+                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf | Case::Qualification(_)
             ) {
                 let recording = include_str!("../../../../tests/fixtures/pt24/bgra-legacy.txt");
                 let (_, stdout) = recording.split_once("--stdout--\n").unwrap();
@@ -536,10 +713,48 @@ fn check_run(
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
-    let plan = plans(source, Selection::Tests(TEST), None, cold)
+    let mut plan = plans(source, Selection::Tests(TEST), None, cold)
         .unwrap()
         .remove("default")
         .unwrap();
+    if let Case::Qualification(case) = case {
+        let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
+        let text = include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
+            .lines()
+            .filter(|line| {
+                !["program", "expected_exit", "legacy_exit_line", "judged", "collectors"]
+                    .iter()
+                    .any(|key| line.starts_with(key))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("session = \"system\"", "session = \"interactive\"")
+            .replace("precondition = \"driver-code0\"", "precondition = \"desktop\"");
+        let fields = if case.is_paint() {
+            r#"
+qualification = "desktop-paint"
+program = "osvgpu-desktop-paint.exe"
+expected_exit = 0
+legacy_exit_line = false
+judged = []
+collectors = ["desktop_paint_recovery"]
+"#
+        } else {
+            FIREFOX_FIELDS
+        };
+        let text = format!("{text}\n{fields}");
+        let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
+        *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), &text, &profiles).unwrap();
+        *digest = crate::sha256(text.as_bytes()).unwrap();
+        assert_eq!(
+            plan.programs(),
+            if case.is_paint() {
+                BTreeSet::from([PAINT])
+            } else {
+                BTreeSet::new()
+            }
+        );
+    }
     let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
     let fake = Fake {
         state: &state,
@@ -721,6 +936,94 @@ fn check_run(
         }
     );
     written
+}
+
+const FIREFOX_FIELDS: &str = r#"
+qualification = "firefox"
+judged = []
+collectors = ["firefox_gpu_activity", "visible_canvas", "firefox_launch_boundary"]
+"#;
+
+#[test]
+fn qualification_fake_dispatch() {
+    for case in [
+        Q::Pass,
+        Q::Negative,
+        Q::LaunchNegative,
+        Q::MissingWorkload,
+        Q::UnboundExec,
+        Q::PaintPass,
+        Q::PaintNoExit,
+        Q::PaintBadExit,
+        Q::PaintDeadline,
+        Q::Missing,
+        Q::CollectorError,
+        Q::Deadline,
+        Q::WrongPlan,
+        Q::WrongCollector,
+        Q::DuplicateCollector,
+        Q::WrongCapture,
+        Q::WrongAttempt,
+        Q::WrongJob,
+        Q::WrongTest,
+        Q::WrongManifest,
+        Q::WrongChild,
+        Q::WrongBoot,
+        Q::WrongConsole,
+        Q::WrongSize,
+        Q::WrongDigest,
+        Q::WrongPath,
+        Q::DuplicatePath,
+        Q::InvalidQuarantined,
+    ] {
+        let (status, test) = match case {
+            Q::Pass | Q::PaintPass => (Status::Pass, TestStatus::Pass),
+            Q::Negative | Q::LaunchNegative | Q::Deadline | Q::PaintBadExit | Q::PaintDeadline => {
+                (Status::Fail, TestStatus::Fail)
+            }
+            Q::Missing | Q::CollectorError | Q::MissingWorkload | Q::PaintNoExit => (Status::Infra, TestStatus::Infra),
+            Q::InvalidQuarantined => (Status::Quarantined, TestStatus::Invalid),
+            _ => (Status::Invalid, TestStatus::Invalid),
+        };
+        let mut calls = NORMAL.to_vec();
+        calls.splice(11..13, ["desktop", "acquire"]);
+        if case.is_paint() {
+            calls.insert(13, "desktop_paint_recovery");
+        } else if test != TestStatus::Invalid {
+            calls.splice(13..13, ["visible_canvas", "firefox_launch_boundary"]);
+            if !matches!(case, Q::Missing | Q::LaunchNegative) {
+                calls.insert(15, "firefox_gpu_activity");
+            }
+        }
+        let result = check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+        let run = result.run_block().unwrap();
+        assert_eq!(run.tests[0].attempt, 1, "{case:?}");
+        if test == TestStatus::Invalid {
+            assert!(run.collectors.is_empty(), "{case:?}");
+            assert_eq!(run.tests[0].evidence.len(), 1, "{case:?}");
+        } else {
+            assert_eq!(run.collectors.len(), if case.is_paint() { 1 } else { 3 }, "{case:?}");
+            for collector in &run.collectors {
+                assert_eq!(
+                    collector.outputs[0],
+                    format!("evidence/collectors/{}/{TEST}.json", collector.name)
+                );
+                if case != Q::Missing || collector.name != "firefox_gpu_activity" {
+                    assert_eq!(
+                        collector.outputs[1],
+                        format!("evidence/tests/{TEST}/qualification/raw.xml")
+                    );
+                }
+            }
+        }
+    }
 }
 
 const NORMAL: &[&str] = &[

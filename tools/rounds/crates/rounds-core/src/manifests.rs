@@ -1,6 +1,8 @@
 //! Test declarations and validation for the gate's manifests suite (DESIGN §6.9).
 
+mod qualification;
 use crate::profile::{self, Profiles, RiskClass};
+pub use qualification::{CollectorKind, Qualification, VerdictOwner};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,16 +45,17 @@ pub enum Precondition {
 pub struct TestManifest {
     schema: u32,
     pub name: String,
-    pub program: String,
+    pub program: Option<String>,
+    pub qualification: Option<Qualification>,
     pub profile: String,
     pub session: Session,
     pub reference: Reference,
     pub reference_args: Vec<String>,
     pub compare: Vec<String>,
-    pub legacy_exit_line: bool,
+    pub legacy_exit_line: Option<bool>,
     pub precondition: Precondition,
     pub args: Vec<String>,
-    pub expected_exit: u32,
+    pub expected_exit: Option<u32>,
     pub timeout_s: u32,
     pub risk: RiskClass,
     pub judged: Vec<String>,
@@ -176,7 +179,7 @@ impl TestManifest {
         {
             return Err("name must be a valid test name and match the filename".into());
         }
-        if !valid_program(&self.program) {
+        if self.program.as_deref().is_some_and(|program| !valid_program(program)) {
             return Err(format!("bad program path: {}", self.name));
         }
         let profile = profiles
@@ -199,7 +202,7 @@ impl TestManifest {
         if self.reference == Reference::None && !(self.reference_args.is_empty() && self.compare.is_empty()) {
             return Err("reference_args and compare require a reference".into());
         }
-        if self.legacy_exit_line && self.judged.iter().any(|pattern| pattern.starts_with("^EXIT")) {
+        if self.legacy_exit_line == Some(true) && self.judged.iter().any(|pattern| pattern.starts_with("^EXIT")) {
             return Err("legacy_exit_line requires omitting ^EXIT from judged".into());
         }
         for pattern in &self.judged {
@@ -224,19 +227,13 @@ impl TestManifest {
             }
             ran |= step.starts_with("run:");
         }
-        if self
-            .collectors
-            .iter()
-            .any(|name| name.is_empty() || !name.bytes().all(identifier_byte))
-        {
-            return Err("collectors must contain module names".into());
-        }
+        self.validate_qualification()?;
         Ok(())
     }
 
     /// The goal the manifests gate must dry-run with the same BUILD directory.
-    pub fn make_target(&self, build: &Path) -> PathBuf {
-        build.join(&self.program)
+    pub fn make_target(&self, build: &Path) -> Option<PathBuf> {
+        self.program.as_ref().map(|program| build.join(program))
     }
 }
 
@@ -279,6 +276,7 @@ pub(crate) fn validate_plan_inputs(tests: &Path, mut manifests: Vec<TestManifest
     let mut invocations = BTreeMap::new();
     for manifest in &manifests {
         let invocation = (
+            manifest.qualification.filter(|plan| !plan.has_program()),
             &manifest.program,
             &manifest.profile,
             manifest.session,
@@ -300,6 +298,8 @@ pub(crate) fn validate_plan_inputs(tests: &Path, mut manifests: Vec<TestManifest
             };
             let problem = if name == manifest.name {
                 "self-referencing run prerequisite"
+            } else if prerequisite.program.is_none() {
+                "run prerequisite has no program"
             } else if prerequisite.profile != manifest.profile {
                 "run prerequisite has a different profile"
             } else if prerequisite.session != manifest.session {
@@ -323,7 +323,9 @@ pub fn check_manifests<E: fmt::Display>(
     mut dry_run: impl FnMut(&TestManifest, &Path) -> Result<(), E>,
 ) -> Result<(), Error> {
     for manifest in load_plan_inputs(windrivers)? {
-        let target = manifest.make_target(build);
+        let Some(target) = manifest.make_target(build) else {
+            continue;
+        };
         dry_run(&manifest, &target).map_err(|error| {
             Error::new(
                 &windrivers.join("tests").join(format!("{}{SUFFIX}", manifest.name)),
