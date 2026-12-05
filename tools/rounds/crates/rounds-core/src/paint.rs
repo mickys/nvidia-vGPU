@@ -273,7 +273,18 @@ fn guard(runner: &mut dyn Runner, attempt: &Attempt) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn dispatch(state: &State, journal: &Path, mut attempt: Attempt, runner: &mut dyn Runner) -> io::Result<u8> {
+#[derive(Debug)]
+pub struct DispatchOutcome {
+    pub qualification_exit_code: u8,
+    pub launched: bool,
+}
+
+pub(crate) fn dispatch(
+    state: &State,
+    journal: &Path,
+    mut attempt: Attempt,
+    runner: &mut dyn Runner,
+) -> io::Result<DispatchOutcome> {
     let old = entries(journal)?;
     if old.contains_key(&attempt.test) || old.values().any(|entry| !entry.removed) {
         return Err(invalid("paint already started or unresolved"));
@@ -321,7 +332,7 @@ pub(crate) fn dispatch(state: &State, journal: &Path, mut attempt: Attempt, runn
     result
 }
 
-fn execute(state: &State, journal: &Path, entry: &mut Entry, runner: &mut dyn Runner) -> io::Result<u8> {
+fn execute(state: &State, journal: &Path, entry: &mut Entry, runner: &mut dyn Runner) -> io::Result<DispatchOutcome> {
     let receipt = runner.exec(&entry.attempt, &mut |stream, bytes| {
         let name = match stream {
             1 => "stdout.log",
@@ -331,12 +342,16 @@ fn execute(state: &State, journal: &Path, entry: &mut Entry, runner: &mut dyn Ru
         // The adapter publishes a cumulative snapshot of each bounded stream.
         state.write(evidence_path(journal, &entry.attempt.test, name), bytes)
     })?;
+    let launched = receipt.launched;
     entry.receipt = Some(receipt);
     record(journal, "retry", entry)?;
     guard(runner, &entry.attempt)?;
     entry.inventory = Some(runner.inventory(&entry.attempt)?);
     record(journal, "retry", entry)?;
-    judge(state, journal, entry, runner, false)
+    Ok(DispatchOutcome {
+        qualification_exit_code: judge(state, journal, entry, runner, false)?,
+        launched,
+    })
 }
 
 fn verified_file(path: &Path, receipt: Option<&FileReceipt>) -> io::Result<bool> {

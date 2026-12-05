@@ -29,6 +29,8 @@ enum QualificationCase {
     MissingWorkload,
     UnboundExec,
     PaintPass,
+    PaintPrelaunch,
+    PaintSoak,
     PaintExplicit,
     PaintWrongHash,
     PaintWrongDisplay,
@@ -60,6 +62,8 @@ impl Q {
         matches!(
             self,
             Self::PaintPass
+                | Self::PaintPrelaunch
+                | Self::PaintSoak
                 | Self::PaintExplicit
                 | Self::PaintWrongHash
                 | Self::PaintWrongDisplay
@@ -639,7 +643,23 @@ impl<'a> Backend for &'a Fake<'a> {
                     reply(&mut wire, id, json!({"primary":primary,"displays":[primary,display]}));
                     id += 1;
                 }
-                if matches!(case, Q::PaintPass | Q::PaintExplicit) {
+                if case == Q::PaintPrelaunch {
+                    let absent = json!({"present":false,"files":[]});
+                    reply(&mut wire, id, absent.clone());
+                    refusal(
+                        id + 1,
+                        ErrorCode::AccessDenied,
+                        "paint image refused",
+                        json!({
+                            "paint": {"task_result":1,"launched":false,"exit_code":null,
+                                "watchdog_expired":false,"worker_error":true,"image_sha256":null}
+                        }),
+                    )
+                    .write(&mut wire)?;
+                    reply(&mut wire, id + 2, absent.clone());
+                    reply(&mut wire, id + 3, absent);
+                    id += 4;
+                } else if matches!(case, Q::PaintPass | Q::PaintExplicit | Q::PaintSoak) {
                     let frames = include_str!(
                         "../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl"
                     )
@@ -831,6 +851,12 @@ collectors = ["desktop_paint_recovery"]
         } else {
             text
         };
+        let text = if case == Q::PaintSoak {
+            assert!(text.contains("steps = []"));
+            text.replace("steps = []", "steps = [\"soak:1\"]")
+        } else {
+            text
+        };
         let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
         *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), &text, &profiles).unwrap();
         *digest = crate::sha256(text.as_bytes()).unwrap();
@@ -946,6 +972,15 @@ collectors = ["desktop_paint_recovery"]
     assert_eq!(written.status, status);
     assert!(written.verify_evidence(&path).is_empty());
     assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    if case == Case::Qualification(Q::PaintPrelaunch) {
+        let judgment: Value =
+            serde_json::from_slice(&fs::read(path.join(format!("evidence/tests/{TEST}/paint/judgment.json"))).unwrap())
+                .unwrap();
+        assert_eq!(judgment["qualification_exit_code"], 1);
+        assert_eq!(judgment["cleanup_allowed"], true);
+        let collector = &run.collectors[0];
+        assert_eq!(collector.status, "infra");
+    }
     if case == Case::InstallFailed {
         let event_log = "evidence/guest/eventlog/System.evtx";
         assert!(
@@ -1139,6 +1174,50 @@ fn registered_paint_uses_wire_preflight_before_exec() {
             ("b0003", true, None),
         );
     }
+}
+
+#[test]
+fn registered_paint_prelaunch_refusal_is_infra() {
+    let mut calls = NORMAL.to_vec();
+    calls.splice(
+        11..13,
+        ["desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "cleanup"],
+    );
+    check_run(
+        Case::Qualification(Q::PaintPrelaunch),
+        Status::Infra,
+        TestStatus::Infra,
+        &[],
+        &calls,
+        ("b0003", true, None),
+    );
+}
+
+#[test]
+fn registered_paint_runs_manifest_soak_before_exec() {
+    let mut calls = NORMAL.to_vec();
+    calls.splice(
+        11..13,
+        [
+            "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
+        ],
+    );
+    let result = check_run(
+        Case::Qualification(Q::PaintSoak),
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        &calls,
+        ("b0003", true, None),
+    );
+    let steps = &result.timings.steps;
+    let soak = steps
+        .iter()
+        .position(|step| step.name == "soak:1")
+        .expect("registered paint skipped its manifest soak step");
+    let precondition = steps.iter().position(|step| step.name == "precondition").unwrap();
+    assert!(soak < precondition);
+    assert!(steps[soak].duration_ms >= 1_000);
 }
 
 const NORMAL: &[&str] = &[

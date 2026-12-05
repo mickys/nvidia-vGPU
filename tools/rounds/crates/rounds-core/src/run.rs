@@ -550,7 +550,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn final_stop(&mut self, interrupted: bool) -> StepResult<()> {
-        let caught_up = self.stop_boundary();
+        let caught_up = self.stop_boundary(None);
         if self.job.host_interruption_requested()? {
             if !interrupted {
                 self.reconnect_for_incident();
@@ -564,17 +564,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return Ok(());
         }
         caught_up?;
-        self.lifecycle("child-stop", Lifecycle::Stop, false)?;
+        self.lifecycle("child-stop", Lifecycle::Stop, false, None)?;
         self.job.record_final_guest_stop();
         Ok(())
     }
 
     // The host relay owns the slot lock. Close it before Stop, and catch up
     // again to cover faults published during relay teardown.
-    fn stop_boundary(&mut self) -> io::Result<()> {
-        self.job.catch_up_host_journal()?;
+    fn stop_boundary(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        self.job.catch_up_host_journal_until(deadline)?;
         if !self.job.host_interruption_requested()? && self.runner.take().is_some() {
-            self.job.catch_up_host_journal()?;
+            self.job.catch_up_host_journal_until(deadline)?;
         }
         Ok(())
     }
@@ -626,15 +626,15 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if !restored {
             self.job.record_slot_reset(self.slot);
         }
-        self.lifecycle("child-start", Lifecycle::Start, true)?;
+        self.lifecycle("child-start", Lifecycle::Start, true, None)?;
         if restored {
-            self.connect("runner-hello")?;
+            self.connect("runner-hello", None)?;
         } else {
-            self.lifecycle("media-insert", Lifecycle::InsertMedia, true)?;
-            self.connect("install-hello")?;
+            self.lifecycle("media-insert", Lifecycle::InsertMedia, true, None)?;
+            self.connect("install-hello", None)?;
             self.install(&package)?;
             let boot_id = self.runner()?.hello.boot_id.clone();
-            self.restart()?;
+            self.restart(None)?;
             if self.runner()?.hello.boot_id == boot_id {
                 self.event("runner-lost", "runner-hello", "cold restart retained the old boot ID");
                 return Err(StepError::infra("cold restart retained the old boot ID"));
@@ -653,7 +653,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
         if !self.block.cold && !restored {
             self.runner = None;
-            self.lifecycle("snapshot-stop", Lifecycle::Stop, true)?;
+            self.lifecycle("snapshot-stop", Lifecycle::Stop, true, None)?;
             self.boundary("snapshot-create")?;
             let start = Instant::now();
             let saved = self
@@ -662,8 +662,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 .create_snapshot(self.slot, &key, Duration::from_secs(900));
             self.io_step("snapshot-create", start, saved, "host-command-failed")?;
             self.block.snapshot = Some(result::Snapshot { key, used: false });
-            self.lifecycle("snapshot-start", Lifecycle::Start, true)?;
-            self.connect("snapshot-hello")?;
+            self.lifecycle("snapshot-start", Lifecycle::Start, true, None)?;
+            self.connect("snapshot-hello", None)?;
         }
         for index in 0..self.block.tests.len() {
             self.boundary("test")?;
@@ -685,33 +685,41 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok(())
     }
 
-    fn lifecycle(&mut self, step: &str, action: Lifecycle, cancellable: bool) -> StepResult<()> {
+    fn lifecycle(
+        &mut self,
+        step: &str,
+        action: Lifecycle,
+        cancellable: bool,
+        deadline: Option<Instant>,
+    ) -> StepResult<()> {
         if cancellable {
             self.boundary(step)?;
         }
         let start = Instant::now();
-        let result = self.dispatch.backend.lifecycle(self.slot, action, action.timeout());
+        let timeout = step_budget(action.timeout(), deadline)?;
+        let result = self.dispatch.backend.lifecycle(self.slot, action, timeout);
         self.io_step(step, start, result, "host-command-failed")
     }
 
-    fn connect(&mut self, step: &str) -> StepResult<()> {
+    fn connect(&mut self, step: &str, deadline: Option<Instant>) -> StepResult<()> {
         self.boundary(step)?;
         let start = Instant::now();
-        let result =
-            self.dispatch
-                .backend
-                .connect(self.slot, &self.job.result_mut().tool.tool_id, Duration::from_secs(120));
+        let timeout = step_budget(Duration::from_secs(120), deadline)?;
+        let result = self
+            .dispatch
+            .backend
+            .connect(self.slot, &self.job.result_mut().tool.tool_id, timeout);
         self.runner = Some(self.io_step(step, start, result, "runner-lost")?);
         Ok(())
     }
 
-    fn restart(&mut self) -> StepResult<()> {
+    fn restart(&mut self, deadline: Option<Instant>) -> StepResult<()> {
         self.boundary("restart-stop")?;
-        self.stop_boundary()?;
+        self.stop_boundary(deadline)?;
         self.boundary("restart-stop")?;
-        self.lifecycle("restart-stop", Lifecycle::Stop, false)?;
-        self.lifecycle("restart-start", Lifecycle::Start, true)?;
-        self.connect("runner-hello")
+        self.lifecycle("restart-stop", Lifecycle::Stop, false, deadline)?;
+        self.lifecycle("restart-start", Lifecycle::Start, true, deadline)?;
+        self.connect("runner-hello", deadline)
     }
 
     fn timing(&mut self, step: &str, start: Instant, status: Status) {
@@ -899,63 +907,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         evidence: &mut Vec<String>,
     ) -> StepResult<Option<verdict::Verdict>> {
         let prefix = format!("evidence/tests/{}", manifest.name);
-        for step in &manifest.steps {
-            self.boundary(step)?;
-            let start = Instant::now();
-            if step == "restart" {
-                self.restart()?;
-            } else if let Some(name) = step.strip_prefix("run:") {
-                let prerequisite = &self.dispatch.plan.manifests[name].0;
-                let capture = self.exec(
-                    prerequisite,
-                    package,
-                    &[],
-                    &format!("{prefix}/prerequisite-{name}"),
-                    evidence,
-                )?;
-                let checked = judge_prerequisite(prerequisite, &capture);
-                self.timing(
-                    step,
-                    start,
-                    if checked.status == verdict::Status::Pass {
-                        Status::Pass
-                    } else {
-                        Status::Fail
-                    },
-                );
-                if checked.status != verdict::Status::Pass {
-                    return Ok(None);
-                }
-            } else if let Some(seconds) = step.strip_prefix("soak:") {
-                let seconds: u64 = seconds.parse().map_err(StepError::infra)?;
-                let deadline = Instant::now() + Duration::from_secs(seconds);
-                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    self.boundary(step)?;
-                    std::thread::sleep(remaining.min(Duration::from_secs(1)));
-                }
-                self.timing(step, start, Status::Pass);
-            } else if let Some(flags) = step.strip_prefix("verifier:") {
-                let driver = package
-                    .artifact
-                    .files
-                    .iter()
-                    .find(|file| file.role == "sys" && file.path.starts_with("package/"))
-                    .and_then(|file| file.path.rsplit('/').next())
-                    .ok_or_else(|| invalid("artifact missing verifier driver"))?;
-                let flags = flags.strip_prefix("0x").unwrap_or(flags);
-                call(
-                    self.runner()?,
-                    "verifier",
-                    json!({
-                        "action":"set","flags":format!("0x{flags}"),"drivers":[driver],
-                    }),
-                    120_000,
-                    Transfers::default(),
-                )?;
-                self.restart()?;
-            } else {
-                return Err(StepError::infra(format!("unsupported plan step {step}")));
-            }
+        if !self.plan_steps(manifest, package, evidence, None)? {
+            return Ok(None);
         }
         self.precondition(manifest, package, child, None)?;
         let reference = match manifest.reference {
@@ -975,7 +928,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 } else {
                     &manifest.reference_args
                 };
-                let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence)?;
+                let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence, None)?;
                 let mut reference_manifest = manifest.clone();
                 reference_manifest.expected_exit = Some(0);
                 reference_manifest.legacy_exit_line = Some(true);
@@ -986,7 +939,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
         };
         self.boundary("test")?;
-        let capture = self.exec(manifest, package, &[], &prefix, evidence)?;
+        let capture = self.exec(manifest, package, &[], &prefix, evidence, None)?;
         let checked = verdict::judge(
             manifest,
             &capture.stdout,
@@ -1008,6 +961,79 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .join("\n");
         evidence.push(self.evidence(format!("{prefix}/judged.txt"), judged.as_bytes(), "log")?);
         Ok(Some(checked))
+    }
+
+    fn plan_steps(
+        &mut self,
+        manifest: &TestManifest,
+        package: &Package,
+        evidence: &mut Vec<String>,
+        deadline: Option<Instant>,
+    ) -> StepResult<bool> {
+        let prefix = format!("evidence/tests/{}", manifest.name);
+        for step in &manifest.steps {
+            self.boundary(step)?;
+            let start = Instant::now();
+            if step == "restart" {
+                self.restart(deadline)?;
+            } else if let Some(name) = step.strip_prefix("run:") {
+                let prerequisite = &self.dispatch.plan.manifests[name].0;
+                let capture = self.exec(
+                    prerequisite,
+                    package,
+                    &[],
+                    &format!("{prefix}/prerequisite-{name}"),
+                    evidence,
+                    deadline,
+                )?;
+                let checked = judge_prerequisite(prerequisite, &capture);
+                self.timing(
+                    step,
+                    start,
+                    if checked.status == verdict::Status::Pass {
+                        Status::Pass
+                    } else {
+                        Status::Fail
+                    },
+                );
+                if checked.status != verdict::Status::Pass {
+                    return Ok(false);
+                }
+            } else if let Some(seconds) = step.strip_prefix("soak:") {
+                let seconds: u64 = seconds.parse().map_err(StepError::infra)?;
+                let duration = Duration::from_secs(seconds);
+                if step_budget(duration, deadline)? < duration {
+                    return Err(StepError::infra("manifest soak exceeds the remaining test deadline"));
+                }
+                let end = start + duration;
+                while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+                    self.boundary(step)?;
+                    std::thread::sleep(remaining.min(Duration::from_secs(1)));
+                }
+                self.timing(step, start, Status::Pass);
+            } else if let Some(flags) = step.strip_prefix("verifier:") {
+                let driver = package
+                    .artifact
+                    .files
+                    .iter()
+                    .find(|file| file.role == "sys" && file.path.starts_with("package/"))
+                    .and_then(|file| file.path.rsplit('/').next())
+                    .ok_or_else(|| invalid("artifact missing verifier driver"))?;
+                let flags = flags.strip_prefix("0x").unwrap_or(flags);
+                let args = json!({"action":"set","flags":format!("0x{flags}"),"drivers":[driver]});
+                let runner = self.runner()?;
+                if let Some(deadline) = deadline {
+                    let budget = binding_budget(Instant::now(), deadline)?.min(120_000);
+                    response(runner.call_until("verifier", args, budget, deadline))?;
+                } else {
+                    call(runner, "verifier", args, 120_000, Transfers::default())?;
+                }
+                self.restart(deadline)?;
+            } else {
+                return Err(StepError::infra(format!("unsupported plan step {step}")));
+            }
+        }
+        Ok(true)
     }
 
     fn precondition(
@@ -1065,6 +1091,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         extra: &[String],
         prefix: &str,
         evidence: &mut Vec<String>,
+        deadline: Option<Instant>,
     ) -> StepResult<Capture> {
         let program = manifest
             .program
@@ -1084,9 +1111,21 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             stderr: vec![],
             exit: None,
         };
-        let reply = self.runner()?.call("exec", json!({
+        let args = json!({
             "path":path,"args":args,"env":{"ROUNDS_OUT_DIR":cwd},"cwd":cwd,"session":session(manifest.session),"stdin":null,
-        }), u64::from(manifest.timeout_s) * 1000, Transfers { stdout: Some(&mut capture.stdout), stderr: Some(&mut capture.stderr), ..Transfers::default() }, |_| Ok(()));
+        });
+        let transfers = Transfers {
+            stdout: Some(&mut capture.stdout),
+            stderr: Some(&mut capture.stderr),
+            ..Transfers::default()
+        };
+        let runner = self.runner()?;
+        let timeout = Duration::from_secs(u64::from(manifest.timeout_s));
+        let reply = if let Some(deadline) = deadline {
+            runner.call_within("exec", args, deadline.min(Instant::now() + timeout), transfers)
+        } else {
+            runner.call("exec", args, timeout.as_millis() as u64, transfers, |_| Ok(()))
+        };
         evidence.push(self.evidence(format!("{prefix}/stdout.txt"), &capture.stdout, "log")?);
         evidence.push(self.evidence(format!("{prefix}/stderr.txt"), &capture.stderr, "log")?);
         match reply {
@@ -1263,6 +1302,19 @@ pub fn collect_guest_dumps<T: Read + Write>(
         bytes_remaining -= size;
     }
     Ok(())
+}
+
+fn step_budget(timeout: Duration, deadline: Option<Instant>) -> io::Result<Duration> {
+    let budget = deadline.map_or(timeout, |deadline| {
+        timeout.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    if budget.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "manifest test deadline expired",
+        ));
+    }
+    Ok(budget)
 }
 
 fn binding_budget(now: Instant, deadline: Instant) -> io::Result<u64> {

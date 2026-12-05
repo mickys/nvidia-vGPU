@@ -297,6 +297,11 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
         let mut identity = None;
         let judged = (|| {
             manifest.validate_qualification().map_err(super::StepError::infra)?;
+            if plan == Qualification::DesktopPaint
+                && !self.plan_steps(manifest, package, &mut evidence, Some(deadline))?
+            {
+                return Ok(Judgment::new(Outcome::Fail, "desktop paint prerequisite failed"));
+            }
             self.precondition(manifest, package, child, Some(deadline))?;
             let document = self.job.result_mut();
             let binding = document.binding_block()?;
@@ -370,8 +375,16 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                     }
                 }
                 let judgment = match result {
-                    Ok(0) => Judgment::new(Outcome::Pass, "verified desktop paint"),
-                    Ok(exit) => Judgment::new(Outcome::Fail, format!("desktop paint exited {exit}")),
+                    Ok(outcome) if !outcome.launched => {
+                        Judgment::new(Outcome::Infra, "desktop paint refused before launch")
+                    }
+                    Ok(outcome) if outcome.qualification_exit_code == 0 => {
+                        Judgment::new(Outcome::Pass, "verified desktop paint")
+                    }
+                    Ok(outcome) => Judgment::new(
+                        Outcome::Fail,
+                        format!("desktop paint exited {}", outcome.qualification_exit_code),
+                    ),
                     Err(error) => Judgment::new(Outcome::Infra, error.to_string()),
                 };
                 if outputs.iter().any(|path| path.ends_with("/judgment.json")) {

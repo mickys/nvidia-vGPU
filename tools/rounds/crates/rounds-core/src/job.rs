@@ -1339,11 +1339,24 @@ impl<'a> Job<'a> {
 
     /// Sample the host journal tail and wait for the lease watcher to process it.
     pub fn catch_up_host_journal(&self) -> io::Result<()> {
+        self.catch_up_host_journal_until(None)
+    }
+
+    pub(crate) fn catch_up_host_journal_until(&self, deadline: Option<Instant>) -> io::Result<()> {
         if let Some(requests) = &self.journal_requests {
             let (reply, caught_up) = std::sync::mpsc::sync_channel(1);
             let watcher_failed = || io::Error::other("journal watcher failed during catch-up");
             requests.send(reply).map_err(|_| watcher_failed())?;
-            caught_up.recv().map_err(|_| watcher_failed())?;
+            if let Some(deadline) = deadline {
+                caught_up
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|error| match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::from(io::ErrorKind::TimedOut),
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => watcher_failed(),
+                    })?;
+            } else {
+                caught_up.recv().map_err(|_| watcher_failed())?;
+            }
         }
         Ok(())
     }
@@ -1435,7 +1448,7 @@ impl<'a> Job<'a> {
         &mut self,
         attempt: crate::paint::Attempt,
         runner: &mut dyn crate::paint::Runner,
-    ) -> io::Result<u8> {
+    ) -> io::Result<crate::paint::DispatchOutcome> {
         if (attempt.wire.is_some() && attempt.custody.lease != self.record.spec.job_id)
             || !self
                 .record

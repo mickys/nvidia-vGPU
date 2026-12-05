@@ -206,7 +206,7 @@ fn paint_pt39_18_receipt_matrix() {
         };
         let attempt = attempt();
         let exit = crate::paint::dispatch(&state, &path, attempt.clone(), &mut runner).unwrap();
-        assert_eq!(expected["qualification_exit_code"], exit);
+        assert_eq!(expected["qualification_exit_code"], exit.qualification_exit_code);
         let judgment = crate::paint::evidence_path(&path, &attempt.test, "judgment.json");
         assert_eq!(
             serde_json::from_slice::<Value>(&fs::read(judgment).unwrap()).unwrap(),
@@ -642,7 +642,10 @@ mod wire {
             let safe = crate::paint::disposition(&journal).unwrap() == crate::paint::Disposition::Removed;
             assert_eq!(json!(safe), row.expected["cleanup_allowed"]);
             if safe || result.is_ok() {
-                assert_eq!(json!(result.unwrap()), row.expected["qualification_exit_code"]);
+                assert_eq!(
+                    json!(result.unwrap().qualification_exit_code),
+                    row.expected["qualification_exit_code"]
+                );
             }
             let requests = requests.lock().unwrap();
             assert_eq!(requests.iter().filter(|req| req["op"] == "exec").count(), 1);
