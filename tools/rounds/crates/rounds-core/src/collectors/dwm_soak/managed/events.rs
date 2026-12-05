@@ -217,6 +217,19 @@ mod tests {
     }
 
     #[test]
+    fn flip_events_retain_only_events_inside_boot_window() {
+        let faults = flip_events(APPLICATION, SYSTEM, window()).unwrap();
+        assert_eq!(faults.application, ["crash dwm.exe 889800b3 dwmcore.dll"]);
+        assert_eq!(faults.display_timeouts, 1);
+
+        let before_boot = APPLICATION.replace(BOOT, "2026-12-05T05:00:00.0000000Z");
+        let after_end = SYSTEM.replace(END, "2026-12-05T05:10:00.0000001Z");
+        let faults = flip_events(&before_boot, &after_end, window()).unwrap();
+        assert!(faults.application.is_empty());
+        assert_eq!(faults.display_timeouts, 0);
+    }
+
+    #[test]
     fn event_rejects_unexpected_empty_root() {
         assert!(event_samples("<Unexpected/>", "<Events/>", window()).is_err());
         assert!(event_samples("<Events/>", "<Unexpected/>", window()).is_err());

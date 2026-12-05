@@ -1296,6 +1296,13 @@ collectors = ["dwm_soak"]
         match case {
             Q::DragPass | Q::DragFailedMove => {
                 let first = read("drag-1.json");
+                let observed = &first["Observed"];
+                assert_eq!(observed["hit"], 2);
+                assert_eq!(observed["covered"], false);
+                assert_eq!(observed["press_cursor"], json!({"x":140,"y":32}));
+                assert_eq!(observed["button_down"], true);
+                assert_eq!(observed["press_loop"], json!({"moving":false,"capture":true}));
+                assert_eq!(observed["mid_loop"], json!({"moving":false,"capture":false}));
                 assert_eq!(first["Observed"]["accepted"], 161);
                 assert_eq!(first["Observed"]["end"]["x"], if case == Q::DragPass { 65 } else { 20 });
                 assert_eq!(read("drag-20.json")["Observed"]["end"]["x"], 65);
