@@ -1532,19 +1532,24 @@ mod tests {
     }
 }
 
+fn observe_base_created(created: &mut BTreeMap<String, Value>, event: &Value) {
+    if event["op"] == "snapshot" {
+        created.clear();
+        if let Some(timestamps) = event["base_created_utc"].as_object() {
+            created.extend(timestamps.iter().map(|(id, ts)| (id.clone(), ts.clone())));
+        }
+    } else if event["kind"] == "base"
+        && event["op"] == "created"
+        && let Some(id) = event["id"].as_str().filter(|id| id.starts_with("base/"))
+    {
+        created.insert(id.to_owned(), event["ts"].as_str().map_or(Value::Null, |ts| json!(ts)));
+    }
+}
+
 /// Format the read-only base inventory in ledger ID order.
 pub fn base_list(root: &Path, input: &str) -> io::Result<Value> {
     let mut created = BTreeMap::new();
-    let state = parse_ledger(input, |event| {
-        if event["op"] == "snapshot" {
-            created.clear();
-        } else if event["kind"] == "base"
-            && event["op"] == "created"
-            && let Some(id) = event["id"].as_str().and_then(|id| id.strip_prefix("base/"))
-        {
-            created.insert(id.to_owned(), event["ts"].as_str().map(str::to_owned));
-        }
-    })?;
+    let state = parse_ledger(input, |event| observe_base_created(&mut created, event))?;
     let bases: Vec<_> = state
         .iter()
         .filter_map(|(key, event)| {
@@ -1571,7 +1576,7 @@ pub fn base_list(root: &Path, input: &str) -> io::Result<Value> {
                 "recipe": recipe,
                 "recipe_sha256": record["recipe_sha256"],
                 "components": if recipe.is_null() { &Value::Null } else { &record["components"] },
-                "created_utc": created.get(id).and_then(|ts| ts.as_deref()),
+                "created_utc": created.get(&format!("base/{id}")).and_then(Value::as_str),
             }))
         })
         .collect::<io::Result<Vec<_>>>()?;

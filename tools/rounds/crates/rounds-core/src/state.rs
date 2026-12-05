@@ -267,32 +267,7 @@ impl State {
     }
 
     pub fn write(&self, path: impl AsRef<Path>, data: &[u8]) -> io::Result<()> {
-        let path = self.path(path)?;
-        let parent = parent(&path)?;
-        let name = path.file_name().unwrap().to_string_lossy();
-        let pid = std::process::id();
-        fs::create_dir_all(parent)?;
-        let (temp, mut file) = loop {
-            let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let temp = parent.join(format!("{name}.tmp.{pid}.{nonce:08x}"));
-            match OpenOptions::new().write(true).create_new(true).open(&temp) {
-                Ok(file) => break (temp, file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        };
-        let publish = file.write_all(data).and_then(|()| {
-            crate::job::checkpoint("atomic-before-sync");
-            file.sync_all()?;
-            crate::job::checkpoint("atomic-before-rename");
-            fs::rename(&temp, &path)
-        });
-        if let Err(error) = publish {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        crate::job::checkpoint("atomic-after-rename");
-        File::open(parent)?.sync_all()
+        write_atomic(&self.path(path)?, data)
     }
 
     pub fn json(&self, path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<()> {
@@ -487,6 +462,43 @@ impl State {
     }
 }
 
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    publish_atomic(path, data, |parent| File::open(parent)?.sync_all())?
+}
+
+/// The outer result ends at rename. The inner result reports directory durability.
+pub(crate) fn publish_atomic(
+    path: &Path,
+    data: &[u8],
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<io::Result<()>> {
+    let parent = parent(path)?;
+    let name = path.file_name().unwrap().to_string_lossy();
+    let pid = std::process::id();
+    fs::create_dir_all(parent)?;
+    let (temp, mut file) = loop {
+        let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!("{name}.tmp.{pid}.{nonce:08x}"));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let publish = file.write_all(data).and_then(|()| {
+        crate::job::checkpoint("atomic-before-sync");
+        file.sync_all()?;
+        crate::job::checkpoint("atomic-before-rename");
+        fs::rename(&temp, path)
+    });
+    if let Err(error) = publish {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    crate::job::checkpoint("atomic-after-rename");
+    Ok(sync_parent(parent))
+}
+
 fn parent(path: &Path) -> io::Result<&Path> {
     path.parent().ok_or_else(|| invalid("path has no parent"))
 }
@@ -647,6 +659,10 @@ impl Drop for StateLock {
 }
 
 impl StateLock {
+    pub(crate) fn from_locked_file(file: File) -> Self {
+        Self(file, None)
+    }
+
     pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
         self.0.metadata()
     }

@@ -1,0 +1,14 @@
+{"driver_version": "2026.11.27.357", "id": "base/b0001", "kind": "base", "note": "test", "op": "created", "path": "/fixture/bases/b0001", "seq": 1, "src_commit": "7e9540c2", "ts": "2026-12-05T00:00:00Z"}
+{"id": "base/b0001", "kind": "base", "op": "published", "seq": 2, "ts": "2026-12-05T00:00:00Z"}
+{"id": "slot/c01", "kind": "slot", "mdev": "8de4b9d9-50d8-413d-82e6-1562d3f03743", "op": "intent", "path": "/fixture/slots/c01/slot.json", "seq": 3, "ts": "2026-12-05T00:00:00Z"}
+{"id": "slot/c01", "kind": "slot", "op": "created", "seq": 4, "ts": "2026-12-05T00:00:00Z"}
+{"external": true, "id": "domain/vgpu-round-c01", "kind": "domain", "op": "intent", "path": "/etc/libvirt/qemu/vgpu-round-c01.xml", "seq": 5, "ts": "2026-12-05T00:00:00Z"}
+{"id": "domain/vgpu-round-c01", "kind": "domain", "op": "created", "seq": 6, "ts": "2026-12-05T00:00:00Z"}
+{"base": "base/b0001", "id": "round/r0001", "kind": "round", "op": "created", "seq": 7, "ts": "2026-12-05T00:00:00Z"}
+{"base": "base/b0001", "id": "child/r0001/c01", "kind": "child", "op": "intent", "paths": ["/fixture/slots/c01/disk.qcow2", "/fixture/slots/c01/nvram.fd", "/fixture/slots/c01/tpm-state", "/fixture/slots/c01/work.qcow2"], "round": "r0001", "seq": 8, "slot": "c01", "ts": "2026-12-05T00:00:00Z"}
+{"id": "child/r0001/c01", "kind": "child", "op": "created", "seq": 9, "ts": "2026-12-05T00:00:00Z"}
+{"failed": false, "id": "child/r0001/c01", "kind": "child", "op": "removing", "seq": 10, "ts": "2026-12-05T00:00:00Z"}
+{"id": "child/r0001/c01", "kind": "child", "op": "removed", "seq": 11, "ts": "2026-12-05T00:00:00Z"}
+{"id": "round/r0001", "kind": "round", "op": "removed", "seq": 12, "ts": "2026-12-05T00:00:00Z"}
+{"id": "build/b0002", "keep": true, "kind": "build", "op": "failed", "seq": 13, "ts": "2026-12-05T00:00:00Z"}
+{"id": "build/b0003", "kind": "build", "op": "failed", "seq": 14, "ts": "2026-12-05T00:00:00Z"}

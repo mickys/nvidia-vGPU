@@ -802,7 +802,7 @@ fn help_lists_commands_in_design_order() {
             "rounds base publish <base-id>\n",
             "rounds base list\n",
             "rounds host runner <slot>\n",
-            "rounds host <status|custody check|child status <slot>>\n",
+            "rounds host <status|custody check|child status <slot>|ledger compact>\n",
             "rounds nvos catalog generate [--check] [--path <work-clone>]\n",
             "rounds gen list | <name> [--check] [--path <work-clone>]\n",
         )

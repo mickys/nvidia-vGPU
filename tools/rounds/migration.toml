@@ -1559,7 +1559,7 @@ lines = 1637
 purpose = "Manage base and disposable child resources on Edi with auditable lifecycle records."
 callers = ["doc:windrivers2/PLAN6.md", "doc:windrivers2/notes/vgpu-rounds-spec.md", "import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/vgpu_c04_broker.py", "import:windrivers2/tools/vgpu_c04_placement.py", "make:test", "script:windrivers2/tools/desktop_baseline/measure.py"]
 dest_kind = "tool-command"
-dest_detail = "rounds host lifecycle operations and rounds child and rounds base commands"
+dest_detail = "rounds host lifecycle operations and rounds child and rounds base commands. The host ledger compact operation is covered by test_ledger_compact_keeps_live_state."
 owner_card = "PT-18"
 status = "open"
 
