@@ -135,8 +135,7 @@ impl Windows {
             "Mpo3DisableCountTrace",
             "Mpo3EnabledRejectionCountTrace",
         ];
-        let [calls, disables, rejections] =
-            counters.map(|name| registry::value(PARAMETERS, name).map(|value| value.as_u64()));
+        let [calls, disables, rejections] = counters.map(|name| registry::qword(PARAMETERS, name));
         let diagnostics = FlipDiagnostics {
             booted: self.boot_id.clone(),
             boot_utc: Some(booted),

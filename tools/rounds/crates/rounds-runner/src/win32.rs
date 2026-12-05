@@ -1260,6 +1260,12 @@ mod registry {
             .map(|value| value.unwrap_or(Value::Null))
     }
 
+    pub(super) fn qword(path: &str, name: &str) -> io::Result<Option<u64>> {
+        read(&open(path)?, name)?
+            .map(|(kind, bytes)| rounds_runner::portable::registry_qword(kind, bytes))
+            .transpose()
+    }
+
     pub(super) fn values(key: &str, values: Vec<String>) -> Result<Value, Failure> {
         let path = key
             .strip_prefix("HKLM\\")

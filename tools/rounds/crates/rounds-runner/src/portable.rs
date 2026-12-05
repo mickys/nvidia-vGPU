@@ -170,6 +170,16 @@ fn hex(data: &[u8]) -> String {
     output
 }
 
+pub fn registry_qword(kind: u32, bytes: Vec<u8>) -> io::Result<u64> {
+    if kind != 11 {
+        return Err(io::Error::other("expected REG_QWORD"));
+    }
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| io::Error::other("invalid REG_QWORD size"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 pub fn registry_value(kind: u32, bytes: Vec<u8>) -> io::Result<(String, Value)> {
     let result = match kind {
         1 => ("REG_SZ".into(), json!(as_text(&bytes))),
@@ -191,17 +201,7 @@ pub fn registry_value(kind: u32, bytes: Vec<u8>) -> io::Result<(String, Value)> 
             };
             ("REG_MULTI_SZ".into(), json!(values))
         }
-        11 => (
-            "REG_QWORD".into(),
-            json!(
-                u64::from_le_bytes(
-                    bytes
-                        .try_into()
-                        .map_err(|_| io::Error::other("invalid REG_QWORD size"))?
-                )
-                .to_string()
-            ),
-        ),
+        11 => ("REG_QWORD".into(), json!(registry_qword(kind, bytes)?.to_string())),
         0 => ("REG_NONE".into(), json!(hex(&bytes))),
         3 => ("REG_BINARY".into(), json!(hex(&bytes))),
         n => (format!("REG_{n}"), json!(hex(&bytes))),
