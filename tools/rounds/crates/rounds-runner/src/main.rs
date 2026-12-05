@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod display_worker_checks;
+
 #[cfg(windows)]
 mod win32;
 
@@ -6,6 +9,9 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [] => win32::service(),
+        [mode, request] if mode == "--display-workload-worker" => {
+            win32::display_workload::worker(&request.to_string_lossy())
+        }
         [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
         [mode, duration] if mode == "--dwm-shell-worker" => win32::dwm::shell_worker(&duration.to_string_lossy()),
         [mode, method, settle, budget] if mode == "--title-drag-worker" => win32::dwm::shell::title_drag::worker(

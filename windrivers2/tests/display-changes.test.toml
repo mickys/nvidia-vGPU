@@ -1,0 +1,17 @@
+schema = 1
+name = "display-changes"
+qualification = "display-changes"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 600
+risk = "user-mode"
+judged = []
+cards = [521]
+cold = false
+steps = []
+collectors = []

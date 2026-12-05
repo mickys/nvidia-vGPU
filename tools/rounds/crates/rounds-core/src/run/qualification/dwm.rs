@@ -110,29 +110,6 @@ pub(super) fn runner_sample<T: Read + Write, Sample: serde::de::DeserializeOwned
     serde_json::from_slice(&stdout).map_err(io::Error::from)
 }
 
-#[derive(Deserialize)]
-struct Adapter {
-    instance_id: String,
-    luid: Option<String>,
-    luid_error: Value,
-}
-
-fn adapter_luid(value: Value, instance: &str) -> Option<u64> {
-    let adapters: Vec<Adapter> = serde_json::from_value(value.get("adapters")?.clone()).ok()?;
-    let mut matched = adapters
-        .iter()
-        .filter(|adapter| adapter.instance_id.eq_ignore_ascii_case(instance));
-    let entry = matched.next()?;
-    if matched.next().is_some() || !entry.luid_error.is_null() {
-        return None;
-    }
-    let (high, low) = entry.luid.as_deref()?.split_once(':')?;
-    if high.len() != 8 || low.len() != 8 {
-        return None;
-    }
-    Some((u64::from(u32::from_str_radix(high, 16).ok()?) << 32) | u64::from(u32::from_str_radix(low, 16).ok()?))
-}
-
 fn duration(args: &[String]) -> io::Result<Duration> {
     let seconds = match args {
         [] => 180,
@@ -223,7 +200,7 @@ pub(super) fn judge(
         boot_id: &request.custody.boot,
         device_instance: &child.instance_id,
         driver_version: version,
-        adapter_luid: adapter_luid(captured.adapters, &child.instance_id),
+        adapter_luid: crate::desktop_qualification::adapter_luid(&captured.adapters, &child.instance_id),
         umd: &Module {
             path: path.into(),
             sha256: binary.expected_sha256.clone(),

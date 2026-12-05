@@ -44,6 +44,12 @@ enum QualificationCase {
     FlipWrongDiagnostics,
     FlipWrongDevice,
     FlipWrongDriver,
+    UpdatesPass,
+    UpdatesIdleFail,
+    UpdatesWrongBoot,
+    UpdatesWrongSession,
+    ChangesWrongKind,
+    ChangesFail,
     DwmPass,
     DwmZero,
     DwmMissing,
@@ -115,6 +121,18 @@ impl Q {
         } else {
             None
         }
+    }
+
+    fn is_display(self) -> bool {
+        matches!(
+            self,
+            Self::UpdatesPass
+                | Self::UpdatesIdleFail
+                | Self::UpdatesWrongBoot
+                | Self::UpdatesWrongSession
+                | Self::ChangesFail
+                | Self::ChangesWrongKind
+        )
     }
 
     fn is_dwm(self) -> bool {
@@ -325,6 +343,24 @@ impl Write for Replay<'_> {
                 assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
                 assert_eq!(request["args"]["session"], "system");
                 self.calls.lock().unwrap().push("dwm-logon".into());
+            } else if request["op"] == "desktop" && request["args"]["observe"] == "display-workload" {
+                assert_eq!(request["args"]["instance_id"], "PCI");
+                assert_eq!(request["args"]["session_id"], 1);
+                match request["args"]["workload"]["plan"].as_str() {
+                    Some("desktop-updates") => assert_eq!(request["args"]["workload"]["display"], r"\\.\DISPLAY2"),
+                    Some("display-changes") => {
+                        assert_eq!(
+                            request["args"]["workload"]["topologies"],
+                            json!(["extend", "clone", "extend", "external", "extend", "internal", "extend"])
+                        );
+                        assert_eq!(
+                            request["args"]["workload"]["resolutions"],
+                            json!([[1024, 768], [640, 480], [1280, 800], [800, 600]])
+                        );
+                    }
+                    _ => panic!("unexpected typed display plan"),
+                }
+                self.calls.lock().unwrap().push("display-workload".into());
             } else if request["op"] == "desktop" && request["args"]["observe"] == "dwm-shell" {
                 assert_eq!(request["args"], json!({"observe":"dwm-shell","duration_ms":30_000}));
                 self.calls.lock().unwrap().push("dwm-shell".into());
@@ -1099,6 +1135,35 @@ impl<'a> Backend for &'a Fake<'a> {
                 }
             } else if let (Case::Firefox(case), Some(custody)) = (self.case, &firefox) {
                 id = firefox_fixture::append_managed(&mut wire, id, custody, FIREFOX_PAGE, case);
+            } else if let Case::Qualification(case) = self.case
+                && case.is_display()
+            {
+                let observed_boot = if case == Q::UpdatesWrongBoot { boot + 1 } else { boot };
+                let session_id = if case == Q::UpdatesWrongSession { 2 } else { 1 };
+                let observations = if case == Q::ChangesFail {
+                    let desktop = json!({"attached":[{"name":r"\\.\DISPLAY2","is_vgpu":true,"primary":false,"current":{"resolution":[800,600],"hz":60},"offered":[]}],"dwm_pids":[42]});
+                    let topologies = crate::desktop_qualification::DEFAULT_TOPOLOGIES.map(|topology| {
+                        let result = if topology == crate::desktop_qualification::Topology::Clone {
+                            31
+                        } else {
+                            0
+                        };
+                        json!({"topology":topology,"result":result,"observed":desktop,"updates":null})
+                    });
+                    json!({"plan":"display-changes","observations":{"initial":desktop,"before_modes":desktop,"topologies":topologies,"modes":[]}})
+                } else {
+                    let mut differences = vec![0; 85];
+                    if case == Q::UpdatesIdleFail {
+                        differences[84] = 3072;
+                    }
+                    json!({"plan":"desktop-updates","observations":{"differences":differences}})
+                };
+                reply(
+                    &mut wire,
+                    id,
+                    json!({"boot_id":format!("{observed_boot:032x}"),"session_id":session_id,"observations":observations}),
+                );
+                id += 1;
             } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
@@ -1308,7 +1373,16 @@ collectors = ["dwm_soak"]
         } else {
             text
         };
-        let text = if case == Q::PaintSoak {
+        let text = if case.is_display() {
+            let checked_in = if matches!(case, Q::ChangesFail | Q::ChangesWrongKind) {
+                include_str!("../../../../../../windrivers2/tests/display-changes.test.toml")
+            } else {
+                include_str!("../../../../../../windrivers2/tests/desktop-updates.test.toml")
+            };
+            checked_in
+                .replace("name = \"display-changes\"", &format!("name = \"{TEST}\""))
+                .replace("name = \"desktop-updates\"", &format!("name = \"{TEST}\""))
+        } else if case == Q::PaintSoak {
             assert!(text.contains("steps = []"));
             text.replace("steps = []", "steps = [\"soak:1\"]")
         } else {
@@ -1764,6 +1838,41 @@ fn firefox_ordinary_manifest_dispatch() {
         let run = doc.run_block().unwrap();
         assert_eq!(run.tests[0].name, FIREFOX_TEST);
         assert_eq!(run.collectors.len(), collectors);
+    }
+}
+
+#[test]
+fn display_workloads_use_ordinary_manifest_dispatch() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+    let selected = plans(source, Selection::Tests("desktop-updates,display-changes"), None, false).unwrap();
+    let selected = &selected["default"];
+    assert_eq!(selected.manifests.len(), 2);
+    assert!(selected.programs().is_empty());
+    for (case, status, test) in [
+        (Q::UpdatesPass, Status::Pass, TestStatus::Pass),
+        (Q::UpdatesIdleFail, Status::Fail, TestStatus::Fail),
+        (Q::UpdatesWrongBoot, Status::Infra, TestStatus::Infra),
+        (Q::UpdatesWrongSession, Status::Infra, TestStatus::Infra),
+        (Q::ChangesFail, Status::Fail, TestStatus::Fail),
+        (Q::ChangesWrongKind, Status::Infra, TestStatus::Infra),
+    ] {
+        let mut calls = NORMAL.to_vec();
+        calls[11] = "desktop";
+        calls.splice(12..13, ["desktop", "display-workload"]);
+        let doc = check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+        assert!(doc.run_block().unwrap().collectors.is_empty());
+        assert!(
+            doc.evidence
+                .iter()
+                .any(|entry| entry.path == format!("evidence/tests/{TEST}/qualification.json"))
+        );
     }
 }
 

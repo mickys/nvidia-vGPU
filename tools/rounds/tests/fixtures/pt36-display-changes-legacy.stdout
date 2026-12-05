@@ -1,0 +1,59 @@
+guest dir W:\G03\goal5-03-m-073847
+done=True
+lines=56
+start:
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+step 1 extend SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+  Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+  PASS
+step 2 clone SetDisplayConfig=31 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+step 3 extend SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+  Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+  PASS
+step 4 external SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  vGPU output not attached: nothing to check
+step 5 extend SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+  Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+  PASS
+step 6 internal SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=True mode=1024x768@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+  Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+  PASS
+step 7 extend SetDisplayConfig=0 dwm=1188
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' primary=True mode=1280x800@64 offered=1280x800@64
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' primary=False mode=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+  Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+  PASS
+Steps=7 Failed=1
+resolution requests:
+  \\.\DISPLAY1 'Microsoft Basic Display Adapter' current=1280x800@64 offered=1280x800@64
+    1024x768 CDS_TEST=-2 apply=-2 now=1280x800@64 dwm=1188
+    1920x1080 CDS_TEST=-2 apply=-2 now=1280x800@64 dwm=1188
+    640x480 CDS_TEST=-2 apply=-2 now=1280x800@64 dwm=1188
+  \\.\DISPLAY2 'Open Source vGPU WDDM Miniport (experimental)' current=800x600@60 offered=800x600@60 1024x768@60 1280x800@60 1920x1080@60
+    1024x768 CDS_TEST=0 apply=0 now=1024x768@60 dwm=1188
+      Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+      PASS
+    restore=0
+    1280x800 CDS_TEST=0 apply=0 now=1280x800@60 dwm=1188
+      Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+      PASS
+    restore=0
+    1920x1080 CDS_TEST=0 apply=0 now=1920x1080@60 dwm=1188
+      Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+      PASS
+    restore=0
+    640x480 CDS_TEST=-2 apply=-2 now=800x600@60 dwm=1188
+Failed=1
+FAIL
+exit=1

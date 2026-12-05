@@ -1,0 +1,5 @@
+exit 0
+Display=\\.\DISPLAY2 Captures=85 Mismatched=0 WorstPixels=0
+PASS
+driver 2026.11.29.5211
+dwm modules: osvgpu-wddm-umd.dll,osvgpu-shader-compiler.dll

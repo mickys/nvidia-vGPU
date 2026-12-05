@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::Instant;
 
+mod display;
 mod drag_flip;
 mod dwm;
 mod edge;
@@ -454,6 +455,8 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 self.acquire_flip(&request, child, package)?
             } else if plan == Qualification::DwmSoak {
                 dwm::acquire(runner, &request, child)?
+            } else if matches!(plan, Qualification::DesktopUpdates | Qualification::DisplayChanges) {
+                display::acquire(runner, &request, child)?
             } else if plan == Qualification::EdgeDesktop {
                 let page = self
                     .dispatch

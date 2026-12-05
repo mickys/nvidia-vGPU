@@ -1,6 +1,7 @@
 //! PT-36 console workloads for the desktop-updates and display-changes plans.
 
 use crate::result::Status;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
@@ -42,7 +43,7 @@ pub trait PaintConsole {
     ) -> io::Result<Self::Window<'_>>;
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Updates {
     /// Mismatched RGB pixels, ordered initial, steps 0–63, then idle 0–19.
     pub differences: Vec<usize>,
@@ -107,7 +108,8 @@ fn capture(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Topology {
     Internal,
     Clone,
@@ -125,7 +127,7 @@ pub const DEFAULT_TOPOLOGIES: [Topology; 7] = [
     Topology::Extend,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Resolution(pub u32, pub u32);
 
 pub const DEFAULT_RESOLUTIONS: [Resolution; 4] = [
@@ -135,7 +137,7 @@ pub const DEFAULT_RESOLUTIONS: [Resolution; 4] = [
     Resolution(800, 600),
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Display {
     pub name: String,
     /// Derived by the bound worker from the run's adapter identity.
@@ -145,13 +147,13 @@ pub struct Display {
     pub offered: Vec<Mode>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Mode {
     pub resolution: Resolution,
     pub hz: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Desktop {
     pub attached: Vec<Display>,
     pub dwm_pids: Vec<u32>,
@@ -173,7 +175,7 @@ pub trait DisplayConsole: PaintConsole {
     fn restore_mode(&mut self, device: &str, saved: Self::SavedMode) -> io::Result<()>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct TopologyStep {
     pub topology: Topology,
     pub result: i32,
@@ -181,7 +183,7 @@ pub struct TopologyStep {
     pub updates: Option<Updates>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ModeStep {
     pub device: String,
     pub requested: Resolution,
@@ -191,7 +193,7 @@ pub struct ModeStep {
     pub updates: Option<Updates>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct DisplayChanges {
     pub initial: Desktop,
     pub topologies: Vec<TopologyStep>,
@@ -328,3 +330,53 @@ fn check_attached(console: &mut impl PaintConsole, desktop: &Desktop) -> io::Res
 
 #[cfg(test)]
 mod tests;
+
+/// The whole workload runs in one console worker so restoration does not
+/// depend on a second request from the host.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "plan", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Workload {
+    DesktopUpdates {
+        display: String,
+    },
+    DisplayChanges {
+        topologies: Vec<Topology>,
+        resolutions: Vec<Resolution>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "plan", content = "observations", rename_all = "kebab-case")]
+pub enum Observations {
+    DesktopUpdates(Updates),
+    DisplayChanges(DisplayChanges),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkerReceipt {
+    pub session_id: u32,
+    pub observations: Observations,
+}
+
+#[derive(Deserialize)]
+struct Adapter {
+    instance_id: String,
+    luid: Option<String>,
+    luid_error: serde_json::Value,
+}
+
+pub fn adapter_luid(value: &serde_json::Value, instance: &str) -> Option<u64> {
+    let adapters: Vec<Adapter> = serde_json::from_value(value.get("adapters")?.clone()).ok()?;
+    let mut matched = adapters
+        .iter()
+        .filter(|adapter| adapter.instance_id.eq_ignore_ascii_case(instance));
+    let entry = matched.next()?;
+    if matched.next().is_some() || !entry.luid_error.is_null() {
+        return None;
+    }
+    let (high, low) = entry.luid.as_deref()?.split_once(':')?;
+    if high.len() != 8 || low.len() != 8 {
+        return None;
+    }
+    Some((u64::from(u32::from_str_radix(high, 16).ok()?) << 32) | u64::from(u32::from_str_radix(low, 16).ok()?))
+}

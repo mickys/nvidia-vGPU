@@ -233,10 +233,11 @@ impl<'a> Observer<'a> {
             | WindowDrag { .. }
             | FlipArm { .. }
             | FlipLogon
-            | FlipDiagnostics { .. } => {
+            | FlipDiagnostics { .. }
+            | DisplayWorkload { .. } => {
                 return Err(Failure::new(
                     ErrorCode::BadRequest,
-                    "DWM selector is not a browser observation",
+                    "standalone workload is not a browser observation",
                 ));
             }
             Processes { .. } => json!(self.processes(&members, root)),

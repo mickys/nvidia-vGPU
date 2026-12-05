@@ -1,0 +1,17 @@
+schema = 1
+name = "desktop-updates"
+qualification = "desktop-updates"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 60
+risk = "user-mode"
+judged = []
+cards = [521]
+cold = false
+steps = []
+collectors = []

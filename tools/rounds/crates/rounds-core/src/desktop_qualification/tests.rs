@@ -372,3 +372,78 @@ fn corruption_after_applied_mode_fails_the_plan_and_restores() {
     assert_eq!(result.modes[0].updates.as_ref().unwrap().differences[84], 3072);
     assert_eq!(fake.resolution, None);
 }
+
+#[test]
+fn restores_mode_and_topology_when_capture_is_incomplete() {
+    let mut fake = Fake {
+        short_frame: true,
+        ..Fake::default()
+    };
+    let error = display_changes(&mut fake, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(fake.events.ends_with(&[
+        "close".into(),
+        "restore mode".into(),
+        "settle 5".into(),
+        "restore topology".into()
+    ]));
+}
+
+#[test]
+fn only_the_bound_adapter_luid_can_select_a_display() {
+    use serde_json::json;
+    let mut observed = json!({"adapters": [
+        {"instance_id": "other", "luid": "00000000:00000001", "luid_error": null},
+        {"instance_id": "PCI", "luid": "fffffffe:00001234", "luid_error": null}
+    ]});
+    assert_eq!(adapter_luid(&observed, "pci"), Some(0xfffffffe00001234));
+    assert_eq!(adapter_luid(&observed, "absent"), None);
+    observed["adapters"][1]["luid_error"] = json!("failed");
+    assert_eq!(adapter_luid(&observed, "pci"), None);
+    observed["adapters"][1]["luid_error"] = json!(null);
+    let entry = observed["adapters"][1].clone();
+    observed["adapters"].as_array_mut().unwrap().push(entry);
+    assert_eq!(adapter_luid(&observed, "pci"), None);
+}
+
+#[test]
+fn retained_desktop_cli_verdicts_match_the_port() {
+    let updates = include_str!("../../../../tests/fixtures/pt36-desktop-updates-legacy.stdout");
+    let report = desktop_updates(&mut Fake::default(), DEFAULT_DISPLAY).unwrap();
+    let total = report.differences.len();
+    let mismatched = report.differences.iter().filter(|count| **count != 0).count();
+    let worst = report.differences.iter().max().unwrap();
+    assert!(updates.lines().any(|line| line
+        == format!("Display={DEFAULT_DISPLAY} Captures={total} Mismatched={mismatched} WorstPixels={worst}")));
+    assert!(updates.lines().any(|line| line == "PASS"));
+    assert_eq!(report.status(), Status::Pass);
+
+    let changes = include_str!("../../../../tests/fixtures/pt36-display-changes-legacy.stdout");
+    let legacy_topologies: Vec<_> = changes
+        .lines()
+        .filter_map(|line| {
+            let (_, tail) = line.strip_prefix("step ")?.split_once(' ')?;
+            let (name, tail) = tail.split_once(" SetDisplayConfig=")?;
+            Some((name, tail.split_once(' ')?.0.parse::<i32>().unwrap()))
+        })
+        .collect();
+    let mut fake = Fake::default();
+    let mut topology_results = Vec::new();
+    for (&topology, (name, result)) in DEFAULT_TOPOLOGIES.iter().zip(&legacy_topologies) {
+        assert_eq!(format!("{topology:?}").to_lowercase(), *name);
+        fake.topology_error = *result != 0;
+        let observed = display_changes(&mut fake, &[topology], &[]).unwrap();
+        topology_results.push(observed.topologies.into_iter().next().unwrap());
+    }
+    assert_eq!(legacy_topologies.len(), DEFAULT_TOPOLOGIES.len());
+    assert_eq!(
+        topology_results.iter().map(|step| step.result).collect::<Vec<_>>(),
+        legacy_topologies.iter().map(|(_, code)| *code).collect::<Vec<_>>()
+    );
+    assert!(topology_results[3].updates.is_none());
+    assert!(
+        changes
+            .lines()
+            .any(|line| line.trim() == "vGPU output not attached: nothing to check")
+    );
+}

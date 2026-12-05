@@ -740,9 +740,11 @@ lines = 102
 purpose = "Check that incremental compositor updates persist in screen captures."
 callers = ["doc:windrivers2/notes/dwm-flip-copy-20261130.md", "script:windrivers2/tools/check_display_changes.ps1"]
 dest_kind = "guest-runner"
+# A fake Win32 boundary is needed to exercise selected-output lookup and capture.
 dest_detail = "desktop incremental update qualification plan"
 owner_card = "PT-36"
 status = "open"
+
 
 [[script]]
 path = "windrivers2/tools/check_display_changes.ps1"
@@ -751,9 +753,11 @@ lines = 148
 purpose = "Switch Windows display topologies and check composed output after each change."
 callers = ["doc:windrivers2/notes/g03-display-modes-20261130.md", "doc:windrivers2/notes/g03-flip-soak-20261129.md"]
 dest_kind = "guest-runner"
+# A fake Win32 boundary is needed to exercise mode and topology changes and restoration.
 dest_detail = "desktop display topology qualification plan"
 owner_card = "PT-36"
 status = "open"
+
 
 [[script]]
 path = "windrivers2/tools/check_firefox_gpu_activity.py"
