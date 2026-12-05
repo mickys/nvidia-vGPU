@@ -1,4 +1,14 @@
 {
+  "conflicting_non_pause_reason": {
+    "state": "pmsuspended",
+    "reason": "paused (crashed)",
+    "done": "domain changed state; domain and TPM unit left as they are",
+    "elapsed": 0,
+    "trace": [
+      [["virsh", "domstate", "vgpu-round-c04"], 10, "pmsuspended"],
+      [["virsh", "domstate", "vgpu-round-c04", "--reason"], 10, "paused (crashed)"]
+    ]
+  },
   "retry_initial": {
     "state": "shut off",
     "reason": "shut off (failed)",

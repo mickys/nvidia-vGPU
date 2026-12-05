@@ -125,6 +125,12 @@ fn failed_start_preserves_foreign_or_unreadable_pause() {
 }
 
 #[test]
+fn failed_start_conflicting_non_pause_reason_leaves_guest_and_tpm() {
+    // The strict trace allows only state and reason reads. A destroy or TPM stop fails the replay.
+    cleanup("conflicting_non_pause_reason", "left");
+}
+
+#[test]
 fn failed_start_readiness_survives_read_errors_and_transient_pause() {
     for name in ["readiness_recovers", "readiness_deadline", "readiness_keeps_running"] {
         replay(name, |fake, timing, case| {

@@ -18,6 +18,15 @@ pub struct StartCleanup {
     pub waited_s: u64,
 }
 
+impl StartCleanup {
+    // DESIGN §16.2 classifies this as exit 3 (boot-retry). The legacy
+    // vgpu_rounds.py _raise_failed_start likewise reports DomainEnded,
+    // including when _await_agent first confirms shutdown at the deadline.
+    fn clean_shutdown(&self) -> bool {
+        self.cleanup == "tpm-stopped" && self.reason.as_deref() == Some("shut off (shutdown)")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StartFailureKind {
@@ -385,7 +394,7 @@ fn await_agent(
         };
         // Cleanup inherits the same deadline if readiness polling already waited for shutdown.
         let outcome = reconcile(commands, domain, shutdown_deadline, timing);
-        if outcome.cleanup == "tpm-stopped" && outcome.reason.as_deref() == Some("shut off (shutdown)") {
+        if outcome.clean_shutdown() {
             return Ok(StartOutcome::EndedBeforeAgent);
         }
         let detail = outcome.reason.as_deref().unwrap_or(&state);
@@ -395,12 +404,14 @@ fn await_agent(
             outcome,
         ));
     }
-    Err(failed_start(
-        commands,
-        domain,
+    let outcome = reconcile(commands, domain, None, timing);
+    if outcome.clean_shutdown() {
+        return Ok(StartOutcome::EndedBeforeAgent);
+    }
+    Err(start_failure(
         io::Error::new(io::ErrorKind::TimedOut, "guest agent did not respond"),
         StartFailureKind::ReadinessDeadline,
-        timing,
+        outcome,
     ))
 }
 
