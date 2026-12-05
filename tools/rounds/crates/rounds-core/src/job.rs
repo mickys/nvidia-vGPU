@@ -1436,11 +1436,12 @@ impl<'a> Job<'a> {
         attempt: crate::paint::Attempt,
         runner: &mut dyn crate::paint::Runner,
     ) -> io::Result<u8> {
-        if !self
-            .record
-            .resources
-            .iter()
-            .any(|resource| resource.kind == "slot-lease" && resource.slot == attempt.custody.slot)
+        if (attempt.wire.is_some() && attempt.custody.lease != self.record.spec.job_id)
+            || !self
+                .record
+                .resources
+                .iter()
+                .any(|resource| resource.kind == "slot-lease" && resource.slot == attempt.custody.slot)
         {
             return Err(invalid("paint requires the job's slot lease"));
         }

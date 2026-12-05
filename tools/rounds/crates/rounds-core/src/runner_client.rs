@@ -178,6 +178,21 @@ impl<T: Read + Write> Client<T> {
         self.call_inner(op, args, timeout_ms, Transfers::default(), Some(deadline), |_| Ok(()))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn call_within(
+        &mut self,
+        op: &str,
+        args: Value,
+        deadline: Instant,
+        transfers: Transfers<'_>,
+    ) -> io::Result<Result<Value, Refusal>> {
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if remaining == 0 {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        self.call_inner(op, args, remaining, transfers, Some(deadline), |_| Ok(()))
+    }
+
     fn call_inner(
         &mut self,
         op: &str,
@@ -280,7 +295,16 @@ impl<T: Read + Write> Client<T> {
                 }
                 Ok(result)
             }
-            Some(false) => Err(serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?),
+            Some(false) => {
+                let mut refusal: Refusal = serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?;
+                if op == "exec"
+                    && streams.iter().any(|stream| stream.sequence != 0)
+                    && let Some(detail) = refusal.detail.as_object_mut()
+                {
+                    detail.remove("paint");
+                }
+                Err(refusal)
+            }
             _ => return Err(protocol_error("invalid runner response")),
         };
         if op == "power" && result.is_ok() {

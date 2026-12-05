@@ -1,4 +1,6 @@
 //! Offline-capable run dispatcher. The scheduler owns leases and result publication.
+pub mod qualification;
+
 use crate::artifact::Artifact;
 use crate::binding::{self, DriverFiles, HashReply, TestBinary};
 use crate::job::Job;
@@ -43,7 +45,10 @@ impl Plan {
 
     /// Artifact inputs include prerequisite programs, deduplicated across modes.
     pub fn programs(&self) -> BTreeSet<&str> {
-        self.manifests.values().map(|(test, _)| test.program.as_str()).collect()
+        self.manifests
+            .values()
+            .filter_map(|(test, _)| test.program.as_deref())
+            .collect()
     }
 }
 
@@ -205,6 +210,7 @@ pub struct Package {
 }
 
 pub struct Child {
+    pub id: String,
     pub base_id: String,
     pub base_recorded: bool,
     pub snapshot: Option<result::Snapshot>,
@@ -239,16 +245,6 @@ pub struct PulledEvidence {
 
 /// Each adapter must enforce the supplied absolute step budget, including any
 /// transport setup. The dispatcher has no live adapter on this branch.
-/// Inputs already resolved by the manifest, artifact and child binding.
-pub struct PaintBinding<'a> {
-    pub deadline: Instant,
-    pub job_id: &'a str,
-    pub slot: &'a str,
-    pub child: &'a Child,
-    pub manifest: &'a TestManifest,
-    pub package: &'a Package,
-}
-
 pub trait Backend: Sync {
     type Transport: Read + Write;
 
@@ -269,14 +265,27 @@ pub trait Backend: Sync {
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
-    fn paint<'a>(
-        &'a self,
-        _binding: PaintBinding<'_>,
-        _client: &'a mut Client<Self::Transport>,
-    ) -> io::Result<(crate::paint::Attempt, Box<dyn crate::paint::Runner + 'a>)> {
+    /// Execute the fixed plan and its steps within one deadline. Acquisition
+    /// adapters record their observed custody and sealed inventory.
+    fn acquire_qualification(
+        &self,
+        _runner: &mut Client<Self::Transport>,
+        _request: &qualification::Request<'_>,
+    ) -> io::Result<qualification::Capture> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "paint runner binding unavailable",
+            "qualification acquisition unavailable",
+        ))
+    }
+    fn judge_qualification(
+        &self,
+        _request: &qualification::Request<'_>,
+        _kind: qualification::CollectorKind,
+        _inputs: &[qualification::SealedInput<'_>],
+    ) -> io::Result<qualification::Judgment> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "qualification collector unavailable",
         ))
     }
     fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
@@ -389,6 +398,22 @@ impl From<io::Error> for StepError {
     }
 }
 
+fn record_execution(test: &mut TestVerdict, checked: verdict::Verdict) {
+    test.exit_code = checked.exit_code;
+    test.exit_line_ok = checked.exit_line_ok;
+    test.judged_lines = checked
+        .judged
+        .into_iter()
+        .map(|line| result::JudgedLine {
+            pattern: line.pattern,
+            line: line.line,
+            reference_line: line.reference_line,
+            ok: line.ok,
+        })
+        .collect();
+    test.unmatched_patterns = checked.unmatched_patterns;
+}
+
 struct Capture {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -423,7 +448,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                         capture_key: None,
                         reused: false,
                     },
-                    expected_exit: test.expected_exit as i32,
+                    expected_exit: test.expected_exit.unwrap_or_default() as i32,
                     status: TestStatus::NotRun,
                     exit_code: None,
                     exit_line_ok: false,
@@ -826,6 +851,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let start = Instant::now();
         let name = self.block.tests[index].name.clone();
         let manifest = &self.dispatch.plan.manifests[&name].0;
+        if let Some(plan) = manifest.qualification {
+            return self.qualification_test(index, package, child, plan, start);
+        }
         let mut evidence = Vec::new();
         let result = self.invoke_test(manifest, package, child, &mut evidence);
         let cancelled = self.job.cancellation_requested()?;
@@ -840,19 +868,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                     verdict::Status::Fail => TestStatus::Fail,
                     verdict::Status::Infra => TestStatus::Infra,
                 };
-                test.exit_code = checked.exit_code;
-                test.exit_line_ok = checked.exit_line_ok;
-                test.judged_lines = checked
-                    .judged
-                    .into_iter()
-                    .map(|line| result::JudgedLine {
-                        pattern: line.pattern,
-                        line: line.line,
-                        reference_line: line.reference_line,
-                        ok: line.ok,
-                    })
-                    .collect();
-                test.unmatched_patterns = checked.unmatched_patterns;
+                record_execution(test, checked);
             }
             Ok(None) => test.status = TestStatus::Fail,
             Err(error) => {
@@ -882,7 +898,6 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         child: &Child,
         evidence: &mut Vec<String>,
     ) -> StepResult<Option<verdict::Verdict>> {
-        let deadline = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
         let prefix = format!("evidence/tests/{}", manifest.name);
         for step in &manifest.steps {
             self.boundary(step)?;
@@ -942,80 +957,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 return Err(StepError::infra(format!("unsupported plan step {step}")));
             }
         }
-        self.precondition(manifest, package, child)?;
-        if manifest.collectors == ["desktop_paint_recovery"] {
-            self.boundary("paint")?;
-            if deadline <= Instant::now() {
-                return Err(StepError::infra("paint test deadline expired"));
-            }
-            let id = self.job.result_mut().job_id.clone();
-            let client = self
-                .runner
-                .as_mut()
-                .ok_or_else(|| invalid("runner session unavailable"))?;
-            let work = match client.hello.work_volume {
-                crate::runner_session::WorkVolume::W => r"W:\rounds",
-                crate::runner_session::WorkVolume::C => r"C:\ProgramData\rounds\work",
-            };
-            let (attempt, mut runner) = self.dispatch.backend.paint(
-                PaintBinding {
-                    deadline,
-                    job_id: &id,
-                    slot: self.slot,
-                    child,
-                    manifest,
-                    package,
-                },
-                client,
-            )?;
-            let output = format!(r"{work}\tests\{id}\{}\out", manifest.name);
-            let image = package
-                .artifact
-                .files
-                .iter()
-                .find(|file| file.path == format!("tests/{}", manifest.program))
-                .ok_or_else(|| invalid("paint executable is missing from the artifact"))?;
-            if attempt.test != manifest.name
-                || attempt.custody.slot != self.slot
-                || !attempt.output.eq_ignore_ascii_case(&output)
-                || attempt.deadline_ms.saturating_sub(runner.now_ms())
-                    > deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-                || attempt.image_sha256 != image.sha256
-                || package.test_paths.get(&format!("tests/{}", manifest.program)) != Some(&attempt.image)
-            {
-                return Err(StepError::infra(
-                    "paint executable or lease differs from the run binding",
-                ));
-            }
-            let exit = self.job.dispatch_paint(attempt, runner.as_mut());
-            drop(runner);
-            let journal = crate::job::paint_journal(self.dispatch.state, &id)?;
-            let prefix = format!("{prefix}/paint/");
-            for item in crate::paint::evidence(&journal)? {
-                if item.path.starts_with(&prefix) {
-                    evidence.push(item.path.clone());
-                    self.job.result_mut().evidence.push(item);
-                }
-            }
-            let exit = exit?;
-            if crate::paint::disposition(&journal)? != crate::paint::Disposition::Removed {
-                return Err(StepError::infra("paint disposition is unresolved"));
-            }
-            return Ok(Some(verdict::Verdict {
-                status: if exit == 0 {
-                    verdict::Status::Pass
-                } else {
-                    verdict::Status::Fail
-                },
-                exit_code: Some(i32::from(exit)),
-                exit_line_ok: true,
-                judged: Vec::new(),
-                unmatched_patterns: Vec::new(),
-            }));
-        }
-        if !manifest.collectors.is_empty() {
-            return Err(StepError::infra("run collector input bindings are unavailable"));
-        }
+        self.precondition(manifest, package, child, None)?;
         let reference = match manifest.reference {
             manifests::Reference::None => None,
             kind => {
@@ -1035,8 +977,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 };
                 let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence)?;
                 let mut reference_manifest = manifest.clone();
-                reference_manifest.expected_exit = 0;
-                reference_manifest.legacy_exit_line = true;
+                reference_manifest.expected_exit = Some(0);
+                reference_manifest.legacy_exit_line = Some(true);
                 if judge_prerequisite(&reference_manifest, &reference).status != verdict::Status::Pass {
                     return Err(StepError::infra("reference capture failed"));
                 }
@@ -1068,7 +1010,13 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok(Some(checked))
     }
 
-    fn precondition(&mut self, manifest: &TestManifest, package: &Package, child: &Child) -> StepResult<()> {
+    fn precondition(
+        &mut self,
+        manifest: &TestManifest,
+        package: &Package,
+        child: &Child,
+        deadline: Option<Instant>,
+    ) -> StepResult<()> {
         self.boundary("precondition")?;
         let (op, args, field, expected) = match manifest.precondition {
             manifests::Precondition::None => return Ok(()),
@@ -1090,7 +1038,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
         };
         let start = Instant::now();
-        let reply = call(self.runner()?, op, args, 120_000, Transfers::default()).and_then(|reply| {
+        let runner = self.runner()?;
+        let reply = match deadline {
+            Some(deadline) => response(runner.call_until(
+                op,
+                args,
+                binding_budget(Instant::now(), deadline)?.min(120_000),
+                deadline,
+            )),
+            None => call(runner, op, args, 120_000, Transfers::default()),
+        }
+        .and_then(|reply| {
             if reply[field] == expected {
                 Ok(())
             } else {
@@ -1108,7 +1066,14 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         prefix: &str,
         evidence: &mut Vec<String>,
     ) -> StepResult<Capture> {
-        let path = &package.test_paths[&format!("tests/{}", manifest.program)];
+        let program = manifest
+            .program
+            .as_deref()
+            .ok_or_else(|| invalid("missing test program"))?;
+        let path = package
+            .test_paths
+            .get(&format!("tests/{program}"))
+            .ok_or_else(|| invalid(format!("missing staged test {program}")))?;
         let args: Vec<_> = manifest.args.iter().chain(extra).collect();
         let cwd = path
             .rsplit_once('\\')

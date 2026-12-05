@@ -1202,6 +1202,49 @@ mod registry {
         Ok(format!("{}.{ubr}", rounds_runner::portable::as_text(&build)))
     }
 }
+pub(crate) fn paint_displays() -> io::Result<()> {
+    #[repr(C)]
+    struct DisplayDevice {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        flags: u32,
+        id: [u16; 128],
+        key: [u16; 128],
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayDevicesW(device: *const u16, index: u32, result: *mut DisplayDevice, flags: u32) -> i32;
+    }
+
+    let mut displays = Vec::new();
+    let mut primary = None;
+    for index in 0.. {
+        let mut device = DisplayDevice {
+            size: std::mem::size_of::<DisplayDevice>() as u32,
+            name: [0; 32],
+            description: [0; 128],
+            flags: 0,
+            id: [0; 128],
+            key: [0; 128],
+        };
+        // SAFETY: null selects display adapters and device is writable DISPLAY_DEVICEW storage.
+        if unsafe { EnumDisplayDevicesW(null(), index, &mut device, 0) } == 0 {
+            break;
+        }
+        if device.flags & 1 == 0 || device.flags & 8 != 0 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(device.name.split(|unit| *unit == 0).next().unwrap_or_default());
+        if device.flags & 4 != 0 {
+            primary = Some(name.clone());
+        }
+        displays.push(name);
+    }
+    serde_json::to_writer(io::stdout().lock(), &json!({"primary":primary,"displays":displays}))?;
+    Ok(())
+}
+
 pub(crate) use capture::helper as capture_screen;
 
 pub(super) use process::worker;

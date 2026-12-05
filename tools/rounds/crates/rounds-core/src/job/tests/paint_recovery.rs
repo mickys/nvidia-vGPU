@@ -91,7 +91,7 @@ impl Runner for Fake {
         }
         Ok(custody)
     }
-    fn validate(&mut self, attempt: &Attempt) -> io::Result<()> {
+    fn validate(&mut self, attempt: &mut Attempt) -> io::Result<()> {
         assert_eq!(attempt.argv(), ["display-1", "25", "expected-out\\result.frames"]);
         Ok(())
     }
@@ -186,6 +186,7 @@ fn attempt() -> Attempt {
         budget_ms: 25,
         watchdog_ms: 100,
         deadline_ms: 500,
+        wire: None,
     }
 }
 
@@ -476,9 +477,272 @@ fn paint_readback_requires_intact_intent_and_local_evidence() {
             }) as Box<dyn Runner>)
         };
         assert!(
-            crate::paint::recover(&state, &journal, "c01", &reconnect).is_err(),
+            crate::paint::recover(&state, &journal, "c01", &fixture.1, &reconnect).is_err(),
             "{fault}"
         );
         assert_eq!(guest.lock().unwrap().removals, 1);
+    }
+}
+
+mod wire {
+    use super::*;
+    use crate::paint::WireRunner;
+    use crate::runner_client::{Client, send_stream};
+    use crate::runner_session::{ErrorCode, refusal, response};
+    use crate::runner_wire::Frame;
+    use std::io::{Cursor, Read, Write};
+
+    struct Tape {
+        replies: Cursor<Vec<u8>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Read for Tape {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            self.replies.read(data)
+        }
+    }
+
+    impl Write for Tape {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(Frame::Request(request)) = Frame::read(data)? {
+                self.requests.lock().unwrap().push(request);
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn hello(boot: &str) -> Vec<u8> {
+        let mut wire = Vec::new();
+        reply(
+            &mut wire,
+            0,
+            json!({
+                "protocol":1,"runner_tool_id":"paint-fixture","runner_sha256":"b".repeat(64),
+                "windows_build":"26100.1","boot_id":boot.repeat(32),"session_ids":{"console":1},"work_volume":"W",
+            }),
+        );
+        wire
+    }
+
+    fn reply(wire: &mut Vec<u8>, id: u64, value: Value) {
+        response(id, value).write(wire).unwrap();
+    }
+
+    fn connection(wire: Vec<u8>, requests: Arc<Mutex<Vec<Value>>>) -> io::Result<Client<Tape>> {
+        Client::connect(
+            Tape {
+                replies: Cursor::new(wire),
+                requests,
+            },
+            "paint-fixture",
+            |_| Ok(()),
+        )
+    }
+
+    fn bound_attempt(job: &str) -> Attempt {
+        let mut attempt = attempt();
+        attempt.custody.lease = job.into();
+        attempt.display = r"\\.\DISPLAY2".into();
+        attempt.image = format!(r"W:\rounds\media\{job}\approved.exe");
+        attempt.output = format!(r"W:\rounds\tests\{job}\desktop-paint\out");
+        attempt.deadline_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        attempt.wire = Some(
+            serde_json::from_value(json!({
+                "tool":"paint-fixture","runner":"b".repeat(64),"boot":"a".repeat(32),"console":1,"volume":"W"
+            }))
+            .unwrap(),
+        );
+        attempt
+    }
+
+    fn execution(attempt: &Attempt, row: &Recording, lost_ack: bool) -> Vec<u8> {
+        let mut wire = hello("a");
+        let absent = json!({"present":false,"files":[]});
+        reply(
+            &mut wire,
+            1,
+            json!({"files":[{"path":attempt.image,"bytes":1,"sha256":attempt.image_sha256}]}),
+        );
+        reply(
+            &mut wire,
+            2,
+            json!({"primary":attempt.display,"displays":[attempt.display]}),
+        );
+        reply(&mut wire, 3, absent.clone());
+        let present = |name| row.inventory.iter().any(|entry| entry == name);
+        let life = json!({
+            "task_result":row.task_result,"launched":row.probe_pid.is_some(),"exit_code":row.process_status,
+            "watchdog_expired":row.watchdog_expired,"worker_error":row.probe_error.is_some(),
+            "image_sha256":row.identity_matches.then_some(&attempt.image_sha256),
+        });
+        if row.probe_pid.is_some() {
+            let hash = crate::sha256(b"".as_slice()).unwrap();
+            for (name, stream) in [("stdout.log", 1), ("stderr.log", 2)] {
+                if present(name) {
+                    send_stream(&mut wire, 4, stream, b"".as_slice()).unwrap();
+                }
+            }
+            reply(
+                &mut wire,
+                4,
+                json!({
+                    "exit_code":row.process_status,"stdout_truncated":false,"stderr_truncated":false,
+                    "stdout_bytes":0,"stderr_bytes":0,"stdout_sha256":hash,"stderr_sha256":hash,"paint":life,
+                }),
+            );
+        } else {
+            if present("stdout.log") {
+                send_stream(&mut wire, 4, 1, b"conflicting".as_slice()).unwrap();
+            }
+            refusal(4, ErrorCode::ToolFailed, "prelaunch", json!({"paint":life}))
+                .write(&mut wire)
+                .unwrap();
+        }
+        let inventory = row.input.as_ref().map_or_else(|| absent.clone(), |frames| {
+            json!({"present":true,"files":[{"name":"result.frames","bytes":frames.len(),"sha256":crate::sha256(frames.as_bytes()).unwrap()}]})
+        });
+        reply(&mut wire, 5, inventory.clone());
+        let mut next = 6;
+        if let Some(frames) = &row.input {
+            let proof = send_stream(&mut wire, next, 0, frames.as_bytes()).unwrap();
+            reply(&mut wire, next, json!({"bytes":proof.bytes(),"sha256":proof.digest()}));
+            next += 1;
+        }
+        if row.expected["cleanup_allowed"] == true {
+            reply(&mut wire, next, inventory);
+            if row.input.is_some() && !lost_ack {
+                reply(&mut wire, next + 1, absent.clone());
+                reply(&mut wire, next + 2, absent);
+            }
+        }
+        wire
+    }
+
+    #[test]
+    fn paint_wire_replays_pt39_18() {
+        for row in recordings() {
+            let fixture = Fixture::new();
+            let state = State::open(&fixture.0).unwrap();
+            let journal = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+            fs::create_dir_all(journal.parent().unwrap()).unwrap();
+            let attempt = bound_attempt(&fixture.1);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let client = connection(execution(&attempt, &row, false), Arc::clone(&requests)).unwrap();
+            let mut runner = WireRunner::execution(client);
+            let result = crate::paint::dispatch(&state, &journal, attempt, &mut runner);
+            let safe = crate::paint::disposition(&journal).unwrap() == crate::paint::Disposition::Removed;
+            assert_eq!(json!(safe), row.expected["cleanup_allowed"]);
+            if safe || result.is_ok() {
+                assert_eq!(json!(result.unwrap()), row.expected["qualification_exit_code"]);
+            }
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.iter().filter(|req| req["op"] == "exec").count(), 1);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|req| req["args"]["action"] == "paint-remove")
+                    .count(),
+                usize::from(safe && row.input.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn paint_wire_recovery_checks_job_and_guest_before_readback() {
+        let mut fixture = Fixture::new();
+        fixture.1 = fixture.1.replacen("test-", "run-", 1);
+        let state = State::open(&fixture.0).unwrap();
+        let paths = JobPaths::new(&state, &fixture.1).unwrap();
+        let journal = paths.job.join("steps.jsonl");
+        let scheduler = state.scheduler().unwrap();
+        let mut document = Document::decode(include_bytes!("../../../../../tests/fixtures/results/run.json")).unwrap();
+        document.job_id.clone_from(&fixture.1);
+        let mut job = scheduler.create_admitted(document).unwrap();
+        job.record_resource(Resource {
+            kind: "slot-lease".into(),
+            slot: "c01".into(),
+            since_utc: utc_now(),
+        })
+        .unwrap();
+        state
+            .json(
+                "state/slots/c01.json",
+                &json!({
+                    "schema":"rounds.slot/1", "slot":"c01", "state":"leased",
+                    "lease_job":fixture.1, "leased_utc":utc_now(), "updated_utc":utc_now(),
+                }),
+            )
+            .unwrap();
+        drop(scheduler);
+        let attempt = bound_attempt(&fixture.1);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = connection(execution(&attempt, &success(), true), Arc::clone(&requests)).unwrap();
+        assert!(job.dispatch_paint(attempt, &mut WireRunner::execution(client)).is_err());
+
+        let reopened = Arc::new(Mutex::new(Vec::new()));
+        let reconnect_requests = Arc::clone(&reopened);
+        let wrong_boot = move |intent: &Attempt| {
+            let runner = WireRunner::reconnect(intent, |_, _, _| {
+                Ok((
+                    connection(hello("c"), Arc::clone(&reconnect_requests))?,
+                    "child-1".into(),
+                ))
+            })?;
+            Ok(Box::new(runner) as Box<dyn Runner>)
+        };
+        assert!(crate::paint::recover(&state, &journal, "c01", &fixture.1, &wrong_boot).is_err());
+        assert!(reopened.lock().unwrap().iter().all(|request| request["id"] == 0));
+        let changed_child = |intent: &Attempt| {
+            let runner = WireRunner::reconnect(intent, |_, _, _| {
+                Ok((
+                    connection(hello("a"), Arc::new(Mutex::new(Vec::new())))?,
+                    "other-child".into(),
+                ))
+            })?;
+            Ok(Box::new(runner) as Box<dyn Runner>)
+        };
+        assert!(crate::paint::recover(&state, &journal, "c01", &fixture.1, &changed_child).is_err());
+
+        let reconnect_requests = Arc::clone(&reopened);
+        let same_boot = move |intent: &Attempt| {
+            let mut wire = hello("a");
+            reply(&mut wire, 1, json!({"present":false,"files":[]}));
+            let runner = WireRunner::reconnect(intent, |slot, tool, remaining| {
+                assert_eq!((slot, tool), ("c01", "paint-fixture"));
+                assert!(remaining <= Duration::from_secs(60));
+                Ok((connection(wire, Arc::clone(&reconnect_requests))?, "child-1".into()))
+            })?;
+            Ok(Box::new(runner) as Box<dyn Runner>)
+        };
+        assert!(crate::paint::recover(&state, &journal, "c01", "different-job", &same_boot).is_err());
+        drop(job);
+        wait_for_job_unlock(&state, &paths.job);
+        let registry =
+            Registry::new(vec![Box::new(crate::queue::SlotLeaseRecovery)]).with_paint_reconnect(Box::new(same_boot));
+        let state = State::open_with_registry(&fixture.0, registry).unwrap();
+        assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+        assert!(paths.run.join("result.json").exists());
+        let reopened = reopened.lock().unwrap();
+        let calls: Vec<_> = reopened.iter().filter(|request| request["id"] != 0).collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["args"],
+            json!({
+                "action":"paint-inventory","job_id":fixture.1,"test":"desktop-paint",
+            })
+        );
+        assert_eq!(
+            crate::job::paint_disposition(&state, &fixture.1).unwrap(),
+            crate::paint::Disposition::Removed
+        );
     }
 }

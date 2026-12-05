@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+mod wire;
+pub use wire::WireRunner;
+pub(crate) use wire::bind;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Custody {
     pub slot: String,
@@ -25,6 +29,8 @@ pub struct Attempt {
     pub budget_ms: u64,
     pub watchdog_ms: u64,
     pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<wire::Identity>,
 }
 
 impl Attempt {
@@ -73,7 +79,7 @@ pub struct Receipt {
 pub trait Runner {
     fn now_ms(&self) -> u64;
     fn custody(&mut self, attempt: &Attempt) -> io::Result<Custody>;
-    fn validate(&mut self, attempt: &Attempt) -> io::Result<()>;
+    fn validate(&mut self, attempt: &mut Attempt) -> io::Result<()>;
     fn exec(
         &mut self,
         attempt: &Attempt,
@@ -198,6 +204,7 @@ pub(crate) fn evidence(journal: &Path) -> io::Result<Vec<crate::result::Evidence
             "result.frames",
             "judgment.json",
             "infra.json",
+            "readback.json",
         ] {
             let path = evidence_path(journal, &test, name);
             if path.try_exists()? {
@@ -266,7 +273,7 @@ fn guard(runner: &mut dyn Runner, attempt: &Attempt) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn dispatch(state: &State, journal: &Path, attempt: Attempt, runner: &mut dyn Runner) -> io::Result<u8> {
+pub(crate) fn dispatch(state: &State, journal: &Path, mut attempt: Attempt, runner: &mut dyn Runner) -> io::Result<u8> {
     let old = entries(journal)?;
     if old.contains_key(&attempt.test) || old.values().any(|entry| !entry.removed) {
         return Err(invalid("paint already started or unresolved"));
@@ -276,7 +283,6 @@ pub(crate) fn dispatch(state: &State, journal: &Path, attempt: Attempt, runner: 
         || attempt.custody.child.is_empty()
         || attempt.image.is_empty()
         || attempt.output.is_empty()
-        || attempt.display.is_empty()
         || attempt.image_sha256.len() != 64
         || !attempt.image_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         || !(1..=60_000).contains(&attempt.budget_ms)
@@ -286,7 +292,7 @@ pub(crate) fn dispatch(state: &State, journal: &Path, attempt: Attempt, runner: 
         return Err(invalid("invalid paint dispatch binding"));
     }
     guard(runner, &attempt)?;
-    runner.validate(&attempt)?;
+    runner.validate(&mut attempt)?;
     guard(runner, &attempt)?;
     if runner.inventory(&attempt)? != Inventory::Absent {
         return Err(invalid("paint output already exists"));
@@ -471,23 +477,38 @@ fn remove(journal: &Path, entry: &mut Entry, runner: &mut dyn Runner, recovering
     record(journal, "end", entry)
 }
 
-pub(crate) fn recover(state: &State, journal: &Path, slot: &str, reconnect: &Reconnect) -> io::Result<()> {
+pub(crate) fn recover(state: &State, journal: &Path, slot: &str, job: &str, reconnect: &Reconnect) -> io::Result<()> {
     for mut entry in entries(journal)?.into_values().filter(|entry| !entry.removed) {
-        if entry.attempt.custody.slot != slot || entry.inventory.is_none() {
+        if entry.attempt.custody.slot != slot
+            || entry.inventory.is_none()
+            || (entry.attempt.wire.is_some() && entry.attempt.custody.lease != job)
+        {
             return Err(invalid("paint recovery lacks bound inventory or slot"));
         }
-        let mut runner = reconnect(&entry.attempt)?;
-        if entry.judgment_sha256.is_some() {
-            remove(journal, &mut entry, runner.as_mut(), true)?;
-        } else {
-            if evidence_path(journal, &entry.attempt.test, "judgment.json").try_exists()? {
-                return Err(invalid("paint judgment has no cleanup intent"));
+        let result = (|| {
+            let mut runner = reconnect(&entry.attempt)?;
+            if entry.judgment_sha256.is_some() {
+                remove(journal, &mut entry, runner.as_mut(), true)?;
+            } else {
+                if evidence_path(journal, &entry.attempt.test, "judgment.json").try_exists()? {
+                    return Err(invalid("paint judgment has no cleanup intent"));
+                }
+                guard(runner.as_mut(), &entry.attempt)?;
+                if Some(runner.inventory(&entry.attempt)?) != entry.inventory {
+                    return Err(invalid("paint recovery inventory changed"));
+                }
+                judge(state, journal, &mut entry, runner.as_mut(), true)?;
             }
-            guard(runner.as_mut(), &entry.attempt)?;
-            if Some(runner.inventory(&entry.attempt)?) != entry.inventory {
-                return Err(invalid("paint recovery inventory changed"));
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = result {
+            if entry.attempt.wire.is_some() {
+                state.json(
+                    evidence_path(journal, &entry.attempt.test, "readback.json"),
+                    &json!({"error":error.to_string()}),
+                )?;
             }
-            judge(state, journal, &mut entry, runner.as_mut(), true)?;
+            return Err(error);
         }
     }
     Ok(())

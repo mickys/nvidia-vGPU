@@ -138,14 +138,14 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             None
         };
         let root = resolve_root(root)?;
-        let state = State::open_with_registry(
-            &root,
-            Registry::new(vec![
-                Box::new(rounds_core::queue::SlotLeaseRecovery),
-                #[cfg(target_os = "linux")]
-                Box::new(super::run::boot::BootRecovery),
-            ]),
-        )?;
+        let registry = Registry::new(vec![
+            Box::new(rounds_core::queue::SlotLeaseRecovery),
+            #[cfg(target_os = "linux")]
+            Box::new(super::run::boot::BootRecovery),
+        ]);
+        #[cfg(target_os = "linux")]
+        let registry = super::run::register_paint_recovery(registry, root.clone());
+        let state = State::open_with_registry(&root, registry)?;
         let caller = caller()?;
         #[cfg(target_os = "linux")]
         if toolchain.is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))

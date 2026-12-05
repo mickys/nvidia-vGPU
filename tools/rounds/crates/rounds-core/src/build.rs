@@ -1032,7 +1032,7 @@ fn compile(
         crate::manifests::load_plan_inputs(&windrivers).map_err(|error| build_input_failure(error, &tree))?;
     let programs = manifests
         .iter()
-        .map(|manifest| manifest.program.clone())
+        .filter_map(|manifest| manifest.program.clone())
         .collect::<BTreeSet<_>>();
     let programs: Vec<_> = programs.into_iter().collect();
     let driver_ver = identity.driver_ver()?;

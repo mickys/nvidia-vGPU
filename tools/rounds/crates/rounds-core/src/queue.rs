@@ -693,7 +693,7 @@ impl RecoveryHook for SlotLeaseRecovery {
             && xid::incident(ctx.state, id)?.is_none()
             && let Some(reconnect) = ctx.paint
             && let Ok(journal) = crate::job::paint_journal(ctx.state, id)
-            && crate::paint::recover(ctx.state, &journal, &res.slot, reconnect).is_ok()
+            && crate::paint::recover(ctx.state, &journal, &res.slot, id, reconnect).is_ok()
         {
             disposition = crate::job::paint_disposition(ctx.state, id);
         }

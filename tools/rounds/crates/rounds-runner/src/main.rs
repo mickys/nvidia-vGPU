@@ -7,6 +7,7 @@ fn main() -> std::process::ExitCode {
     let result = match args.as_slice() {
         [] => win32::service(),
         [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen()),
+        [mode] if mode == "--paint-displays" => win32::paint_displays(),
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
         }

@@ -441,6 +441,28 @@ impl Windows {
                 luid::query(self, started, timeout).map(Reply::from)
             }
             "screenshot" => capture::screenshot(self, id, started, timeout),
+            "desktop" if args == json!({"paint_displays":true}) => {
+                let output = process::execute(
+                    Exec {
+                        path: std::env::current_exe()?.to_string_lossy().into_owned(),
+                        args: vec!["--paint-displays".into()],
+                        env: Default::default(),
+                        cwd: self.scratch.to_string_lossy().into_owned(),
+                        session: Session::Interactive,
+                        stdin: None,
+                        paint: None,
+                    },
+                    None,
+                    started,
+                    timeout,
+                    None,
+                )?;
+                if output.exit_code != 0 || output.stdout_truncated {
+                    return Err(tool_failed(&output));
+                }
+                let displays: Value = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
+                Ok(displays.into())
+            }
             "desktop" => {
                 let args: Desktop = arguments(args)?;
                 desktop::inspect(&args.umd_name, &mut self.logs).map(Reply::from)
