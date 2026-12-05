@@ -1,6 +1,6 @@
 use super::{Commands, DOMAIN, output};
 use crate::base::{
-    Components, RegistryObservation, SupportIso,
+    BrowserPin, Browsers, Components, RegistryObservation, SupportIso,
     recipe::{Recipe, RegistryType},
 };
 use crate::runner_client::{Client, Transfers};
@@ -124,6 +124,38 @@ fn typed(row: &Value, kind: &str) -> Value {
     } else {
         Value::Null
     }
+}
+
+fn measure_browsers<T: Read + Write>(
+    client: &mut Client<T>,
+    expected: &Browsers,
+    mut pin: impl FnMut(&str, Value, Value),
+) -> io::Result<Browsers> {
+    let mut measure = |browser: &str, expected: &Option<BrowserPin>| -> io::Result<Option<BrowserPin>> {
+        let Some(expected) = expected else { return Ok(None) };
+        let reply = client
+            .call(
+                "hash",
+                json!({"guest_paths":[expected.path]}),
+                60_000,
+                Transfers::default(),
+                |_| Ok(()),
+            )?
+            .map_err(|error| io::Error::other(error.message))?;
+        let actual: Option<BrowserPin> = reply["files"].as_array().and_then(|files| match files.as_slice() {
+            [file] if file["bytes"].as_u64().unwrap_or_default() > 0 => Some(BrowserPin {
+                path: file["path"].as_str()?.into(),
+                sha256: file["sha256"].as_str()?.into(),
+            }),
+            _ => None,
+        });
+        pin(&format!("browsers.{browser}"), json!(expected), json!(actual));
+        Ok(actual)
+    };
+    Ok(Browsers {
+        firefox: measure("firefox", &expected.firefox)?,
+        edge: measure("edge", &expected.edge)?,
+    })
 }
 
 fn check<T: Read + Write>(client: &mut Client<T>, recipe: &Recipe, digest: &str, parent: &Value) -> io::Result<Gate> {
@@ -290,6 +322,7 @@ fn check<T: Read + Write>(client: &mut Client<T>, recipe: &Recipe, digest: &str,
             value,
         });
     }
+    let browsers = measure_browsers(client, &recipe.browsers, &mut pin)?;
     let mismatches = pins
         .iter()
         .filter(|pin| pin["expected"] != pin["actual"])
@@ -311,6 +344,71 @@ fn check<T: Read + Write>(client: &mut Client<T>, recipe: &Recipe, digest: &str,
             autologon_user: user.as_str().unwrap_or_default().into(),
             fast_startup: hiberboot != 0,
             registry: observations,
+            browsers,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner_session::response;
+    use crate::runner_wire::Frame;
+
+    #[test]
+    fn browser_gate_compares_measured_path_and_digest() {
+        let path = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let edge = BrowserPin {
+            path: path.into(),
+            sha256: "a".repeat(64),
+        };
+        let hello = json!({
+            "protocol":1, "runner_tool_id":"a".repeat(12), "runner_sha256":"b".repeat(64),
+            "windows_build":"26100.1", "boot_id":"a".repeat(32), "session_ids":{"console":2}, "work_volume":"W"
+        });
+        for (requested, measured, matches) in [
+            (false, Value::Null, true),
+            (true, json!({"path": path,"sha256":edge.sha256,"bytes":123}), true),
+            (true, json!({"path": path,"sha256":"b".repeat(64),"bytes":123}), false),
+            (
+                true,
+                json!({"path": r"C:\other\msedge.exe","sha256":edge.sha256,"bytes":123}),
+                false,
+            ),
+            (true, json!({"path": path,"error":"not-found"}), false),
+        ] {
+            let (wire, mut worker) = UnixStream::pair().unwrap();
+            response(0, hello.clone()).write(&mut worker).unwrap();
+            if requested {
+                response(1, json!({"files":[measured]})).write(&mut worker).unwrap();
+            }
+            let mut client = Client::connect(wire, "c00000000000", |_| Ok(())).unwrap();
+            let expected = Browsers {
+                edge: requested.then(|| edge.clone()),
+                ..Browsers::default()
+            };
+            let mut pins = Vec::new();
+            let observed = measure_browsers(&mut client, &expected, |name, expected, actual| {
+                pins.push((name.to_owned(), expected, actual));
+            })
+            .unwrap();
+            drop(client);
+            Frame::read(&mut worker).unwrap().unwrap(); // hello
+            if requested {
+                let Some(Frame::Request(frame)) = Frame::read(&mut worker).unwrap() else {
+                    panic!("expected browser hash request");
+                };
+                assert_eq!(frame["op"], "hash");
+                assert_eq!(frame["args"], json!({"guest_paths":[path]}));
+                assert_eq!(pins.len(), 1);
+                assert_eq!(pins[0].0, "browsers.edge");
+                assert_eq!(pins[0].1 == pins[0].2, matches);
+                assert_eq!(json!(observed.edge), pins[0].2);
+            } else {
+                assert!(pins.is_empty());
+                assert!(observed.is_empty());
+            }
+            assert!(Frame::read(&mut worker).unwrap().is_none());
+        }
+    }
 }

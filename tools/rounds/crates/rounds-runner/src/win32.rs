@@ -893,7 +893,67 @@ mod process {
         stdin: Option<OwnedHandle>,
     }
 
-    fn spawn_local(args: Exec, has_input: bool, flags: u32) -> Result<LocalChild, Failure> {
+    #[repr(C)]
+    struct ExtendedStartup {
+        startup: Startup,
+        attributes: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+        fn UpdateProcThreadAttribute(
+            list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+            previous: *mut c_void,
+            returned: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+    }
+
+    struct Attributes(Vec<usize>);
+
+    impl Attributes {
+        fn handles(handles: &[RawHandle]) -> io::Result<Self> {
+            let mut size = 0;
+            // SAFETY: null requests the required allocation size.
+            unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+            let mut storage = vec![0; size.div_ceil(std::mem::size_of::<usize>())];
+            // SAFETY: storage is aligned and at least size bytes long.
+            checked(unsafe { InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 1, 0, &mut size) })?;
+            let mut attributes = Self(storage);
+            // SAFETY: the initialized list and handle array stay live through CreateProcessW.
+            checked(unsafe {
+                UpdateProcThreadAttribute(
+                    attributes.0.as_mut_ptr().cast(),
+                    0,
+                    0x20002,
+                    handles.as_ptr().cast(),
+                    std::mem::size_of_val(handles),
+                    null_mut(),
+                    null_mut(),
+                )
+            })?;
+            Ok(attributes)
+        }
+    }
+
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            // SAFETY: this allocation holds an initialized Windows attribute list.
+            unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+        }
+    }
+
+    fn spawn_local(
+        args: Exec,
+        has_input: bool,
+        flags: u32,
+        extra_handles: &[RawHandle],
+    ) -> Result<LocalChild, Failure> {
         let env = environment(args.env)?;
         let executable = wide(&args.path);
         let cwd = wide(&args.cwd);
@@ -924,7 +984,7 @@ mod process {
             };
             (None, handle(raw)?)
         };
-        let startup = Startup {
+        let mut startup = Startup {
             size: std::mem::size_of::<Startup>() as u32,
             reserved: null_mut(),
             desktop: null_mut(),
@@ -938,6 +998,14 @@ mod process {
             stdout: child_stdout.as_raw_handle(),
             stderr: child_stderr.as_raw_handle(),
         };
+        let mut handles = vec![startup.stdin, startup.stdout, startup.stderr];
+        handles.extend_from_slice(extra_handles);
+        let mut attributes = Attributes::handles(&handles)?;
+        startup.size = std::mem::size_of::<ExtendedStartup>() as u32;
+        let startup = ExtendedStartup {
+            startup,
+            attributes: attributes.0.as_mut_ptr().cast(),
+        };
         let job = job()?;
         let mut info = std::mem::MaybeUninit::uninit();
         // SAFETY: all strings and the environment are terminated, the pipe handles
@@ -949,10 +1017,10 @@ mod process {
                 null(),
                 null(),
                 1,
-                flags,
+                flags | 0x0008_0000,
                 env.as_ptr(),
                 cwd.as_ptr(),
-                &startup,
+                &startup.startup,
                 info.as_mut_ptr(),
             );
             checked(result)?;
@@ -1001,7 +1069,7 @@ mod process {
             stderr,
             stdin,
             ..
-        } = spawn_local(args, input.is_some(), flags)?;
+        } = spawn_local(args, input.is_some(), flags, &[])?;
         std::thread::scope(|scope| {
             let stdout = scope.spawn(|| rounds_runner::portable::capture(File::from(stdout), 1, sink));
             let stderr = scope.spawn(|| rounds_runner::portable::capture(File::from(stderr), 2, sink));
@@ -1259,6 +1327,13 @@ mod registry {
     }
 }
 pub(crate) fn paint_displays() -> io::Result<()> {
+    displays(false)
+}
+
+pub(crate) fn displays(geometry: bool) -> io::Result<()> {
+    if geometry {
+        capture::per_monitor_dpi()?;
+    }
     #[repr(C)]
     struct DisplayDevice {
         size: u32,
@@ -1295,7 +1370,14 @@ pub(crate) fn paint_displays() -> io::Result<()> {
         if device.flags & 4 != 0 {
             primary = Some(name.clone());
         }
-        displays.push(name);
+        displays.push(if geometry {
+            let bounds = capture::monitor_bounds(std::ffi::OsStr::new(&name))?
+                .ok_or_else(|| io::Error::other("display bounds unavailable"))?;
+            json!({"device": name, "x": bounds.left, "y": bounds.top,
+                "width": bounds.right - bounds.left, "height": bounds.bottom - bounds.top})
+        } else {
+            json!(name)
+        });
     }
     serde_json::to_writer(io::stdout().lock(), &json!({"primary":primary,"displays":displays}))?;
     Ok(())
@@ -1803,7 +1885,7 @@ impl Platform for Windows {
         args.path = normalize(&args.path)?.to_string_lossy().into_owned();
         args.cwd = normalize(&args.cwd)?.to_string_lossy().into_owned();
         let profile = self.scratch.join(format!("browser-{id}"));
-        let (worker, launcher) = process::ManagedWorker::start(args, profile, received, timeout)?;
+        let (worker, launcher) = process::ManagedWorker::start(id, args, profile, received, timeout)?;
         self.browsers.insert(id, worker);
         Ok(launcher)
     }
@@ -1862,7 +1944,17 @@ impl Platform for Windows {
         Ok(match observation {
             Processes { .. } => json!(serde_json::from_value::<ProcessObservation>(result).map_err(malformed)?),
             Modules { .. } => json!(serde_json::from_value::<ModuleObservation>(result).map_err(malformed)?),
-            Activity { .. } => json!(serde_json::from_value::<ActivityObservation>(result).map_err(malformed)?),
+            Activity { .. } => {
+                let info = result["system_info"].take();
+                let gpu_processes = result["gpu_processes"].take();
+                let observed = serde_json::from_value::<ActivityObservation>(result).map_err(malformed)?;
+                let mut activity = json!(observed);
+                if !info.is_null() {
+                    activity["system_info"] = info;
+                    activity["gpu_processes"] = gpu_processes;
+                }
+                activity
+            }
             Window { .. } | Invoke { .. } => result,
         })
     }
@@ -1991,11 +2083,11 @@ mod capture {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
     }
 
     #[repr(C)]
@@ -2069,7 +2161,7 @@ mod capture {
         Ok(json!({"device":device.trim_end_matches('\0'),"x":left,"y":top,"width":right-left,"height":bottom-top}))
     }
 
-    fn monitor_bounds(display: &std::ffi::OsStr) -> io::Result<Option<Rect>> {
+    pub(super) fn monitor_bounds(display: &std::ffi::OsStr) -> io::Result<Option<Rect>> {
         use std::os::windows::ffi::OsStrExt;
         let mut search = MonitorSearch {
             name: display.encode_wide().collect(),
@@ -2213,13 +2305,17 @@ mod capture {
         4
     }
 
-    pub(crate) fn helper(display: Option<&std::ffi::OsStr>) -> u8 {
+    pub(super) fn per_monitor_dpi() -> io::Result<()> {
         // SAFETY: -4 is the Win32 pseudo-handle for per-monitor awareness v2.
-        if let Err(error) = checked(unsafe { SetProcessDpiAwarenessContext(-4isize as RawHandle) }) {
-            const ERROR_ACCESS_DENIED: i32 = 5;
-            if error.raw_os_error() != Some(ERROR_ACCESS_DENIED) {
-                return fail("SetProcessDpiAwarenessContext", error);
-            }
+        match checked(unsafe { SetProcessDpiAwarenessContext(-4isize as RawHandle) }) {
+            Err(error) if error.raw_os_error() != Some(5) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn helper(display: Option<&std::ffi::OsStr>) -> u8 {
+        if let Err(error) = per_monitor_dpi() {
+            return fail("SetProcessDpiAwarenessContext", error);
         }
         let (x, y, w, h) = match display {
             Some(display) => match monitor_bounds(display) {

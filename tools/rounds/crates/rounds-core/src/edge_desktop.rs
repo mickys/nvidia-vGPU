@@ -38,7 +38,22 @@ fn edge_pin(browsers: &Value) -> io::Result<BrowserPin> {
     Ok(pin.edge)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Only the fixed workload switches may cross the managed-start wire.
+pub fn valid_launch_args(args: &[String]) -> bool {
+    let [position, size, app] = args else {
+        return false;
+    };
+    let pair = |arg: &str, prefix: &str| {
+        let (x, y) = arg.strip_prefix(prefix)?.split_once(',')?;
+        Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?))
+    };
+    pair(position, "--window-position=").is_some()
+        && pair(size, "--window-size=").is_some_and(|(x, y)| x > 0 && y > 0)
+        && app.starts_with("--app=file:///")
+        && !app.contains('\0')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Display {
     pub device: String,
     pub x: i32,
@@ -47,7 +62,7 @@ pub struct Display {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Process {
     pub pid: u32,
     pub birth_filetime: u64,
@@ -61,9 +76,11 @@ pub struct Launch {
     pub launcher: Process,
 }
 
+#[derive(Deserialize)]
 pub struct Window {
     pub hwnd: u64,
     pub foreground_hwnd: u64,
+    #[serde(rename = "boot_id")]
     pub boot: String,
     pub session_id: u32,
     pub owner: Process,
@@ -80,14 +97,14 @@ pub struct StreamZero {
     pub byte_count: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct GpuProcess {
     pub process: Process,
     pub modules: Vec<String>,
     pub use_gl: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct Activity {
     pub boot: String,
     pub session_id: u32,
@@ -132,7 +149,19 @@ pub fn runner_activity(
             deadline,
         )?
         .map_err(|error| io::Error::other(error.message))?;
-    let activity: Activity = serde_json::from_value(reply)?;
+    let observed: crate::managed_browser::ActivityObservation = serde_json::from_value(reply.clone())?;
+    let activity = Activity {
+        boot: observed.stamp.boot_id,
+        session_id: observed.stamp.session_id,
+        profile_root: Process {
+            pid: observed.processes.root.pid,
+            birth_filetime: observed.processes.root.birth_filetime,
+            image: observed.processes.root.image,
+        },
+        gpu_processes: serde_json::from_value(reply["gpu_processes"].clone())?,
+        gpu_engine_and_dxgi: serde_json::json!({"gpu_engine": observed.gpu_engine, "dxgi": observed.dxgi}),
+        system_info: serde_json::from_value(reply["system_info"].clone())?,
+    };
     if !activity.system_info.matches(start_id) {
         return Err(invalid("Edge SystemInfo activity identity mismatch"));
     }
@@ -154,7 +183,7 @@ impl Report {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Capture {
     pub origin: Option<(usize, usize)>,
     pub wrong: Vec<(&'static str, usize)>,
@@ -196,9 +225,6 @@ pub fn run(
     }
     let page = worker.stage_page(PAGE, deadline)?;
     let args = [
-        "--no-first-run".into(),
-        "--no-default-browser-check".into(),
-        "--disable-features=msEdgeWelcomePage".into(),
         format!("--window-position={},{}", display.x, display.y),
         format!("--window-size={},{}", display.width, display.height - 60),
         format!("--app={page}"),

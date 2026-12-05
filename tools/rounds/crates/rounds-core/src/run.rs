@@ -35,6 +35,7 @@ pub struct Plan {
     tests: Vec<String>,
     manifests: BTreeMap<String, (TestManifest, String)>,
     pub cold: bool,
+    edge_page: Option<Vec<u8>>,
     pub profile: crate::profile::Profile,
 }
 
@@ -64,10 +65,18 @@ pub fn plans(
     let windrivers = source.join("windrivers2");
     let profiles = crate::profile::Profiles::load(&windrivers).map_err(|error| invalid(error.to_string()))?;
     let manifests = manifests::load_plan_inputs(&windrivers).map_err(|error| invalid(error.to_string()))?;
-    group_plans(&profiles, &manifests, selection, profile, cold, |name| {
-        let bytes = fs::read(windrivers.join("tests").join(format!("{name}.test.toml")))?;
-        crate::sha256(bytes.as_slice())
-    })
+    group_plans(
+        &profiles,
+        &manifests,
+        selection,
+        profile,
+        cold,
+        || fs::read(source.join(crate::edge_desktop::PAGE)),
+        |name| {
+            let bytes = fs::read(windrivers.join("tests").join(format!("{name}.test.toml")))?;
+            crate::sha256(bytes.as_slice())
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -108,9 +117,18 @@ pub fn plans_from_tree(
         manifests.push(manifest);
     }
     let manifests = manifests::validate_plan_inputs(tests, manifests).map_err(|err| refuse(err.to_string()))?;
-    group_plans(&profiles, &manifests, selection, profile, cold, |name| {
-        Ok(digests[name].clone())
-    })
+    group_plans(
+        &profiles,
+        &manifests,
+        selection,
+        profile,
+        cold,
+        || {
+            crate::work::git(repo, ["show", &format!("{tree}:{}", crate::edge_desktop::PAGE)])
+                .map_err(|error| io::Error::other(error.reason))
+        },
+        |name| Ok(digests[name].clone()),
+    )
     .map_err(|err| refuse(err.to_string()))
 }
 
@@ -121,6 +139,7 @@ fn group_plans(
     selection: Selection<'_>,
     profile: Option<&str>,
     cold: bool,
+    edge_page: impl Fn() -> io::Result<Vec<u8>>,
     digest: impl Fn(&str) -> io::Result<String>,
 ) -> io::Result<BTreeMap<String, Plan>> {
     if let Some(profile) = profile {
@@ -180,6 +199,11 @@ fn group_plans(
                 cold |= manifest.cold;
                 entries.insert(name.into(), (manifest.clone(), digest(name)?));
             }
+            let edge_page = entries
+                .values()
+                .any(|(manifest, _)| manifest.qualification == Some(qualification::Qualification::EdgeDesktop))
+                .then(&edge_page)
+                .transpose()?;
             Ok((
                 profile.clone(),
                 Plan {
@@ -189,6 +213,7 @@ fn group_plans(
                         .clone(),
                     tests,
                     manifests: entries,
+                    edge_page,
                     cold,
                 },
             ))
@@ -265,6 +290,9 @@ pub trait Backend: Sync {
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
+    fn verified_browsers(&self, _child: &Child, _timeout: Duration) -> io::Result<crate::base::Browsers> {
+        Ok(crate::base::Browsers::default())
+    }
     /// Execute the fixed plan and its steps within one deadline. Acquisition
     /// adapters record their observed custody and sealed inventory.
     fn acquire_qualification(

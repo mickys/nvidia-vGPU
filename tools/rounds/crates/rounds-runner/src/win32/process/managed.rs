@@ -1,20 +1,30 @@
 use super::*;
 use crate::win32::{browser_observe, trust};
 use interactive::{ConsoleWorker, check_service_pipe, connect, new_pipe, recv_json, send_json, spawn};
+use rounds_runner::edge_activity::{
+    EdgeActivity,
+    win32::{self as edge, WorkerEnds},
+};
 use rounds_runner::{Browser, BrowserLauncher, BrowserStart, DesktopObservation};
 use serde::{Deserialize, Serialize};
 use std::os::windows::fs::OpenOptionsExt;
 
 #[derive(Serialize, Deserialize)]
 struct Start {
+    start_id: u64,
     request: BrowserStart,
     profile: PathBuf,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Command {
-    Observe(DesktopObservation),
-    Terminal { stop: bool },
+    Observe {
+        selector: DesktopObservation,
+        timeout_ms: u64,
+    },
+    Terminal {
+        stop: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +79,7 @@ const OUTPUT_LIMIT: usize = rounds_runner::portable::MAX_OUTPUT;
 
 impl ManagedWorker {
     pub(in crate::win32) fn start(
+        start_id: u64,
         request: BrowserStart,
         profile: PathBuf,
         received: Instant,
@@ -88,7 +99,14 @@ impl ManagedWorker {
             timeout,
             || Ok(()),
             |pipe| {
-                send_json(pipe, &Start { request, profile })?;
+                send_json(
+                    pipe,
+                    &Start {
+                        start_id,
+                        request,
+                        profile,
+                    },
+                )?;
                 recv_json::<Result<BrowserLauncher, WireError>>(pipe)?.map_err(Failure::from)
             },
         )?;
@@ -140,7 +158,13 @@ impl ManagedWorker {
             timeout,
             || Ok(()),
             |pipe| {
-                send_json(pipe, &Command::Observe(selector))?;
+                send_json(
+                    pipe,
+                    &Command::Observe {
+                        selector,
+                        timeout_ms: timeout.saturating_sub(received.elapsed()).as_millis() as u64,
+                    },
+                )?;
                 recv_json::<Result<Value, WireError>>(pipe)?.map_err(Failure::from)
             },
         )
@@ -185,6 +209,7 @@ struct BrowserJob {
     image_lock: File,
     profile: PathBuf,
     deadline: Instant,
+    edge: Option<EdgeActivity<WorkerEnds>>,
 }
 
 fn prepare(start: Start) -> Result<BrowserJob, Failure> {
@@ -217,7 +242,12 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
     }
     // Browser-specific runtime policy is runner-owned. Only a workload URL may
     // be passed by the qualification plan.
-    if !env.is_empty() || args.len() != 1 || !args[0].starts_with("file:///") || args[0].contains('\0') {
+    let local_page = |url: &str| url.starts_with("file:///") && !url.contains('\0');
+    let valid_args = match browser {
+        Browser::Firefox => matches!(args.as_slice(), [url] if local_page(url)),
+        Browser::Edge => rounds_core::edge_desktop::valid_launch_args(&args),
+    };
+    if !env.is_empty() || !valid_args {
         return Err(Failure::new(
             ErrorCode::BadRequest,
             "expected one local browser workload URL",
@@ -227,24 +257,36 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
     rounds_runner::qualification::fresh_profile(&profile)?;
     let profile_arg = profile.to_string_lossy().into_owned();
     match browser {
-        Browser::Firefox => args.splice(
-            0..0,
-            [
-                "-new-instance".into(),
-                "-no-remote".into(),
-                "-profile".into(),
-                profile_arg,
-            ],
-        ),
-        Browser::Edge => args.splice(
-            0..0,
-            [
-                format!("--user-data-dir={profile_arg}"),
-                "--new-window".into(),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-            ],
-        ),
+        Browser::Firefox => {
+            args.splice(
+                0..0,
+                [
+                    "-new-instance".into(),
+                    "-no-remote".into(),
+                    "-profile".into(),
+                    profile_arg,
+                ],
+            );
+        }
+        Browser::Edge => {
+            args.splice(
+                0..0,
+                [
+                    format!("--user-data-dir={profile_arg}"),
+                    "--no-first-run".into(),
+                    "--no-default-browser-check".into(),
+                    "--disable-features=msEdgeWelcomePage".into(),
+                ],
+            );
+        }
+    }
+    let pipes = (browser == Browser::Edge).then(edge::prepare).transpose()?;
+    let handles = if let Some((_, child)) = &pipes {
+        let (options, handles) = child.launch_parameters();
+        args.extend(options);
+        Some(handles)
+    } else {
+        None
     };
     let launch = Instant::now();
     let deadline = launch
@@ -262,6 +304,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         },
         false,
         rounds_runner::portable::PROCESS_FLAGS,
+        handles.as_ref().map_or(&[], |handles| handles.as_slice()),
     )?;
     let launcher = BrowserLauncher {
         session_id: browser_observe::session(std::process::id())?,
@@ -276,6 +319,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         image_lock: file,
         profile,
         deadline,
+        edge: pipes.map(|(worker, _)| worker.bind(start.start_id)),
     })
 }
 
@@ -368,6 +412,7 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
         image_lock: _image_lock,
         profile,
         deadline,
+        mut edge,
     } = browser;
     let LocalChild {
         process,
@@ -422,8 +467,17 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
                 }
                 if wait_until.is_none() && ready(pipe)? {
                     match recv_json(pipe)? {
-                        Command::Observe(selector) => {
-                            let outcome = observation.observe(selector).map_err(WireError::from);
+                        Command::Observe { selector, timeout_ms } => {
+                            let limit = deadline.min(Instant::now() + Duration::from_millis(timeout_ms));
+                            let outcome = observation
+                                .observe(selector, edge.is_some())
+                                .and_then(|activity| match (&mut edge, selector) {
+                                    (Some(edge), DesktopObservation::Activity { .. }) => {
+                                        edge.desktop_activity(json!(selector), activity, limit)
+                                    }
+                                    _ => Ok(activity),
+                                })
+                                .map_err(WireError::from);
                             send_json(pipe, &outcome)?;
                         }
                         Command::Terminal { stop } => {

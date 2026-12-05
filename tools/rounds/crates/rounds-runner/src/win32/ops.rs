@@ -367,9 +367,31 @@ impl Windows {
                 let args: Hash = arguments(args)?;
                 let mut files = Vec::new();
                 for path in args.guest_paths {
-                    let result = self.allowed_path(&path, false).and_then(|path| {
+                    let result = (|| {
+                        let normalized = normalize(&path)?;
+                        let browser = normalized
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.eq_ignore_ascii_case("firefox.exe") || name.eq_ignore_ascii_case("msedge.exe")
+                            });
+                        let approved = if browser
+                            && [r"C:\Program Files", r"C:\Program Files (x86)"]
+                                .iter()
+                                .any(|root| beneath(&normalized, Path::new(root)))
+                        {
+                            check_reparse(&normalized)?;
+                            normalized
+                        } else {
+                            self.allowed_path(&path, false)?
+                        };
                         use sha2::{Digest, Sha256};
-                        let mut file = File::open(path)?;
+                        let mut file = File::open(approved)?;
+                        let observed = if browser {
+                            browser_observe::canonical(&file)?.to_string_lossy().into_owned()
+                        } else {
+                            path.clone()
+                        };
                         let bytes = file.metadata()?.len();
                         let mut digest = Sha256::new();
                         let mut buffer = [0; 65536];
@@ -383,10 +405,10 @@ impl Windows {
                             }
                             digest.update(&buffer[..count]);
                         }
-                        Ok((bytes, format!("{:x}", digest.finalize())))
-                    });
+                        Ok((observed, bytes, format!("{:x}", digest.finalize())))
+                    })();
                     files.push(match result {
-                        Ok((bytes, sha256)) => json!({"path":path,"bytes":bytes,"sha256":sha256}),
+                        Ok((observed, bytes, sha256)) => json!({"path":observed,"bytes":bytes,"sha256":sha256}),
                         Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::AccessDenied) => {
                             json!({"path":path,"error":error.code})
                         }

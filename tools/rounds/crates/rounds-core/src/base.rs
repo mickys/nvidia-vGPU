@@ -24,6 +24,30 @@ pub struct Components {
     pub autologon_user: String,
     pub fast_startup: bool,
     pub registry: Vec<RegistryObservation>,
+    #[serde(default, skip_serializing_if = "Browsers::is_empty")]
+    pub browsers: Browsers,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Browsers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firefox: Option<BrowserPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<BrowserPin>,
+}
+
+impl Browsers {
+    pub fn is_empty(&self) -> bool {
+        self.firefox.is_none() && self.edge.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserPin {
+    pub path: String,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -159,6 +183,7 @@ pub(crate) fn fixture_components() -> Components {
         autologon_user: "micky".into(),
         fast_startup: false,
         registry: vec![],
+        browsers: Browsers::default(),
     }
 }
 

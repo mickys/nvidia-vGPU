@@ -1,0 +1,17 @@
+schema = 1
+name = "edge-desktop"
+qualification = "edge-desktop"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 120
+risk = "user-mode"
+judged = []
+cards = [500, 517]
+cold = false
+steps = []
+collectors = []
