@@ -52,7 +52,7 @@ impl HostFixture {
     }
 
     fn configure_signer(&self) {
-        let result = Command::new("ssh-keygen")
+        let result = Command::new("/usr/bin/ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(self.key())
             .output()
@@ -85,9 +85,11 @@ impl HostFixture {
             .0;
         // The helper exits through the host CLI before libtest can print a result.
         // On stdout the harness contributes only its blank line and running count.
-        let mut command = Command::new("bash");
+        let mut command = Command::new("/usr/bin/bash");
         command
             .args(["-c", r#"set -o pipefail; "$@" | sed '1,2d'"#, "host-entry"])
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&self.0)
             .arg(std::env::current_exe()?)
             .args(["--exact", "host::wire_tests::host_entry_child", "--nocapture"])
             .env("PT506_HOST_FIXTURE", &self.0)
@@ -109,7 +111,17 @@ impl HostFixture {
                 }
                 Ok(reply)
             },
-            |slot, action, scope, released| permit::issue_with_key(slot, action, scope, released, &self.key()),
+            |slot, action, scope, released| {
+                // Keep the production signer and give only its fixture process a host PATH.
+                let input = serde_json::to_vec(&(slot, action, scope, released))?;
+                let mut command = self.command()?;
+                command.env("PT506_SIGN_PERMIT", "1");
+                let reply = rounds_core::exchange::process::run(command, vec![], &input, TIMEOUT)?;
+                if reply.exit != Some(0) {
+                    return Err(io::Error::other(format!("fixture signer failed: {:?}", reply.stderr)));
+                }
+                Ok(serde_json::from_str(reply.stdout.as_deref().unwrap_or_default())?)
+            },
         )
     }
 }
@@ -141,10 +153,11 @@ impl Commands for Fake {
                 let name = Path::new(path).file_name().unwrap();
                 json!({"full-backing-filename":self.0.join("bases/b0003").join(name)}).to_string()
             }
-            ["virsh", "dumpxml", "vgpu-round-c04"] => format!(
-                "<domain><devices><channel type='unix'><source mode='bind' path='{}'/><target type='virtio' name='org.osvgpu.runner.0'/></channel></devices></domain>",
-                self.0.join("r").display()
-            ),
+            ["virsh", "dumpxml", "vgpu-round-c04"] => concat!(
+                "<domain><devices><channel type='unix'><source mode='bind' path='/proc/self/cwd/r'/>",
+                "<target type='virtio' name='org.osvgpu.runner.0'/></channel></devices></domain>",
+            )
+            .into(),
             ["journalctl", ..] => fs::read_to_string(self.0.join("journal"))?,
             ["virsh", "shutdown" | "destroy", "vgpu-round-c04"] => {
                 fs::remove_file(self.0.join("running"))?;
@@ -187,6 +200,14 @@ fn host_entry_child() {
     let Some(root) = std::env::var_os("PT506_HOST_FIXTURE").map(PathBuf::from) else {
         return;
     };
+    if std::env::var_os("PT506_SIGN_PERMIT").is_some() {
+        let (slot, action, scope, released): (String, String, permit::Scope, Option<String>) =
+            serde_json::from_reader(io::stdin().lock()).unwrap();
+        let reply =
+            permit::issue_with_key(&slot, &action, scope, released.as_deref(), &root.join("scheduler")).unwrap();
+        println!("{}", serde_json::to_string(&reply).unwrap());
+        std::process::exit(0);
+    }
     let args: Vec<OsString> = std::env::var("PT506_FORCED_ARGS")
         .unwrap()
         .split_whitespace()
@@ -252,9 +273,12 @@ fn audited_release_issues_the_release_permit_before_slot_reopens() {
 
 #[test]
 fn documented_host_entry_relays_runner_bytes_after_argv() {
-    use std::{io::Write, os::unix::net::UnixListener};
+    use std::{io::Write, os::fd::AsRawFd, os::unix::net::UnixListener};
     let host = HostFixture::new();
-    let socket = UnixListener::bind(host.0.join("r")).unwrap();
+    // Resolve the socket inside the fixture directory without putting its
+    // potentially long absolute path in sun_path. The child uses its own cwd.
+    let directory = fs::File::open(&host.0).unwrap();
+    let socket = UnixListener::bind(format!("/proc/self/fd/{}/r", directory.as_raw_fd())).unwrap();
     // Bound the fake accept even if CLI routing regresses before it connects.
     socket.set_nonblocking(true).unwrap();
     let runner = std::thread::spawn(move || {
