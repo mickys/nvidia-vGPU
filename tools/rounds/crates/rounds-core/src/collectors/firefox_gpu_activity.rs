@@ -40,7 +40,7 @@ fn require(condition: bool, reason: &'static str) -> Result<()> {
     condition.then_some(()).ok_or(reason)
 }
 
-pub(super) fn utc(value: &str) -> Result<Duration> {
+pub(crate) fn utc(value: &str) -> Result<Duration> {
     let bad = "expected an ISO UTC timestamp ending in Z";
     let value = value.strip_suffix('Z').ok_or(bad)?;
     let (seconds, micros) = if let Some((seconds, fraction)) = value.split_once('.') {

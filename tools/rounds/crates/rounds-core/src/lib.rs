@@ -1,5 +1,6 @@
 pub mod artifact;
 pub mod binding;
+pub mod browser_checkpoint;
 #[cfg(target_os = "linux")]
 pub mod build;
 #[cfg(any(target_os = "linux", test))]

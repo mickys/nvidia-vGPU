@@ -21,10 +21,10 @@ const BLACK: Pixel = [0; 3];
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
-    pub(crate) webgl: u8,
+    webgl: u8,
     run_id: String,
     hwnd: String,
-    pub(crate) owner_pid: u32,
+    owner_pid: u32,
     pub(crate) owner_created_utc: String,
     dpi_awareness: u8,
     device: String,
@@ -76,25 +76,20 @@ struct Presentation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Page {
+struct Page {
     webgl: u8,
     run_id: String,
     status: String,
-    #[cfg(unix)]
-    pub(crate) renderer: Option<String>,
-    #[cfg(unix)]
-    #[serde(rename = "actualRGBA")]
-    pub(crate) actual_rgba: Option<String>,
-    pub(crate) start_utc: String,
-    pub(crate) end_utc: Option<String>,
+    start_utc: String,
+    end_utc: Option<String>,
     presentation: Presentation,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint {
-    pub(crate) sha256: String,
-    pub(crate) page: Page,
+    sha256: String,
+    page: Page,
     before: Observation,
     after: Observation,
     capture_start_utc: String,
@@ -103,10 +98,6 @@ pub struct Checkpoint {
 
 #[cfg(unix)]
 impl Checkpoint {
-    pub(crate) fn matches_launch(&self, launch: &Launch) -> bool {
-        self.page.webgl == launch.webgl && self.page.run_id == launch.run_id
-    }
-
     pub(crate) fn matches_window_owner(&self, launch: &Launch) -> Result<bool> {
         let birth = stamp(&launch.owner_created_utc)?;
         for observation in [&self.before, &self.after] {

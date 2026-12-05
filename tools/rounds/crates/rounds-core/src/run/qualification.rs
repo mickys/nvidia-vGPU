@@ -265,6 +265,12 @@ pub(super) fn dispatch(
     })
 }
 
+pub(super) fn plan_report(custody: Option<&Custody>, plan: Qualification, judgment: &Judgment) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec_pretty(
+        &serde_json::json!({"custody": custody, "plan": plan, "judgment": judgment}),
+    )?)
+}
+
 pub(super) fn take_worse(current: &mut Judgment, candidate: Judgment) {
     let rank = |outcome| match outcome {
         Outcome::Pass => 0,
@@ -406,12 +412,8 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             Outcome::Infra => crate::result::Status::Infra,
             Outcome::Invalid => crate::result::Status::Invalid,
         };
-        let report = serde_json::json!({"custody": identity, "plan": plan, "judgment": judgment});
-        evidence.push(self.evidence(
-            format!("evidence/tests/{name}/qualification.json"),
-            &serde_json::to_vec_pretty(&report).map_err(io::Error::from)?,
-            "report",
-        )?);
+        let report = plan_report(identity.as_ref(), plan, &judgment)?;
+        evidence.push(self.evidence(format!("evidence/tests/{name}/qualification.json"), &report, "report")?);
         let test = &mut self.block.tests[index];
         test.attempt = attempt;
         test.status = judgment.outcome.test_status();

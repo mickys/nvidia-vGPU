@@ -144,6 +144,16 @@ pub fn dispatch(
     binding: &Binding<'_>,
     deadline: Instant,
 ) -> Result<Vec<Activity>> {
+    dispatch_observed(runner, verified_base, binding, deadline, |_| {})
+}
+
+pub(super) fn dispatch_observed(
+    runner: &mut impl Runner,
+    verified_base: &Value,
+    binding: &Binding<'_>,
+    deadline: Instant,
+    mut launch_judged: impl FnMut(firefox_launch_boundary::Output),
+) -> Result<Vec<Activity>> {
     let pin = browser_pin(verified_base)?;
     let before = runner.ci_before(deadline)?;
     if !before.valid() || before.boot_id != binding.boot_id {
@@ -242,7 +252,7 @@ pub fn dispatch(
     .map_err(|error| invalid(error.0))?
     .legacy_bytes();
     runner.retain_normalized_trace(&normalized)?;
-    firefox_launch_boundary::collect(&launch).map_err(|error| invalid(error.0))?;
+    launch_judged(firefox_launch_boundary::collect(&launch).map_err(|error| invalid(error.0))?);
     let activity =
         firefox_gpu_activity::Input::deserialize(&exports.activity).map_err(|error| infra(error.to_string()))?;
     if !activity.executable.eq_ignore_ascii_case(&pin.path) {

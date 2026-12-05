@@ -66,6 +66,18 @@ pub struct WorkloadCapture {
 
 type Workload<'a, T> = &'a mut dyn FnMut(&mut Client<T>, u64, Instant) -> Result<WorkloadCapture>;
 
+pub(crate) struct WorkloadContext<'a> {
+    pub start_id: u64,
+    pub hwnd: u64,
+    pub root_pid: u32,
+    pub root_birth: u64,
+    pub launch_utc: &'a str,
+    pub invoke_utc: &'a str,
+}
+
+type PlanWorkload<'a, T> =
+    &'a mut dyn FnMut(&mut Client<T>, WorkloadContext<'_>, Instant) -> Result<(Option<String>, WorkloadCapture)>;
+
 /// Sample managed activity under the shared attempt deadline.
 pub fn sample_activity<T: Read + Write>(
     client: &mut Client<T>,
@@ -118,7 +130,7 @@ struct Adapter<'a, T> {
     kernel: Vec<u8>,
     activity: Value,
     module_digest: String,
-    wait_workload: Workload<'a, T>,
+    wait_workload: PlanWorkload<'a, T>,
     tracing: bool,
     terminal_requested: bool,
 }
@@ -173,6 +185,26 @@ pub fn acquire<'a, T: Read + Write>(
     acquisition: Acquisition<'a>,
     deadline: Instant,
     wait_workload: Workload<'a, T>,
+) -> Result<Vec<super::firefox_gpu_activity::Activity>> {
+    acquire_plan(
+        client,
+        acquisition,
+        deadline,
+        &mut |client, context, deadline| {
+            wait_workload(client, context.start_id, deadline).map(|capture| (None, capture))
+        },
+        |_| {},
+        &mut false,
+    )
+}
+
+pub(crate) fn acquire_plan<'a, T: Read + Write>(
+    client: &'a mut Client<T>,
+    acquisition: Acquisition<'a>,
+    deadline: Instant,
+    wait_workload: PlanWorkload<'a, T>,
+    launch_judged: impl FnMut(super::firefox_launch_boundary::Output),
+    attempt_started: &mut bool,
 ) -> Result<Vec<super::firefox_gpu_activity::Activity>> {
     let Acquisition {
         state,
@@ -281,6 +313,7 @@ pub fn acquire<'a, T: Read + Write>(
         "instance_id":runner.attempt.instance_id,"artifact_key":artifact.key})
         .to_string(),
     )?;
+    *attempt_started = true;
     let adapters = runner.call("adapters", json!({}), deadline, Transfers::default())?;
     let mut devices = adapters["adapters"]
         .as_array()
@@ -321,7 +354,7 @@ pub fn acquire<'a, T: Read + Write>(
         return Err(invalid("current installed files disagree with bound device"));
     }
     let members = BTreeMap::from([(COMPILER.into(), compiler.sha256.clone())]);
-    let result = dispatch(
+    let result = dispatch_observed(
         &mut runner,
         base,
         &Binding {
@@ -334,6 +367,7 @@ pub fn acquire<'a, T: Read + Write>(
             catalog_signer: catalog.signer,
         },
         deadline,
+        launch_judged,
     );
     if runner.launcher.is_some() && !runner.terminal_requested {
         runner.terminal_requested = true;
@@ -740,9 +774,26 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         if invoke["invoked"] != true {
             return Err(infra("Firefox workload invocation unconfirmed"));
         }
-        let workload = (self.wait_workload)(self.client, self.start_id, deadline)?;
-        let after = sample_activity(self.client, self.start_id, deadline)?;
         let root = self.root.as_ref().expect("independent process observation");
+        let invocation = field(&invoke, "utc")?;
+        let launch_utc = self
+            .launcher
+            .as_ref()
+            .and_then(|launcher| filetime_utc(launcher.birth_filetime))
+            .unwrap_or_else(|| self.capture_start.clone());
+        let (measured_start, workload) = (self.wait_workload)(
+            self.client,
+            WorkloadContext {
+                start_id: self.start_id,
+                hwnd,
+                root_pid: root.pid,
+                root_birth: root.birth_filetime,
+                launch_utc: &launch_utc,
+                invoke_utc: invocation,
+            },
+            deadline,
+        )?;
+        let after = sample_activity(self.client, self.start_id, deadline)?;
         let worker = self.worker.as_ref().expect("independent worker observation");
         for sample in std::iter::once(&before).chain(&workload.samples).chain([&after]) {
             self.check_identity(&sample.stamp)?;
@@ -762,7 +813,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         let owner = json!({"ownerPid":root.pid,
             "ownerCreatedUtc":filetime_utc(root.birth_filetime).ok_or_else(|| invalid("invalid Firefox root birth"))?,
             "moduleReceiptStatus":"captured","moduleReceiptSha256":self.module_digest});
-        let start = field(&invoke, "utc")?;
+        let start = measured_start.as_deref().unwrap_or(invocation);
         self.activity = json!({
             "desktop_before":legacy_desktop(&before)?, "desktop_after":legacy_desktop(&after)?,
             "process_before":legacy_processes(&before, worker.pid)?, "process_after":legacy_processes(&after, worker.pid)?,
