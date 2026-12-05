@@ -676,8 +676,15 @@ fn dispatch_inner(
                 cancelled,
                 start_lock: None,
             };
-            host::display_slot(root, &mut commands, &mut lifecycle::Journal::open(root)?, slot, display)
-                .map(|data| (0, data))
+            host::display_slot(
+                root,
+                &mut commands,
+                &mut lifecycle::Journal::open(root)?,
+                slot,
+                display,
+                cancelled,
+            )
+            .map(|data| (0, data))
         }
         ["slot", "define", "--slot", slot, "--job", job] => {
             host::slot_define_argv(slot, job)?;

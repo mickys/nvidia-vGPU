@@ -1341,6 +1341,52 @@ fn slot_display_interrupted_xml_is_collectible_without_removing_evidence() {
 }
 
 #[test]
+fn slot_display_cancellation_after_preflight_leaves_ledger_unchanged() {
+    struct CancelAfterRead<'a> {
+        fake: Fake,
+        cancelled: &'a std::cell::Cell<bool>,
+    }
+
+    impl Commands for CancelAfterRead<'_> {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let result = self.fake.run(argv);
+            if argv == ["virsh", "dumpxml", "--inactive", "vgpu-round-c04"] {
+                self.cancelled.set(true);
+            }
+            result
+        }
+    }
+
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let ledger = root.0.join("ledger.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    let staged = root.0.join("slots/c04/domain.xml.tmp");
+    let cancelled = std::cell::Cell::new(false);
+    let mut commands = CancelAfterRead {
+        fake: Fake::new("c04"),
+        cancelled: &cancelled,
+    };
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "display", "c04", "vga"],
+        &mut commands,
+        &|| {
+            if cancelled.get() {
+                assert!(!staged.exists(), "display XML was staged after EOF");
+            }
+            cancelled.get()
+        },
+    ));
+    assert!(cancelled.get());
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(fs::read(ledger).unwrap(), before);
+    assert!(!staged.exists());
+    assert_eq!(commands.fake.definitions, 0);
+}
+
+#[test]
 fn slot_display_cancellation_before_define_records_failed_intent() {
     let root = Temp::new();
     slot_fixture(&root.0);
@@ -1348,8 +1394,8 @@ fn slot_display_cancellation_before_define_records_failed_intent() {
     let checks = std::cell::Cell::new(0);
     let cancelled = || {
         checks.set(checks.get() + 1);
-        // Two locks and three read-only commands precede virsh define.
-        checks.get() >= 6
+        // Two locks, three read-only commands and the pre-write check precede virsh define.
+        checks.get() >= 7
     };
     let (exit, result) = response(dispatch(
         &root.0,

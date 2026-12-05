@@ -1,4 +1,4 @@
-use super::lifecycle::{Journal, refuse, slot_dir};
+use super::lifecycle::{Journal, check_cancel, refuse, slot_dir};
 use super::{Commands, Ledger, custody_taken, output, runner_domain_xml, slot_define_argv, status};
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
@@ -220,6 +220,7 @@ pub fn display_slot(
     journal: &mut Journal,
     slot: &str,
     display: &str,
+    cancelled: &impl Fn() -> bool,
 ) -> io::Result<Value> {
     if !custody_taken(&journal.state) {
         return Err(refuse("custody not taken (10.2)"));
@@ -247,6 +248,7 @@ pub fn display_slot(
     let temp = available_xml(root, &journal.state, slot)?;
     // Display has no job ID. Own just the staging file under the locked slot's key.
     let id = format!("slot-display/{slot}");
+    check_cancel(cancelled)?;
     journal.append("slot-display", &id, "intent", json!({"define_xml":temp}))?;
     let result = (|| {
         let after = redefine(commands, &domain, &temp, &intended)?;
