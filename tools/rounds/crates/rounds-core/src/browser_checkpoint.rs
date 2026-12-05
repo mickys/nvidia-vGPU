@@ -164,7 +164,12 @@ fn verify_observation(observation: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-fn project(mut before: Value, shot: Value, mut after: Value, png: Vec<u8>) -> Result<CheckpointCapture, Failure> {
+pub(crate) fn project(
+    mut before: Value,
+    shot: Value,
+    mut after: Value,
+    png: Vec<u8>,
+) -> Result<CheckpointCapture, Failure> {
     let page = before["page"].clone();
     if !page.is_object() || after["page"] != page {
         return Err(mismatch("page checkpoint changed during capture"));

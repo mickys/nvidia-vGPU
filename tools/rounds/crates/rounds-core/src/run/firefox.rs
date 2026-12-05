@@ -1,12 +1,15 @@
 //! Compose the managed Firefox workload and strict receipts under registry custody.
 
-use super::qualification::{self, Capture, CollectorKind, Input, Judgment, Outcome, Qualification, Request};
+use super::qualification::{
+    self, Capture, CollectorKind, Input, Judgment, Outcome, Qualification, Request, SealedInput,
+};
 use crate::{
     browser_checkpoint::{self, CheckpointCapture, CheckpointError},
     collectors::{
         ci_bookmark::filetime_utc,
         firefox_gpu_activity::utc,
-        strict_firefox::{Failure, Result},
+        firefox_launch_boundary,
+        strict_firefox::{self, Failure, Result},
         strict_firefox_adapter::{self, Acquisition, WorkloadCapture, WorkloadContext},
         visible_canvas,
     },
@@ -193,6 +196,77 @@ fn retain_checkpoint(
     Ok(())
 }
 
+fn sealed_bytes<'a>(inputs: &[SealedInput<'a>], name: &str) -> Result<&'a [u8]> {
+    inputs
+        .iter()
+        .find(|input| input.inventory.path.rsplit('/').next() == Some(name))
+        .map(|input| input.bytes)
+        .ok_or_else(|| Failure::Infra(format!("missing sealed Firefox input: {name}")))
+}
+
+fn sealed_text<'a>(inputs: &[SealedInput<'a>], name: &str) -> Result<&'a str> {
+    std::str::from_utf8(sealed_bytes(inputs, name)?).map_err(|error| Failure::Invalid(error.to_string()))
+}
+
+fn launch_input<'a>(inputs: &[SealedInput<'a>]) -> Result<firefox_launch_boundary::Input<'a>> {
+    Ok(firefox_launch_boundary::Input {
+        capture: sealed_text(inputs, "capture.json")?,
+        journal: sealed_text(inputs, "launch.json")?,
+        kernel_etl: sealed_bytes(inputs, "kernel.etl")?,
+        ci_evtx: sealed_bytes(inputs, "ci.evtx")?,
+        kernel_xml: sealed_bytes(inputs, "kernel.xml.txt")?,
+        ci_xml: sealed_bytes(inputs, "ci.xml.txt")?,
+        receipt: Some(sealed_text(inputs, "launch-receipt.json")?),
+        require_native_receipt: true,
+    })
+}
+
+fn judge_activity(
+    context: &strict_firefox::StrictContext,
+    inputs: &[SealedInput<'_>],
+) -> Result<Vec<crate::collectors::firefox_gpu_activity::Activity>> {
+    let native_payload = inputs
+        .iter()
+        .find(|input| input.inventory.path.ends_with("/native-payload.jsonl"))
+        .map(|input| input.bytes);
+    strict_firefox::collect_activity(
+        launch_input(inputs)?,
+        sealed_text(inputs, "activity.json")?,
+        sealed_bytes(inputs, "normalized.json")?,
+        sealed_text(inputs, "package-pin.json")?,
+        sealed_text(inputs, "module-receipt.json")?,
+        native_payload,
+        context,
+    )
+}
+
+fn judge_canvas(inputs: &[SealedInput<'_>]) -> Result<Judgment> {
+    let launch = serde_json::from_slice(sealed_bytes(inputs, "canvas-launch.json")?)
+        .map_err(|error| Failure::Invalid(error.to_string()))?;
+    let capture = |name| -> Result<_> {
+        let metadata: Value = serde_json::from_slice(sealed_bytes(inputs, &format!("{name}.json"))?)
+            .map_err(|error| Failure::Invalid(error.to_string()))?;
+        browser_checkpoint::project(
+            metadata["before"].clone(),
+            metadata["screenshot"].clone(),
+            metadata["after"].clone(),
+            sealed_bytes(inputs, &format!("{name}.png"))?.to_vec(),
+        )
+        .map_err(|error| Failure::Invalid(error.message))
+    };
+    let first = capture("frame1")?;
+    let complete = capture("complete")?;
+    let [first, complete] = visible_canvas::collect(&launch, first.capture(), complete.capture())
+        .map_err(|reason| Failure::Fail(reason.into()))?;
+    Ok(with_detail(
+        "both visible canvas checkpoints passed",
+        json!({
+            "frame1":{"quad":first.quad,"marker":first.marker},
+            "complete":{"quad":complete.quad,"marker":complete.marker},
+        }),
+    ))
+}
+
 /// Run the accepted registry and collector publication against a leased client.
 /// The caller provides a job-staged copy of WORKLOAD and the verified strict acquisition inputs.
 pub fn execute<T: Read + Write>(
@@ -231,12 +305,10 @@ pub fn execute<T: Read + Write>(
         },
         ..acquisition
     };
-    let mut launch_report = None;
-    let mut canvas_report = None;
     let mut workload_report = None;
     let mut completed = None;
     let mut inputs = Vec::new();
-    let mut attempt_started = false;
+    let mut inventory = strict_firefox_adapter::Inventory::new();
     let result = strict_firefox_adapter::acquire_plan(
         client,
         acquisition,
@@ -269,18 +341,12 @@ pub fn execute<T: Read + Write>(
                 Ok(stamp) => stamp >= start && stamp <= end,
                 Err(_) => true,
             });
-            canvas_report = Some(
-                match visible_canvas::collect(&launch, first.capture(), complete.capture()) {
-                    Ok([first, complete]) => with_detail(
-                        "both visible canvas checkpoints passed",
-                        json!({
-                            "frame1":{"quad":first.quad,"marker":first.marker},
-                            "complete":{"quad":complete.quad,"marker":complete.marker},
-                        }),
-                    ),
-                    Err(reason) => Judgment::new(Outcome::Fail, reason),
-                },
-            );
+            inputs.push(input(
+                request,
+                "canvas-launch.json",
+                serde_json::to_vec(&launch).expect("serializable canvas launch"),
+                &[CollectorKind::VisibleCanvas],
+            ));
             workload_report = Some(
                 match readback(&first.page, &READBACK).and_then(|()| readback(&complete.page, &READBACK.repeat(2))) {
                     Ok(()) => with_detail("both workload readbacks passed", json!({"readback": [6, 12]})),
@@ -292,38 +358,28 @@ pub fn execute<T: Read + Write>(
             completed = Some((first.page, complete.page));
             Ok((Some(start), WorkloadCapture { end_utc, samples }))
         },
-        |launch| launch_report = Some(with_detail("verified native launch boundary", json!(launch))),
-        &mut attempt_started,
+        &mut inventory,
     );
-    let (strict, pci) = match result {
-        Ok(activity) => {
-            let pci = activity
-                .first()
-                .and_then(|row| row.pci.strip_prefix("10de:"))
-                .and_then(|id| u16::from_str_radix(id, 16).ok());
-            (
-                with_detail(
-                    "verified strict hardware activity",
-                    json!(
-                        activity
-                            .iter()
-                            .map(|row| json!({"luid":row.luid,"pci":row.pci,"samples":row.samples}))
-                            .collect::<Vec<_>>()
-                    ),
-                ),
-                pci,
-            )
-        }
-        Err(error) => (verdict(error), None),
+    let (context, acquisition_failure) = match result {
+        Ok(context) => (Some(context), None),
+        Err(error) => (None, Some(verdict(error))),
     };
-    let mut workload = workload_report.unwrap_or_else(|| Judgment::new(strict.outcome, &strict.reason));
-    if let Some((first, complete)) = completed {
-        match renderer(&first, &complete, pci.unwrap_or_default()) {
-            Ok(name) if workload.outcome == Outcome::Pass => workload.detail["renderer"] = json!(name),
-            Ok(_) => {}
-            Err(error) => qualification::take_worse(&mut workload, verdict(error)),
-        }
-    }
+    let workload = workload_report.map_or_else(
+        || {
+            acquisition_failure.as_ref().map_or_else(
+                || Judgment::new(Outcome::Infra, "missing Firefox workload verdict"),
+                |failure| Judgment::new(failure.outcome, &failure.reason),
+            )
+        },
+        |workload| {
+            let Some(failure) = &acquisition_failure else {
+                return workload;
+            };
+            let mut workload = workload;
+            qualification::take_worse(&mut workload, Judgment::new(failure.outcome, &failure.reason));
+            workload
+        },
+    );
     let report_bindings = [
         (
             "outcome.json",
@@ -351,6 +407,12 @@ pub fn execute<T: Read + Write>(
         ),
         ("module-receipt.json", &[CollectorKind::FirefoxGpuActivity]),
         ("activity.json", &[CollectorKind::FirefoxGpuActivity]),
+        ("package-pin.json", &[CollectorKind::FirefoxGpuActivity]),
+        ("osvgpu-wddm-umd.dll.trust.json", &[CollectorKind::FirefoxGpuActivity]),
+        (
+            "osvgpu-shader-compiler.dll.trust.json",
+            &[CollectorKind::FirefoxGpuActivity],
+        ),
         ("normalized.json", &[CollectorKind::FirefoxGpuActivity]),
         (
             "capture.json",
@@ -374,25 +436,38 @@ pub fn execute<T: Read + Write>(
         ),
         ("native-payload.jsonl", &[CollectorKind::FirefoxGpuActivity]),
     ];
-    // Publish only files from this exclusive acquisition. An early refusal
-    // can leave an older attempt directory at the requested path.
-    if attempt_started {
-        for (name, collectors) in report_bindings {
-            match std::fs::read(path.join(name)) {
-                Ok(bytes) => inputs.push(input(request, name, bytes, collectors)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+    for (name, collectors) in report_bindings {
+        let Some(seal) = inventory.get(name) else { continue };
+        let mut captured = input(request, name, Vec::new(), collectors);
+        captured.inventory.sha256.clone_from(&seal.sha256);
+        captured.inventory.bytes = seal.bytes;
+        match std::fs::File::open(path.join(name)) {
+            Ok(file) => {
+                file.take(seal.bytes + 1).read_to_end(&mut captured.bytes)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        inputs.push(captured);
+    }
+    let check_retained = || {
+        for (name, seal) in &inventory {
+            let file = std::fs::File::open(path.join(name));
+            let matches = file.is_ok_and(|file| {
+                file.metadata().is_ok_and(|meta| meta.len() == seal.bytes)
+                    && crate::sha256(file.take(seal.bytes + 1)).is_ok_and(|digest| digest == seal.sha256)
+            });
+            if !matches {
+                return Err(Judgment::new(
+                    Outcome::Invalid,
+                    format!("retained Firefox evidence changed: {name}"),
+                ));
             }
         }
-    }
-    let missing = || match strict.outcome {
-        Outcome::Pass => Judgment::new(Outcome::Infra, "required Firefox collector verdict missing"),
-        outcome => Judgment::new(outcome, &strict.reason),
+        Ok(())
     };
-    let mut canvas_report = Some(canvas_report.unwrap_or_else(missing));
-    let mut launch_report = Some(launch_report.unwrap_or_else(missing));
-    let mut strict_report = Some(strict);
-    let output = qualification::dispatch(
+    let mut pci = None;
+    let mut output = qualification::dispatch_checked(
         request,
         Capture {
             plan: request.plan,
@@ -401,17 +476,54 @@ pub fn execute<T: Read + Write>(
             inputs,
             exec: None,
         },
-        |kind, _sealed| {
+        |kind, sealed| {
             let judgment = match kind {
-                CollectorKind::VisibleCanvas => canvas_report.take(),
-                CollectorKind::FirefoxLaunchBoundary => launch_report.take(),
-                CollectorKind::FirefoxGpuActivity => strict_report.take(),
-                _ => None,
+                CollectorKind::VisibleCanvas => judge_canvas(sealed),
+                CollectorKind::FirefoxLaunchBoundary => {
+                    if context.is_none() {
+                        return Ok(acquisition_failure.as_ref().map_or_else(
+                            || Judgment::new(Outcome::Infra, "missing launch acquisition"),
+                            |failure| Judgment::new(failure.outcome, &failure.reason),
+                        ));
+                    }
+                    launch_input(sealed).and_then(|input| {
+                        firefox_launch_boundary::collect(&input)
+                            .map(|report| with_detail("verified native launch boundary", json!(report)))
+                            .map_err(|error| Failure::Invalid(error.0))
+                    })
+                }
+                CollectorKind::FirefoxGpuActivity => match &context {
+                    Some(context) => judge_activity(context, sealed).map(|activity| {
+                        pci = activity
+                            .first()
+                            .and_then(|row| row.pci.strip_prefix("10de:"))
+                            .and_then(|id| u16::from_str_radix(id, 16).ok());
+                        with_detail(
+                            "verified strict hardware activity",
+                            json!(
+                                activity
+                                    .iter()
+                                    .map(|row| json!({"luid":row.luid,"pci":row.pci,"samples":row.samples}))
+                                    .collect::<Vec<_>>()
+                            ),
+                        )
+                    }),
+                    None => Err(Failure::Infra("missing strict Firefox acquisition".into())),
+                },
+                _ => Err(Failure::Infra("unknown Firefox collector".into())),
             };
-            judgment.ok_or_else(|| io::Error::other("missing Firefox collector judgment"))
+            Ok(judgment.unwrap_or_else(verdict))
         },
         &mut publish,
+        Some(&check_retained),
     )?;
+    if let Some((first, complete)) = completed {
+        match renderer(&first, &complete, pci.unwrap_or_default()) {
+            Ok(name) if output.judgment.outcome == Outcome::Pass => output.judgment.detail["renderer"] = json!(name),
+            Ok(_) => {}
+            Err(error) => qualification::take_worse(&mut output.judgment, verdict(error)),
+        }
+    }
     publish(
         format!("evidence/tests/{}/qualification.json", request.custody.test),
         &qualification::plan_report(Some(request.custody), request.plan, &output.judgment)?,

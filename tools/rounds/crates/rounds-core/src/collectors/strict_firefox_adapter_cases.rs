@@ -619,10 +619,10 @@ fn plan_checkpoint(replies: &mut Replies, marker: &str, webgl: u8, birth: u64, i
     } else {
         rgba.repeat(index + 1)
     });
-    meta["page"]["renderer"] = json!(if case == "plan-renderer" {
-        "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11)"
-    } else {
-        RENDERER
+    meta["page"]["renderer"] = json!(match (case, index) {
+        ("plan-renderer", _) => "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11)",
+        ("plan-renderer-disagreement", 0) => "ANGLE (NVIDIA, Open Source vGPU WDDM Miniport Direct3D11 vs_4_1 ps_4_1)",
+        _ => RENDERER,
     });
     let wire = |side: &str| {
         let mut window = meta[side].clone();
@@ -735,8 +735,18 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
     let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
     let state = acquisition.state;
     let output = state.tmp().join("published");
+    let retained_etl = acquisition.attempt.evidence_dir.join("kernel.etl");
+    let original_etl = row["trace"]["kernel.etl"].as_str().unwrap().as_bytes();
+    let mut substituted = false;
     let source = "file:///W:/tests/job/out/angle.html";
     let (judgment, reports) = firefox::execute(&mut client, &request, acquisition, source, |path, bytes, _kind| {
+        if case == "plan-substituted-etl" && path.ends_with("/kernel.etl") {
+            assert_eq!(bytes, original_etl);
+            // The registry has judged the sealed inputs and is publishing
+            // evidence. Replace the retained file without changing its size.
+            state.write(&retained_etl, &vec![b'x'; original_etl.len()])?;
+            substituted = true;
+        }
         state.write(output.join(path), bytes)
     })
     .unwrap();
@@ -752,6 +762,14 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
         )
         .unwrap()
     };
+    if case == "plan-substituted-etl" {
+        assert!(substituted);
+        assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
+        assert_eq!(judgment.reason, "retained Firefox evidence changed: kernel.etl");
+        assert!(reports.is_empty());
+        assert!(!output.join("evidence/collectors").exists());
+        return;
+    }
     assert_eq!(reports.len(), 3);
     let canvas = report("visible_canvas");
     let launch = report("firefox_launch_boundary");
@@ -778,8 +796,11 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             assert_eq!(canvas["judgment"]["outcome"], "fail");
             assert_eq!(strict["judgment"]["outcome"], "pass");
         }
-        "plan-readback-first" | "plan-readback-last" | "plan-renderer" => {
+        "plan-readback-first" | "plan-readback-last" | "plan-renderer" | "plan-renderer-disagreement" => {
             assert_eq!(judgment.outcome, Outcome::Fail, "{}", judgment.reason);
+            if case == "plan-renderer-disagreement" {
+                assert_eq!(judgment.reason, "wrong or inconsistent Firefox renderer");
+            }
             assert_eq!(canvas["judgment"]["outcome"], "pass", "{canvas}");
             assert_eq!(strict["judgment"]["outcome"], "pass");
         }
@@ -852,6 +873,8 @@ replay!(
     qualification_registry_first_readback: "plan-readback-first",
     qualification_registry_final_readback: "plan-readback-last",
     qualification_registry_renderer: "plan-renderer",
+    qualification_registry_renderer_disagreement: "plan-renderer-disagreement",
+    qualification_registry_substituted_etl: "plan-substituted-etl",
     qualification_registry_stale: "plan-stale",
     qualification_registry_stale_receipt: "plan-stale-receipt",
     qualification_registry_owner: "plan-owner",

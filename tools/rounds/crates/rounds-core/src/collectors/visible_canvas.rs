@@ -18,7 +18,7 @@ const YELLOW: Pixel = [255, 255, 0];
 const WHITE: Pixel = [255; 3];
 const BLACK: Pixel = [0; 3];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     webgl: u8,
