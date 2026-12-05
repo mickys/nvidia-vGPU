@@ -1,4 +1,5 @@
 use super::*;
+use crate::display_worker_checks::{budget, validate_console, worker_output_usable};
 use rounds_core::desktop_qualification::{
     self as plan, Desktop, Display, DisplayConsole, Mode, Observations, PaintConsole, Resolution, Topology,
     WorkerReceipt, Workload,
@@ -15,6 +16,7 @@ struct WorkerRequest {
     session_id: u32,
     adapter: Option<u64>,
     budget_ms: u64,
+    recovery: PathBuf,
 }
 
 impl Windows {
@@ -55,6 +57,7 @@ impl Windows {
             adapter,
             session_id,
             budget_ms: budget.as_millis() as u64,
+            recovery: self.root.join(format!("display-{}-{session_id}", self.boot_id)),
         };
         let output = process::execute(
             Exec {
@@ -74,7 +77,7 @@ impl Windows {
             timeout,
             None,
         )?;
-        if output.exit_code != 0 || output.stdout_truncated || !session_matches() {
+        if !worker_output_usable(output.exit_code, output.stdout_truncated, session_matches()) {
             return Err(io::Error::other(format!(
                 "display worker failed or lost its console: {}",
                 ops::text(&output.stderr)
@@ -101,17 +104,14 @@ fn run_worker(input: &str) -> io::Result<()> {
     let start = Instant::now();
     let request: WorkerRequest = serde_json::from_str(input)?;
     let session_id = desktop::process_session(std::process::id())?;
-    if request.session_id != session_id || process::console() != Some(session_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "interactive console mismatch",
-        ));
-    }
+    validate_console(request.session_id, session_id, process::console())?;
     capture::per_monitor_dpi()?;
     let mut console = Console {
         adapter: request.adapter,
         deadline: start + Duration::from_millis(request.budget_ms),
+        recovery: request.recovery,
     };
+    console.recover()?;
     let observations = match request.workload {
         Workload::DesktopUpdates { display } => {
             Observations::DesktopUpdates(plan::desktop_updates(&mut console, &display)?)
@@ -131,16 +131,46 @@ fn run_worker(input: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn budget(deadline: Instant, required: Duration) -> io::Result<()> {
-    if deadline.saturating_duration_since(Instant::now()) <= required {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "display workload deadline"));
-    }
-    Ok(())
-}
-
 struct Console {
     adapter: Option<u64>,
     deadline: Instant,
+    recovery: PathBuf,
+}
+
+impl Console {
+    fn recover(&mut self) -> io::Result<()> {
+        let saved = match fs::read(self.recovery.with_extension("topology")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mode = (|| {
+            let bytes = match fs::read(self.recovery.with_extension("mode")) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let (device, saved): (String, configuration::DevMode) = serde_json::from_slice(&bytes)?;
+            self.restore_mode(&device, saved)
+        })();
+        self.restore_configuration(saved).and(mode)
+    }
+
+    fn save_recovery(&self, extension: &str, state: &impl Serialize) -> io::Result<()> {
+        let staged = self.recovery.with_extension("new");
+        let mut file = fs::File::create(&staged)?;
+        serde_json::to_writer(&mut file, state)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(staged, self.recovery.with_extension(extension))
+    }
+
+    fn remove_recovery(&self, extension: &str) -> io::Result<()> {
+        match fs::remove_file(self.recovery.with_extension(extension)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 impl PaintConsole for Console {
@@ -168,11 +198,15 @@ impl DisplayConsole for Console {
 
     fn save_configuration(&mut self) -> io::Result<Self::Configuration> {
         budget(self.deadline, Duration::ZERO)?;
-        configuration::Configuration::read()
+        let saved = configuration::Configuration::read()?;
+        self.save_recovery("topology", &saved)?;
+        Ok(saved)
     }
 
     fn restore_configuration(&mut self, saved: Self::Configuration) -> io::Result<()> {
-        saved.restore()
+        saved.restore()?;
+        self.remove_recovery("mode")?;
+        self.remove_recovery("topology")
     }
 
     fn observe(&mut self) -> io::Result<Desktop> {
@@ -230,7 +264,9 @@ impl DisplayConsole for Console {
 
     fn save_mode(&mut self, device: &str) -> io::Result<Self::SavedMode> {
         budget(self.deadline, Duration::ZERO)?;
-        configuration::DevMode::current(device)
+        let saved = configuration::DevMode::current(device)?;
+        self.save_recovery("mode", &(device, &saved))?;
+        Ok(saved)
     }
 
     fn change_mode(&mut self, device: &str, size: Resolution, test: bool) -> io::Result<i32> {
@@ -242,7 +278,7 @@ impl DisplayConsole for Console {
     fn restore_mode(&mut self, device: &str, mut saved: Self::SavedMode) -> io::Result<()> {
         let result = saved.restore(device);
         if result == 0 {
-            Ok(())
+            self.remove_recovery("mode")
         } else {
             Err(io::Error::other(format!("mode restoration returned {result}")))
         }

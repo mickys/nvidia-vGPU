@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod display_worker_checks;
+
 #[cfg(windows)]
 mod win32;
 

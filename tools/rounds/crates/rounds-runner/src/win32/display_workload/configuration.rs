@@ -2,7 +2,7 @@ use super::*;
 use std::mem::size_of;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 struct Luid {
     low: u32,
     high: i32,
@@ -15,7 +15,7 @@ impl Luid {
 }
 
 #[repr(C)]
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct PathSource {
     adapter: Luid,
     id: u32,
@@ -24,7 +24,7 @@ struct PathSource {
 }
 
 #[repr(C)]
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct PathTarget {
     adapter: Luid,
     id: u32,
@@ -39,7 +39,7 @@ struct PathTarget {
 }
 
 #[repr(C)]
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct PathInfo {
     source: PathSource,
     target: PathTarget,
@@ -47,7 +47,7 @@ struct PathInfo {
 }
 
 #[repr(C)]
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct ModeInfo {
     kind: u32,
     id: u32,
@@ -67,6 +67,7 @@ struct SourceName {
 
 // DEVMODEW's first union uses the display arm (position, orientation, fixed output).
 #[repr(C)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct DevMode {
     name: [u16; 32],
     spec_version: u16,
@@ -130,6 +131,7 @@ fn status(result: i32) -> io::Result<()> {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 pub(super) struct Configuration {
     paths: Vec<PathInfo>,
     modes: Vec<ModeInfo>,

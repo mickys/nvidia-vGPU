@@ -27,6 +27,7 @@ enum QualificationCase {
     UpdatesIdleFail,
     UpdatesWrongBoot,
     UpdatesWrongSession,
+    ChangesWrongKind,
     ChangesFail,
     DwmPass,
     DwmZero,
@@ -76,6 +77,7 @@ impl Q {
                 | Self::UpdatesWrongBoot
                 | Self::UpdatesWrongSession
                 | Self::ChangesFail
+                | Self::ChangesWrongKind
         )
     }
 
@@ -1040,7 +1042,7 @@ collectors = ["dwm_soak"]
             text
         };
         let text = if case.is_display() {
-            let checked_in = if case == Q::ChangesFail {
+            let checked_in = if matches!(case, Q::ChangesFail | Q::ChangesWrongKind) {
                 include_str!("../../../../../../windrivers2/tests/display-changes.test.toml")
             } else {
                 include_str!("../../../../../../windrivers2/tests/desktop-updates.test.toml")
@@ -1354,6 +1356,7 @@ fn display_workloads_use_ordinary_manifest_dispatch() {
         (Q::UpdatesWrongBoot, Status::Infra, TestStatus::Infra),
         (Q::UpdatesWrongSession, Status::Infra, TestStatus::Infra),
         (Q::ChangesFail, Status::Fail, TestStatus::Fail),
+        (Q::ChangesWrongKind, Status::Infra, TestStatus::Infra),
     ] {
         let mut calls = NORMAL.to_vec();
         calls[11] = "desktop";
