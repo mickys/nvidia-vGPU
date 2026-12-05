@@ -24,9 +24,9 @@ lines = 302
 purpose = "Evaluate visible canvas evidence from desktop screenshots independently of browser readback."
 callers = ["doc:windrivers2/tests/browser/README.md"]
 dest_kind = "collector"
-dest_detail = "Firefox qualification visible canvas verdict"
+dest_detail = "Firefox qualification visible canvas verdict. Evidence: qualification_registry_first_pixels and qualification_registry_final_pixels, c37acce1f, exercise the two checkpoint PNG verdicts. The browser orchestration row below tracks the production caller."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/browser/run-firefox-qualification.ps1"
@@ -112,9 +112,9 @@ lines = 284
 purpose = "Validate the UMD sweep list and run each replay with its required arguments and fixtures."
 callers = []
 dest_kind = "c-test"
-dest_detail = "C inventory suite via test and test-c, and bounded C replay via offline-goals and umd-sweep"
+dest_detail = "C inventory suite via test and test-c, and bounded C replay via offline-goals and umd-sweep. Evidence: sweep_receipt_distinguishes_replay_failures_from_infrastructure_failures and the C inventory/recipe proof (68f535a6b). Batch 18's matching-tree offline-goals ran c_run_umd_sweep and passed all 40 cases."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_active_display_paths.py"
@@ -252,9 +252,9 @@ lines = 773
 purpose = "Test bounded paint evidence recovery and guest orchestration under partial writes and failures."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rounds run now pulls generic evidence. PT-35 guest evidence and PT-36 desktop-paint verdict and recovery receipts remain pending."
+dest_detail = "Rust desktop-paint recovery and guest transport. Evidence: paint_pt39_18_receipt_matrix (0971b0673) and paint_wire_replays_pt39_18 (ac65f779d) cover the port and transport."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_dwm_soak.py"
@@ -263,9 +263,9 @@ lines = 134
 purpose = "Check DWM soak parsing and verdicts under clean use, process restart and PID reuse."
 callers = ["doc:windrivers2/notes/dwm-soak-20261129.md"]
 dest_kind = "tool-command"
-dest_detail = "Runner-check desktop observations landed. PT-36 still owns the soak verdict and PT-19 the required receipt coverage."
+dest_detail = "Managed DWM soak dispatch and desktop observations. Evidence: dwm_soak_ordinary_manifest_dispatch (14ff0a11b) and dwm_gpu_series_sum_by_pid_and_full_luid_without_inventing_zero (a521c3f20) exercise the managed test and sample semantics."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_fb_profile_pair.py"
@@ -286,9 +286,9 @@ lines = 371
 purpose = "Test Firefox GPU activity attribution and reject mismatched or stale identities."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of the Firefox qualification GPU activity verdict. Pending PT-36 Firefox qualification and PT-21 collector binding."
+dest_detail = "Rust tests of the Firefox qualification GPU activity verdict. Evidence: firefox_gpu_activity::tests::legacy_recordings (a623c9e66), legacy_strict_activity_recordings (c9aa48db7) and managed_rejects_wrong_catalog (4b3d8345c, updated in 2f36b191c). The normal Firefox caller gap is on PT-36."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_firefox_launch_boundary.py"
@@ -297,9 +297,9 @@ lines = 160
 purpose = "Replay serialized launch boundary fixtures and reject inconsistent ETL and CI receipts."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of the Firefox launch boundary verdict. Pending PT-36 Firefox launch boundary."
+dest_detail = "Rust tests of the Firefox launch boundary verdict. Evidence: firefox_launch_boundary_cases::legacy_recordings, rejects_kernel_and_ci_mutants and rejects_native_receipt_mutants (c9aa48db7)."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_flip_contract.py"
@@ -413,9 +413,9 @@ lines = 94
 purpose = "Exercise valid WoW64 receipts and reject wrong adapters, fallback and missing native draws."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rust tests of wow64_native_run_identity. Awaiting collector merge, PT-24 WoW64 inventory/manifest and PT-21 evidence binding."
+dest_detail = "Rust tests of wow64_native_run_identity. Evidence: wow64_native_run_identity::tests::replay (7ef61020d) covers the eight legacy tests and 16 recorded outcomes. Carry managed PT-24 inventory and PT-21 receipt binding to the #500 WoW64 native run identity and loaded UMD/compiler proof workload. The replay helper is exercised by eight named_cases! tests."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_admission.py"
@@ -605,9 +605,9 @@ lines = 49
 purpose = "Attach the authored NAK probe to a scratch Mesa source tree."
 callers = ["doc:windrivers2/PLAN.md"]
 dest_kind = "tool-command"
-dest_detail = "NAK probe build fixture setup. Pending PT-07 compiler tooling disposition. A replacement attachment contract would require an architect decision."
+dest_detail = "NAK probe build fixture setup. Evidence: attach_and_full_preserve_legacy_target_and_setup_contract (11e0bf5ef) exercises the §4.4 private Mesa attach mode. Pin and archive-link fixes are in b3c0d185d."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/bc_decode_check.py"
@@ -729,9 +729,9 @@ lines = 124
 purpose = "Check Edge's GPU module identity and repeated visible WebGL pixel updates."
 callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md", "doc:windrivers2/notes/g03-flip-modes-20261129.md"]
 dest_kind = "guest-runner"
-dest_detail = "Edge desktop qualification plan and interactive capture"
+dest_detail = "Edge desktop qualification plan and interactive capture. Evidence: edge_manifest_is_selectable_with_the_job_page and managed_edge_adapter_uses_the_start_request_id, c1b940484, cover selection and managed acquisition. ARCH-5 supplies the pixel verdict. #500 retains live Edge parity."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_desktop_updates.ps1"
@@ -762,9 +762,9 @@ lines = 298
 purpose = "Join Firefox process and GPU Engine records to same-boot DXGI adapter identity."
 callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py"]
 dest_kind = "collector"
-dest_detail = "Firefox qualification GPU activity verdict"
+dest_detail = "Firefox qualification GPU activity verdict. Evidence: firefox_gpu_activity::tests::legacy_recordings (a623c9e66) and legacy_strict_activity_recordings (c9aa48db7) cover the judgment. qualification_registry_activity_required (c37acce1f) requires strict evidence at the plan boundary."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_firefox_launch_boundary.py"
@@ -773,9 +773,9 @@ lines = 159
 purpose = "Validate Firefox launch journal identity and retained ETL and Code Integrity boundaries."
 callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py", "import:windrivers2/tools/check_firefox_gpu_activity.py", "script:windrivers2/tests/test_firefox_launch_boundary.py"]
 dest_kind = "collector"
-dest_detail = "Firefox launch boundary verdict"
+dest_detail = "Firefox launch boundary verdict. Evidence: firefox_launch_boundary_cases::legacy_recordings (c9aa48db7) and qualification_registry_launch_required (c37acce1f) cover the checker and required receipt."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/check_flip_order.py"
@@ -920,9 +920,9 @@ lines = 168
 purpose = "Configure a dedicated Mesa cross build for the Windows shader compiler."
 callers = ["doc:windrivers2/PLAN.md", "doc:windrivers2/tests/browser/README.md"]
 dest_kind = "tool-command"
-dest_detail = "Windows Mesa compiler build configuration. Pending PT-07 compiler provisioning disposition. No frozen Mesa cross-config generator contract."
+dest_detail = "Windows Mesa compiler build configuration. Evidence: attach_and_full_preserve_legacy_target_and_setup_contract and standalone_archive_patch_meson_and_definitions_are_deterministic (11e0bf5ef) cover private cross setup; b3c0d185d completes backend pin checks."
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/correlate_present_phase.py"
@@ -1031,7 +1031,7 @@ lines = 210
 purpose = "Drive Start, Search, Settings and window drag interactions and log their visible outcomes."
 callers = ["script:windrivers2/tools/dwm_soak.py"]
 dest_kind = "guest-runner"
-dest_detail = "DWM soak interactive workload"
+dest_detail = "DWM soak interactive workload. Close-out #528: open because the audit-cited parses_only_boot_scoped_faults_and_keeps_application_identity test (a521c3f20) is absent at b1437833b. dwm_soak_ordinary_manifest_dispatch exists and covers the shell bracket."
 owner_card = "PT-36"
 status = "open"
 
@@ -1042,9 +1042,9 @@ lines = 49
 purpose = "Read Edge DevTools GPU information including ANGLE renderer and workarounds."
 callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md"]
 dest_kind = "guest-runner"
-dest_detail = "Edge GPU information capture"
+dest_detail = "Edge GPU information capture. Evidence: managed_edge_adapter_uses_the_start_request_id (c1b940484) exercises the deployed managed reply path. SystemInfo observation landed in 93f1277a8; 160eaa44c completes the verified pin follow-up."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/extract_gl_fragment.py"
@@ -1244,20 +1244,22 @@ lines = 66
 purpose = "Recover fully written desktop paint samples after the timed probe is reaped."
 callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py", "import:windrivers2/tools/run_desktop_paint.py", "import:windrivers2/tools/run_desktop_paint_guest.py"]
 dest_kind = "collector"
-dest_detail = "desktop paint recovery verdict"
+dest_detail = "desktop paint recovery verdict. Evidence: paint_dead_owner_retry_and_quarantine_release (0971b0673) and paint_wire_recovery_checks_job_and_guest_before_readback (ac65f779d) cover case 4 and its relay."
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/replay_compiler_build.py"
 kind = "py"
 lines = 43
 purpose = "Relink a Windows shader compiler from candidate sources using existing Mesa build objects."
-callers = ["script:windrivers2/tools/umd_sweep.sh"]
-dest_kind = "tool-command"
-dest_detail = "Gate offline-goals landed. PT-12 main gate proof and PT-43 disposition of the live umd_sweep.sh caller are pending under DESIGN §15.2 item 4."
+callers = []
+dest_kind = "obsolete"
+dest_detail = "DESIGN §§4.4, 6.4 step 5 and 15.2 item 4. Former operator caller: windrivers2/tools/umd_sweep.sh, retained for PT-43."
 owner_card = "PT-39"
-status = "open"
+status = "verified"
+reason = "68f535a6b switches the documented sweep entry to the inventory-driven C sweep and verified toolchain compiler. The matching-tree Batch 18 offline-goals trace runs the C inventory and runner with pinned DLL SHA-256 5a9323ede05632b0bb75d2c61bafa34de74fff4e0a765b4d3cc0604594b999e9 without invoking the retained wrapper or Python relinker."
+evidence = "CLOSEOUT/PT36-PT39.report.md (reviewed obsolete disposition); BATCH18/integrate-20261205T092801Z/logs/gate-evidence/evidence/gate/offline-goals/umd-sweep.log"
 
 [[script]]
 path = "windrivers2/tools/replay_shader_capture.py"
