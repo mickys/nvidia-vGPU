@@ -220,7 +220,7 @@ fn start(
     slot: &str,
     deadline: Instant,
     mut proceed: impl FnMut(Duration) -> io::Result<bool>,
-    mut retry_allowed: impl FnMut() -> io::Result<bool>,
+    mut host_clear: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<(Class, Outcome)> {
     let path = format!("jobs/{job}/boot.json");
     let mut boot = Boot {
@@ -306,6 +306,8 @@ fn start(
                 let reply = reply.as_ref().unwrap();
                 if !outcome.capture(state, request, (job, slot), attempt, class, &reply.data["start"]) {
                     terminal = Class::Failed;
+                } else if class == Class::Running && !host_clear()? {
+                    terminal = Class::Uncertain;
                 } else if class == Class::Running && !hard_stop(request, slot) {
                     outcome.events.push(event(
                         "host-command-failed",
@@ -342,7 +344,7 @@ fn start(
         if n == ATTEMPTS || !matches!(terminal, Class::Ended | Class::Running) {
             return Ok((terminal, outcome));
         }
-        if !retry_allowed()? {
+        if !host_clear()? {
             return Ok((terminal, outcome));
         }
     }
@@ -1051,25 +1053,43 @@ mod tests {
 
     #[test]
     fn xid_at_failed_boot_boundary_quarantines_before_retry() {
+        check_failed_boot_journal("retry-xid", false, true);
+    }
+
+    #[test]
+    fn readiness_timeout_xid_captures_and_quarantines_before_hard_stop() {
+        check_failed_boot_journal("readiness-xid", true, true);
+    }
+
+    #[test]
+    fn readiness_timeout_without_xid_captures_stops_and_retries() {
+        check_failed_boot_journal("readiness-clear", true, false);
+    }
+
+    fn check_failed_boot_journal(name: &str, readiness_timeout: bool, xid: bool) {
         use rounds_core::host::xid::{Feed, Row};
         use rounds_core::job::Measurement;
         use rounds_core::queue::{SlotBackend, run_local_with};
         use rounds_core::result::{Document, Pending};
         use std::collections::{BTreeMap, VecDeque};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
 
         const MDEV: &str = "d09191a1-9f2a-4b1e-aa85-1eb870637d73";
         const XID: &str = "NVRM: Xid (PCI:0000:01:00): 43, pid=123";
         struct Journal {
             slots: BTreeMap<String, String>,
-            boundary: u32,
+            boundary: Arc<AtomicU32>,
+            xid: bool,
             rows: VecDeque<Row>,
         }
         impl Feed for Journal {
             fn begin_boundary(&mut self) -> io::Result<()> {
-                self.boundary += 1;
-                let (message, historical) = match self.boundary {
+                let (message, historical) = match self.boundary.fetch_add(1, Ordering::SeqCst) + 1 {
                     1 => (format!("nvidia-vgpu-mgr[123]: started {MDEV}"), true),
-                    2 => (XID.into(), false),
+                    2 if self.xid => (XID.into(), false),
                     _ => return Ok(()),
                 };
                 self.rows.push_back(Row {
@@ -1090,7 +1110,12 @@ mod tests {
             }
         }
 
-        struct Backend<'a>(&'a State);
+        struct Backend<'a> {
+            state: &'a State,
+            boundary: Arc<AtomicU32>,
+            readiness_timeout: bool,
+            xid: bool,
+        }
         impl SlotBackend for Backend<'_> {
             fn slots(&self) -> &[&str] {
                 &["c04"]
@@ -1101,7 +1126,8 @@ mod tests {
             fn journal(&self, _: &str) -> io::Result<Option<Box<dyn Feed>>> {
                 Ok(Some(Box::new(Journal {
                     slots: [("c04".into(), MDEV.into())].into(),
-                    boundary: 0,
+                    boundary: Arc::clone(&self.boundary),
+                    xid: self.xid,
                     rows: VecDeque::new(),
                 })))
             }
@@ -1109,15 +1135,42 @@ mod tests {
                 unreachable!()
             }
             fn execute(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                let mut stopped = false;
                 start_leased(
-                    self.0,
+                    self.state,
                     &mut |args, _| {
                         Ok(match args {
+                            ["child", "start", "c04", "--job", JOB, "--attempt", "1"] if self.readiness_timeout => {
+                                let mut reply = failed(1, "kept-running", "running", "running (booted)");
+                                reply.data["start"]["failure_kind"] = json!(StartFailureKind::ReadinessDeadline);
+                                reply.data["start"]["screenshot"] = json!("screenshot.png");
+                                reply.data["start"]["screenshot_mime"] = json!("image/png");
+                                reply
+                            }
                             ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
                                 failed(3, "tpm-stopped", "shut off", "shut off (shutdown)")
                             }
                             ["get", path] if path.contains("/start-1/") => evidence(path),
-                            _ => panic!("unexpected host call before Xid quarantine: {args:?}"),
+                            ["child", "stop", "c04", "--hard"] if !self.xid && !stopped => {
+                                assert_eq!(
+                                    self.boundary.load(Ordering::SeqCst),
+                                    2,
+                                    "hard stop preceded the Xid sample"
+                                );
+                                assert!(
+                                    self.state
+                                        .path(format!("runs/{JOB}/evidence/host/start-1/screenshot.png"))
+                                        .unwrap()
+                                        .is_file()
+                                );
+                                stopped = true;
+                                reply(0, Value::Null)
+                            }
+                            ["child", "start", "c04", "--job", JOB, "--attempt", "2"] if !self.xid && stopped => {
+                                assert_eq!(self.boundary.load(Ordering::SeqCst), 3, "retry preceded the Xid sample");
+                                reply(0, Value::Null)
+                            }
+                            _ => panic!("unexpected host call {args:?}"),
                         })
                     },
                     &slots[0],
@@ -1126,7 +1179,7 @@ mod tests {
             }
         }
 
-        let fixture = Fixture::new("retry-xid");
+        let fixture = Fixture::new(name);
         let state = &fixture.1;
         state.json("state/custody.json", &json!({})).unwrap();
         let mut draft: Document =
@@ -1136,7 +1189,12 @@ mod tests {
         draft.request = json!({"action":"start","slot":"c04"});
         let result = run_local_with(
             state,
-            &Backend(state),
+            &Backend {
+                state,
+                boundary: Arc::new(AtomicU32::new(0)),
+                readiness_timeout,
+                xid,
+            },
             Pending::from(&draft),
             None,
             || {
@@ -1154,6 +1212,23 @@ mod tests {
             || panic!("fixture unexpectedly refused local admission"),
         )
         .unwrap();
+        if readiness_timeout {
+            let failure = &result.infra_events[0];
+            assert_eq!(failure.kind, "first-boot-failed");
+            assert_eq!(failure.detail["files"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                failure.evidence.as_deref(),
+                Some("evidence/host/start-1/screenshot.png")
+            );
+        }
+        let slot: Value =
+            serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
+        if !xid {
+            assert_eq!(result.status, Status::Pass);
+            assert_eq!(result.block["child"]["attempts"], 2);
+            assert_ne!(slot["state"], "quarantined");
+            return;
+        }
         assert_eq!(result.status, Status::Quarantined);
         assert_eq!(result.summary, "xid");
         assert_eq!(result.block["child"]["attempts"], 1);
@@ -1162,8 +1237,6 @@ mod tests {
             fs::read_to_string(state.path(format!("runs/{JOB}/{}", journal.path)).unwrap()).unwrap(),
             XID,
         );
-        let slot: Value =
-            serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
         assert_eq!(slot["state"], "quarantined");
         assert_eq!(slot["quarantine"]["xid"], 43);
     }
