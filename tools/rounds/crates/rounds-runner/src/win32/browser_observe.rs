@@ -228,7 +228,12 @@ impl<'a> Observer<'a> {
         let members = self.members()?;
         let root = self.root(&members)?;
         let mut result = match selector {
-            DwmShell { .. } | DwmEnd { .. } => {
+            DwmShell { .. }
+            | DwmEnd { .. }
+            | WindowDrag { .. }
+            | FlipArm { .. }
+            | FlipLogon
+            | FlipDiagnostics { .. } => {
                 return Err(Failure::new(
                     ErrorCode::BadRequest,
                     "DWM selector is not a browser observation",

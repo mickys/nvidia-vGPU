@@ -23,6 +23,17 @@ const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QualificationCase {
+    DragPass,
+    DragFailedMove,
+    DragWrongBoot,
+    DragWrongSession,
+    FlipPass,
+    FlipStaleHello,
+    FlipStuck,
+    FlipWrongLogon,
+    FlipWrongDiagnostics,
+    FlipWrongDevice,
+    FlipWrongDriver,
     DwmPass,
     DwmZero,
     DwmMissing,
@@ -63,6 +74,36 @@ enum QualificationCase {
 use QualificationCase as Q;
 
 impl Q {
+    fn drag(self) -> bool {
+        matches!(
+            self,
+            Self::DragPass | Self::DragFailedMove | Self::DragWrongBoot | Self::DragWrongSession
+        )
+    }
+
+    fn flip(self) -> bool {
+        matches!(
+            self,
+            Self::FlipPass
+                | Self::FlipStaleHello
+                | Self::FlipStuck
+                | Self::FlipWrongLogon
+                | Self::FlipWrongDiagnostics
+                | Self::FlipWrongDevice
+                | Self::FlipWrongDriver
+        )
+    }
+
+    fn checked_manifest(self) -> Option<&'static str> {
+        if self.drag() {
+            Some("window-drag")
+        } else if self.flip() {
+            Some("flip-logon")
+        } else {
+            None
+        }
+    }
+
     fn is_dwm(self) -> bool {
         matches!(
             self,
@@ -201,7 +242,31 @@ impl Write for Replay<'_> {
                     crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
                 }
             }
-            if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-boot-time"]) {
+            let args = &request["args"];
+            if let Some(selector @ ("window-drag" | "flip-arm" | "flip-logon" | "flip-diagnostics")) =
+                args["observe"].as_str()
+            {
+                assert_eq!(request["op"], "desktop");
+                let call = match selector {
+                    "window-drag" => {
+                        assert_eq!(
+                            *args,
+                            json!({"observe":"window-drag","method":"setcursor","settle_ms":800})
+                        );
+                        selector.into()
+                    }
+                    "flip-arm" => format!("flip-arm-{}", args["arm"].as_str().unwrap()),
+                    "flip-diagnostics" => {
+                        assert_eq!(
+                            *args,
+                            json!({"observe":"flip-diagnostics","instance_id":"PCI","boot_start":10,"settle_ms":20_000})
+                        );
+                        selector.into()
+                    }
+                    _ => selector.into(),
+                };
+                self.calls.lock().unwrap().push(call);
+            } else if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-boot-time"]) {
                 assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
                 assert_eq!(request["args"]["session"], "system");
                 assert_eq!(request["timeout_ms"], 30_000);
@@ -581,12 +646,17 @@ impl<'a> Backend for &'a Fake<'a> {
         }
         let boot = self.connections.fetch_add(1, Ordering::Relaxed);
         let mut wire = vec![];
+        let hello_boot = if self.case == Case::Qualification(Q::FlipStaleHello) && boot == 2 {
+            1
+        } else {
+            boot
+        };
         reply(
             &mut wire,
             0,
             json!({
                 "protocol":1,"runner_tool_id":tool_id,"runner_sha256":DIGEST,"windows_build":"26100.1",
-                "boot_id":format!("{boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
+                "boot_id":format!("{hello_boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
             }),
         );
         if reconnect {
@@ -638,7 +708,12 @@ impl<'a> Backend for &'a Fake<'a> {
             }
         } else {
             let mut id = 1;
-            if boot != 2 {
+            let qualification = match self.case {
+                Case::Qualification(case) => Some(case),
+                _ => None,
+            };
+            let flip_boot = boot >= 2 && qualification.is_some_and(Q::flip);
+            if boot != 2 && !flip_boot {
                 reply(
                     &mut wire,
                     1,
@@ -656,10 +731,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 );
                 id = 3;
             }
-            if !matches!(
-                self.case,
-                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
-            ) {
+            if !flip_boot
+                && !matches!(
+                    self.case,
+                    Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
+                )
+            {
                 let precondition = if matches!(self.case, Case::Qualification(_)) {
                     json!({"ready":true})
                 } else {
@@ -745,6 +822,79 @@ impl<'a> Backend for &'a Fake<'a> {
                     reply(&mut wire, id + 5, absent.clone());
                     reply(&mut wire, id + 6, absent);
                     id += 7;
+                }
+            }
+            if let Some(case) = qualification.filter(|case| case.drag()) {
+                let attempts = if matches!(case, Q::DragWrongBoot | Q::DragWrongSession) {
+                    1
+                } else {
+                    20
+                };
+                for attempt in 0..attempts {
+                    let end = if case == Q::DragFailedMove && attempt == 0 {
+                        json!({"x":20,"y":20})
+                    } else {
+                        json!({"x":65,"y":45})
+                    };
+                    let observed_boot = if case == Q::DragWrongBoot { boot + 1 } else { boot };
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({
+                            "boot_id":format!("{observed_boot:032x}"),"session_id":if case == Q::DragWrongSession { 2 } else { 1 },
+                            "attempt":{"Observed":{"origin":{"x":20,"y":20},"end":end,"hit":2,"covered":false,
+                            "foreground":true,"hung":false,"answer_ms":0,"press_target":{"x":140,"y":32},"press_cursor":{"x":140,"y":32},
+                            "button_down":true,"press_loop":{"moving":false,"capture":true},"mid_loop":{"moving":false,"capture":false},
+                            "mid_answer_ms":0,"cursor_off":0,"accepted":161}}
+                        }),
+                    );
+                    id += 1;
+                }
+            }
+            if let Some(case) = qualification.filter(|case| case.flip()) {
+                if boot == 1 {
+                    reply(&mut wire, id, json!({"arm":if boot == 1 {"On"} else {"Off"}}));
+                    id += 1;
+                } else if case != Q::FlipStaleHello {
+                    let logon_boot = if case == Q::FlipWrongLogon { boot + 1 } else { boot };
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"boot_id":format!("{logon_boot:032x}"),"user":if case == Q::FlipStuck {None} else {Some("fixture-user")},"processes":[]}),
+                    );
+                    id += 1;
+                    if !matches!(case, Q::FlipWrongLogon | Q::FlipStuck) {
+                        let stamp = serde_json::to_vec(&json!({"boot_id":format!("{boot:032x}"),"utc":10}))?;
+                        let out = send_stream(&mut wire, id, 1, stamp.as_slice())?;
+                        let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
+                        reply(
+                            &mut wire,
+                            id,
+                            json!({"exit_code":0,"stdout_truncated":false,
+                            "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),"stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
+                        );
+                        id += 1;
+                        let recording = include_str!("../../../../tests/fixtures/drag-flip/boots.jsonl");
+                        let mut diagnostics: Value = serde_json::from_str(recording.lines().nth(boot - 2).unwrap())?;
+                        diagnostics["booted"] = json!(format!("{boot:032x}"));
+                        diagnostics["driver"] = json!(if case == Q::FlipWrongDriver { "wrong" } else { "1.0.0.0" });
+                        let observed_boot = if case == Q::FlipWrongDiagnostics {
+                            boot + 1
+                        } else {
+                            boot
+                        };
+                        reply(
+                            &mut wire,
+                            id,
+                            json!({"boot_id":format!("{observed_boot:032x}"),
+                            "instance_id":if case == Q::FlipWrongDevice {"foreign"} else {"PCI"},"diagnostics":diagnostics}),
+                        );
+                        id += 1;
+                        if case == Q::FlipPass && boot == 2 {
+                            reply(&mut wire, id, json!({"arm":if boot == 1 {"On"} else {"Off"}}));
+                            id += 1;
+                        }
+                    }
                 }
             }
             if let Case::Qualification(case) = self.case
@@ -920,11 +1070,17 @@ fn check_run(
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
-    let mut plan = plans(source, Selection::Tests(TEST), None, cold)
+    let selected = match case {
+        Case::Qualification(case) => case.checked_manifest().unwrap_or(TEST),
+        _ => TEST,
+    };
+    let mut plan = plans(source, Selection::Tests(selected), None, cold)
         .unwrap()
         .remove("default")
         .unwrap();
-    if let Case::Qualification(case) = case {
+    if let Case::Qualification(case) = case
+        && selected == TEST
+    {
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
         let text = include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
             .lines()
@@ -992,6 +1148,20 @@ collectors = ["dwm_soak"]
             } else {
                 BTreeSet::new()
             }
+        );
+    }
+    if case == Case::Qualification(Q::FlipStuck) {
+        let path = source.join("windrivers2/tests/flip-logon.test.toml");
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace(r#""--block", "1""#, r#""--block", "1", "--logon-limit-s", "1""#);
+        let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
+        plan.manifests.insert(
+            selected.into(),
+            (
+                TestManifest::parse(&path, &text, &profiles).unwrap(),
+                crate::sha256(text.as_bytes()).unwrap(),
+            ),
         );
     }
     let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
@@ -1096,7 +1266,48 @@ collectors = ["dwm_soak"]
     let written = Document::decode(&fs::read(path.join("result.json")).unwrap()).unwrap();
     assert_eq!(written.status, status);
     assert!(written.verify_evidence(&path).is_empty());
-    assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    if let Case::Qualification(case) = case
+        && case.checked_manifest().is_some()
+    {
+        let read = |file| -> Value {
+            serde_json::from_slice(
+                &fs::read(path.join(format!("evidence/tests/{selected}/qualification/{file}"))).unwrap(),
+            )
+            .unwrap()
+        };
+        match case {
+            Q::DragPass | Q::DragFailedMove => {
+                let first = read("drag-1.json");
+                assert_eq!(first["Observed"]["accepted"], 161);
+                assert_eq!(first["Observed"]["end"]["x"], if case == Q::DragPass { 65 } else { 20 });
+                assert_eq!(read("drag-20.json")["Observed"]["end"]["x"], 65);
+            }
+            Q::FlipStuck => {
+                let stuck = read("stuck-boot.json");
+                assert!(stuck["user"].is_null());
+                assert_eq!(stuck["boot_id"], format!("{:032x}", 2));
+                assert!(fake.running.load(Ordering::Relaxed));
+            }
+            Q::FlipPass | Q::FlipWrongDriver => {
+                let first = read("boot-1.json");
+                assert_eq!(first["arm"], "On");
+                assert_eq!(first["diagnostics"]["Mpo3CallCountTrace"], 376);
+                assert_eq!(first["host_xid_lines"], 0);
+                assert_eq!(first["stop_before_clean"], true);
+                if case == Q::FlipPass {
+                    let second = read("boot-2.json");
+                    assert_eq!(second["arm"], "Off");
+                    assert_eq!(second["diagnostics"]["Mpo3CallCountTrace"], 0);
+                    assert_ne!(first["boot"]["booted"], second["boot"]["booted"]);
+                }
+            }
+            _ => assert!(!path.join(format!("evidence/tests/{selected}/qualification")).exists()),
+        }
+    }
+
+    if case != Case::Qualification(Q::FlipStuck) {
+        assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
+    }
     if case == Case::Qualification(Q::PaintPrelaunch) {
         let judgment: Value =
             serde_json::from_slice(&fs::read(path.join(format!("evidence/tests/{TEST}/paint/judgment.json"))).unwrap())
@@ -1912,4 +2123,75 @@ fn check_refusal(risky: bool) {
     assert!(!state.path("jobs").unwrap().exists());
     assert!(!state.path("state/queue").unwrap().exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn window_drag_checked_manifest_dispatch() {
+    for (case, status, test, attempts) in [
+        (Q::DragPass, Status::Pass, TestStatus::Pass, 20),
+        (Q::DragFailedMove, Status::Fail, TestStatus::Fail, 20),
+        (Q::DragWrongBoot, Status::Invalid, TestStatus::Invalid, 1),
+        (Q::DragWrongSession, Status::Invalid, TestStatus::Invalid, 1),
+    ] {
+        let mut calls = NORMAL.to_vec();
+        calls[11] = "desktop";
+        calls.splice(12..13, ["desktop", "window-drag"].repeat(attempts));
+        check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+    }
+}
+
+#[test]
+fn flip_logon_checked_manifest_dispatch() {
+    for (case, status, test) in [
+        (Q::FlipPass, Status::Pass, TestStatus::Pass),
+        (Q::FlipStaleHello, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipStuck, Status::Infra, TestStatus::Fail),
+        (Q::FlipWrongLogon, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipWrongDiagnostics, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipWrongDevice, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipWrongDriver, Status::Fail, TestStatus::Fail),
+    ] {
+        let mut calls = NORMAL[..11].to_vec();
+        calls.extend(["desktop", "desktop", "flip-arm-On", "Stop", "Start", "hello"]);
+        if case != Q::FlipStaleHello {
+            calls.extend(["desktop", "flip-logon"]);
+            if !matches!(case, Q::FlipWrongLogon | Q::FlipStuck) {
+                calls.extend(["exec", "desktop", "flip-diagnostics"]);
+            }
+        }
+        if case == Q::FlipPass {
+            calls.extend([
+                "desktop",
+                "flip-arm-Off",
+                "Stop",
+                "Start",
+                "hello",
+                "desktop",
+                "flip-logon",
+                "exec",
+                "desktop",
+                "flip-diagnostics",
+            ]);
+        }
+        calls.extend_from_slice(if case == Q::FlipStuck {
+            &NORMAL[13..15]
+        } else {
+            &NORMAL[13..]
+        });
+        check_run(
+            Case::Qualification(case),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", false, None),
+        );
+    }
 }

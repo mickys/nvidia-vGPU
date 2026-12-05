@@ -1,0 +1,17 @@
+schema = 1
+name = "window-drag"
+qualification = "window-drag"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 3600
+risk = "user-mode"
+judged = []
+cards = [500, 522]
+cold = false
+steps = []
+collectors = []

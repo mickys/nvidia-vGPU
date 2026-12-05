@@ -81,7 +81,7 @@ impl<T: Read + Write> Console for RunnerConsole<'_, T> {
     }
 }
 
-fn runner_sample<T: Read + Write, Sample: serde::de::DeserializeOwned>(
+pub(super) fn runner_sample<T: Read + Write, Sample: serde::de::DeserializeOwned>(
     runner: &mut Client<T>,
     runner_path: &str,
     helper: &str,

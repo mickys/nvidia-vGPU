@@ -900,7 +900,8 @@ callers = ["doc:windrivers2/notes/g03-flip-soak-20261129.md", "doc:windrivers2/n
 dest_kind = "guest-runner"
 dest_detail = "desktop window drag qualification"
 owner_card = "PT-36"
-status = "open"
+status = "ported"
+evidence = "window_drag_checked_manifest_dispatch; failed_drag_with_delivered_input_is_retained_and_fails"
 
 [[script]]
 path = "windrivers2/tools/compare_tutorial07_paired_frames.py"
