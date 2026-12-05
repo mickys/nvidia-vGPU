@@ -372,3 +372,36 @@ fn corruption_after_applied_mode_fails_the_plan_and_restores() {
     assert_eq!(result.modes[0].updates.as_ref().unwrap().differences[84], 3072);
     assert_eq!(fake.resolution, None);
 }
+
+#[test]
+fn restores_mode_and_topology_when_capture_is_incomplete() {
+    let mut fake = Fake {
+        short_frame: true,
+        ..Fake::default()
+    };
+    let error = display_changes(&mut fake, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(fake.events.ends_with(&[
+        "close".into(),
+        "restore mode".into(),
+        "settle 5".into(),
+        "restore topology".into()
+    ]));
+}
+
+#[test]
+fn only_the_bound_adapter_luid_can_select_a_display() {
+    use serde_json::json;
+    let mut observed = json!({"adapters": [
+        {"instance_id": "other", "luid": "00000000:00000001", "luid_error": null},
+        {"instance_id": "PCI", "luid": "fffffffe:00001234", "luid_error": null}
+    ]});
+    assert_eq!(adapter_luid(&observed, "pci"), Some(0xfffffffe00001234));
+    assert_eq!(adapter_luid(&observed, "absent"), None);
+    observed["adapters"][1]["luid_error"] = json!("failed");
+    assert_eq!(adapter_luid(&observed, "pci"), None);
+    observed["adapters"][1]["luid_error"] = json!(null);
+    let entry = observed["adapters"][1].clone();
+    observed["adapters"].as_array_mut().unwrap().push(entry);
+    assert_eq!(adapter_luid(&observed, "pci"), None);
+}

@@ -31,6 +31,12 @@ pub enum DesktopObservation {
         start_id: u64,
         hwnd: u64,
     },
+    #[serde(rename = "display-workload")]
+    DisplayWorkload {
+        session_id: u32,
+        instance_id: String,
+        workload: crate::desktop_qualification::Workload,
+    },
     #[serde(rename = "dwm-shell")]
     DwmShell {
         duration_ms: u64,

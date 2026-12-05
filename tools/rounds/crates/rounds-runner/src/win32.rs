@@ -1327,6 +1327,20 @@ mod registry {
         Ok(format!("{}.{ubr}", rounds_runner::portable::as_text(&build)))
     }
 }
+#[repr(C)]
+struct DisplayDevice {
+    size: u32,
+    name: [u16; 32],
+    description: [u16; 128],
+    flags: u32,
+    id: [u16; 128],
+    key: [u16; 128],
+}
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumDisplayDevicesW(device: *const u16, index: u32, result: *mut DisplayDevice, flags: u32) -> i32;
+}
+
 pub(crate) fn paint_displays() -> io::Result<()> {
     displays(false)
 }
@@ -1335,20 +1349,6 @@ pub(crate) fn displays(geometry: bool) -> io::Result<()> {
     if geometry {
         capture::per_monitor_dpi()?;
     }
-    #[repr(C)]
-    struct DisplayDevice {
-        size: u32,
-        name: [u16; 32],
-        description: [u16; 128],
-        flags: u32,
-        id: [u16; 128],
-        key: [u16; 128],
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumDisplayDevicesW(device: *const u16, index: u32, result: *mut DisplayDevice, flags: u32) -> i32;
-    }
-
     let mut displays = Vec::new();
     let mut primary = None;
     for index in 0.. {
@@ -1920,6 +1920,13 @@ impl Platform for Windows {
     ) -> Result<Value, Failure> {
         use rounds_runner::DesktopObservation::*;
         let start_id = match observation {
+            DisplayWorkload {
+                session_id,
+                instance_id,
+                workload,
+            } => {
+                return self.display_workload(session_id, &instance_id, workload, received, timeout);
+            }
             DwmShell { duration_ms } => return self.exercise_dwm(duration_ms, received, timeout),
             DwmEnd {
                 instance_id,
@@ -1961,7 +1968,9 @@ impl Platform for Windows {
                 }
                 activity
             }
-            DwmShell { .. } | DwmEnd { .. } => unreachable!("DWM selectors handled before browser lookup"),
+            DwmShell { .. } | DwmEnd { .. } | DisplayWorkload { .. } => {
+                unreachable!("standalone workload handled before browser lookup")
+            }
             Window { .. } | Invoke { .. } => result,
         })
     }
@@ -2064,6 +2073,8 @@ fn file_mtime(raw: u64) -> io::Result<String> {
         time.year, time.month, time.day, time.hour, time.minute, time.second, time.millis
     ))
 }
+
+pub(crate) mod display_workload;
 
 mod capture {
     use super::*;
@@ -2287,7 +2298,7 @@ mod capture {
         }
     }
 
-    fn pixels(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
+    pub(super) fn pixels(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
         // SAFETY: null requests the screen DC. Its lifetime is tracked by DesktopDc.
         let screen = DesktopDc(gdi_handle(unsafe { GetDC(null_mut()) }, "GetDC")?);
         // SAFETY: screen is a live DC, and the memory DC is owned by MemoryDc.
