@@ -268,3 +268,5 @@ fn legacy_json(value: &Value) -> serde_json::Result<String> {
 #[cfg(test)]
 #[path = "dwm_soak_cases.rs"]
 mod cases;
+
+pub mod managed;
