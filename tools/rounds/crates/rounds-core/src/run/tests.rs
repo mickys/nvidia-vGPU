@@ -30,6 +30,9 @@ enum QualificationCase {
     FlipPass,
     FlipStaleHello,
     FlipStuck,
+    FlipWrongArm,
+    FlipWrongRunner,
+    FlipWrongStamp,
     FlipWrongLogon,
     FlipWrongDiagnostics,
     FlipWrongDevice,
@@ -87,6 +90,9 @@ impl Q {
             Self::FlipPass
                 | Self::FlipStaleHello
                 | Self::FlipStuck
+                | Self::FlipWrongArm
+                | Self::FlipWrongRunner
+                | Self::FlipWrongStamp
                 | Self::FlipWrongLogon
                 | Self::FlipWrongDiagnostics
                 | Self::FlipWrongDevice
@@ -655,7 +661,11 @@ impl<'a> Backend for &'a Fake<'a> {
             &mut wire,
             0,
             json!({
-                "protocol":1,"runner_tool_id":tool_id,"runner_sha256":DIGEST,"windows_build":"26100.1",
+                "protocol":1,"runner_tool_id":tool_id,
+                "runner_sha256":if self.case == Case::Qualification(Q::FlipWrongRunner) && boot == 2 {
+                    "0".repeat(64)
+                } else { DIGEST.into() },
+                "windows_build":"26100.1",
                 "boot_id":format!("{hello_boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
             }),
         );
@@ -853,9 +863,13 @@ impl<'a> Backend for &'a Fake<'a> {
             }
             if let Some(case) = qualification.filter(|case| case.flip()) {
                 if boot == 1 {
-                    reply(&mut wire, id, json!({"arm":if boot == 1 {"On"} else {"Off"}}));
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"arm":if case == Q::FlipWrongArm {"Off"} else {"On"}}),
+                    );
                     id += 1;
-                } else if case != Q::FlipStaleHello {
+                } else if !matches!(case, Q::FlipStaleHello | Q::FlipWrongRunner) {
                     let logon_boot = if case == Q::FlipWrongLogon { boot + 1 } else { boot };
                     reply(
                         &mut wire,
@@ -864,7 +878,8 @@ impl<'a> Backend for &'a Fake<'a> {
                     );
                     id += 1;
                     if !matches!(case, Q::FlipWrongLogon | Q::FlipStuck) {
-                        let stamp = serde_json::to_vec(&json!({"boot_id":format!("{boot:032x}"),"utc":10}))?;
+                        let stamp_boot = if case == Q::FlipWrongStamp { boot + 1 } else { boot };
+                        let stamp = serde_json::to_vec(&json!({"boot_id":format!("{stamp_boot:032x}"),"utc":10}))?;
                         let out = send_stream(&mut wire, id, 1, stamp.as_slice())?;
                         let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
                         reply(
@@ -874,24 +889,27 @@ impl<'a> Backend for &'a Fake<'a> {
                             "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),"stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
                         );
                         id += 1;
-                        let recording = include_str!("../../../../tests/fixtures/drag-flip/boots.jsonl");
-                        let mut diagnostics: Value = serde_json::from_str(recording.lines().nth(boot - 2).unwrap())?;
-                        diagnostics["booted"] = json!(format!("{boot:032x}"));
-                        diagnostics["driver"] = json!(if case == Q::FlipWrongDriver { "wrong" } else { "1.0.0.0" });
-                        let observed_boot = if case == Q::FlipWrongDiagnostics {
-                            boot + 1
-                        } else {
-                            boot
-                        };
-                        reply(
-                            &mut wire,
-                            id,
-                            json!({"boot_id":format!("{observed_boot:032x}"),
+                        if case != Q::FlipWrongStamp {
+                            let recording = include_str!("../../../../tests/fixtures/drag-flip/boots.jsonl");
+                            let mut diagnostics: Value =
+                                serde_json::from_str(recording.lines().nth(boot - 2).unwrap())?;
+                            diagnostics["booted"] = json!(format!("{boot:032x}"));
+                            diagnostics["driver"] = json!(if case == Q::FlipWrongDriver { "wrong" } else { "1.0.0.0" });
+                            let observed_boot = if case == Q::FlipWrongDiagnostics {
+                                boot + 1
+                            } else {
+                                boot
+                            };
+                            reply(
+                                &mut wire,
+                                id,
+                                json!({"boot_id":format!("{observed_boot:032x}"),
                             "instance_id":if case == Q::FlipWrongDevice {"foreign"} else {"PCI"},"diagnostics":diagnostics}),
-                        );
-                        id += 1;
+                            );
+                            id += 1;
+                        }
                         if case == Q::FlipPass && boot == 2 {
-                            reply(&mut wire, id, json!({"arm":if boot == 1 {"On"} else {"Off"}}));
+                            reply(&mut wire, id, json!({"arm":"Off"}));
                             id += 1;
                         }
                     }
@@ -2153,17 +2171,26 @@ fn flip_logon_checked_manifest_dispatch() {
         (Q::FlipPass, Status::Pass, TestStatus::Pass),
         (Q::FlipStaleHello, Status::Invalid, TestStatus::Invalid),
         (Q::FlipStuck, Status::Infra, TestStatus::Fail),
+        (Q::FlipWrongArm, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipWrongRunner, Status::Invalid, TestStatus::Invalid),
+        (Q::FlipWrongStamp, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongLogon, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongDiagnostics, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongDevice, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongDriver, Status::Fail, TestStatus::Fail),
     ] {
         let mut calls = NORMAL[..11].to_vec();
-        calls.extend(["desktop", "desktop", "flip-arm-On", "Stop", "Start", "hello"]);
-        if case != Q::FlipStaleHello {
-            calls.extend(["desktop", "flip-logon"]);
-            if !matches!(case, Q::FlipWrongLogon | Q::FlipStuck) {
-                calls.extend(["exec", "desktop", "flip-diagnostics"]);
+        calls.extend(["desktop", "desktop", "flip-arm-On"]);
+        if case != Q::FlipWrongArm {
+            calls.extend(["Stop", "Start", "hello"]);
+            if !matches!(case, Q::FlipStaleHello | Q::FlipWrongRunner) {
+                calls.extend(["desktop", "flip-logon"]);
+                if !matches!(case, Q::FlipWrongLogon | Q::FlipStuck) {
+                    calls.push("exec");
+                    if case != Q::FlipWrongStamp {
+                        calls.extend(["desktop", "flip-diagnostics"]);
+                    }
+                }
             }
         }
         if case == Q::FlipPass {
