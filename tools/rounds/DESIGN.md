@@ -1582,34 +1582,33 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
 
 **Mesa compiler preparation (PT-07, #481).** Add `rounds toolchain mesa-prepare` with required
 `--mode <attach|standalone|full>`, `--out <private-build-root>`, `--mesa <repo>`,
-`--vkd3d <repo>` and `--recipe <toml>`. The recipe pins project tree, Mesa and vkd3d revisions,
-tool paths and hashes, target architecture (`amd64` or `x86`), and the standalone frontend DLL
-path and digest where applicable. Use recipe keys `project_commit`, `mesa_commit`, `vkd3d_commit`,
-`arch`, `timeout_s` (1..3600 for the whole preparation) and `tools` (tool name to `{path, sha256}`).
-The full and attach recipes also name `host_frontend` and `windows_frontend` as `{path, sha256}`
-for the selected libraries, and standalone names `frontend_dll` in the same form. Use the existing verified toolchain for tools already pinned
-there. Require explicit pinned inputs for preparation tools outside it. Run no download,
-installation or deployment. Refuse a shared, aliased or nonempty output root. Read source inputs
-without mutation and publish only a completed private preparation tree, with `preparation.json` recording mode, verified inputs,
-argv and generated file digests. All external calls have bounded deadlines; preserve logs on failure.
+`--vkd3d <repo>` and `--recipe <toml>`. The recipe pins `project_commit`, `mesa_commit`,
+`vkd3d_commit` and `arch`. Use the one §8.4 deadline for the entire command.
 
-- `attach`: materialize the pinned Mesa revision into scratch and add one marked NAK probe target
-  and one compiler bridge target with the legacy source/dependency lists. Use explicit prepared host
-  and Windows vkd3d frontend paths from the recipe. A repeated preparation from the same inputs
-  emits the same attachment, with no duplicate targets.
-- `standalone`: materialize Mesa 26.3.0 at `0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4`, apply
-  `mesa-26.3-nak-only.patch` and generate the bridge. Verify PE architecture and required
-  `vkd3d_shader_*` exports, sort/deduplicate the export definition and generate a deterministic
-  import library. Generate `compiler-config/windows.ini` and `native.ini` with the selected
-  MinGW/Rust target and legacy prefix remaps. Run pinned Meson setup for the NAK-only configuration.
-- `full`: prepare the attached full Mesa Nouveau cross configuration, amd64 only, with the
-  pinned host CLC/SPIR-V tools and frontend libraries. Use the legacy cross/native flags and
-  Meson options for that mode. Refuse unsupported architectures and unrepresentable paths
-  before setup. Use a new private root for changed inputs.
+| Input | Contract |
+|---|---|
+| Toolchain | Verify §5.1 `[toolchain].driver` and resolve its tools through §4.4. Recipe `tools` maps missing tools listed below to absolute `{path, sha256}`; verify before invocation. No PATH fallback. |
+| All modes | `git` and `tar` archive the pinned Mesa tree, vkd3d headers and project inputs. Take `windrivers2/{include,src/compiler/compiler.c,src/compiler/compiler.def,src/shader.c,tools/nak_shader_probe.c,tools/patches/mesa-26.3-nak-only.patch}` from the project commit. Use archived paths in the attachment and bridge. |
+| Attach | amd64; use the common tools. Require `host_frontend`, `windows_frontend` as `{path, sha256}` for libraries built against the pinned vkd3d revision. |
+| Standalone | amd64 or x86; also require `patch`, `meson`, `rustc`, `pkg-config`, and target-prefixed `gcc-posix`, `g++-posix`, `ar`, `strip`, `windres`, `objdump`, `dlltool`. Prefix is `x86_64-w64-mingw32-` or `i686-w64-mingw32-` respectively. Require `frontend_dll` as `{path, sha256}` and the matching PE format and exports. |
+| Full | amd64; attach inputs plus `meson`, `rustc`, `pkg-config`, `x86_64-w64-mingw32-{gcc-posix,g++-posix,ar,strip,windres}` and the host `mesa_clc`, `spirv-as` and `spirv-val` executables. |
 
-Preparation outputs are inputs to compiler provisioning outside the run loop. Import the built
-compiler and its complete closure with the existing §4.4 verification and §8.5 staging inputs.
-The gate and build view continue to consume the immutable import.
+For vkd3d, resolve the pinned commit in the supplied repository and archive its headers from that
+commit. The recipe's verified library hashes and revision are the preparation inputs; do not infer
+a source revision from library bytes. Refuse missing or mismatched pins and shared or nonempty output
+roots (2). Keep bounded failure logs; publish only a completed private tree and `preparation.json`
+(mode, inputs, argv, generated file digests). No network, installation or deployment.
+
+- `attach`: add one marked NAK probe target and one compiler bridge target with the legacy
+  source/dependency lists. Identical inputs emit one copy of each target.
+- `standalone`: require Mesa 26.3.0 at `0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4`, apply the
+  archived NAK-only patch and generate the bridge. Sort and deduplicate the required frontend
+  export definition and generate the deterministic import library. Generate `compiler-config/windows.ini`
+  and `native.ini` with the selected MinGW/Rust target and legacy prefix remaps. Run the NAK-only Meson setup.
+- `full`: configure the attached full Nouveau tree with the pinned host CLC/SPIR-V tools and
+  legacy amd64 cross/native flags and Meson options.
+
+Preparation is outside the round loop. Import the built compiler and closure under §§4.4/8.5.
 
 ### 4.5 `rounds gate` (PT-12, PT-13, PT-10)
 
@@ -3497,10 +3496,12 @@ results = "exit"
        on that tree, and a mutant that drops one `X(...)` entry must fail it (v7.3 revision 3, PT-39-1 review note).
        The recipe guarantees a verdict file on every path once PT-39-1 finding 1 is fixed (a failed list check writes
        `failed`); `offline-goals` keeps reading a missing verdict as `cannot-run`, which fails the suite either way.
-     - PT-39 also owns `tools/replay_compiler_build.py`. With this rule the round loop never relinks the compiler.
-       The PT-39 builder checks whether any Makefile recipe or test still runs it: if none does, the row becomes
-       `obsolete` (12.2); if one does, it stays a PT-39 row with a C or Rust replacement. No new card (v7.3,
-       coordinator answer to 15.2 item 4).
+     - PT-39/PT-12 switch the documented operator entry in `windrivers2/mk/tests/README.md` to
+       `rounds gate <tree> --suite offline-goals` (which includes the UMD sweep). Before closing either
+       legacy row, record the main gate result and an executable-path trace from this entry through the
+       C sweep with the verified imported DLL, with no invocation of the legacy shell wrapper or Python
+       relinker. Keep the old scripts through PT-43 (§15.2 item 4).
+
   6. With no `offline` row left after step 2, the suite passes with `cases.total = 0`.
 
 **Host-only isolation for `make-test` (PT-12, from the PT-04-2 review).** The static `check-host-test` guard can be
@@ -3802,37 +3803,38 @@ match its source. `test_d3d11_srgb_border.cpp` takes no arguments, opens WARP in
 measurements and returns 0 whatever they are (`windrivers2/notes/d3d11-srgb-border-filtering-20261130.md`), so it has
 no verdict line to judge yet and gets no manifest until it has one.
 
-**Interactive qualification plans (#478, #481).** A manifest may set `qualification` to
-`firefox`, `edge-desktop`, `desktop-updates`, `display-changes`, `window-drag`, `flip-logon`,
-`dwm-soak` or `desktop-paint`. These are fixed dispatcher entries, with `session = "interactive"`,
-`precondition = "desktop"` and `reference = "none"`. Each entry selects its workload, allowed arguments,
-evidence and required collectors, following the corresponding legacy workload's parameters and verdict.
-Use `timeout_s` for the whole test, including observation and evidence collection. Use `cold = true`
-for flip-logon and DWM soak. Use existing plan steps for mode changes, trace and soak where applicable.
+**Interactive qualification plans (#478, #481).** A manifest may set `qualification` to a registry
+variant below. Each uses `session = "interactive"`, `precondition = "desktop"` and
+`reference = "none"`. Its existing `args` list contains the listed workload flags and values
+(with legacy defaults if omitted), never executable, host, slot, policy, output or expected identity
+overrides. Durations and counts must be positive and the work must fit `timeout_s` for the whole test.
+Device and package identities come from the run binding. `collectors` must match the listed set.
 
-- `desktop-paint` names its built probe in `program` and keeps the normal artifact, inventory and exec
-  rules. Bind its observed display identity, paint budget, watchdog (bounded by the remaining test
-  deadline) and a fresh `ROUNDS_OUT_DIR` before launch. Execute once through §9.4.1.
-- The other entries omit `program`, `expected_exit` and `legacy_exit_line` and use empty `judged`,
-  `compare` and `reference_args`. They have no make target, do not satisfy executable inventory
-  coverage and are not valid targets of `run:<name>`. Duplicate invocation validation uses
-  `qualification` in place of `program`. Browser entries resolve a site-approved installed image
-  under §9.5, pinned by canonical path and SHA-256 in the runner base inventory. Verify the image
-  before launch. Workload content is pinned to the job's source tree and staged under the job root.
-  Neither manifest arguments nor a discovered process may supply the trusted executable identity.
-- Firefox uses §9.4.9 and requires `visible_canvas`, `firefox_launch_boundary` and
-  `firefox_gpu_activity` in strict mode. Page readback and renderer checks are also required.
-  Edge retains browser GPU information, desktop pixels and the workload verdict. Edge uses the managed worker and its own legacy workload. A display selector refers to the observed
-  display, including non-primary displays. Keep the primary-display default of the plain screenshot op.
-  The desktop update entry checks accumulated pixels through successive compositions. Topology changes
-  run the update check for each attached vGPU display and restore the original topology. Window drag
-  records window responsiveness, hit-test, input arrival, move loop and resulting position. Flip-logon
-  preserves the cold-boot sequence and its per-boot present/flip observations. Preserve workload order,
-  counts, timing and verdict predicates from the corresponding scripts.
-  DWM soak and paint use the receipt bindings in §16.8.
-- Dispatch and gate validation use the same fixed entry definitions. Refuse an unknown entry, a
-  disallowed field/argument, or a missing, duplicate or unbound collector before guest work.
-  Publish through the usual §6.1 test and collector results and §8.4 status rules.
+| Variant | Manifest inputs beyond common fields | Required collectors | Verdict owner |
+|---|---|---|---|
+| `firefox` | `--webgl 1\|2` (default 2) | `visible_canvas`, `firefox_launch_boundary`, `firefox_gpu_activity` (strict) | PT-36 plan combines the collectors with page readback and renderer verdicts |
+| `edge-desktop` | `--display <device>` (primary by default), `--seconds <n>` | none | PT-36 plan judges repeated colour blocks, renderer and legacy GPU observations |
+| `desktop-updates` | `--display <device>` (legacy default) | none | PT-36 plan judges incremental and unchanged compositions |
+| `display-changes` | `--topologies <comma-list>`, `--resolutions <comma-list>` | none | PT-36 plan judges legacy topology, mode and update sequence and restores topology |
+| `window-drag` | `--attempts <n>`, `--method setcursor\|sendinput`, `--settle-ms <n>` | none | PT-36 plan judges legacy hit, response, move and position observations |
+| `flip-logon` | `cold = true`, `--per-arm <n>`, `--block <n>`, `--logon-limit-s <n>` | none | PT-36 plan judges legacy per-boot logon, driver and host checks |
+| `dwm-soak` | `cold = true`, `--seconds <n>` | `dwm_soak` | PT-35 collector judges one boot (§16.8) |
+| `desktop-paint` | built `program`, `--display <device>`, `--budget-ms <n>`, `--watchdog-ms <n>` | `desktop_paint_recovery` | PT-35 collector judges verified exec and frames (§16.8) |
+
+PT-36 owns the typed console workloads and per-boot flip receipt producer, using PT-19's
+console worker and host cold-boot operations. Flip-logon retains the legacy per-boot diagnostics;
+the standalone flip-order judge is not a required verdict for that workload. Other legacy
+workload constants and verdict details come from the corresponding scripts and fixtures.
+
+Paint uses the normal artifact, inventory and exec rules. The dispatcher supplies argv
+`[observed_display, budget_ms, ROUNDS_OUT_DIR/result.frames]` to the approved probe, with the
+watchdog bounded by the remaining test deadline. The other entries omit `program`,
+`expected_exit` and `legacy_exit_line` and use empty `judged`, `compare` and `reference_args`.
+They have no make target, do not satisfy executable inventory coverage and cannot be a
+`run:<name>` target. Duplicate invocation validation uses `qualification` in place of
+`program`. Stage browser workload content from the job's source tree and use the §9.4.9 browser
+pins. Refuse unknown variants, arguments or collector sets before guest work. The dispatcher
+and manifest gate use this same registry and publish through §§6.1/8.4.
 
 **Several modes of one program (v6, PT-20-1 question).** One program may have several manifests, one per mode. Each
 has its own `name` (the test identity in plans, results and 2.2 reference keys) and its own `args`, and may differ in
@@ -4465,6 +4467,7 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | Wine stop (3.3 step 3, 8.3 b, `recover --retry`; v7.3 revision 6, review PT-01-16 F6): `wineserver -k` exit wait; `S(P)` poll after it, or without a verified toolchain; `open_inventory` | 30 s; 30 s; 600 s | cause `kill-timeout`; cause `server-alive` or `toolchain-unverified`; cause `toolchain-unverified` (`TimedOut`). At a job end: `internal` (70) and the job is kept for recovery; after a build or a gate Wine suite: `infra` (4) (the result's status; the process exit follows 3.3 step 3, 4.3; v7.3 revision 11, review PT-01-21 N3), and no later build or Wine suite of the job starts (4.3 "Wine stop after a build", 6.4; v7.3 revision 9); in recovery: `failed` `keep = true`; in `recover --retry`: exit 4 `outcome: "kept"` |
 | `recover --retry` (whole command, v7.3 revision 6) | `scheduler` 30 s + the recovery pass of step 2 (8.3) + the Wine-stop row (v7.3 revision 7, review PT-01-17 N7) | 4 (error document) for the `scheduler` wait; otherwise as the Wine-stop row |
 | `gen` (whole command, 4.18; also each generator inside `generated` and `gen-parity`) | 120 s | infra (4) for `rounds gen`; the suite fails |
+| `toolchain mesa-prepare` (whole command) | 600 s | refused (2) for invalid inputs; infra (4) on timeout or tool failure |
 | `toolchain import` (copy and hash, whole command) | 3600 s | infra; the partial `tmp/toolchain/<digest>.partial.<job>/` (kind `toolchain-partial`) is removed by recovery (8.3 a) |
 | `toolchain import` Wine base (`wineboot --init` + `wineserver --wait`) | 600 s | infra |
 | `nvos inputs import` (whole command, v7.3) | 600 s | infra (4); the partial (kind `nvos-inputs-partial`) is removed by recovery (8.3 a) |
@@ -5153,35 +5156,52 @@ helper's stdout.
 
 #### 9.4.9 Managed interactive qualification (#478, #481)
 
-Extend the §9.4.1 typed exec request with an optional managed action: `start` with the normal exec
-arguments, or `wait` / `stop` with the originating start request ID. Synchronous exec is unchanged.
-Managed start returns without waiting for exit and reports the console session, canonical image
-identity, PID and exact FILETIME birth. Keep the existing interactive worker, job object and output
-limits. Wait returns the ordinary exec result and streams. Stop requests browser window close and
-then waits within the remaining deadline, recording any forced termination separately from an
-observed exit. Ownership is local to the job and runner session. Verify process birth before using
-a PID or HWND, reject a changed console session, and terminate the tree at deadline, cancel or
-session loss. Allow one managed browser per test. Do not retry an uncertain start.
+Extend `exec` with managed `{action:"start", browser:"firefox"|"edge", expected_sha256, lifetime_ms, ...exec args}`
+and `{action:"wait"|"stop", start_id}` variants. Start returns `{session_id,image,pid,birth_filetime}`
+for the launcher; `start_id` is the start request ID. Its request timeout bounds the response
+only. The job starts the browser lifetime clock at launch; `lifetime_ms` is bounded by the
+remaining manifest deadline and cannot be extended by later requests. Keep the §9.4.1 job object
+and interactive worker. Drain stdout and stderr into runner-owned session scratch with §9.4.1
+limits. Start sends no streams. The single terminal wait or stop sends streams 1 and 2 and
+the exec result under **its own** request ID, with whether termination was forced. Stop first
+requests window close. Deadline, cancel or session loss kills the tree. Never retry an
+uncertain start.
 
-For Firefox, the managed start creates a fresh empty writable profile below the job directory,
-accessible to the console user. Launch the approved image with the explicit profile and
-new-instance/no-remote arguments and stock policies. Reject caller profile overrides, use of a
-pre-existing instance, and sandbox or policy overrides. Record launcher and actual profile-root
-identities separately. Resolve the real root from observed image, profile, session and parentage.
+The coordinator pins `firefox` and `edge` as `{path,sha256}` entries in optional
+`base.json.components.browsers` (§16.1). Refuse the qualification if its verified base
+inventory lacks that browser. PT-21 takes the entry from the leased base, supplies it as the managed
+exec path and expected digest, and the runner checks the canonical installed file and digest
+before launch while holding it open against replacement. No generic hash-path exception.
+Firefox also requires the legacy valid Mozilla Authenticode identity. Launch it with a fresh
+empty writable job profile and explicit new-instance/no-remote arguments, under stock policy.
+Only the runner supplies profile and policy arguments. Identify the actual profile root
+independently by image, profile, parent and console session.
 
-Extend the typed `desktop` request with an optional qualification observation selector.
-The console worker performs UI Automation reads and invokes the designated control via
-InvokePattern, selected within the verified root's window. Load the Windows UI Automation/COM
-entry points only in this worker, from system libraries. Keep §1.2's static import allowlist.
-At each checkpoint, take independent before and after foreground and target HWND observations
-around the existing §9.4.8 capture. Record PID/birth/session, title, window and canvas rectangles
-in physical pixels, display/topology identity, visibility and minimized/cloaked state, and
-observation and capture timestamps. Bind the PNG digest to that checkpoint and the same window,
-page readback and run marker. Capture both legacy checkpoints. Browser assertions alone do not
-supply window or pixel evidence. Take desktop/DXGI and process snapshots before and after the
-workload, with ordered GPU Engine samples over the bracket and the independent pre-workload
-module observation required by §16.8. The service supplies system-only observations and correlates
-them with the console worker's observations using the same boot, session and exact process births.
+For the typed `desktop` request, retain plain §9.4.5 and add these selector variants:
+
+| Request | Result |
+|---|---|
+| `{observe:"processes",start_id}` | console session, launcher, verified profile root and related processes with canonical image, PID, birth FILETIME, parent and observed role |
+| `{observe:"modules",start_id,pid,birth_filetime}` | timestamped worker identity and mapped modules with path, base, on-disk digest and signature observation |
+| `{observe:"activity",start_id}` | timestamped desktop/display/DXGI topology, process snapshot and GPU Engine counters |
+| `{observe:"window",start_id}` | timestamped HWND and foreground HWND, owner identity, title, physical window/canvas rectangles, display bounds, DPI awareness and visible/minimized/cloaked state; include the UIA page record when present |
+| `{observe:"invoke",start_id,hwnd}` | confirmed invocation and UTC timestamp for the legacy workload button |
+
+Stamp observations with the boot and console session. Verify process birth and window ownership
+before use. The console worker uses UI Automation InvokePattern and reads the page record
+independently of pixels, loading system COM/UIA DLLs dynamically within §1.2. The service
+supplies system-only samples. `screenshot {display}` selects an observed display by device
+name. Use its physical desktop origin and size in §9.4.8 and return the PNG on stream 0 of
+that request, with existing digest/size checks; the empty request still selects primary.
+
+For each Firefox checkpoint, take window observations immediately before and after the
+screenshot. Share one projection with the plan and `visible_canvas::collect`: `Launch`
+(root owner, console window, run marker, WebGL mode, DPI, display and launch/invoke times)
+and two `Capture`s, each with the verified PNG, digest, capture times, both observations and
+the UIA page JSON for that checkpoint. That JSON supplies run/mode/status, readback and
+renderer data, phase/times, canvas, scale, quad, marker and samples. Check the same
+readback and renderer in the plan. Take activity snapshots before/after workload and
+ordered GPU Engine samples over the bracket.
 
 ### 9.5 Guest paths, access and lifetimes
 
@@ -5195,7 +5215,7 @@ them with the console worker's observations using the same boot, session and exa
   `cleanup {keep_job_id}` removes every directory under `<work>\media\` and `<work>\tests\` except those named
   `keep_job_id`. The tool calls `cleanup {keep_job_id: <job>}` at the start of a guest job (before any `put`), which
   clears leftovers of jobs that ended without cleanup, and `cleanup {keep_job_id: null}` at job end after evidence
-  collection. A failed cleanup is an infra event only. `C:\ProgramData\rounds\` holds only the runner's own files;
+  collection. Apply the §16.8 outstanding paint protection before either call. A failed ordinary cleanup is an infra event only. `C:\ProgramData\rounds\` holds only the runner's own files;
   the binary is `C:\ProgramData\rounds\bin\rounds-runner.exe` (v7.4 r2, 16.1).
 - **Write policy.** `put` targets must be below `<work>\media\` or `<work>\tests\`. `exec` children may write
   anywhere their token allows; the runner itself writes only below `<work>` and `C:\ProgramData\rounds\`.
@@ -5850,7 +5870,7 @@ v7.4 revision 1: the items each card gains are listed in 16.9 and belong to that
 | PT-36 | 6.9, 9.4 `exec` interactive, `screenshot`, `trace` |
 | PT-37 | 6.4 `rounds-ctest`, the `test-c` target with `C_HOST_TEST_CASES` and `SUITES <n>`, one `SUITE` line per binary, case IDs `c-tests::<suite>::<case>`; the `c-tests` entry rule (13). PT-37 designs the fake WDK header set itself and submits the design with its first patch for architect review; there is no separate note |
 | PT-38 | 6.4 `case-compare`, case IDs and `windrivers2/tests/host/case-map.toml` for script-style Python suites; the v6 direction rule (`agree`/`c-stricter`/`c-weaker`, owner decision D13; v7: `survived-both` and the gate block's `case_compare.mutants`); v7.2: `[[c_only]]` infrastructure suites in `case-map.toml` (6.4) |
-| PT-39 | 12 destinations, 6.4; v7.2: 4.18 (`rounds-core::gen`, `rounds gen`, multicall `osvgpu-gen`, the generator table with `gl-fragment` and `vulkan-icd-argv`, canonical bytes, the comparable legacy message, the five Makefile recipe lines, the `BUILD_RECIPE` rule, fixtures, determinism, mutants, ledger moves), 1.4 `roxmltree` 0.20.0 vendored, 6.4 builtins `generated`/`gen-parity`, 12.2 (`gen_wsi_profile_table.py` obsolete); v7.2 r3: `gl-fragment` escapes every code point outside `0x20..0x7E` (N1); the generator lead-in names the other recipe scripts and their owners (N2); v7.3: before PT-43, the `umd-sweep` recipe and the live check's sweep-list rule move to the C runner (6.4 `offline-goals` step 5); v7.3 r2: the `replay_compiler_build.py` row becomes `obsolete` if no recipe or test runs it, else stays a PT-39 row with a C or Rust replacement (15.2 item 4); v7.3 r3: suite naming rule (SUITE = the ported Python module; `c_test_umd_sweep_list` keeps SUITE `run_umd_sweep`, 6.4); the recipe switch carries the PT-20 matcher change; the build view already has `cc` (6.4 step 4) |
+| PT-39 | 12 destinations, 6.4; v7.2: 4.18 (`rounds-core::gen`, `rounds gen`, multicall `osvgpu-gen`, the generator table with `gl-fragment` and `vulkan-icd-argv`, canonical bytes, the comparable legacy message, the five Makefile recipe lines, the `BUILD_RECIPE` rule, fixtures, determinism, mutants, ledger moves), 1.4 `roxmltree` 0.20.0 vendored, 6.4 builtins `generated`/`gen-parity`, 12.2 (`gen_wsi_profile_table.py` obsolete); v7.2 r3: `gl-fragment` escapes every code point outside `0x20..0x7E` (N1); the generator lead-in names the other recipe scripts and their owners (N2); v7.3: before PT-43, the `umd-sweep` recipe and the live check's sweep-list rule move to the C runner (6.4 `offline-goals` step 5); #481 addendum: keep `replay_compiler_build.py` open through the documented operator switch and path proof (6.4 step 5, 15.2 item 4); v7.3 r3: suite naming rule (SUITE = the ported Python module; `c_test_umd_sweep_list` keeps SUITE `run_umd_sweep`, 6.4); the recipe switch carries the PT-20 matcher change; the build view already has `cc` (6.4 step 4) |
 | PT-40 | 1.1 `nvos` crate, 4.17; v7.3: 4.17 `nvos catalog generate` stages, input snapshot (`nvos inputs import/verify/list`, `windrivers2/nvos/inputs.manifest`), `catalog-overrides.json` with its validation, `--adopt`, canonical rewrite of `catalog.json`, output `nvos.catalog/1` and its exit table; 3.1, 8.3 a, 8.4, 4.14; v7.3 r2: the builder picks the first snapshot (fewest `--adopt` entries, recorded in the handoff), the canonical rewrite is accepted with a semantic JSON equality check, no gate suite until PT-40 is Done (15.2 items 1–3); `nvos inputs import` is used only after PT-15's recovery handles `nvos-inputs-partial` (R6); v7.3 r3: overrides `move` and `scope`-creates-API, adopt entry order, file write order, adopt-reason exemption, import under `scheduler` with the PT-07 ledger sequence, `inputs verify --path`, pinned locale for the recording, sequencing after the first driver toolchain import (4.17; R1, R3, R4, N3–N7) |
 | PT-41 | 4.17, 5.2 publisher rows; the NVOS interface contract is PT-41's own addendum to this note |
 | PT-42 | 13 (rehearsal root, recorded old-route times), 8.3 drills, 10.2 foreign-change drill |
@@ -6139,7 +6159,8 @@ answers are written into the sections named (v7.3 revision 2):
    candidate sources and calls this helper. Keep the row open. Migrate the live sweep entry to the
    inventory-driven C sweep and verified toolchain compiler of §6.4 step 5, including the live
    sweep-list rule. The round path has no candidate compiler relink. Prove the replacement on
-   main with `offline-goals` before PT-43 removes the wrapper and helper. A green gate alone,
+   main with `offline-goals`, the README switch and executable-path proof in §6.4 step 5 before
+   PT-43 removes the wrapper and helper. A green gate alone,
    while the legacy sweep caller remains in use, is insufficient for an obsolete disposition.
 5. **"Infra refusal" (PT-12-1).** Confirmed: a `failed` toolchain makes the gate job end `infra`, with exit 4, a
    result document and no suites run (4.5).
@@ -6830,49 +6851,69 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   unconfirmed exec or collector error is `infra`; a digest or custody/binding mismatch in
   evidence presented as bound is `invalid`. Preserve the reason, use §6.1 aggregation and §8.8
   quarantine precedence, and never report pass without all required judgments.
-- **Firefox launch and strict activity.** Before launching the managed browser, record boot identity
-  and the CI Operational bookmark and start the Kernel-Process process/image ETW session. Before
-  invoking the workload, independently sample the root and GPU worker (image, PID, exact birth,
-  parent, role and console session) and mapped modules (paths, file hashes, signature observations
-  and image bases) and seal their distinct receipts. Bind the launch receipt digest in the launch
-  journal and the module receipt digest in the activity capture. After the checkpoints and browser
-  exit finish the same trace and CI bracket. Retain raw ETL and EVTX, kernel and CI XML, hashes,
-  counts, loss/cap metadata, boot/CI bookmarks and optional TDH payload with its manifest digest.
-  Native qualification calls `firefox_launch_boundary` with the native receipt required, checking
-  that the process lifetimes and continuous same-boot CI bracket cover the launch. Then call
-  `firefox_gpu_activity::collect_strict`, regenerating normalized ETW/CI evidence from those same
-  bytes and joining the observed worker and module receipt. The expected UMD and compiler identities
-  (installed paths, hashes and signer policy) come from verified package inventory and the measured
-  installation. The expected hardware NVIDIA LUID comes from the bound device and observed DXGI
-  inventory. No expected identity comes from the trace, activity log or module receipt. Require a
-  positive attributed workload interval on that hardware LUID and verify optional native payload
-  replay if declared. Diagnostic activity, screen pixels and page readback cannot stand in for
-  strict GPU qualification.
-- **DWM soak.** At console readiness and after the bounded `soak:<seconds>` workload, collect samples
-  in one cold boot. Retain ordered shell step results and taskbar response times (with the legacy
-  one-second timeout), DWM PID/FILETIME birth/session at logon, each step and end, and final loaded
-  UMD, per-adapter GPU committed memory and engine time. Resolve the adapter against the bound device.
-  Bind final driver problem code/version to the installation and scope DWM/application crashes,
-  System faults and live kernel reports to the same boot through the final sample. Project this
-  receipt to `dwm_soak`'s logon/steps/end inputs. Keep unrelated application faults as diagnostics.
-- **Desktop paint.** Before exec, atomically journal the attempt identity, observed display,
-  argv/budgets, approved probe path/digest and empty output inventory. Runner lifecycle observations
-  provide launch, child exit, watchdog and worker error independently of the frame bytes. Project
-  these typed observations to `desktop_paint_recovery::judge_probe`; the old probe-status JSON and
-  scheduled-task/QGA wire formats are replay fixtures. Keep runner and child outcomes separate.
-  Record terminal status and inventory with names, sizes and digests before pull. Retain and report
-  malformed, absent or contradictory status/inventory; no frames can prove launch or exit.
-  Reuse the job lock and §9.4 hash/get. On an interrupted pull, recheck custody and inventory,
-  restart only the unverified file from byte zero once within the existing deadline, hash before
-  atomic publication and revalidate any previously pulled file before reuse. Archive failed
-  observations and refuse changed inventory or local substitution. Recovery never launches paint.
-  Publish the verified evidence and judgment atomically in job evidence before recording eligibility
-  and cleanup intent. Record the attempt identity and judgment digest with the intent.
-  Only clean the exact job output directory when the bound judgment allows it and the same lease
-  and child are confirmed. Confirm absence before acknowledging success. On lost acknowledgement,
-  reobserve: absence completes an intact intent, confirmed untouched output may be cleaned once
-  under that intent, and partial removal, missing/torn intent or uncertain custody retains evidence
-  for managed recovery. Preserve failure reports and use the normal slot release/quarantine rules.
+- **Firefox launch and strict activity.** PT-19 starts Kernel-Process process/image ETW before
+  browser launch and samples the CI Operational bookmark. Before invoking the workload, seal an
+  independent root/GPU worker process receipt and a separate mapped module receipt (§9.4.9). Bind
+  their digests in the launch journal and activity capture, respectively. After browser exit,
+  PT-19's runner finalizes the trace and reads the ending CI bookmark in the same boot. Its typed
+  `eventlog` CI variants take `{action:"ci-bookmark"}` (return boot/time and channel record ID)
+  and `{action:"ci-export",before,after}` (export the inclusive record-ID range as EVTX on stream 0).
+  PT-19 renders the finalized ETL and EVTX via Windows Event Log rendering into the legacy
+  one-event-per-line kernel and CI XML in the job output directory for verified §9.4 hash/get.
+  Retain the raw files, XML, hashes, counts, loss/cap metadata
+  and optional TDH payload with its manifest digest. PT-35's existing `browser_etw` normalizes these
+  sealed exports; PT-21 dispatches `firefox_launch_boundary` with native receipt required, then
+  `firefox_gpu_activity::collect_strict` from the same capture. Verify the continuous same-boot CI
+  bracket, process lifetimes, observed module identities, declared TDH replay when present, and
+  positive activity attributed to the bound device's hardware NVIDIA DXGI LUID.
+  The expected UMD comes from §16.6. For the compiler, find the exact package member
+  `osvgpu-shader-compiler.dll` in the artifact inventory, take its expected digest from that
+  member and resolve its installed path under the bound device's DriverStore package directory.
+  Independently hash that file with §9.4 `hash` and normalize its path with the same-boot drive
+  mapping. Compare the module observation to this path and digest. Use the verified artifact
+  catalog's signer as the reference for each installed member's Windows trust check (including
+  catalog membership). This is qualification evidence; §16.6's general binding set is unchanged.
+  Diagnostic activity, screen pixels and page readback cannot stand in for strict GPU proof.
+- **DWM soak.** One test judges one cold boot; the plan schedules repeats, three by default as in
+  the legacy recipe, and judges each boot. PT-19 reads Windows `Win32_OperatingSystem.LastBootUpTime`
+  in UTC, tied to the runner boot ID. At console readiness take the logon sample, run the bounded
+  shell exercise inside the test, then take the end sample. An ordinary pre-test `soak:` step
+  cannot supply this bracket. Retain ordered shell steps, legacy taskbar response times and DWM
+  PID/FILETIME birth/session at logon, each step and end. Scope DWM/application crashes, System
+  faults and live kernel reports from boot start through the final sample. Bind end driver
+  problem code/version and loaded UMD to the installation. PT-21 projects committed GPU memory
+  and engine time for **only** the bound device's observed adapter/LUID to the legacy
+  `dwm_soak` judge key; drop all other adapter counters from the judge input. Failed measurement
+  or unresolved mapping is `infra`; measured zero on the bound adapter is `fail`.
+- **Desktop paint.** Before exec, fsync a `paint` start entry in the existing job `steps.jsonl`
+  with the attempt identity, observed display, argv and budgets, approved probe path/digest,
+  empty output inventory, absolute deadline and pull retry count zero. The paint-only typed
+  exec option takes the expected probe digest and watchdog budget, checks the exact image
+  before launch, and returns a lifecycle receipt alongside the usual streams. Its fields supply `ProbeStatus` (launch, child exit, watchdog, worker error and verified
+  image identity). Use `task_result = 0` for a completed runner action, `1` for a confirmed
+  runner action failure, independent of the child exit. Unconfirmed status is infra and
+  cannot authorize cleanup. `ProbeOutput.frames` is the verified `result.frames` bytes;
+  `stdout_present` and `stderr_present` come from verified exec streams 1 and 2, including
+  verified empty streams. Persist streams as evidence as they arrive, and mark presence only
+  once their lengths/digests and terminal response are verified.
+  Extend §9.4 `cleanup` with paint-only `{action:"paint-inventory"|"paint-remove",job_id,test}`
+  under the same lease and child. Derive only the exact §9.5 test `out` directory. Inventory
+  returns `{present,files:[{name,bytes,sha256}]}` for the expected `result.frames` if present;
+  it rejects unexpected files and never follows links. Remove only that directory and use inventory again to confirm absence.
+  Journal terminal status and inventory before §9.4 `get`. Archive absent, malformed or
+  changed responses. On interrupted pull, recheck the same custody and inventory, rehash
+  already published objects and restart the unverified file from byte zero once. Fsync the
+  incremented retry count before doing so and use the persisted absolute deadline. Recovery
+  never launches paint.
+  Publish verified evidence and `judge_probe` judgment before journaling cleanup intent
+  (attempt and judgment digest). Only remove if the bound judgment allows it. After a lost
+  acknowledgement, absence completes the intact intent; an identical untouched inventory may
+  be removed once within the same deadline, with that retry journaled before removal. Partial
+  removal, missing/torn intent or uncertain custody retains evidence. While a paint start has
+  no safe terminal disposition, ordinary §9.5 cleanup must skip the job and slot release must
+  withhold it from reset/reassignment through existing kept-job recovery and quarantine
+  (§§3.3/8.3/8.8). The same journal supplies recovery state. Without a verified cleanup or
+  evidence-preserving disposition, no subsequent job may clear the retained guest files.
 
 - **§1 lint table (PT-23-6).** `[workspace.lints.cargo] unused_workspace_dependencies = "deny"` is part of the
   table (on main since PT-23-6). `missing_lints_inheritance` is **not** added: measured on cargo 1.100.0, a
@@ -6895,7 +6936,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 | PT-12 | Dispatcher table 16.5 incl. suite `infra`; `osvgpu-xrun` for `test-gl-*`; vulkan replay staging from step 4's source paths; the worker calls `job::stop_job_wine` and checks `WineStop.cause`; the four capture validators excluded from `python-tests` (16.4 g). |
 | PT-15 | Export `stop_job_wine(state, job_id, digest)` and route `Job::stop_wine` through it (16.4 f; as in PT-12-4); `JobRecord.artifact_keys` written at creation step 4 (3.3, 16.3); `S(P)` bounded re-read of empty environments, PF_KTHREAD skip, its test and mutant (8.3 b); `tree-check` first step for jobs naming a tree and infra event `tree-removed`; recovery rule (a) `.removing-<digest>/`. |
 | PT-18 | Recorder exits 125/127, `scan_failed`, full-window `SIGKILL` phase, 9.8 step 4 deadline-scan wording; `host-step` hook reads `boot.json`; host `child start --job --attempt` with `data.start.cleanup`, the `agent_timeout_s` > 900 refusal, `start-<a>/` evidence and screenshot MIME naming; `slot define --slot --job` with the mdev refusal; `evidence` ledger lines on first write (10.1 "Job IDs"); `put` to `inputs/runner/<tool-id>/` and ledger kind `input`; `base list`; `base build --recipe-json --runner-sha256`. r3: host exit 64 for malformed argv incl. `--attempt` outside `1..3`; capacity refusal `data.admission` (exit 2) and `data.admission` on success (10.1); `base build` refuses when any slot domain is not shut off and keeps `ledger.lock` for the whole build (16.1); empty `inputs/…` and `evidence/jobs/` directories removed under `ledger.lock` (3.4, 16.1). |
-| PT-21 | Writes `binding.json`; recovered run without it is `infra`; bound-file set from the INF (16.6); collectors stay unwired; capture validators only where a manifest wires them (16.4 g). |
+| PT-21 | Writes `binding.json`; recovered run without it is `infra`; bound-file set from the INF (16.6); originally replay-only; the #478/#481 addendum defines the qualification bindings (6.9, 16.8). Other capture validators apply only where a manifest wires them (16.4 g). |
 | PT-22 | Scheduler records `artifact_keys` at creation for run jobs (superseded until 4.9 step 3 is wired: a queue-created job writes no `artifact_keys`, 16.3 and the r10 PT-15 row; v7.4 r10, review PT-01-33 nit 6). r3 (16.11): lease at admission in one `scheduler` decision (run, child, slot define, `base` with all four slots); `queue_seq` and `host.json` `queue_seq_next`; strict head of line with the pinned-slot exception; one CPU sample per pass outside `scheduler`; shared `recent-admissions.json`; custody read in every lease decision; per-item malformed state in `status.attention`; slot states after a job; `queue_position`; `rounds.queue/1` element shapes and text form; cancellation audit line `cancelled` plus `tmp/jobs/<job>/cancel` marker; connection threads separate from dispatch; the A1 test (run job not admitted during a base build). |
 | PT-27 | r3: capacity-refusal row (not an attempt, wait in place, `admission-wait` step `child-start`), host 64 → `internal`, `virsh start`/TPM-check failure classified by `cleanup` (16.2). 16.2 classification keyed on `(exit, cleanup, reason)`, 1,080 s step limit, timeout row with session close, status check and hard stop, evidence names, `boot.json`, tests and mutants. |
 | PT-29 | r3: all four slots leased and shut off for `base build`; `balloon-locate` miss rule with `guest-ping`; aiswarm `base` block (nullable `base_id`/`components`, `gate.result` `fail` with `mismatches`, exit-1 mapping); argv quotes not part of elements (16.1). 16.1 recipe parser (`absent`, inherited pins), canonical JSON, parent rule, runner staging and the QGA build sequence (step table, failure statuses), base gate through the c00 runner channel, `base.json` incl. `gate`, `base list`, `slot define`, tests and mutants. |
