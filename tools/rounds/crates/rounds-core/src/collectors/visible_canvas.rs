@@ -21,11 +21,11 @@ const BLACK: Pixel = [0; 3];
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
-    webgl: u8,
+    pub(crate) webgl: u8,
     run_id: String,
     hwnd: String,
-    owner_pid: u32,
-    owner_created_utc: String,
+    pub(crate) owner_pid: u32,
+    pub(crate) owner_created_utc: String,
     dpi_awareness: u8,
     device: String,
     launch_utc: String,
@@ -70,24 +70,36 @@ struct Presentation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page {
+pub(crate) struct Page {
     webgl: u8,
     run_id: String,
     status: String,
-    start_utc: String,
-    end_utc: Option<String>,
+    #[cfg(unix)]
+    pub(crate) renderer: Option<String>,
+    #[cfg(unix)]
+    #[serde(rename = "actualRGBA")]
+    pub(crate) actual_rgba: Option<String>,
+    pub(crate) start_utc: String,
+    pub(crate) end_utc: Option<String>,
     presentation: Presentation,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkpoint {
-    sha256: String,
-    page: Page,
+    pub(crate) sha256: String,
+    pub(crate) page: Page,
     before: Observation,
     after: Observation,
     capture_start_utc: String,
     capture_end_utc: String,
+}
+
+#[cfg(unix)]
+impl Checkpoint {
+    pub(crate) fn matches_launch(&self, launch: &Launch) -> bool {
+        self.page.webgl == launch.webgl && self.page.run_id == launch.run_id
+    }
 }
 
 pub struct Capture<'a> {

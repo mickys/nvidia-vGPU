@@ -20,6 +20,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub mod firefox;
+
 pub enum Selection<'a> {
     Tests(&'a str),
     Batch {
