@@ -2313,7 +2313,7 @@ rounds recover --retry <job-id>     (coordinator, owner)
        result: {path, sha256} | null, retries: int, exit_code}
 ```
 
-It releases a job whose ledger entry ends in `failed` with `keep = true` and `detail.reason = "wine-stop"` (3.2,
+The Wine branch below releases a job whose ledger entry ends in `failed` with `keep = true` and `detail.reason = "wine-stop"` (3.2,
 3.3, 8.3 b). It is a non-job command: it creates no job, it runs in the CLI process (not over the `serve` socket),
 and it is audited like every command. It is the only command that acts on such an entry; recovery never does.
 
@@ -2324,16 +2324,14 @@ and it is audited like every command. It is the only command that acts on such a
    lock held`; `ENOENT` is allowed (a job killed in end step 5 has none). `job.lock` is taken only with `LOCK_NB`,
    so it closes no wait cycle (8.2). `ledger` is taken only around each append. No other lock is taken: not
    `mirror`, not `toolchain` (the toolchain is only opened and verified, and `gc` keeps the toolchain of every
-   uncleaned job, 4.14 item 8), and no `artifact-<key>` or `slot-<slot>`.
+   uncleaned job, 4.14 item 8), and no `artifact-<key>`. Wine takes no `slot-<slot>` lock; the paint
+   branch below is the sole exception.
 3. **Refusals (2), nothing changed.** The ledger's latest line for the job's entry (kind `job`) is not such a
    `failed` line (`refused: <job-id> is not a job kept after a failed Wine stop`; this covers an unknown ID, a
    finished job, a kept entry of another kind or reason, and an entry already released); `tmp/jobs/<job-id>/`
    does not exist (`refused: tmp/jobs/<job-id> is missing`; the entry stays listed in `status`, and the
    coordinator reports it on the card); the role is not coordinator or owner.
-   A job kept by the paint hook qualifies under the same authorization and job lock. Dispatch it
-   through §8.3 case 4 with the slot lock in the existing hook. Finish normally only if it clears;
-   otherwise return `kept` (4). The remaining Wine-stop steps apply only to Wine jobs.
-4. **Classify** the job by 8.3 b: case 1 (`tmp/runs/<job-id>/result.json` exists) or case 2
+4. **Classify the Wine job** the job by 8.3 b: case 1 (`tmp/runs/<job-id>/result.json` exists) or case 2
    (`tmp/runs/<job-id>/logs/job.json` exists in state `done:*`). A kept job is always one of the two, because the
    Wine stop is end step 3 (3.3). Anything else, or an unreadable `job.json`, is `internal` (70) with nothing
    changed.
@@ -2365,6 +2363,24 @@ there, because step 7 writes it before `removing`). Hand action is limited to wh
 Wine server reached only through another `TMPDIR` (cause `server-alive`), or restoring the toolchain by importing
 the same digest again (cause `toolchain-unverified`); the coordinator then runs the retry. The coordinator never
 removes `tmp/jobs/<job-id>/` by hand (the interim procedure of revision 4 is withdrawn).
+
+**Paint retry (case 4).** A job ledger entry ending in `failed` with `keep = true` and
+`detail.reason = "paint-retained"` selects this branch before the Wine-specific refusal. Shared
+authorization, job-directory and lock checks still apply. Run §8.3 case 4; only this branch lets
+the existing `slot-lease` hook take `slot-<slot>` with `LOCK_NB` under the scheduler and job locks.
+A held slot lock is refused (2) before paint readback. The hook uses the existing journal and
+§16.8 custody and deadline checks.
+
+```
+{schema:"rounds.recover/1", job_id, outcome: "released"|"kept", case: 4,
+ result: {path, sha256} | null, retries: int, exit_code}
+```
+
+Omit `wine_stop` and its fields for paint. `retries` is the prior explicit retry count (default
+zero) plus one. On `HookOutcome.keep = true`, append the kept failure with that count and return
+`outcome: "kept"`, `result: null`, exit 4 as this response object. Otherwise finish case 4 and
+return `outcome: "released"`, the published result path and digest, and exit 0. Release here
+means job finalization; slot quarantine release still uses §4.11.
 
 *Tests PT-15 adds* (offline, in `rounds-core` and `rounds-cli`, with the fixtures and `/usr/bin/wineserver`
 conditions of the 8.3 b Wine stop tests; the kept job is made by that section's `server-alive` test):
@@ -4288,8 +4304,8 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
        PT-01-29 nit 4).
     4. **Native resources** (rule f): run the registered recovery hook of each resource in `job.json.resources`, in
        the order of (f). A hook may add infra events and evidence and may set the status to `quarantined`.
-       A kept paint disposition from `slot-lease` (§16.8) records `failed` with `keep = true` and ends
-       this pass before step 5.
+       When `slot-lease` returns `keep: true` (§16.8), record `failed` with `keep = true` and
+       `detail.reason = "paint-retained"` and end this pass before step 5.
     5. Finish through the end steps 1–5 of 3.3: rewrite `job.json` as `done:infra` (or `done:quarantined` if a hook
        set it) with every end field, filled from the pending result envelope in the job's ledger `intent` (3.2) and
        the events above; move the logs; stop Wine and remove `scratch/`; write `result.json`; remove the directory.
@@ -4437,7 +4453,8 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
     the job is recorded as `job.json.xid = {xid, pid, mdev, journal}` by PT-30.
   - **Registry.** `rounds-core::recovery` defines `trait RecoveryHook { fn kind(&self) -> &'static str; fn
     recover(&self, job: &JobRecord, res: &Resource, ctx: &mut RecoveryCtx) -> Result<HookOutcome> }`, where
-    `HookOutcome = {infra_events, evidence, quarantine: Option<QuarantineReason>}`. `rounds-cli` builds the list once
+    `HookOutcome = {infra_events, evidence, quarantine: Option<QuarantineReason>, keep: bool}`.
+    `keep` defaults to false and is set only by `slot-lease` for unresolved paint (§16.8). `rounds-cli` builds the list once
     at start (`recovery::Registry::new(vec![...])`); there is no dynamic loading.
   - **Order and owners.** `runner-session` (PT-19 with PT-21: open a new session and collect what the runner still
     gives, within 120 s; then `cleanup` unless prohibited by §16.8) → `host-step` (PT-18: nothing local beyond step 2; it checks the slot's
@@ -6931,7 +6948,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   withhold it from reset/reassignment through existing kept-job recovery and quarantine
   (§§3.3/8.3/8.8). In §8.3 case 4 step 4, the existing `SlotLeaseRecovery` (`slot-lease`)
   hook reads `steps.jsonl` under the slot lock. If the intent remains unresolved after any
-  allowed same-custody readback, quarantine the slot against that job ID and return kept
+  allowed same-custody readback, quarantine the slot against that job ID and return `HookOutcome.keep = true`
   before finalization. `recover --retry` rechecks a kept paint case 4 through that same hook;
   it never reruns paint. §4.11 release requires a verified terminal disposition in that
   journal or its archived copy.
