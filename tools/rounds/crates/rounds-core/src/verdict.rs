@@ -57,10 +57,12 @@ pub fn judge(
     reference: Option<&Capture<'_>>,
 ) -> Verdict {
     let stdout: Vec<_> = lines(stdout).collect();
-    let expected_exit_ok = exit_code.and_then(|code| u32::try_from(code).ok()) == Some(manifest.expected_exit);
-    let exit_line_ok = manifest.legacy_exit_line
-        || stdout.iter().rev().find(|line| !line.is_empty()).copied()
-            == Some(format!("EXIT {}", manifest.expected_exit).as_bytes());
+    let expected_exit_ok = exit_code.and_then(|code| u32::try_from(code).ok()) == manifest.expected_exit
+        && manifest.expected_exit.is_some();
+    let exit_line_ok = manifest.legacy_exit_line == Some(true)
+        || manifest.expected_exit.is_some_and(|expected| {
+            stdout.iter().rev().find(|line| !line.is_empty()).copied() == Some(format!("EXIT {expected}").as_bytes())
+        });
     let mut verdict = Verdict {
         status: Status::Fail,
         exit_code,
