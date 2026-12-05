@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Deserialize)]
 pub(crate) struct Edi {
     ssh_host: String,
+    scheduler_identity: Option<String>,
     tool_dir: String,
 }
 
@@ -21,6 +22,7 @@ impl Edi {
     pub(crate) fn runner_check() -> Self {
         Self {
             ssh_host: "edi".into(),
+            scheduler_identity: None,
             tool_dir: "/usr/local/libexec/rounds".into(),
         }
     }
@@ -32,6 +34,11 @@ impl Edi {
                 .ssh_host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+            || self.scheduler_identity.as_deref().is_some_and(|path| {
+                path.is_empty()
+                    || path.starts_with('-')
+                    || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./~".contains(&b))
+            })
             || self.tool_dir != "/usr/local/libexec/rounds"
         {
             return Err(invalid("invalid Edi SSH configuration"));
@@ -40,19 +47,28 @@ impl Edi {
     }
 
     pub(crate) fn ssh(&self) -> Command {
+        self.ssh_with_identity(None)
+    }
+
+    fn ssh_with_identity(&self, identity: Option<&str>) -> Command {
         let mut ssh = Command::new("ssh");
-        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30", &self.ssh_host]);
+        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=30"]);
+        if let Some(path) = identity {
+            ssh.args(["-i", path, "-o", "IdentitiesOnly=yes"]);
+        }
+        ssh.arg(&self.ssh_host);
         ssh
     }
 
-    fn command(&self, args: &[&str]) -> Command {
-        let mut ssh = self.ssh();
-        ssh.arg(format!("{}/current/rounds", self.tool_dir)).args(args);
+    fn machine_command(&self) -> Command {
+        let mut ssh = self.ssh_with_identity(self.scheduler_identity.as_deref());
+        ssh.arg(format!("{}/current/rounds", self.tool_dir))
+            .args(crate::host::MACHINE_ARGS);
         ssh
     }
 
     fn stream(&self, args: &[&str], timeout: Duration) -> io::Result<Relay> {
-        let mut relay = Relay::spawn(self.command(&crate::host::MACHINE_ARGS), timeout)?;
+        let mut relay = Relay::spawn(self.machine_command(), timeout)?;
         crate::host::write_operands(&mut relay, args)?;
         Ok(relay)
     }
@@ -63,7 +79,7 @@ impl Edi {
         contents: &[u8],
         timeout: Duration,
     ) -> io::Result<rounds_core::base::build::HostReply> {
-        request_wire(self.command(&crate::host::MACHINE_ARGS), args, contents, timeout)
+        request_wire(self.machine_command(), args, contents, timeout)
     }
 
     pub(crate) fn mutate_child(
@@ -114,7 +130,7 @@ impl Edi {
             args: args.iter().map(|arg| (*arg).into()).collect(),
             fingerprint: fingerprint.map(str::to_owned),
         })?;
-        request_input(self.command(&crate::host::MACHINE_ARGS), args, input, &[], timeout)
+        request_input(self.machine_command(), args, input, &[], timeout)
     }
 
     pub(crate) fn child_request(
