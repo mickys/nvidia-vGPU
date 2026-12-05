@@ -9,7 +9,7 @@ type HResult = i32;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryExW(name: *const u16, file: Ptr, flags: u32) -> Ptr;
-    fn GetProcAddress(module: Ptr, name: *const i8) -> Ptr;
+    fn GetProcAddress(module: Ptr, name: *const u8) -> Ptr;
 }
 
 #[repr(C)]
@@ -45,7 +45,7 @@ fn library(name: &str) -> io::Result<Ptr> {
 
 fn symbol(library: Ptr, name: &CStr) -> io::Result<Ptr> {
     // SAFETY: library stays loaded for the helper's lifetime and name is NUL terminated.
-    let address = unsafe { GetProcAddress(library, name.as_ptr()) };
+    let address = unsafe { GetProcAddress(library, name.as_ptr().cast()) };
     if address.is_null() {
         Err(io::Error::last_os_error())
     } else {

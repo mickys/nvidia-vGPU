@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,12 +18,18 @@ pub(super) use boot_time::write as write_boot_time;
 pub(super) fn write_dwm_logon() -> io::Result<()> {
     desktop::dwm_logon()
 }
+mod browser_observe;
+mod firefox_receipts;
 mod ops;
+mod trust;
 mod process {
     use super::*;
     use rounds_core::runner_session::ErrorCode;
     use rounds_runner::Session;
     use std::collections::BTreeMap;
+
+    mod managed;
+    pub(super) use managed::ManagedWorker;
 
     mod interactive {
         //! A console-token worker creates the real child in its own session. Windows
@@ -100,7 +107,7 @@ mod process {
             fn GetNamedPipeServerProcessId(pipe: RawHandle, pid: *mut u32) -> i32;
         }
 
-        fn new_pipe() -> io::Result<(Vec<u16>, OwnedHandle)> {
+        pub(super) fn new_pipe() -> io::Result<(Vec<u16>, OwnedHandle)> {
             let mut nonce = [0; 16];
             // SAFETY: RtlGenRandom receives a live buffer of exactly the supplied size.
             if unsafe { SystemFunction036(nonce.as_mut_ptr(), nonce.len() as u32) } == 0 {
@@ -128,12 +135,17 @@ mod process {
             Ok((name, pipe?))
         }
 
-        fn spawn(token: &OwnedHandle, pipe_name: &[u16]) -> io::Result<(ConsoleWorker, u32)> {
+        pub(super) fn spawn(token: &OwnedHandle, pipe_name: &[u16], managed: bool) -> io::Result<(ConsoleWorker, u32)> {
             let executable = std::env::current_exe()?.to_string_lossy().into_owned();
             let pipe = String::from_utf16_lossy(&pipe_name[..pipe_name.len() - 1]);
             let command = format!(
-                "{} --interactive-worker {} {}",
+                "{} {} {} {}",
                 quote(&executable),
+                if managed {
+                    "--managed-worker"
+                } else {
+                    "--interactive-worker"
+                },
                 quote(&pipe),
                 std::process::id()
             );
@@ -175,7 +187,7 @@ mod process {
 
         // The worker is in the console session, where it owns the kill-on-close
         // job for the real child. Terminating it closes that job on every exit path.
-        struct ConsoleWorker(OwnedHandle);
+        pub(super) struct ConsoleWorker(pub(super) OwnedHandle);
 
         impl Drop for ConsoleWorker {
             fn drop(&mut self) {
@@ -195,7 +207,7 @@ mod process {
             )
         }
 
-        fn connect(
+        pub(super) fn connect(
             pipe: &OwnedHandle,
             process: &OwnedHandle,
             pid: u32,
@@ -245,14 +257,14 @@ mod process {
             }
         }
 
-        fn send_json(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+        pub(super) fn send_json(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
             let bytes = serde_json::to_vec(value)?;
             let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
             stream.write_all(&length.to_le_bytes())?;
             stream.write_all(&bytes)
         }
 
-        fn recv_json<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+        pub(super) fn recv_json<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
             let mut length = [0; 4];
             stream.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
@@ -329,7 +341,7 @@ mod process {
             sink: Option<&dyn Output>,
         ) -> Result<Execution, Failure> {
             let (name, pipe) = new_pipe()?;
-            let (worker, pid) = spawn(token, &name)?;
+            let (worker, pid) = spawn(token, &name, false)?;
             connect(&pipe, &worker.0, pid, started, timeout)?;
             args.session = Session::System;
             let request = WorkerRequest {
@@ -367,7 +379,7 @@ mod process {
             Ok(job)
         }
 
-        fn check_service_pipe(pipe: &File) {
+        pub(super) fn check_service_pipe(pipe: &File) {
             // SAFETY: the connected pipe remains open, and no data or counts are requested.
             let result = checked(unsafe {
                 PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), null_mut(), null_mut())
@@ -479,6 +491,14 @@ mod process {
         }
 
         pub(crate) fn worker(name: &str, parent: &str) -> io::Result<()> {
+            worker_kind(name, parent, false)
+        }
+
+        pub(crate) fn managed_worker(name: &str, parent: &str) -> io::Result<()> {
+            worker_kind(name, parent, true)
+        }
+
+        fn worker_kind(name: &str, parent: &str, managed: bool) -> io::Result<()> {
             let expected = parent.parse::<u32>().map_err(io::Error::other)?;
             let nonce = name
                 .strip_prefix(PIPE_PREFIX)
@@ -506,6 +526,9 @@ mod process {
             }
             let _session_job = own_console_tree()?;
             let mut pipe = File::from(pipe);
+            if managed {
+                return super::managed::run(&mut pipe);
+            }
             let WorkerRequest {
                 mut exec,
                 input_bytes,
@@ -543,7 +566,7 @@ mod process {
             response(1, json!({"reply":reply})).write(frames.into_writer()?)
         }
     }
-    pub(crate) use interactive::worker;
+    pub(crate) use interactive::{managed_worker, worker};
 
     #[repr(C)]
     struct Security {
@@ -857,15 +880,16 @@ mod process {
         )
     }
 
-    fn execute_local(
-        args: Exec,
-        input: Option<Vec<u8>>,
-        started: Instant,
-        timeout: Duration,
-        sink: Option<&dyn Output>,
-        flags: u32,
-        poll: impl Fn(),
-    ) -> Result<Execution, Failure> {
+    struct LocalChild {
+        process: OwnedHandle,
+        pid: u32,
+        job: OwnedHandle,
+        stdout: OwnedHandle,
+        stderr: OwnedHandle,
+        stdin: Option<OwnedHandle>,
+    }
+
+    fn spawn_local(args: Exec, has_input: bool, flags: u32) -> Result<LocalChild, Failure> {
         let env = environment(args.env)?;
         let executable = wide(&args.path);
         let cwd = wide(&args.cwd);
@@ -878,7 +902,7 @@ mod process {
         );
         let (stdout, child_stdout) = pipe(false)?;
         let (stderr, child_stderr) = pipe(false)?;
-        let (stdin, child_stdin) = if input.is_some() {
+        let (stdin, child_stdin) = if has_input {
             let (parent, child) = pipe(true)?;
             (Some(parent), child)
         } else {
@@ -943,6 +967,33 @@ mod process {
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error().into());
         }
+        Ok(LocalChild {
+            process,
+            pid: info.pid,
+            job,
+            stdout,
+            stderr,
+            stdin,
+        })
+    }
+
+    fn execute_local(
+        args: Exec,
+        input: Option<Vec<u8>>,
+        started: Instant,
+        timeout: Duration,
+        sink: Option<&dyn Output>,
+        flags: u32,
+        poll: impl Fn(),
+    ) -> Result<Execution, Failure> {
+        let LocalChild {
+            process,
+            job,
+            stdout,
+            stderr,
+            stdin,
+            ..
+        } = spawn_local(args, input.is_some(), flags)?;
         std::thread::scope(|scope| {
             let stdout = scope.spawn(|| rounds_runner::portable::capture(File::from(stdout), 1, sink));
             let stderr = scope.spawn(|| rounds_runner::portable::capture(File::from(stderr), 2, sink));
@@ -1193,7 +1244,7 @@ mod registry {
 }
 pub(crate) use capture::helper as capture_screen;
 
-pub(super) use process::worker;
+pub(super) use process::{managed_worker, worker};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -1205,6 +1256,17 @@ fn checked(result: i32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "WaitForSingleObject"]
+    fn wait_win32(handle: RawHandle, timeout: u32) -> u32;
+}
+
+unsafe fn process_wait(handle: RawHandle) -> u32 {
+    // SAFETY: caller provides a live process handle; zero is a nonblocking check.
+    unsafe { wait_win32(handle, 0) }
 }
 
 fn handle(raw: RawHandle) -> io::Result<OwnedHandle> {
@@ -1338,8 +1400,81 @@ struct Overlapped {
 }
 
 struct Port {
-    handle: OwnedHandle,
+    handle: Arc<OwnedHandle>,
     closing: bool,
+}
+
+/// A pending read detects EOF even while the service is waiting on the
+/// console worker. During a response the host may neither pipeline a new
+/// request nor send more data, so a completed nonempty read also ends the session.
+struct HostProbe<'a> {
+    port: RawHandle,
+    pending: Option<&'a mut Overlapped>,
+    lost: &'a mut bool,
+}
+
+impl HostProbe<'_> {
+    fn check(&mut self) -> io::Result<()> {
+        if let Some(io) = self.pending.as_deref_mut() {
+            let mut bytes = 0;
+            // SAFETY: I/O storage, event and port are still live. The call does not wait.
+            let result = checked(unsafe { GetOverlappedResult(self.port, io, &mut bytes, 0) });
+            if result.as_ref().is_err_and(|error| error.raw_os_error() == Some(996)) {
+                return Ok(());
+            }
+            self.pending = None;
+        }
+        *self.lost = true;
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "host port closed or sent data during managed exec",
+        ))
+    }
+}
+
+impl Drop for HostProbe<'_> {
+    fn drop(&mut self) {
+        if let Some(io) = self.pending.as_deref_mut() {
+            let mut bytes = 0;
+            // SAFETY: cancel and reap this read before its stack buffer, event,
+            // or OVERLAPPED storage can be dropped.
+            unsafe {
+                CancelIoEx(self.port, io);
+                GetOverlappedResult(self.port, io, &mut bytes, 1);
+            }
+        }
+    }
+}
+
+fn probe_host<T>(
+    port: &OwnedHandle,
+    lost: &mut bool,
+    operation: impl FnOnce(&mut HostProbe<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    // SAFETY: null optional parameters request an unnamed, owned manual-reset event.
+    let event = handle(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+    let mut io = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: [0; 2],
+        event: event.as_raw_handle(),
+    };
+    let mut byte = 0;
+    let port = port.as_raw_handle();
+    // SAFETY: the stack buffer and OVERLAPPED remain live until the probe
+    // completes or its Drop cancels and reaps this exact read.
+    let result = checked(unsafe { ReadFile(port, &mut byte, 1, null_mut(), &mut io) });
+    let pending = result.as_ref().is_err_and(|error| error.raw_os_error() == Some(997));
+    let mut probe = HostProbe {
+        port,
+        pending: pending.then_some(&mut io),
+        lost,
+    };
+    probe.check()?;
+    let result = operation(&mut probe);
+    // Catch completion coincident with the worker's terminal response.
+    probe.check()?;
+    result
 }
 
 impl Port {
@@ -1473,7 +1608,7 @@ fn run() -> io::Result<()> {
             continue;
         };
         let mut port = Port {
-            handle: port,
+            handle: Arc::new(port),
             closing: false,
         };
         counter += 1;
@@ -1489,6 +1624,10 @@ fn run() -> io::Result<()> {
             trace_names: Vec::new(),
             logs: Vec::new(),
             powered_off: false,
+            browsers: Default::default(),
+            boot_id: boot_id.clone(),
+            host_port: Arc::clone(&port.handle),
+            host_lost: false,
         };
         let hello = Hello {
             protocol: PROTOCOL,
@@ -1535,10 +1674,15 @@ struct Windows {
     trace_names: Vec<String>,
     logs: Vec<String>,
     powered_off: bool,
+    browsers: std::collections::BTreeMap<u64, process::ManagedWorker>,
+    boot_id: String,
+    host_port: Arc<OwnedHandle>,
+    host_lost: bool,
 }
 
 impl Drop for Windows {
     fn drop(&mut self) {
+        self.browsers.clear();
         for trace in &self.trace_names {
             let _ = self.in_box(
                 "logman.exe",
@@ -1580,6 +1724,84 @@ impl Platform for Windows {
         process::execute(args, stdin, received, timeout, Some(output))
     }
 
+    fn browser_start(
+        &mut self,
+        id: u64,
+        mut args: rounds_runner::BrowserStart,
+        received: Instant,
+        timeout: Duration,
+    ) -> Result<rounds_runner::BrowserLauncher, Failure> {
+        args.path = normalize(&args.path)?.to_string_lossy().into_owned();
+        args.cwd = normalize(&args.cwd)?.to_string_lossy().into_owned();
+        let profile = self.scratch.join(format!("browser-{id}"));
+        let (worker, launcher) = process::ManagedWorker::start(args, profile, received, timeout)?;
+        self.browsers.insert(id, worker);
+        Ok(launcher)
+    }
+
+    fn browser_terminal(
+        &mut self,
+        start_id: u64,
+        stop: bool,
+        received: Instant,
+        timeout: Duration,
+    ) -> Result<(Execution, bool), Failure> {
+        let worker = self.browsers.remove(&start_id).ok_or_else(|| {
+            Failure::new(
+                rounds_core::runner_session::ErrorCode::NotFound,
+                "unknown browser start",
+            )
+        })?;
+        probe_host(&self.host_port, &mut self.host_lost, |probe| {
+            worker.terminal(stop, received, timeout, || probe.check())
+        })
+    }
+    fn terminal_session_lost(&self) -> bool {
+        self.host_lost
+    }
+
+    fn desktop_observe(
+        &mut self,
+        observation: rounds_runner::DesktopObservation,
+        received: Instant,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
+        use rounds_runner::DesktopObservation::*;
+        let start_id = match observation {
+            Processes { start_id }
+            | Modules { start_id, .. }
+            | Activity { start_id }
+            | Window { start_id }
+            | Invoke { start_id, .. } => start_id,
+        };
+        let worker = self.browsers.get_mut(&start_id).ok_or_else(|| {
+            Failure::new(
+                rounds_core::runner_session::ErrorCode::NotFound,
+                "unknown browser start",
+            )
+        })?;
+        let mut result = worker.observe(observation, received, timeout)?;
+        if matches!(observation, Activity { .. }) {
+            let args = [r"\GPU Engine(*)\Utilization Percentage", "-sc", "1", "-si", "1"];
+            let output = self.successful("typeperf.exe", args.map(str::to_owned).to_vec(), received, timeout)?;
+            result["gpu_engine"] = rounds_runner::qualification::engine_sample(&ops::text(&output.stdout))?;
+            result["engine_utc"] = json!(utc_now());
+        }
+        result["boot_id"] = json!(self.boot_id);
+        use rounds_core::managed_browser::{ActivityObservation, ModuleObservation, ProcessObservation};
+        let malformed = |error: serde_json::Error| io::Error::other(error);
+        Ok(match observation {
+            Processes { .. } => json!(serde_json::from_value::<ProcessObservation>(result).map_err(malformed)?),
+            Modules { .. } => json!(serde_json::from_value::<ModuleObservation>(result).map_err(malformed)?),
+            Activity { .. } => json!(serde_json::from_value::<ActivityObservation>(result).map_err(malformed)?),
+            Window { .. } | Invoke { .. } => result,
+        })
+    }
+
+    fn session_ended(&mut self) {
+        self.browsers.clear();
+    }
+
     fn operation(
         &mut self,
         id: u64,
@@ -1607,17 +1829,21 @@ impl Platform for Windows {
     }
 
     fn utc_now(&self) -> String {
-        let mut time = std::mem::MaybeUninit::uninit();
-        // SAFETY: GetSystemTime writes a full SYSTEMTIME to this valid out pointer.
-        let time = unsafe {
-            GetSystemTime(time.as_mut_ptr());
-            time.assume_init()
-        };
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            time.year, time.month, time.day, time.hour, time.minute, time.second, time.millis
-        )
+        utc_now()
     }
+}
+
+fn utc_now() -> String {
+    let mut time = std::mem::MaybeUninit::uninit();
+    // SAFETY: GetSystemTime writes a full SYSTEMTIME to this valid out pointer.
+    let time = unsafe {
+        GetSystemTime(time.as_mut_ptr());
+        time.assume_init()
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        time.year, time.month, time.day, time.hour, time.minute, time.second, time.millis
+    )
 }
 
 fn normalize(input: &str) -> Result<PathBuf, Failure> {
@@ -1694,9 +1920,121 @@ mod capture {
         colors: [u32; 1],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        bounds: Rect,
+        work: Rect,
+        flags: u32,
+        device: [u16; 32],
+    }
+
+    struct MonitorSearch {
+        name: Vec<u16>,
+        bounds: Option<Rect>,
+        error: Option<io::Error>,
+    }
+
+    unsafe extern "system" fn inspect_monitor(
+        monitor: RawHandle,
+        _dc: RawHandle,
+        _rect: *mut Rect,
+        data: isize,
+    ) -> i32 {
+        // SAFETY: EnumDisplayMonitors invokes this callback synchronously with our search state.
+        let search = unsafe { &mut *(data as *mut MonitorSearch) };
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            bounds: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+            device: [0; 32],
+        };
+        // SAFETY: monitor is live during the callback and info has the layout of MONITORINFOEXW.
+        if let Err(error) = checked(unsafe { GetMonitorInfoW(monitor, &mut info) }) {
+            search.error = Some(error);
+            return 0;
+        }
+        let length = info
+            .device
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(info.device.len());
+        if info.device[..length] == search.name {
+            search.bounds = Some(info.bounds);
+        }
+        1
+    }
+
+    pub(super) fn window_display(window: RawHandle) -> io::Result<Value> {
+        // SAFETY: HWND was independently verified by the console worker.
+        let monitor = unsafe { MonitorFromWindow(window, 0) };
+        if monitor.is_null() {
+            return Err(io::Error::other("window has no display"));
+        }
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            bounds: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+            device: [0; 32],
+        };
+        // SAFETY: monitor is live and info is writable MONITORINFOEXW storage.
+        checked(unsafe { GetMonitorInfoW(monitor, &mut info) })?;
+        let device = String::from_utf16_lossy(&info.device);
+        let Rect {
+            left,
+            top,
+            right,
+            bottom,
+        } = info.bounds;
+        Ok(json!({"device":device.trim_end_matches('\0'),"x":left,"y":top,"width":right-left,"height":bottom-top}))
+    }
+
+    fn monitor_bounds(display: &std::ffi::OsStr) -> io::Result<Option<Rect>> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut search = MonitorSearch {
+            name: display.encode_wide().collect(),
+            bounds: None,
+            error: None,
+        };
+        // SAFETY: null DC and clipping rectangle enumerate the entire virtual desktop.
+        // The callback's search state is live for this synchronous call.
+        let result = checked(unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                std::ptr::null(),
+                inspect_monitor,
+                &mut search as *mut _ as isize,
+            )
+        });
+        if let Some(error) = search.error {
+            return Err(error);
+        }
+        result?;
+        Ok(search.bounds)
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDpiAwarenessContext(context: RawHandle) -> i32;
+        fn EnumDisplayMonitors(
+            dc: RawHandle,
+            clip: *const Rect,
+            callback: unsafe extern "system" fn(RawHandle, RawHandle, *mut Rect, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn MonitorFromWindow(window: RawHandle, flags: u32) -> RawHandle;
+        fn GetMonitorInfoW(monitor: RawHandle, info: *mut MonitorInfo) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetDC(window: RawHandle) -> RawHandle;
         fn ReleaseDC(window: RawHandle, dc: RawHandle) -> i32;
@@ -1754,7 +2092,7 @@ mod capture {
         }
     }
 
-    fn pixels(w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
+    fn pixels(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
         // SAFETY: null requests the screen DC. Its lifetime is tracked by DesktopDc.
         let screen = DesktopDc(gdi_handle(unsafe { GetDC(null_mut()) }, "GetDC")?);
         // SAFETY: screen is a live DC, and the memory DC is owned by MemoryDc.
@@ -1770,7 +2108,7 @@ mod capture {
         // SAFETY: bitmap and memory DC are live; old is retained to restore selection.
         let old = gdi_handle(unsafe { SelectObject(memory.0, bitmap.0) }, "SelectObject")?;
         // SAFETY: DCs are live, and bitmap dimensions cover the destination rectangle.
-        let copied = checked(unsafe { BitBlt(memory.0, 0, 0, w, h, screen.0, 0, 0, 0x40cc0020) });
+        let copied = checked(unsafe { BitBlt(memory.0, 0, 0, w, h, screen.0, x, y, 0x40cc0020) });
         // SAFETY: old is the bitmap originally selected in this same memory DC.
         let restored = gdi_handle(unsafe { SelectObject(memory.0, old) }, "SelectObject");
         if restored.is_err() {
@@ -1806,7 +2144,7 @@ mod capture {
         4
     }
 
-    pub(crate) fn helper() -> u8 {
+    pub(crate) fn helper(display: Option<&std::ffi::OsStr>) -> u8 {
         // SAFETY: -4 is the Win32 pseudo-handle for per-monitor awareness v2.
         if let Err(error) = checked(unsafe { SetProcessDpiAwarenessContext(-4isize as RawHandle) }) {
             const ERROR_ACCESS_DENIED: i32 = 5;
@@ -1814,16 +2152,31 @@ mod capture {
                 return fail("SetProcessDpiAwarenessContext", error);
             }
         }
-        // SAFETY: indices 0 and 1 return the primary monitor width and height.
-        let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+        let (x, y, w, h) = match display {
+            Some(display) => match monitor_bounds(display) {
+                Ok(Some(rect)) => (
+                    rect.left,
+                    rect.top,
+                    rect.right.saturating_sub(rect.left),
+                    rect.bottom.saturating_sub(rect.top),
+                ),
+                Ok(None) => return 5,
+                Err(error) => return fail("EnumDisplayMonitors", error),
+            },
+            None => {
+                // SAFETY: indices 0 and 1 return the primary monitor width and height.
+                let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                (0, 0, w, h)
+            }
+        };
         if w <= 0 || h <= 0 {
-            return fail("GetSystemMetrics", io::Error::last_os_error());
+            return fail("display bounds", io::Error::last_os_error());
         }
         if !png::encoded_len(w as u32, h as u32).is_some_and(|bytes| bytes <= png::MAX_BYTES) {
             eprintln!("SIZE {w} {h}");
             return 3;
         }
-        match pixels(w, h) {
+        match pixels(x, y, w, h) {
             Ok(bytes) => match png::write_bgrx(io::stdout().lock(), w as u32, h as u32, &bytes) {
                 Ok(()) => 0,
                 Err(error) => fail("WriteFile", error),
@@ -1832,12 +2185,23 @@ mod capture {
         }
     }
 
-    pub(super) fn screenshot(guest: &Windows, id: u64, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
+    pub(super) fn screenshot(
+        guest: &Windows,
+        id: u64,
+        request: rounds_runner::Screenshot,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
         let executable = std::env::current_exe()?.to_string_lossy().into_owned();
+        let mut args = vec!["--capture-screen".into()];
+        let selected = request.display.is_some();
+        let session = process::console();
+        args.extend(request.display);
+        let capture_start_utc = utc_now();
         let output = process::execute(
             Exec {
                 path: executable,
-                args: vec!["--capture-screen".into()],
+                args,
                 env: Default::default(),
                 cwd: guest.scratch.to_string_lossy().into_owned(),
                 session: Session::Interactive,
@@ -1848,6 +2212,7 @@ mod capture {
             timeout,
             None,
         )?;
+        let capture_end_utc = utc_now();
         let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]);
         let failure = match output.exit_code {
             0 => {
@@ -1861,8 +2226,22 @@ mod capture {
                     .map_err(|error| Failure::new(ErrorCode::Internal, error.to_string()))?;
                 let path = guest.scratch.join(format!("screenshot-{id}.png"));
                 fs::write(&path, output.stdout)?;
-                return scratch_result(path, json!({"format":"png","width":width,"height":height}));
+                let mut result = json!({"format":"png","width":width,"height":height});
+                if selected {
+                    result["capture_start_utc"] = json!(capture_start_utc);
+                    result["capture_end_utc"] = json!(capture_end_utc);
+                    if session.is_none() || session != process::console() {
+                        return Err(Failure::new(
+                            ErrorCode::NoInteractiveSession,
+                            "console changed during capture",
+                        ));
+                    }
+                    result["session_id"] = json!(session);
+                    result["boot_id"] = json!(guest.boot_id);
+                }
+                return scratch_result(path, result);
             }
+            5 => Failure::new(ErrorCode::NotFound, "display is absent from the console desktop"),
             code => rounds_runner::portable::screenshot_error(code, &stderr),
         };
         Err(failure)
@@ -1910,10 +2289,10 @@ mod desktop {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
         fn GetProcessTimes(
             process: RawHandle,
-            birth: *mut FileTime,
-            exit: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
+            birth: *mut [u32; 2],
+            exit: *mut [u32; 2],
+            kernel: *mut [u32; 2],
+            user: *mut [u32; 2],
         ) -> i32;
         fn GetSystemTimeAsFileTime(time: *mut FileTime);
         fn QueryFullProcessImageNameW(process: RawHandle, flags: u32, name: *mut u16, len: *mut u32) -> i32;
@@ -1924,6 +2303,7 @@ mod desktop {
             needed: *mut u32,
             flags: u32,
         ) -> i32;
+        fn K32GetModuleInformation(process: RawHandle, module: RawHandle, info: *mut ModuleInfo, size: u32) -> i32;
         fn K32GetModuleFileNameExW(process: RawHandle, module: RawHandle, path: *mut u16, chars: u32) -> u32;
     }
 
@@ -1960,6 +2340,12 @@ mod desktop {
     fn module_loaded(pid: u32, name: &str) -> io::Result<bool> {
         // SAFETY: pid is a snapshot process ID; successful open yields an owned handle.
         let process = handle(unsafe { OpenProcess(0x410, 0, pid) })?;
+        Ok(module_paths(&process)?
+            .iter()
+            .any(|(_, path)| path.file_name().is_some_and(|file| file.eq_ignore_ascii_case(name))))
+    }
+
+    fn module_paths(process: &OwnedHandle) -> io::Result<Vec<(usize, PathBuf)>> {
         let mut modules = vec![null_mut(); 128];
         loop {
             let capacity = std::mem::size_of_val(modules.as_slice()) as u32;
@@ -1975,22 +2361,103 @@ mod desktop {
             }
             modules.resize(n, null_mut());
         }
+        let mut paths = Vec::new();
         let mut path = vec![0; 32768];
         for module in modules {
             // SAFETY: module is from enumeration on this process and path is writable.
             let n = unsafe {
                 K32GetModuleFileNameExW(process.as_raw_handle(), module, path.as_mut_ptr(), path.len() as u32)
             } as usize;
-            let path = String::from_utf16_lossy(&path[..n]);
-            if path
-                .rsplit('\\')
-                .next()
-                .is_some_and(|file| file.eq_ignore_ascii_case(name))
-            {
-                return Ok(true);
-            }
+            paths.push((module as usize, PathBuf::from(String::from_utf16_lossy(&path[..n]))));
         }
-        Ok(false)
+        Ok(paths)
+    }
+
+    #[repr(C)]
+    struct ModuleInfo {
+        base: RawHandle,
+        size: u32,
+        entry: RawHandle,
+    }
+
+    pub(super) fn mapped_modules(
+        retained: &OwnedHandle,
+        pid: u32,
+        birth: u64,
+    ) -> Result<Vec<rounds_core::managed_browser::MappedModule>, Failure> {
+        // Request synchronization rights alongside query information and VM read.
+        // SAFETY: successful OpenProcess owns the current process associated with pid.
+        let process = handle(unsafe { OpenProcess(0x0010_0410, 0, pid) })?;
+        if browser_observe::birth(&process)? != birth || browser_observe::birth(retained)? != birth {
+            return Err(Failure::new(
+                rounds_core::runner_session::ErrorCode::NotFound,
+                "mapped process birth mismatch",
+            ));
+        }
+        let mut result = Vec::new();
+        use rounds_core::managed_browser::{MappedModule, ModuleSignature};
+        use std::{io::Seek, os::windows::fs::OpenOptionsExt};
+        for (base, path) in module_paths(&process)? {
+            let mut info = ModuleInfo {
+                base: null_mut(),
+                size: 0,
+                entry: null_mut(),
+            };
+            // SAFETY: the live process and enumerated module identify this mapping; info is writable.
+            checked(unsafe {
+                K32GetModuleInformation(
+                    process.as_raw_handle(),
+                    base as RawHandle,
+                    &mut info,
+                    std::mem::size_of::<ModuleInfo>() as u32,
+                )
+            })?;
+            if info.base as usize != base || info.size == 0 {
+                return Err(io::Error::other("mapped module changed during observation").into());
+            }
+            let file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+            let path = browser_observe::canonical(&file)?;
+            let sha256 = rounds_core::sha256(&file)?;
+            (&file).rewind()?;
+            let (valid, signer) = trust::signature(&path, &file)?;
+            result.push(MappedModule {
+                path: path.to_string_lossy().into_owned(),
+                base: base as u64,
+                size: info.size,
+                sha256,
+                signature: ModuleSignature { valid, signer },
+            });
+        }
+        // SAFETY: process is an owned handle that remains valid after exit.
+        if unsafe { process_wait(process.as_raw_handle()) } != 258 {
+            return Err(Failure::new(
+                rounds_core::runner_session::ErrorCode::NotFound,
+                "mapped process exited",
+            ));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn process_parents() -> io::Result<Vec<(u32, u32)>> {
+        let mut processes = Vec::new();
+        process_snapshot(|entry| processes.push((entry.pid, entry.parent)))?;
+        Ok(processes)
+    }
+
+    fn process_snapshot(mut visit: impl FnMut(&ProcessEntry)) -> io::Result<()> {
+        // SAFETY: TH32CS_SNAPPROCESS ignores pid and returns a fresh snapshot handle.
+        let snapshot = handle(unsafe { CreateToolhelp32Snapshot(2, 0) })?;
+        // SAFETY: the C structure contains only integer fields; set dwSize before use.
+        let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
+        entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+        // SAFETY: snapshot is valid and entry has the required size.
+        let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+        while present != 0 {
+            visit(&entry);
+            // SAFETY: snapshot and entry are still live, and this advances enumeration.
+            present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
+        }
+        Ok(())
     }
 
     fn processes(mut visit: impl FnMut(&str, u32) -> io::Result<()>) -> io::Result<()> {
@@ -2043,7 +2510,13 @@ mod desktop {
             let [mut birth, mut exit, mut kernel, mut user] = std::array::from_fn(|_| FileTime::default());
             // SAFETY: the process handle and all four distinct out parameters are live.
             checked(unsafe {
-                GetProcessTimes(process.as_raw_handle(), &mut birth, &mut exit, &mut kernel, &mut user)
+                GetProcessTimes(
+                    process.as_raw_handle(),
+                    (&raw mut birth).cast(),
+                    (&raw mut exit).cast(),
+                    (&raw mut kernel).cast(),
+                    (&raw mut user).cast(),
+                )
             })?;
             if exit.ticks() != 0 {
                 return Err(io::Error::other("DWM exited during enumeration"));

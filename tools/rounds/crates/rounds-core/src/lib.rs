@@ -121,3 +121,5 @@ pub mod qualification;
 pub mod run;
 
 mod utc;
+
+pub mod managed_browser;

@@ -8,7 +8,13 @@ fn main() -> std::process::ExitCode {
         [] => win32::service(),
         [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
         [mode] if mode == "--dwm-logon-sample" => win32::write_dwm_logon(),
-        [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen()),
+        [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen(None)),
+        [mode, display] if mode == "--capture-screen" => {
+            return std::process::ExitCode::from(win32::capture_screen(Some(display)));
+        }
+        [mode, pipe, pid] if mode == "--managed-worker" => {
+            win32::managed_worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
+        }
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
         }

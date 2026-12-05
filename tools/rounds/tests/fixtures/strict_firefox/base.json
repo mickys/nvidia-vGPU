@@ -1,0 +1,11 @@
+{
+  "gate": {"result": "pass"},
+  "components": {
+    "browsers": {
+      "firefox": {
+        "path": "C:\\test\\firefox.exe",
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    }
+  }
+}

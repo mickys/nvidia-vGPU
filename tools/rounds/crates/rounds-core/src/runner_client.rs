@@ -172,7 +172,22 @@ impl<T: Read + Write> Client<T> {
         timeout_ms: u64,
         deadline: Instant,
     ) -> io::Result<Result<Value, Refusal>> {
-        self.call_inner(op, args, timeout_ms, Transfers::default(), Some(deadline), |_| Ok(()))
+        self.call_bounded(op, args, timeout_ms, deadline, Transfers::default())
+    }
+
+    pub fn next_request_id(&self) -> u64 {
+        self.next_id
+    }
+
+    pub fn call_bounded(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        deadline: Instant,
+        transfers: Transfers<'_>,
+    ) -> io::Result<Result<Value, Refusal>> {
+        self.call_inner(op, args, timeout_ms, transfers, Some(deadline), |_| Ok(()))
     }
 
     /// Calls a binding operation within the shared step deadline, including
@@ -197,7 +212,7 @@ impl<T: Read + Write> Client<T> {
         deadline: Instant,
         transfers: Transfers<'_>,
     ) -> io::Result<Result<Value, Refusal>> {
-        self.call_inner(op, args, timeout_ms, transfers, Some(deadline), |_| Ok(()))
+        self.call_bounded(op, args, timeout_ms, deadline, transfers)
     }
 
     fn call_inner(
@@ -219,7 +234,9 @@ impl<T: Read + Write> Client<T> {
             .ok_or_else(|| protocol_error("request id exhausted"))?;
         let upload = upload_streams(op, &args);
         let expected = match op {
+            "exec" if args["action"] == "start" => [false; 3],
             "exec" => [false, true, true],
+            "eventlog" if args["action"] == "ci-bookmark" => [false; 3],
             "get" | "eventlog" | "ringlog" | "screenshot" => [true, false, false],
             "trace" if args["action"] == "stop" => [true, false, false],
             _ => [false; 3],
@@ -315,5 +332,103 @@ impl<T: Read + Write> Client<T> {
             self.transport = Some(transport);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner_session::{PROTOCOL, SessionIds, WorkVolume, response};
+    use serde_json::json;
+
+    struct Transcript(io::Cursor<Vec<u8>>);
+
+    impl Read for Transcript {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            self.0.read(data)
+        }
+    }
+
+    impl Write for Transcript {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ci_bookmark_has_no_stream_and_ci_export_requires_verified_stream_zero() {
+        let bookmark = json!({"boot_id":"boot","record":101,"utc":"2026-11-19T19:44:25Z"});
+        let evtx = b"fixture EVTX";
+        let mut bytes = Vec::new();
+        for frame in [
+            response(1, bookmark.clone()),
+            Frame::Data {
+                request_id: 2,
+                stream: 0,
+                sequence: 0,
+                bytes: evtx.to_vec(),
+            },
+            Frame::Data {
+                request_id: 2,
+                stream: 0,
+                sequence: 1,
+                bytes: Vec::new(),
+            },
+            response(
+                2,
+                json!({"bytes":evtx.len(),"sha256":crate::sha256(&evtx[..]).unwrap()}),
+            ),
+            response(3, json!({})),
+        ] {
+            frame.write(&mut bytes).unwrap();
+        }
+        let mut client = Client {
+            transport: Some(Transcript(io::Cursor::new(bytes))),
+            next_id: 1,
+            deadline: None,
+            hello: Hello {
+                protocol: PROTOCOL,
+                runner_tool_id: "fixture".into(),
+                runner_sha256: "fixture".into(),
+                windows_build: "fixture".into(),
+                boot_id: "boot".into(),
+                session_ids: SessionIds { console: None },
+                work_volume: WorkVolume::W,
+            },
+        };
+        let request = |action| json!({"action":action});
+        let reply = client
+            .call("eventlog", request("ci-bookmark"), 30_000, Transfers::default(), |_| {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, bookmark);
+        let mut received = Vec::new();
+        client
+            .call(
+                "eventlog",
+                request("ci-export"),
+                30_000,
+                Transfers {
+                    payload: Some(&mut received),
+                    ..Transfers::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, evtx);
+        assert!(
+            client
+                .call("eventlog", request("ci-export"), 30_000, Transfers::default(), |_| Ok(
+                    ()
+                ))
+                .is_err()
+        );
     }
 }

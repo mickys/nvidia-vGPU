@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod edge_activity;
 pub mod portable;
+pub mod qualification;
 
 use rounds_core::runner_client::{Stream, send_stream};
 use rounds_core::runner_proto::upload_streams;
@@ -82,10 +83,42 @@ pub struct Exec {
     pub stdin: Option<Transfer>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Browser {
+    Firefox,
+    Edge,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserStart {
+    pub browser: Browser,
+    pub expected_sha256: String,
+    pub lifetime_ms: u64,
+    pub path: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: String,
+    pub session: Session,
+    pub stdin: Option<Transfer>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserTerminal {
+    start_id: u64,
+}
+
+pub use rounds_core::managed_browser::{BrowserLauncher, DesktopObservation};
+
 /// Arguments for the console screenshot operation (DESIGN §9.4.8).
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Screenshot {}
+pub struct Screenshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+}
 
 pub struct Execution {
     pub exit_code: u32,
@@ -198,6 +231,36 @@ pub trait Platform {
         timeout: Duration,
         output: &dyn Output,
     ) -> Result<Execution, Failure>;
+    fn browser_start(
+        &mut self,
+        _id: u64,
+        _args: BrowserStart,
+        _received: Instant,
+        _timeout: Duration,
+    ) -> Result<BrowserLauncher, Failure> {
+        Err(bad("managed exec unavailable"))
+    }
+    fn browser_terminal(
+        &mut self,
+        _start_id: u64,
+        _stop: bool,
+        _received: Instant,
+        _timeout: Duration,
+    ) -> Result<(Execution, bool), Failure> {
+        Err(bad("managed exec unavailable"))
+    }
+    fn desktop_observe(
+        &mut self,
+        _observation: DesktopObservation,
+        _received: Instant,
+        _timeout: Duration,
+    ) -> Result<Value, Failure> {
+        Err(bad("desktop observation unavailable"))
+    }
+    fn terminal_session_lost(&self) -> bool {
+        false
+    }
+    fn session_ended(&mut self) {}
     /// Open a temporary upload sink. It is finalized only after digest and
     /// size validation. Dropping the sink must abandon the upload.
     fn open_put(&mut self, path: &str) -> Result<Box<dyn Upload>, Failure>;
@@ -330,6 +393,76 @@ fn put(
         }))
 }
 
+fn managed_exec(
+    transport: &mut (impl Read + Write + Send),
+    platform: &mut impl Platform,
+    id: u64,
+    mut args: Value,
+    valid_envelope: bool,
+    received: Instant,
+    timeout: Duration,
+) -> io::Result<Result<Value, Failure>> {
+    if upload_streams("exec", &args).is_some() {
+        let _ = drain(transport, id, 3, 0, io::sink(), None)?;
+        return Ok(Err(bad("managed exec does not accept stdin uploads")));
+    }
+    if !valid_envelope {
+        return Ok(Err(bad("invalid exec envelope")));
+    }
+    if let Err(failure) = upload_deadline(received, timeout) {
+        return Ok(Err(failure));
+    }
+    let action = args.as_object_mut().and_then(|args| args.remove("action"));
+    match action.as_ref().and_then(Value::as_str) {
+        Some("start") => Ok(arguments::<BrowserStart>(args).and_then(|args| {
+            if args.session != Session::Interactive
+                || args.lifetime_ms == 0
+                || args.stdin.is_some()
+                || args.expected_sha256.len() != 64
+                || !args.expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(bad("invalid managed browser start"));
+            }
+            platform
+                .browser_start(id, args, received, timeout)
+                .map(|launcher| json!(launcher))
+        })),
+        Some(action @ ("wait" | "stop")) => {
+            let terminal = arguments::<BrowserTerminal>(args).and_then(|args| {
+                if args.start_id == 0 || args.start_id >= id {
+                    return Err(bad("invalid managed start ID"));
+                }
+                platform.browser_terminal(args.start_id, action == "stop", received, timeout)
+            });
+            if platform.terminal_session_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "host disconnected during managed exec",
+                ));
+            }
+            let (output, forced) = match terminal {
+                Ok(result) => result,
+                Err(failure) => return Ok(Err(failure)),
+            };
+            let frames = OutputFrames::new(id, transport);
+            for (stream, bytes) in [(1, &output.stdout), (2, &output.stderr)] {
+                for chunk in bytes.chunks(MAX_DATA_PAYLOAD) {
+                    frames.chunk(stream, chunk)?;
+                }
+                frames.chunk(stream, &[])?;
+            }
+            let [stdout, stderr] = frames.finish()?;
+            Ok(Ok(json!({
+                "exit_code": output.exit_code, "forced": forced,
+                "stdout_sha256": stdout.digest(), "stdout_bytes": stdout.bytes(), "stdout_truncated": output.stdout_truncated,
+                "stderr_sha256": stderr.digest(), "stderr_bytes": stderr.bytes(), "stderr_truncated": output.stderr_truncated,
+                "duration_ms": received.elapsed().as_millis() as u64,
+            })))
+        }
+        _ => Ok(Err(bad("invalid managed exec action"))),
+    }
+}
+
 fn exec(
     transport: &mut (impl Read + Write + Send),
     platform: &mut impl Platform,
@@ -458,6 +591,7 @@ pub fn serve(
     platform: &mut impl Platform,
 ) -> io::Result<()> {
     let result = serve_inner(transport, hello, platform);
+    platform.session_ended();
     if let Err(error) = &result
         && error.kind() == io::ErrorKind::InvalidData
     {
@@ -505,6 +639,15 @@ fn serve_inner(
                 received,
                 timeout,
             )?,
+            (request, Some("exec")) if value["args"].get("action").is_some() => managed_exec(
+                transport,
+                platform,
+                next,
+                value["args"].clone(),
+                request.is_ok(),
+                received,
+                timeout,
+            )?,
             (request, Some("exec")) => exec(
                 transport,
                 platform,
@@ -541,6 +684,8 @@ fn serve_inner(
                 }
                 ("power", _) => Err(bad("expected power action shutdown")),
                 ("screenshot", args) if let Err(failure) = arguments::<Screenshot>(args.clone()) => Err(failure),
+                ("desktop", args) if args.get("observe").is_some() => arguments::<DesktopObservation>(args.clone())
+                    .and_then(|observation| platform.desktop_observe(observation, received, timeout)),
                 (op, _) => match platform.operation(next, op, request.args.clone(), received, timeout) {
                     Ok(reply) => send_reply(transport, next, reply, received, timeout)?,
                     Err(error) => Err(error),

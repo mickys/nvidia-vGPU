@@ -200,8 +200,19 @@ enum Verifier {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Trace {
-    Start { name: String, providers: Vec<Provider> },
-    Stop { name: String },
+    Start {
+        name: String,
+        providers: Vec<Provider>,
+    },
+    Stop {
+        name: String,
+    },
+    Render {
+        guest_dir: String,
+        etl_sha256: String,
+        ci_evtx_sha256: String,
+        tdh_reader: Option<(String, String)>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -210,6 +221,34 @@ struct Provider {
     guid: String,
     level: u32,
     keywords: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationCatalog {
+    action: String,
+    member_path: String,
+    member_sha256: String,
+    catalog_path: String,
+    catalog_sha256: String,
+}
+
+fn write_receipt(path: &Path, data: &[u8]) -> Result<(), Failure> {
+    let pending = path.with_extension(format!(
+        "{}.pending",
+        path.extension().unwrap_or_default().to_string_lossy()
+    ));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&pending)?;
+    let cleanup = ScratchFile::new(pending.clone());
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    if path.exists() {
+        return Err(bad("strict Firefox evidence already exists"));
+    }
+    fs::rename(&pending, path)?;
+    drop(cleanup);
+    Ok(())
 }
 
 impl Windows {
@@ -382,6 +421,15 @@ impl Windows {
                 };
                 Ok(json!({"problem_code":problem_code}).into())
             }
+            "driver_files"
+                if args["action"] == "qualification-drive-map"
+                    && args.as_object().is_some_and(|args| args.len() == 1) =>
+            {
+                Ok(json!({"boot_id":self.boot_id,"drives":firefox_receipts::drive_mapping()?}).into())
+            }
+            "driver_files" if args["action"] == "qualification-catalog" => {
+                self.qualification_catalog(arguments(args)?).map(Reply::from)
+            }
             "driver_files" => {
                 let args: DriverFiles = arguments(args)?;
                 self.driver_files(args.instance_id, started, timeout).map(Reply::from)
@@ -421,6 +469,7 @@ impl Windows {
                 };
                 Ok(json!({"installer_exit":output.exit_code,"reboot_required":output.exit_code == 3,"published_name":published}).into())
             }
+            "eventlog" if args.get("action").is_some() => self.ci_eventlog(arguments(args)?, started, timeout),
             "eventlog" => portable::export_eventlog(args, &self.scratch, |program, args| {
                 self.successful(program, args, started, timeout).map(|_| ())
             }),
@@ -432,7 +481,7 @@ impl Windows {
                 let _: Empty = arguments(args)?;
                 luid::query(self, started, timeout).map(Reply::from)
             }
-            "screenshot" => capture::screenshot(self, id, started, timeout),
+            "screenshot" => capture::screenshot(self, id, arguments(args)?, started, timeout),
             "desktop" => {
                 let args: Desktop = arguments(args)?;
                 desktop::inspect(&args.umd_name, &mut self.logs).map(Reply::from)
@@ -569,6 +618,180 @@ impl Windows {
         rounds_runner::portable::verifier_query(&text(&output.stdout), raw_sha256).map_err(|_| tool_failed(&output))
     }
 
+    fn ci_eventlog(
+        &self,
+        request: portable::CiEventlog,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
+        use portable::CiEventlog;
+        use rounds_core::collectors::ci_bookmark::{Bookmark, CHANNEL};
+        use std::time::SystemTime;
+
+        let read = |limit| {
+            let output = self.successful(
+                "wevtutil.exe",
+                vec![
+                    "qe".into(),
+                    CHANNEL.into(),
+                    "/rd:true".into(),
+                    "/c:1".into(),
+                    "/f:xml".into(),
+                ],
+                started,
+                limit,
+            )?;
+            let bookmark = Bookmark::from_xml(self.boot_id.clone(), &text(&output.stdout))
+                .ok_or_else(|| Failure::new(ErrorCode::ToolFailed, "missing or invalid CI bookmark"))?;
+            Ok::<_, Failure>((bookmark, SystemTime::now()))
+        };
+        let bookmark = match request {
+            CiEventlog::Bookmark {
+                before: None,
+                capture_end_utc: None,
+            } => read(timeout)?.0,
+            CiEventlog::Bookmark {
+                before: Some(before),
+                capture_end_utc: Some(end),
+            } if before.valid() && before.boot_id == self.boot_id => {
+                portable::ending_ci_bookmark(&before, &end, || started.elapsed(), timeout, read, std::thread::sleep)?
+            }
+            CiEventlog::Export { before, after } if before.boot_id == self.boot_id => {
+                return portable::export_ci(&before, &after, &self.scratch, |args| {
+                    self.successful("wevtutil.exe", args, started, timeout).map(|_| ())
+                });
+            }
+            _ => return Err(bad("invalid CI bookmark arguments or boot")),
+        };
+        Ok(json!(bookmark).into())
+    }
+
+    fn qualification_catalog(&self, args: QualificationCatalog) -> Result<Value, Failure> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        if args.action != "qualification-catalog" {
+            return Err(bad("invalid qualification catalog action"));
+        }
+        let member = self.allowed_path(&args.member_path, false)?;
+        let catalog = self.allowed_path(&args.catalog_path, true)?;
+        if !["osvgpu-wddm-umd.dll", "osvgpu-shader-compiler.dll"]
+            .iter()
+            .any(|name| member.file_name().is_some_and(|base| base.eq_ignore_ascii_case(name)))
+            || catalog.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case("cat"))
+        {
+            return Err(bad("invalid strict Firefox catalog member or catalog path"));
+        }
+        // Keep both checked files open without sharing write or delete access.
+        let open = |path: &Path| fs::OpenOptions::new().read(true).share_mode(1).open(path);
+        let mut file = open(&member)?;
+        let catalog_file = open(&catalog)?;
+        if rounds_core::sha256(&mut file)? != args.member_sha256
+            || rounds_core::sha256(&catalog_file)? != args.catalog_sha256
+        {
+            return Err(Failure::new(
+                ErrorCode::DigestMismatch,
+                "catalog or installed member digest mismatch",
+            ));
+        }
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        let nt_path = firefox_receipts::nt_path(&file)?;
+        let signer_sha256 = firefox_receipts::verify_catalog(&catalog, &member, &file)?;
+        Ok(
+            json!({"boot_id":self.boot_id,"member_path":args.member_path,"member_sha256":args.member_sha256,
+            "catalog_sha256":args.catalog_sha256,"nt_path":nt_path,"trusted_member":signer_sha256.is_some(),"signer_sha256":signer_sha256}),
+        )
+    }
+
+    fn render_firefox_trace(
+        &self,
+        directory: &str,
+        etl_sha256: &str,
+        ci_evtx_sha256: &str,
+        tdh_reader: Option<(String, String)>,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
+        use rounds_core::collectors::{browser_etw::rendered_lines, ci_bookmark::filetime_utc, raw_etl};
+        let path = |name| self.allowed_path(&format!("{}\\{name}", directory.trim_end_matches('\\')), true);
+        let etl = path("kernel.etl")?;
+        let evtx = path("ci.evtx")?;
+        // Hold both raw inputs against changes while rendering or extracting TDH.
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let open = |path: &Path| fs::OpenOptions::new().read(true).share_mode(1).open(path);
+        let mut kernel = Vec::new();
+        let etl_file = open(&etl)?;
+        (&etl_file).take(128 * 1024 * 1024 + 1).read_to_end(&mut kernel)?;
+        let evtx_file = open(&evtx)?;
+        if digest(&kernel) != etl_sha256 || rounds_core::sha256(&evtx_file)? != ci_evtx_sha256 {
+            return Err(Failure::new(
+                ErrorCode::DigestMismatch,
+                "raw strict Firefox export changed before render",
+            ));
+        }
+        let trace = raw_etl::read(&kernel).map_err(|reason| Failure::new(ErrorCode::ToolFailed, reason))?;
+        if !trace.gaps.is_empty() {
+            return Err(Failure::new(ErrorCode::ToolFailed, trace.gaps.join(", ")));
+        }
+        let render = |input: &Path, output| {
+            let execution = self.successful(
+                "wevtutil.exe",
+                vec![
+                    "qe".into(),
+                    input.to_string_lossy().into_owned(),
+                    "/lf:true".into(),
+                    "/rd:false".into(),
+                    "/f:xml".into(),
+                    "/e:Events".into(),
+                ],
+                started,
+                timeout,
+            )?;
+            let (bytes, count) = rendered_lines(&text(&execution.stdout))
+                .ok_or_else(|| Failure::new(ErrorCode::ToolFailed, "invalid rendered event XML"))?;
+            write_receipt(&path(output)?, &bytes)?;
+            Ok::<_, Failure>((digest(&bytes), count))
+        };
+        let (kernel_sha256, kernel_records) = render(&etl, "kernel.xml.txt")?;
+        let (ci_sha256, ci_records) = render(&evtx, "ci.xml.txt")?;
+        let provider = [
+            0xd6, 0x2c, 0xfb, 0x22, 0x7b, 0x0e, 0x2b, 0x42, 0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16,
+        ];
+        let provider_records = trace
+            .events
+            .iter()
+            .filter(|event| event.provider == provider && matches!(event.id, 1 | 2 | 5 | 6))
+            .count();
+        let mut metadata = json!({"boot_id":self.boot_id,"boot":filetime_utc(trace.boot_filetime),
+            "computer":std::env::var("COMPUTERNAME").map_err(|e| Failure::new(ErrorCode::ToolFailed,e.to_string()))?,
+            "etl_sha256":etl_sha256,"ci_evtx_sha256":ci_evtx_sha256,"kernel_sha256":kernel_sha256,"ci_sha256":ci_sha256,
+            "events_lost":trace.events_lost,"buffers_lost":trace.buffers_lost,"buffers_written":trace.buffers_written,
+            "size_limited":kernel.len() >= 127 * 1024 * 1024,"provider_records":provider_records,
+            "kernel_records":kernel_records,"ci_records":ci_records});
+        if let Some((reader, sha256)) = tdh_reader {
+            let exe = self.allowed_path(&reader, true)?;
+            if exe != path("browser-etl-loss.exe")? {
+                return Err(bad("TDH reader must be staged in this job directory"));
+            }
+            let exe_file = open(&exe)?;
+            if rounds_core::sha256(&exe_file)? != sha256 {
+                return Err(Failure::new(ErrorCode::DigestMismatch, "TDH reader digest mismatch"));
+            }
+            let output = self.run_system(
+                exe.to_string_lossy().into_owned(),
+                vec!["--payload-records".into(), etl.to_string_lossy().into_owned()],
+                started,
+                timeout,
+            )?;
+            if output.exit_code != 0 || output.stdout_truncated || output.stderr_truncated {
+                return Err(tool_failed(&output));
+            }
+            write_receipt(&path("native-payload.jsonl")?, &output.stdout)?;
+            metadata["native_payload_sha256"] = json!(digest(&output.stdout));
+        }
+        Ok(metadata.into())
+    }
+
     fn trace(&mut self, trace: Trace, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
         match trace {
             Trace::Start { name, providers }
@@ -582,6 +805,22 @@ impl Windows {
                     "-o".into(),
                     path.to_string_lossy().into_owned(),
                 ];
+                let browser = name.starts_with("OSVGPU-browser-");
+                if browser && providers.len() == 1 {
+                    args.extend([
+                        "-ct".into(),
+                        "perf".into(),
+                        "-bs".into(),
+                        "64".into(),
+                        "-nb".into(),
+                        "32".into(),
+                        "128".into(),
+                        "-f".into(),
+                        "bin".into(),
+                        "-max".into(),
+                        "128".into(),
+                    ]);
+                }
                 for Provider { guid, level, keywords } in providers {
                     let keywords = if let Some(mask) = keywords.as_u64() {
                         format!("0x{mask:x}")
@@ -606,9 +845,15 @@ impl Windows {
                 }
                 self.successful("logman.exe", args, started, timeout)?;
                 self.trace_names.push(name);
-                Ok(json!({}).into())
+                Ok(if browser {
+                    json!({"capture_utc":rounds_core::collectors::ci_bookmark::guest_utc(std::time::SystemTime::now())})
+                        .into()
+                } else {
+                    json!({}).into()
+                })
             }
             Trace::Stop { name } if self.trace_names.contains(&name) => {
+                let capture_utc = rounds_core::collectors::ci_bookmark::guest_utc(std::time::SystemTime::now());
                 self.successful(
                     "logman.exe",
                     vec!["stop".into(), name.clone(), "-ets".into()],
@@ -616,8 +861,19 @@ impl Windows {
                     timeout,
                 )?;
                 self.trace_names.retain(|entry| entry != &name);
-                scratch_result(self.scratch.join(format!("{name}.etl")), json!({"format":"etl"}))
+                let metadata = if name.starts_with("OSVGPU-browser-") {
+                    json!({"format":"etl","capture_utc":capture_utc})
+                } else {
+                    json!({"format":"etl"})
+                };
+                scratch_result(self.scratch.join(format!("{name}.etl")), metadata)
             }
+            Trace::Render {
+                guest_dir,
+                etl_sha256,
+                ci_evtx_sha256,
+                tdh_reader,
+            } => self.render_firefox_trace(&guest_dir, &etl_sha256, &ci_evtx_sha256, tdh_reader, started, timeout),
             _ => Err(bad("invalid trace name, state, or providers")),
         }
     }

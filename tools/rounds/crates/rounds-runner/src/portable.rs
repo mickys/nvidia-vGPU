@@ -1,12 +1,17 @@
 //! Platform-independent runner operation logic.
 
 use crate::{Failure, Output, Reply, Upload, arguments, bad};
-use rounds_core::{png, runner_session::ErrorCode};
+use rounds_core::{
+    collectors::ci_bookmark::{Bookmark, WAIT},
+    png,
+    runner_session::ErrorCode,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct ScratchFile {
     file: Option<File>,
@@ -586,5 +591,187 @@ mod ringlog_tests {
         for malformed in [b"EVENTS 4\nextra\n".as_slice(), b"EVENTS +4\n", b"EVENTS 4294967296\n"] {
             assert_eq!(ringlog_events(0, malformed), None);
         }
+    }
+}
+
+/// Poll the outer session while the worker is blocked in its own exchange.
+pub fn wait_managed<T>(
+    receive: &std::sync::mpsc::Receiver<T>,
+    mut remaining: impl FnMut() -> Duration,
+    mut host_check: impl FnMut() -> io::Result<()>,
+) -> Result<T, Failure> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        host_check()?;
+        let remaining = remaining();
+        if remaining.is_zero() {
+            return Err(Failure::new(ErrorCode::Timeout, "managed worker request expired"));
+        }
+        match receive.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(result) => return Ok(result),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Failure::new(ErrorCode::Io, "managed worker exchange failed"));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+pub fn managed_tree_expired(now: Instant, deadline: Instant, running: impl FnOnce() -> bool) -> bool {
+    now >= deadline && running()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", deny_unknown_fields)]
+pub enum CiEventlog {
+    #[serde(rename = "ci-bookmark")]
+    Bookmark {
+        before: Option<Bookmark>,
+        capture_end_utc: Option<String>,
+    },
+    #[serde(rename = "ci-export")]
+    Export { before: Bookmark, after: Bookmark },
+}
+
+pub fn ending_ci_bookmark(
+    before: &Bookmark,
+    capture_end_utc: &str,
+    elapsed: impl Fn() -> Duration,
+    timeout: Duration,
+    mut read: impl FnMut(Duration) -> Result<(Bookmark, SystemTime), Failure>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<Bookmark, Failure> {
+    let deadline = timeout.min(WAIT);
+    let expired = || Failure::new(ErrorCode::Timeout, "ending CI bookmark deadline expired");
+    loop {
+        let remaining = deadline.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        let (candidate, now) = read(deadline)?;
+        let remaining = deadline.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Err(expired());
+        }
+        if candidate.boot_id != before.boot_id {
+            return Err(Failure::new(ErrorCode::ToolFailed, "CI bookmark boot changed"));
+        }
+        if candidate.covers(before, capture_end_utc) && candidate.emitted_by(now) {
+            return Ok(candidate);
+        }
+        sleep(remaining.min(Duration::from_secs(1)));
+    }
+}
+
+pub fn export_ci(
+    before: &Bookmark,
+    after: &Bookmark,
+    scratch_dir: &Path,
+    run: impl FnOnce(Vec<String>) -> Result<(), Failure>,
+) -> Result<Reply, Failure> {
+    if !before.valid() || !after.covers(before, &before.utc) {
+        return Err(bad("invalid CI bookmark range"));
+    }
+    let scratch = ScratchFile::new(scratch_dir.join("ci.evtx"));
+    run(vec![
+        "epl".into(),
+        rounds_core::collectors::ci_bookmark::CHANNEL.into(),
+        scratch.path.to_string_lossy().into_owned(),
+        format!(
+            "/q:*[System[(EventRecordID >= {} and EventRecordID <= {})]]",
+            before.record, after.record
+        ),
+    ])?;
+    scratch.into_reply(json!({"format":"evtx"}))
+}
+
+#[cfg(test)]
+mod ci_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn stale_first_post_exit_read_and_deadline_exhaustion() {
+        let before = Bookmark {
+            boot_id: "boot".into(),
+            record: 100,
+            utc: "2026-11-19T19:44:00Z".into(),
+        };
+        let end = "2026-11-19T19:44:25Z";
+        let after = Bookmark {
+            record: 101,
+            utc: end.into(),
+            ..before.clone()
+        };
+        let repeated_record = Bookmark {
+            utc: end.into(),
+            ..before.clone()
+        };
+        let future = Bookmark {
+            record: 102,
+            utc: "2999-11-19T19:44:25Z".into(),
+            ..before.clone()
+        };
+        let too_early = Bookmark {
+            record: 101,
+            utc: "2026-11-19T19:44:24Z".into(),
+            ..before.clone()
+        };
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let elapsed = Cell::new(Duration::ZERO);
+        let reads = RefCell::new(Vec::new());
+        let mut candidates = [before.clone(), repeated_record, too_early, future, after.clone()].into_iter();
+        let sleep = |delay| elapsed.set(elapsed.get() + delay);
+        let result = ending_ci_bookmark(
+            &before,
+            end,
+            || elapsed.get(),
+            WAIT,
+            |_| {
+                reads.borrow_mut().push(elapsed.get().as_secs());
+                Ok((candidates.next().unwrap(), now))
+            },
+            sleep,
+        )
+        .unwrap();
+        assert_eq!(result, after);
+        assert_eq!(*reads.borrow(), [0, 1, 2, 3, 4]);
+
+        for limit in [Duration::from_secs(60), Duration::from_millis(2200)] {
+            elapsed.set(Duration::ZERO);
+            let mut reads = 0;
+            let error = ending_ci_bookmark(
+                &before,
+                end,
+                || elapsed.get(),
+                limit,
+                |budget| {
+                    assert_eq!(budget, WAIT.min(limit));
+                    reads += 1;
+                    Ok((before.clone(), now))
+                },
+                sleep,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert_eq!(elapsed.get(), WAIT.min(limit));
+            assert_eq!(reads, if limit > WAIT { 30 } else { 3 });
+        }
+
+        elapsed.set(Duration::ZERO);
+        let wrong_boot = Bookmark {
+            boot_id: "other".into(),
+            ..after
+        };
+        let error = ending_ci_bookmark(
+            &before,
+            end,
+            || elapsed.get(),
+            WAIT,
+            |_| Ok((wrong_boot.clone(), now)),
+            sleep,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ToolFailed);
     }
 }
