@@ -24,6 +24,24 @@ fn beneath(path: &Path, root: &Path) -> bool {
     path.strip_prefix(&root).is_some_and(|tail| tail.starts_with('\\'))
 }
 
+fn hash_file(file: &mut File, started: Instant, timeout: Duration) -> Result<(u64, String), Failure> {
+    use sha2::{Digest, Sha256};
+    let bytes = file.metadata()?.len();
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        if started.elapsed() >= timeout {
+            return Err(Failure::new(ErrorCode::Timeout, "hash deadline expired"));
+        }
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok((bytes, format!("{:x}", digest.finalize())))
+}
+
 fn check_reparse(path: &Path) -> Result<(), Failure> {
     for component in path.ancestors().filter(|ancestor| ancestor.has_root()) {
         match fs::symlink_metadata(component) {
@@ -136,12 +154,6 @@ struct Empty {}
 struct Get {
     guest_path: String,
     max_bytes: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Hash {
-    guest_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,23 +278,7 @@ impl Windows {
                 .iter()
                 .any(|name| beneath(&path, &self.root.join(name)))
         } else {
-            beneath(&path, &self.root)
-                || [
-                    r"C:\ProgramData\rounds",
-                    r"C:\Windows\Minidump",
-                    r"C:\Windows\System32\DriverStore\FileRepository",
-                    r"C:\Windows\System32\drivers",
-                    r"C:\Windows\LiveKernelReports",
-                ]
-                .iter()
-                .any(|root| beneath(&path, Path::new(root)))
-                || [
-                    r"C:\Windows\MEMORY.DMP",
-                    r"C:\Windows\INF\setupapi.dev.log",
-                    r"C:\Windows\INF\setupapi.app.log",
-                ]
-                .iter()
-                .any(|exact| path.to_string_lossy().eq_ignore_ascii_case(exact))
+            rounds_runner::file_policy::read_allowed(&path.to_string_lossy(), &self.root.to_string_lossy())
         };
         if !allowed {
             return Err(denied());
@@ -363,59 +359,45 @@ impl Windows {
                     payload: Some(Box::new(file.take(bytes))),
                 })
             }
-            "hash" => {
-                let args: Hash = arguments(args)?;
-                let mut files = Vec::new();
-                for path in args.guest_paths {
-                    let result = (|| {
-                        let normalized = normalize(&path)?;
-                        let browser = normalized
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| {
-                                name.eq_ignore_ascii_case("firefox.exe") || name.eq_ignore_ascii_case("msedge.exe")
-                            });
-                        let approved = if browser
-                            && [r"C:\Program Files", r"C:\Program Files (x86)"]
-                                .iter()
-                                .any(|root| beneath(&normalized, Path::new(root)))
-                        {
-                            check_reparse(&normalized)?;
-                            normalized
-                        } else {
-                            self.allowed_path(&path, false)?
-                        };
-                        use sha2::{Digest, Sha256};
-                        let mut file = File::open(approved)?;
-                        let observed = if browser {
-                            browser_observe::canonical(&file)?.to_string_lossy().into_owned()
-                        } else {
-                            path.clone()
-                        };
-                        let bytes = file.metadata()?.len();
-                        let mut digest = Sha256::new();
-                        let mut buffer = [0; 65536];
-                        loop {
-                            if started.elapsed() >= timeout {
-                                return Err(Failure::new(ErrorCode::Timeout, "hash deadline expired"));
-                            }
-                            let count = file.read(&mut buffer)?;
-                            if count == 0 {
-                                break;
-                            }
-                            digest.update(&buffer[..count]);
-                        }
-                        Ok((observed, bytes, format!("{:x}", digest.finalize())))
-                    })();
-                    files.push(match result {
-                        Ok((observed, bytes, sha256)) => json!({"path":observed,"bytes":bytes,"sha256":sha256}),
-                        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::AccessDenied) => {
-                            json!({"path":path,"error":error.code})
-                        }
-                        Err(error) => return Err(error),
-                    });
+            "hash" => rounds_runner::file_policy::hash(args, |path| {
+                let allowed = self.allowed_path(path, false)?;
+                hash_file(&mut File::open(allowed)?, started, timeout)
+            })
+            .map(Reply::from),
+            "base_browser_pin" => {
+                let (browser, declared) = rounds_runner::file_policy::browser_pin(args)?;
+                let measure = || {
+                    let path = normalize(&declared.path)?;
+                    let image = match browser {
+                        rounds_runner::Browser::Firefox => "firefox.exe",
+                        rounds_runner::Browser::Edge => "msedge.exe",
+                    };
+                    if !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(image))
+                    {
+                        return Err(denied());
+                    }
+                    if ![r"C:\Program Files", r"C:\Program Files (x86)"]
+                        .iter()
+                        .any(|root| beneath(&path, Path::new(root)))
+                    {
+                        self.allowed_path(&declared.path, false)?;
+                    }
+                    check_reparse(&path)?;
+                    let mut file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+                    let observed = browser_observe::canonical(&file)?;
+                    let (bytes, sha256) = hash_file(&mut file, started, timeout)?;
+                    Ok(json!({"path":observed,"bytes":bytes,"sha256":sha256}))
+                };
+                match measure() {
+                    Ok(file) => Ok(json!({"file":file}).into()),
+                    Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::AccessDenied) => {
+                        Ok(json!({"file":null}).into())
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(json!({"files":files}).into())
             }
             "registry_get" => {
                 let args: Registry = arguments(args)?;

@@ -128,27 +128,32 @@ fn typed(row: &Value, kind: &str) -> Value {
 
 fn measure_browsers<T: Read + Write>(
     client: &mut Client<T>,
-    expected: &Browsers,
+    recipe: &Recipe,
     mut pin: impl FnMut(&str, Value, Value),
 ) -> io::Result<Browsers> {
+    let expected = recipe.browsers();
+    if expected.is_empty() {
+        return Ok(Browsers::default());
+    }
+    let canonical = String::from_utf8(recipe.canonical()?).map_err(io::Error::other)?;
     let mut measure = |browser: &str, expected: &Option<BrowserPin>| -> io::Result<Option<BrowserPin>> {
         let Some(expected) = expected else { return Ok(None) };
         let reply = client
             .call(
-                "hash",
-                json!({"guest_paths":[expected.path]}),
+                "base_browser_pin",
+                json!({"recipe":canonical,"browser":browser}),
                 60_000,
                 Transfers::default(),
                 |_| Ok(()),
             )?
             .map_err(|error| io::Error::other(error.message))?;
-        let actual: Option<BrowserPin> = reply["files"].as_array().and_then(|files| match files.as_slice() {
-            [file] if file["bytes"].as_u64().unwrap_or_default() > 0 => Some(BrowserPin {
+        let actual = (|| {
+            let file = &reply["file"];
+            (file["bytes"].as_u64()? > 0).then_some(BrowserPin {
                 path: file["path"].as_str()?.into(),
                 sha256: file["sha256"].as_str()?.into(),
-            }),
-            _ => None,
-        });
+            })
+        })();
         pin(&format!("browsers.{browser}"), json!(expected), json!(actual));
         Ok(actual)
     };
@@ -322,7 +327,7 @@ fn check<T: Read + Write>(client: &mut Client<T>, recipe: &Recipe, digest: &str,
             value,
         });
     }
-    let browsers = measure_browsers(client, &recipe.browsers, &mut pin)?;
+    let browsers = measure_browsers(client, recipe, &mut pin)?;
     let mismatches = pins
         .iter()
         .filter(|pin| pin["expected"] != pin["actual"])
@@ -380,15 +385,20 @@ mod tests {
             let (wire, mut worker) = UnixStream::pair().unwrap();
             response(0, hello.clone()).write(&mut worker).unwrap();
             if requested {
-                response(1, json!({"files":[measured]})).write(&mut worker).unwrap();
+                response(1, json!({"file":measured})).write(&mut worker).unwrap();
             }
             let mut client = Client::connect(wire, "c00000000000", |_| Ok(())).unwrap();
-            let expected = Browsers {
-                edge: requested.then(|| edge.clone()),
-                ..Browsers::default()
-            };
+            let fixture = include_str!("../../../../../tests/fixtures/base/fake-recipe.toml");
+            let mut recipe_text = fixture.to_owned();
+            if requested {
+                recipe_text.push_str(&format!(
+                    "\n[browsers.edge]\npath = '{path}'\nsha256 = '{}'\n",
+                    edge.sha256
+                ));
+            }
+            let recipe = Recipe::parse("test", &recipe_text).unwrap();
             let mut pins = Vec::new();
-            let observed = measure_browsers(&mut client, &expected, |name, expected, actual| {
+            let observed = measure_browsers(&mut client, &recipe, |name, expected, actual| {
                 pins.push((name.to_owned(), expected, actual));
             })
             .unwrap();
@@ -398,8 +408,13 @@ mod tests {
                 let Some(Frame::Request(frame)) = Frame::read(&mut worker).unwrap() else {
                     panic!("expected browser hash request");
                 };
-                assert_eq!(frame["op"], "hash");
-                assert_eq!(frame["args"], json!({"guest_paths":[path]}));
+                assert_eq!(frame["op"], "base_browser_pin");
+                assert_eq!(
+                    frame["args"],
+                    json!({
+                        "browser":"edge","recipe":String::from_utf8(recipe.canonical().unwrap()).unwrap()
+                    })
+                );
                 assert_eq!(pins.len(), 1);
                 assert_eq!(pins[0].0, "browsers.edge");
                 assert_eq!(pins[0].1 == pins[0].2, matches);

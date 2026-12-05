@@ -311,14 +311,30 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     let root = element(&automation, window)?;
     let title = name(&root)?;
     if edge {
+        let mut window_rect = Rect::default();
+        // SAFETY: HWND was verified above and the output is writable.
+        checked(unsafe { GetWindowRect(window, &mut window_rect) })?;
         let display = capture::window_display(window)?;
         let cloaked = cloaked(window)?;
         let foreground = front(member)?;
-        // SAFETY: window was verified above and these calls read its current state.
-        let (visible, minimized) = unsafe { (IsWindowVisible(window) != 0, IsIconic(window) != 0) };
-        return Ok(json!({
-            "hwnd":window as u64, "foreground_hwnd":foreground as u64, "title":title,
-            "display":display, "visible":visible, "minimized":minimized, "cloaked":cloaked,
+        // SAFETY: HWND was verified above and the DPI context is an opaque pseudo-handle.
+        let (visible, minimized, dpi_awareness) = unsafe {
+            (
+                IsWindowVisible(window) != 0,
+                IsIconic(window) != 0,
+                GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window)),
+            )
+        };
+        return Ok(json!(rounds_runner::qualification::EdgeWindowReceipt {
+            hwnd: window as u64,
+            foreground_hwnd: foreground as u64,
+            title,
+            display,
+            window: window_rect.bounds(),
+            dpi_awareness,
+            visible,
+            minimized,
+            cloaked,
         }));
     }
     let record = rounds_runner::qualification::page_record(&title);

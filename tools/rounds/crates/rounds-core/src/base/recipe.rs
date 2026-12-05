@@ -134,6 +134,10 @@ impl Recipe {
         Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
     }
 
+    pub fn browsers(&self) -> &super::Browsers {
+        &self.browsers
+    }
+
     pub fn parent(&self) -> &str {
         &self.parent
     }
