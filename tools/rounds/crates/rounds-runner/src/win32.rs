@@ -1,4 +1,5 @@
 #![allow(unsafe_code)]
+pub(super) mod dwm;
 
 use rounds_core::runner_session::{Hello, PROTOCOL, SessionIds, WorkVolume};
 use rounds_runner::{Exec, Execution, Failure, Output, Platform, Reply, Upload, serve};
@@ -1837,6 +1838,11 @@ impl Platform for Windows {
     ) -> Result<Value, Failure> {
         use rounds_runner::DesktopObservation::*;
         let start_id = match observation {
+            DwmShell { duration_ms } => return self.exercise_dwm(duration_ms, received, timeout),
+            DwmEnd {
+                instance_id,
+                boot_start,
+            } => return self.end_dwm(&instance_id, boot_start, received, timeout),
             Processes { start_id }
             | Modules { start_id, .. }
             | Activity { start_id }
@@ -1849,7 +1855,7 @@ impl Platform for Windows {
                 "unknown browser start",
             )
         })?;
-        let mut result = worker.observe(observation, received, timeout)?;
+        let mut result = worker.observe(observation.clone(), received, timeout)?;
         if matches!(observation, Activity { .. }) {
             let args = [r"\GPU Engine(*)\Utilization Percentage", "-sc", "1", "-si", "1"];
             let output = self.successful("typeperf.exe", args.map(str::to_owned).to_vec(), received, timeout)?;
@@ -1863,6 +1869,7 @@ impl Platform for Windows {
             Processes { .. } => json!(serde_json::from_value::<ProcessObservation>(result).map_err(malformed)?),
             Modules { .. } => json!(serde_json::from_value::<ModuleObservation>(result).map_err(malformed)?),
             Activity { .. } => json!(serde_json::from_value::<ActivityObservation>(result).map_err(malformed)?),
+            DwmShell { .. } | DwmEnd { .. } => unreachable!("DWM selectors handled before browser lookup"),
             Window { .. } | Invoke { .. } => result,
         })
     }
@@ -1991,9 +1998,9 @@ mod capture {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
         right: i32,
         bottom: i32,
     }
@@ -2042,6 +2049,33 @@ mod capture {
             search.bounds = Some(info.bounds);
         }
         1
+    }
+
+    pub(super) fn monitor_work_areas() -> io::Result<Vec<(String, Rect)>> {
+        unsafe extern "system" fn collect(monitor: RawHandle, _: RawHandle, _: *mut Rect, data: isize) -> i32 {
+            // SAFETY: EnumDisplayMonitors invokes the callback synchronously with this vector.
+            let areas = unsafe { &mut *(data as *mut Vec<(String, Rect)>) };
+            let mut info = MonitorInfo {
+                size: std::mem::size_of::<MonitorInfo>() as u32,
+                bounds: Rect::default(),
+                work: Rect::default(),
+                flags: 0,
+                device: [0; 32],
+            };
+            // SAFETY: monitor is live in the callback and info has MONITORINFOEXW layout.
+            if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+                return 0;
+            }
+            areas.push((
+                String::from_utf16_lossy(&info.device).trim_end_matches('\0').into(),
+                info.work,
+            ));
+            1
+        }
+        let mut areas = Vec::new();
+        // SAFETY: the vector is writable for the synchronous enumeration.
+        checked(unsafe { EnumDisplayMonitors(null_mut(), null(), collect, (&raw mut areas) as isize) })?;
+        Ok(areas)
     }
 
     pub(super) fn window_display(window: RawHandle) -> io::Result<Value> {
@@ -2530,7 +2564,7 @@ mod desktop {
         Ok(())
     }
 
-    fn processes(mut visit: impl FnMut(&str, u32) -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn processes(mut visit: impl FnMut(&str, u32) -> io::Result<()>) -> io::Result<()> {
         // SAFETY: TH32CS_SNAPPROCESS ignores pid and returns a fresh snapshot handle.
         let snapshot = handle(unsafe { CreateToolhelp32Snapshot(2, 0) })?;
         // SAFETY: the C structure contains only integer fields; set dwSize before use.
@@ -2553,12 +2587,23 @@ mod desktop {
         }
     }
 
-    pub(super) fn dwm_logon() -> io::Result<()> {
-        use rounds_core::collectors::dwm_soak::managed::{Logon, Stamp};
-        let boot_id = registry::boot_id()?;
+    pub(super) fn process_session(pid: u32) -> io::Result<u32> {
+        let mut session = 0;
+        // SAFETY: session points to writable memory for the PID lookup.
+        checked(unsafe { ProcessIdToSessionId(pid, &mut session) })?;
+        Ok(session)
+    }
+
+    pub(super) fn dwm_processes(interactive: bool) -> io::Result<Vec<Dwm>> {
         let mut dwm = Vec::new();
         processes(|name, pid| {
             if !name.eq_ignore_ascii_case("dwm.exe") {
+                return Ok(());
+            }
+            let session = process_session(pid)?;
+            if interactive {
+                let birth = boot_time::query(&format!("Win32_Process.Handle=\"{pid}\""), "CreationDate")?;
+                dwm.push(Dwm { pid, birth, session });
                 return Ok(());
             }
             // SAFETY: pid came from the snapshot; successful open yields an owned handle.
@@ -2574,9 +2619,6 @@ mod desktop {
             {
                 return Err(io::Error::other("DWM process was replaced during enumeration"));
             }
-            let mut session = 0;
-            // SAFETY: session points to writable memory and the process handle remains open.
-            checked(unsafe { ProcessIdToSessionId(pid, &mut session) })?;
             let [mut birth, mut exit, mut kernel, mut user] = std::array::from_fn(|_| FileTime::default());
             // SAFETY: the process handle and all four distinct out parameters are live.
             checked(unsafe {
@@ -2593,22 +2635,73 @@ mod desktop {
             }
             dwm.push(Dwm {
                 pid,
-                birth: birth.ticks(),
+                birth: birth.ticks() / 10 * 10,
                 session,
             });
             Ok(())
         })?;
+        Ok(dwm)
+    }
+
+    pub(super) fn now() -> u64 {
         let mut now = FileTime::default();
         // SAFETY: now is valid writable FILETIME storage.
         unsafe { GetSystemTimeAsFileTime(&mut now) };
+        now.ticks()
+    }
+
+    pub(super) fn dwm_logon() -> io::Result<()> {
+        use rounds_core::collectors::dwm_soak::managed::{Logon, Stamp};
+        let boot_id = registry::boot_id()?;
+        let dwm = dwm_processes(false)?;
         let sample = Logon {
-            at: Stamp {
-                boot_id,
-                utc: now.ticks(),
-            },
+            at: Stamp { boot_id, utc: now() },
             dwm,
         };
         serde_json::to_writer(io::stdout().lock(), &sample).map_err(io::Error::from)
+    }
+
+    pub(super) fn process_name(pid: u32) -> String {
+        let mut name = String::new();
+        let _ = process_snapshot(|entry| {
+            if entry.pid == pid {
+                name = String::from_utf16_lossy(&entry.executable)
+                    .trim_end_matches('\0')
+                    .to_owned();
+            }
+        });
+        name
+    }
+
+    pub(super) fn dwm_modules(dwm: &Dwm) -> io::Result<Vec<rounds_core::collectors::dwm_soak::managed::Module>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // SAFETY: OpenProcess returns an owned handle for the supplied PID.
+        let process = handle(unsafe { OpenProcess(0x0010_0410, 0, dwm.pid) })?;
+        if browser_observe::birth(&process)? / 10 * 10 != dwm.birth {
+            return Err(io::Error::other("DWM process was replaced before module enumeration"));
+        }
+        let mut observed = Vec::new();
+        for (_, path) in module_paths(&process)? {
+            if path.as_os_str().is_empty() {
+                return Err(io::Error::other("DWM module path is unavailable"));
+            }
+            if path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("osvgpu-wddm-umd.dll"))
+            {
+                let file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+                let path = browser_observe::canonical(&file)?.to_string_lossy().into_owned();
+                observed.push(rounds_core::collectors::dwm_soak::managed::Module {
+                    path,
+                    sha256: rounds_core::sha256(&file)?,
+                });
+            }
+        }
+        // SAFETY: the retained process handle is valid even if the process has exited.
+        if unsafe { process_wait(process.as_raw_handle()) } != 258 {
+            return Err(io::Error::other("DWM exited during module enumeration"));
+        }
+        Ok(observed)
     }
 
     pub(super) fn inspect(name: &str, logs: &mut Vec<String>) -> Result<Value, Failure> {

@@ -228,6 +228,12 @@ impl<'a> Observer<'a> {
         let members = self.members()?;
         let root = self.root(&members)?;
         let mut result = match selector {
+            DwmShell { .. } | DwmEnd { .. } => {
+                return Err(Failure::new(
+                    ErrorCode::BadRequest,
+                    "DWM selector is not a browser observation",
+                ));
+            }
             Processes { .. } => json!(self.processes(&members, root)),
             Modules {
                 pid, birth_filetime, ..

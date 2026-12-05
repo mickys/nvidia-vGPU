@@ -36,6 +36,12 @@ pub struct Logon {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+pub struct ShellObservation {
+    pub session_id: u32,
+    pub steps: Vec<ShellStep>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 pub struct ShellStep {
     pub at: Stamp,
     pub name: String,
@@ -280,6 +286,9 @@ pub fn boot_filetime(cim: &str) -> Option<FileTime> {
     let utc = u64::try_from(local + 11_644_473_600 - sign * minutes * 60).ok()?;
     Some(utc * 10_000_000 + micros * 10)
 }
+
+mod events;
+pub use events::event_samples;
 
 #[cfg(test)]
 mod tests;

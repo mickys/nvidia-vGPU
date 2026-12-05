@@ -8,23 +8,19 @@ use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use crate::run::{Backend, Child, Package, binding_budget, invalid, response};
+use crate::run::{Child, Package, binding_budget, invalid, response};
 
-/// Internal observation interface for the managed console and system samplers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Phase {
-    Shell(Duration),
-    End,
-}
+use crate::managed_browser::DesktopObservation;
 
-struct RunnerConsole<'a, B: Backend> {
-    backend: &'a B,
-    runner: &'a mut Client<B::Transport>,
+struct RunnerConsole<'a, T> {
+    runner: &'a mut Client<T>,
     custody: &'a Custody,
     runner_path: &'a str,
+    instance_id: &'a str,
+    boot_start: u64,
 }
 
-impl<B: Backend> RunnerConsole<'_, B> {
+impl<T: Read + Write> RunnerConsole<'_, T> {
     fn verify_stamp(&self, stamp: &Stamp) -> io::Result<()> {
         if stamp.boot_id != self.custody.boot || stamp.boot_id != self.runner.hello.boot_id || stamp.utc == 0 {
             return Err(invalid("DWM observation is not for the bound runner boot"));
@@ -32,16 +28,26 @@ impl<B: Backend> RunnerConsole<'_, B> {
         Ok(())
     }
 
-    fn observe<T: serde::de::DeserializeOwned>(&mut self, phase: Phase, deadline: Instant) -> io::Result<T> {
-        serde_json::from_value(self.backend.observe_dwm(self.runner, self.custody, phase, deadline)?)
-            .map_err(io::Error::from)
+    fn observe<S: serde::de::DeserializeOwned>(
+        &mut self,
+        selector: DesktopObservation,
+        deadline: Instant,
+    ) -> io::Result<S> {
+        let reply = response(self.runner.call_until(
+            "desktop",
+            serde_json::to_value(selector)?,
+            binding_budget(Instant::now(), deadline)?,
+            deadline,
+        ))?;
+        serde_json::from_value(reply).map_err(io::Error::from)
     }
 }
 
-impl<B: Backend> Console for RunnerConsole<'_, B> {
+impl<T: Read + Write> Console for RunnerConsole<'_, T> {
     fn boot_start(&mut self, deadline: Instant) -> io::Result<Stamp> {
         let stamp: Stamp = runner_sample(self.runner, self.runner_path, "--dwm-boot-time", deadline)?;
         self.verify_stamp(&stamp)?;
+        self.boot_start = stamp.utc;
         Ok(stamp)
     }
 
@@ -52,11 +58,26 @@ impl<B: Backend> Console for RunnerConsole<'_, B> {
     }
 
     fn exercise(&mut self, duration: Duration, deadline: Instant) -> io::Result<Vec<ShellStep>> {
-        self.observe(Phase::Shell(duration), deadline)
+        let observation: ShellObservation = self.observe(
+            DesktopObservation::DwmShell {
+                duration_ms: duration.as_millis() as u64,
+            },
+            deadline,
+        )?;
+        if observation.session_id != self.custody.console_session {
+            return Err(invalid("DWM shell sample is outside the bound console session"));
+        }
+        Ok(observation.steps)
     }
 
     fn end(&mut self, deadline: Instant) -> io::Result<End> {
-        self.observe(Phase::End, deadline)
+        self.observe(
+            DesktopObservation::DwmEnd {
+                instance_id: self.instance_id.into(),
+                boot_start: self.boot_start,
+            },
+            deadline,
+        )
     }
 }
 
@@ -121,17 +142,17 @@ fn duration(args: &[String]) -> io::Result<Duration> {
     Ok(Duration::from_secs(u64::from(seconds)))
 }
 
-pub(super) fn acquire<B: Backend>(
-    backend: &B,
-    runner: &mut Client<B::Transport>,
+pub(super) fn acquire<T: Read + Write>(
+    runner: &mut Client<T>,
     request: &Request<'_>,
     child: &Child,
 ) -> io::Result<Capture> {
     let mut console = RunnerConsole {
-        backend,
         runner,
         custody: request.custody,
         runner_path: &child.runner_path,
+        instance_id: &child.instance_id,
+        boot_start: 0,
     };
     let receipt = collect(&mut console, duration(&request.manifest.args)?, request.deadline)?;
     let adapter_reply = response(runner.call_until(

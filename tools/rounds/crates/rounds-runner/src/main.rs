@@ -7,6 +7,7 @@ fn main() -> std::process::ExitCode {
     let result = match args.as_slice() {
         [] => win32::service(),
         [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
+        [mode, duration] if mode == "--dwm-shell-worker" => win32::dwm::shell_worker(&duration.to_string_lossy()),
         [mode] if mode == "--dwm-logon-sample" => win32::write_dwm_logon(),
         [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen(None)),
         [mode, display] if mode == "--capture-screen" => {

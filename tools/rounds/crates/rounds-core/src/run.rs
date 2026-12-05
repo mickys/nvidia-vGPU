@@ -288,20 +288,6 @@ pub trait Backend: Sync {
             "qualification collector unavailable",
         ))
     }
-    /// Console/system observation provider for the DWM test; runs within the
-    /// absolute deadline on the supplied, already bound runner connection.
-    fn observe_dwm(
-        &self,
-        _runner: &mut Client<Self::Transport>,
-        _custody: &qualification::Custody,
-        _phase: qualification::DwmPhase,
-        _deadline: Instant,
-    ) -> io::Result<Value> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "DWM observation unavailable",
-        ))
-    }
     fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
 }
 
