@@ -1,0 +1,5 @@
+flip_env='1'
+boot 1 flips on (1/1): logon 22s dwm_umd=True mpo3=376/0 bugcheck=0 dumps=0 dwm_exits=0 faults=0 xid=0 clean_stop=True
+flip_env=''
+boot 2 flips off (1/1): logon 22s dwm_umd=True mpo3=0/0 bugcheck=0 dumps=0 dwm_exits=0 faults=0 xid=0 clean_stop=True
+every boot logged on: flips on 1, off 1
