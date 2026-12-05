@@ -555,7 +555,7 @@ fn typed<T: serde::de::DeserializeOwned>(value: &Value) -> io::Result<T> {
     serde_json::from_value(value.clone()).map_err(Into::into)
 }
 
-fn evidence_path(path: &str) -> io::Result<()> {
+pub(crate) fn evidence_path(path: &str) -> io::Result<()> {
     if path.contains(['\\', ':', '\0'])
         || path
             .split('/')

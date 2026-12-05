@@ -1,4 +1,6 @@
 //! Offline-capable run dispatcher. The scheduler owns leases and result publication.
+pub mod qualification;
+
 use crate::artifact::Artifact;
 use crate::binding::{self, DriverFiles, HashReply, TestBinary};
 use crate::job::Job;
@@ -43,7 +45,10 @@ impl Plan {
 
     /// Artifact inputs include prerequisite programs, deduplicated across modes.
     pub fn programs(&self) -> BTreeSet<&str> {
-        self.manifests.values().map(|(test, _)| test.program.as_str()).collect()
+        self.manifests
+            .values()
+            .filter_map(|(test, _)| test.program.as_deref())
+            .collect()
     }
 }
 
@@ -205,6 +210,7 @@ pub struct Package {
 }
 
 pub struct Child {
+    pub id: String,
     pub base_id: String,
     pub base_recorded: bool,
     pub snapshot: Option<result::Snapshot>,
@@ -259,6 +265,29 @@ pub trait Backend: Sync {
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
+    /// Execute the fixed plan and its steps within one deadline. Acquisition
+    /// adapters record their observed custody and sealed inventory.
+    fn acquire_qualification(
+        &self,
+        _runner: &mut Client<Self::Transport>,
+        _request: &qualification::Request<'_>,
+    ) -> io::Result<qualification::Capture> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "qualification acquisition unavailable",
+        ))
+    }
+    fn judge_qualification(
+        &self,
+        _request: &qualification::Request<'_>,
+        _kind: qualification::CollectorKind,
+        _inputs: &[qualification::SealedInput<'_>],
+    ) -> io::Result<qualification::Judgment> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "qualification collector unavailable",
+        ))
+    }
     fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
 }
 
@@ -369,6 +398,22 @@ impl From<io::Error> for StepError {
     }
 }
 
+fn record_execution(test: &mut TestVerdict, checked: verdict::Verdict) {
+    test.exit_code = checked.exit_code;
+    test.exit_line_ok = checked.exit_line_ok;
+    test.judged_lines = checked
+        .judged
+        .into_iter()
+        .map(|line| result::JudgedLine {
+            pattern: line.pattern,
+            line: line.line,
+            reference_line: line.reference_line,
+            ok: line.ok,
+        })
+        .collect();
+    test.unmatched_patterns = checked.unmatched_patterns;
+}
+
 struct Capture {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -403,7 +448,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                         capture_key: None,
                         reused: false,
                     },
-                    expected_exit: test.expected_exit as i32,
+                    expected_exit: test.expected_exit.unwrap_or_default() as i32,
                     status: TestStatus::NotRun,
                     exit_code: None,
                     exit_line_ok: false,
@@ -824,6 +869,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let start = Instant::now();
         let name = self.block.tests[index].name.clone();
         let manifest = &self.dispatch.plan.manifests[&name].0;
+        if let Some(plan) = manifest.qualification {
+            return self.qualification_test(index, package, child, plan, start);
+        }
         let mut evidence = Vec::new();
         let result = self.invoke_test(manifest, package, child, &mut evidence);
         let cancelled = self.job.cancellation_requested()?;
@@ -838,19 +886,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                     verdict::Status::Fail => TestStatus::Fail,
                     verdict::Status::Infra => TestStatus::Infra,
                 };
-                test.exit_code = checked.exit_code;
-                test.exit_line_ok = checked.exit_line_ok;
-                test.judged_lines = checked
-                    .judged
-                    .into_iter()
-                    .map(|line| result::JudgedLine {
-                        pattern: line.pattern,
-                        line: line.line,
-                        reference_line: line.reference_line,
-                        ok: line.ok,
-                    })
-                    .collect();
-                test.unmatched_patterns = checked.unmatched_patterns;
+                record_execution(test, checked);
             }
             Ok(None) => test.status = TestStatus::Fail,
             Err(error) => {
@@ -939,10 +975,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 return Err(StepError::infra(format!("unsupported plan step {step}")));
             }
         }
-        self.precondition(manifest, package, child)?;
-        if !manifest.collectors.is_empty() {
-            return Err(StepError::infra("run collector input bindings are unavailable"));
-        }
+        self.precondition(manifest, package, child, None)?;
         let reference = match manifest.reference {
             manifests::Reference::None => None,
             kind => {
@@ -962,8 +995,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 };
                 let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence)?;
                 let mut reference_manifest = manifest.clone();
-                reference_manifest.expected_exit = 0;
-                reference_manifest.legacy_exit_line = true;
+                reference_manifest.expected_exit = Some(0);
+                reference_manifest.legacy_exit_line = Some(true);
                 if judge_prerequisite(&reference_manifest, &reference).status != verdict::Status::Pass {
                     return Err(StepError::infra("reference capture failed"));
                 }
@@ -995,7 +1028,13 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok(Some(checked))
     }
 
-    fn precondition(&mut self, manifest: &TestManifest, package: &Package, child: &Child) -> StepResult<()> {
+    fn precondition(
+        &mut self,
+        manifest: &TestManifest,
+        package: &Package,
+        child: &Child,
+        deadline: Option<Instant>,
+    ) -> StepResult<()> {
         self.boundary("precondition")?;
         let (op, args, field, expected) = match manifest.precondition {
             manifests::Precondition::None => return Ok(()),
@@ -1017,7 +1056,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
         };
         let start = Instant::now();
-        let reply = call(self.runner()?, op, args, 120_000, Transfers::default()).and_then(|reply| {
+        let runner = self.runner()?;
+        let reply = match deadline {
+            Some(deadline) => response(runner.call_until(
+                op,
+                args,
+                binding_budget(Instant::now(), deadline)?.min(120_000),
+                deadline,
+            )),
+            None => call(runner, op, args, 120_000, Transfers::default()),
+        }
+        .and_then(|reply| {
             if reply[field] == expected {
                 Ok(())
             } else {
@@ -1035,7 +1084,14 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         prefix: &str,
         evidence: &mut Vec<String>,
     ) -> StepResult<Capture> {
-        let path = &package.test_paths[&format!("tests/{}", manifest.program)];
+        let program = manifest
+            .program
+            .as_deref()
+            .ok_or_else(|| invalid("missing test program"))?;
+        let path = package
+            .test_paths
+            .get(&format!("tests/{program}"))
+            .ok_or_else(|| invalid(format!("missing staged test {program}")))?;
         let args: Vec<_> = manifest.args.iter().chain(extra).collect();
         let cwd = path
             .rsplit_once('\\')

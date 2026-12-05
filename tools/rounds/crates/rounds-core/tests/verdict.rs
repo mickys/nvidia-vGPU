@@ -40,7 +40,7 @@ collectors = []
 fn recorded_usage_requires_agreement_with_process_exit() {
     let mut manifest = manifest(&["^EXIT 2$"]);
     assert_eq!(judge(&manifest, USAGE, Some(2), None).status, Status::Fail);
-    manifest.expected_exit = 2;
+    manifest.expected_exit = Some(2);
     let verdict = judge(&manifest, USAGE, Some(2), None);
     assert_eq!(verdict.status, Status::Pass);
     assert!(verdict.exit_line_ok);
@@ -57,7 +57,7 @@ fn recorded_usage_requires_agreement_with_process_exit() {
 #[test]
 fn recorded_setup_result_is_judged_per_line() {
     let mut manifest = manifest(&[SETUP_RESULT, "^EXIT 1$"]);
-    manifest.expected_exit = 1;
+    manifest.expected_exit = Some(1);
     let crlf_without_final_newline: Vec<_> = SETUP
         .strip_suffix(b"\n")
         .unwrap()
@@ -104,7 +104,7 @@ fn byte_matching_and_empty_line_boundaries() {
 fn legacy_lines_do_not_require_harness_exit() {
     let mut manifest = manifest(&["^PASS$"]);
     assert_eq!(judge(&manifest, b"PASS", Some(0), None).status, Status::Fail);
-    manifest.legacy_exit_line = true;
+    manifest.legacy_exit_line = Some(true);
     assert_eq!(judge(&manifest, b"PASS", Some(0), None).status, Status::Pass);
     assert_eq!(judge(&manifest, b"PASS", None, None).status, Status::Fail);
     assert_eq!(judge(&manifest, b"PASS", Some(1), None).status, Status::Fail);
