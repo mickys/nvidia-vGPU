@@ -53,8 +53,8 @@ fn legacy_recordings() {
             }
         }
     }
-    assert_eq!(cases.len(), 12);
-    assert_eq!(CASES.lines().count(), 22);
+    assert_eq!(cases.len(), 13);
+    assert_eq!(CASES.lines().count(), 23);
 }
 
 fn positive_files() -> Value {
