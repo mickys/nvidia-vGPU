@@ -1,5 +1,5 @@
 use super::{Commands, Journal, lifecycle};
-use crate::host::backing;
+use crate::host::output;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -11,7 +11,8 @@ pub(super) fn retire(root: &Path, commands: &mut impl Commands, journal: &mut Jo
     let keep = match config.get("keep_bases") {
         None => 2,
         Some(value) => serde_json::from_value::<usize>(value.clone())?,
-    };
+    }
+    .max(1);
     let mut published: Vec<_> = journal
         .state
         .iter()
@@ -80,16 +81,63 @@ fn collect_backing(dir: &Path, commands: &mut impl Commands, users: &mut BTreeSe
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             collect_backing(&path, commands, users)?;
-        } else if path.extension().is_some_and(|ext| ext == "qcow2")
-            && let Some(parent) = backing(commands, &path)?
-        {
-            let parent = dir.join(parent);
-            match parent.canonicalize() {
-                Ok(real) => users.insert(real),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => users.insert(parent),
-                Err(error) => return Err(error),
-            };
+        } else if path.extension().is_some_and(|ext| ext == "qcow2") {
+            inspect_chain(path, commands, users)?;
         }
     }
     Ok(())
+}
+
+fn inspect_chain(mut path: PathBuf, commands: &mut impl Commands, users: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    let mut chain = BTreeSet::new();
+    let mut expected_format = Some(String::from("qcow2"));
+    loop {
+        let real = path.canonicalize()?;
+        if !fs::metadata(&real)?.is_file() || !chain.insert(real) {
+            return Err(io::Error::other(format!("invalid backing chain at {}", path.display())));
+        }
+
+        let image = path.to_str().ok_or_else(|| io::Error::other("non-UTF-8 image path"))?;
+        let info: Value =
+            serde_json::from_str(&output(commands, &["qemu-img", "info", "-U", "--output=json", image])?)?;
+        let invalid = || io::Error::other(format!("incomplete image info for {image}"));
+        let field = |key| {
+            info.get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| !s.is_empty() && !s.contains('\0'))
+                        .ok_or_else(invalid)
+                })
+                .transpose()
+        };
+        let format = field("format")?.ok_or_else(invalid)?;
+        if field("filename")?.is_none()
+            || info["virtual-size"].as_u64().is_none()
+            || expected_format.as_deref().is_some_and(|expected| format != expected)
+        {
+            return Err(invalid());
+        }
+        let backing = field("backing-filename")?;
+        let full = field("full-backing-filename")?;
+        let backing_format = field("backing-filename-format")?;
+        let Some(backing) = backing else {
+            if full.is_some() || backing_format.is_some() {
+                return Err(invalid());
+            }
+            return Ok(());
+        };
+
+        // Resolve relative links beside the image as opened, before canonicalizing for matching.
+        let parent = path.parent().expect("absolute image path").join(backing);
+        let real_parent = parent.canonicalize()?;
+        if let Some(full) = full
+            && (!Path::new(full).is_absolute() || Path::new(full).canonicalize()? != real_parent)
+        {
+            return Err(invalid());
+        }
+        users.insert(real_parent);
+        path = parent;
+        expected_format = backing_format.map(str::to_owned);
+    }
 }

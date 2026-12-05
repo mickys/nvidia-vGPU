@@ -89,7 +89,7 @@ struct Fake {
     fail_if_converted: bool,
     pending: Value,
     registry: BTreeMap<String, u32>,
-    image_info: BTreeMap<PathBuf, String>,
+    image_info: BTreeMap<PathBuf, (i32, String)>,
 }
 
 impl Fake {
@@ -348,7 +348,11 @@ impl Commands for Fake {
             ["systemctl", "is-active", _] => reply(3, ""),
             ["systemctl", "stop" | "reset-failed", _] => reply(0, ""),
             ["qemu-img", "info", "-U", "--output=json", file] => {
-                reply(0, self.image_info.get(Path::new(file)).map_or("{}", String::as_str))
+                if let Some((exit, stdout)) = self.image_info.get(Path::new(file)) {
+                    reply(*exit, stdout)
+                } else {
+                    reply(0, image_info(Path::new(file), None))
+                }
             }
             ["qemu-img", "create", .., file] | ["qemu-img", "convert", .., file] => {
                 fs::write(file, b"qcow fixture")?;
@@ -609,6 +613,158 @@ fn balloon_media_build_converts_and_can_be_published_separately() {
     assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "published");
 }
 
+fn image_info(path: &Path, backing: Option<&Path>) -> String {
+    let mut info = json!({"filename": path, "format": "qcow2", "virtual-size": 4096});
+    if let Some(backing) = backing {
+        info["backing-filename"] = json!(backing);
+        info["backing-filename-format"] = json!("qcow2");
+        info["full-backing-filename"] = json!(path.parent().unwrap().join(backing));
+    }
+    info.to_string()
+}
+
+fn retention_fixture(root: &Path, keep: usize) -> Fake {
+    fixture(root);
+    let config_file = root.join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_file).unwrap()).unwrap();
+    config["keep_bases"] = json!(keep);
+    fs::write(config_file, config.to_string()).unwrap();
+
+    let mut journal = lifecycle::Journal::open(root).unwrap();
+    journal
+        .append(
+            "base",
+            "base/b0003",
+            "published",
+            json!({"path":root.join("bases/b0003")}),
+        )
+        .unwrap();
+    drop(journal);
+
+    let (mut fake, thread) = with_runner(root, false);
+    let result = run_adapter(root, &mut fake, false);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    fake
+}
+
+fn publish_for_retention(root: &Path, fake: &mut Fake) -> (u8, Value) {
+    response(dispatch(root, &["base", "publish", "b0004"], fake, &|| false))
+}
+
+#[test]
+fn retention_keeps_current_with_zero_count() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 0);
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    let state = lifecycle::read_state(root).unwrap();
+    assert_eq!(state["base/b0004"]["op"], "published");
+    assert!(root.join("bases/b0004/disk.qcow2").is_file());
+    assert_eq!(state["base/b0003"]["op"], "removed");
+}
+
+#[test]
+fn retention_follows_external_extensionless_backing_chain() {
+    let root = Temp::new();
+    let external = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    let overlay = root.join("slots/c01/disk.qcow2");
+    let intermediate = external.0.join("intermediate");
+    let parent = Path::new("disk");
+    fs::write(&overlay, "overlay").unwrap();
+    fs::write(&intermediate, "intermediate").unwrap();
+    std::os::unix::fs::symlink(root.join("bases/b0003/disk.qcow2"), external.0.join(parent)).unwrap();
+    fake.image_info
+        .insert(overlay.clone(), (0, image_info(&overlay, Some(&intermediate))));
+    fake.image_info
+        .insert(intermediate.clone(), (0, image_info(&intermediate, Some(parent))));
+
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert!(root.join("bases/b0003/disk.qcow2").is_file());
+}
+
+#[test]
+fn retention_protects_work_disk_backing() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    let overlay = root.join("slots/c01/work.qcow2");
+    let parent = root.join("bases/b0003/work.qcow2");
+    fs::write(&overlay, "work overlay").unwrap();
+    fake.image_info
+        .insert(overlay.clone(), (0, image_info(&overlay, Some(&parent))));
+
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert!(parent.is_file());
+}
+
+#[test]
+fn retention_refuses_unusable_image_inspection() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    let overlay = root.join("slots/c01/disk.qcow2");
+    let parent = root.join("bases/b0003/disk.qcow2");
+    fs::write(&overlay, "overlay").unwrap();
+    let valid: Value = serde_json::from_str(&image_info(&overlay, Some(&parent))).unwrap();
+    let mut missing_filename = valid.clone();
+    missing_filename.as_object_mut().unwrap().remove("backing-filename");
+    let mut invalid_full = valid.clone();
+    invalid_full["full-backing-filename"] = json!(false);
+    let mut invalid_backing = valid;
+    invalid_backing["backing-filename"] = Value::Null;
+    let missing_parent = image_info(&overlay, Some(Path::new("missing")));
+    for (exit, stdout) in [
+        (1, String::new()),
+        (0, "{".to_owned()),
+        (0, "null".to_owned()),
+        (0, "[]".to_owned()),
+        (0, "{}".to_owned()),
+        (0, missing_filename.to_string()),
+        (0, invalid_full.to_string()),
+        (0, invalid_backing.to_string()),
+        (0, missing_parent),
+    ] {
+        fake.image_info.insert(overlay.clone(), (exit, stdout.clone()));
+        let (exit, result) = publish_for_retention(root, &mut fake);
+        assert_eq!(exit, 1, "inspection {stdout:?}: {result}");
+        assert!(parent.is_file());
+        assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "published");
+    }
+}
+
+#[test]
+fn retention_rechecks_backing_on_resume() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    lifecycle::Journal::open(root)
+        .unwrap()
+        .append("base", "base/b0003", "removing", json!({}))
+        .unwrap();
+    let overlay = root.join("slots/c01/disk.qcow2");
+    let parent = root.join("bases/b0003/disk.qcow2");
+    fs::write(&overlay, "new reference after interrupted retirement").unwrap();
+    fake.image_info
+        .insert(overlay.clone(), (0, image_info(&overlay, Some(&parent))));
+
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert!(parent.is_file());
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removing");
+
+    fs::remove_file(overlay).unwrap();
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert!(!parent.exists());
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removed");
+}
+
 #[test]
 fn test_retention_keeps_two_and_respects_backing() {
     let root = Temp::new();
@@ -653,21 +809,14 @@ fn test_retention_keeps_two_and_respects_backing() {
                 .is_some_and(|s| s.contains("full-backing-filename"))
         })
         .unwrap();
-    let overlay = PathBuf::from(
-        reference["argv"][4]
-            .as_str()
-            .unwrap()
-            .replace("<root>", root.to_str().unwrap()),
-    );
+    let root_str = root.to_str().unwrap();
+    let overlay = PathBuf::from(reference["argv"][4].as_str().unwrap().replace("<root>", root_str));
+    let info: Value = serde_json::from_str(&reference["stdout"].as_str().unwrap().replace("<root>", root_str)).unwrap();
+    let parent = Path::new(info["full-backing-filename"].as_str().unwrap());
     fs::write(&overlay, b"unledgered overlay").unwrap();
     let (mut fake, thread) = with_runner(root, false);
-    fake.image_info.insert(
-        overlay.clone(),
-        reference["stdout"]
-            .as_str()
-            .unwrap()
-            .replace("<root>", root.to_str().unwrap()),
-    );
+    fake.image_info
+        .insert(overlay.clone(), (0, image_info(&overlay, Some(parent))));
     let result = run_adapter(root, &mut fake, true);
     thread.join().unwrap().unwrap();
     assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
