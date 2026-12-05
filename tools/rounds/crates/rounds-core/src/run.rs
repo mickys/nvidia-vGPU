@@ -241,6 +241,7 @@ pub struct PulledEvidence {
 /// transport setup. The dispatcher has no live adapter on this branch.
 /// Inputs already resolved by the manifest, artifact and child binding.
 pub struct PaintBinding<'a> {
+    pub deadline: Instant,
     pub job_id: &'a str,
     pub slot: &'a str,
     pub child: &'a Child,
@@ -881,6 +882,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         child: &Child,
         evidence: &mut Vec<String>,
     ) -> StepResult<Option<verdict::Verdict>> {
+        let deadline = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
         let prefix = format!("evidence/tests/{}", manifest.name);
         for step in &manifest.steps {
             self.boundary(step)?;
@@ -943,6 +945,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         self.precondition(manifest, package, child)?;
         if manifest.collectors == ["desktop_paint_recovery"] {
             self.boundary("paint")?;
+            if deadline <= Instant::now() {
+                return Err(StepError::infra("paint test deadline expired"));
+            }
             let id = self.job.result_mut().job_id.clone();
             let client = self
                 .runner
@@ -954,6 +959,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             };
             let (attempt, mut runner) = self.dispatch.backend.paint(
                 PaintBinding {
+                    deadline,
                     job_id: &id,
                     slot: self.slot,
                     child,
@@ -972,7 +978,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             if attempt.test != manifest.name
                 || attempt.custody.slot != self.slot
                 || !attempt.output.eq_ignore_ascii_case(&output)
-                || attempt.deadline_ms.saturating_sub(runner.now_ms()) > u64::from(manifest.timeout_s) * 1000
+                || attempt.deadline_ms.saturating_sub(runner.now_ms())
+                    > deadline.saturating_duration_since(Instant::now()).as_millis() as u64
                 || attempt.image_sha256 != image.sha256
                 || package.test_paths.get(&format!("tests/{}", manifest.program)) != Some(&attempt.image)
             {
