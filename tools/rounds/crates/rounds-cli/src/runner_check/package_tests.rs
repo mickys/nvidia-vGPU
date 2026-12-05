@@ -286,6 +286,7 @@ fn with_package<const EOF: bool, R>(
         connect: Fixture::<EOF>::connect,
         package: Some(&key),
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
+        foreign_change: Default::default(),
     };
     check(&mut session)
 }
@@ -737,6 +738,7 @@ fn cold_cycle_checks_pending_xid_before_power() {
                 connect: Fixture::<false>::connect,
                 package: None,
                 deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
+                foreign_change: Default::default(),
             };
             session.open()?;
             // This is the Runner::call path used by suite::cold_cycle.

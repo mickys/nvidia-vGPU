@@ -238,8 +238,14 @@ impl Deployment<'_> {
         let slot = &slot.slot;
         let id = &result.job_id;
         let args = rounds_core::host::slot_define_argv(slot, id)?;
-        let reply = self.settings.edi.request(&args, &[], Duration::from_secs(120));
-        let host_exit = reply.as_ref().map_or(1, |reply| reply.exit);
+        let reply = self
+            .settings
+            .edi
+            .child_request(self.state, slot, &args, Duration::from_secs(120));
+        let host_exit = reply.as_ref().map_or_else(
+            |error| if queue::foreign_change(error).is_some() { 2 } else { 1 },
+            |reply| reply.exit,
+        );
         if host_exit == 64 {
             return Err(invalid("host rejected slot define operands"));
         }
@@ -251,6 +257,16 @@ impl Deployment<'_> {
                 "attempts":1,"host_exit":host_exit,"runner_check":null
             }),
         );
+        if let Some(detail) = reply.as_ref().err().and_then(queue::foreign_change) {
+            result.infra_events.push(InfraEvent {
+                kind: "foreign-change".into(),
+                step: "host slot define".into(),
+                at_utc: utc_now(),
+                detail: detail.clone(),
+                evidence: None,
+            });
+            return Ok((Status::Quarantined, "foreign-change".into()));
+        }
         let evidence = (|| {
             let reply = reply?;
             if reply.exit != 0 {

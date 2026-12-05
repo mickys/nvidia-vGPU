@@ -976,51 +976,53 @@ mod mutations {
     }
 }
 
+struct FailedStart {
+    state_after_start: Option<&'static str>,
+    reason_after_start: &'static str,
+    started: bool,
+    tpm_running: bool,
+    reads_after_start: usize,
+    tpm_argv: Vec<String>,
+}
+
+impl host::Commands for FailedStart {
+    fn run(&mut self, argv: &[&str]) -> std::io::Result<Exchange> {
+        let (exit, stdout) = match argv {
+            ["virsh", "list", "--all", "--name"] => (0, "vgpu-round-c04"),
+            ["virsh", "domstate", "vgpu-round-c04"] if !self.started => (0, "shut off"),
+            ["virsh", "domstate", "vgpu-round-c04"] => {
+                self.reads_after_start += 1;
+                self.state_after_start.map_or((1, ""), |state| (0, state))
+            }
+            ["virsh", "domstate", "vgpu-round-c04", "--reason"] => (0, self.reason_after_start),
+            ["systemctl", "is-active", "--quiet", _] => (3, ""),
+            ["systemctl", "reset-failed", _] => (0, ""),
+            ["systemd-run", ..] => {
+                self.tpm_running = true;
+                self.tpm_argv = argv.iter().map(|arg| (*arg).into()).collect();
+                (0, "")
+            }
+            ["virsh", "start", "vgpu-round-c04"] => {
+                assert!(self.tpm_running);
+                self.started = true;
+                (1, "")
+            }
+            ["systemctl", "stop", _] => {
+                self.tpm_running = false;
+                (0, "")
+            }
+            _ => panic!("unexpected argv {argv:?}"),
+        };
+        Ok(Exchange {
+            exit: Some(exit),
+            stdout: Some(stdout.into()),
+            ..Exchange::default()
+        })
+    }
+}
+
 #[test]
 fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
-    struct FailedStart {
-        state_after_start: Option<&'static str>,
-        reason_after_start: &'static str,
-        started: bool,
-        tpm_running: bool,
-        reads_after_start: usize,
-    }
-
-    impl host::Commands for FailedStart {
-        fn run(&mut self, argv: &[&str]) -> std::io::Result<Exchange> {
-            let (exit, stdout) = match argv {
-                ["virsh", "list", "--all", "--name"] => (0, "vgpu-round-c04"),
-                ["virsh", "domstate", "vgpu-round-c04"] if !self.started => (0, "shut off"),
-                ["virsh", "domstate", "vgpu-round-c04"] => {
-                    self.reads_after_start += 1;
-                    self.state_after_start.map_or((1, ""), |state| (0, state))
-                }
-                ["virsh", "domstate", "vgpu-round-c04", "--reason"] => (0, self.reason_after_start),
-                ["systemctl", "is-active", "--quiet", _] => (3, ""),
-                ["systemctl", "reset-failed", _] => (0, ""),
-                ["systemd-run", ..] => {
-                    self.tpm_running = true;
-                    (0, "")
-                }
-                ["virsh", "start", "vgpu-round-c04"] => {
-                    assert!(self.tpm_running);
-                    self.started = true;
-                    (1, "")
-                }
-                ["systemctl", "stop", _] => {
-                    self.tpm_running = false;
-                    (0, "")
-                }
-                _ => panic!("unexpected argv {argv:?}"),
-            };
-            Ok(Exchange {
-                exit: Some(exit),
-                stdout: Some(stdout.into()),
-                ..Exchange::default()
-            })
-        }
-    }
-
     let config = host::StartConfig {
         slot: "c04",
         root: Path::new("/mnt/vgpu"),
@@ -1041,6 +1043,7 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
             started: false,
             tpm_running: false,
             reads_after_start: 0,
+            tpm_argv: Vec::new(),
         };
         let error = host::start_child(&mut commands, &config, |_| true, |_| {}).unwrap_err();
         let failure = error.get_ref().unwrap().downcast_ref::<host::StartFailure>().unwrap();
@@ -1049,6 +1052,42 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
         assert_eq!(commands.reads_after_start, 1);
         assert_eq!(commands.tpm_running, expected != "tpm-stopped");
     }
+}
+
+#[test]
+fn test_tpm_unit_runs_in_project_slice_on_provisioned_root() {
+    let root = std::env::temp_dir().join(format!("pt18-tpm-slice-{}", std::process::id()));
+    std::fs::create_dir_all(root.join(".admission")).unwrap();
+    let config = host::StartConfig {
+        slot: "c04",
+        root: &root,
+        mdev: "unused",
+        swtpm_root: Path::new("/fixture/swtpm"),
+        agent_timeout: Duration::from_secs(900),
+    };
+    let mut commands = FailedStart {
+        state_after_start: Some("shut off"),
+        reason_after_start: "shut off (failed)",
+        started: false,
+        tpm_running: false,
+        reads_after_start: 0,
+        tpm_argv: Vec::new(),
+    };
+    assert!(host::start_child(&mut commands, &config, |_| true, |_| {}).is_err());
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/host/pt18-c503-legacy-fake.json")).unwrap();
+    let expected = fixture["provisioned_tpm"][1].as_array().unwrap();
+    let placement = expected
+        .windows(2)
+        .find(|pair| pair[0] == "-p" && pair[1].as_str().is_some_and(|value| value.starts_with("Slice=")))
+        .unwrap();
+    assert!(
+        commands
+            .tpm_argv
+            .windows(2)
+            .any(|args| args[0] == "-p" && args[1] == placement[1].as_str().unwrap())
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

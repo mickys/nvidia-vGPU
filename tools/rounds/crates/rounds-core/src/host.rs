@@ -490,6 +490,60 @@ pub fn status(commands: &mut impl Commands, state: &Ledger, slot: &str) -> io::R
     })
 }
 
+/// Sample while the caller holds the host slot lock. Missing disks are part
+/// of the identity too, including on a slot that has never been reset.
+pub fn child_fingerprint(
+    root: &Path,
+    commands: &mut impl Commands,
+    slot: &str,
+    ledger: &Ledger,
+) -> io::Result<(String, bool)> {
+    let dir = lifecycle::slot_dir(root, slot)?;
+    let child = ledger.get(&format!("child/rounds/{slot}"));
+    let seq = child
+        .map(|event| {
+            event["seq"]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("child ledger sequence missing"))
+        })
+        .transpose()?;
+    let domain = format!("vgpu-round-{slot}");
+    let xml = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
+    if xml.trim().is_empty() {
+        return Err(io::Error::other("missing inactive domain XML"));
+    }
+    let base = child
+        .and_then(|event| event["base"].as_str())
+        .filter(|id| {
+            ledger
+                .get(*id)
+                .is_some_and(|event| event["op"] == "published" && event["kind"] == "base")
+        })
+        .map(|id| lifecycle::base_dir(root, id))
+        .transpose()?;
+    let mut disks = Vec::new();
+    let mut valid_backing = true;
+    for name in ["disk.qcow2", "work.qcow2"] {
+        let path = dir.join(name);
+        let identity = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let parent = backing(commands, &path)?;
+                let expected = base.as_ref().map(|base| base.join(name));
+                valid_backing &= parent.is_some() && parent == expected;
+                json!({"device":meta.dev(), "inode":meta.ino(), "backing":parent})
+            }
+            Ok(_) => return Err(io::Error::other(format!("unexpected child disk type: {name}"))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(error),
+        };
+        disks.push(json!({"path":path, "identity":identity}));
+    }
+    let fingerprint = serde_json::to_string(&json!({
+        "child_seq": seq, "inactive_xml_sha256": crate::sha256(xml.as_bytes())?, "disks": disks
+    }))?;
+    Ok((fingerprint, valid_backing))
+}
+
 const RUNNER_CHANNEL: &str = concat!(
     "    <channel type='unix'>\n",
     "      <source mode='bind'/>\n",

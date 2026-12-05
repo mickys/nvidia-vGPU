@@ -19,7 +19,7 @@ use std::time::Duration;
 
 pub(super) mod batch;
 pub(crate) mod boot;
-mod host;
+pub(crate) mod host;
 #[cfg(target_os = "linux")]
 pub(crate) use host::Edi;
 pub(crate) mod managed;
@@ -536,7 +536,7 @@ impl Backend for Deployment<'_> {
     }
 
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
-        self.settings.edi.lifecycle(slot, action, timeout)
+        self.settings.edi.lifecycle(self.state, slot, action, timeout)
     }
 
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>> {

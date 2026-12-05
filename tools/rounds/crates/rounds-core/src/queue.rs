@@ -633,6 +633,54 @@ pub fn quarantine_release(state: &State, caller: &Caller, slot: &str, reason: &s
     record.save(state)
 }
 
+#[derive(Debug)]
+pub struct ForeignChange(pub serde_json::Value);
+
+impl std::fmt::Display for ForeignChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("foreign-change")
+    }
+}
+
+impl std::error::Error for ForeignChange {}
+
+pub fn foreign_change(error: &io::Error) -> Option<&serde_json::Value> {
+    error.get_ref()?.downcast_ref::<ForeignChange>().map(|change| &change.0)
+}
+
+/// Update the admission record under the scheduler's existing slot lease.
+pub fn child_host_step(
+    state: &State,
+    slot: &str,
+    send: impl FnOnce(Option<&str>) -> io::Result<crate::base::build::HostReply>,
+) -> io::Result<crate::base::build::HostReply> {
+    let mut record = SlotRecord::read(state, slot)?;
+    if record.state != SlotState::Leased {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "child host step requires a slot lease",
+        ));
+    }
+    let reply = send(record.edi_fingerprint.as_deref())?;
+    if reply.exit == 2 && reply.refused_reason.as_deref() == Some("foreign-change") {
+        let detail = &reply.data["foreign_change"];
+        if detail["expected"].as_str() != record.edi_fingerprint.as_deref() || detail["observed"].as_str().is_none() {
+            return Err(invalid("invalid foreign-change evidence"));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ForeignChange(detail.clone()),
+        ));
+    }
+    if let Some(fingerprint) = reply.data["edi_fingerprint"].as_str() {
+        record.edi_fingerprint = Some(fingerprint.into());
+        record.save(state)?;
+    } else if reply.exit == 0 {
+        return Err(invalid("missing post-step Edi fingerprint"));
+    }
+    Ok(reply)
+}
+
 fn readable_slot(state: &State, slot: &str) -> io::Result<Option<SlotRecord>> {
     match SlotRecord::read(state, slot) {
         Ok(record) => Ok(Some(record)),
@@ -1714,6 +1762,14 @@ fn run_leased(
             result.is_some_and(|result| result.kind == "base" && status == Status::Infra && base_host_refused);
         let mut first_error = None;
         for (record, &(admitted, reset)) in records.iter_mut().zip(&final_states) {
+            // The leased backend can update the fingerprint between host steps.
+            match SlotRecord::read(state, &record.slot) {
+                Ok(current) => record.edi_fingerprint = current.edi_fingerprint,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            }
             match status {
                 Status::Quarantined
                     if incident
@@ -1827,6 +1883,73 @@ mod tests {
             "shutdown did not wake the admission wait"
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn child_fingerprint_is_preserved_when_foreign_change_quarantines_the_slot() {
+        use crate::base::build::HostReply;
+        struct Replaced<'a>(&'a State);
+        impl SlotBackend for Replaced<'_> {
+            fn slots(&self) -> &[&str] {
+                &["c01"]
+            }
+
+            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                child_host_step(self.0, slot, |expected| {
+                    assert_eq!(expected, None);
+                    Ok(HostReply {
+                        exit: 0,
+                        refused_reason: None,
+                        error: None,
+                        data: json!({"edi_fingerprint":"baseline"}),
+                    })
+                })?;
+                let refusal = child_host_step(self.0, slot, |expected| {
+                    assert_eq!(expected, Some("baseline"));
+                    Ok(HostReply {
+                        exit: 2,
+                        refused_reason: Some("foreign-change".into()),
+                        error: None,
+                        data: json!({"foreign_change":{"expected":expected,"observed":"replacement"}}),
+                    })
+                });
+                let detail = refusal.err().and_then(|error| foreign_change(&error).cloned()).unwrap();
+                job.result_mut().infra_events.push(crate::result::InfraEvent {
+                    kind: "foreign-change".into(),
+                    step: "child-stop".into(),
+                    at_utc: utc_now(),
+                    detail,
+                    evidence: None,
+                });
+                Ok((Status::Quarantined, "foreign-change".into()))
+            }
+        }
+        let root = std::env::temp_dir().join(format!("rounds-foreign-release-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let mut draft = Document::decode(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+        draft.binding = None;
+        draft.admission.edi.as_mut().unwrap()["slot"] = json!("c01");
+        draft.block.insert("run".into(), json!({}));
+        draft.evidence.clear();
+        draft.infra_events.clear();
+        let backend = Replaced(&state);
+        let scheduler = state.scheduler().unwrap();
+        let mut slots = select_slots(&state, backend.slots(), &Pending::from(&draft))
+            .unwrap()
+            .unwrap();
+        let job = admit(&scheduler, draft, &mut slots).unwrap();
+        drop(scheduler);
+        let result = run_leased(&state, &backend, job, slots, true).unwrap();
+        assert_eq!(result.status, Status::Quarantined);
+        assert_eq!(result.exit_code, 5);
+        assert_eq!(result.infra_events[0].detail["observed"], "replacement");
+        let slot = SlotRecord::read(&state, "c01").unwrap();
+        assert!(slot.state == SlotState::Quarantined);
+        assert_eq!(slot.quarantine.unwrap().reason, "foreign-change");
+        assert_eq!(slot.edi_fingerprint.as_deref(), Some("baseline"));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

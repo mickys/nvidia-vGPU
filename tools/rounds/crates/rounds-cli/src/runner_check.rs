@@ -200,9 +200,10 @@ impl SlotBackend for Backend<'_> {
             connect: Relay::client,
             package: self.options.package,
             deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
+            foreign_change: Default::default(),
         };
         let result = (|| {
-            let status = host_call(&["child", "status", slot], 120)?;
+            let status = session.child_call(&["child", "status", slot], 120)?;
             before = status["domain_state"]
                 .as_str()
                 .ok_or_else(|| invalid("missing domain state"))?
@@ -214,14 +215,14 @@ impl SlotBackend for Backend<'_> {
             if reset {
                 session.job.catch_up_host_journal()?;
                 session.check_interruption()?;
-                host_call(&["child", "reset", slot], 300)?;
+                session.child_call(&["child", "reset", slot], 300)?;
                 session.job.record_slot_reset(slot);
             }
             if reset || before == "shut off" {
                 attempts += 1;
                 session.start()?;
             }
-            let status = host_call(&["child", "status", slot], 120)?;
+            let status = session.child_call(&["child", "status", slot], 120)?;
             after = status["domain_state"]
                 .as_str()
                 .ok_or_else(|| invalid("missing domain state"))?
@@ -259,6 +260,12 @@ impl SlotBackend for Backend<'_> {
                 self.options.package.is_some(),
             );
             runner_check = serde_json::to_value(report)?;
+            if let Some(detail) = session.foreign_change.take() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    queue::ForeignChange(detail),
+                ));
+            }
             Ok::<_, io::Error>(verdict)
         })();
         let caught_up = session.job.catch_up_host_journal();
@@ -280,6 +287,11 @@ impl SlotBackend for Backend<'_> {
                     );
                 }
                 (status, "runner-check completed".to_owned())
+            }
+            Err(error) if queue::foreign_change(&error).is_some() => {
+                host_exit = 2;
+                session.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
+                (Status::Quarantined, "foreign-change".into())
             }
             Err(error) => {
                 host_exit = 1;
@@ -383,6 +395,7 @@ struct Session<'a, 'job, T> {
     connect: Connect<T>,
     package: Option<&'a str>,
     deadline: Rc<Cell<Instant>>,
+    foreign_change: std::cell::RefCell<Option<Value>>,
 }
 
 impl<T: Read + Write> Session<'_, '_, T> {
@@ -443,9 +456,23 @@ impl<T: Read + Write> Session<'_, '_, T> {
         }
     }
 
+    fn child_call(&self, args: &[&str], timeout: u64) -> io::Result<Value> {
+        let reply = crate::run::deployed::host::Edi::runner_check()
+            .child_request(self.state, self.slot, args, Duration::from_secs(timeout))
+            .inspect_err(|error| {
+                if let Some(detail) = queue::foreign_change(error) {
+                    self.foreign_change.replace(Some(detail.clone()));
+                }
+            })?;
+        if reply.exit != 0 {
+            return Err(io::Error::other(format!("host {args:?}: {}", reply.data)));
+        }
+        Ok(reply.data)
+    }
+
     fn start(&mut self) -> io::Result<()> {
         self.check_interruption()?;
-        host_call(
+        self.child_call(
             &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
             1080,
         )?;
@@ -564,7 +591,7 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
             if remaining == 0 {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "domain did not shut off"));
             }
-            let status = host_call(&["child", "status", self.slot], remaining.min(120))?;
+            let status = self.child_call(&["child", "status", self.slot], remaining.min(120))?;
             if status["domain_state"] == "shut off" {
                 break;
             }

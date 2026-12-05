@@ -191,31 +191,38 @@ pub(super) fn start_domain(
         let lib = config.swtpm_root.join("usr/lib/x86_64-linux-gnu");
         let binary = config.swtpm_root.join("usr/bin/swtpm");
         let state = config.root.join("slots").join(config.slot).join("tpm-state");
-        output(
-            commands,
-            &[
-                "systemd-run",
-                "--unit",
-                &unit,
-                "--uid=libvirt-qemu",
-                "--gid=libvirt-qemu",
-                "-p",
-                &format!("RuntimeDirectory={unit}"),
-                "-p",
-                "RuntimeDirectoryMode=0750",
-                "-p",
-                "UMask=0077",
-                "-E",
-                &format!("LD_LIBRARY_PATH={}/swtpm:{}", lib.display(), lib.display()),
-                binary.to_str().ok_or_else(|| io::Error::other("invalid swtpm path"))?,
-                "socket",
-                "--tpm2",
-                "--tpmstate",
-                &format!("dir={},mode=0600", state.display()),
-                "--ctrl",
-                &format!("type=unixio,path={socket},mode=0600"),
-            ],
-        )?;
+        let mut argv = vec![
+            "systemd-run",
+            "--unit",
+            &unit,
+            "--uid=libvirt-qemu",
+            "--gid=libvirt-qemu",
+        ];
+        if config.root.join(".admission").is_dir() {
+            argv.extend(["-p", "Slice=machine-vgpuwork.slice"]);
+        }
+        let runtime = format!("RuntimeDirectory={unit}");
+        let library = format!("LD_LIBRARY_PATH={}/swtpm:{}", lib.display(), lib.display());
+        let tpm_state = format!("dir={},mode=0600", state.display());
+        let control = format!("type=unixio,path={socket},mode=0600");
+        argv.extend([
+            "-p",
+            &runtime,
+            "-p",
+            "RuntimeDirectoryMode=0750",
+            "-p",
+            "UMask=0077",
+            "-E",
+            &library,
+            binary.to_str().ok_or_else(|| io::Error::other("invalid swtpm path"))?,
+            "socket",
+            "--tpm2",
+            "--tpmstate",
+            &tpm_state,
+            "--ctrl",
+            &control,
+        ]);
+        output(commands, &argv)?;
         let mut ready = false;
         for _ in 0..40 {
             if socket_exists(Path::new(&socket)) {

@@ -440,14 +440,18 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     fn execute(mut self, reset: bool) -> io::Result<(Status, String)> {
         let mut outcome = self.work(reset);
         let interrupted = self.job.host_interruption_requested()?;
-        if self.child_touched || interrupted {
+        if (self.child_touched || interrupted) && self.block.quarantine.is_none() {
             if interrupted {
                 self.reconnect_for_incident();
             }
             self.collect_available_logs();
             let stop = self.final_stop(interrupted);
             self.runner = None;
-            let pull = self.pull_evidence();
+            let pull = if self.block.quarantine.is_none() {
+                self.pull_evidence()
+            } else {
+                Ok(())
+            };
             if let Err(error) = stop.and(pull) {
                 outcome = Err(error);
             }
@@ -683,6 +687,27 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn io_step<T>(&mut self, step: &str, start: Instant, result: io::Result<T>, kind: &str) -> StepResult<T> {
+        if let Some(detail) = result.as_ref().err().and_then(crate::queue::foreign_change) {
+            self.timing(step, start, Status::Quarantined);
+            self.job.result_mut().infra_events.push(InfraEvent {
+                kind: "foreign-change".into(),
+                at_utc: utc_now(),
+                step: step.into(),
+                detail: detail.clone(),
+                evidence: None,
+            });
+            self.block.quarantine = Some(result::Quarantine {
+                reason: result::QuarantineReason::ForeignChange,
+                xid: None,
+                pid: None,
+                mdev: None,
+                journal: None,
+            });
+            return Err(StepError {
+                status: Status::Quarantined,
+                summary: "foreign-change".into(),
+            });
+        }
         self.timing(step, start, if result.is_ok() { Status::Pass } else { Status::Infra });
         result.map_err(|error| {
             self.event(
