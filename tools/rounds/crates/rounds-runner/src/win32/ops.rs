@@ -364,41 +364,27 @@ impl Windows {
                 hash_file(&mut File::open(allowed)?, started, timeout)
             })
             .map(Reply::from),
-            "base_browser_pin" => {
-                let (browser, declared) = rounds_runner::file_policy::browser_pin(args)?;
+            "base_browser_pin" => rounds_runner::file_policy::base_browser_pin(args, |allowed| {
                 let measure = || {
-                    let path = normalize(&declared.path)?;
-                    let image = match browser {
-                        rounds_runner::Browser::Firefox => "firefox.exe",
-                        rounds_runner::Browser::Edge => "msedge.exe",
-                    };
-                    if !path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.eq_ignore_ascii_case(image))
-                    {
-                        return Err(denied());
-                    }
-                    if ![r"C:\Program Files", r"C:\Program Files (x86)"]
-                        .iter()
-                        .any(|root| beneath(&path, Path::new(root)))
-                    {
-                        self.allowed_path(&declared.path, false)?;
-                    }
-                    check_reparse(&path)?;
+                    let path = Path::new(allowed);
+                    check_reparse(path)?;
                     let mut file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
                     let observed = browser_observe::canonical(&file)?;
+                    if !observed.to_string_lossy().eq_ignore_ascii_case(allowed) {
+                        return Err(denied());
+                    }
                     let (bytes, sha256) = hash_file(&mut file, started, timeout)?;
                     Ok(json!({"path":observed,"bytes":bytes,"sha256":sha256}))
                 };
                 match measure() {
-                    Ok(file) => Ok(json!({"file":file}).into()),
+                    Ok(file) => Ok(json!({"file":file})),
                     Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::AccessDenied) => {
-                        Ok(json!({"file":null}).into())
+                        Ok(json!({"file":null}))
                     }
                     Err(error) => Err(error),
                 }
-            }
+            })
+            .map(Reply::from),
             "registry_get" => {
                 let args: Registry = arguments(args)?;
                 Ok(registry::values(&args.key, args.values)?.into())

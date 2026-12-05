@@ -135,18 +135,20 @@ fn measure_browsers<T: Read + Write>(
     if expected.is_empty() {
         return Ok(Browsers::default());
     }
-    let canonical = String::from_utf8(recipe.canonical()?).map_err(io::Error::other)?;
     let mut measure = |browser: &str, expected: &Option<BrowserPin>| -> io::Result<Option<BrowserPin>> {
         let Some(expected) = expected else { return Ok(None) };
-        let reply = client
-            .call(
-                "base_browser_pin",
-                json!({"recipe":canonical,"browser":browser}),
-                60_000,
-                Transfers::default(),
-                |_| Ok(()),
-            )?
-            .map_err(|error| io::Error::other(error.message))?;
+        let reply = client.call(
+            "base_browser_pin",
+            json!({"browser":browser,"path":expected.path}),
+            60_000,
+            Transfers::default(),
+            |_| Ok(()),
+        )?;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) if error.code == crate::runner_session::ErrorCode::AccessDenied => Value::Null,
+            Err(error) => return Err(io::Error::other(error.message)),
+        };
         let actual = (|| {
             let file = &reply["file"];
             (file["bytes"].as_u64()? > 0).then_some(BrowserPin {
@@ -381,11 +383,22 @@ mod tests {
                 false,
             ),
             (true, json!({"path": path,"error":"not-found"}), false),
+            (true, json!("access-denied"), false),
         ] {
             let (wire, mut worker) = UnixStream::pair().unwrap();
             response(0, hello.clone()).write(&mut worker).unwrap();
             if requested {
-                response(1, json!({"file":measured})).write(&mut worker).unwrap();
+                let reply = if measured == "access-denied" {
+                    crate::runner_session::refusal(
+                        1,
+                        crate::runner_session::ErrorCode::AccessDenied,
+                        "path outside fixed browser installations",
+                        Value::Null,
+                    )
+                } else {
+                    response(1, json!({"file":measured}))
+                };
+                reply.write(&mut worker).unwrap();
             }
             let mut client = Client::connect(wire, "c00000000000", |_| Ok(())).unwrap();
             let fixture = include_str!("../../../../../tests/fixtures/base/fake-recipe.toml");
@@ -409,12 +422,7 @@ mod tests {
                     panic!("expected browser hash request");
                 };
                 assert_eq!(frame["op"], "base_browser_pin");
-                assert_eq!(
-                    frame["args"],
-                    json!({
-                        "browser":"edge","recipe":String::from_utf8(recipe.canonical().unwrap()).unwrap()
-                    })
-                );
+                assert_eq!(frame["args"], json!({"browser":"edge","path":path}));
                 assert_eq!(pins.len(), 1);
                 assert_eq!(pins[0].0, "browsers.edge");
                 assert_eq!(pins[0].1 == pins[0].2, matches);

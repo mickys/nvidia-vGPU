@@ -1,6 +1,5 @@
-//! Read policy and recipe-scoped base browser measurement inputs.
+//! Read policy and fixed base browser measurement inputs.
 use crate::{Browser, Failure, arguments};
-use rounds_core::base::{BrowserPin, recipe::Recipe};
 use rounds_core::runner_session::ErrorCode;
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,26 +50,27 @@ pub fn hash(args: Value, mut measure: impl FnMut(&str) -> Result<(u64, String), 
     Ok(serde_json::json!({"files":files}))
 }
 
-/// The operation accepts a validated recipe and a browser selector. The path
-/// comes exclusively from that recipe entry.
-pub fn browser_pin(args: Value) -> Result<(Browser, BrowserPin), Failure> {
+/// Measure only the standard installations used by the browser qualifications.
+pub fn base_browser_pin(args: Value, measure: impl FnOnce(&str) -> Result<Value, Failure>) -> Result<Value, Failure> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
-        recipe: String,
         browser: Browser,
+        path: String,
     }
-    let Request { recipe, browser } = arguments(args)?;
-    let recipe = Recipe::parse_canonical("browser-pin", recipe.as_bytes())
-        .map_err(|error| Failure::new(ErrorCode::BadRequest, error.to_string()))?;
-    let pin = match browser {
-        Browser::Firefox => &recipe.browsers().firefox,
-        Browser::Edge => &recipe.browsers().edge,
+    let Request { browser, path } = arguments(args)?;
+    let installed: &[_] = match browser {
+        Browser::Firefox => &[r"C:\Program Files\Mozilla Firefox\firefox.exe"],
+        Browser::Edge => &[
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ],
     };
-    let pin = pin
-        .clone()
-        .ok_or_else(|| Failure::new(ErrorCode::AccessDenied, "browser is absent from base recipe"))?;
-    Ok((browser, pin))
+    let allowed = installed
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(&path))
+        .ok_or_else(|| Failure::new(ErrorCode::AccessDenied, "path outside fixed browser installations"))?;
+    measure(allowed)
 }
 
 #[cfg(test)]
@@ -96,26 +96,19 @@ mod tests {
     }
 
     #[test]
-    fn base_browser_measurement_selects_only_declared_paths() {
-        let fixture = include_str!("../../../tests/fixtures/base/fake-recipe.toml");
-        let text = format!(
-            "{fixture}\n[browsers.edge]\npath = '{EDGE}'\nsha256 = '{}'\n",
-            "a".repeat(64)
-        );
-        let recipe = String::from_utf8(Recipe::parse("test", &text).unwrap().canonical().unwrap()).unwrap();
-        let (_, pin) = browser_pin(json!({"recipe":recipe,"browser":"edge"})).unwrap();
-        assert_eq!(pin.path, EDGE);
-        assert_eq!(
-            browser_pin(json!({"recipe":recipe,"browser":"firefox"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::AccessDenied
-        );
-        assert_eq!(
-            browser_pin(json!({"recipe":recipe,"browser":"edge","path":r"C:\Program Files\Other\msedge.exe"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::BadRequest
-        );
+    fn base_browser_measurement_opens_only_fixed_installations() {
+        for (browser, path) in [
+            ("firefox", r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+            ("edge", EDGE),
+            ("edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+        ] {
+            let measured = base_browser_pin(json!({"browser":browser,"path":path.to_ascii_lowercase()}), |path| {
+                Ok(json!(path))
+            })
+            .unwrap();
+            assert_eq!(measured, path);
+        }
+        let error = base_browser_pin(json!({"browser":"firefox","path":EDGE}), |_| Ok(Value::Null)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AccessDenied);
     }
 }
