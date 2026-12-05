@@ -171,9 +171,10 @@ lines = 78
 purpose = "Exercise the PnP collector's package and device matching with mocked Windows observations."
 callers = ["doc:windrivers2/README.md"]
 dest_kind = "tool-command"
-dest_detail = "Runner-check install and runner device inventory landed. PT-19 still owns the boot-bounded PnP event and error receipt contract."
+# Reviewed parity: PT-39-14.handoff.md and PT-39-14.review.md.
+dest_detail = "eventlog_exports_requested_channel_since_inclusive_and_streams_receipt, reports_problem_code_and_bound_package_for_each_instance, eventlog_query_failure_preserves_diagnostic_and_discards_partial_file, eventlog_query_failure_preserves_run_verdict_without_publishing_evidence, eventlog_digest_mismatch_preserves_run_verdict_without_publishing_evidence, eventlog_success_without_export_returns_error"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_check_flip_order.py"
@@ -319,9 +320,10 @@ lines = 47
 purpose = "Check parsing of per-process logon DDI logs and adapter observations."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Rust tests of logon_ddi_trace. Awaiting collector merge."
+# Reviewed parity: PT-39-15.handoff.md and PT-39-15.review.md.
+dest_detail = "legacy_and_retained_entry_point_replay, legacy_fault_field_separators"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_preempt_recorder.py"
@@ -445,9 +447,10 @@ lines = 222
 purpose = "Test c04 placement apply and rollback with simulated libvirt and systemd failures."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Single-slot definition landed. PT-29 and PT-18 still own retained placement rollback and fence disposition."
+# Reviewed parity: PT-39-12.handoff.md and PT-39-12.review.md.
+dest_detail = "test_refuses_running_domain_round_tpm_and_autostart, slot_define_refuses_wrong_inactive_readback"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_transfer.py"
@@ -523,9 +526,10 @@ lines = 217
 purpose = "Verify trial staging, safe paths and digest-checked transfer with a simulated guest."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Rounds run install/binding and runner-check landed. PT-39-10 adds selected-package and failed-install ordering coverage. Package/media and transfer receipt parity remains pending."
+# Reviewed parity: PT-39-12.handoff.md and PT-39-12.review.md.
+dest_detail = "test_trial_receipt_uses_selected_package, test_nested_paths_and_received_hashes, test_flat_media_without_manifest, test_received_hash_failure_prevents_install, test_install_checks_hashes_first, test_matched_markers_require_inf_before_transfer, test_nested_requires_manifest, test_nested_hash_mismatch, test_flattened_nested_file, test_unlisted_top_level_file, test_disk_case_collision, test_manifest_case_collision, test_path_aliases_and_traversal, test_symlink_payload"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_fence_notification.py"
@@ -556,9 +560,10 @@ lines = 159
 purpose = "Verify release packager compiler argument forwarding and staging refusals without signing."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "The Vulkan argv reader landed with round-trip coverage. PT-09 and PT-07 still own remaining release packaging and compiler staging cases."
+# Reviewed parity: PT-39-13.handoff.md and PT-39-13.review.md.
+dest_detail = "recipe_one_golden, program_resolves_recorded_parent_components_physically, test_bad_staging_input, test_make_preserves_staging_words, test_named_stamps_and_normalized_interface, test_round_trip_repeated_whitespace_and_utf8_path, test_actual_make_producer_round_trip, test_release_stamp_includes_actual_tokens"
 owner_card = "PT-39"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_resource_handles.py"
