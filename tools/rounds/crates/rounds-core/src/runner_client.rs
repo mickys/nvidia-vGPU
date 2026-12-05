@@ -298,7 +298,7 @@ impl<T: Read + Write> Client<T> {
             Some(false) => {
                 let mut refusal: Refusal = serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?;
                 if op == "exec"
-                    && streams.iter().any(|stream| stream.sequence != 0)
+                    && streams.iter().any(|stream| stream.sequence != 0 || stream.ended())
                     && let Some(detail) = refusal.detail.as_object_mut()
                 {
                     detail.remove("paint");
