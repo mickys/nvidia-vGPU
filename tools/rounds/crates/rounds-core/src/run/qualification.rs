@@ -459,7 +459,38 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 let browsers = backend.verified_browsers(child, deadline.saturating_duration_since(Instant::now()))?;
                 edge::acquire(runner, &request, child, page, &browsers)?
             } else {
-                backend.acquire_qualification(runner, &request)?
+                match backend.acquire_qualification(runner, &request) {
+                    Err(error) if plan == Qualification::Firefox && error.kind() == io::ErrorKind::Unsupported => {
+                        let page = self
+                            .dispatch
+                            .plan
+                            .firefox_page
+                            .as_deref()
+                            .ok_or_else(|| super::StepError::infra("missing Firefox workload from job tree"))?;
+                        let browsers =
+                            backend.verified_browsers(child, deadline.saturating_duration_since(Instant::now()))?;
+                        let state = self.dispatch.state;
+                        self.boundary("qualification-collectors")?;
+                        let directory = self.run_dir();
+                        let document = self.job.result_mut();
+                        let runner = self.runner.as_mut().expect("checked runner session");
+                        let (judgment, collectors) = super::firefox::execute_managed(
+                            runner,
+                            &request,
+                            state,
+                            package,
+                            child,
+                            (page, &browsers),
+                            |path, data, kind| {
+                                evidence.push(super::publish_evidence(state, &directory, document, path, data, kind)?);
+                                Ok(())
+                            },
+                        )?;
+                        self.block.collectors.extend(collectors);
+                        return Ok(judgment);
+                    }
+                    capture => capture?,
+                }
             };
             self.boundary("qualification-collectors")?;
             let Dispatch {
@@ -520,8 +551,11 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             Outcome::Infra => crate::result::Status::Infra,
             Outcome::Invalid => crate::result::Status::Invalid,
         };
-        let report = plan_report(identity.as_ref(), plan, &judgment)?;
-        evidence.push(self.evidence(format!("evidence/tests/{name}/qualification.json"), &report, "report")?);
+        let report_path = format!("evidence/tests/{name}/qualification.json");
+        if !evidence.contains(&report_path) {
+            let report = plan_report(identity.as_ref(), plan, &judgment)?;
+            evidence.push(self.evidence(report_path, &report, "report")?);
+        }
         let test = &mut self.block.tests[index];
         test.attempt = attempt;
         test.status = judgment.outcome.test_status();

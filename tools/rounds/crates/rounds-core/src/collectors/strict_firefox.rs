@@ -84,7 +84,7 @@ pub trait Runner {
     fn retain_normalized_trace(&mut self, normalized: &[u8]) -> Result<()>;
 }
 
-pub(super) fn valid_digest(digest: &str) -> bool {
+pub(crate) fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 

@@ -35,9 +35,9 @@ lines = 600
 purpose = "Run stock-policy Firefox interactively and retain launch, module, frame and exit observations."
 callers = ["doc:windrivers2/tests/browser/README.md"]
 dest_kind = "guest-runner"
-dest_detail = "rounds run Firefox qualification plan using interactive exec and screenshot"
+dest_detail = "Managed Firefox qualification with bound runner evidence (run::tests::firefox_ordinary_manifest_dispatch)"
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tests/decode_preempt_telemetry.py"

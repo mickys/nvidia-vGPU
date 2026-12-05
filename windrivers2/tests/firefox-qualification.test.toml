@@ -1,0 +1,17 @@
+schema = 1
+name = "firefox-qualification"
+qualification = "firefox"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 120
+risk = "user-mode"
+judged = []
+cards = [478, 500, 520]
+cold = false
+steps = []
+collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity"]

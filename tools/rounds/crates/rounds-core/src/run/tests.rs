@@ -1,4 +1,5 @@
 use super::*;
+use crate::collectors::strict_firefox_adapter::tests as firefox_fixture;
 use crate::host::xid;
 use crate::job::Measurement;
 use crate::queue;
@@ -9,6 +10,10 @@ use crate::runner_wire::Frame;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+const FIREFOX_TEST: &str = "firefox-qualification";
+const FIREFOX_MANIFEST: &str = include_str!("../../../../../../windrivers2/tests/firefox-qualification.test.toml");
+const FIREFOX_PAGE: &[u8] = include_bytes!("../../../../../../windrivers2/tests/browser/angle.html");
 
 const TEST: &str = "d3d11-bgra-vertex";
 const PROGRAM: &str = "test_d3d11_bgra_vertex.exe";
@@ -86,6 +91,7 @@ impl Q {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
+    Firefox(&'static str),
     Qualification(Q),
     Pass,
     Batch,
@@ -119,6 +125,7 @@ struct Replay<'a> {
     incident: Option<(&'a State, &'a str)>,
     transport_timeout: bool,
     explicit_paint: bool,
+    firefox: Option<qualification::Custody>,
     fault_on_drop: Option<Arc<AtomicBool>>,
     connected: &'a AtomicBool,
 }
@@ -201,7 +208,26 @@ impl Write for Replay<'_> {
                     crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
                 }
             }
-            if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-boot-time"]) {
+            if let Some(custody) = &self.firefox {
+                let args = &request["args"];
+                let marker = firefox::attempt_marker(custody);
+                let directory = format!(r"W:\rounds\media\{}\firefox-{marker}", custody.job);
+                if request["op"] == "put" && args["guest_path"].as_str().unwrap().ends_with("angle.html") {
+                    assert_eq!(args["guest_path"], format!(r"{directory}\angle.html"));
+                    assert_eq!(args["sha256"], crate::sha256(FIREFOX_PAGE)?);
+                }
+                if request["op"] == "exec" && args["action"] == "start" {
+                    assert_eq!(args["path"], firefox_fixture::BROWSER_PATH);
+                    assert_eq!(args["expected_sha256"], DIGEST);
+                    assert_eq!(args["browser"], "firefox");
+                    let url = format!(
+                        "file:///{}/angle.html?webgl=2&capture=firefox&run={marker}",
+                        directory.replace(char::from(92), "/")
+                    );
+                    assert_eq!(args["args"], json!([url]));
+                    self.calls.lock().unwrap().push("firefox-start".into());
+                }
+            } else if request["op"] == "exec" && request["args"]["args"] == json!(["--dwm-boot-time"]) {
                 assert_eq!(request["args"]["path"], r"C:\Windows\RoundsRunner.exe");
                 assert_eq!(request["args"]["session"], "system");
                 assert_eq!(request["timeout_ms"], 30_000);
@@ -347,7 +373,7 @@ impl<'a> Backend for &'a Fake<'a> {
             (PROGRAM, PROBE)
         };
         let test = format!("tests/{program}");
-        Ok(Package {
+        let mut package = Package {
             artifact: serde_json::from_value(json!({
                 "schema":"rounds.artifact/1","tree":job.result_mut().inputs.tree,"key":DIGEST,"key_text":"",
                 "commit":null,"profile":{"name":"default"},"toolchain":DIGEST,"recipe":1,"source_date_epoch":0,
@@ -359,7 +385,36 @@ impl<'a> Backend for &'a Fake<'a> {
             directory,
             guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, guest_path.into())].into(),
-        })
+        };
+        if matches!(self.case, Case::Firefox(_)) {
+            let path = "package/osvgpu-wddm.cat";
+            let bytes = firefox_fixture::CATALOG_BYTES;
+            self.state.write(
+                package.directory.join(path),
+                if self.case == Case::Firefox("bad-artifact") {
+                    b"changed catalog"
+                } else {
+                    bytes
+                },
+            )?;
+            package.artifact.files.extend([
+                crate::artifact::ArtifactFile {
+                    path: path.into(),
+                    sha256: crate::sha256(bytes)?,
+                    bytes: bytes.len() as u64,
+                    role: "cat".into(),
+                    unsigned_sha256: None,
+                },
+                crate::artifact::ArtifactFile {
+                    path: "package/osvgpu-shader-compiler.dll".into(),
+                    sha256: DIGEST.into(),
+                    bytes: 42,
+                    role: "umd".into(),
+                    unsigned_sha256: None,
+                },
+            ]);
+        }
+        Ok(package)
     }
 
     fn prepare(&self, slot: &str, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
@@ -379,7 +434,12 @@ impl<'a> Backend for &'a Fake<'a> {
             base_id: self.base.into(),
             base_recorded: true,
             snapshot: snapshot.map(|key| result::Snapshot { key, used }),
-            instance_id: "PCI".into(),
+            instance_id: if matches!(self.case, Case::Firefox(_)) {
+                firefox_fixture::DEVICE
+            } else {
+                "PCI"
+            }
+            .into(),
             runner_path: r"C:\Windows\RoundsRunner.exe".into(),
             expected_runner_sha256: DIGEST.into(),
             host: BoundHost {
@@ -424,12 +484,26 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(())
     }
 
+    fn verified_browsers(&self, child: &Child, timeout: Duration) -> io::Result<crate::base::Browsers> {
+        assert!(child.base_recorded && child.base_id == self.base && !timeout.is_zero());
+        Ok(crate::base::Browsers {
+            firefox: (self.case != Case::Firefox("no-pin")).then(|| crate::base::BrowserPin {
+                path: firefox_fixture::BROWSER_PATH.into(),
+                sha256: DIGEST.into(),
+            }),
+            edge: None,
+        })
+    }
+
     fn acquire_qualification(
         &self,
         _: &mut Client<Self::Transport>,
         request: &qualification::Request<'_>,
     ) -> io::Result<qualification::Capture> {
         use qualification::*;
+        if matches!(self.case, Case::Firefox(_)) {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
         let Case::Qualification(case) = self.case else {
             panic!("unexpected qualification")
         };
@@ -580,13 +654,28 @@ impl<'a> Backend for &'a Fake<'a> {
             assert_eq!(timeout, Duration::from_secs(120));
         }
         let boot = self.connections.fetch_add(1, Ordering::Relaxed);
+        let firefox = match self.case {
+            Case::Firefox(_) if boot != 0 => Some(qualification::Custody {
+                job: self.id.clone(),
+                test: FIREFOX_TEST.into(),
+                attempt: 1,
+                manifest_sha256: crate::sha256(FIREFOX_MANIFEST.as_bytes())?,
+                child: "child-1".into(),
+                boot: firefox_fixture::BOOT.into(),
+                console_session: 1,
+            }),
+            _ => None,
+        };
+        let boot_id = firefox
+            .as_ref()
+            .map_or_else(|| format!("{boot:032x}"), |custody| custody.boot.clone());
         let mut wire = vec![];
         reply(
             &mut wire,
             0,
             json!({
                 "protocol":1,"runner_tool_id":tool_id,"runner_sha256":DIGEST,"windows_build":"26100.1",
-                "boot_id":format!("{boot:032x}"),"session_ids":{"console":1},"work_volume":"W",
+                "boot_id":boot_id,"session_ids":{"console":1},"work_volume":"W",
             }),
         );
         if reconnect {
@@ -638,11 +727,19 @@ impl<'a> Backend for &'a Fake<'a> {
             }
         } else {
             let mut id = 1;
+            let (sys, umd) = if firefox.is_some() {
+                (
+                    format!(r"{}\osvgpu.sys", firefox_fixture::STORE),
+                    firefox_fixture::UMD_PATH,
+                )
+            } else {
+                (SYS.to_owned(), UMD)
+            };
             if boot != 2 {
                 reply(
                     &mut wire,
                     1,
-                    json!({"sys_path":SYS,"umd_paths": if self.case == Case::InfBinding { vec![] } else { vec![UMD] }}),
+                    json!({"sys_path":sys,"umd_paths": if self.case == Case::InfBinding { vec![] } else { vec![umd] }}),
                 );
                 let sys_digest = if self.case == Case::Binding {
                     "b".repeat(64)
@@ -652,7 +749,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(
                     &mut wire,
                     2,
-                    json!({"files":[{"path":SYS,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":UMD,"bytes":1,"sha256":DIGEST}]}),
+                    json!({"files":[{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}]}),
                 );
                 id = 3;
             }
@@ -660,7 +757,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 self.case,
                 Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
             ) {
-                let precondition = if matches!(self.case, Case::Qualification(_)) {
+                let precondition = if matches!(self.case, Case::Qualification(_) | Case::Firefox(_)) {
                     json!({"ready":true})
                 } else {
                     json!({"problem_code":0})
@@ -812,6 +909,8 @@ impl<'a> Backend for &'a Fake<'a> {
                         id += 1;
                     }
                 }
+            } else if let (Case::Firefox(case), Some(custody)) = (self.case, &firefox) {
+                id = firefox_fixture::append_managed(&mut wire, id, custody, FIREFOX_PAGE, case);
             } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
@@ -869,6 +968,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
                 incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
                 explicit_paint: self.case == Case::Qualification(Q::PaintExplicit),
+                firefox,
                 transport_timeout: !reconnect && boot == 1 && self.case == Case::XidOnFinalDropWithTransportTimeout,
                 fault_on_drop: (!reconnect
                     && matches!(
@@ -891,6 +991,39 @@ impl<'a> Backend for &'a Fake<'a> {
 
 fn check(case: Case, status: Status, test: TestStatus, events: &[&str], expected: &[&str]) {
     check_run(case, status, test, events, expected, ("b0003", true, None));
+}
+
+#[cfg(target_os = "linux")]
+fn firefox_plan_from_tree(state: &State, repo: &Path) -> Plan {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    fs::create_dir_all(repo.join("windrivers2/tests/browser")).unwrap();
+    fs::write(
+        repo.join("windrivers2/profiles.toml"),
+        include_bytes!("../../../../../../windrivers2/profiles.toml"),
+    )
+    .unwrap();
+    let workload = repo.join(firefox::WORKLOAD);
+    fs::write(&workload, FIREFOX_PAGE).unwrap();
+    fs::write(
+        repo.join("windrivers2/tests/firefox-qualification.test.toml"),
+        FIREFOX_MANIFEST,
+    )
+    .unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "--", "windrivers2"]);
+    let tree = git(&["write-tree"]);
+    fs::write(workload, b"wrong checkout page").unwrap();
+    let mut plans = plans_from_tree(state, repo, &tree, Selection::Card(520), None, true)
+        .unwrap_or_else(|error| panic!("{}", error.reason));
+    plans.remove("default").unwrap()
 }
 
 fn check_run(
@@ -920,10 +1053,19 @@ fn check_run(
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
-    let mut plan = plans(source, Selection::Tests(TEST), None, cold)
+    let name = if matches!(case, Case::Firefox(_)) {
+        FIREFOX_TEST
+    } else {
+        TEST
+    };
+    let mut plan = plans(source, Selection::Tests(name), None, cold)
         .unwrap()
         .remove("default")
         .unwrap();
+    #[cfg(target_os = "linux")]
+    if matches!(case, Case::Firefox(_)) {
+        plan = firefox_plan_from_tree(&state, &root.join("src"));
+    }
     if let Case::Qualification(case) = case {
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
         let text = include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
@@ -1058,8 +1200,9 @@ collectors = ["dwm_soak"]
     assert_eq!(
         result.status,
         status,
-        "{}: {:?}",
+        "{}: {:?} {:?}",
         result.summary,
+        result.infra_events,
         fake.calls.lock().unwrap()
     );
     assert_eq!(result.exit_code, status.exit_code());
@@ -1127,7 +1270,55 @@ collectors = ["dwm_soak"]
         assert!(written.evidence.iter().all(|entry| entry.path != event_log));
         assert!(!path.join(event_log).exists());
     }
-    assert_eq!(fake.calls.lock().unwrap().as_slice(), expected);
+    let calls = fake.calls.lock().unwrap();
+    if let Case::Firefox(case) = case {
+        assert_eq!(
+            calls.iter().filter(|op| *op == "firefox-start").count(),
+            usize::from(case == "pass")
+        );
+        assert!(!calls.iter().any(|op| op == "acquire"));
+        let uploads = calls.iter().filter(|op| *op == "put").count();
+        let reason = match case {
+            "pass" => {
+                assert!(uploads >= 2);
+                "both workload readbacks passed"
+            }
+            "no-pin" => {
+                assert_eq!(uploads, 0);
+                "missing verified Firefox base pin"
+            }
+            "bad-artifact" => {
+                assert_eq!(uploads, 0);
+                "Firefox artifact member changed: package/osvgpu-wddm.cat"
+            }
+            "bad-catalog" => {
+                assert_eq!(uploads, 1);
+                "Firefox catalog signer receipt mismatch"
+            }
+            _ => panic!("unexpected Firefox test case"),
+        };
+        let report_path = format!("evidence/tests/{FIREFOX_TEST}/qualification.json");
+        let report: Value = serde_json::from_slice(&fs::read(path.join(report_path)).unwrap()).unwrap();
+        assert_eq!(
+            report["custody"]["manifest_sha256"],
+            crate::sha256(FIREFOX_MANIFEST.as_bytes()).unwrap()
+        );
+        assert_eq!(report["custody"]["child"], "child-1");
+        assert_eq!(report["custody"]["boot"], firefox_fixture::BOOT);
+        assert_eq!(report["custody"]["console_session"], 1);
+        assert_eq!(report["custody"]["attempt"], 1);
+        assert_eq!(report["custody"]["job"], fixture.job_id);
+        assert_eq!(report["judgment"]["reason"], reason);
+        for collector in &run.collectors {
+            let receipt: Value = serde_json::from_slice(&fs::read(path.join(&collector.outputs[0])).unwrap()).unwrap();
+            assert_eq!(receipt["custody"], report["custody"]);
+            assert_eq!(receipt["judgment"]["outcome"], "pass");
+            assert!(collector.outputs.len() > 1);
+        }
+    } else {
+        assert_eq!(calls.as_slice(), expected);
+    }
+    drop(calls);
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     if matches!(
         case,
@@ -1266,6 +1457,21 @@ fn qualification_fake_dispatch() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn firefox_ordinary_manifest_dispatch() {
+    for (case, status, test, collectors) in [
+        ("pass", Status::Pass, TestStatus::Pass, 3),
+        ("no-pin", Status::Infra, TestStatus::Infra, 0),
+        ("bad-catalog", Status::Invalid, TestStatus::Invalid, 0),
+        ("bad-artifact", Status::Invalid, TestStatus::Invalid, 0),
+    ] {
+        let doc = check_run(Case::Firefox(case), status, test, &[], &[], ("b0003", true, None));
+        let run = doc.run_block().unwrap();
+        assert_eq!(run.tests[0].name, FIREFOX_TEST);
+        assert_eq!(run.collectors.len(), collectors);
     }
 }
 

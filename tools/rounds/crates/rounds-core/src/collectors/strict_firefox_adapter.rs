@@ -1067,4 +1067,4 @@ fn legacy_engines(samples: &[ActivityObservation], start: &str, end: &str) -> Re
 
 #[cfg(test)]
 #[path = "strict_firefox_adapter_cases.rs"]
-mod tests;
+pub(crate) mod tests;

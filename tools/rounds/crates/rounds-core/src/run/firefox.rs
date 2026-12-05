@@ -531,3 +531,177 @@ pub fn execute<T: Read + Write>(
     )?;
     Ok((output.judgment, output.collectors))
 }
+
+const CATALOG: &str = "package/osvgpu-wddm.cat";
+const TDH_READER: &str = "browser-etl-loss.exe";
+
+pub(super) fn execute_managed<T: Read + Write>(
+    client: &mut Client<T>,
+    request: &Request<'_>,
+    state: &crate::state::State,
+    package: &super::Package,
+    child: &super::Child,
+    (page, browsers): (&[u8], &crate::base::Browsers),
+    publish: impl FnMut(String, &[u8], &str) -> io::Result<()>,
+) -> io::Result<(Judgment, Vec<crate::result::Collector>)> {
+    let Some(pin) = browsers.firefox.as_ref() else {
+        return Ok((
+            Judgment::new(Outcome::Infra, "missing verified Firefox base pin"),
+            vec![],
+        ));
+    };
+    if pin.path.is_empty() || !strict_firefox::valid_digest(&pin.sha256) {
+        return Ok((Judgment::new(Outcome::Invalid, "invalid Firefox base pin"), vec![]));
+    }
+    let marker = attempt_marker(request.custody);
+    let work = match client.hello.work_volume {
+        crate::runner_session::WorkVolume::W => r"W:\rounds",
+        crate::runner_session::WorkVolume::C => r"C:\ProgramData\rounds\work",
+    };
+    let guest_dir = format!(r"{work}\media\{}\firefox-{marker}", request.custody.job);
+    let stage = |client: &mut Client<T>, name, bytes: &[u8]| {
+        let path = format!(r"{guest_dir}\{name}");
+        let sha256 = crate::sha256(bytes).map_err(|error| Failure::Infra(error.to_string()))?;
+        let mut upload = bytes;
+        let reply = managed_call(
+            client,
+            request.deadline,
+            "put",
+            json!({"guest_path":path,"bytes":bytes.len(),"sha256":sha256}),
+            crate::runner_client::Transfers {
+                upload: Some(&mut upload),
+                ..Default::default()
+            },
+        )?;
+        if reply["sha256"] != sha256 || reply["bytes"] != bytes.len() {
+            return Err(Failure::Invalid("Firefox upload receipt mismatch".into()));
+        }
+        Ok(path)
+    };
+    let stage_member = |client: &mut Client<T>, member: &crate::artifact::ArtifactFile, name| {
+        let read = std::fs::File::open(package.directory.join(&member.path));
+        let mut bytes = Vec::new();
+        read.and_then(|file| file.take(member.bytes.saturating_add(1)).read_to_end(&mut bytes))
+            .map_err(|error| Failure::Infra(error.to_string()))?;
+        if bytes.len() as u64 != member.bytes || crate::sha256(bytes.as_slice()).ok().as_deref() != Some(&member.sha256)
+        {
+            return Err(Failure::Invalid(format!(
+                "Firefox artifact member changed: {}",
+                member.path
+            )));
+        }
+        stage(client, name, &bytes)
+    };
+    let staged = (|| {
+        let catalog = package
+            .artifact
+            .files
+            .iter()
+            .find(|file| file.path == CATALOG)
+            .ok_or_else(|| Failure::Infra("missing Firefox artifact catalog".into()))?;
+        let umd = request
+            .binding
+            .binaries
+            .iter()
+            .find(|binary| {
+                binary.role == crate::result::BinaryRole::Umd
+                    && binary.r#match
+                    && binary.guest_path.as_deref().is_some_and(|path| {
+                        path.rsplit('\\')
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("osvgpu-wddm-umd.dll"))
+                    })
+            })
+            .ok_or_else(|| Failure::Invalid("missing bound Firefox UMD".into()))?;
+        let member_path = umd.guest_path.as_deref().expect("bound UMD path");
+        let catalog_path = stage_member(client, catalog, "osvgpu-wddm.cat")?;
+        let reply = managed_call(
+            client,
+            request.deadline,
+            "driver_files",
+            json!({
+                "action":"qualification-catalog","member_path":member_path,"member_sha256":umd.expected_sha256,
+                "catalog_path":catalog_path,"catalog_sha256":catalog.sha256
+            }),
+            Default::default(),
+        )?;
+        let signer = reply["signer_sha256"]
+            .as_str()
+            .filter(|value| strict_firefox::valid_digest(value));
+        let signer = signer
+            .filter(|_| {
+                reply["boot_id"] == request.custody.boot
+                    && reply["member_path"] == member_path
+                    && reply["member_sha256"] == umd.expected_sha256
+                    && reply["catalog_sha256"] == catalog.sha256
+                    && reply["trusted_member"] == true
+            })
+            .ok_or_else(|| Failure::Invalid("Firefox catalog signer receipt mismatch".into()))?;
+        let tdh = package
+            .artifact
+            .files
+            .iter()
+            .find(|file| file.path == "tests/browser-etl-loss.exe" || file.path == "package/browser-etl-loss.exe")
+            .map(|file| stage_member(client, file, TDH_READER).map(|path| (path, file.sha256.as_str())))
+            .transpose()?;
+        let page_path = stage(client, "angle.html", page)?;
+        Ok((catalog_path, signer.to_owned(), tdh, page_path))
+    })();
+    let (catalog_path, signer, tdh, page_path) = match staged {
+        Ok(staged) => staged,
+        Err(error) => return Ok((verdict(error), vec![])),
+    };
+    let evidence_dir = std::path::PathBuf::from("runs")
+        .join(&request.custody.job)
+        .join("firefox")
+        .join(marker.as_str());
+    let logger = format!("OSVGPU-browser-{marker}");
+    execute(
+        client,
+        request,
+        Acquisition {
+            state,
+            attempt: strict_firefox_adapter::Attempt {
+                evidence_dir: &evidence_dir,
+                guest_dir: &guest_dir,
+                logger: &logger,
+                instance_id: &child.instance_id,
+                browser_args: &[],
+                tdh_reader: tdh.as_ref().map(|(path, digest)| (path.as_str(), *digest)),
+            },
+            base: &json!({"components":{"browsers":browsers}}),
+            artifact: &package.artifact,
+            binding: request.binding,
+            catalog: strict_firefox_adapter::VerifiedCatalog {
+                guest_path: &catalog_path,
+                artifact_path: CATALOG,
+                signer: &signer,
+            },
+        },
+        &format!("file:///{}", page_path.replace('\\', "/")),
+        publish,
+    )
+}
+
+fn managed_call<T: Read + Write>(
+    client: &mut Client<T>,
+    deadline: Instant,
+    op: &str,
+    args: Value,
+    transfers: crate::runner_client::Transfers<'_>,
+) -> Result<Value> {
+    let budget = super::binding_budget(Instant::now(), deadline).map_err(|error| Failure::Infra(error.to_string()))?;
+    client
+        .call_bounded(op, args, budget, deadline, transfers)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                Failure::Invalid(error.to_string())
+            } else {
+                Failure::Infra(error.to_string())
+            }
+        })?
+        .map_err(|error| match error.code {
+            ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => Failure::Invalid(error.message),
+            _ => Failure::Infra(error.message),
+        })
+}
