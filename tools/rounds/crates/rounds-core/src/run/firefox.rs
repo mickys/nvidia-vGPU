@@ -246,6 +246,15 @@ pub fn execute<D: Dispatch>(
                 format!("{name}: page does not match launch"),
             ));
         }
+        if !checkpoint
+            .matches_window_owner(&launch)
+            .map_err(|reason| Failure::new(Status::Infra, format!("{name}: {reason}")))?
+        {
+            return Err(Failure::new(
+                Status::Invalid,
+                format!("{name}: window or owner lifetime does not match launch"),
+            ));
+        }
         if !checkpoint.sha256.eq_ignore_ascii_case(&evidence.sha256) {
             return Err(Failure::new(
                 Status::Invalid,

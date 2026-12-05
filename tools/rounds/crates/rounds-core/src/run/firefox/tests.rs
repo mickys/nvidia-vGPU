@@ -369,6 +369,32 @@ fn scope_and_inventory_are_checked_before_collectors() {
 }
 
 #[test]
+fn bound_window_owner_mismatch_is_invalid() {
+    for (phase, side, field, value) in [
+        ("frame1", "before", "hwnd", json!("43")),
+        ("complete", "before", "ownerPid", json!(4825)),
+        ("complete", "after", "ownerCreatedUtc", json!("2026-11-19T19:44:01Z")),
+    ] {
+        let mut fake = FakeDispatch::new();
+        let acquired = fake.acquired();
+        let checkpoint = if phase == "frame1" {
+            &mut acquired.first
+        } else {
+            &mut acquired.complete
+        };
+        edit_json(&mut checkpoint.observation, |meta| meta[side][field] = value);
+        assert_eq!(
+            fake.execute().unwrap_err(),
+            Failure::new(
+                Status::Invalid,
+                format!("{phase}: window or owner lifetime does not match launch")
+            )
+        );
+        assert_eq!(fake.calls, ["acquire"]);
+    }
+}
+
+#[test]
 fn checkpoint_and_receipt_digests_must_match_their_capture() {
     let mut fake = FakeDispatch::new();
     edit_json(&mut fake.acquired().first.observation, |meta| {
