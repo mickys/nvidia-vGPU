@@ -2612,13 +2612,6 @@ mod desktop {
             let mut len = path.len() as u32;
             // SAFETY: the process is open and len gives the size of the writable buffer.
             checked(unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) })?;
-            if !String::from_utf16_lossy(&path[..len as usize])
-                .rsplit('\\')
-                .next()
-                .is_some_and(|file| file.eq_ignore_ascii_case("dwm.exe"))
-            {
-                return Err(io::Error::other("DWM process was replaced during enumeration"));
-            }
             let [mut birth, mut exit, mut kernel, mut user] = std::array::from_fn(|_| FileTime::default());
             // SAFETY: the process handle and all four distinct out parameters are live.
             checked(unsafe {
@@ -2630,14 +2623,12 @@ mod desktop {
                     (&raw mut user).cast(),
                 )
             })?;
-            if exit.ticks() != 0 {
-                return Err(io::Error::other("DWM exited during enumeration"));
-            }
-            dwm.push(Dwm {
-                pid,
-                birth: birth.ticks() / 10 * 10,
-                session,
-            });
+            let birth = rounds_runner::dwm::identity::dwm_birth(
+                &String::from_utf16_lossy(&path[..len as usize]),
+                birth.ticks(),
+                exit.ticks(),
+            )?;
+            dwm.push(Dwm { pid, birth, session });
             Ok(())
         })?;
         Ok(dwm)
@@ -2677,18 +2668,11 @@ mod desktop {
         use std::os::windows::fs::OpenOptionsExt;
         // SAFETY: OpenProcess returns an owned handle for the supplied PID.
         let process = handle(unsafe { OpenProcess(0x0010_0410, 0, dwm.pid) })?;
-        if browser_observe::birth(&process)? / 10 * 10 != dwm.birth {
-            return Err(io::Error::other("DWM process was replaced before module enumeration"));
-        }
+        use rounds_runner::dwm::identity;
+        identity::verify_module_birth(browser_observe::birth(&process)?, dwm.birth)?;
         let mut observed = Vec::new();
         for (_, path) in module_paths(&process)? {
-            if path.as_os_str().is_empty() {
-                return Err(io::Error::other("DWM module path is unavailable"));
-            }
-            if path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("osvgpu-wddm-umd.dll"))
-            {
+            if identity::is_umd(&path.to_string_lossy())? {
                 let file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
                 let path = browser_observe::canonical(&file)?.to_string_lossy().into_owned();
                 observed.push(rounds_core::collectors::dwm_soak::managed::Module {
@@ -2698,9 +2682,7 @@ mod desktop {
             }
         }
         // SAFETY: the retained process handle is valid even if the process has exited.
-        if unsafe { process_wait(process.as_raw_handle()) } != 258 {
-            return Err(io::Error::other("DWM exited during module enumeration"));
-        }
+        identity::verify_module_live(unsafe { process_wait(process.as_raw_handle()) })?;
         Ok(observed)
     }
 

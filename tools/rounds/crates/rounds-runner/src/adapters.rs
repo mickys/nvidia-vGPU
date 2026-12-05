@@ -137,22 +137,18 @@ pub fn inventory(
             .unwrap();
         let inf = field(&block, "Driver Name");
         let hardware = id.to_ascii_uppercase();
-        let problem = field(&block, "Problem Code")
-            .and_then(|code| {
-                let code = code.split_whitespace().next()?;
-                if let Some(hex) = code.strip_prefix("0x") {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    code.parse().ok()
-                }
-            })
-            .unwrap_or_else(|| {
-                if field(&block, "Status") == Some("Disabled") {
-                    22
-                } else {
-                    0
-                }
-            });
+        let problem = if let Some(raw) = field(&block, "Problem Code") {
+            let code = raw.split_whitespace().next().unwrap_or_default();
+            code.strip_prefix("0x")
+                .map_or_else(|| code.parse(), |hex| u32::from_str_radix(hex, 16))
+                .ok()
+        } else {
+            match field(&block, "Status") {
+                Some("Started") => Some(0),
+                Some("Disabled") => Some(22),
+                _ => None,
+            }
+        };
         let (luid, luid_error) = match &enumerated {
             Ok(enumerated) => join(id, interfaces, enumerated, &mut open),
             Err(status) => error("interfaces-unavailable", Some(*status)),
@@ -252,6 +248,15 @@ Driver Version: 01/02/2026 1.2.3.4";
         assert_eq!(neighbor["instance_id"], r"PCI\VEN_10DE&DEV_26B1\test0");
         assert_eq!(neighbor["inf_name"], "oem99.inf");
         assert_eq!(neighbor["problem_code"], 0);
+    }
+
+    #[test]
+    fn dwm_adapter_inventory_preserves_missing_problem_code() {
+        for status in ["Status: Started\nProblem Code: unknown", "Status: Disconnected"] {
+            let raw = format!("Instance ID: PCI\\TEST\n{status}");
+            let result = inventory(&raw, None, Ok(BTreeSet::new()), |_| unreachable!());
+            assert!(result["adapters"][0]["problem_code"].is_null());
+        }
     }
 
     #[test]

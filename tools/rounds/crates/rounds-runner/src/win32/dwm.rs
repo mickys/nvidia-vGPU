@@ -1,7 +1,10 @@
 use super::*;
 use rounds_core::collectors::dwm_soak::managed::{End, EndProcess, ShellObservation, ShellStep, Stamp, Timed};
 use rounds_core::runner_session::ErrorCode;
-use rounds_runner::Session;
+use rounds_runner::{
+    Session,
+    dwm::{identity, shell as policy},
+};
 use std::os::windows::fs::MetadataExt;
 
 mod shell;
@@ -9,8 +12,12 @@ mod shell;
 pub(crate) fn shell_worker(duration: &str) -> io::Result<()> {
     let duration: u64 = duration.parse().map_err(io::Error::other)?;
     let session_id = desktop::process_session(std::process::id())?;
-    let steps = shell::exercise(Duration::from_millis(duration))?;
-    serde_json::to_writer(io::stdout().lock(), &ShellObservation { session_id, steps }).map_err(io::Error::from)
+    let (elapsed, steps) = shell::exercise(Duration::from_millis(duration))?;
+    let reply = policy::WorkerReceipt {
+        elapsed_ms: elapsed.as_millis() as u64,
+        observation: ShellObservation { session_id, steps },
+    };
+    serde_json::to_writer(io::stdout().lock(), &reply).map_err(io::Error::from)
 }
 
 impl Windows {
@@ -20,13 +27,11 @@ impl Windows {
         received: Instant,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        if duration_ms == 0 || Duration::from_millis(duration_ms) >= timeout.saturating_sub(received.elapsed()) {
-            return Err(Failure::new(
-                ErrorCode::BadRequest,
-                "DWM exercise does not fit the request deadline",
-            ));
-        }
-        let session = process::console().ok_or_else(|| Failure::new(ErrorCode::NotFound, "no console session"))?;
+        let session = policy::shell_session(
+            duration_ms,
+            timeout.saturating_sub(received.elapsed()),
+            process::console(),
+        )?;
         let output = process::execute(
             Exec {
                 path: std::env::current_exe()?.to_string_lossy().into_owned(),
@@ -42,17 +47,8 @@ impl Windows {
             timeout,
             None,
         )?;
-        if output.exit_code != 0 || output.stdout_truncated {
-            return Err(ops::tool_failed(&output));
-        }
-        let mut observation: ShellObservation = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
-        if observation.session_id != session || process::console() != Some(session) {
-            return Err(Failure::new(ErrorCode::NotFound, "console changed during DWM exercise"));
-        }
-        for step in &mut observation.steps {
-            step.at.boot_id.clone_from(&self.boot_id);
-        }
-        Ok(json!(observation))
+        let receipt = policy::shell_receipt(&output, duration_ms, session, process::console(), &self.boot_id)?;
+        Ok(json!(receipt))
     }
 
     pub(super) fn end_dwm(
@@ -63,25 +59,10 @@ impl Windows {
         timeout: Duration,
     ) -> Result<Value, Failure> {
         use rounds_core::collectors::{ci_bookmark::filetime_utc, dwm_soak::managed::event_samples};
-        let boot_utc = filetime_utc(boot_start)
-            .filter(|_| boot_start <= desktop::now())
-            .ok_or_else(|| Failure::new(ErrorCode::BadRequest, "invalid DWM boot start"))?;
+        let boot_utc = identity::boot_utc(boot_start, desktop::now())
+            .map_err(|error| Failure::new(ErrorCode::BadRequest, error.to_string()))?;
         let adapters = luid::query(self, received, timeout)?;
-        let device = adapters["adapters"]
-            .as_array()
-            .and_then(|devices| {
-                devices.iter().find(|device| {
-                    device["instance_id"]
-                        .as_str()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(instance_id))
-                })
-            })
-            .ok_or_else(|| io::Error::other("bound display device is absent"))?;
-        let observed_id = device["instance_id"].as_str().unwrap();
-        let driver_version = device["driver_version"]
-            .as_str()
-            .ok_or_else(|| io::Error::other("bound display device has no driver version"))?;
-        let problem_code = serde_json::from_value(device["problem_code"].clone()).map_err(io::Error::other)?;
+        let (observed_id, driver_version, problem_code) = identity::installed_driver(&adapters, instance_id)?;
         let dwm = desktop::dwm_processes(false)?;
         let counters = self.successful(
             "typeperf.exe",
@@ -182,11 +163,12 @@ fn live_reports(
         }
         if metadata.is_dir() {
             live_reports(&entry.path(), bracket.clone(), reports, received, timeout)?;
-        } else if metadata.is_file() && bracket.contains(&metadata.last_write_time()) {
-            reports.push(Timed {
-                utc: metadata.last_write_time(),
-                value: entry.path().to_string_lossy().into_owned(),
-            });
+        } else if metadata.is_file() {
+            reports.extend(identity::live_report(
+                entry.path().to_string_lossy().into_owned(),
+                metadata.last_write_time(),
+                &bracket,
+            ));
         }
     }
     Ok(())

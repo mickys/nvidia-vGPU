@@ -1,0 +1,145 @@
+use super::*;
+use serde_json::json;
+
+const CYCLE: &[&str] = &["begin", "start", "search", "settings", "drag", "end"];
+
+fn output(names: &[&str], elapsed: u64, session: u32) -> Execution {
+    let steps = names.iter().enumerate().map(|(index, name)| {
+        json!({"at":{"boot_id":"","utc":index + 1},"name":name,"ok":true,"detail":"","taskbar_ms":0,"dwm":[]})
+    }).collect::<Vec<_>>();
+    Execution {
+        exit_code: 0,
+        watchdog_expired: false,
+        stdout: serde_json::to_vec(&json!({"elapsed_ms":elapsed, "observation":{"session_id":session,"steps":steps}}))
+            .unwrap(),
+        stderr: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+fn validate(output: &Execution, console: Option<u32>) -> Result<ShellObservation, Failure> {
+    shell_receipt(output, 100, 1, console, "boot")
+}
+
+#[test]
+fn shell_rejects_zero_duration() {
+    assert!(shell_session(0, Duration::from_secs(1), Some(1)).is_err());
+}
+
+#[test]
+fn shell_rejects_over_budget_duration() {
+    for ms in [100, 101] {
+        assert!(shell_session(ms, Duration::from_millis(100), Some(1)).is_err());
+    }
+    assert_eq!(shell_session(99, Duration::from_millis(100), Some(1)).unwrap(), 1);
+}
+
+#[test]
+fn shell_requires_console() {
+    assert!(shell_session(99, Duration::from_millis(100), None).is_err());
+}
+
+#[test]
+fn shell_rejects_truncated_receipt() {
+    let mut output = output(CYCLE, 100, 1);
+    output.stdout_truncated = true;
+    assert!(validate(&output, Some(1)).is_err());
+}
+
+#[test]
+fn shell_rejects_failed_worker() {
+    let mut output = output(CYCLE, 100, 1);
+    output.exit_code = 1;
+    assert!(validate(&output, Some(1)).is_err());
+}
+
+#[test]
+fn shell_rejects_malformed_receipt() {
+    let mut output = output(CYCLE, 100, 1);
+    output.stdout = b"{".to_vec();
+    let failure = validate(&output, Some(1)).unwrap_err();
+    assert!(failure.message.contains("EOF"), "{}", failure.message);
+}
+
+#[test]
+fn shell_rejects_foreign_worker_session() {
+    assert!(validate(&output(CYCLE, 100, 2), Some(1)).is_err());
+}
+
+#[test]
+fn shell_rejects_changed_active_console() {
+    for active in [Some(2), None] {
+        assert!(validate(&output(CYCLE, 100, 1), active).is_err());
+    }
+}
+
+#[test]
+fn shell_requires_minimum_elapsed() {
+    assert!(validate(&output(CYCLE, 99, 1), Some(1)).is_err());
+}
+
+#[test]
+fn shell_requires_full_cycles() {
+    for names in [
+        &["begin", "end"][..],
+        &["begin", "start", "search", "settings", "end"],
+        &["begin", "start", "search", "settings", "drag", "start", "end"],
+    ] {
+        assert!(validate(&output(names, 100, 1), Some(1)).is_err());
+    }
+    let names = [
+        "begin", "start", "search", "settings", "drag", "drag", "start", "search", "settings", "drag", "end",
+    ];
+    let receipt = validate(&output(&names, 100, 1), Some(1)).unwrap();
+    assert_eq!(receipt.steps.len(), names.len());
+    assert!(receipt.steps.iter().all(|step| step.at.boot_id == "boot"));
+}
+
+#[test]
+fn shell_checks_start_foreground() {
+    assert!(start_foreground("startmenuexperiencehost.exe"));
+    assert!(start_foreground("searchhost.exe"));
+    assert!(!start_foreground("explorer.exe"));
+}
+
+#[test]
+fn shell_checks_search_foreground() {
+    assert!(search_foreground("searchhost.exe"));
+    assert!(!search_foreground("startmenuexperiencehost.exe"));
+}
+
+#[test]
+fn shell_checks_settings_foreground() {
+    assert!(settings_visible("applicationframehost.exe", true));
+    assert!(!settings_visible("explorer.exe", true));
+}
+
+#[test]
+fn shell_checks_settings_process() {
+    assert!(settings_visible("systemsettings.exe", true));
+    assert!(!settings_visible("systemsettings.exe", false));
+}
+
+#[test]
+fn shell_distinguishes_absent_taskbar() {
+    assert_eq!(taskbar_response(false, None), -2);
+}
+
+#[test]
+fn shell_distinguishes_unresponsive_taskbar() {
+    assert_eq!(taskbar_response(true, None), -1);
+    assert_eq!(taskbar_response(true, Some(0)), 0);
+}
+
+#[test]
+fn shell_requires_horizontal_drag_displacement() {
+    assert!(drag_moved(45, 25));
+    assert!(!drag_moved(44, 25));
+}
+
+#[test]
+fn shell_requires_vertical_drag_displacement() {
+    assert!(drag_moved(45, 25));
+    assert!(!drag_moved(45, 24));
+}

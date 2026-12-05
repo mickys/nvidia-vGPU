@@ -1,0 +1,20 @@
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Application Error"/>
+      <EventID>1000</EventID>
+      <Level>2</Level>
+      <TimeCreated SystemTime="2026-12-05T05:00:00.0000001Z"/>
+    </System>
+    <EventData>
+      <Data Name="AppName">dwm.exe</Data>
+      <Data Name="AppVersion">10.0.26100.1</Data>
+      <Data Name="AppTimeStamp">00000000</Data>
+      <Data Name="ModuleName">dwmcore.dll</Data>
+      <Data Name="ModuleVersion">10.0.26100.1</Data>
+      <Data Name="ModuleTimeStamp">00000000</Data>
+      <Data Name="ExceptionCode">889800b3</Data>
+      <Data Name="FaultingOffset">0000000000001000</Data>
+    </EventData>
+  </Event>
+</Events>

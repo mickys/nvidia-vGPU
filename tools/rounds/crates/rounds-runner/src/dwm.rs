@@ -1,3 +1,6 @@
+pub mod identity;
+pub mod shell;
+
 use rounds_core::collectors::dwm_soak::managed::Counters;
 use std::collections::BTreeMap;
 use std::io;
@@ -36,6 +39,9 @@ pub fn counters(text: &str, dwm_pids: &[u32]) -> io::Result<ProcessCounters> {
     let mut rows = text.lines().filter_map(fields);
     let paths = rows.next().ok_or_else(bad)?;
     let values = rows.next().ok_or_else(bad)?;
+    if !paths[0].starts_with("(PDH-CSV ") {
+        return Err(bad());
+    }
     if paths.len() < 2 || paths.len() != values.len() || rows.next().is_some() {
         return Err(bad());
     }
@@ -79,18 +85,51 @@ pub fn counters(text: &str, dwm_pids: &[u32]) -> io::Result<ProcessCounters> {
 mod tests {
     use super::*;
 
+    const SAMPLE: &str = include_str!("../../../tests/fixtures/guest/dwm-provider-counters.csv");
+
     #[test]
     fn dwm_gpu_series_sum_by_pid_and_full_luid_without_inventing_zero() {
-        let sample = concat!(
-            r#""(PDH-CSV 4.0)","\\HOST\GPU Process Memory(pid_42_luid_0x00000001_0x00000005_phys_0)\Total Committed","\\HOST\GPU Engine(pid_42_luid_0x00000001_0x00000005_phys_0_eng_0_engtype_3D)\Running Time","\\HOST\GPU Engine(pid_42_luid_0x00000001_0x00000005_phys_0_eng_1_engtype_Copy)\Running Time","\\HOST\GPU Engine(pid_42_luid_0x00000000_0x00000005_phys_0_eng_0_engtype_3D)\Running Time","\\HOST\GPU Engine(pid_43_luid_0x00000001_0x00000005_phys_0_eng_0_engtype_3D)\Running Time""#,
-            "\n",
-            r#""12/05/2026","10.000000","15.000000","5.000000","0.000000","3.000000""#,
-        );
-        let records = counters(sample, &[42]).unwrap();
+        let records = counters(SAMPLE, &[42]).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[&42][&0x1_0000_0005].committed, Some(10));
         assert_eq!(records[&42][&0x1_0000_0005].engine_time, Some(20));
         assert_eq!(records[&42][&5].committed, None);
         assert_eq!(records[&42][&5].engine_time, Some(0));
+    }
+
+    #[test]
+    fn counters_require_pdh_header() {
+        assert!(counters(&SAMPLE.replace("(PDH-CSV 4.0)", "(unexpected)"), &[42]).is_err());
+    }
+
+    #[test]
+    fn counters_require_matching_value_count() {
+        assert!(counters(&SAMPLE.replace(",\"3.000000\"", ""), &[42]).is_err());
+    }
+
+    #[test]
+    fn counters_require_supported_property() {
+        let wrong_engine = SAMPLE.replacen("Running Time", "Utilization Percentage", 1);
+        assert!(counters(&wrong_engine, &[42]).is_err());
+        let wrong_memory = SAMPLE.replacen("Total Committed", "Dedicated Usage", 1);
+        assert!(counters(&wrong_memory, &[42]).is_err());
+    }
+
+    #[test]
+    fn counters_reject_nonnumeric_values() {
+        assert!(counters(&SAMPLE.replace("15.000000", "unavailable"), &[42]).is_err());
+    }
+
+    #[test]
+    fn counters_reject_negative_values() {
+        assert!(counters(&SAMPLE.replace("15.000000", "-1.000000"), &[42]).is_err());
+    }
+
+    #[test]
+    fn counters_reject_sum_overflow() {
+        let excessive = SAMPLE
+            .replace("15.000000", "5000000000000000000.000000")
+            .replace(",\"5.000000\"", ",\"5000000000000000000.000000\"");
+        assert!(counters(&excessive, &[42]).is_err());
     }
 }

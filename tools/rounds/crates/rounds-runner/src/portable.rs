@@ -1,6 +1,6 @@
 //! Platform-independent runner operation logic.
 
-use crate::{Failure, Output, Reply, Upload, arguments, bad};
+use crate::{Execution, Failure, Output, Reply, Upload, arguments, bad};
 use rounds_core::{
     collectors::ci_bookmark::{Bookmark, WAIT},
     png,
@@ -81,6 +81,20 @@ pub fn export_eventlog(
         ],
     )?;
     scratch.into_reply(json!({"format":"evtx"}))
+}
+
+pub fn tool_failed(output: &Execution) -> Failure {
+    let bytes = if output.stderr.is_empty() {
+        &output.stdout
+    } else {
+        &output.stderr
+    };
+    let mut failure = Failure::new(
+        ErrorCode::ToolFailed,
+        String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]),
+    );
+    failure.detail = json!({"exit_code":output.exit_code});
+    failure
 }
 
 pub const MAX_OUTPUT: usize = 64 * 1024 * 1024;

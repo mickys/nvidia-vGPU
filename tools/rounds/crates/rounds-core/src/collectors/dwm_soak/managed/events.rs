@@ -128,34 +128,68 @@ mod tests {
     use super::*;
     use crate::collectors::browser_etw::filetime;
 
-    fn event(provider: &str, id: u32, at: &str, data: &str) -> String {
-        format!(
-            r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="{provider}"/><EventID>{id}</EventID><Level>2</Level><TimeCreated SystemTime="{at}"/></System>{data}</Event>"#
-        )
+    const APPLICATION: &str = include_str!("../../../../../../tests/fixtures/guest/dwm-provider-application.xml");
+    const SYSTEM: &str = include_str!("../../../../../../tests/fixtures/guest/dwm-provider-system.xml");
+    const BOOT: &str = "2026-12-05T05:00:00.0000001Z";
+    const END: &str = "2026-12-05T05:10:00.0000000Z";
+
+    fn window() -> RangeInclusive<u64> {
+        filetime(BOOT).unwrap()..=filetime(END).unwrap()
     }
 
     #[test]
-    fn parses_only_boot_scoped_faults_and_keeps_application_identity() {
-        let boot = "2026-12-05T05:00:00.0000001Z";
-        let end = "2026-12-05T05:10:00.0000000Z";
-        let data =
-            "<EventData><Data Name='AppName'>dwm.exe</Data><Data Name='ExceptionCode'>889800b3</Data></EventData>";
-        let application = format!(
-            "<Events>{}{}</Events>",
-            event("Application Error", 1000, boot, data),
-            event("Application Hang", 1002, "2026-12-05T04:59:59Z", data)
-        );
-        let system = format!(
-            "<Events>{}{}</Events>",
-            event("Display", 4101, end, ""),
-            event("Display", 4101, "2026-12-05T05:10:00.0000001Z", "")
-        );
-        let (app, system) =
-            event_samples(&application, &system, filetime(boot).unwrap()..=filetime(end).unwrap()).unwrap();
+    fn parses_legacy_fault_shapes() {
+        let (app, system) = event_samples(APPLICATION, SYSTEM, window()).unwrap();
         assert_eq!(app.len(), 1);
-        assert_eq!(app[0].value["app"], "dwm.exe");
-        assert_eq!(app[0].value["code"], "889800b3");
+        assert_eq!(
+            app[0].value,
+            json!({"app":"dwm.exe","kind":"crash","module":"dwmcore.dll",
+            "code":"889800b3","offset":"0000000000001000"})
+        );
         assert_eq!(system.len(), 1);
         assert_eq!(system[0].value.id, 4101);
+    }
+
+    #[test]
+    fn event_requires_system_fields() {
+        for field in [
+            "<Provider Name=\"Display\"/>",
+            "<EventID>4101</EventID>",
+            "<TimeCreated SystemTime=\"2026-12-05T05:10:00.0000000Z\"/>",
+        ] {
+            assert!(event_samples("", &SYSTEM.replace(field, ""), window()).is_err());
+        }
+    }
+
+    #[test]
+    fn event_filters_system_provider_and_id() {
+        let system = event_samples("", &SYSTEM.replace("Name=\"Display\"", "Name=\"Unrelated\""), window())
+            .unwrap()
+            .1;
+        assert!(system.is_empty());
+        let system = event_samples("", &SYSTEM.replace("4101", "4102"), window()).unwrap().1;
+        assert!(system.is_empty());
+        let wer = SYSTEM
+            .replace("Display", "Microsoft-Windows-WER-SystemErrorReporting")
+            .replace("4101", "1001");
+        assert_eq!(event_samples("", &wer, window()).unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn event_filters_system_time_window() {
+        for utc in ["2026-12-05T05:00:00.0000000Z", "2026-12-05T05:10:00.0000001Z"] {
+            assert!(
+                event_samples("", &SYSTEM.replace(END, utc), window())
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn event_filters_application_time_window() {
+        let application = APPLICATION.replace(BOOT, "2026-12-05T04:59:59Z");
+        assert!(event_samples(&application, "", window()).unwrap().0.is_empty());
     }
 }

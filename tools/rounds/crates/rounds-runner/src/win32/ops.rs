@@ -35,19 +35,7 @@ fn check_reparse(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn tool_failed(output: &Execution) -> Failure {
-    let bytes = if output.stderr.is_empty() {
-        &output.stdout
-    } else {
-        &output.stderr
-    };
-    let mut failure = Failure::new(
-        ErrorCode::ToolFailed,
-        String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]),
-    );
-    failure.detail = json!({"exit_code":output.exit_code});
-    failure
-}
+pub(super) use rounds_runner::portable::tool_failed;
 
 fn read_ringlog(path: &Path, output: &Execution) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();

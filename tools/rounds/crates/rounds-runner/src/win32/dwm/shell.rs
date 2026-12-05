@@ -39,21 +39,22 @@ unsafe extern "system" {
 
 }
 
-fn window_ms(window: RawHandle) -> i64 {
+fn window_ms(window: RawHandle) -> Option<i64> {
     let now = Instant::now();
     let mut result = 0;
     // SAFETY: WM_NULL has no payload and the result pointer is writable for the bounded call.
     if unsafe { SendMessageTimeoutW(window, 0, 0, 0, 2, 1000, &mut result) } == 0 {
-        -1
+        None
     } else {
-        now.elapsed().as_millis() as i64
+        Some(now.elapsed().as_millis() as i64)
     }
 }
 
 fn taskbar_ms() -> i64 {
     // SAFETY: class is terminated; a null title allows any title.
     let tray = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), null()) };
-    if tray.is_null() { -2 } else { window_ms(tray) }
+    let present = !tray.is_null();
+    policy::taskbar_response(present, present.then(|| window_ms(tray)).flatten())
 }
 
 fn send_keys(keys: &[u8]) {
@@ -88,11 +89,11 @@ fn wait_for(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-fn wait_foreground(names: &[&str], seconds: u64) -> (bool, String) {
+fn wait_foreground(matches: fn(&str) -> bool, seconds: u64) -> (bool, String) {
     let mut seen = String::new();
     let ok = wait_for(seconds, || {
         seen = foreground();
-        names.contains(&seen.as_str())
+        matches(&seen)
     });
     (ok, seen)
 }
@@ -116,7 +117,7 @@ fn step(name: &str, ok: bool, detail: String) -> io::Result<ShellStep> {
 
 fn start() -> io::Result<ShellStep> {
     send_keys(&[0x5b]);
-    let (ok, seen) = wait_foreground(&["startmenuexperiencehost.exe", "searchhost.exe"], 15);
+    let (ok, seen) = wait_foreground(policy::start_foreground, 15);
     sleep(Duration::from_secs(2));
     send_keys(&[0x1b]);
     let record = step("start", ok, seen)?;
@@ -126,7 +127,7 @@ fn start() -> io::Result<ShellStep> {
 
 fn search() -> io::Result<ShellStep> {
     send_keys(&[0x5b, b'S']);
-    let (ok, seen) = wait_foreground(&["searchhost.exe"], 15);
+    let (ok, seen) = wait_foreground(policy::search_foreground, 15);
     if ok {
         sleep(Duration::from_secs(1));
         for key in b"NOTEPAD" {
@@ -160,18 +161,17 @@ fn settings() -> io::Result<ShellStep> {
     if !launched {
         return step("settings", false, "could not open Display Settings".into());
     }
-    let names = ["systemsettings.exe", "applicationframehost.exe"];
-    let (visible, seen) = wait_foreground(&names, 40);
+    let (_, seen) = wait_foreground(policy::settings_foreground, 40);
     sleep(Duration::from_secs(4));
     let mut running = false;
     desktop::processes(|name, _| {
         running |= name.eq_ignore_ascii_case("SystemSettings.exe");
         Ok(())
     })?;
-    let record = step("settings", visible && running, seen);
-    if names.contains(&foreground().as_str()) {
+    let record = step("settings", policy::settings_visible(&seen, running), seen);
+    if policy::settings_foreground(&foreground()) {
         send_keys(&[0x12, 0x73]);
-        wait_for(20, || !names.contains(&foreground().as_str()));
+        wait_for(20, || !policy::settings_foreground(&foreground()));
     }
     sleep(Duration::from_secs(2));
     record
@@ -249,7 +249,7 @@ fn drag_on_monitor(window: RawHandle, area: Rect, display: &str) -> io::Result<S
     let dy = after.top - before.top;
     step(
         "drag",
-        dx >= 45 && dy >= 25,
+        policy::drag_moved(dx, dy),
         format!("display {display}: moved {dx},{dy}"),
     )
 }
@@ -277,7 +277,7 @@ fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
     unsafe { WaitForInputIdle(app.0.as_raw_handle(), 30_000) };
     let mut prompt = 0;
     while prompt < 4 && ready.elapsed() < Duration::from_secs(30) {
-        prompt = if (0..100).contains(&window_ms(window)) {
+        prompt = if window_ms(window).is_some_and(|ms| (0..100).contains(&ms)) {
             prompt + 1
         } else {
             0
@@ -294,7 +294,7 @@ fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn exercise(duration: Duration) -> io::Result<Vec<ShellStep>> {
+pub(super) fn exercise(duration: Duration) -> io::Result<(Duration, Vec<ShellStep>)> {
     // SAFETY: this runs in a fresh console worker before querying physical window coordinates.
     unsafe { SetProcessDPIAware() };
     let mut steps = vec![step("begin", true, String::new())?];
@@ -310,6 +310,7 @@ pub(super) fn exercise(duration: Duration) -> io::Result<Vec<ShellStep>> {
             break;
         }
     }
+    let elapsed = start_time.elapsed();
     steps.push(step("end", true, format!("cycles={cycles}"))?);
-    Ok(steps)
+    Ok((elapsed, steps))
 }
