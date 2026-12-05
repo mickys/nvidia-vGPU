@@ -290,6 +290,37 @@ fn ssh81_preflight_refuses_invalid_signer_files() {
 }
 
 #[test]
+fn preflight_refuses_duplicate_scheduler_records() {
+    let host = HostFixture::new();
+    host.configure_signer();
+    let allowed = host.0.join("allowed");
+    let record = fs::read_to_string(&allowed).unwrap();
+    fs::write(&allowed, record.repeat(2)).unwrap();
+
+    let reply = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+    assert_eq!(reply.exit, 2, "duplicate scheduler record: {reply:?}");
+    assert!(reply.refused_reason.unwrap().contains("scheduler-signers"));
+}
+
+#[test]
+fn preflight_only_accepts_space_and_tab_field_separators() {
+    let host = HostFixture::new();
+    host.configure_signer();
+    let allowed = host.0.join("allowed");
+    let record = fs::read_to_string(&allowed).unwrap();
+    let (_, key) = record.split_once(' ').unwrap();
+
+    fs::write(&allowed, format!("rounds-scheduler\t{key}")).unwrap();
+    let reply = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+    assert_eq!(reply.exit, 0, "tab separator: {reply:?}");
+
+    fs::write(&allowed, format!("rounds-scheduler\x0c{key}")).unwrap();
+    let reply = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+    assert_eq!(reply.exit, 2, "form-feed separator: {reply:?}");
+    assert!(reply.refused_reason.unwrap().contains("scheduler-signers"));
+}
+
+#[test]
 fn audited_release_issues_the_release_permit_before_slot_reopens() {
     use rounds_core::{
         queue,

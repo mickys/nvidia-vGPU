@@ -32,11 +32,11 @@ pub(super) fn preflight(root: &Path, commands: &mut impl Commands) -> io::Result
     }
     let contents = fs::read_to_string(path).map_err(|_| denied())?;
     let mut found = false;
-    for line in contents.lines().map(str::trim_ascii) {
+    for line in contents.lines().map(|line| line.trim_start_matches([' ', '\t'])) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut fields = line.split_ascii_whitespace();
+        let mut fields = line.split([' ', '\t']).filter(|field| !field.is_empty());
         let (Some(principal), Some(kind), Some(key)) = (fields.next(), fields.next(), fields.next()) else {
             return Err(denied());
         };
@@ -45,6 +45,7 @@ pub(super) fn preflight(root: &Path, commands: &mut impl Commands) -> io::Result
         if !principal
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte))
+            || kind.chars().chain(key.chars()).any(char::is_whitespace)
             || commands
                 .run_with_input(
                     &["/usr/bin/ssh-keygen", "-l", "-f", "/dev/stdin"],
@@ -54,6 +55,9 @@ pub(super) fn preflight(root: &Path, commands: &mut impl Commands) -> io::Result
                 .exit
                 != Some(0)
         {
+            return Err(denied());
+        }
+        if found && principal == PRINCIPAL {
             return Err(denied());
         }
         found |= principal == PRINCIPAL;
