@@ -25,6 +25,8 @@ const GUEST_PACKAGE: &str = r"W:\selected-package";
 const SYS: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu.sys";
 const UMD: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a\osvgpu-wddm-umd.dll";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const FIREFOX_BROWSER_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FIREFOX_ARTIFACT_KEY: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QualificationCase {
@@ -212,13 +214,31 @@ impl Write for Replay<'_> {
                 let args = &request["args"];
                 let marker = firefox::attempt_marker(custody);
                 let directory = format!(r"W:\rounds\media\{}\firefox-{marker}", custody.job);
+                let out = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, FIREFOX_TEST);
+                if request["op"] == "trace" && args["action"] == "render" {
+                    assert_eq!(args["guest_dir"], out, "Firefox trace render destination");
+                    self.calls.lock().unwrap().push("firefox-render".into());
+                }
+                if let Some(path) = args["guest_path"].as_str() {
+                    for name in ["kernel.etl", "ci.evtx", "kernel.xml.txt", "ci.xml.txt"] {
+                        if path.ends_with(name) {
+                            assert_eq!(path, format!(r"{out}\{name}"));
+                        }
+                    }
+                }
+                if request["op"] == "driver_files" && args["action"] == "qualification-catalog" {
+                    assert_eq!(args["catalog_path"], format!(r"{directory}\osvgpu-wddm.cat"));
+                    assert_eq!(args["catalog_sha256"], crate::sha256(firefox_fixture::CATALOG_BYTES)?);
+                    assert_eq!(args["member_sha256"], DIGEST);
+                }
                 if request["op"] == "put" && args["guest_path"].as_str().unwrap().ends_with("angle.html") {
                     assert_eq!(args["guest_path"], format!(r"{directory}\angle.html"));
                     assert_eq!(args["sha256"], crate::sha256(FIREFOX_PAGE)?);
                 }
                 if request["op"] == "exec" && args["action"] == "start" {
                     assert_eq!(args["path"], firefox_fixture::BROWSER_PATH);
-                    assert_eq!(args["expected_sha256"], DIGEST);
+                    assert_eq!(args["expected_sha256"], FIREFOX_BROWSER_DIGEST);
+                    assert_eq!(args["env"]["ROUNDS_OUT_DIR"], out);
                     assert_eq!(args["browser"], "firefox");
                     let url = format!(
                         "file:///{}/angle.html?webgl=2&capture=firefox&run={marker}",
@@ -387,6 +407,7 @@ impl<'a> Backend for &'a Fake<'a> {
             test_paths: [(test, guest_path.into())].into(),
         };
         if matches!(self.case, Case::Firefox(_)) {
+            package.artifact.key = FIREFOX_ARTIFACT_KEY.into();
             let path = "package/osvgpu-wddm.cat";
             let bytes = firefox_fixture::CATALOG_BYTES;
             self.state.write(
@@ -489,7 +510,7 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(crate::base::Browsers {
             firefox: (self.case != Case::Firefox("no-pin")).then(|| crate::base::BrowserPin {
                 path: firefox_fixture::BROWSER_PATH.into(),
-                sha256: DIGEST.into(),
+                sha256: FIREFOX_BROWSER_DIGEST.into(),
             }),
             edge: None,
         })
@@ -1281,6 +1302,7 @@ collectors = ["dwm_soak"]
         let reason = match case {
             "pass" => {
                 assert!(uploads >= 2);
+                assert_eq!(calls.iter().filter(|op| *op == "firefox-render").count(), 1);
                 "both workload readbacks passed"
             }
             "no-pin" => {
@@ -1291,7 +1313,7 @@ collectors = ["dwm_soak"]
                 assert_eq!(uploads, 0);
                 "Firefox artifact member changed: package/osvgpu-wddm.cat"
             }
-            "bad-catalog" => {
+            case if case.starts_with("catalog-") => {
                 assert_eq!(uploads, 1);
                 "Firefox catalog signer receipt mismatch"
             }
@@ -1309,6 +1331,23 @@ collectors = ["dwm_soak"]
         assert_eq!(report["custody"]["attempt"], 1);
         assert_eq!(report["custody"]["job"], fixture.job_id);
         assert_eq!(report["judgment"]["reason"], reason);
+        if case == "pass" {
+            let sealed = |name| -> Value {
+                let relative = format!("evidence/tests/{FIREFOX_TEST}/qualification/1/{name}");
+                assert!(written.evidence.iter().any(|entry| entry.path == relative));
+                serde_json::from_slice(&fs::read(path.join(relative)).unwrap()).unwrap()
+            };
+            let attempt = sealed("attempt.json");
+            assert_eq!(attempt["artifact_key"], FIREFOX_ARTIFACT_KEY);
+            assert_eq!(attempt["instance_id"], firefox_fixture::DEVICE);
+            let launch = sealed("launch-receipt.json");
+            assert_eq!(launch["root"]["image"], r"\Device\HarddiskVolume3\Browser\firefox.exe");
+            assert_eq!(launch["worker"]["image"], launch["root"]["image"]);
+            let packages = sealed("package-pin.json");
+            for member in ["osvgpu-wddm-umd.dll", "osvgpu-shader-compiler.dll"] {
+                assert_eq!(packages["modules"][member]["sha256"], DIGEST);
+            }
+        }
         for collector in &run.collectors {
             let receipt: Value = serde_json::from_slice(&fs::read(path.join(&collector.outputs[0])).unwrap()).unwrap();
             assert_eq!(receipt["custody"], report["custody"]);
@@ -1465,7 +1504,12 @@ fn firefox_ordinary_manifest_dispatch() {
     for (case, status, test, collectors) in [
         ("pass", Status::Pass, TestStatus::Pass, 3),
         ("no-pin", Status::Infra, TestStatus::Infra, 0),
-        ("bad-catalog", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-boot", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-path", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-member-digest", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-digest", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-untrusted", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-signer", Status::Invalid, TestStatus::Invalid, 0),
         ("bad-artifact", Status::Invalid, TestStatus::Invalid, 0),
     ] {
         let doc = check_run(Case::Firefox(case), status, test, &[], &[], ("b0003", true, None));

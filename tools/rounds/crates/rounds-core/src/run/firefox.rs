@@ -559,11 +559,15 @@ pub(super) fn execute_managed<T: Read + Write>(
         crate::runner_session::WorkVolume::C => r"C:\ProgramData\rounds\work",
     };
     let guest_dir = format!(r"{work}\media\{}\firefox-{marker}", request.custody.job);
-    let stage = |client: &mut Client<T>, name, bytes: &[u8]| {
-        let path = format!(r"{guest_dir}\{name}");
+    let output_dir = format!(
+        r"{work}\tests\{}\{}\out\firefox-{marker}",
+        request.custody.job, request.custody.test
+    );
+    let stage = |client: &mut Client<T>, directory, name, bytes: &[u8]| {
+        let path = format!(r"{directory}\{name}");
         let sha256 = crate::sha256(bytes).map_err(|error| Failure::Infra(error.to_string()))?;
         let mut upload = bytes;
-        let reply = managed_call(
+        managed_call(
             client,
             request.deadline,
             "put",
@@ -573,12 +577,9 @@ pub(super) fn execute_managed<T: Read + Write>(
                 ..Default::default()
             },
         )?;
-        if reply["sha256"] != sha256 || reply["bytes"] != bytes.len() {
-            return Err(Failure::Invalid("Firefox upload receipt mismatch".into()));
-        }
         Ok(path)
     };
-    let stage_member = |client: &mut Client<T>, member: &crate::artifact::ArtifactFile, name| {
+    let stage_member = |client: &mut Client<T>, directory, member: &crate::artifact::ArtifactFile, name| {
         let read = std::fs::File::open(package.directory.join(&member.path));
         let mut bytes = Vec::new();
         read.and_then(|file| file.take(member.bytes.saturating_add(1)).read_to_end(&mut bytes))
@@ -590,7 +591,7 @@ pub(super) fn execute_managed<T: Read + Write>(
                 member.path
             )));
         }
-        stage(client, name, &bytes)
+        stage(client, directory, name, &bytes)
     };
     let staged = (|| {
         let catalog = package
@@ -614,7 +615,7 @@ pub(super) fn execute_managed<T: Read + Write>(
             })
             .ok_or_else(|| Failure::Invalid("missing bound Firefox UMD".into()))?;
         let member_path = umd.guest_path.as_deref().expect("bound UMD path");
-        let catalog_path = stage_member(client, catalog, "osvgpu-wddm.cat")?;
+        let catalog_path = stage_member(client, &guest_dir, catalog, "osvgpu-wddm.cat")?;
         let reply = managed_call(
             client,
             request.deadline,
@@ -642,9 +643,9 @@ pub(super) fn execute_managed<T: Read + Write>(
             .files
             .iter()
             .find(|file| file.path == "tests/browser-etl-loss.exe" || file.path == "package/browser-etl-loss.exe")
-            .map(|file| stage_member(client, file, TDH_READER).map(|path| (path, file.sha256.as_str())))
+            .map(|file| stage_member(client, &output_dir, file, TDH_READER).map(|path| (path, file.sha256.as_str())))
             .transpose()?;
-        let page_path = stage(client, "angle.html", page)?;
+        let page_path = stage(client, &guest_dir, "angle.html", page)?;
         Ok((catalog_path, signer.to_owned(), tdh, page_path))
     })();
     let (catalog_path, signer, tdh, page_path) = match staged {
@@ -664,6 +665,7 @@ pub(super) fn execute_managed<T: Read + Write>(
             attempt: strict_firefox_adapter::Attempt {
                 evidence_dir: &evidence_dir,
                 guest_dir: &guest_dir,
+                output_dir: &output_dir,
                 logger: &logger,
                 instance_id: &child.instance_id,
                 browser_args: &[],

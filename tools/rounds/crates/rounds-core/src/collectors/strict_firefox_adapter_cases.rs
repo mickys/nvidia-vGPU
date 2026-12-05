@@ -372,22 +372,32 @@ pub(crate) fn append_managed(
     case: &str,
 ) -> u64 {
     let mut replies = Replies { bytes: Vec::new(), id };
-    if matches!(case, "pass" | "bad-catalog") {
+    if case == "pass" || case.starts_with("catalog-") {
         replies.uploaded(CATALOG_BYTES);
         let catalog_digest = digest(CATALOG_BYTES);
-        replies.plain(json!({"boot_id":if case == "bad-catalog" {"wrong boot"} else {BOOT},
-            "member_path":UMD_PATH,"member_sha256":DIGEST,
-            "catalog_sha256":catalog_digest,"trusted_member":true,"signer_sha256":DIGEST}));
+        let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
+            "catalog_sha256":catalog_digest,"trusted_member":true,"signer_sha256":DIGEST});
+        match case {
+            "pass" => {}
+            "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
+            "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
+            "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
+            "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
+            "catalog-untrusted" => receipt["trusted_member"] = json!(false),
+            "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
+            _ => panic!("unexpected Firefox catalog case: {case}"),
+        }
+        replies.plain(receipt);
         if case == "pass" {
             replies.uploaded(page);
             let marker = crate::run::firefox::attempt_marker(custody);
-            let guest_dir = format!(r"W:\rounds\media\{}\firefox-{marker}", custody.job);
+            let output_dir = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, custody.test);
             replies = fake_replies(
                 &fixture(),
                 "plan-pass",
                 Some((&marker, 2)),
                 replies,
-                &guest_dir,
+                &output_dir,
                 &catalog_digest,
             );
         }
@@ -461,6 +471,7 @@ fn managed_exchange(case: &str) {
         attempt: Attempt {
             evidence_dir: directory,
             guest_dir: JOB,
+            output_dir: JOB,
             logger: "OSVGPU-browser-test",
             instance_id: DEVICE,
             browser_args: &[],
