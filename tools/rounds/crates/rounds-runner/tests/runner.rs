@@ -3,7 +3,10 @@
 use rounds_core::runner_client::{Client, Transfers};
 use rounds_core::runner_session::{ErrorCode, Hello, SessionIds, WorkVolume, request};
 use rounds_core::runner_wire::{Frame, MAX_DATA_PAYLOAD};
-use rounds_runner::{Exec, Execution, Failure, Output, Platform, Reply, Screenshot, Session, Upload, serve};
+use rounds_runner::{
+    Browser, BrowserLauncher, BrowserStart, DesktopObservation, Exec, Execution, Failure, Output, Platform, Reply,
+    Screenshot, Session, Upload, serve,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, Cursor, Read, Write};
@@ -18,6 +21,8 @@ struct Fixture {
     file: Arc<Mutex<Vec<u8>>>,
     shutdown: bool,
     capture: Option<Vec<u8>>,
+    browser: Option<u64>,
+    session_ended: Arc<Mutex<bool>>,
 }
 
 struct Pending(Vec<u8>, Arc<Mutex<Vec<u8>>>);
@@ -67,6 +72,68 @@ impl Platform for Fixture {
         })
     }
 
+    fn browser_start(
+        &mut self,
+        id: u64,
+        args: BrowserStart,
+        received: Instant,
+        timeout: Duration,
+    ) -> Result<BrowserLauncher, Failure> {
+        assert_eq!(args.browser, Browser::Firefox);
+        assert!(received.elapsed() < timeout);
+        assert_eq!(timeout, Duration::from_secs(1));
+        assert_eq!(args.lifetime_ms, 10_000);
+        self.browser = Some(id);
+        Ok(BrowserLauncher {
+            session_id: 3,
+            image: args.path,
+            pid: 40,
+            birth_filetime: 500,
+        })
+    }
+
+    fn browser_terminal(
+        &mut self,
+        start_id: u64,
+        stop: bool,
+        _: Instant,
+        _: Duration,
+    ) -> Result<(Execution, bool), Failure> {
+        if self.browser != Some(start_id) {
+            return Err(Failure::new(ErrorCode::NotFound, "unknown browser start"));
+        }
+        self.browser = None;
+        Ok((
+            Execution {
+                exit_code: 0,
+                stdout: b"browser stdout".to_vec(),
+                stderr: b"browser stderr".to_vec(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+            stop,
+        ))
+    }
+
+    fn desktop_observe(&mut self, observation: DesktopObservation, _: Instant, _: Duration) -> Result<Value, Failure> {
+        match observation {
+            DesktopObservation::Processes { start_id } if self.browser == Some(start_id) => {
+                Ok(json!({"session_id":3,"launcher":{"pid":40},"root":{"pid":41,"birth_filetime":501}}))
+            }
+            DesktopObservation::Modules {
+                start_id,
+                pid: 41,
+                birth_filetime: 501,
+            } if self.browser == Some(start_id) => Ok(json!({"modules":[]})),
+            _ => Err(Failure::new(ErrorCode::NotFound, "unknown process birth")),
+        }
+    }
+
+    fn session_ended(&mut self) {
+        self.browser = None;
+        *self.session_ended.lock().unwrap() = true;
+    }
+
     fn open_put(&mut self, path: &str) -> Result<Box<dyn Upload>, Failure> {
         if path != "fixture" {
             return Err(Failure::new(ErrorCode::AccessDenied, "fixture path refused"));
@@ -74,16 +141,20 @@ impl Platform for Fixture {
         Ok(Box::new(Pending(Vec::new(), Arc::clone(&self.file))))
     }
 
-    fn operation(&mut self, _: u64, op: &str, _: Value, _: Instant, _: Duration) -> Result<Reply, Failure> {
+    fn operation(&mut self, _: u64, op: &str, args: Value, _: Instant, _: Duration) -> Result<Reply, Failure> {
         match op {
             "get" => Ok(Reply {
                 result: json!({}),
                 payload: Some(Box::new(io::Cursor::new(self.file.lock().unwrap().clone()))),
             }),
-            "screenshot" if let Some(png) = self.capture.take() => Ok(Reply {
-                result: json!({"width":1,"height":1,"format":"png"}),
-                payload: Some(Box::new(Cursor::new(png))),
-            }),
+            "screenshot" if let Some(png) = self.capture.take() => {
+                let selector: Screenshot = serde_json::from_value(args).unwrap();
+                assert_eq!(selector.display.as_deref(), Some("DISPLAY2"));
+                Ok(Reply {
+                    result: json!({"width":1,"height":1,"format":"png"}),
+                    payload: Some(Box::new(Cursor::new(png))),
+                })
+            }
             "screenshot" => Ok(Reply {
                 result: json!({}),
                 payload: Some(Box::new(b"prefix".as_slice().chain(BrokenPayload))),
@@ -692,7 +763,11 @@ fn interactive_exec_followed_by_typed_screenshot() {
             .unwrap_err();
         assert_eq!(bad.code, ErrorCode::BadRequest);
         let mut png = Vec::new();
-        let args = serde_json::to_value(Screenshot::default()).unwrap();
+        let args = serde_json::to_value(Screenshot {
+            display: Some("DISPLAY2".into()),
+        })
+        .unwrap();
+        assert_eq!(args, json!({"display":"DISPLAY2"}));
         let reply = client
             .call(
                 "screenshot",
@@ -711,6 +786,109 @@ fn interactive_exec_followed_by_typed_screenshot() {
         assert_eq!(reply["height"], 1);
         assert_eq!(png, expected);
     });
+}
+
+fn firefox_start() -> Value {
+    let mut args = exec_args("interactive", Value::Null);
+    args["action"] = json!("start");
+    args["browser"] = json!("firefox");
+    args["expected_sha256"] = json!("ab".repeat(32));
+    args["lifetime_ms"] = json!(10000);
+    args
+}
+
+#[test]
+fn managed_browser_terminal_owns_output_and_observations_require_birth() {
+    let (host, mut guest) = pair();
+    let mut fixture = Fixture::default();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut fixture).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let launch = client
+            .call("exec", firefox_start(), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch["pid"], 40);
+        let processes = client
+            .call(
+                "desktop",
+                json!({"observe":"processes","start_id":1}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(processes["root"]["pid"], 41);
+        for birth in [500, 501] {
+            let reply = client
+                .call(
+                    "desktop",
+                    json!({"observe":"modules","start_id":1,"pid":41,"birth_filetime":birth}),
+                    1000,
+                    Transfers::default(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(reply.is_ok(), birth == 501);
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let terminal = client
+            .call(
+                "exec",
+                json!({"action":"stop","start_id":1}),
+                1000,
+                Transfers {
+                    stdout: Some(&mut stdout),
+                    stderr: Some(&mut stderr),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal["forced"], true);
+        assert_eq!(stdout, b"browser stdout");
+        assert_eq!(stderr, b"browser stderr");
+        let repeated = client
+            .call(
+                "exec",
+                json!({"action":"wait","start_id":1}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(repeated.code, ErrorCode::NotFound);
+    });
+}
+
+#[test]
+fn managed_browser_session_loss_calls_platform_cleanup() {
+    let (host, mut guest) = pair();
+    let mut fixture = Fixture::default();
+    let session_ended = Arc::clone(&fixture.session_ended);
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| serve(&mut guest, &hello(), &mut fixture).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        let mut invalid = firefox_start();
+        invalid["lifetime_ms"] = json!(0);
+        let refusal = client
+            .call("exec", invalid, 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::BadRequest);
+        client
+            .call("exec", firefox_start(), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+    });
+    assert!(*session_ended.lock().unwrap());
+    assert_eq!(fixture.browser, None);
 }
 
 #[test]

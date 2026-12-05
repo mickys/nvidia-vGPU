@@ -197,6 +197,7 @@ impl<T: Read + Write> Client<T> {
             .ok_or_else(|| protocol_error("request id exhausted"))?;
         let upload = upload_streams(op, &args);
         let expected = match op {
+            "exec" if args["action"] == "start" => [false; 3],
             "exec" => [false, true, true],
             "get" | "eventlog" | "ringlog" | "screenshot" => [true, false, false],
             "trace" if args["action"] == "stop" => [true, false, false],

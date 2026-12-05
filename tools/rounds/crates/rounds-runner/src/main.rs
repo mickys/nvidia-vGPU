@@ -6,7 +6,10 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [] => win32::service(),
-        [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen()),
+        [mode] if mode == "--capture-screen" => return std::process::ExitCode::from(win32::capture_screen(None)),
+        [mode, display] if mode == "--capture-screen" => {
+            return std::process::ExitCode::from(win32::capture_screen(Some(display)));
+        }
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
         }

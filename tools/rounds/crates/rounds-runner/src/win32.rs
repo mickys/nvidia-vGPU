@@ -1689,9 +1689,95 @@ mod capture {
         colors: [u32; 1],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        bounds: Rect,
+        work: Rect,
+        flags: u32,
+        device: [u16; 32],
+    }
+
+    struct MonitorSearch {
+        name: Vec<u16>,
+        bounds: Option<Rect>,
+        error: Option<io::Error>,
+    }
+
+    unsafe extern "system" fn inspect_monitor(
+        monitor: RawHandle,
+        _dc: RawHandle,
+        _rect: *mut Rect,
+        data: isize,
+    ) -> i32 {
+        // SAFETY: EnumDisplayMonitors invokes this callback synchronously with our search state.
+        let search = unsafe { &mut *(data as *mut MonitorSearch) };
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            bounds: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+            device: [0; 32],
+        };
+        // SAFETY: monitor is live during the callback and info has the layout of MONITORINFOEXW.
+        if let Err(error) = checked(unsafe { GetMonitorInfoW(monitor, &mut info) }) {
+            search.error = Some(error);
+            return 0;
+        }
+        let length = info
+            .device
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(info.device.len());
+        if info.device[..length] == search.name {
+            search.bounds = Some(info.bounds);
+        }
+        1
+    }
+
+    fn monitor_bounds(display: &std::ffi::OsStr) -> io::Result<Option<Rect>> {
+        use std::os::windows::ffi::OsStrExt;
+        let mut search = MonitorSearch {
+            name: display.encode_wide().collect(),
+            bounds: None,
+            error: None,
+        };
+        // SAFETY: null DC and clipping rectangle enumerate the entire virtual desktop.
+        // The callback's search state is live for this synchronous call.
+        let result = checked(unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                std::ptr::null(),
+                inspect_monitor,
+                &mut search as *mut _ as isize,
+            )
+        });
+        if let Some(error) = search.error {
+            return Err(error);
+        }
+        result?;
+        Ok(search.bounds)
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDpiAwarenessContext(context: RawHandle) -> i32;
+        fn EnumDisplayMonitors(
+            dc: RawHandle,
+            clip: *const Rect,
+            callback: unsafe extern "system" fn(RawHandle, RawHandle, *mut Rect, isize) -> i32,
+            data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(monitor: RawHandle, info: *mut MonitorInfo) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetDC(window: RawHandle) -> RawHandle;
         fn ReleaseDC(window: RawHandle, dc: RawHandle) -> i32;
@@ -1749,7 +1835,7 @@ mod capture {
         }
     }
 
-    fn pixels(w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
+    fn pixels(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, (&'static str, io::Error)> {
         // SAFETY: null requests the screen DC. Its lifetime is tracked by DesktopDc.
         let screen = DesktopDc(gdi_handle(unsafe { GetDC(null_mut()) }, "GetDC")?);
         // SAFETY: screen is a live DC, and the memory DC is owned by MemoryDc.
@@ -1765,7 +1851,7 @@ mod capture {
         // SAFETY: bitmap and memory DC are live; old is retained to restore selection.
         let old = gdi_handle(unsafe { SelectObject(memory.0, bitmap.0) }, "SelectObject")?;
         // SAFETY: DCs are live, and bitmap dimensions cover the destination rectangle.
-        let copied = checked(unsafe { BitBlt(memory.0, 0, 0, w, h, screen.0, 0, 0, 0x40cc0020) });
+        let copied = checked(unsafe { BitBlt(memory.0, 0, 0, w, h, screen.0, x, y, 0x40cc0020) });
         // SAFETY: old is the bitmap originally selected in this same memory DC.
         let restored = gdi_handle(unsafe { SelectObject(memory.0, old) }, "SelectObject");
         if restored.is_err() {
@@ -1801,7 +1887,7 @@ mod capture {
         4
     }
 
-    pub(crate) fn helper() -> u8 {
+    pub(crate) fn helper(display: Option<&std::ffi::OsStr>) -> u8 {
         // SAFETY: -4 is the Win32 pseudo-handle for per-monitor awareness v2.
         if let Err(error) = checked(unsafe { SetProcessDpiAwarenessContext(-4isize as RawHandle) }) {
             const ERROR_ACCESS_DENIED: i32 = 5;
@@ -1809,16 +1895,31 @@ mod capture {
                 return fail("SetProcessDpiAwarenessContext", error);
             }
         }
-        // SAFETY: indices 0 and 1 return the primary monitor width and height.
-        let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+        let (x, y, w, h) = match display {
+            Some(display) => match monitor_bounds(display) {
+                Ok(Some(rect)) => (
+                    rect.left,
+                    rect.top,
+                    rect.right.saturating_sub(rect.left),
+                    rect.bottom.saturating_sub(rect.top),
+                ),
+                Ok(None) => return 5,
+                Err(error) => return fail("EnumDisplayMonitors", error),
+            },
+            None => {
+                // SAFETY: indices 0 and 1 return the primary monitor width and height.
+                let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+                (0, 0, w, h)
+            }
+        };
         if w <= 0 || h <= 0 {
-            return fail("GetSystemMetrics", io::Error::last_os_error());
+            return fail("display bounds", io::Error::last_os_error());
         }
         if !png::encoded_len(w as u32, h as u32).is_some_and(|bytes| bytes <= png::MAX_BYTES) {
             eprintln!("SIZE {w} {h}");
             return 3;
         }
-        match pixels(w, h) {
+        match pixels(x, y, w, h) {
             Ok(bytes) => match png::write_bgrx(io::stdout().lock(), w as u32, h as u32, &bytes) {
                 Ok(()) => 0,
                 Err(error) => fail("WriteFile", error),
@@ -1827,12 +1928,20 @@ mod capture {
         }
     }
 
-    pub(super) fn screenshot(guest: &Windows, id: u64, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
+    pub(super) fn screenshot(
+        guest: &Windows,
+        id: u64,
+        request: rounds_runner::Screenshot,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Reply, Failure> {
         let executable = std::env::current_exe()?.to_string_lossy().into_owned();
+        let mut args = vec!["--capture-screen".into()];
+        args.extend(request.display);
         let output = process::execute(
             Exec {
                 path: executable,
-                args: vec!["--capture-screen".into()],
+                args,
                 env: Default::default(),
                 cwd: guest.scratch.to_string_lossy().into_owned(),
                 session: Session::Interactive,
@@ -1858,6 +1967,7 @@ mod capture {
                 fs::write(&path, output.stdout)?;
                 return scratch_result(path, json!({"format":"png","width":width,"height":height}));
             }
+            5 => Failure::new(ErrorCode::NotFound, "display is absent from the console desktop"),
             code => rounds_runner::portable::screenshot_error(code, &stderr),
         };
         Err(failure)
