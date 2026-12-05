@@ -476,8 +476,8 @@ fn run_adapter(root: &Path, fake: &mut Fake, publish: bool) -> rounds_core::base
 }
 
 fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
-    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(30)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     assert!(runner_hello(
         &mut socket,
         &Hello {
