@@ -35,6 +35,37 @@ pub fn check_cancel(cancelled: &impl Fn() -> bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Preserve the previous ledger before publishing a single snapshot under the same lock.
+pub fn compact_ledger(root: &Path, cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    let _lock = lock(&root.join("ledger.lock"), Duration::from_secs(600), cancelled)?;
+    let path = root.join("ledger.jsonl");
+    let source = fs::read_to_string(&path)?;
+    let mut seq = 0;
+    let mut order = std::collections::BTreeMap::new();
+    let state = super::parse_ledger(&source, |row| {
+        seq = seq.max(row["seq"].as_u64().unwrap_or_default());
+        if row["op"] == "snapshot" {
+            order.clear();
+        } else if let Some(id) = row["id"].as_str() {
+            let position = order.len();
+            order.entry(id.to_owned()).or_insert(position);
+        }
+    })?;
+    let mut events: Vec<_> = state
+        .into_values()
+        .filter(|row| row["op"] != "removed" && (row["op"] != "failed" || row["keep"] == true))
+        .collect();
+    events.sort_by_key(|row| order[row["id"].as_str().expect("ledger id")]);
+    let mut snapshot = serde_json::to_vec(&json!({
+        "op": "snapshot", "seq": seq, "ts": crate::state::utc_now(), "tool": "rounds", "events": events,
+    }))?;
+    snapshot.push(b'\n');
+
+    check_cancel(cancelled)?;
+    crate::state::write_atomic(&root.join("ledger.jsonl.1"), source.as_bytes())?;
+    crate::state::write_atomic(&path, &snapshot)
+}
+
 pub struct Journal {
     file: File,
     seq: u64,

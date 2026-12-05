@@ -68,7 +68,7 @@ const COMMAND_HELP: &[&str] = &[
     #[cfg(target_os = "linux")]
     "rounds base list",
     "rounds host runner <slot>",
-    "rounds host <status|custody check|child status <slot>>",
+    "rounds host <status|custody check|child status <slot>|ledger compact>",
     #[cfg(target_os = "linux")]
     "rounds nvos catalog generate [--check] [--path <work-clone>]",
     "rounds gen list | <name> [--check] [--path <work-clone>]",

@@ -66,6 +66,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
             || matches!(
                 args.as_slice(),
                 ["gc", "--apply"]
+                    | ["ledger", "compact"]
                     | ["custody", "take", ..]
                     | ["base", "build", ..]
                     | ["snapshot", "create" | "restore" | "remove", ..]
@@ -134,7 +135,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         }
     } else if let Some(message) = data["message"].as_str() {
         println!("{message}");
-    } else {
+    } else if !data.is_null() {
         println!("{data}");
     }
     exit
@@ -465,6 +466,10 @@ fn dispatch_inner(
                 json!({"findings":findings,"message":message}),
             )
         }),
+        ["ledger", "compact"] => {
+            lifecycle::compact_ledger(root, cancelled)?;
+            Ok((0, Value::Null))
+        }
         ["gc"] | ["gc", "--apply"] => {
             let apply = args.len() == 2;
             if apply && let Some(refusal) = mutation_preflight(root)? {
@@ -1155,6 +1160,110 @@ mod tests {
         fs::write(root.join("ledger.lock"), b"").unwrap();
         fs::write(root.join("config.json"), br#"{"budget_gib": 100}"#).unwrap();
         (root, body)
+    }
+
+    const COMPACT_BEFORE: &str = include_str!("../../../tests/fixtures/host/ledger-compact/before.jsonl");
+    const COMPACT_AFTER: &str = include_str!("../../../tests/fixtures/host/ledger-compact/after.jsonl");
+
+    fn compact_fixture(run: u8) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rounds-ledger-compact-{}-{run}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn test_ledger_compact_keeps_live_state() {
+        let expected: Value = serde_json::from_str(COMPACT_AFTER).unwrap();
+        let before = host::ledger(COMPACT_BEFORE).unwrap();
+        let mut snapshots = Vec::new();
+        for run in 0..2 {
+            let root = compact_fixture(run);
+            let root = root.as_path();
+            let path = root.join("ledger.jsonl");
+            fs::write(&path, COMPACT_BEFORE).unwrap();
+            fs::write(root.join("ledger.lock"), "").unwrap();
+            fs::write(root.join("ledger.jsonl.1"), "previous backup").unwrap();
+
+            let (exit, reply) = response(dispatch(root, &["ledger", "compact"], &mut NoDomains, &|| false));
+            assert_eq!(
+                exit.to_string(),
+                include_str!("../../../tests/fixtures/host/ledger-compact/exit").trim(),
+                "{reply}"
+            );
+            assert_eq!(reply["data"], Value::Null);
+            assert_eq!(fs::read_to_string(root.join("ledger.jsonl.1")).unwrap(), COMPACT_BEFORE);
+            let compacted = fs::read_to_string(&path).unwrap();
+            assert_eq!(compacted.lines().count(), 1);
+            let mut snapshot: Value = serde_json::from_str(&compacted).unwrap();
+            assert_eq!(snapshot["tool"], "rounds");
+            assert!(snapshot["ts"].is_string());
+            snapshot.as_object_mut().unwrap().remove("tool");
+            snapshot["ts"] = expected["ts"].clone();
+            assert_eq!(snapshot, expected);
+            snapshots.push(serde_json::to_vec(&snapshot).unwrap());
+
+            let after = host::ledger(&compacted).unwrap();
+            let live = |state: host::Ledger| {
+                state
+                    .into_iter()
+                    .filter(|(_, row)| row["op"] == "published" || row["op"] == "created")
+                    .collect::<host::Ledger>()
+            };
+            assert_eq!(live(after), live(before.clone()));
+
+            // Compact again, then append. The discarded row had the highest sequence.
+            assert_eq!(
+                dispatch(root, &["ledger", "compact"], &mut NoDomains, &|| false)
+                    .unwrap()
+                    .0,
+                0
+            );
+            let mut journal = lifecycle::Journal::open(root).unwrap();
+            journal.append("input", "input/test", "created", json!({})).unwrap();
+            assert_eq!(
+                journal.state["input/test"]["seq"],
+                expected["seq"].as_u64().unwrap() + 1
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert_eq!(snapshots[0], snapshots[1]);
+    }
+
+    #[test]
+    fn ledger_compact_waits_for_lock_and_honors_cancellation() {
+        use std::cell::Cell;
+        let root = compact_fixture(2);
+        let root = root.as_path();
+        let path = root.join("ledger.jsonl");
+        fs::write(&path, COMPACT_BEFORE).unwrap();
+        let lock_path = root.join("ledger.lock");
+        fs::write(&lock_path, "").unwrap();
+        let lock = fs::File::open(lock_path).unwrap();
+        lock.lock().unwrap();
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        };
+        let (_, reply) = response(dispatch(root, &["ledger", "compact"], &mut NoDomains, &cancelled));
+        assert_eq!(reply["error"], "host command cancelled");
+        assert_eq!(fs::read_to_string(path).unwrap(), COMPACT_BEFORE);
+        assert!(!root.join("ledger.jsonl.1").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ledger_compact_preserves_active_ledger_if_backup_fails() {
+        let root = compact_fixture(3);
+        let path = root.join("ledger.jsonl");
+        fs::write(&path, COMPACT_BEFORE).unwrap();
+        fs::write(root.join("ledger.lock"), "").unwrap();
+        fs::create_dir(root.join("ledger.jsonl.1")).unwrap();
+
+        let result = dispatch(&root, &["ledger", "compact"], &mut NoDomains, &|| false);
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), COMPACT_BEFORE);
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct NoDomains;
