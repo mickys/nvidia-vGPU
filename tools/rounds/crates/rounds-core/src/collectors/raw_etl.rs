@@ -33,6 +33,7 @@ pub struct Trace<'a> {
     pub boot_filetime: u64,
     pub events_lost: u32,
     pub buffers_lost: u32,
+    pub buffers_written: u32,
     pub gaps: Vec<&'static str>,
     pub events: Vec<Event<'a>>,
 }
@@ -125,6 +126,7 @@ pub fn read(mut data: &[u8]) -> Result<Trace<'_>, &'static str> {
         boot_filetime: u64_at(header, 0xf8),
         events_lost: u32_at(header, 0x30),
         buffers_lost: u32_at(header, 0x114),
+        buffers_written: count,
         gaps: Vec::new(),
         events: Vec::new(),
     };

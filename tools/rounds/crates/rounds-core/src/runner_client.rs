@@ -165,6 +165,10 @@ impl<T: Read + Write> Client<T> {
         self.call_inner(op, args, timeout_ms, transfers, None, event)
     }
 
+    pub fn next_request_id(&self) -> u64 {
+        self.next_id
+    }
+
     pub fn call_bounded(
         &mut self,
         op: &str,

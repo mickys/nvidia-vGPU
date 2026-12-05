@@ -84,7 +84,7 @@ pub trait Runner {
     fn retain_normalized_trace(&mut self, normalized: &[u8]) -> Result<()>;
 }
 
-fn valid_digest(digest: &str) -> bool {
+pub(super) fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -145,11 +145,11 @@ pub fn dispatch(
     deadline: Instant,
 ) -> Result<Vec<Activity>> {
     let pin = browser_pin(verified_base)?;
-    runner.start_kernel_process_trace(deadline)?;
     let before = runner.ci_before(deadline)?;
     if !before.valid() || before.boot_id != binding.boot_id {
         return Err(invalid("starting CI bookmark disagrees with runner boot"));
     }
+    runner.start_kernel_process_trace(deadline)?;
     let launch = runner.launch(&pin, deadline)?;
     if !launch.path.eq_ignore_ascii_case(&pin.path)
         || launch.installed_sha256 != pin.sha256
@@ -174,7 +174,7 @@ pub fn dispatch(
     let after = runner
         .ci_after(&before, &end, deadline.min(Instant::now() + WAIT))
         .map_err(|error| match error.code {
-            ErrorCode::DigestMismatch => invalid(error.message),
+            ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => invalid(error.message),
             _ => infra(error.message),
         })?;
     if !after.covers(&before, &end) {
@@ -486,8 +486,8 @@ mod tests {
         assert_eq!(
             positive.events,
             [
-                "trace-start",
                 "ci-before",
+                "trace-start",
                 "launch",
                 "process-receipt",
                 "module-receipt",

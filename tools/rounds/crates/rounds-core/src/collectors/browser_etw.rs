@@ -888,8 +888,40 @@ pub fn collect(input: Input<'_>) -> Result<Output, InvalidTrace> {
     })
 }
 
+/// Project Windows Event Log XML export into the legacy one-record-per-line file.
+pub fn rendered_lines(xml: &str) -> Option<(Vec<u8>, usize)> {
+    let document = Document::parse(xml).ok()?;
+    let root = document.root_element();
+    let mut output = Vec::new();
+    let mut count = 0;
+    for event in root.children().filter(roxmltree::Node::is_element) {
+        if root.tag_name().name() != "Events" || !event.has_tag_name((super::browser_module_identity::NS, "Event")) {
+            return None;
+        }
+        let line = xml.get(event.range())?;
+        if line.contains(['\n', '\r']) {
+            return None;
+        }
+        output.extend_from_slice(line.as_bytes());
+        output.push(b'\n');
+        count += 1;
+    }
+    (count != 0).then_some((output, count))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projects_event_log_without_rewriting_event_xml() {
+        let event = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System /></Event>";
+        let input = format!("\u{feff}<Events>\r\n{event}\r\n{event}\r\n</Events>");
+        let (bytes, count) = super::rendered_lines(&input).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(bytes, format!("{event}\n{event}\n").as_bytes());
+        assert!(super::rendered_lines(&input.replace("<System", "\n<System")).is_none());
+        assert!(super::rendered_lines("<Events><Event/></Events>").is_none());
+    }
+
     use super::*;
 
     pub(super) fn input() -> Input<'static> {

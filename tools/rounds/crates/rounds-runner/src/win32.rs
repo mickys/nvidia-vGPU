@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 mod browser_observe;
+mod firefox_receipts;
 mod ops;
 mod trust;
 mod process {

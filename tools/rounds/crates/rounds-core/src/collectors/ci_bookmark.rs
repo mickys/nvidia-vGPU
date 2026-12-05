@@ -59,6 +59,24 @@ impl Bookmark {
     }
 }
 
+/// Format an observed guest clock at Windows FILETIME precision.
+pub fn guest_utc(time: SystemTime) -> String {
+    let fraction = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        / 100;
+    let seconds = crate::utc::utc_at(time);
+    format!("{}.{fraction:07}Z", seconds.trim_end_matches('Z'))
+}
+
+pub fn filetime_utc(ticks: u64) -> Option<String> {
+    let unix = ticks.checked_sub(116_444_736_000_000_000)?;
+    let timestamp =
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(unix / 10_000_000, (unix % 10_000_000) as u32 * 100))?;
+    Some(guest_utc(timestamp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

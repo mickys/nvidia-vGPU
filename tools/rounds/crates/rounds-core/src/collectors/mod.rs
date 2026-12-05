@@ -18,6 +18,8 @@ pub mod present_ratio;
 pub mod raw_etl;
 mod replay_json;
 pub mod strict_firefox;
+#[cfg(unix)]
+pub mod strict_firefox_adapter;
 pub mod tutorial07_paired_frames;
 pub mod va_history;
 pub mod visible_canvas;
