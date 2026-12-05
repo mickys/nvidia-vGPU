@@ -1,10 +1,10 @@
 use super::lifecycle::{Journal, refuse, slot_dir};
-use super::{Commands, custody_taken, output, runner_domain_xml, slot_define_argv, status};
+use super::{Commands, Ledger, custody_taken, output, runner_domain_xml, slot_define_argv, status};
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
@@ -59,21 +59,40 @@ pub fn define_slot(
     let id = format!("evidence/jobs/{job}");
     let job_evidence = root.join(&id);
     let evidence = job_evidence.join(slot).join("define");
+    let temp = available_xml(root, &journal.state, slot)?;
     let track = journal.state.get(&id).is_none_or(|entry| !super::live(entry));
     if track {
-        journal.append("evidence", &id, "intent", json!({"paths":[job_evidence]}))?;
+        journal.append(
+            "evidence",
+            &id,
+            "intent",
+            json!({"paths":[job_evidence], "define_xml":temp}),
+        )?;
     }
-    fs::create_dir_all(&evidence)?;
-    write_new(&evidence.join("before.xml"), before.as_bytes())?;
-    let temp = slot_dir(root, slot)?.join("domain.xml.tmp");
-    write_new(&temp, intended.as_bytes())?;
-    let defined = output(commands, &["virsh", "define", temp.to_str().unwrap()]);
-    fs::remove_file(temp)?;
-    defined?;
-    let after = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
-    write_new(&evidence.join("after.xml"), after.as_bytes())?;
+    let mut record = || -> io::Result<String> {
+        fs::create_dir_all(&evidence)?;
+        write_new(&evidence.join("before.xml"), before.as_bytes())?;
+        let after = redefine(commands, &domain, &temp, &intended)?;
+        write_new(&evidence.join("after.xml"), after.as_bytes())?;
+        Ok(after)
+    };
+    let after = match record() {
+        Ok(after) => after,
+        Err(error) => {
+            if track {
+                let pending = temp.symlink_metadata().is_ok().then_some(&temp);
+                journal.append(
+                    "evidence",
+                    &id,
+                    "failed",
+                    json!({"keep":job_evidence.is_dir(), "define_xml":pending}),
+                )?;
+            }
+            return Err(error);
+        }
+    };
     if track {
-        journal.append("evidence", &id, "created", json!({}))?;
+        journal.append("evidence", &id, "created", json!({"define_xml":null}))?;
     }
     let actual_xml = Document::parse(&after).map_err(io::Error::other)?;
     check_identity(actual_xml.root_element(), &domain, uuid)?;
@@ -108,6 +127,183 @@ pub fn define_slot(
         "xml_sha256_before":crate::sha256(before.as_bytes())?,
         "xml_sha256_after":crate::sha256(after.as_bytes())?
     }))
+}
+
+fn available_xml(root: &Path, state: &Ledger, slot: &str) -> io::Result<PathBuf> {
+    let path = slot_dir(root, slot)?.join("domain.xml.tmp");
+    if pending_defines(root, state).any(|(_, pending)| pending == path) {
+        return Err(refuse("slot has a pending definition; run host gc"));
+    }
+    match path.symlink_metadata() {
+        Ok(_) => Err(refuse("slot has a pending definition at domain.xml.tmp")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn redefine(commands: &mut impl Commands, domain: &str, temp: &Path, intended: &str) -> io::Result<String> {
+    write_new(temp, intended.as_bytes())?;
+    let defined = output(commands, &["virsh", "define", temp.to_str().unwrap()]);
+    fs::remove_file(temp)?;
+    File::open(temp.parent().unwrap())?.sync_all()?;
+    defined?;
+    output(commands, &["virsh", "dumpxml", "--inactive", domain])
+}
+
+pub fn plan_gc_defines(root: &Path, state: &Ledger) -> Vec<String> {
+    pending_defines(root, state)
+        .map(|(id, path)| gc_action(id, &path))
+        .collect()
+}
+
+fn pending_defines<'a>(root: &'a Path, state: &'a Ledger) -> impl Iterator<Item = (&'a String, PathBuf)> {
+    state
+        .iter()
+        .filter_map(|(id, event)| pending_xml(root, id, event).map(|path| (id, path)))
+}
+
+// The caller holds ledger.lock, which serializes GC with define.
+pub fn gc_defines(root: &Path, journal: &mut Journal) -> io::Result<Vec<String>> {
+    let pending = pending_defines(root, &journal.state)
+        .map(|(id, path)| (id.clone(), path))
+        .collect::<Vec<_>>();
+    let mut recovered = Vec::new();
+    for (id, temp) in pending {
+        let slot_dir = temp.parent().unwrap();
+        match fs::symlink_metadata(slot_dir) {
+            Ok(_) => {
+                super::lifecycle::fixed_dir(root, slot_dir)?;
+                match fs::remove_file(&temp) {
+                    Ok(()) => File::open(slot_dir)?.sync_all()?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let keep = root.join(&id).is_dir();
+        journal.append("evidence", &id, "failed", json!({"keep":keep, "define_xml":null}))?;
+        recovered.push(gc_action(&id, &temp));
+    }
+    Ok(recovered)
+}
+
+fn gc_action(id: &str, path: &Path) -> String {
+    format!("recover interrupted slot definition {id}: {}", path.display())
+}
+
+pub(super) fn pending_xml(root: &Path, id: &str, event: &Value) -> Option<PathBuf> {
+    let job = id.strip_prefix("evidence/jobs/")?;
+    let path = Path::new(event["define_xml"].as_str()?);
+    let slot = super::SLOTS[1..]
+        .iter()
+        .find(|slot| path == root.join("slots").join(slot).join("domain.xml.tmp"))?;
+    if event["kind"] == "evidence"
+        && matches!(event["op"].as_str(), Some("intent" | "failed"))
+        && slot_define_argv(slot, job).is_ok()
+    {
+        Some(path.into())
+    } else {
+        None
+    }
+}
+
+pub fn display_slot(
+    root: &Path,
+    commands: &mut impl Commands,
+    state: &Ledger,
+    slot: &str,
+    display: &str,
+) -> io::Result<Value> {
+    if !custody_taken(state) {
+        return Err(refuse("custody not taken (10.2)"));
+    }
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    if config["slots"][slot]["mdev"].as_str().is_none() {
+        return Err(refuse("slot is not configured"));
+    }
+    let domain = format!("vgpu-round-{slot}");
+    if ![format!("slot/{slot}"), format!("domain/{domain}")]
+        .iter()
+        .all(|id| state.get(id).is_some_and(super::live))
+    {
+        return Err(refuse("slot is not defined"));
+    }
+    let checked = status(commands, state, slot)?;
+    if checked.domain_state != "shut off" {
+        return Err(refuse("slot must be shut off"));
+    }
+    let uuid = output(commands, &["virsh", "domuuid", &domain])?;
+    let before = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
+    let document = Document::parse(&before).map_err(io::Error::other)?;
+    check_identity(document.root_element(), &domain, uuid.trim())?;
+    let intended = display_xml(&before, document.root_element(), display)?;
+    let temp = available_xml(root, state, slot)?;
+    let after = redefine(commands, &domain, &temp, &intended)?;
+    let intended = Document::parse(&intended).map_err(io::Error::other)?;
+    let actual = Document::parse(&after).map_err(io::Error::other)?;
+    if !same_definition(intended.root_element(), actual.root_element()) {
+        return Err(io::Error::other(
+            "inactive slot display differs from the submitted definition",
+        ));
+    }
+    Ok(json!({"message":format!("{slot}: redefined {domain} with display {display} (uuid {})", uuid.trim())}))
+}
+
+fn display_xml(xml: &str, domain: Node<'_, '_>, display: &str) -> io::Result<String> {
+    let (video, attributes) = match display {
+        "vga" => (
+            concat!(
+                "<video>\n",
+                "      <model type='vga' vram='16384' heads='1' primary='yes'/>\n",
+                "      <address type='pci' domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>\n",
+                "    </video>"
+            ),
+            " display='off'",
+        ),
+        "ramfb" => (
+            "<video>\n      <model type='none'/>\n    </video>",
+            " display='on' ramfb='on'",
+        ),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected vga or ramfb")),
+    };
+    let devices = domain.children().find(|node| node.has_tag_name("devices"));
+    let unique = |tag, kind: Option<&str>| {
+        let mut nodes = devices
+            .into_iter()
+            .flat_map(|node| node.children())
+            .filter(|node| node.has_tag_name(tag) && kind.is_none_or(|kind| node.attribute("type") == Some(kind)));
+        let node = nodes.next().filter(|_| nodes.next().is_none());
+        node.ok_or_else(|| io::Error::other(format!("expected exactly one {tag} in inactive XML")))
+    };
+    let old_video = unique("video", None::<&str>)?;
+    let mdev = unique("hostdev", Some("mdev"))?;
+    // Edit only the video element and the mediated device's display attributes.
+    let mut tag = String::new();
+    tag.push_str("<hostdev");
+    for attr in mdev
+        .attributes()
+        .filter(|attr| !matches!(attr.name(), "display" | "ramfb"))
+    {
+        tag.push(' ');
+        tag.push_str(&xml[attr.range()]);
+    }
+    tag.push_str(attributes);
+    tag.push('>');
+    let start = mdev.range().start;
+    let end = mdev
+        .attributes()
+        .next_back()
+        .map_or(start + "<hostdev".len(), |attr| attr.range().end);
+    let end = end + xml[end..mdev.range().end].find('>').unwrap() + 1;
+    let mut edits = [(old_video.range(), video), (start..end, tag.as_str())];
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut result = xml.to_owned();
+    for (range, replacement) in edits {
+        result.replace_range(range, replacement);
+    }
+    Ok(result)
 }
 
 fn check_identity(domain_xml: Node<'_, '_>, domain: &str, uuid: &str) -> io::Result<()> {

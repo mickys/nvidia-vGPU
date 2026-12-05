@@ -436,7 +436,7 @@ lines = 708
 purpose = "Test c04 mutation and custody protocol against simulated host observations."
 callers = []
 dest_kind = "tool-command"
-dest_detail = "Host lifecycle and runner relay landed. PT-18, PT-29 and PT-32 still own disposition of broker-only keeper, epoch and TPM provenance cases."
+dest_detail = "Host lifecycle and runner relay landed. Card #524 covers managed project placement with slot_define_preserves_approved_top_level_partition and admission_requires_approved_partition_for_running_and_starting_slots. Remaining broker cases require separate disposition."
 owner_card = "PT-39"
 status = "open"
 
@@ -471,7 +471,7 @@ lines = 1243
 purpose = "Exercise round lifecycle and recovery against a temporary root and simulated host."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. PT-18 and PT-29 still own remaining case mapping for base and slot/TPM lifecycle."
+dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. Card #524 covers slot display and recovery with test_slot_display_redefines_only_that_slot, test_slot_display_refusals, test_interrupted_define_xml_is_ledgered_and_collectible and slot_define_cancellation_records_failed_job_evidence. Remaining base and child lifecycle cases are open."
 owner_card = "PT-39"
 status = "open"
 
