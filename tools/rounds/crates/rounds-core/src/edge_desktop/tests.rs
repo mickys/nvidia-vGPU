@@ -104,7 +104,10 @@ impl ManagedWorker for Fake {
                 use_gl: Some("angle".into()),
             }],
             gpu_engine_and_dxgi: json!({"adapter":"WARP"}),
-            system_info: Some(json!({"result":{"gpu":{"auxAttributes":{"maxMsaaSamples":16}}}})),
+            system_info: SystemInfo {
+                start_id,
+                result: json!({"gpu":{"auxAttributes":{"maxMsaaSamples":16}}}),
+            },
         })
     }
 
@@ -209,7 +212,7 @@ fn legacy_display2_control_and_bad_pixels() {
         assert_eq!(report.activity.gpu_processes[0].use_gl.as_deref(), Some("angle"));
         assert_eq!(report.activity.gpu_engine_and_dxgi["adapter"], "WARP");
         assert_eq!(
-            report.activity.system_info.unwrap()["result"]["gpu"]["auxAttributes"]["maxMsaaSamples"],
+            report.activity.system_info.result["gpu"]["auxAttributes"]["maxMsaaSamples"],
             16
         );
         assert_eq!(report.captures.len(), 10);
@@ -251,4 +254,32 @@ fn refuses_stale_window_and_tampered_stream_and_stops_once() {
         assert_eq!(fake.shots, 1);
         assert_eq!(fake.events.iter().filter(|&&event| event == "stop").count(), 1);
     }
+}
+
+#[test]
+fn counts_every_pixel_outside_the_selected_display() {
+    // Crop two rows off the background sample; all remaining pixels match.
+    let original = replay_pixels(0);
+    let (width, _, rgb) = png::read_rgb(&original).unwrap();
+    let cropped_height = 430;
+    let cropped: Vec<_> = rgb[..width * cropped_height]
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0], 0])
+        .collect();
+    let mut bytes = Vec::new();
+    png::write_bgrx(&mut bytes, width as u32, cropped_height as u32, &cropped).unwrap();
+    let capture = judge(
+        StreamZero {
+            byte_count: bytes.len() as u64,
+            sha256: sha256(bytes.as_slice()).unwrap(),
+            bytes,
+        },
+        &Display {
+            height: cropped_height as u32,
+            ..display()
+        },
+    )
+    .unwrap();
+    assert_eq!(capture.origin, Some((6, 12)));
+    assert_eq!(capture.wrong, [("background", 1040)]);
 }

@@ -165,6 +165,16 @@ impl<T: Read + Write> Client<T> {
         self.call_inner(op, args, timeout_ms, transfers, None, event)
     }
 
+    pub(crate) fn call_with_limit(
+        &mut self,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+        deadline: Instant,
+    ) -> io::Result<Result<Value, Refusal>> {
+        self.call_inner(op, args, timeout_ms, Transfers::default(), Some(deadline), |_| Ok(()))
+    }
+
     /// Calls a binding operation within the shared step deadline, including
     /// request transmission and the normal relay grace period.
     #[cfg(unix)]
@@ -175,7 +185,7 @@ impl<T: Read + Write> Client<T> {
         timeout_ms: u64,
         deadline: Instant,
     ) -> io::Result<Result<Value, Refusal>> {
-        self.call_inner(op, args, timeout_ms, Transfers::default(), Some(deadline), |_| Ok(()))
+        self.call_with_limit(op, args, timeout_ms, deadline)
     }
 
     fn call_inner(

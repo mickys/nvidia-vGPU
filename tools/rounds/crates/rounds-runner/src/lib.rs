@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod edge_activity;
 pub mod portable;
 
 use rounds_core::runner_client::{Stream, send_stream};

@@ -47,7 +47,7 @@ pub struct Display {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Process {
     pub pid: u32,
     pub birth_filetime: u64,
@@ -80,19 +80,63 @@ pub struct StreamZero {
     pub byte_count: u64,
 }
 
+#[derive(Deserialize)]
 pub struct GpuProcess {
     pub process: Process,
     pub modules: Vec<String>,
     pub use_gl: Option<String>,
 }
 
+#[derive(Deserialize)]
 pub struct Activity {
     pub boot: String,
     pub session_id: u32,
     pub profile_root: Process,
     pub gpu_processes: Vec<GpuProcess>,
     pub gpu_engine_and_dxgi: Value,
-    pub system_info: Option<Value>,
+    pub system_info: SystemInfo,
+}
+
+/// Edge diagnostic attached to the managed desktop activity result.
+#[derive(Deserialize, serde::Serialize)]
+pub struct SystemInfo {
+    pub start_id: u64,
+    pub result: Value,
+}
+
+impl SystemInfo {
+    pub fn matches(&self, start_id: u64) -> bool {
+        self.start_id == start_id && self.result["gpu"].is_object()
+    }
+}
+
+/// Read the §9.4.9 activity projection from the existing runner transport.
+pub fn runner_activity(
+    client: &mut crate::runner_client::Client<impl io::Read + io::Write>,
+    start_id: u64,
+    deadline: Instant,
+) -> io::Result<Activity> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout_ms = remaining.as_millis().min(15_000) as u64;
+    if timeout_ms == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Edge activity deadline expired",
+        ));
+    }
+    let reply = client
+        .call_with_limit(
+            "desktop",
+            serde_json::json!({"observe":"activity","start_id":start_id}),
+            timeout_ms,
+            deadline,
+        )?
+        .map_err(|error| io::Error::other(error.message))?;
+    let activity: Activity = serde_json::from_value(reply)?;
+    if !activity.system_info.matches(start_id) {
+        return Err(invalid("Edge SystemInfo activity identity mismatch"));
+    }
+    Ok(activity)
 }
 
 pub struct Report {
@@ -181,7 +225,8 @@ fn observe(
     }
     worker.delay(settle, deadline)?;
     let activity = worker.activity(launch.start_id, deadline)?;
-    if activity.boot != launch.boot
+    if !activity.system_info.matches(launch.start_id)
+        || activity.boot != launch.boot
         || activity.session_id != launch.session_id
         || !matches_pin(&activity.profile_root, pin)
         || activity.gpu_processes.iter().any(|gpu| !matches_pin(&gpu.process, pin))
