@@ -1,0 +1,3 @@
+`tools/check_desktop_updates.ps1` matched 85 of 85 captures after the first and
+the fifth boot (both B); as card #41 notes, it reads the compositor's output, so
+it cannot show what the flipped buffer held.

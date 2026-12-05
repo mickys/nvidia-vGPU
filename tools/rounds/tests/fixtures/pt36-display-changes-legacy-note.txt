@@ -1,0 +1,11 @@
+## Result
+
+The vGPU output offers **800x600, 1024x768, 1280x800 and 1920x1080** at 60 Hz (before: 800x600 only). On trial 5316
+(`72cab185` plus this change), `ChangeDisplaySettingsExW` to each new mode returned 0, `check_desktop_updates.ps1`
+matched 85 of 85 captures at the new size, and switching back returned 0. 640x480, which is not offered, is still
+refused (-2). Results were the same with desktop flipping off (the default) and on. With it on, DWM flipped three
+buffers in every mode with no blit (130, 143, 130 and 128 flip events; each flip rectangle is the mode's size).
+`tools/check_display_changes.ps1` still ends FAIL there because its clone topology step returns 31, as before this
+change (card #45).
+
+**With the vGPU as the only active display, Windows now picks 1024x768**, not 800x600.
