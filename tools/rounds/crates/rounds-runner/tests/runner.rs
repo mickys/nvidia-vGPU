@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod firefox_checkpoint;
 use rounds_core::runner_client::{Client, Transfers};
 use rounds_core::runner_session::{ErrorCode, Hello, SessionIds, WorkVolume, request};
 use rounds_core::runner_wire::{Frame, MAX_DATA_PAYLOAD};
@@ -125,6 +126,16 @@ impl Platform for Fixture {
                 pid: 41,
                 birth_filetime: 501,
             } if self.browser == Some(start_id) => Ok(json!({"modules":[]})),
+            DesktopObservation::Invoke { start_id, hwnd } if self.browser == Some(start_id) => {
+                let (pid, birth, live) = match hwnd {
+                    41 => (41, 501, true),
+                    42 => (41, 502, true),
+                    43 => (45, 501, true),
+                    _ => (41, 501, false),
+                };
+                rounds_runner::qualification::verify_window_owner(pid, birth, 41, 501, live)?;
+                Ok(json!({"invoked":true,"utc":"2026-12-03T00:00:00Z"}))
+            }
             _ => Err(Failure::new(ErrorCode::NotFound, "unknown process birth")),
         }
     }
@@ -831,6 +842,18 @@ fn managed_browser_terminal_owns_output_and_observations_require_birth() {
                 )
                 .unwrap();
             assert_eq!(reply.is_ok(), birth == 501);
+        }
+        for hwnd in [41, 42, 43, 44] {
+            let reply = client
+                .call(
+                    "desktop",
+                    json!({"observe":"invoke","start_id":1,"hwnd":hwnd}),
+                    1000,
+                    Transfers::default(),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(reply.is_ok(), hwnd == 41);
         }
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();

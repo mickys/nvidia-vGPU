@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod portable;
+pub mod qualification;
 
 use rounds_core::runner_client::{Stream, send_stream};
 use rounds_core::runner_proto::upload_streams;
@@ -108,7 +109,7 @@ struct BrowserTerminal {
     start_id: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct BrowserLauncher {
     pub session_id: u32,
     pub image: String,
