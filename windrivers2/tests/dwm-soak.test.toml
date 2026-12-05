@@ -1,0 +1,17 @@
+schema = 1
+name = "dwm-soak"
+qualification = "dwm-soak"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+timeout_s = 600
+risk = "user-mode"
+judged = []
+cards = [500, 523]
+cold = true
+steps = []
+collectors = ["dwm_soak"]

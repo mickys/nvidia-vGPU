@@ -1291,9 +1291,11 @@ lines = 83
 purpose = "Run a paint probe on the current desktop and retain recoverable evidence."
 callers = []
 dest_kind = "guest-runner"
+# Offline evidence: repository_dwm_and_paint_select_approved_artifacts, registered_paint_uses_wire_preflight_before_exec,
+# registered_paint_runs_manifest_soak_before_exec and paint_wire_replays_pt39_18.
 dest_detail = "rounds run desktop paint qualification plan"
 owner_card = "PT-36"
-status = "open"
+status = "ported"
 
 [[script]]
 path = "windrivers2/tools/run_desktop_paint_guest.py"

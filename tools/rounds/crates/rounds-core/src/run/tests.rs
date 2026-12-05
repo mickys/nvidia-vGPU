@@ -1270,6 +1270,23 @@ fn qualification_fake_dispatch() {
 }
 
 #[test]
+fn repository_dwm_and_paint_select_approved_artifacts() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+    for (name, cold, programs) in [
+        ("dwm-soak", true, BTreeSet::new()),
+        ("desktop-paint", false, BTreeSet::from([PAINT])),
+    ] {
+        let plan = plans(source, Selection::Tests(name), None, false)
+            .unwrap()
+            .remove("default")
+            .unwrap();
+        assert_eq!(plan.tests(), [name]);
+        assert_eq!(plan.cold, cold);
+        assert_eq!(plan.programs(), programs);
+    }
+}
+
+#[test]
 fn dwm_soak_ordinary_manifest_dispatch() {
     for (case, status, test, collector) in [
         (Q::DwmPass, Status::Pass, TestStatus::Pass, Some("pass")),

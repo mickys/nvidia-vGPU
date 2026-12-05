@@ -27,6 +27,7 @@ osvgpu-d3d11-srgb-test.exe
 osvgpu-d3d11-staging-mip-copy-test.exe
 osvgpu-d3d11-surface-test.exe
 osvgpu-dcomp-surface-update-test.exe
+osvgpu-desktop-paint.exe
 osvgpu-display-modes-test.exe
 osvgpu-dxgi-resize-lifetime-test.exe
 osvgpu-graphics-clear-test.exe
