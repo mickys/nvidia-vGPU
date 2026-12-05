@@ -89,6 +89,7 @@ struct Fake {
     fail_if_converted: bool,
     pending: Value,
     registry: BTreeMap<String, u32>,
+    image_info: BTreeMap<PathBuf, String>,
 }
 
 impl Fake {
@@ -127,6 +128,7 @@ impl Fake {
             fail_if_converted: false,
             pending: Value::Null,
             registry: BTreeMap::new(),
+            image_info: BTreeMap::new(),
         }
     }
 
@@ -345,6 +347,9 @@ impl Commands for Fake {
             ["systemctl", "is-active", "--quiet", _] => reply(0, ""),
             ["systemctl", "is-active", _] => reply(3, ""),
             ["systemctl", "stop" | "reset-failed", _] => reply(0, ""),
+            ["qemu-img", "info", "-U", "--output=json", file] => {
+                reply(0, self.image_info.get(Path::new(file)).map_or("{}", String::as_str))
+            }
             ["qemu-img", "create", .., file] | ["qemu-img", "convert", .., file] => {
                 fs::write(file, b"qcow fixture")?;
                 reply(0, "")
@@ -602,6 +607,96 @@ fn balloon_media_build_converts_and_can_be_published_separately() {
     let (exit, _) = dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false).unwrap();
     assert_eq!(exit, 0);
     assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "published");
+}
+
+#[test]
+fn test_retention_keeps_two_and_respects_backing() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    fixture(root);
+    let bases = root.join("bases");
+    let list_bases = || {
+        let mut names: Vec<_> = fs::read_dir(&bases)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        json!(names)
+    };
+    fs::write(
+        root.join("ledger.jsonl"),
+        "{\"id\":\"custody/rounds\",\"kind\":\"custody\",\"op\":\"created\",\"seq\":1}\n",
+    )
+    .unwrap();
+    let mut journal = lifecycle::Journal::open(root).unwrap();
+    for id in ["b0001", "b0002", "b0003"] {
+        let dir = bases.join(id);
+        if id != "b0003" {
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("disk.qcow2"), b"fixture").unwrap();
+        }
+        journal
+            .append("base", &format!("base/{id}"), "published", json!({"path":dir}))
+            .unwrap();
+    }
+    drop(journal);
+
+    let legacy: Vec<Value> = include_str!("../../../tests/fixtures/base/retention-legacy.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reference = legacy
+        .iter()
+        .find(|row| {
+            row["stdout"]
+                .as_str()
+                .is_some_and(|s| s.contains("full-backing-filename"))
+        })
+        .unwrap();
+    let overlay = PathBuf::from(
+        reference["argv"][4]
+            .as_str()
+            .unwrap()
+            .replace("<root>", root.to_str().unwrap()),
+    );
+    fs::write(&overlay, b"unledgered overlay").unwrap();
+    let (mut fake, thread) = with_runner(root, false);
+    fake.image_info.insert(
+        overlay.clone(),
+        reference["stdout"]
+            .as_str()
+            .unwrap()
+            .replace("<root>", root.to_str().unwrap()),
+    );
+    let result = run_adapter(root, &mut fake, true);
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    // The scan protects b0001 even though its overlay is inside a different retirement candidate.
+    assert_eq!(list_bases(), json!(["b0001", "b0003", "b0004"]));
+    assert!(!overlay.exists());
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0002"]["op"], "removed");
+
+    // A prior attempt may have removed the directory before recording completion.
+    lifecycle::Journal::open(root)
+        .unwrap()
+        .append("base", "base/b0099", "removing", json!({"path":bases.join("b0099")}))
+        .unwrap();
+
+    let (exit, _) = dispatch(root, &["base", "publish", "b0004"], &mut fake, &|| false).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(list_bases(), legacy.last().unwrap()["bases"]);
+    let state = lifecycle::read_state(root).unwrap();
+    for id in ["base/b0001", "base/b0002", "base/b0099"] {
+        assert_eq!(state[id]["op"], "removed");
+    }
+    let ledger = fs::read_to_string(root.join("ledger.jsonl")).unwrap();
+    let transitions: Vec<_> = ledger
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["id"] == "base/b0001")
+        .map(|row| row["op"].clone())
+        .collect();
+    assert_eq!(transitions, ["published", "removing", "removed"]);
 }
 
 #[test]

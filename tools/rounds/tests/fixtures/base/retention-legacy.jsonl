@@ -1,0 +1,33 @@
+{"publish": "b0001"}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"stdout": "imported b0001\npublished b0001\n", "bases": ["b0001"]}
+{"publish": "b0002"}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"stdout": "imported b0002\npublished b0002\n", "bases": ["b0001", "b0002"]}
+{"publish": "b0003"}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0003/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0003/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0003/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/user.qcow2"], "exit": 0, "stdout": "{\"full-backing-filename\": \"<root>/bases/b0001/disk.qcow2\"}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"stdout": "imported b0003\npublished b0003\nkeep base/b0001: still backs <root>/bases/b0002/user.qcow2\n", "bases": ["b0001", "b0002", "b0003"]}
+{"publish": "b0004"}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0004/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0004/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0004/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0003/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0003/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0002/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/disk.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"argv": ["qemu-img", "info", "-U", "--output=json", "<root>/bases/b0001/work.qcow2"], "exit": 0, "stdout": "{}", "stderr": ""}
+{"stdout": "imported b0004\npublished b0004\nretire base/b0001 at <root>/bases/b0001\nretire base/b0002 at <root>/bases/b0002\n", "bases": ["b0003", "b0004"]}
