@@ -572,7 +572,7 @@ fn dispatch_inner(
                 .then(|| lifecycle::lock(&dir.join("slot.json"), Duration::from_secs(30), cancelled))
                 .transpose()?;
             let _ledger = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(30), cancelled)?;
-            permit::preflight(commands)?;
+            permit::preflight(root, commands)?;
             let state = lifecycle::read_state(root)?;
             Ok((0, json!(permit::Scope::read(&state, slot))))
         }
@@ -888,7 +888,7 @@ fn child(
     let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
     let mut journal = lifecycle::Journal::open(root)?;
     if matches!(action, "reset" | "release") {
-        permit::consume(&mut commands, &dir, &mut journal, slot, action, authorization)?;
+        permit::consume(&mut commands, root, &dir, &mut journal, slot, action, authorization)?;
     }
     if action == "release" {
         let id = format!("child/rounds/{slot}");

@@ -7,15 +7,63 @@ const NAMESPACE: &str = "rounds-child-release";
 const PRINCIPAL: &str = "rounds-scheduler";
 const SIGNERS: &str = "/etc/rounds/scheduler-signers";
 
-pub(super) fn preflight(commands: &mut impl Commands) -> io::Result<()> {
-    let reply = commands.run_with_timeout(
-        &["ssh-keygen", "-Y", "match-principals", "-I", PRINCIPAL, "-f", SIGNERS],
-        CRYPTO_TIMEOUT,
-    )?;
-    if reply.exit != Some(0) {
-        return Err(lifecycle::refuse(
-            "configure the rounds-scheduler principal in /etc/rounds/scheduler-signers",
-        ));
+fn signers(root: &Path) -> PathBuf {
+    #[cfg(test)]
+    if root != Path::new("/mnt/vgpu") {
+        return root.join("allowed");
+    }
+    let _ = root;
+    PathBuf::from(SIGNERS)
+}
+
+pub(super) fn preflight(root: &Path, commands: &mut impl Commands) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let denied = || lifecycle::refuse("configure the rounds-scheduler principal in /etc/rounds/scheduler-signers");
+    let path = signers(root);
+    let owner = if cfg!(test) && path != Path::new(SIGNERS) {
+        fs::metadata(root)?.uid()
+    } else {
+        0
+    };
+    let metadata = fs::symlink_metadata(&path).map_err(|_| denied())?;
+    if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 || metadata.mode() & 0o400 == 0 {
+        return Err(denied());
+    }
+    let contents = fs::read_to_string(path).map_err(|_| denied())?;
+    let mut found = false;
+    for line in contents.lines().map(|line| line.trim_start_matches([' ', '\t'])) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split([' ', '\t']).filter(|field| !field.is_empty());
+        let (Some(principal), Some(kind), Some(key)) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(denied());
+        };
+        // Accept literal principals and bare public keys. OpenSSH's fingerprint
+        // command checks the key encoding and algorithm without SSHSIG discovery.
+        if !principal
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte))
+            || kind.chars().chain(key.chars()).any(char::is_whitespace)
+            || commands
+                .run_with_input(
+                    &["/usr/bin/ssh-keygen", "-l", "-f", "/dev/stdin"],
+                    format!("{kind} {key}\n").as_bytes(),
+                    CRYPTO_TIMEOUT,
+                )?
+                .exit
+                != Some(0)
+        {
+            return Err(denied());
+        }
+        if found && principal == PRINCIPAL {
+            return Err(denied());
+        }
+        found |= principal == PRINCIPAL;
+    }
+    if !found {
+        return Err(denied());
     }
     Ok(())
 }
@@ -115,6 +163,7 @@ pub(crate) fn issue_with_key(
 
 pub(super) fn consume(
     commands: &mut impl Commands,
+    root: &Path,
     dir: &Path,
     journal: &mut lifecycle::Journal,
     slot: &str,
@@ -145,6 +194,7 @@ pub(super) fn consume(
             return Err(denied());
         }
     }
+    preflight(root, commands)?;
     let path = dir.join("release-permit.sig");
     match fs::remove_file(&path) {
         Ok(()) => (),
@@ -159,7 +209,7 @@ pub(super) fn consume(
         .open(&path)?;
     let result = file
         .write_all(signature.as_bytes())
-        .and_then(|()| verify(commands, &path, body));
+        .and_then(|()| verify(commands, &signers(root), &path, body));
     fs::remove_file(&path)?;
     if result?.exit != Some(0) || !fresh(permit.issued_us)? {
         return Err(denied());
@@ -176,14 +226,14 @@ fn fresh(issued_us: u64) -> io::Result<bool> {
     Ok(now_us()?.checked_sub(issued_us).is_some_and(|age| age < TTL_US))
 }
 
-fn verify(commands: &mut impl Commands, signature: &Path, body: &str) -> io::Result<Exchange> {
+fn verify(commands: &mut impl Commands, signers: &Path, signature: &Path, body: &str) -> io::Result<Exchange> {
     commands.run_with_input(
         &[
-            "ssh-keygen",
+            "/usr/bin/ssh-keygen",
             "-Y",
             "verify",
             "-f",
-            SIGNERS,
+            signers.to_str().ok_or_else(usage_path)?,
             "-I",
             PRINCIPAL,
             "-n",
@@ -212,8 +262,11 @@ mod tests {
         }
 
         fn run_with_input(&mut self, argv: &[&str], input: &[u8], timeout: Duration) -> io::Result<Exchange> {
+            if argv.get(1) == Some(&"-l") {
+                return Live.run_with_input(argv, input, timeout);
+            }
             assert_eq!(timeout, CRYPTO_TIMEOUT);
-            assert_eq!(&argv[..3], ["ssh-keygen", "-Y", "verify"]);
+            assert_eq!(&argv[..3], ["/usr/bin/ssh-keygen", "-Y", "verify"]);
             self.verified.set(self.verified.get() + 1);
             let signature = fs::read(argv.last().unwrap())?;
             Ok(Exchange {
@@ -233,6 +286,11 @@ mod tests {
         for path in [root.join("ledger.lock"), dir.join("slot.json")] {
             fs::write(path, b"").unwrap();
         }
+        fs::write(
+            signers(&root),
+            "rounds-scheduler ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFthp6U1nBd8AS0CCbPIF0+CPMdCQknhwMk4P3I3yHio\n",
+        )
+        .unwrap();
         let ledger = root.join("ledger.jsonl");
         fs::write(
             &ledger,
@@ -276,7 +334,7 @@ mod tests {
             ("c01", "reset", Some((body.as_str(), "forged signature"))),
         ] {
             assert_eq!(
-                consume(&mut fake, &dir, &mut journal, slot, action, auth)
+                consume(&mut fake, &root, &dir, &mut journal, slot, action, auth)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::PermissionDenied
@@ -294,6 +352,7 @@ mod tests {
             assert_eq!(
                 consume(
                     &mut fake,
+                    &root,
                     &dir,
                     &mut journal,
                     "c01",
@@ -306,12 +365,12 @@ mod tests {
             );
         }
         assert_eq!(fake.verified.get(), 1);
-        consume(&mut fake, &dir, &mut journal, "c01", "reset", valid).unwrap();
+        consume(&mut fake, &root, &dir, &mut journal, "c01", "reset", valid).unwrap();
         assert_eq!(fake.verified.get(), 2);
         // Reopening reproduces a process restart after consuming the token.
         let mut journal = lifecycle::Journal::open(&root).unwrap();
         assert_eq!(
-            consume(&mut fake, &dir, &mut journal, "c01", "reset", valid)
+            consume(&mut fake, &root, &dir, &mut journal, "c01", "reset", valid)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
