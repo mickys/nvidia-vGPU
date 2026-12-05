@@ -104,11 +104,18 @@ fn bound_driver_version<'a>(lines: &[&'a str], installed: &str) -> Option<&'a st
     None
 }
 
+#[derive(Clone, Copy)]
+pub enum ProblemCodePolicy {
+    Legacy,
+    Dwm,
+}
+
 pub fn inventory(
     raw: &str,
     interfaces: Option<&Interfaces>,
     enumerated: Result<BTreeSet<String>, i32>,
     mut open: impl FnMut(&str) -> Result<String, i32>,
+    problem_codes: ProblemCodePolicy,
 ) -> Value {
     let mut adapters = Vec::new();
     let mut matched = BTreeSet::new();
@@ -137,17 +144,22 @@ pub fn inventory(
             .unwrap();
         let inf = field(&block, "Driver Name");
         let hardware = id.to_ascii_uppercase();
-        let problem = if let Some(raw) = field(&block, "Problem Code") {
-            let code = raw.split_whitespace().next().unwrap_or_default();
+        let reported = field(&block, "Problem Code");
+        let code = reported.and_then(|raw| {
+            let code = raw.split_whitespace().next()?;
             code.strip_prefix("0x")
                 .map_or_else(|| code.parse(), |hex| u32::from_str_radix(hex, 16))
                 .ok()
-        } else {
-            match field(&block, "Status") {
+        });
+        let status = field(&block, "Status");
+        let problem = match problem_codes {
+            ProblemCodePolicy::Legacy => Some(code.unwrap_or(if status == Some("Disabled") { 22 } else { 0 })),
+            ProblemCodePolicy::Dwm if reported.is_some() => code,
+            ProblemCodePolicy::Dwm => match status {
                 Some("Started") => Some(0),
                 Some("Disabled") => Some(22),
                 _ => None,
-            }
+            },
         };
         let (luid, luid_error) = match &enumerated {
             Ok(enumerated) => join(id, interfaces, enumerated, &mut open),
@@ -188,7 +200,13 @@ mod tests {
         assert_eq!(bad, 1);
         let id = r"PCI\VEN_10DE&DEV_1234&SUBSYS_12345678\0";
         let enumerate = || BTreeSet::from([A.into(), B.into()]);
-        let result = inventory(DEVICES, Some(&interfaces), Ok(enumerate()), |_| Ok(A.into()));
+        let result = inventory(
+            DEVICES,
+            Some(&interfaces),
+            Ok(enumerate()),
+            |_| Ok(A.into()),
+            ProblemCodePolicy::Legacy,
+        );
         assert_eq!(result["adapters"][0]["vendor_id"], "10DE");
         assert_eq!(result["adapters"][0]["luid"], A);
         assert_eq!(result["adapters"][0]["luid_error"], Value::Null);
@@ -236,7 +254,13 @@ Driver Version: 01/01/2026 9.9.9.9
 
 Driver Name: OEM10.inf
 Driver Version: 01/02/2026 1.2.3.4";
-        let result = inventory(devices, None, Ok(BTreeSet::new()), |_| unreachable!());
+        let result = inventory(
+            devices,
+            None,
+            Ok(BTreeSet::new()),
+            |_| unreachable!(),
+            ProblemCodePolicy::Legacy,
+        );
         let adapters = result["adapters"].as_array().unwrap();
         assert_eq!(adapters.len(), 2);
         let target = &adapters[0];
@@ -251,11 +275,54 @@ Driver Version: 01/02/2026 1.2.3.4";
     }
 
     #[test]
+    fn generic_adapter_inventory_preserves_legacy_problem_code_fallback() {
+        for (fields, expected) in [
+            ("", 0),
+            ("Status: Disconnected", 0),
+            ("Status: Started\nProblem Code: unknown", 0),
+            ("Status: Disabled", 22),
+            ("Status: Disabled\nProblem Code: unknown", 22),
+            ("Status: Disabled\nProblem Code: 0x2B", 43),
+        ] {
+            let raw = format!("Instance ID: PCI\\TEST\n{fields}");
+            let result = inventory(
+                &raw,
+                None,
+                Ok(BTreeSet::new()),
+                |_| unreachable!(),
+                ProblemCodePolicy::Legacy,
+            );
+            assert_eq!(result["adapters"][0]["problem_code"], expected, "{fields}");
+        }
+    }
+
+    #[test]
     fn dwm_adapter_inventory_preserves_missing_problem_code() {
-        for status in ["Status: Started\nProblem Code: unknown", "Status: Disconnected"] {
-            let raw = format!("Instance ID: PCI\\TEST\n{status}");
-            let result = inventory(&raw, None, Ok(BTreeSet::new()), |_| unreachable!());
-            assert!(result["adapters"][0]["problem_code"].is_null());
+        use crate::dwm::identity::installed_driver;
+        for (fields, expected) in [
+            ("", None),
+            ("Status: Disconnected", None),
+            ("Status: Started\nProblem Code: unknown", None),
+            ("Status: Disabled\nProblem Code: unknown", None),
+            ("Status: Started", Some(0)),
+            ("Status: Disabled", Some(22)),
+            ("Status: Disconnected\nProblem Code: 0x2B", Some(43)),
+        ] {
+            let instance = r"PCI\TEST";
+            let raw = format!("Instance ID: {instance}\nDriver Version: 1.2.3.4\n{fields}");
+            let result = inventory(
+                &raw,
+                None,
+                Ok(BTreeSet::new()),
+                |_| unreachable!(),
+                ProblemCodePolicy::Dwm,
+            );
+            assert_eq!(result["adapters"][0]["problem_code"], json!(expected), "{fields}");
+            assert_eq!(
+                installed_driver(&result, instance).ok().map(|(_, _, code)| code),
+                expected,
+                "{fields}"
+            );
         }
     }
 
@@ -264,7 +331,13 @@ Driver Version: 01/02/2026 1.2.3.4";
         let devices = "Instance ID: PCI\\VEN_10DE&DEV_1234\\0\nDriver Name: oem27.inf\n\nMatching Drivers:\n\
             Driver Name: oem99.inf\nDriver Version: 12/01/2026 9.9.9.9\n\n\
             Driver Name: OEM27.inf\nDriver Version: 12/03/2026 1.2.3.4";
-        let result = inventory(devices, None, Err(0xc0000023_u32 as i32), |_| unreachable!());
+        let result = inventory(
+            devices,
+            None,
+            Err(0xc0000023_u32 as i32),
+            |_| unreachable!(),
+            ProblemCodePolicy::Legacy,
+        );
         let driver = &result["adapters"][0];
         assert_eq!(driver["driver_version"], "1.2.3.4");
         assert_eq!(driver["driver_store_path"], Value::Null);

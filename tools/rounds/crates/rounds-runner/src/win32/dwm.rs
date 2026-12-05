@@ -61,7 +61,7 @@ impl Windows {
         use rounds_core::collectors::{ci_bookmark::filetime_utc, dwm_soak::managed::event_samples};
         let boot_utc = identity::boot_utc(boot_start, desktop::now())
             .map_err(|error| Failure::new(ErrorCode::BadRequest, error.to_string()))?;
-        let adapters = luid::query(self, received, timeout)?;
+        let adapters = luid::query(self, received, timeout, rounds_runner::adapters::ProblemCodePolicy::Dwm)?;
         let (observed_id, driver_version, problem_code) = identity::installed_driver(&adapters, instance_id)?;
         let dwm = desktop::dwm_processes(false)?;
         let counters = self.successful(

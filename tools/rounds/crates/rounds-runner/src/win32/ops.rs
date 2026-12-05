@@ -475,7 +475,13 @@ impl Windows {
             }
             "adapters" => {
                 let _: Empty = arguments(args)?;
-                luid::query(self, started, timeout).map(Reply::from)
+                luid::query(
+                    self,
+                    started,
+                    timeout,
+                    rounds_runner::adapters::ProblemCodePolicy::Legacy,
+                )
+                .map(Reply::from)
             }
             "screenshot" => capture::screenshot(self, id, arguments(args)?, started, timeout),
             "desktop" if args == json!({"paint_displays":true}) => {

@@ -2715,7 +2715,7 @@ mod luid {
     use super::ops::text;
     use super::*;
     use rounds_core::runner_session::ErrorCode;
-    use rounds_runner::adapters::{inventory, parse_interfaces};
+    use rounds_runner::adapters::{ProblemCodePolicy, inventory, parse_interfaces};
     use std::collections::BTreeSet;
 
     #[repr(C)]
@@ -2818,7 +2818,12 @@ mod luid {
         Ok(args.luid.wire())
     }
 
-    pub(super) fn query(guest: &mut Windows, started: Instant, timeout: Duration) -> Result<Value, Failure> {
+    pub(super) fn query(
+        guest: &mut Windows,
+        started: Instant,
+        timeout: Duration,
+        problem_codes: ProblemCodePolicy,
+    ) -> Result<Value, Failure> {
         let args = ["/enum-devices", "/class", "Display", "/drivers", "/deviceids"];
         let devices = guest.successful("pnputil.exe", args.map(str::to_owned).to_vec(), started, timeout)?;
         let args = [
@@ -2858,7 +2863,13 @@ mod luid {
                 .logs
                 .push(format!("D3DKMTEnumAdapters2 failed with 0x{:08x}", status as u32));
         }
-        Ok(inventory(&text(&devices.stdout), interfaces.as_ref(), enumerated, open))
+        Ok(inventory(
+            &text(&devices.stdout),
+            interfaces.as_ref(),
+            enumerated,
+            open,
+            problem_codes,
+        ))
     }
 }
 

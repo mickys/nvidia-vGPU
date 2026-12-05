@@ -151,6 +151,14 @@ mod tests {
     }
 
     #[test]
+    fn event_rejects_unexpected_empty_root() {
+        assert!(event_samples("<Unexpected/>", "<Events/>", window()).is_err());
+        assert!(event_samples("<Events/>", "<Unexpected/>", window()).is_err());
+        let (application, system) = event_samples("<Events/>", "<Events/>", window()).unwrap();
+        assert!(application.is_empty() && system.is_empty());
+    }
+
+    #[test]
     fn event_requires_system_fields() {
         for field in [
             "<Provider Name=\"Display\"/>",
