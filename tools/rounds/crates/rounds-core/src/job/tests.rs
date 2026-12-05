@@ -2392,6 +2392,17 @@ mod pt22 {
         }
         assert!(scheduler.priority(&caller, &queued(5).job_id, 9).is_err());
         scheduler.priority(&coordinator, &queued(5).job_id, 9).unwrap();
+        let owner = Caller {
+            role: Role::Owner,
+            agent: "owner".into(),
+            ..caller.clone()
+        };
+        scheduler.priority(&owner, &queued(6).job_id, 8).unwrap();
+        let publisher = Caller {
+            role: Role::Publisher,
+            ..caller.clone()
+        };
+        assert!(scheduler.cancel(&publisher, &queued(4).job_id).is_err());
         assert!(
             scheduler
                 .cancel(

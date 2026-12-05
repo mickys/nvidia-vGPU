@@ -443,11 +443,26 @@ impl State {
         exit_code: u8,
         cancelled: Option<&str>,
     ) -> io::Result<()> {
+        self.append_audit(Some(caller), job_id, argv, exit_code, cancelled)
+    }
+
+    pub fn audit_unauthenticated(&self, argv: &[String]) -> io::Result<()> {
+        self.append_audit(None, None, argv, 2, None)
+    }
+
+    fn append_audit(
+        &self,
+        caller: Option<&crate::result::Caller>,
+        job_id: Option<&str>,
+        argv: &[String],
+        exit_code: u8,
+        cancelled: Option<&str>,
+    ) -> io::Result<()> {
         #[derive(Serialize)]
         struct Audit<'a> {
             ts: String,
-            role: crate::result::Role,
-            agent: &'a str,
+            role: Option<crate::result::Role>,
+            agent: Option<&'a str>,
             card: Option<u32>,
             job_id: Option<&'a str>,
             argv: &'a [String],
@@ -460,9 +475,9 @@ impl State {
             &self.path("state/audit.jsonl")?,
             &Audit {
                 ts: utc_now(),
-                role: caller.role,
-                agent: &caller.agent,
-                card: caller.card,
+                role: caller.map(|caller| caller.role),
+                agent: caller.map(|caller| caller.agent.as_str()),
+                card: caller.and_then(|caller| caller.card),
                 job_id,
                 argv,
                 exit_code,
