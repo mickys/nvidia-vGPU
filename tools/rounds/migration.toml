@@ -471,7 +471,7 @@ lines = 1243
 purpose = "Exercise round lifecycle and recovery against a temporary root and simulated host."
 callers = ["make:test"]
 dest_kind = "tool-command"
-dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. PT-18 and PT-29 still own remaining case mapping for base and slot/TPM lifecycle."
+dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. Host replay test_retention_keeps_two_and_respects_backing covers publication-time base retirement. PT-18 and PT-29 still own remaining case mapping for base and slot/TPM lifecycle."
 owner_card = "PT-39"
 status = "open"
 

@@ -1,5 +1,6 @@
 mod gate;
 mod proof;
+mod retention;
 
 use super::define::write_new;
 use super::lifecycle::{self, Journal, RecipeBuild, SupportBuild, refuse};
@@ -16,10 +17,11 @@ use std::time::{Duration, Instant};
 
 const DOMAIN: &str = "vgpu-round-c00";
 
-pub fn publish_base(root: &Path, journal: &mut Journal, id: &str) -> io::Result<()> {
+pub fn publish_base(root: &Path, commands: &mut impl Commands, journal: &mut Journal, id: &str) -> io::Result<()> {
     lifecycle::no_open_round(&journal.state, "a round is open; close it before publishing")?;
     proof::publishable(root, &journal.state, id)?;
-    journal.append("base", &format!("base/{id}"), "published", json!({}))
+    journal.append("base", &format!("base/{id}"), "published", json!({}))?;
+    retention::retire(root, commands, journal)
 }
 
 pub fn build_recipe(
@@ -198,7 +200,7 @@ pub fn build_recipe(
         journal.append("build", &build, "removed", proof.seal(root)?)?;
         step = "publish";
         if publish {
-            publish_base(root, journal, id)?;
+            publish_base(root, commands, journal, id)?;
         }
         let mut block = record.result_block();
         block["tidy"] = json!(tidy);

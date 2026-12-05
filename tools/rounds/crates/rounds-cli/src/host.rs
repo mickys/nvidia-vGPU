@@ -655,7 +655,12 @@ fn dispatch_inner(
                 return Ok(refusal);
             }
             let _ledger = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(1800), cancelled)?;
-            host::publish_base(root, &mut lifecycle::Journal::open(root)?, id)?;
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::publish_base(root, &mut commands, &mut lifecycle::Journal::open(root)?, id)?;
             Ok((0, json!({"message":format!("published {id}")})))
         }
         ["slot", "define", "--slot", slot, "--job", job] => {
