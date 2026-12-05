@@ -350,6 +350,26 @@ fn paint_dead_owner_retry_and_quarantine_release() {
                 guest.change = Removal::Normal;
             }
         }
+        let mut unrelated_process = if removal == Removal::LostAck {
+            let prefix = paths.scratch.join("wine");
+            fs::create_dir_all(&prefix).unwrap();
+            let process = ChildCleanup(
+                Command::new("/usr/bin/sleep")
+                    .arg("30")
+                    .env("WINEPREFIX", &prefix)
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(
+                wine::scan(&prefix)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.pid == process.0.id() as i32)
+            );
+            Some(process)
+        } else {
+            None
+        };
         let reply = serde_json::to_value(recover_retry(&state, &coordinator(), &fixture.1).unwrap()).unwrap();
         assert!(reply.get("wine_stop").is_none());
         assert_eq!(reply["retries"], 3);
@@ -365,6 +385,9 @@ fn paint_dead_owner_retry_and_quarantine_release() {
                 crate::sha256_file(paths.run.join("result.json")).unwrap()
             );
             assert!(!paths.job.exists());
+            if let Some(process) = &mut unrelated_process {
+                assert!(process.0.try_wait().unwrap().is_none());
+            }
             let archived = fs::read_to_string(paths.log.join("steps.jsonl")).unwrap();
             assert!(!archived.contains("wineserver"));
             crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked").unwrap();
