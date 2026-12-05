@@ -1,4 +1,5 @@
 use super::*;
+use rounds_core::managed_browser::{BrowserProcesses, ObservedLauncher, ObservedProcess};
 use rounds_core::runner_session::ErrorCode;
 use rounds_runner::{BrowserLauncher, DesktopObservation};
 
@@ -106,8 +107,15 @@ struct Member {
 }
 
 impl Member {
-    fn json(&self, role: &str) -> Value {
-        json!({"pid":self.pid,"parent":self.parent,"birth_filetime":self.birth,"image":self.image,"role":role})
+    fn observation(&self, role: &str) -> ObservedProcess {
+        ObservedProcess {
+            pid: self.pid,
+            parent: self.parent,
+            birth_filetime: self.birth,
+            image: self.image.to_string_lossy().into_owned(),
+            role: role.into(),
+            command: self.command.clone(),
+        }
     }
 }
 
@@ -220,7 +228,7 @@ impl<'a> Observer<'a> {
         let members = self.members()?;
         let root = self.root(&members)?;
         let mut result = match selector {
-            Processes { .. } => self.processes(&members, root),
+            Processes { .. } => json!(self.processes(&members, root)),
             Modules {
                 pid, birth_filetime, ..
             } => {
@@ -228,13 +236,13 @@ impl<'a> Observer<'a> {
                     .iter()
                     .find(|member| member.pid == pid && member.birth == birth_filetime)
                     .ok_or_else(|| Failure::new(ErrorCode::NotFound, "browser process birth mismatch"))?;
-                json!({"process":member.json(self.role(member, root)),"modules":desktop::mapped_modules(&member.handle, pid, birth_filetime)?})
+                json!({"process":member.observation(self.role(member, root)),"modules":desktop::mapped_modules(&member.handle, pid, birth_filetime)?})
             }
             Window { .. } => uia::window(root)?,
             Invoke { hwnd, .. } => uia::invoke(root, hwnd)?,
             Activity { .. } => {
                 let mut activity = uia::activity(root)?;
-                activity["processes"] = self.processes(&members, root);
+                activity["processes"] = json!(self.processes(&members, root));
                 activity
             }
         };
@@ -261,15 +269,21 @@ impl<'a> Observer<'a> {
         }
     }
 
-    fn processes(&self, members: &[Member], root: &Member) -> Value {
-        let related: Vec<_> = members
-            .iter()
-            .map(|member| member.json(self.role(member, root)))
-            .collect();
-        let mut launcher = json!(self.launcher);
-        launcher["parent"] = json!(std::process::id());
-        launcher["role"] = json!("launcher");
-        json!({"launcher":launcher,"root":root.json("root"),"related":related})
+    fn processes(&self, members: &[Member], root: &Member) -> BrowserProcesses {
+        let launcher = ObservedLauncher {
+            identity: self.launcher.clone(),
+            parent: std::process::id(),
+            role: "launcher".into(),
+        };
+        BrowserProcesses {
+            launcher,
+            root: root.observation("root"),
+            profile: self.profile.to_string_lossy().into_owned(),
+            related: members
+                .iter()
+                .map(|member| member.observation(self.role(member, root)))
+                .collect(),
+        }
     }
 
     pub(super) fn close(&self) -> Result<(), Failure> {

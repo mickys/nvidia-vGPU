@@ -3,10 +3,37 @@ use rounds_core::runner_session::ErrorCode;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn QueryDosDeviceW(device: *const u16, target: *mut u16, length: u32) -> u32;
     fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn LoadLibraryExW(name: *const u16, file: RawHandle, flags: u32) -> RawHandle;
     fn GetProcAddress(module: RawHandle, name: *const u8) -> *mut c_void;
     fn FreeLibrary(module: RawHandle) -> i32;
+}
+
+pub(super) fn drive_mapping() -> io::Result<std::collections::BTreeMap<String, String>> {
+    let mut mapping = std::collections::BTreeMap::new();
+    let mut target = vec![0u16; 32768];
+    for drive in b'A'..=b'Z' {
+        let name = [u16::from(drive), b':' as u16, 0];
+        // SAFETY: the DOS name is terminated and target provides the stated writable capacity.
+        let len = unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if len == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(2 | 3)) {
+                continue;
+            }
+            return Err(error);
+        }
+        let first = target[..len as usize]
+            .split(|unit| *unit == 0)
+            .next()
+            .unwrap_or_default();
+        let device = String::from_utf16(first).map_err(io::Error::other)?;
+        if device.to_ascii_lowercase().starts_with(r"\device\") {
+            mapping.insert(format!("{}:", char::from(drive)), device);
+        }
+    }
+    Ok(mapping)
 }
 
 pub(super) fn nt_path(file: &File) -> io::Result<String> {

@@ -157,15 +157,71 @@ impl Platform for Fixture {
     }
 
     fn desktop_observe(&mut self, observation: DesktopObservation, _: Instant, _: Duration) -> Result<Value, Failure> {
+        use rounds_core::managed_browser::{
+            ActivityObservation, BrowserProcesses, ModuleObservation, Monitor, ObservationStamp, ObservedLauncher,
+            ObservedProcess, ProcessObservation,
+        };
+        let stamp = || ObservationStamp {
+            boot_id: hello().boot_id,
+            session_id: 3,
+            utc: "2026-12-03T00:00:00Z".into(),
+        };
+        let root = || ObservedProcess {
+            pid: 41,
+            parent: 40,
+            birth_filetime: 501,
+            image: r"C:\Firefox\firefox.exe".into(),
+            role: "root".into(),
+            command: r#"C:\Firefox\firefox.exe -profile "C:\profile""#.into(),
+        };
+        let processes = || BrowserProcesses {
+            launcher: ObservedLauncher {
+                identity: BrowserLauncher {
+                    session_id: 3,
+                    image: root().image,
+                    pid: 40,
+                    birth_filetime: 500,
+                },
+                parent: 1,
+                role: "launcher".into(),
+            },
+            root: root(),
+            related: Vec::new(),
+            profile: r"C:\profile".into(),
+        };
         match observation {
             DesktopObservation::Processes { start_id } if self.browser == Some(start_id) => {
-                Ok(json!({"session_id":3,"launcher":{"pid":40},"root":{"pid":41,"birth_filetime":501}}))
+                Ok(json!(ProcessObservation {
+                    stamp: stamp(),
+                    processes: processes()
+                }))
             }
             DesktopObservation::Modules {
                 start_id,
                 pid: 41,
                 birth_filetime: 501,
-            } if self.browser == Some(start_id) => Ok(json!({"modules":[]})),
+            } if self.browser == Some(start_id) => Ok(json!(ModuleObservation {
+                stamp: stamp(),
+                process: root(),
+                modules: Vec::new()
+            })),
+            DesktopObservation::Activity { start_id } if self.browser == Some(start_id) => {
+                let stamp = stamp();
+                Ok(json!(ActivityObservation {
+                    engine_utc: stamp.utc.clone(),
+                    stamp,
+                    processes: processes(),
+                    display: Monitor {
+                        device: "DISPLAY2".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1
+                    },
+                    dxgi: Vec::new(),
+                    gpu_engine: Vec::new()
+                }))
+            }
             DesktopObservation::Window { start_id } if self.browser == Some(start_id) => {
                 Ok(rounds_runner::qualification::window_handles(self.hwnd.unwrap_or(41)))
             }
@@ -879,7 +935,11 @@ fn managed_browser_terminal_owns_output_and_observations_require_birth() {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(processes["root"]["pid"], 41);
+        use rounds_core::managed_browser::{ActivityObservation, ModuleObservation, ProcessObservation};
+        let processes: ProcessObservation = serde_json::from_value(processes).unwrap();
+        assert_eq!(processes.processes.root.pid, 41);
+        assert_eq!(processes.processes.launcher.identity.session_id, 3);
+        assert!(processes.processes.root.image.starts_with("C:"));
         for birth in [500, 501] {
             let reply = client
                 .call(
@@ -891,6 +951,11 @@ fn managed_browser_terminal_owns_output_and_observations_require_birth() {
                 )
                 .unwrap();
             assert_eq!(reply.is_ok(), birth == 501);
+            if let Ok(reply) = reply {
+                let module: ModuleObservation = serde_json::from_value(reply).unwrap();
+                assert_eq!(module.process.birth_filetime, 501);
+                assert_eq!(module.stamp.boot_id, processes.stamp.boot_id);
+            }
         }
         for hwnd in [41, 42, 43, 44] {
             let reply = client
@@ -904,6 +969,23 @@ fn managed_browser_terminal_owns_output_and_observations_require_birth() {
                 .unwrap();
             assert_eq!(reply.is_ok(), hwnd == 41);
         }
+        let activity: ActivityObservation = serde_json::from_value(
+            client
+                .call(
+                    "desktop",
+                    json!(DesktopObservation::Activity { start_id: 1 }),
+                    1000,
+                    Transfers::default(),
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            activity.processes.root.birth_filetime,
+            processes.processes.root.birth_filetime
+        );
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let terminal = client

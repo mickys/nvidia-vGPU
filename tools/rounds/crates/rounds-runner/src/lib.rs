@@ -109,36 +109,7 @@ struct BrowserTerminal {
     start_id: u64,
 }
 
-#[derive(Deserialize, Serialize)]
-pub struct BrowserLauncher {
-    pub session_id: u32,
-    pub image: String,
-    pub pid: u32,
-    pub birth_filetime: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(tag = "observe", rename_all = "lowercase", deny_unknown_fields)]
-pub enum DesktopObservation {
-    Processes {
-        start_id: u64,
-    },
-    Modules {
-        start_id: u64,
-        pid: u32,
-        birth_filetime: u64,
-    },
-    Activity {
-        start_id: u64,
-    },
-    Window {
-        start_id: u64,
-    },
-    Invoke {
-        start_id: u64,
-        hwnd: u64,
-    },
-}
+pub use rounds_core::managed_browser::{BrowserLauncher, DesktopObservation};
 
 /// Arguments for the console screenshot operation (DESIGN §9.4.8).
 #[derive(Default, Deserialize, Serialize)]

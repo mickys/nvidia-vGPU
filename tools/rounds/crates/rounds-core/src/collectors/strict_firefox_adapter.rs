@@ -7,6 +7,10 @@ use super::{
 };
 use crate::{
     artifact::Artifact,
+    managed_browser::{
+        ActivityObservation, BrowserLauncher, DesktopObservation, ModuleObservation, ObservationStamp, ObservedProcess,
+        ProcessObservation,
+    },
     result::BinaryRole,
     runner_client::{Client, Refusal, Transfers},
     runner_session::ErrorCode,
@@ -18,7 +22,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const UMD: &str = "osvgpu-wddm-umd.dll";
@@ -54,8 +58,45 @@ pub struct Acquisition<'a> {
     pub catalog: VerifiedCatalog<'a>,
 }
 
-/// Wait for the plan's observed workload completion and return its guest UTC.
-type Workload<'a, T> = &'a mut dyn FnMut(&mut Client<T>, u64, Instant) -> Result<String>;
+/// Completion and ordered counter samples taken by the qualification plan while the workload runs.
+pub struct WorkloadCapture {
+    pub end_utc: String,
+    pub samples: Vec<ActivityObservation>,
+}
+
+type Workload<'a, T> = &'a mut dyn FnMut(&mut Client<T>, u64, Instant) -> Result<WorkloadCapture>;
+
+/// Sample managed activity under the shared attempt deadline.
+pub fn sample_activity<T: Read + Write>(
+    client: &mut Client<T>,
+    start_id: u64,
+    deadline: Instant,
+) -> Result<ActivityObservation> {
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(1_800_000) as u64;
+    if budget == 0 {
+        return Err(infra("managed activity deadline expired"));
+    }
+    let reply = client
+        .call_bounded(
+            "desktop",
+            json!(DesktopObservation::Activity { start_id }),
+            budget,
+            deadline,
+            Transfers::default(),
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                invalid(error.to_string())
+            } else {
+                infra(error.to_string())
+            }
+        })?
+        .map_err(refused)?;
+    decode(reply)
+}
 
 struct Adapter<'a, T> {
     client: &'a mut Client<T>,
@@ -66,11 +107,12 @@ struct Adapter<'a, T> {
     boot: String,
     session: u32,
     start_id: u64,
-    launcher: Option<Process>,
-    worker: Option<Process>,
-    root: Option<Process>,
+    launcher: Option<BrowserLauncher>,
+    worker: Option<ObservedProcess>,
+    root: Option<ObservedProcess>,
     profile: String,
     executable: String,
+    drives: BTreeMap<String, String>,
     capture_start: String,
     capture_end: String,
     kernel: Vec<u8>,
@@ -81,41 +123,10 @@ struct Adapter<'a, T> {
     terminal_requested: bool,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq)]
-struct Process {
-    pid: u32,
-    birth_filetime: u64,
-    image: String,
-    #[serde(default)]
-    parent: u32,
-    #[serde(default)]
-    role: String,
-}
-
 #[derive(Deserialize)]
-struct Identity {
+struct DriveMapping {
     boot_id: String,
-    session_id: u32,
-    start_id: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct Processes {
-    #[serde(flatten)]
-    identity: Identity,
-    launcher: Process,
-    root: Process,
-    profile: String,
-    processes: Vec<Process>,
-}
-
-#[derive(Deserialize)]
-struct Modules {
-    #[serde(flatten)]
-    identity: Identity,
-    worker: Process,
-    observed_utc: String,
-    modules: Vec<Value>,
+    drives: BTreeMap<String, String>,
 }
 
 fn invalid(reason: impl Into<String>) -> Failure {
@@ -137,8 +148,24 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing {key}")))
 }
 
-fn same_process(a: &Process, b: &Process) -> bool {
+fn same_process(a: &ObservedProcess, b: &ObservedProcess) -> bool {
     a.pid == b.pid && a.birth_filetime == b.birth_filetime && a.image.eq_ignore_ascii_case(&b.image)
+}
+
+fn refused(error: Refusal) -> Failure {
+    match error.code {
+        ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => invalid(error.message),
+        _ => infra(error.message),
+    }
+}
+
+fn ready_retry(deadline: Instant, missing: &str) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(infra(missing));
+    }
+    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    Ok(())
 }
 
 pub fn acquire<'a, T: Read + Write>(
@@ -227,6 +254,7 @@ pub fn acquire<'a, T: Read + Write>(
         root: None,
         profile: String::new(),
         executable: String::new(),
+        drives: BTreeMap::new(),
         capture_start: String::new(),
         capture_end: String::new(),
         kernel: Vec::new(),
@@ -364,32 +392,49 @@ impl<T: Read + Write> Adapter<'_, T> {
     }
 
     fn call(&mut self, op: &str, args: Value, deadline: Instant, transfers: Transfers<'_>) -> Result<Value> {
-        self.request(op, args, deadline, transfers)
-            .map_err(|error| match error.code {
-                ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => invalid(error.message),
-                _ => infra(error.message),
-            })
+        self.request(op, args, deadline, transfers).map_err(refused)
     }
 
-    fn observe(&mut self, selector: &str, deadline: Instant) -> Result<Value> {
-        let result = self.call(
-            "desktop",
-            json!({"observe":selector,"start_id":self.start_id}),
-            deadline,
-            Transfers::default(),
-        )?;
-        self.check_identity(&decode(result.clone())?)?;
-        Ok(result)
+    fn observe_ready<V: serde::de::DeserializeOwned>(
+        &mut self,
+        selector: DesktopObservation,
+        deadline: Instant,
+    ) -> Result<V> {
+        loop {
+            match self.request("desktop", json!(selector), deadline, Transfers::default()) {
+                Ok(reply) => return decode(reply),
+                Err(error) if error.code == ErrorCode::NotFound => ready_retry(deadline, &error.message)?,
+                Err(error) => return Err(refused(error)),
+            }
+        }
     }
 
-    fn check_identity(&self, identity: &Identity) -> Result<()> {
-        if identity.boot_id != self.boot
-            || identity.session_id != self.session
-            || identity.start_id.is_some_and(|id| id != self.start_id)
-        {
-            return Err(invalid("observation belongs to another boot, session or attempt"));
+    fn check_identity(&self, stamp: &ObservationStamp) -> Result<()> {
+        if stamp.boot_id != self.boot || stamp.session_id != self.session {
+            return Err(invalid("observation belongs to another boot or session"));
         }
         Ok(())
+    }
+
+    fn nt_path(&self, dos: &str) -> Result<String> {
+        let (drive, tail) = dos
+            .split_at_checked(2)
+            .ok_or_else(|| invalid("invalid managed DOS path"))?;
+        if !matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            return Err(invalid("invalid managed DOS drive"));
+        }
+        let relative = tail
+            .strip_prefix('\\')
+            .ok_or_else(|| invalid("invalid managed DOS path"))?;
+        if relative.contains([':', '/']) || relative.split('\\').any(|piece| matches!(piece, "" | "." | "..")) {
+            return Err(invalid("invalid managed DOS path"));
+        }
+        let device = self
+            .drives
+            .get(&drive.to_ascii_uppercase())
+            .filter(|device| device.to_ascii_lowercase().starts_with(r"\device\"))
+            .ok_or_else(|| invalid("managed DOS path has no same-boot NT mapping"))?;
+        Ok(format!("{device}{tail}"))
     }
 
     fn seal(&self, name: &str, bytes: impl AsRef<[u8]>) -> Result<()> {
@@ -503,95 +548,138 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             deadline,
             Transfers::default(),
         )?;
-        if reply["session_id"] != self.session {
-            return Err(invalid("managed Firefox launcher session mismatch"));
+        let launcher: BrowserLauncher = decode(reply)?;
+        self.launcher = Some(launcher.clone());
+        if launcher.session_id != self.session
+            || launcher.pid == 0
+            || launcher.birth_filetime == 0
+            || !launcher.image.eq_ignore_ascii_case(&pin.path)
+        {
+            return Err(invalid("managed Firefox launcher pin or identity mismatch"));
         }
-        let launcher: Process = decode(reply)?;
-        if launcher.pid == 0 || launcher.birth_filetime == 0 {
-            return Err(invalid("invalid launcher birth"));
+        let mapping: DriveMapping = decode(self.call(
+            "driver_files",
+            json!({"action":"qualification-drive-map"}),
+            deadline,
+            Transfers::default(),
+        )?)?;
+        if mapping.boot_id != self.boot {
+            return Err(invalid("DOS-to-NT mapping belongs to another boot"));
         }
+        self.seal(
+            "drive-mapping.json",
+            json!({"boot_id":mapping.boot_id,"drives":mapping.drives}).to_string(),
+        )?;
+        self.drives = mapping.drives;
+        self.executable.clone_from(&launcher.image);
         // Managed start succeeds only after opening and checking this pinned Firefox.
-        let launch = Launch {
-            path: pin.path.clone(),
-            nt_path: launcher.image.clone(),
+        Ok(Launch {
+            path: launcher.image.clone(),
+            nt_path: self.nt_path(&launcher.image)?,
             installed_sha256: pin.sha256.clone(),
             mozilla_signature_valid: true,
-        };
-        self.launcher = Some(launcher);
-        self.executable.clone_from(&pin.path);
-        Ok(launch)
+        })
     }
 
     fn process_receipt(&mut self, deadline: Instant) -> Result<String> {
-        let observed: Processes = decode(self.observe("processes", deadline)?)?;
-        self.check_identity(&observed.identity)?;
-        let launcher = self.launcher.as_ref().expect("launcher before observations");
-        let root = &observed.root;
-        let mut related = observed
-            .processes
-            .iter()
-            .filter(|p| p.role == "gpu" && p.parent == root.pid);
-        let worker = related
-            .next()
-            .filter(|_| related.next().is_none())
-            .ok_or_else(|| invalid("missing or ambiguous GPU worker"))?;
-        if !same_process(launcher, &observed.launcher)
-            || root.pid == 0
-            || root.pid == launcher.pid
-            || root.birth_filetime < launcher.birth_filetime
-            || worker.pid == 0
-            || worker.pid == root.pid
-            || worker.pid == launcher.pid
-            || worker.birth_filetime < root.birth_filetime
-            || !root.image.eq_ignore_ascii_case(&launcher.image)
-            || !worker.image.eq_ignore_ascii_case(&launcher.image)
-        {
-            return Err(invalid("invalid Firefox launcher, root or GPU birth"));
-        }
-        let projection = |p: &Process| {
-            json!({"pid":p.pid,"create_time":p.birth_filetime.to_string(),
-            "image":p.image,"session":self.session,"parent":p.parent})
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+        let (observed, worker) = loop {
+            let observed: ProcessObservation = self.observe_ready(
+                DesktopObservation::Processes {
+                    start_id: self.start_id,
+                },
+                deadline,
+            )?;
+            self.check_identity(&observed.stamp)?;
+            let root = &observed.processes.root;
+            let launcher = self.launcher.as_ref().expect("launcher before observations");
+            let reported = &observed.processes.launcher.identity;
+            let valid_root = if root.pid == launcher.pid {
+                root.birth_filetime == launcher.birth_filetime
+            } else {
+                root.parent == launcher.pid && root.birth_filetime > launcher.birth_filetime
+            };
+            if !valid_root
+                || root.pid == 0
+                || reported.session_id != self.session
+                || reported.pid != launcher.pid
+                || reported.birth_filetime != launcher.birth_filetime
+                || !reported.image.eq_ignore_ascii_case(&launcher.image)
+                || !root.image.eq_ignore_ascii_case(&launcher.image)
+                || observed.processes.profile.is_empty()
+            {
+                return Err(invalid("invalid Firefox launcher or verified root"));
+            }
+            let mut workers = observed.processes.related.iter().filter(|p| p.role == "gpu");
+            let Some(worker) = workers.next().cloned() else {
+                ready_retry(deadline, "Firefox GPU worker unavailable")?;
+                continue;
+            };
+            if workers.next().is_some()
+                || worker.pid == 0
+                || worker.pid == root.pid
+                || worker.pid == launcher.pid
+                || worker.parent != root.pid
+                || worker.birth_filetime < root.birth_filetime
+                || !worker.image.eq_ignore_ascii_case(&launcher.image)
+            {
+                return Err(invalid("invalid Firefox GPU worker identity"));
+            }
+            break (observed, worker);
+        };
+        let root = observed.processes.root;
+        let projection = |p: &ObservedProcess| -> Result<Value> {
+            Ok(json!({"pid":p.pid,"create_time":p.birth_filetime.to_string(),
+                "image":self.nt_path(&p.image)?,"session":self.session,"parent":p.parent}))
         };
         let receipt = json!({"source":"Win32_Process snapshot before workload","boot_id":self.boot,
-            "start_id":self.start_id,"root":projection(root),"worker":projection(worker)})
+            "start_id":self.start_id,"root":projection(&root)?,"worker":projection(&worker)?})
         .to_string();
         self.seal("launch-receipt.json", &receipt)?;
-        self.worker = Some(worker.clone());
-        self.root = Some(root.clone());
-        self.profile = observed.profile;
+        self.worker = Some(worker);
+        self.root = Some(root);
+        self.profile = observed.processes.profile;
         Ok(receipt)
     }
 
     fn module_receipt(&mut self, deadline: Instant) -> Result<String> {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
         let worker = self.worker.clone().expect("process observation before modules");
-        let response = self.call(
-            "desktop",
-            json!({"observe":"modules","start_id":self.start_id,
-            "pid":worker.pid,"birth_filetime":worker.birth_filetime}),
-            deadline,
-            Transfers::default(),
-        )?;
-        let observation: Modules = decode(response)?;
-        self.check_identity(&observation.identity)?;
-        if !same_process(&observation.worker, &worker) {
-            return Err(invalid("mapped module observation worker birth mismatch"));
-        }
-        let modules: Vec<_> = observation
-            .modules
-            .into_iter()
-            .filter(|row| matches!(row["name"].as_str(), Some(UMD | COMPILER)))
-            .collect();
-        if modules.len() != 2
-            || ![UMD, COMPILER]
-                .iter()
-                .all(|name| modules.iter().any(|row| row["name"] == *name))
-        {
-            return Err(infra("required mapped module observation is incomplete"));
-        }
+        let (observed, modules) = loop {
+            let observed: ModuleObservation = self.observe_ready(
+                DesktopObservation::Modules {
+                    start_id: self.start_id,
+                    pid: worker.pid,
+                    birth_filetime: worker.birth_filetime,
+                },
+                deadline,
+            )?;
+            self.check_identity(&observed.stamp)?;
+            if !same_process(&observed.process, &worker) {
+                return Err(invalid("mapped module observation worker birth mismatch"));
+            }
+            let mut modules = BTreeMap::new();
+            for row in &observed.modules {
+                let name = row.path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
+                if !matches!(name.as_str(), UMD | COMPILER) {
+                    continue;
+                }
+                let projection = json!({"name":name,"path":self.nt_path(&row.path)?,
+                    "base":format!("0x{:x}",row.base),"size":row.size,"installed_sha256":row.sha256,
+                    "signature_status":if row.signature.valid {"Valid"} else {"Invalid"}});
+                if modules.insert(name, projection).is_some() {
+                    return Err(invalid("duplicate Firefox mapped package member"));
+                }
+            }
+            if modules.len() == 2 {
+                break (observed, modules.into_values().collect::<Vec<_>>());
+            }
+            ready_retry(deadline, "required mapped module observation is incomplete")?;
+        };
         let receipt = json!({"source":"GetProcessTimes/QueryFullProcessImageName/EnumProcessModulesEx/GetModuleInformation/GetModuleFileNameEx",
             "boot_id":self.boot,"start_id":self.start_id,"session_id":self.session,"pid":worker.pid,
-            "create_time":worker.birth_filetime.to_string(),"image":worker.image,"observed_utc":observation.observed_utc,
-            "modules":modules}).to_string();
+            "create_time":worker.birth_filetime.to_string(),"image":self.nt_path(&worker.image)?,
+            "observed_utc":observed.stamp.utc,"modules":modules}).to_string();
         self.seal("module-receipt.json", &receipt)?;
         self.module_digest = digest(receipt.as_bytes());
         Ok(receipt)
@@ -626,15 +714,25 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
     }
 
     fn invoke_and_wait_for_exit(&mut self, deadline: Instant) -> Result<()> {
-        let before = self.observe("activity", deadline)?;
-        let window = self.observe("window", deadline)?;
+        let before = sample_activity(self.client, self.start_id, deadline)?;
+        let window: Value = self.observe_ready(
+            DesktopObservation::Window {
+                start_id: self.start_id,
+            },
+            deadline,
+        )?;
+        self.check_identity(&decode(window.clone())?)?;
         let hwnd = window["hwnd"]
             .as_u64()
             .filter(|hwnd| *hwnd != 0)
             .ok_or_else(|| infra("missing Firefox window"))?;
+        // Never repeat an invocation after any refusal or uncertain response.
         let invoke = self.call(
             "desktop",
-            json!({"observe":"invoke","start_id":self.start_id,"hwnd":hwnd}),
+            json!(DesktopObservation::Invoke {
+                start_id: self.start_id,
+                hwnd
+            }),
             deadline,
             Transfers::default(),
         )?;
@@ -642,19 +740,35 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         if invoke["invoked"] != true {
             return Err(infra("Firefox workload invocation unconfirmed"));
         }
-        let end = (self.wait_workload)(self.client, self.start_id, deadline)?;
-        let after = self.observe("activity", deadline)?;
+        let workload = (self.wait_workload)(self.client, self.start_id, deadline)?;
+        let after = sample_activity(self.client, self.start_id, deadline)?;
         let root = self.root.as_ref().expect("independent process observation");
         let worker = self.worker.as_ref().expect("independent worker observation");
+        for sample in std::iter::once(&before).chain(&workload.samples).chain([&after]) {
+            self.check_identity(&sample.stamp)?;
+            if !same_process(root, &sample.processes.root)
+                || sample.processes.profile != self.profile
+                || !sample
+                    .processes
+                    .related
+                    .iter()
+                    .any(|process| same_process(worker, process))
+                || before.display != sample.display
+                || before.dxgi != sample.dxgi
+            {
+                return Err(invalid("managed workload process or display identity changed"));
+            }
+        }
         let owner = json!({"ownerPid":root.pid,
             "ownerCreatedUtc":filetime_utc(root.birth_filetime).ok_or_else(|| invalid("invalid Firefox root birth"))?,
             "moduleReceiptStatus":"captured","moduleReceiptSha256":self.module_digest});
+        let start = field(&invoke, "utc")?;
         self.activity = json!({
-            "desktop_before":field(&before,"desktop")?, "desktop_after":field(&after,"desktop")?,
-            "process_before":field(&before,"process")?, "process_after":field(&after,"process")?,
-            "engines":field(&after,"engines")?, "capture_run":owner.to_string(),
+            "desktop_before":legacy_desktop(&before)?, "desktop_after":legacy_desktop(&after)?,
+            "process_before":legacy_processes(&before, worker.pid)?, "process_after":legacy_processes(&after, worker.pid)?,
+            "engines":legacy_engines(&workload.samples, start, &workload.end_utc)?, "capture_run":owner.to_string(),
             "root":root.pid.to_string(),"worker":worker.pid.to_string(),"role":"gpu",
-            "start":field(&invoke,"utc")?,"end":end,"profile":self.profile,"executable":self.executable,
+            "start":start,"end":workload.end_utc,"profile":self.profile,"executable":self.executable,
         });
         self.seal("activity.json", self.activity.to_string())?;
         self.terminal_requested = true;
@@ -748,6 +862,110 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
     fn retain_normalized_trace(&mut self, normalized: &[u8]) -> Result<()> {
         self.seal("normalized.json", normalized)
     }
+}
+
+fn legacy_desktop(sample: &ActivityObservation) -> Result<String> {
+    use std::fmt::Write as _;
+    let display = &sample.display;
+    let bounds = [
+        display.x,
+        display.y,
+        display
+            .x
+            .checked_add(display.width)
+            .ok_or_else(|| invalid("invalid managed display width"))?,
+        display
+            .y
+            .checked_add(display.height)
+            .ok_or_else(|| invalid("invalid managed display height"))?,
+    ];
+    if display.width <= 0
+        || display.height <= 0
+        || !sample.dxgi.iter().any(|adapter| {
+            adapter.displays.iter().any(|output| {
+                output.attached && output.device.eq_ignore_ascii_case(&display.device) && output.desktop == bounds
+            })
+        })
+    {
+        return Err(invalid("managed display is absent from DXGI topology"));
+    }
+    let mut inventory = String::new();
+    for (index, adapter) in sample.dxgi.iter().enumerate() {
+        if adapter.description.contains(['\n', '\r']) {
+            return Err(invalid("multiline adapter identity"));
+        }
+        writeln!(
+            inventory,
+            "adapter[{index}] luid={} pci={:04x}:{:04x} subsys=0 rev=0 flags=0x{:x} description=\"{}\"",
+            adapter.luid,
+            adapter.vendor,
+            adapter.device,
+            u8::from(adapter.software) * 2,
+            adapter.description,
+        )
+        .expect("writing to a string");
+    }
+    let stamp = &sample.stamp;
+    let topology = serde_json::to_string(&sample.dxgi).expect("serializable DXGI topology");
+    let primary = serde_json::to_string(display).expect("serializable managed display");
+    Ok(format!(
+        "session={}\nbegin utc={} boot_status=0x00000000 boot=\"{}\"\npath[0]={topology}\n\
+         {inventory}factory_current=managed\n{inventory}factory_current=managed\nprimary_path={primary}\n\
+         end utc={} boot_status=0x00000000 boot=\"{}\"\nevidence=complete\n",
+        stamp.session_id, stamp.utc, stamp.boot_id, stamp.utc, stamp.boot_id
+    ))
+}
+
+fn legacy_processes(sample: &ActivityObservation, worker: u32) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut output =
+        String::from("ProcessId,ParentProcessId,SessionId,CommandLine,ExecutablePath,CreationUtc,ObservedUtc\n");
+    let mut workers = sample.processes.related.iter().filter(|process| process.pid == worker);
+    let worker = workers
+        .next()
+        .filter(|_| workers.next().is_none())
+        .ok_or_else(|| invalid("missing or duplicate managed GPU worker"))?;
+    let quote = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+    for process in [&sample.processes.root, worker] {
+        let birth = filetime_utc(process.birth_filetime).ok_or_else(|| invalid("invalid managed process birth"))?;
+        writeln!(
+            output,
+            "{},{},{},{},{},{},{}",
+            process.pid,
+            process.parent,
+            sample.stamp.session_id,
+            quote(&process.command),
+            quote(&process.image),
+            birth,
+            sample.stamp.utc
+        )
+        .expect("writing to a string");
+    }
+    Ok(output)
+}
+
+fn legacy_engines(samples: &[ActivityObservation], start: &str, end: &str) -> Result<String> {
+    use super::firefox_gpu_activity::utc;
+    use std::fmt::Write as _;
+    let start = utc(start).map_err(invalid)?;
+    let end = utc(end).map_err(invalid)?;
+    let mut previous = None;
+    let mut output = String::from("TimestampUtc,InstanceName,Status,CookedValue\n");
+    for sample in samples {
+        let stamp = utc(&sample.engine_utc).map_err(invalid)?;
+        if previous.is_some_and(|earlier| earlier >= stamp) || stamp < start || stamp > end {
+            return Err(invalid("managed GPU samples are unordered or outside the workload"));
+        }
+        previous = Some(stamp);
+        for counter in &sample.gpu_engine {
+            if !counter.value.is_finite() || counter.value < 0.0 || counter.instance.contains(['\r', '\n', ',', '"']) {
+                return Err(invalid("invalid managed GPU Engine counter"));
+            }
+            writeln!(output, "{},{},0,{}", sample.engine_utc, counter.instance, counter.value)
+                .expect("writing to a string");
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

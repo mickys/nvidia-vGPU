@@ -1614,7 +1614,6 @@ fn run() -> io::Result<()> {
             continue;
         }
         let mut guest = Windows {
-            boot_id: boot_id.clone(),
             root: root.into(),
             scratch,
             trace_names: Vec::new(),
@@ -1665,7 +1664,6 @@ fn run() -> io::Result<()> {
 }
 
 struct Windows {
-    boot_id: String,
     root: PathBuf,
     scratch: PathBuf,
     trace_names: Vec<String>,
@@ -1785,7 +1783,14 @@ impl Platform for Windows {
             result["engine_utc"] = json!(utc_now());
         }
         result["boot_id"] = json!(self.boot_id);
-        Ok(result)
+        use rounds_core::managed_browser::{ActivityObservation, ModuleObservation, ProcessObservation};
+        let malformed = |error: serde_json::Error| io::Error::other(error);
+        Ok(match observation {
+            Processes { .. } => json!(serde_json::from_value::<ProcessObservation>(result).map_err(malformed)?),
+            Modules { .. } => json!(serde_json::from_value::<ModuleObservation>(result).map_err(malformed)?),
+            Activity { .. } => json!(serde_json::from_value::<ActivityObservation>(result).map_err(malformed)?),
+            Window { .. } | Invoke { .. } => result,
+        })
     }
 
     fn session_ended(&mut self) {
@@ -2269,6 +2274,7 @@ mod desktop {
             needed: *mut u32,
             flags: u32,
         ) -> i32;
+        fn K32GetModuleInformation(process: RawHandle, module: RawHandle, info: *mut ModuleInfo, size: u32) -> i32;
         fn K32GetModuleFileNameExW(process: RawHandle, module: RawHandle, path: *mut u16, chars: u32) -> u32;
     }
 
@@ -2338,7 +2344,18 @@ mod desktop {
         Ok(paths)
     }
 
-    pub(super) fn mapped_modules(retained: &OwnedHandle, pid: u32, birth: u64) -> Result<Vec<Value>, Failure> {
+    #[repr(C)]
+    struct ModuleInfo {
+        base: RawHandle,
+        size: u32,
+        entry: RawHandle,
+    }
+
+    pub(super) fn mapped_modules(
+        retained: &OwnedHandle,
+        pid: u32,
+        birth: u64,
+    ) -> Result<Vec<rounds_core::managed_browser::MappedModule>, Failure> {
         // Request synchronization rights alongside query information and VM read.
         // SAFETY: successful OpenProcess owns the current process associated with pid.
         let process = handle(unsafe { OpenProcess(0x0010_0410, 0, pid) })?;
@@ -2349,14 +2366,38 @@ mod desktop {
             ));
         }
         let mut result = Vec::new();
+        use rounds_core::managed_browser::{MappedModule, ModuleSignature};
         use std::{io::Seek, os::windows::fs::OpenOptionsExt};
         for (base, path) in module_paths(&process)? {
+            let mut info = ModuleInfo {
+                base: null_mut(),
+                size: 0,
+                entry: null_mut(),
+            };
+            // SAFETY: the live process and enumerated module identify this mapping; info is writable.
+            checked(unsafe {
+                K32GetModuleInformation(
+                    process.as_raw_handle(),
+                    base as RawHandle,
+                    &mut info,
+                    std::mem::size_of::<ModuleInfo>() as u32,
+                )
+            })?;
+            if info.base as usize != base || info.size == 0 {
+                return Err(io::Error::other("mapped module changed during observation").into());
+            }
             let file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
             let path = browser_observe::canonical(&file)?;
             let sha256 = rounds_core::sha256(&file)?;
             (&file).rewind()?;
             let (valid, signer) = trust::signature(&path, &file)?;
-            result.push(json!({"path":path,"base":base,"sha256":sha256,"signature":{"valid":valid,"signer":signer}}));
+            result.push(MappedModule {
+                path: path.to_string_lossy().into_owned(),
+                base: base as u64,
+                size: info.size,
+                sha256,
+                signature: ModuleSignature { valid, signer },
+            });
         }
         // SAFETY: process is an owned handle that remains valid after exit.
         if unsafe { process_wait(process.as_raw_handle()) } != 258 {

@@ -90,6 +90,8 @@ fn fixture() -> Value {
     .unwrap()
 }
 
+const BROWSER_PATH: &str = r"C:\Browser\firefox.exe";
+
 fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     let trace = &row["trace"];
     let file = |name| trace[name].as_str().unwrap();
@@ -97,16 +99,106 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     let args = &row["args"];
     let native: Value = serde_json::from_str(args["module_receipt"].as_str().unwrap()).unwrap();
     let observed_process: Value = serde_json::from_str(file("launch-receipt.json")).unwrap();
+    use crate::managed_browser::{
+        BrowserProcesses, DxgiAdapter, DxgiOutput, EngineCounter, MappedModule, ModuleSignature, Monitor,
+        ObservedLauncher,
+    };
     let process = |role: &str| {
         let p = &observed_process[role];
-        json!({"pid":p["pid"],"image":p["image"],"birth_filetime":p["create_time"].as_str().unwrap().parse::<u64>().unwrap(),
-            "role":if role == "worker" { "gpu" } else { "root" },"parent":p["parent"].as_u64().unwrap_or(42)})
+        ObservedProcess {
+            pid: p["pid"].as_u64().unwrap() as u32,
+            image: BROWSER_PATH.into(),
+            birth_filetime: p["create_time"].as_str().unwrap().parse().unwrap(),
+            role: if role == "worker" { "gpu" } else { "root" }.into(),
+            parent: p["parent"].as_u64().unwrap_or(42) as u32,
+            command: if role == "worker" {
+                format!("{BROWSER_PATH} -contentproc - 1 gpu")
+            } else {
+                format!("{BROWSER_PATH} -profile \"{}\"", args["profile"].as_str().unwrap())
+            },
+        }
     };
-    let mut launcher = process("root");
-    launcher["pid"] = json!(42);
-    launcher["birth_filetime"] = json!(launcher["birth_filetime"].as_u64().unwrap() - 1);
-    let mut started = launcher.clone();
-    started["session_id"] = json!(1);
+    let mut root = process("root");
+    if case == "root-parent" {
+        root.parent = 99;
+    }
+    let worker = process("worker");
+    let launcher = ObservedProcess {
+        pid: if case == "launcher-root" { root.pid } else { 42 },
+        birth_filetime: if case == "launcher-root" {
+            root.birth_filetime
+        } else {
+            root.birth_filetime - 1
+        },
+        role: "launcher".into(),
+        command: String::new(),
+        ..root.clone()
+    };
+    let started = BrowserLauncher {
+        session_id: 1,
+        image: launcher.image.clone(),
+        pid: launcher.pid,
+        birth_filetime: launcher.birth_filetime,
+    };
+    let processes = BrowserProcesses {
+        launcher: ObservedLauncher {
+            identity: started.clone(),
+            parent: launcher.parent,
+            role: launcher.role,
+        },
+        root,
+        related: vec![worker.clone()],
+        profile: args["profile"].as_str().unwrap().into(),
+    };
+    let stamp = |utc: &str| ObservationStamp {
+        boot_id: BOOT.into(),
+        session_id: 1,
+        utc: utc.into(),
+    };
+    let modules = native["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| MappedModule {
+            path: format!(r"C:\Driver\{}", value["name"].as_str().unwrap()),
+            base: u64::from_str_radix(value["base"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap(),
+            size: value["size"].as_u64().unwrap() as u32,
+            sha256: value["installed_sha256"].as_str().unwrap().into(),
+            signature: ModuleSignature {
+                valid: true,
+                signer: None,
+            },
+        })
+        .collect();
+    let activity = |utc: &str, engine_utc: &str, value: f64| ActivityObservation {
+        stamp: stamp(utc),
+        display: Monitor {
+            device: r"\\.\DISPLAY1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        dxgi: vec![DxgiAdapter {
+            description: "OSVGPU".into(),
+            vendor: 0x10de,
+            device: 0x26b1,
+            luid: args["expected_luid"].as_str().unwrap().into(),
+            software: false,
+            displays: vec![DxgiOutput {
+                device: r"\\.\DISPLAY1".into(),
+                desktop: [0, 0, 1920, 1080],
+                attached: true,
+                rotation: 1,
+            }],
+        }],
+        processes: processes.clone(),
+        gpu_engine: vec![EngineCounter {
+            instance: "pid_2536_luid_0x00000000_0x000071d9_phys_0_eng_1_engtype_3d".into(),
+            value,
+        }],
+        engine_utc: engine_utc.into(),
+    };
     let mut before = journal["ci_before"].clone();
     before["boot_id"] = json!(BOOT);
     let mut after = journal["ci_after"].clone();
@@ -123,16 +215,51 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     replies.plain(json!({"sys_path":format!("{STORE}\\osvgpu.sys"),"umd_paths":[UMD_PATH]}));
     replies.plain(before);
     replies.plain(json!({"capture_utc":journal["start"]}));
-    replies.plain(started);
-    replies.plain(json!({"start_id":5,"boot_id":BOOT,"session_id":1,"launcher":launcher,
-        "root":process("root"),"profile":args["profile"],"processes":[process("worker")]}));
-    let mut worker = process("worker");
-    if case == "birth" {
-        worker["birth_filetime"] = json!(worker["birth_filetime"].as_u64().unwrap() + 1);
+    replies.plain(json!(started));
+    replies.plain(json!({"boot_id":BOOT,"drives":{"C:":r"\Device\HarddiskVolume3"}}));
+    if case == "readiness" {
+        refusal(
+            replies.id,
+            ErrorCode::NotFound,
+            "browser profile root unavailable",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
     }
-    replies.plain(json!({"start_id":5,"boot_id":if case == "boot" {"wrong"} else {BOOT},
-        "session_id":if case == "session" {2} else {1},"worker":worker,"modules":native["modules"],
-        "observed_utc":native["observed_utc"]}));
+    replies.plain(json!(ProcessObservation {
+        stamp: stamp("2026-11-19T19:44:03Z"),
+        processes: processes.clone()
+    }));
+    if case == "root-parent" {
+        replies.stop();
+        replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
+        return transcript(replies);
+    }
+    let mut observed_worker = worker;
+    if case == "birth" {
+        observed_worker.birth_filetime += 1;
+    }
+    let mut module_stamp = stamp(native["observed_utc"].as_str().unwrap());
+    if case == "boot" {
+        module_stamp.boot_id = "wrong".into();
+    }
+    if case == "session" {
+        module_stamp.session_id = 2;
+    }
+    if case == "readiness" {
+        replies.plain(json!(ModuleObservation {
+            stamp: module_stamp.clone(),
+            process: observed_worker.clone(),
+            modules: Vec::new()
+        }));
+    }
+    replies.plain(json!(ModuleObservation {
+        stamp: module_stamp,
+        process: observed_worker,
+        modules
+    }));
     let etl = file("kernel.etl").as_bytes();
     if matches!(case, "birth" | "boot" | "session") {
         replies.stop();
@@ -150,16 +277,12 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
             return transcript(replies);
         }
     }
-    replies.plain(json!({"start_id":5,"boot_id":BOOT,"session_id":1,"desktop":args["desktop_before"],"process":args["process_before"]}));
-    replies.plain(json!({"start_id":5,"boot_id":BOOT,"session_id":1,"hwnd":77}));
-    replies.plain(json!({"start_id":5,"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
-    let mut activity = args.clone();
-    activity["start_id"] = json!(5);
-    activity["boot_id"] = json!(BOOT);
-    activity["session_id"] = json!(1);
-    activity["desktop"] = args["desktop_after"].clone();
-    activity["process"] = args["process_after"].clone();
-    replies.plain(activity);
+    replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
+    replies.plain(json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"utc":"2026-11-19T19:44:09Z"}));
+    replies.plain(json!({"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
+    replies.plain(json!(activity("2026-11-19T19:44:10Z", "2026-11-19T19:44:10Z", 0.0)));
+    replies.plain(json!(activity("2026-11-19T19:44:11Z", "2026-11-19T19:44:11Z", 3.0)));
+    replies.plain(json!(activity("2026-11-19T19:44:23Z", "2026-11-19T19:44:24Z", 0.0)));
     replies.stop();
     replies.payload(etl, json!({"capture_utc":journal["end"]}));
     if case == "timeout" {
@@ -233,8 +356,9 @@ fn managed_exchange(case: &str) {
     let cleanup = Cleanup(root);
     let state = State::open(&cleanup.0).unwrap();
     let row = fixture();
-    let base: Value =
+    let mut base: Value =
         serde_json::from_str(include_str!("../../../../tests/fixtures/strict_firefox/base.json")).unwrap();
+    base["components"]["browsers"]["firefox"]["path"] = json!(BROWSER_PATH);
     let artifact: Artifact = decode(json!({"schema":"fixture","key":"artifact","key_text":"","tree":"tree","commit":null,
         "profile":{},"toolchain":"","recipe":1,"source_date_epoch":0,"versions":{},"build_log":{},"built_utc":"","duration_ms":0,
         "files":([UMD,COMPILER,"osvgpu.cat","browser-etl-loss.exe"].map(|name| json!({"path":format!("package/{name}"),
@@ -292,7 +416,15 @@ fn managed_exchange(case: &str) {
             },
         },
         Instant::now() + std::time::Duration::from_secs(120),
-        &mut |_, _, _| Ok("2026-11-19T19:44:20Z".into()),
+        &mut |client, start_id, deadline| {
+            Ok(WorkloadCapture {
+                end_utc: "2026-11-19T19:44:20Z".into(),
+                samples: vec![
+                    sample_activity(client, start_id, deadline)?,
+                    sample_activity(client, start_id, deadline)?,
+                ],
+            })
+        },
     );
     let dir = state.tmp().join(case);
     let evidence = |name| std::fs::read(dir.join(name)).unwrap();
@@ -306,6 +438,11 @@ fn managed_exchange(case: &str) {
         })
         .collect();
     let action = |name| requests.iter().any(|request| request["args"]["action"] == name);
+    if case == "root-parent" {
+        assert!(matches!(result, Err(Failure::Invalid(_))), "{result:?}");
+        assert!(!dir.join("launch-receipt.json").exists());
+        return;
+    }
     assert!(dir.join("launch-receipt.json").is_file(), "{case}");
     assert_eq!(
         evidence("kernel.etl"),
@@ -313,9 +450,32 @@ fn managed_exchange(case: &str) {
         "{case}"
     );
     match case {
-        "pass" => {
+        "pass" | "launcher-root" | "readiness" => {
             assert!(result.is_ok(), "{result:?}");
             assert!(action("ci-export") && action("render"));
+            let mapped: Value = serde_json::from_slice(&evidence("module-receipt.json")).unwrap();
+            assert!(mapped["modules"].as_array().unwrap().iter().all(|module| {
+                module["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(r"\Device\HarddiskVolume3\Driver\")
+            }));
+            if case == "readiness" {
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| request["args"]["observe"] == "processes")
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    requests
+                        .iter()
+                        .filter(|request| request["args"]["observe"] == "modules")
+                        .count(),
+                    2
+                );
+            }
             let journal: Value = serde_json::from_slice(&evidence("launch.json")).unwrap();
             let activity: Value = serde_json::from_slice(&evidence("activity.json")).unwrap();
             let capture_run: Value = serde_json::from_str(activity["capture_run"].as_str().unwrap()).unwrap();
@@ -379,6 +539,9 @@ macro_rules! replay {
 
 replay!(
     managed_verified_export: "pass",
+    managed_launcher_can_be_root: "launcher-root",
+    managed_rejects_unrelated_root: "root-parent",
+    managed_waits_for_receipt_readiness: "readiness",
     managed_timeout_retains_partial_evidence: "timeout",
     managed_rejects_replaced_birth: "birth",
     managed_rejects_wrong_boot: "boot",

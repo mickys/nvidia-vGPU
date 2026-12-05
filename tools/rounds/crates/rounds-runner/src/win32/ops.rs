@@ -421,6 +421,12 @@ impl Windows {
                 };
                 Ok(json!({"problem_code":problem_code}).into())
             }
+            "driver_files"
+                if args["action"] == "qualification-drive-map"
+                    && args.as_object().is_some_and(|args| args.len() == 1) =>
+            {
+                Ok(json!({"boot_id":self.boot_id,"drives":firefox_receipts::drive_mapping()?}).into())
+            }
             "driver_files" if args["action"] == "qualification-catalog" => {
                 self.qualification_catalog(arguments(args)?).map(Reply::from)
             }

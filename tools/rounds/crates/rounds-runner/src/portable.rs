@@ -774,5 +774,4 @@ mod ci_tests {
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::ToolFailed);
     }
-
 }
