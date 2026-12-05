@@ -1,5 +1,6 @@
 use super::{Commands, LEFTOVERS, Ledger, SLOTS, ledger, live, output, stop::stop_tpm};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -36,13 +37,30 @@ pub fn check_cancel(cancelled: &impl Fn() -> bool) -> io::Result<()> {
 }
 
 /// Preserve the previous ledger before publishing a single snapshot under the same lock.
-pub fn compact_ledger(root: &Path, cancelled: &impl Fn() -> bool) -> io::Result<()> {
-    let _lock = lock(&root.join("ledger.lock"), Duration::from_secs(600), cancelled)?;
+pub fn compact_ledger(root: &Path, cancelled: &impl Fn() -> bool) -> io::Result<Option<io::Error>> {
+    compact_ledger_with_sync(root, cancelled, |parent| File::open(parent)?.sync_all())
+}
+
+fn compact_ledger_with_sync(
+    root: &Path,
+    cancelled: &impl Fn() -> bool,
+    sync_active_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Option<io::Error>> {
+    let lock = lock(&root.join("ledger.lock"), Duration::ZERO, cancelled).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            refuse("ledger.lock is held")
+        } else {
+            error
+        }
+    })?;
+    let _lock = crate::state::StateLock::from_locked_file(lock);
     let path = root.join("ledger.jsonl");
     let source = fs::read_to_string(&path)?;
     let mut seq = 0;
-    let mut order = std::collections::BTreeMap::new();
+    let mut order = BTreeMap::new();
+    let mut created = BTreeMap::new();
     let state = super::parse_ledger(&source, |row| {
+        super::observe_base_created(&mut created, row);
         seq = seq.max(row["seq"].as_u64().unwrap_or_default());
         if row["op"] == "snapshot" {
             order.clear();
@@ -56,14 +74,50 @@ pub fn compact_ledger(root: &Path, cancelled: &impl Fn() -> bool) -> io::Result<
         .filter(|row| row["op"] != "removed" && (row["op"] != "failed" || row["keep"] == true))
         .collect();
     events.sort_by_key(|row| order[row["id"].as_str().expect("ledger id")]);
-    let mut snapshot = serde_json::to_vec(&json!({
+    // Keep creation history separate from the legacy merged event records.
+    let created: BTreeMap<_, _> = events
+        .iter()
+        .filter(|row| row["op"] != "created")
+        .filter_map(|row| {
+            let id = row["id"].as_str().expect("ledger id");
+            created.get(id).filter(|ts| ts.is_string()).map(|ts| (id, ts))
+        })
+        .collect();
+    let mut snapshot = json!({
         "op": "snapshot", "seq": seq, "ts": crate::state::utc_now(), "tool": "rounds", "events": events,
-    }))?;
+    });
+    if !created.is_empty() {
+        snapshot["base_created_utc"] = json!(created);
+    }
+    let mut snapshot = serde_json::to_vec(&snapshot)?;
     snapshot.push(b'\n');
 
     check_cancel(cancelled)?;
-    crate::state::write_atomic(&root.join("ledger.jsonl.1"), source.as_bytes())?;
-    crate::state::write_atomic(&path, &snapshot)
+    crate::state::write_atomic(&root.join("ledger.jsonl.1"), source.as_bytes())
+        .map_err(|error| io::Error::other(format!("publish ledger backup: {error}")))?;
+    Ok(crate::state::publish_atomic(&path, &snapshot, sync_active_parent)?.err())
+}
+
+#[cfg(test)]
+#[test]
+fn ledger_compact_warns_if_active_directory_sync_fails() {
+    let root = std::env::temp_dir().join(format!("rounds-ledger-sync-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("ledger.jsonl");
+    let backup = root.join("ledger.jsonl.1");
+    let source = "{\"kind\":\"base\",\"id\":\"base/b0001\",\"op\":\"published\",\"seq\":1}\n";
+    fs::write(&path, source).unwrap();
+    fs::write(root.join("ledger.lock"), "").unwrap();
+
+    let result = compact_ledger_with_sync(&root, &|| false, |parent| {
+        assert_eq!(parent, root);
+        assert!(fs::read_to_string(&path).unwrap().contains("\"op\":\"snapshot\""));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), source);
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    });
+
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(result.unwrap().unwrap().raw_os_error(), Some(libc::EIO));
 }
 
 pub struct Journal {

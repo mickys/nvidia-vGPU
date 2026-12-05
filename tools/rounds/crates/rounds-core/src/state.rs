@@ -463,6 +463,15 @@ impl State {
 }
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    publish_atomic(path, data, |parent| File::open(parent)?.sync_all())?
+}
+
+/// The outer result ends at rename. The inner result reports directory durability.
+pub(crate) fn publish_atomic(
+    path: &Path,
+    data: &[u8],
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<io::Result<()>> {
     let parent = parent(path)?;
     let name = path.file_name().unwrap().to_string_lossy();
     let pid = std::process::id();
@@ -487,7 +496,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         return Err(error);
     }
     crate::job::checkpoint("atomic-after-rename");
-    File::open(parent)?.sync_all()
+    Ok(sync_parent(parent))
 }
 
 fn parent(path: &Path) -> io::Result<&Path> {
@@ -650,6 +659,10 @@ impl Drop for StateLock {
 }
 
 impl StateLock {
+    pub(crate) fn from_locked_file(file: File) -> Self {
+        Self(file, None)
+    }
+
     pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
         self.0.metadata()
     }

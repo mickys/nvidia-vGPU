@@ -7,7 +7,7 @@ use rounds_core::host::{self, Commands, Live, lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -467,7 +467,12 @@ fn dispatch_inner(
             )
         }),
         ["ledger", "compact"] => {
-            lifecycle::compact_ledger(root, cancelled)?;
+            if let Some(error) = lifecycle::compact_ledger(root, cancelled)? {
+                let _ = writeln!(
+                    io::stderr(),
+                    "warning: ledger compacted, but directory sync failed: {error}"
+                );
+            }
             Ok((0, Value::Null))
         }
         ["gc"] | ["gc", "--apply"] => {
@@ -1198,6 +1203,10 @@ mod tests {
             assert_eq!(snapshot["tool"], "rounds");
             assert!(snapshot["ts"].is_string());
             snapshot.as_object_mut().unwrap().remove("tool");
+            assert_eq!(
+                snapshot.as_object_mut().unwrap().remove("base_created_utc"),
+                Some(json!({"base/b0001": "2026-12-05T00:00:00Z"}))
+            );
             snapshot["ts"] = expected["ts"].clone();
             assert_eq!(snapshot, expected);
             snapshots.push(serde_json::to_vec(&snapshot).unwrap());
@@ -1230,25 +1239,77 @@ mod tests {
     }
 
     #[test]
-    fn ledger_compact_waits_for_lock_and_honors_cancellation() {
-        use std::cell::Cell;
+    fn ledger_compact_refuses_overlapping_compaction() {
         let root = compact_fixture(2);
-        let root = root.as_path();
         let path = root.join("ledger.jsonl");
+        let backup = root.join("ledger.jsonl.1");
         fs::write(&path, COMPACT_BEFORE).unwrap();
-        let lock_path = root.join("ledger.lock");
-        fs::write(&lock_path, "").unwrap();
-        let lock = fs::File::open(lock_path).unwrap();
-        lock.lock().unwrap();
-        let checks = Cell::new(0);
+        fs::write(&backup, "previous backup").unwrap();
+        fs::write(root.join("ledger.lock"), "").unwrap();
+        let checks = std::cell::Cell::new(0);
         let cancelled = || {
             checks.set(checks.get() + 1);
-            checks.get() == 3
+            if checks.get() == 2 {
+                let second_checks = std::cell::Cell::new(0);
+                let cancel_retry = || {
+                    second_checks.set(second_checks.get() + 1);
+                    second_checks.get() > 1
+                };
+                let (exit, reply) = response(dispatch(&root, &["ledger", "compact"], &mut NoDomains, &cancel_retry));
+                assert_eq!(exit, 2, "{reply}");
+                assert_eq!(reply["refused_reason"], "ledger.lock is held");
+                assert_eq!(fs::read_to_string(&path).unwrap(), COMPACT_BEFORE);
+                assert_eq!(fs::read_to_string(&backup).unwrap(), "previous backup");
+            }
+            false
         };
-        let (_, reply) = response(dispatch(root, &["ledger", "compact"], &mut NoDomains, &cancelled));
+        let (exit, reply) = response(dispatch(&root, &["ledger", "compact"], &mut NoDomains, &cancelled));
+        assert_eq!(exit, 0, "{reply}");
+        assert_eq!(checks.get(), 2);
+        assert_eq!(fs::read_to_string(backup).unwrap(), COMPACT_BEFORE);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ledger_compact_cancels_before_publication() {
+        let root = compact_fixture(4);
+        let path = root.join("ledger.jsonl");
+        let backup = root.join("ledger.jsonl.1");
+        fs::write(&path, COMPACT_BEFORE).unwrap();
+        fs::write(&backup, "previous backup").unwrap();
+        fs::write(root.join("ledger.lock"), "").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        };
+        let (exit, reply) = response(dispatch(&root, &["ledger", "compact"], &mut NoDomains, &cancelled));
+        assert_eq!(exit, 1, "{reply}");
         assert_eq!(reply["error"], "host command cancelled");
         assert_eq!(fs::read_to_string(path).unwrap(), COMPACT_BEFORE);
-        assert!(!root.join("ledger.jsonl.1").exists());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "previous backup");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ledger_compact_preserves_base_inventory_after_repeated_compaction() {
+        let root = compact_fixture(5);
+        let path = root.join("ledger.jsonl");
+        let input = concat!(
+            "{\"kind\":\"base\",\"id\":\"base/b0001\",\"op\":\"created\",\"seq\":1,\"ts\":\"2026-12-05T00:00:00Z\"}\n",
+            "{\"kind\":\"base\",\"id\":\"base/b0001\",\"op\":\"published\",\"seq\":2,\"ts\":\"2026-12-05T01:00:00Z\"}\n",
+        );
+        fs::write(&path, input).unwrap();
+        fs::write(root.join("ledger.lock"), "").unwrap();
+        let expected = host::base_list(&root, input).unwrap();
+        assert_eq!(expected["bases"][0]["created_utc"], "2026-12-05T00:00:00Z");
+        for _ in 0..2 {
+            let (exit, reply) = response(dispatch(&root, &["ledger", "compact"], &mut NoDomains, &|| false));
+            assert_eq!(exit, 0, "{reply}");
+            let compacted = fs::read_to_string(&path).unwrap();
+            assert_eq!(host::base_list(&root, &compacted).unwrap(), expected);
+            assert_eq!(host::ledger(&compacted).unwrap(), host::ledger(input).unwrap());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1261,7 +1322,7 @@ mod tests {
         fs::create_dir(root.join("ledger.jsonl.1")).unwrap();
 
         let result = dispatch(&root, &["ledger", "compact"], &mut NoDomains, &|| false);
-        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().starts_with("publish ledger backup:"));
         assert_eq!(fs::read_to_string(path).unwrap(), COMPACT_BEFORE);
         fs::remove_dir_all(root).unwrap();
     }
