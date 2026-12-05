@@ -68,6 +68,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
                 ["gc", "--apply"]
                     | ["custody", "take", ..]
                     | ["base", "build", ..]
+                    | ["slot", "display", ..]
                     | ["snapshot", "create" | "restore" | "remove", ..]
             )
         {
@@ -670,7 +671,13 @@ fn dispatch_inner(
                 }
             })?;
             let _ledger = lifecycle::lock(&root.join("ledger.lock"), limit, cancelled)?;
-            host::display_slot(root, commands, &lifecycle::read_state(root)?, slot, display).map(|data| (0, data))
+            let mut commands = Cancellable {
+                commands,
+                cancelled,
+                start_lock: None,
+            };
+            host::display_slot(root, &mut commands, &mut lifecycle::Journal::open(root)?, slot, display)
+                .map(|data| (0, data))
         }
         ["slot", "define", "--slot", slot, "--job", job] => {
             host::slot_define_argv(slot, job)?;

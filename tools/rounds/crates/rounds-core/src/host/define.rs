@@ -162,7 +162,7 @@ fn pending_defines<'a>(root: &'a Path, state: &'a Ledger) -> impl Iterator<Item 
         .filter_map(|(id, event)| pending_xml(root, id, event).map(|path| (id, path)))
 }
 
-// The caller holds ledger.lock, which serializes GC with define.
+// The caller holds ledger.lock, which serializes GC with define and display.
 pub fn gc_defines(root: &Path, journal: &mut Journal) -> io::Result<Vec<String>> {
     let pending = pending_defines(root, &journal.state)
         .map(|(id, path)| (id.clone(), path))
@@ -182,8 +182,13 @@ pub fn gc_defines(root: &Path, journal: &mut Journal) -> io::Result<Vec<String>>
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let keep = root.join(&id).is_dir();
-        journal.append("evidence", &id, "failed", json!({"keep":keep, "define_xml":null}))?;
+        let kind = if id.starts_with("slot-display/") {
+            "slot-display"
+        } else {
+            "evidence"
+        };
+        let keep = kind == "evidence" && root.join(&id).is_dir();
+        journal.append(kind, &id, "failed", json!({"keep":keep, "define_xml":null}))?;
         recovered.push(gc_action(&id, &temp));
     }
     Ok(recovered)
@@ -194,29 +199,29 @@ fn gc_action(id: &str, path: &Path) -> String {
 }
 
 pub(super) fn pending_xml(root: &Path, id: &str, event: &Value) -> Option<PathBuf> {
-    let job = id.strip_prefix("evidence/jobs/")?;
+    if !matches!(event["op"].as_str(), Some("intent" | "failed")) {
+        return None;
+    }
     let path = Path::new(event["define_xml"].as_str()?);
     let slot = super::SLOTS[1..]
         .iter()
         .find(|slot| path == root.join("slots").join(slot).join("domain.xml.tmp"))?;
-    if event["kind"] == "evidence"
-        && matches!(event["op"].as_str(), Some("intent" | "failed"))
-        && slot_define_argv(slot, job).is_ok()
-    {
-        Some(path.into())
-    } else {
-        None
-    }
+    let owned = match event["kind"].as_str() {
+        Some("evidence") => slot_define_argv(slot, id.strip_prefix("evidence/jobs/")?).is_ok(),
+        Some("slot-display") => id.strip_prefix("slot-display/") == Some(*slot),
+        _ => false,
+    };
+    owned.then(|| path.into())
 }
 
 pub fn display_slot(
     root: &Path,
     commands: &mut impl Commands,
-    state: &Ledger,
+    journal: &mut Journal,
     slot: &str,
     display: &str,
 ) -> io::Result<Value> {
-    if !custody_taken(state) {
+    if !custody_taken(&journal.state) {
         return Err(refuse("custody not taken (10.2)"));
     }
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
@@ -226,11 +231,11 @@ pub fn display_slot(
     let domain = format!("vgpu-round-{slot}");
     if ![format!("slot/{slot}"), format!("domain/{domain}")]
         .iter()
-        .all(|id| state.get(id).is_some_and(super::live))
+        .all(|id| journal.state.get(id).is_some_and(super::live))
     {
         return Err(refuse("slot is not defined"));
     }
-    let checked = status(commands, state, slot)?;
+    let checked = status(commands, &journal.state, slot)?;
     if checked.domain_state != "shut off" {
         return Err(refuse("slot must be shut off"));
     }
@@ -239,15 +244,25 @@ pub fn display_slot(
     let document = Document::parse(&before).map_err(io::Error::other)?;
     check_identity(document.root_element(), &domain, uuid.trim())?;
     let intended = display_xml(&before, document.root_element(), display)?;
-    let temp = available_xml(root, state, slot)?;
-    let after = redefine(commands, &domain, &temp, &intended)?;
-    let intended = Document::parse(&intended).map_err(io::Error::other)?;
-    let actual = Document::parse(&after).map_err(io::Error::other)?;
-    if !same_definition(intended.root_element(), actual.root_element()) {
-        return Err(io::Error::other(
-            "inactive slot display differs from the submitted definition",
-        ));
-    }
+    let temp = available_xml(root, &journal.state, slot)?;
+    // Display has no job ID. Own just the staging file under the locked slot's key.
+    let id = format!("slot-display/{slot}");
+    journal.append("slot-display", &id, "intent", json!({"define_xml":temp}))?;
+    let result = (|| {
+        let after = redefine(commands, &domain, &temp, &intended)?;
+        let intended = Document::parse(&intended).map_err(io::Error::other)?;
+        let actual = Document::parse(&after).map_err(io::Error::other)?;
+        if !same_definition(intended.root_element(), actual.root_element()) {
+            return Err(io::Error::other(
+                "inactive slot display differs from the submitted definition",
+            ));
+        }
+        Ok(())
+    })();
+    let pending = temp.symlink_metadata().is_ok().then_some(&temp);
+    let op = if result.is_ok() { "removed" } else { "failed" };
+    journal.append("slot-display", &id, op, json!({"define_xml":pending}))?;
+    result?;
     Ok(json!({"message":format!("{slot}: redefined {domain} with display {display} (uuid {})", uuid.trim())}))
 }
 

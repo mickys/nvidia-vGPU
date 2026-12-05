@@ -229,6 +229,22 @@ fn host_entry_child() {
 }
 
 #[test]
+fn slot_display_stdin_eof_cancels_while_waiting_for_slot() {
+    let host = HostFixture::new();
+    let _slot = lifecycle::lock(&host.0.join("slots/c04/slot.json"), TIMEOUT, &|| false).unwrap();
+    let ledger = host.0.join("ledger.jsonl");
+    let before = fs::read(&ledger).unwrap();
+    let mut input = Vec::new();
+    write_operands(&mut input, &["slot", "display", SLOT, "vga"]).unwrap();
+    let reply = rounds_core::exchange::process::run(host.command().unwrap(), vec![], &input, TIMEOUT).unwrap();
+    assert_eq!(reply.exit, Some(1), "{reply:?}");
+    let result: Value = serde_json::from_str(reply.stdout.as_deref().unwrap()).unwrap();
+    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(fs::read(ledger).unwrap(), before);
+    assert!(!host.0.join("slots/c04/domain.xml.tmp").exists());
+}
+
+#[test]
 fn documented_host_entry_completes_signed_reset() {
     let host = HostFixture::new();
     let missing = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
