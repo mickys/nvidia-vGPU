@@ -207,10 +207,13 @@ impl DisplayConsole for Console {
                 offered,
             });
         }
-        let dwm_pids = desktop::dwm_processes(false)?
-            .into_iter()
-            .map(|process| process.pid)
-            .collect();
+        let mut dwm_pids = Vec::new();
+        desktop::processes(|name, pid| {
+            if name.eq_ignore_ascii_case("dwm.exe") {
+                dwm_pids.push(pid);
+            }
+            Ok(())
+        })?;
         Ok(Desktop { attached, dwm_pids })
     }
 
