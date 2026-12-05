@@ -276,8 +276,8 @@ pub(crate) fn validate_plan_inputs(tests: &Path, mut manifests: Vec<TestManifest
     let mut invocations = BTreeMap::new();
     for manifest in &manifests {
         let invocation = (
-            manifest.qualification.filter(|plan| !plan.has_program()),
-            &manifest.program,
+            manifest.qualification,
+            manifest.program.as_deref().filter(|_| manifest.qualification.is_none()),
             &manifest.profile,
             manifest.session,
             &manifest.args,

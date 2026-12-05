@@ -188,7 +188,8 @@ pub(super) fn dispatch(
         VerdictOwner::Plan => Judgment::new(Outcome::Infra, "missing qualification workload verdict"),
         VerdictOwner::Collector => Judgment::new(Outcome::Pass, "verified acquisition"),
     });
-    if matches!(exec, Some(Execution::Deadline)) {
+    let confirmed_deadline = matches!(exec, Some(Execution::Deadline));
+    if confirmed_deadline {
         take_worse(
             &mut judgment,
             Judgment::new(Outcome::Fail, "confirmed qualification program deadline"),
@@ -208,13 +209,14 @@ pub(super) fn dispatch(
                 bytes: &input.bytes,
             })
             .collect();
+        let expired = Instant::now() >= request.deadline;
         let collected = if sealed.is_empty() {
             Judgment::new(Outcome::Infra, format!("missing {} acquisition", kind.name()))
         } else if kind == CollectorKind::FirefoxGpuActivity
             && let Some(outcome) = launch.filter(|outcome| *outcome != Outcome::Pass)
         {
             Judgment::new(outcome, "strict Firefox activity requires a verified launch boundary")
-        } else if Instant::now() >= request.deadline {
+        } else if expired {
             Judgment::new(
                 Outcome::Infra,
                 "qualification deadline elapsed before collector dispatch",
@@ -245,7 +247,10 @@ pub(super) fn dispatch(
                 .chain(sealed.iter().map(|input| input.inventory.path.clone()))
                 .collect(),
         });
-        take_worse(&mut judgment, collected);
+        // A confirmed workload timeout can leave no time or frames for the collector.
+        if !(confirmed_deadline && (sealed.is_empty() || expired)) {
+            take_worse(&mut judgment, collected);
+        }
     }
     if Instant::now() >= request.deadline && judgment.outcome == Outcome::Pass {
         take_worse(

@@ -674,8 +674,24 @@ collectors = ["firefox_gpu_activity", "visible_canvas", "firefox_launch_boundary
         format!("{paint}\nprogram = \"osvgpu-desktop-paint.exe\"\nexpected_exit = 0\nlegacy_exit_line = true\n");
     fs::write(&other_path, paint.replace("osvgpu-desktop-paint.exe", "wrong.exe")).unwrap();
     assert!(checked().unwrap_err().to_string().contains("built probe"));
-    fs::write(&other_path, paint).unwrap();
+    fs::write(&other_path, &paint).unwrap();
     assert_eq!(checked().unwrap(), ["other"]);
+    let plain = paint
+        .replace("name = \"other\"", "name = \"plain\"")
+        .replace("qualification = \"desktop-paint\"\n", "")
+        .replace("collectors = [\"desktop_paint_recovery\"]", "collectors = []");
+    let plain_path = tests.join("plain.test.toml");
+    fs::write(&plain_path, plain).unwrap();
+    assert_eq!(checked().unwrap(), ["other", "plain"]);
+
+    fs::write(&plain_path, paint.replace("name = \"other\"", "name = \"plain\"")).unwrap();
+    assert!(
+        checked()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate invocation: other and plain")
+    );
+
     fs::remove_dir_all(root).unwrap();
 }
 

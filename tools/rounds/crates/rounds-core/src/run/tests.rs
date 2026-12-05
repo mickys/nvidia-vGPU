@@ -32,6 +32,9 @@ enum QualificationCase {
     PaintNoExit,
     PaintBadExit,
     PaintDeadline,
+    PaintExpired,
+    PaintMissingFrames,
+    PaintDeadlineWrongDigest,
     Missing,
     CollectorError,
     Deadline,
@@ -58,7 +61,13 @@ impl Q {
     fn is_paint(self) -> bool {
         matches!(
             self,
-            Self::PaintPass | Self::PaintNoExit | Self::PaintBadExit | Self::PaintDeadline
+            Self::PaintPass
+                | Self::PaintNoExit
+                | Self::PaintBadExit
+                | Self::PaintDeadline
+                | Self::PaintExpired
+                | Self::PaintMissingFrames
+                | Self::PaintDeadlineWrongDigest
         )
     }
 }
@@ -418,7 +427,7 @@ impl<'a> Backend for &'a Fake<'a> {
             Q::WrongBoot => input.custody.boot.push('x'),
             Q::WrongConsole => input.custody.console_session += 1,
             Q::WrongSize => input.inventory.bytes += 1,
-            Q::WrongDigest | Q::InvalidQuarantined => input.bytes[2] ^= 1,
+            Q::WrongDigest | Q::InvalidQuarantined | Q::PaintDeadlineWrongDigest => input.bytes[2] ^= 1,
             Q::WrongPath => input.inventory.path.push_str("/../escaped"),
             Q::Missing => input
                 .collectors
@@ -439,14 +448,20 @@ impl<'a> Backend for &'a Fake<'a> {
             } else {
                 Some(Judgment::new(Outcome::Pass, "verified workload"))
             },
-            inputs: vec![input],
+            inputs: if case == Q::PaintMissingFrames {
+                vec![]
+            } else {
+                vec![input]
+            },
             exec: match case {
                 Q::UnboundExec | Q::PaintPass | Q::PaintBadExit => Some(Execution::Exited {
                     exit_code: i32::from(case == Q::PaintBadExit),
                     stdout: b"EXIT 0\n".to_vec(),
                     stderr: vec![],
                 }),
-                Q::PaintDeadline => Some(Execution::Deadline),
+                Q::PaintDeadline | Q::PaintExpired | Q::PaintMissingFrames | Q::PaintDeadlineWrongDigest => {
+                    Some(Execution::Deadline)
+                }
                 _ => None,
             },
         };
@@ -461,6 +476,9 @@ impl<'a> Backend for &'a Fake<'a> {
                 bytes: input.bytes.clone(),
                 collectors: vec![],
             });
+        }
+        if case == Q::PaintExpired {
+            std::thread::sleep(request.deadline.saturating_duration_since(Instant::now()));
         }
         Ok(capture)
     }
@@ -743,6 +761,11 @@ collectors = ["desktop_paint_recovery"]
             FIREFOX_FIELDS
         };
         let text = format!("{text}\n{fields}");
+        let text = if case == Q::PaintExpired {
+            text.replace("timeout_s = 600", "timeout_s = 1")
+        } else {
+            text
+        };
         let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
         *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), &text, &profiles).unwrap();
         *digest = crate::sha256(text.as_bytes()).unwrap();
@@ -956,6 +979,9 @@ fn qualification_fake_dispatch() {
         Q::PaintNoExit,
         Q::PaintBadExit,
         Q::PaintDeadline,
+        Q::PaintExpired,
+        Q::PaintMissingFrames,
+        Q::PaintDeadlineWrongDigest,
         Q::Missing,
         Q::CollectorError,
         Q::Deadline,
@@ -978,9 +1004,13 @@ fn qualification_fake_dispatch() {
     ] {
         let (status, test) = match case {
             Q::Pass | Q::PaintPass => (Status::Pass, TestStatus::Pass),
-            Q::Negative | Q::LaunchNegative | Q::Deadline | Q::PaintBadExit | Q::PaintDeadline => {
-                (Status::Fail, TestStatus::Fail)
-            }
+            Q::Negative
+            | Q::LaunchNegative
+            | Q::Deadline
+            | Q::PaintBadExit
+            | Q::PaintDeadline
+            | Q::PaintExpired
+            | Q::PaintMissingFrames => (Status::Fail, TestStatus::Fail),
             Q::Missing | Q::CollectorError | Q::MissingWorkload | Q::PaintNoExit => (Status::Infra, TestStatus::Infra),
             Q::InvalidQuarantined => (Status::Quarantined, TestStatus::Invalid),
             _ => (Status::Invalid, TestStatus::Invalid),
@@ -988,7 +1018,12 @@ fn qualification_fake_dispatch() {
         let mut calls = NORMAL.to_vec();
         calls.splice(11..13, ["desktop", "acquire"]);
         if case.is_paint() {
-            calls.insert(13, "desktop_paint_recovery");
+            if !matches!(
+                case,
+                Q::PaintExpired | Q::PaintMissingFrames | Q::PaintDeadlineWrongDigest
+            ) {
+                calls.insert(13, "desktop_paint_recovery");
+            }
         } else if test != TestStatus::Invalid {
             calls.splice(13..13, ["visible_canvas", "firefox_launch_boundary"]);
             if !matches!(case, Q::Missing | Q::LaunchNegative) {
@@ -1015,7 +1050,9 @@ fn qualification_fake_dispatch() {
                     collector.outputs[0],
                     format!("evidence/collectors/{}/{TEST}.json", collector.name)
                 );
-                if case != Q::Missing || collector.name != "firefox_gpu_activity" {
+                if case == Q::PaintMissingFrames {
+                    assert_eq!(collector.outputs.len(), 1);
+                } else if case != Q::Missing || collector.name != "firefox_gpu_activity" {
                     assert_eq!(
                         collector.outputs[1],
                         format!("evidence/tests/{TEST}/qualification/raw.xml")
