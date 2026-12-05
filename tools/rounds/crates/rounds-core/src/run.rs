@@ -38,6 +38,7 @@ pub struct Plan {
     manifests: BTreeMap<String, (TestManifest, String)>,
     pub cold: bool,
     edge_page: Option<Vec<u8>>,
+    firefox_page: Option<Vec<u8>>,
     pub profile: crate::profile::Profile,
 }
 
@@ -73,7 +74,7 @@ pub fn plans(
         selection,
         profile,
         cold,
-        || fs::read(source.join(crate::edge_desktop::PAGE)),
+        |path| fs::read(source.join(path)),
         |name| {
             let bytes = fs::read(windrivers.join("tests").join(format!("{name}.test.toml")))?;
             crate::sha256(bytes.as_slice())
@@ -125,9 +126,8 @@ pub fn plans_from_tree(
         selection,
         profile,
         cold,
-        || {
-            crate::work::git(repo, ["show", &format!("{tree}:{}", crate::edge_desktop::PAGE)])
-                .map_err(|error| io::Error::other(error.reason))
+        |path| {
+            crate::work::git(repo, ["show", &format!("{tree}:{path}")]).map_err(|error| io::Error::other(error.reason))
         },
         |name| Ok(digests[name].clone()),
     )
@@ -141,7 +141,7 @@ fn group_plans(
     selection: Selection<'_>,
     profile: Option<&str>,
     cold: bool,
-    edge_page: impl Fn() -> io::Result<Vec<u8>>,
+    workload: impl Fn(&str) -> io::Result<Vec<u8>>,
     digest: impl Fn(&str) -> io::Result<String>,
 ) -> io::Result<BTreeMap<String, Plan>> {
     if let Some(profile) = profile {
@@ -204,7 +204,12 @@ fn group_plans(
             let edge_page = entries
                 .values()
                 .any(|(manifest, _)| manifest.qualification == Some(qualification::Qualification::EdgeDesktop))
-                .then(&edge_page)
+                .then(|| workload(crate::edge_desktop::PAGE))
+                .transpose()?;
+            let firefox_page = entries
+                .values()
+                .any(|(manifest, _)| manifest.qualification == Some(qualification::Qualification::Firefox))
+                .then(|| workload(firefox::WORKLOAD))
                 .transpose()?;
             Ok((
                 profile.clone(),
@@ -216,6 +221,7 @@ fn group_plans(
                     tests,
                     manifests: entries,
                     edge_page,
+                    firefox_page,
                     cold,
                 },
             ))
@@ -1263,17 +1269,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn evidence(&mut self, path: String, data: &[u8], kind: &str) -> io::Result<String> {
-        if !path.starts_with("evidence/") || self.job.result_mut().evidence.iter().any(|entry| entry.path == path) {
-            return Err(invalid(format!("invalid or duplicate run evidence {path}")));
-        }
-        self.dispatch.state.write(self.run_dir().join(&path), data)?;
-        self.job.result_mut().evidence.push(Evidence {
-            path: path.clone(),
-            sha256: crate::sha256(data)?,
-            bytes: data.len() as u64,
-            kind: kind.into(),
-        });
-        Ok(path)
+        let directory = self.run_dir();
+        publish_evidence(self.dispatch.state, &directory, self.job.result_mut(), path, data, kind)
     }
 
     fn run_dir(&mut self) -> PathBuf {
@@ -1401,6 +1398,27 @@ fn step_budget(timeout: Duration, deadline: Option<Instant>) -> io::Result<Durat
         ));
     }
     Ok(budget)
+}
+
+fn publish_evidence(
+    state: &State,
+    directory: &Path,
+    document: &mut result::Document,
+    path: String,
+    data: &[u8],
+    kind: &str,
+) -> io::Result<String> {
+    if !path.starts_with("evidence/") || document.evidence.iter().any(|entry| entry.path == path) {
+        return Err(invalid(format!("invalid or duplicate run evidence {path}")));
+    }
+    state.write(directory.join(&path), data)?;
+    document.evidence.push(Evidence {
+        path: path.clone(),
+        sha256: crate::sha256(data)?,
+        bytes: data.len() as u64,
+        kind: kind.into(),
+    });
+    Ok(path)
 }
 
 fn binding_budget(now: Instant, deadline: Instant) -> io::Result<u64> {

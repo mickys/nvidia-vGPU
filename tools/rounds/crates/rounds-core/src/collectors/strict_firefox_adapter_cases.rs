@@ -6,12 +6,12 @@ use crate::{
 };
 use std::{cell::RefCell, io, rc::Rc};
 
-const BOOT: &str = "11111111111111111111111111111111";
+pub(crate) const BOOT: &str = "11111111111111111111111111111111";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const STORE: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_fixture";
-const UMD_PATH: &str = r"C:\Windows\System32\osvgpu-wddm-umd.dll";
+pub(crate) const STORE: &str = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_fixture";
+pub(crate) const UMD_PATH: &str = r"C:\Windows\System32\osvgpu-wddm-umd.dll";
 const JOB: &str = r"W:\tests\job\out";
-const DEVICE: &str = "PCI\\VGPU";
+pub(crate) const DEVICE: &str = "PCI\\VGPU";
 
 struct Transcript {
     replies: io::Cursor<Vec<u8>>,
@@ -90,9 +90,25 @@ fn fixture() -> Value {
     .unwrap()
 }
 
-const BROWSER_PATH: &str = r"C:\Browser\firefox.exe";
+pub(crate) const BROWSER_PATH: &str = r"C:\Browser\firefox.exe";
 
 fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
+    let mut replies = Replies::default();
+    replies.plain(
+        json!({"protocol":1,"runner_tool_id":"fixture","runner_sha256":DIGEST,"windows_build":"26100.1",
+        "boot_id":BOOT,"session_ids":{"console":1},"work_volume":"W"}),
+    );
+    transcript(fake_replies(row, case, plan, replies, JOB, DIGEST))
+}
+
+fn fake_replies(
+    row: &Value,
+    case: &str,
+    plan: Option<(&str, u8)>,
+    mut replies: Replies,
+    guest_dir: &str,
+    catalog_digest: &str,
+) -> Replies {
     let trace = &row["trace"];
     let file = |name| trace[name].as_str().unwrap();
     let journal: Value = serde_json::from_str(file("launch.json")).unwrap();
@@ -203,11 +219,6 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
     before["boot_id"] = json!(BOOT);
     let mut after = journal["ci_after"].clone();
     after["boot_id"] = json!(BOOT);
-    let mut replies = Replies::default();
-    replies.plain(
-        json!({"protocol":1,"runner_tool_id":"fixture","runner_sha256":DIGEST,"windows_build":"26100.1",
-        "boot_id":BOOT,"session_ids":{"console":1},"work_volume":"W"}),
-    );
     replies.plain(
         json!({"adapters":[{"instance_id":DEVICE,"vendor_id":"10DE","problem_code":0,
         "luid":args["expected_luid"],"luid_error":null}]}),
@@ -235,7 +246,7 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
     if case == "root-parent" {
         replies.stop();
         replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
-        return transcript(replies);
+        return replies;
     }
     let mut observed_worker = worker;
     if matches!(case, "birth" | "plan-stale-receipt") {
@@ -264,17 +275,17 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
     if matches!(case, "birth" | "boot" | "session" | "plan-stale-receipt") {
         replies.stop();
         replies.payload(etl, json!({"capture_utc":journal["end"]}));
-        return transcript(replies);
+        return replies;
     }
     for (name, path) in [(UMD, UMD_PATH.into()), (COMPILER, format!("{STORE}\\{COMPILER}"))] {
         replies.hash(&path, DIGEST, 42);
         replies.plain(json!({"boot_id":BOOT,"member_path":path,"member_sha256":DIGEST,
-            "catalog_sha256":if case == "catalog" {"other"} else {DIGEST},
+            "catalog_sha256":if case == "catalog" {"other"} else {catalog_digest},
             "nt_path":format!(r"\Device\HarddiskVolume3\Driver\{name}"),"trusted_member":true,"signer_sha256":if case=="signer" {"wrong signer"} else {DIGEST}}));
         if matches!(case, "catalog" | "signer") {
             replies.stop();
             replies.payload(etl, json!({"capture_utc":journal["end"]}));
-            return transcript(replies);
+            return replies;
         }
     }
     replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
@@ -286,7 +297,7 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
         if abort {
             replies.stop();
             replies.payload(etl, json!({"capture_utc":journal["end"]}));
-            return transcript(replies);
+            return replies;
         }
         replies.plain(json!(activity("2026-11-19T19:44:15Z", "2026-11-19T19:44:15Z", 3.0)));
         replies.plain(
@@ -311,7 +322,7 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
         )
         .write(&mut replies.bytes)
         .unwrap();
-        return transcript(replies);
+        return replies;
     }
     replies.plain(after);
     let evtx = file("ci.evtx").as_bytes();
@@ -333,7 +344,7 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
     replies.plain(metadata);
     for name in ["kernel.xml.txt", "ci.xml.txt"] {
         let data = file(name).as_bytes();
-        replies.hash(&format!("{JOB}\\{name}"), &digest(data), data.len());
+        replies.hash(&format!("{guest_dir}\\{name}"), &digest(data), data.len());
         replies.payload(if case == "transfer" { b"substituted" } else { data }, json!({}));
         if case == "transfer" {
             break;
@@ -341,12 +352,58 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
     }
     if case == "tdh" {
         replies.hash(
-            &format!("{JOB}\\native-payload.jsonl"),
+            &format!("{guest_dir}\\native-payload.jsonl"),
             &digest(bogus_tdh),
             bogus_tdh.len(),
         );
     }
-    transcript(replies)
+    replies
+}
+
+#[cfg(unix)]
+pub(crate) const CATALOG_BYTES: &[u8] = b"fixture catalog";
+
+#[cfg(unix)]
+pub(crate) fn append_managed(
+    wire: &mut Vec<u8>,
+    id: u64,
+    custody: &crate::run::qualification::Custody,
+    page: &[u8],
+    case: &str,
+) -> u64 {
+    let mut replies = Replies { bytes: Vec::new(), id };
+    if case == "pass" || case.starts_with("catalog-") {
+        replies.uploaded(CATALOG_BYTES);
+        let catalog_digest = digest(CATALOG_BYTES);
+        let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
+            "catalog_sha256":catalog_digest,"trusted_member":true,"signer_sha256":DIGEST});
+        match case {
+            "pass" => {}
+            "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
+            "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
+            "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
+            "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
+            "catalog-untrusted" => receipt["trusted_member"] = json!(false),
+            "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
+            _ => panic!("unexpected Firefox catalog case: {case}"),
+        }
+        replies.plain(receipt);
+        if case == "pass" {
+            replies.uploaded(page);
+            let marker = crate::run::firefox::attempt_marker(custody);
+            let output_dir = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, custody.test);
+            replies = fake_replies(
+                &fixture(),
+                "plan-pass",
+                Some((&marker, 2)),
+                replies,
+                &output_dir,
+                &catalog_digest,
+            );
+        }
+    }
+    wire.extend(replies.bytes);
+    replies.id
 }
 
 fn transcript(replies: Replies) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
@@ -414,6 +471,7 @@ fn managed_exchange(case: &str) {
         attempt: Attempt {
             evidence_dir: directory,
             guest_dir: JOB,
+            output_dir: JOB,
             logger: "OSVGPU-browser-test",
             instance_id: DEVICE,
             browser_args: &[],

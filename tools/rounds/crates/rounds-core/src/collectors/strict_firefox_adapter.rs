@@ -42,6 +42,7 @@ pub struct VerifiedCatalog<'a> {
 pub struct Attempt<'a> {
     pub evidence_dir: &'a Path,
     pub guest_dir: &'a str,
+    pub output_dir: &'a str,
     pub logger: &'a str,
     pub instance_id: &'a str,
     pub browser_args: &'a [String],
@@ -522,7 +523,7 @@ impl<T: Read + Write> Adapter<'_, T> {
     }
 
     fn guest(&self, name: &str) -> String {
-        format!("{}\\{name}", self.attempt.guest_dir.trim_end_matches('\\'))
+        format!("{}\\{name}", self.attempt.output_dir.trim_end_matches('\\'))
     }
 
     fn stream(&mut self, op: &str, args: Value, deadline: Instant) -> Result<(Value, Vec<u8>)> {
@@ -621,7 +622,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             "exec",
             json!({"action":"start","browser":"firefox","expected_sha256":pin.sha256,
             "lifetime_ms": deadline.saturating_duration_since(Instant::now()).as_millis().min(1_800_000) as u64,
-            "path":pin.path,"args":self.attempt.browser_args,"env":{"ROUNDS_OUT_DIR":self.attempt.guest_dir},
+            "path":pin.path,"args":self.attempt.browser_args,"env":{"ROUNDS_OUT_DIR":self.attempt.output_dir},
             "cwd":self.attempt.guest_dir,"session":"interactive","stdin":null}),
             deadline,
             Transfers::default(),
@@ -915,7 +916,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         self.put("ci.evtx", &evtx, deadline)?;
         let mut meta = self.call(
             "trace",
-            json!({"action":"render","guest_dir":self.attempt.guest_dir,
+            json!({"action":"render","guest_dir":self.attempt.output_dir,
             "etl_sha256":digest(&kernel),"ci_evtx_sha256":digest(&evtx),"tdh_reader":self.attempt.tdh_reader}),
             deadline,
             Transfers::default(),
@@ -1067,4 +1068,4 @@ fn legacy_engines(samples: &[ActivityObservation], start: &str, end: &str) -> Re
 
 #[cfg(test)]
 #[path = "strict_firefox_adapter_cases.rs"]
-mod tests;
+pub(crate) mod tests;
