@@ -1,0 +1,161 @@
+{
+  "attach": {
+    "stdout": "@LEGACY@/project/vendor/windrivers2-mesa/src/nouveau/compiler/meson.build\n",
+    "calls": [],
+    "files": {
+      "@LEGACY@/project/vendor/windrivers2-mesa/src/nouveau/compiler/meson.build": "# scratch Mesa\n\n# OSVGPU offline compiler probe\nexecutable('osvgpu-nak-probe',\n  files('@LEGACY@/project/windrivers2/tools/nak_shader_probe.c'),\n  include_directories : [inc_include, inc_src],\n  dependencies : [idep_nak, idep_vtn, idep_nir, idep_compiler, idep_mesautil, idep_nvidia_headers],\n  link_language : 'cpp', install : false)\n\n# OSVGPU in-process compiler bridge\nosvgpu_frontend_dir = host_machine.system() == 'windows' ? '@LEGACY@/project/windrivers2/build/vkd3d-windows/.libs' : '@LEGACY@/project/windrivers2/build/vkd3d-host/.libs'\nosvgpu_frontend_dep = cc.find_library('vkd3d-shader', dirs : [osvgpu_frontend_dir])\nshared_library('osvgpu-shader-compiler', files('@LEGACY@/project/windrivers2/src/compiler/compiler.c', '@LEGACY@/project/windrivers2/src/shader.c'),\n  include_directories : [inc_include, inc_src, include_directories('@LEGACY@/project/windrivers2/include', '@LEGACY@/project/vendor/windrivers2-vkd3d/include')],\n  dependencies : [idep_nak, idep_vtn, idep_nir, idep_compiler, idep_mesautil, idep_nvidia_headers, osvgpu_frontend_dep],\n  kwargs : host_machine.system() == 'windows' ? {'vs_module_defs' : '@LEGACY@/project/windrivers2/src/compiler/compiler.def'} : {},\n  c_args : ['-DOSVGPU_COMPILER_BUILD=1'], name_prefix : host_machine.system() == 'windows' ? '' : 'lib', link_language : 'cpp', install : false)\n"
+    }
+  },
+  "full": {
+    "stdout": "@LEGACY@/project/windrivers2/build/compiler-venv/bin/meson setup @LEGACY@/project/windrivers2/build/mesa-nak-windows @LEGACY@/project/vendor/windrivers2-mesa --cross-file @LEGACY@/project/windrivers2/build/compiler-config/windows.ini --native-file @LEGACY@/project/windrivers2/build/compiler-config/native.ini '-Dgallium-drivers=[]' -Dvulkan-drivers=nouveau -Dmesa-clc=system '-Dplatforms=[]' -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dbuild-tests=false '-Dvideo-codecs=[]' -Dzlib=disabled -Dzstd=disabled\n",
+    "calls": [
+      {
+        "argv": [
+          "@LEGACY@/project/windrivers2/build/compiler-venv/bin/meson",
+          "setup",
+          "@LEGACY@/project/windrivers2/build/mesa-nak-windows",
+          "@LEGACY@/project/vendor/windrivers2-mesa",
+          "--cross-file",
+          "@LEGACY@/project/windrivers2/build/compiler-config/windows.ini",
+          "--native-file",
+          "@LEGACY@/project/windrivers2/build/compiler-config/native.ini",
+          "-Dgallium-drivers=[]",
+          "-Dvulkan-drivers=nouveau",
+          "-Dmesa-clc=system",
+          "-Dplatforms=[]",
+          "-Dglx=disabled",
+          "-Degl=disabled",
+          "-Dgbm=disabled",
+          "-Dopengl=false",
+          "-Dgles1=disabled",
+          "-Dgles2=disabled",
+          "-Dllvm=disabled",
+          "-Dbuild-tests=false",
+          "-Dvideo-codecs=[]",
+          "-Dzlib=disabled",
+          "-Dzstd=disabled"
+        ],
+        "cwd": null,
+        "path_prefix": [
+          "@LEGACY@/project/windrivers2/build/compiler-venv/bin",
+          "@LEGACY@/project/windrivers2/build/rust-tools/bin",
+          "@LEGACY@/project/windrivers2/build/mesa-nak-host/src/compiler/clc",
+          "@LEGACY@/project/windrivers2/build/mesa-nak-host/src/compiler/spirv"
+        ]
+      }
+    ],
+    "files": {
+      "@LEGACY@/project/windrivers2/build/compiler-config/native.ini": "[binaries]\nrust = '@LEGACY@/rustc'\n",
+      "@LEGACY@/project/windrivers2/build/compiler-config/windows.ini": "[binaries]\nc = 'x86_64-w64-mingw32-gcc-posix'\ncpp = 'x86_64-w64-mingw32-g++-posix'\nar = 'x86_64-w64-mingw32-ar'\nstrip = 'x86_64-w64-mingw32-strip'\nwindres = 'x86_64-w64-mingw32-windres'\npkg-config = 'pkg-config'\nrust = ['@LEGACY@/rustc', '--target=x86_64-pc-windows-gnu']\n\n[host_machine]\nsystem = 'windows'\ncpu_family = 'x86_64'\ncpu = 'x86_64'\nendian = 'little'\n\n[properties]\nneeds_exe_wrapper = true\npkg_config_libdir = '@LEGACY@/project/windrivers2/build/windows-pkgconfig'\n\n[built-in options]\nc_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields']\ncpp_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields']\nrust_args = []\n"
+    }
+  },
+  "standalone": {
+    "stdout": "Mesa: 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4\nvkd3d headers: 1111111111111111111111111111111111111111\nmeson setup @LEGACY@/standalone/mesa-nak-windows @LEGACY@/standalone/mesa-source --cross-file @LEGACY@/standalone/compiler-config/windows.ini --native-file @LEGACY@/standalone/compiler-config/native.ini '-Dgallium-drivers=[]' '-Dvulkan-drivers=[]' '-Dplatforms=[]' -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dbuild-tests=false '-Dvideo-codecs=[]' -Dzlib=disabled -Dzstd=disabled\n",
+    "calls": [
+      {
+        "argv": [
+          "x86_64-w64-mingw32-objdump",
+          "-p",
+          "@LEGACY@/frontend.dll"
+        ],
+        "cwd": null,
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "x86_64-w64-mingw32-dlltool",
+          "--deterministic-libraries",
+          "-t",
+          "vkd3d",
+          "-d",
+          "vkd3d-shader.def",
+          "-l",
+          "libvkd3d-shader.dll.a"
+        ],
+        "cwd": "@LEGACY@/standalone/frontend",
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "git",
+          "-C",
+          "@LEGACY@/vkd3d",
+          "rev-parse",
+          "HEAD"
+        ],
+        "cwd": null,
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "git",
+          "-C",
+          "@LEGACY@/project/vendor/windrivers2-mesa",
+          "archive",
+          "--output",
+          "@LEGACY@/standalone/tmpajj_wtkp/mesa.tar",
+          "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4"
+        ],
+        "cwd": null,
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "tar",
+          "-xf",
+          "@LEGACY@/standalone/tmpajj_wtkp/mesa.tar",
+          "-C",
+          "@LEGACY@/standalone/tmpajj_wtkp/mesa-source"
+        ],
+        "cwd": null,
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "patch",
+          "--batch",
+          "-p1",
+          "-i",
+          "@LEGACY@/project/windrivers2/tools/patches/mesa-26.3-nak-only.patch"
+        ],
+        "cwd": "@LEGACY@/standalone/tmpajj_wtkp/mesa-source",
+        "path_prefix": null
+      },
+      {
+        "argv": [
+          "meson",
+          "setup",
+          "@LEGACY@/standalone/mesa-nak-windows",
+          "@LEGACY@/standalone/mesa-source",
+          "--cross-file",
+          "@LEGACY@/standalone/compiler-config/windows.ini",
+          "--native-file",
+          "@LEGACY@/standalone/compiler-config/native.ini",
+          "-Dgallium-drivers=[]",
+          "-Dvulkan-drivers=[]",
+          "-Dplatforms=[]",
+          "-Dglx=disabled",
+          "-Degl=disabled",
+          "-Dgbm=disabled",
+          "-Dopengl=false",
+          "-Dgles1=disabled",
+          "-Dgles2=disabled",
+          "-Dllvm=disabled",
+          "-Dbuild-tests=false",
+          "-Dvideo-codecs=[]",
+          "-Dzlib=disabled",
+          "-Dzstd=disabled"
+        ],
+        "cwd": null,
+        "path_prefix": null
+      }
+    ],
+    "files": {
+      "@LEGACY@/standalone/compiler-config/native.ini": "[binaries]\nrust = '@LEGACY@/rustc'\n",
+      "@LEGACY@/standalone/compiler-config/windows.ini": "[binaries]\nc = 'x86_64-w64-mingw32-gcc-posix'\ncpp = 'x86_64-w64-mingw32-g++-posix'\nar = 'x86_64-w64-mingw32-ar'\nstrip = 'x86_64-w64-mingw32-strip'\nwindres = 'x86_64-w64-mingw32-windres'\npkg-config = 'pkg-config'\nrust = ['@LEGACY@/rustc', '--target=x86_64-pc-windows-gnu']\n\n[host_machine]\nsystem = 'windows'\ncpu_family = 'x86_64'\ncpu = 'x86_64'\nendian = 'little'\n\n[properties]\nneeds_exe_wrapper = true\npkg_config_libdir = '@LEGACY@/standalone/windows-pkgconfig'\n\n[built-in options]\nc_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields', '-ffile-prefix-map=@LEGACY@/standalone/=/osvgpu-build/', '-ffile-prefix-map=@LEGACY@/vkd3d/=/vkd3d-source/', '-ffile-prefix-map=@LEGACY@/project/windrivers2/=/osvgpu-source/']\ncpp_args = ['-D_WIN32_WINNT=0x0A00', '-mno-ms-bitfields', '-ffile-prefix-map=@LEGACY@/standalone/=/osvgpu-build/', '-ffile-prefix-map=@LEGACY@/vkd3d/=/vkd3d-source/', '-ffile-prefix-map=@LEGACY@/project/windrivers2/=/osvgpu-source/']\nrust_args = ['--remap-path-prefix=@LEGACY@/standalone=/osvgpu-build', '--remap-path-prefix=@LEGACY@/vkd3d=/vkd3d-source', '--remap-path-prefix=@LEGACY@/project/windrivers2=/osvgpu-source']\n",
+      "@LEGACY@/standalone/frontend/vkd3d-shader.def": "LIBRARY libvkd3d-shader-1.dll\nEXPORTS\nvkd3d_shader_compile\nvkd3d_shader_free_messages\nvkd3d_shader_free_shader_code\nvkd3d_shader_serialize_dxbc\n",
+      "@LEGACY@/standalone/mesa-source/src/nouveau/compiler/meson.build": "# scratch Mesa\n\nosvgpu_vkd3d = cc.find_library('vkd3d-shader', dirs : ['@LEGACY@/standalone/frontend'])\nshared_library('osvgpu-shader-compiler',\n  files('@LEGACY@/project/windrivers2/src/compiler/compiler.c', '@LEGACY@/project/windrivers2/src/shader.c'),\n  include_directories : [inc_include, inc_src,\n                         include_directories('@LEGACY@/project/windrivers2/include', '@LEGACY@/vkd3d/include')],\n  dependencies : [idep_nak, idep_vtn, idep_nir, idep_compiler, idep_mesautil,\n                  idep_nvidia_headers, osvgpu_vkd3d],\n  c_args : ['-DOSVGPU_COMPILER_BUILD=1'],\n  vs_module_defs : '@LEGACY@/project/windrivers2/src/compiler/compiler.def',\n  link_args : ['-Wl,--no-insert-timestamp,--disable-auto-image-base'],\n  name_prefix : '', link_language : 'cpp')\n"
+    }
+  },
+  "pe_stdout": "frontend.dll: file format pei-x86-64\n  [ 0] vkd3d_shader_serialize_dxbc\n  [ 1] vkd3d_shader_compile\n  [ 2] vkd3d_shader_free_shader_code\n  [ 3] vkd3d_shader_free_messages\n  [ 4] vkd3d_shader_compile\n"
+}

@@ -11,9 +11,15 @@ use rounds_core::toolchain::{self, Import, Verified};
 use rounds_core::work::Error;
 use serde::Serialize;
 
+mod mesa;
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Document {
+    MesaPreparation {
+        preparation: PathBuf,
+        exit_code: u8,
+    },
     Toolchain {
         schema: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +163,16 @@ fn command_error(err: io::Error, verify_json: bool) -> Result<(String, u8), Erro
 fn execute_command(state: &State, root: &Path, caller: &Caller, args: &[OsString]) -> io::Result<(String, Document)> {
     let toolchains = state.path("toolchain")?;
     match args {
+        [command, rest @ ..] if command == "mesa-prepare" => {
+            let preparation = mesa::execute(state, root, &toolchains, rest)?;
+            Ok((
+                format!("Prepared Mesa: {}", preparation.display()),
+                Document::MesaPreparation {
+                    preparation,
+                    exit_code: 0,
+                },
+            ))
+        }
         [verify, name] if verify == "verify" => verify_toolchain(&toolchains, &name.to_string_lossy()),
         [verify] if verify == "verify" => {
             let config = fs::read_to_string(root.join("src/tools/rounds/config/rounds.toml")).map_err(|error| {
@@ -300,7 +316,10 @@ fn refusal(reason: &str) -> io::Error {
 }
 
 fn usage() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "rounds toolchain <import|verify|list>")
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "rounds toolchain <import|verify|list|mesa-prepare>",
+    )
 }
 
 #[cfg(test)]
