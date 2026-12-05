@@ -390,15 +390,39 @@ impl Deployment<'_> {
         let [lease] = slots else {
             return Err(invalid("child start requires one slot lease"));
         };
-        start_leased(
+        let since = job.slot_journal_since(&lease.slot).to_owned();
+        let mut stop_fault = None;
+        let result = start_leased(
             self.state,
             &mut |args, timeout| match args {
+                ["child", "reset", slot, released_utc] => self.settings.edi.mutate_child(
+                    self.state,
+                    slot,
+                    "reset",
+                    Some(*released_utc).filter(|time| !time.is_empty()),
+                    timeout,
+                ),
+                ["child", "stop", slot, "--hard"] => {
+                    let reply = self
+                        .settings
+                        .edi
+                        .stop_request(self.state, slot, &since, "--hard", timeout)?;
+                    if reply.exit == 2 && !reply.data["stop_fault"].is_null() {
+                        stop_fault = Some(serde_json::from_value(reply.data["stop_fault"].clone())?);
+                    }
+                    Ok(reply)
+                }
                 ["child", ..] => self.settings.edi.child_request(self.state, &lease.slot, args, timeout),
                 _ => self.settings.edi.request(args, &[], timeout),
             },
             lease,
             job,
-        )
+        );
+        if let Some(fault) = stop_fault {
+            job.record_stop_fault(fault)?;
+            crate::runner_check::capture_stop_veto(self.state, &lease.slot, job)?;
+        }
+        result
     }
 }
 
@@ -408,7 +432,12 @@ fn reset_child(state: &State, request: &mut Request<'_>, id: &str, slot: &str, j
     let started_utc = utc_now();
     let started = Instant::now();
     rounds_core::state::append(&journal, &json!({"step":step,"op":"start","ts":started_utc}))?;
-    let reply = request(&["child", "reset", slot], Duration::from_secs(300));
+    job.catch_up_host_journal()?;
+    let release = job.audit_slot_reset(slot)?;
+    let reply = request(
+        &["child", "reset", slot, release.as_deref().unwrap_or("")],
+        Duration::from_secs(300),
+    );
     let exit = reply.as_ref().ok().map(|reply| reply.exit);
     let ok = exit == Some(0);
     rounds_core::state::append(
@@ -891,6 +920,16 @@ mod tests {
             spec.infra_events.clear();
             let mut job = fixture.1.scheduler().unwrap().create_admitted(spec).unwrap();
             let id = job.result_mut().job_id.clone();
+            fixture
+                .1
+                .json(
+                    "state/slots/c04.json",
+                    &json!({
+                        "schema":"rounds.slot/1", "slot":"c04", "state":"leased", "lease_job":id,
+                        "leased_utc":utc_now(), "updated_utc":utc_now(),
+                    }),
+                )
+                .unwrap();
             let lease = LeasedSlot {
                 slot: "c04".into(),
                 reset: true,
@@ -900,7 +939,7 @@ mod tests {
                 &fixture.1,
                 &mut |args, timeout| {
                     Ok(match args {
-                        ["child", "reset", "c04"] => {
+                        ["child", "reset", "c04", ""] => {
                             assert!(stale);
                             assert_eq!(timeout, Duration::from_secs(300));
                             assert!(!fixture.1.path(format!("jobs/{id}/boot.json")).unwrap().exists());
@@ -1469,6 +1508,16 @@ mod tests {
             spec.timings.steps.clear();
             spec.block.insert("child".into(), json!({}));
             let mut job = fixture.1.scheduler().unwrap().create_admitted(spec).unwrap();
+            fixture
+                .1
+                .json(
+                    "state/slots/c04.json",
+                    &json!({
+                        "schema":"rounds.slot/1", "slot":"c04", "state":"leased", "lease_job":JOB,
+                        "leased_utc":utc_now(), "updated_utc":utc_now(),
+                    }),
+                )
+                .unwrap();
             let lease = LeasedSlot {
                 slot: "c04".into(),
                 reset,

@@ -264,6 +264,10 @@ pub trait Backend: Sync {
     fn prepare(&self, slot: &str, snapshot_artifact: Option<&str>, timeout: Duration) -> io::Result<Child>;
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
+    fn stop(&self, slot: &str, _since: &str, timeout: Duration) -> io::Result<Option<crate::host::xid::StopFault>> {
+        self.lifecycle(slot, Lifecycle::Stop, timeout)?;
+        Ok(None)
+    }
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>>;
     /// Execute the fixed plan and its steps within one deadline. Acquisition
     /// adapters record their observed custody and sealed inventory.
@@ -569,6 +573,12 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
     fn final_stop(&mut self, interrupted: bool) -> StepResult<()> {
         let caught_up = self.stop_boundary(None);
+        let stop = if self.job.host_interruption_requested()? {
+            Ok(())
+        } else {
+            caught_up?;
+            self.lifecycle("child-stop", Lifecycle::Stop, false, None)
+        };
         if self.job.host_interruption_requested()? {
             if !interrupted {
                 self.reconnect_for_incident();
@@ -581,8 +591,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             }
             return Ok(());
         }
-        caught_up?;
-        self.lifecycle("child-stop", Lifecycle::Stop, false, None)?;
+        stop?;
         self.job.record_final_guest_stop();
         Ok(())
     }
@@ -715,7 +724,20 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
         let start = Instant::now();
         let timeout = step_budget(action.timeout(), deadline)?;
-        let result = self.dispatch.backend.lifecycle(self.slot, action, timeout);
+        let result = if action == Lifecycle::Stop {
+            let since = self.job.slot_journal_since(self.slot);
+            match self.dispatch.backend.stop(self.slot, since, timeout) {
+                Ok(Some(fault)) => {
+                    let message = fault.to_string();
+                    self.job.record_stop_fault(fault)?;
+                    Err(io::Error::other(message))
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.dispatch.backend.lifecycle(self.slot, action, timeout)
+        };
         self.io_step(step, start, result, "host-command-failed")
     }
 

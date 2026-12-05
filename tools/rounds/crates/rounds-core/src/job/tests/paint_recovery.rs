@@ -320,9 +320,11 @@ fn paint_dead_owner_retry_and_quarantine_release() {
         assert_eq!(kept.detail.unwrap().reason, "paint-retained");
         assert!(!paths.run.join("result.json").exists());
         assert_eq!(
-            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked")
-                .unwrap_err()
-                .kind(),
+            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked", |_, _, _| Ok(
+                "fixture-fingerprint".into()
+            ))
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::PermissionDenied
         );
         let lock = state.lock("slot-c01", Duration::ZERO).unwrap();
@@ -377,7 +379,12 @@ fn paint_dead_owner_retry_and_quarantine_release() {
         if removal == Removal::Partial {
             assert_eq!(reply["outcome"], "kept");
             assert_eq!(reply["exit_code"], 4);
-            assert!(crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked").is_err());
+            assert!(
+                crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked", |_, _, _| Ok(
+                    "fixture-fingerprint".into()
+                ))
+                .is_err()
+            );
         } else {
             assert_eq!(reply["outcome"], "released");
             assert_eq!(reply["exit_code"], 0);
@@ -391,7 +398,10 @@ fn paint_dead_owner_retry_and_quarantine_release() {
             }
             let archived = fs::read_to_string(paths.log.join("steps.jsonl")).unwrap();
             assert!(!archived.contains("wineserver"));
-            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked").unwrap();
+            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked", |_, _, _| {
+                Ok("fixture-fingerprint".into())
+            })
+            .unwrap();
         }
         let guest = guest.lock().unwrap();
         assert_eq!(guest.launches, 1);
@@ -425,9 +435,11 @@ fn paint_refuses_unresolved_release_without_kept_ledger() {
         )
         .unwrap();
     assert_eq!(
-        crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked")
-            .unwrap_err()
-            .kind(),
+        crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked", |_, _, _| Ok(
+            "fixture-fingerprint".into()
+        ))
+        .unwrap_err()
+        .kind(),
         io::ErrorKind::PermissionDenied
     );
     let audit = state.path("state/audit.jsonl").unwrap();

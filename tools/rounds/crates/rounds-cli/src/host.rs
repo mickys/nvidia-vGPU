@@ -1,3 +1,8 @@
+pub(crate) mod permit;
+mod stop_guard;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod wire_tests;
+
 use rounds_core::host::{self, Commands, Live, lifecycle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,49 +17,35 @@ use std::time::Duration;
 use std::{fs, io};
 
 pub fn run(args: &[OsString], json_mode: bool) -> u8 {
-    let root = Path::new("/mnt/vgpu");
-    // `host runner <slot>` (PT-19-8) relays the runner session over stdin and
-    // stdout, so it is handled before operand parsing and never reads its
-    // argv from stdin.
-    if let [command, slot] = args
-        && command == "runner"
-    {
-        let slot = slot.to_str().unwrap_or_default();
-        if json_mode || !host::SLOTS[1..].contains(&slot) {
-            return 64;
-        }
-        return match run_relay(root, slot) {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("runner: {error}");
-                if error.kind() == io::ErrorKind::PermissionDenied {
-                    2
-                } else {
-                    1
-                }
-            }
-        };
-    }
-    if let [command, follow, since, cursor] = args
-        && command == "journal"
-        && follow == "follow"
-        && since == "--since"
-    {
-        return match cursor
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid cursor"))
-            .and_then(|cursor| journal_follow(root, cursor))
-        {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("journal follow: {error}");
-                1
-            }
-        };
-    }
+    run_at(args, json_mode, Path::new("/mnt/vgpu"), &mut Live)
+}
+
+fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl Commands) -> u8 {
     let mut input = io::stdin().lock();
-    let result = invocation(args, &mut input).and_then(|(operands, guard)| {
+    let wire_mode = args == ["--stdin-argv"];
+    let operands = invocation(args, &mut input);
+    let mut streaming = false;
+    let result = operands.and_then(|(operands, guard)| {
         let args: Vec<_> = operands.iter().map(String::as_str).collect();
+        if guard.is_none()
+            && let ["runner", slot] = args.as_slice()
+        {
+            streaming = true;
+            if (json_mode && !wire_mode) || !host::SLOTS[1..].contains(slot) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid runner slot"));
+            }
+            drop(input);
+            run_relay(root, slot, commands)?;
+            return Ok((0, Value::Null));
+        }
+        if guard.is_none()
+            && let ["journal", "follow", "--since", cursor] = args.as_slice()
+        {
+            streaming = true;
+            drop(input);
+            journal_follow(root, cursor)?;
+            return Ok((0, Value::Null));
+        }
         if guard.is_none()
             && let ["put", path, size, digest] = args.as_slice()
         {
@@ -88,12 +79,12 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         }
         let cancelled = || cancelled.load(Ordering::Acquire);
         let (exit, mut value) = match guard {
-            Some(guard) => guarded_dispatch(root, &args, &mut Live, &cancelled, guard.fingerprint.as_deref()),
-            None => dispatch(root, &args, &mut Live, &cancelled),
+            Some(guard) => guarded_dispatch(root, &args, commands, &cancelled, guard.fingerprint.as_deref()),
+            None => dispatch(root, &args, commands, &cancelled),
         }?;
         if exit == 0 && args == ["status"] {
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-            let active = Live.run_with_timeout(
+            let active = commands.run_with_timeout(
                 &[
                     "systemctl",
                     "show",
@@ -108,6 +99,19 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         }
         Ok((exit, value))
     });
+    if streaming {
+        return match result {
+            Ok((exit, _)) => exit,
+            Err(error) => {
+                eprintln!("{error}");
+                match error.kind() {
+                    io::ErrorKind::InvalidInput => 64,
+                    io::ErrorKind::PermissionDenied => 2,
+                    _ => 1,
+                }
+            }
+        };
+    }
     let (exit, reply) = response(result);
     let data = &reply["data"];
     let error = reply["error"].as_str();
@@ -248,8 +252,8 @@ fn gc_text(data: &Value, actions: &[Value]) -> Vec<String> {
     lines
 }
 
-fn run_relay(root: &Path, slot: &str) -> io::Result<()> {
-    let (_lock, socket) = host::runner_socket(root, &mut Live, slot)?;
+fn run_relay(root: &Path, slot: &str, commands: &mut impl Commands) -> io::Result<()> {
+    let (_lock, socket) = host::runner_socket(root, commands, slot)?;
     let stream = std::os::unix::net::UnixStream::connect(socket)?;
     host::relay_runner(stream, io::stdin(), io::stdout().lock())
 }
@@ -272,6 +276,13 @@ fn response(result: io::Result<(u8, Value)>) -> (u8, Value) {
         "refused_reason": data["refused_reason"].as_str().or_else(|| (exit == 2).then_some("custody check failed")),
         "error":error,"tail":[],"data":data});
     (exit, reply)
+}
+
+pub(crate) const MACHINE_ARGS: [&str; 3] = ["host", "--json", "--stdin-argv"];
+
+pub(crate) fn write_operands(mut output: impl io::Write, args: &[&str]) -> io::Result<()> {
+    serde_json::to_writer(&mut output, args)?;
+    output.write_all(b"\n")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -335,6 +346,16 @@ impl<C: Commands, F: Fn() -> bool> Commands for Cancellable<'_, C, F> {
         self.commands.run_with_timeout(argv, timeout)
     }
 
+    fn run_with_input(
+        &mut self,
+        argv: &[&str],
+        input: &[u8],
+        timeout: Duration,
+    ) -> io::Result<rounds_core::exchange::Exchange> {
+        lifecycle::check_cancel(self.cancelled)?;
+        self.commands.run_with_input(argv, input, timeout)
+    }
+
     fn cleanup(&mut self, argv: &[&str], timeout: Duration) -> io::Result<rounds_core::exchange::Exchange> {
         self.commands.cleanup(argv, timeout)
     }
@@ -357,7 +378,7 @@ fn guarded_dispatch(
     expected: Option<&str>,
 ) -> io::Result<(u8, Value)> {
     let (slot, timeout, read_only) = match args {
-        ["child", "status", slot] => (*slot, Duration::from_secs(30), true),
+        ["child", "status" | "permit-scope", slot] => (*slot, Duration::from_secs(30), true),
         [
             "child",
             action @ ("reset" | "start" | "stop" | "release"),
@@ -541,6 +562,19 @@ fn dispatch_inner(
             };
             let found = host::snapshot::apply(&mut commands, root, &mut journal, action, slot, key)?;
             Ok((0, json!({"found":found})))
+        }
+        ["child", "permit-scope", slot] if host::SLOTS[1..].contains(slot) => {
+            if let Some(refusal) = mutation_preflight(root)? {
+                return Ok(refusal);
+            }
+            let dir = lifecycle::slot_dir(root, slot)?;
+            let _slot = (!slot_locked)
+                .then(|| lifecycle::lock(&dir.join("slot.json"), Duration::from_secs(30), cancelled))
+                .transpose()?;
+            let _ledger = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(30), cancelled)?;
+            permit::preflight(commands)?;
+            let state = lifecycle::read_state(root)?;
+            Ok((0, json!(permit::Scope::read(&state, slot))))
         }
         ["child", "status", slot] if host::SLOTS.contains(slot) => {
             let lock_slot = if *slot == "c00" { "c01" } else { slot };
@@ -736,6 +770,10 @@ fn mutation_preflight(root: &Path) -> io::Result<Option<(u8, Value)>> {
 }
 
 fn child_timeout(action: &str, options: &[&str]) -> Duration {
+    let options = match options {
+        ["--permit", _, _, rest @ ..] | ["--since-us", _, rest @ ..] => rest,
+        _ => options,
+    };
     Duration::from_secs(match action {
         "start" => 1080,
         "reset" if !options.is_empty() => 1380,
@@ -755,6 +793,18 @@ fn child(
     slot_locked: bool,
 ) -> io::Result<(u8, Value)> {
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, "invalid host child arguments");
+    let (authorization, options) = match options {
+        ["--permit", body, signature, rest @ ..] if matches!(action, "reset" | "release") => {
+            (Some((*body, *signature)), rest)
+        }
+        _ => (None, options),
+    };
+    let (since_us, options) = match options {
+        ["--since-us", since, rest @ ..] if action == "stop" => {
+            (Some(since.parse::<u64>().map_err(|_| usage())?), rest)
+        }
+        _ => (None, options),
+    };
     let mut failed = false;
     let mut evidence = Vec::<PathBuf>::new();
     match (action, options) {
@@ -795,30 +845,57 @@ fn child(
         start_lock: None,
     };
     if action == "stop" {
-        let message = if options == ["--hard"] {
-            lifecycle::discard_boot(&mut commands, slot)?;
-            if host::status(&mut commands, &host::Ledger::new(), slot)?.domain_state != "shut off" {
-                return Err(io::Error::other("domain is still active after hard stop"));
+        let mut commands = stop_guard::Guard {
+            root,
+            slot,
+            since_us,
+            commands,
+        };
+        let stop = (|| {
+            if options == ["--hard"] {
+                lifecycle::discard_boot(&mut commands, slot)?;
+                if host::status(&mut commands, &host::Ledger::new(), slot)?.domain_state != "shut off" {
+                    return Err(io::Error::other("domain is still active after hard stop"));
+                }
+                Ok(Some(format!("vgpu-round-{slot}: powered off (hard); disks kept")))
+            } else {
+                let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+                let budget = config["shutdown_timeout_s"].as_u64().unwrap_or(300).min(300);
+                host::stop_child(
+                    &mut commands,
+                    slot,
+                    options == ["--require-clean"],
+                    Duration::from_secs(budget),
+                    std::thread::sleep,
+                )
             }
-            Some(format!("vgpu-round-{slot}: powered off (hard); disks kept"))
-        } else {
-            let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-            let budget = config["shutdown_timeout_s"].as_u64().unwrap_or(300).min(300);
-            host::stop_child(
-                &mut commands,
-                slot,
-                options == ["--require-clean"],
-                Duration::from_secs(budget),
-                std::thread::sleep,
-            )?
+        })();
+        let message = match stop {
+            Ok(message) => message,
+            Err(error) => {
+                if let Some(fault) = error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<host::xid::StopFault>())
+                {
+                    return Ok((2, json!({"refused_reason":fault.to_string(),"stop_fault":fault})));
+                }
+                return Err(error);
+            }
         };
         lifecycle::check_cancel(cancelled)?;
         return Ok((0, json!({"message":message})));
     }
     let ledger_lock = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
     let mut journal = lifecycle::Journal::open(root)?;
+    if matches!(action, "reset" | "release") {
+        permit::consume(&mut commands, &dir, &mut journal, slot, action, authorization)?;
+    }
     if action == "release" {
-        let id = lifecycle::release(&mut commands, root, &mut journal, slot, &evidence, failed)?;
+        let id = format!("child/rounds/{slot}");
+        if journal.state.get(&id).is_none_or(|record| record["op"] != "removed") {
+            lifecycle::release(&mut commands, root, &mut journal, slot, &evidence, failed)?;
+        }
+        stop_guard::clear(&mut journal, slot)?;
         lifecycle::check_cancel(cancelled)?;
         return Ok((0, json!({"child":id})));
     }
@@ -834,7 +911,9 @@ fn child(
         return Err(lifecycle::refuse(format!("agent_timeout_s {seconds} exceeds 900")));
     }
     let id = if reset {
-        lifecycle::reset(&mut commands, root, &mut journal, slot)?
+        let id = lifecycle::reset(&mut commands, root, &mut journal, slot)?;
+        stop_guard::clear(&mut journal, slot)?;
+        id
     } else {
         lifecycle::child_id(&journal.state, slot)?
     };
@@ -1391,6 +1470,7 @@ mod tests {
                         ..Exchange::default()
                     });
                 }
+                ["journalctl", ..] => "",
                 ["virsh", "destroy", "vgpu-round-c01"] => {
                     self.state = "shut off";
                     self.mutations
@@ -1420,6 +1500,7 @@ mod tests {
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("slot.json"), "{}").unwrap();
         fs::write(slot.join("disk.qcow2"), b"retained disk").unwrap();
+        fs::write(root.join("ledger.lock"), b"").unwrap();
         fs::write(
             root.join("ledger.jsonl"),
             r#"{"id":"custody/rounds","kind":"custody","op":"created","seq":1}"#,
@@ -1468,10 +1549,14 @@ mod tests {
         let base = root.join("bases/b0001");
         fs::create_dir_all(&base).unwrap();
         let published = json!({"id":"base/b0001","kind":"base","op":"published","seq":2,"path":base});
+        fs::write(
+            root.join("config.json"),
+            json!({"slots":{"c01":{"mdev":"fixture"}}}).to_string(),
+        )
+        .unwrap();
         let initial_seq = &recording["before"]["child_sequence"];
         let replacement_seq = &recording["after"]["child_sequence"];
-        let child =
-            |seq: &Value| json!({"id":"child/rounds/c01","kind":"child","op":"created","seq":seq,"base":"base/b0001"});
+        let child = |seq: &Value| json!({"id":"child/rounds/c01","kind":"child","op":"created","seq":seq,"base":"base/b0001","ts":"2026-12-05T00:00:00Z"});
         let custody = json!({"id":"custody/rounds","kind":"custody","op":"created","seq":1});
         let body = format!("{custody}\n{published}\n{}\n", child(initial_seq));
         fs::write(&ledger, &body).unwrap();

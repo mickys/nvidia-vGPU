@@ -1315,6 +1315,34 @@ impl<'a> Job<'a> {
             .unwrap_or(AdmittedSlotState::NeedsReset)
     }
 
+    /// Authorize an ordinary leased reset. A previously quarantined slot
+    /// cannot hold this lease until the coordinator's release audit is durable.
+    pub fn audit_slot_reset(&self, slot: &str) -> io::Result<Option<String>> {
+        if self.host_interruption_requested()? || self.cancellation_requested()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "interrupted slot reset",
+            ));
+        }
+        let release = crate::queue::reset_release_audit(self.state, slot, &self.record.spec.job_id)?;
+        let argv = ["child", "reset", slot].map(str::to_owned);
+        self.state
+            .audit(&self.result.caller, Some(&self.record.spec.job_id), &argv, 0)?;
+        Ok(release)
+    }
+
+    pub fn slot_journal_since(&self, slot: &str) -> &str {
+        self.record
+            .resources
+            .iter()
+            .find(|resource| resource.kind == "slot-lease" && resource.slot == slot)
+            .map_or(self.result.started_utc.as_str(), |resource| resource.since_utc.as_str())
+    }
+
+    pub fn record_stop_fault(&self, fault: crate::host::xid::StopFault) -> io::Result<()> {
+        crate::queue::apply_stop_fault(self.state, &self.record.spec.job_id, fault)
+    }
+
     pub fn record_slot_reset(&mut self, slot: &str) {
         self.reset_slots.insert(slot.into());
     }

@@ -22,6 +22,8 @@ pub(crate) mod boot;
 pub(crate) mod host;
 #[cfg(target_os = "linux")]
 pub(crate) use host::Edi;
+#[cfg(test)]
+pub(crate) use host::{mutate_child_with, request_input, stop_fault};
 pub(crate) mod managed;
 
 #[derive(Deserialize)]
@@ -58,11 +60,7 @@ pub(crate) struct Deployment<'a> {
 impl<'a> Deployment<'a> {
     pub(crate) fn load(state: &'a State) -> Result<Self, Error> {
         let binary = std::env::current_exe()?.canonicalize()?;
-        let installed_root =
-            crate::local::installed_root(&binary).ok_or_else(|| error(2, "run requires the installed tool"))?;
-        if !crate::local::same_root(installed_root, state.tmp().parent().unwrap())? {
-            return Err(error(2, "guest commands are refused in a rehearsal root"));
-        }
+        require_installed_root(state, &binary)?;
         let directory = binary.parent().ok_or_else(|| error(70, "binary has no parent"))?;
         let settings: Settings = toml::from_str(&fs::read_to_string(directory.join("config/rounds.toml"))?)
             .map_err(|err| error(2, format!("invalid installed rounds.toml: {err}")))?;
@@ -129,6 +127,41 @@ pub(crate) fn register_paint_recovery(
         })?;
         Ok(Box::new(runner))
     }))
+}
+
+fn require_installed_root(state: &State, binary: &std::path::Path) -> Result<(), Error> {
+    let installed_root =
+        crate::local::installed_root(binary).ok_or_else(|| error(2, "run requires the installed tool"))?;
+    if !crate::local::same_root(installed_root, state.tmp().parent().unwrap())? {
+        return Err(error(2, "guest commands are refused in a rehearsal root"));
+    }
+    Ok(())
+}
+
+pub(crate) fn quarantine_release_child(state: &State, caller: &Caller, slot: &str, reason: &str) -> Result<(), Error> {
+    let binary = std::env::current_exe()?.canonicalize()?;
+    require_installed_root(state, &binary)?;
+    queue::quarantine_release(state, caller, slot, reason, |slot, released_utc, fingerprint| {
+        release_child_with(slot, released_utc, |slot, action, release, timeout| {
+            host::Edi::runner_check().release_child(slot, action, release, fingerprint, timeout)
+        })
+    })
+    .map_err(crate::serve::queue_error)
+}
+
+pub(crate) fn release_child_with(
+    slot: &str,
+    released_utc: &str,
+    send: impl FnOnce(&str, &str, &str, Duration) -> io::Result<rounds_core::base::build::HostReply>,
+) -> io::Result<String> {
+    let reply = send(slot, "release", released_utc, Duration::from_secs(120))?;
+    if reply.exit != 0 {
+        return Err(io::Error::other(format!("host child release failed: {reply:?}")));
+    }
+    reply.data["edi_fingerprint"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("missing post-release Edi fingerprint"))
 }
 
 pub(crate) fn runner_check_journal(since: &str) -> io::Result<Option<Box<dyn rounds_core::host::xid::Feed>>> {
@@ -574,6 +607,15 @@ impl Backend for Deployment<'_> {
 
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
         self.settings.edi.lifecycle(self.state, slot, action, timeout)
+    }
+
+    fn stop(
+        &self,
+        slot: &str,
+        since: &str,
+        timeout: Duration,
+    ) -> io::Result<Option<rounds_core::host::xid::StopFault>> {
+        self.settings.edi.stop(self.state, slot, since, timeout)
     }
 
     fn connect(&self, slot: &str, tool_id: &str, timeout: Duration) -> io::Result<Client<Self::Transport>> {

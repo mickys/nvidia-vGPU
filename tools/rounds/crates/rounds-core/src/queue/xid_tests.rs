@@ -207,7 +207,17 @@ fn quarantine_release_is_recorded_before_slot_is_eligible() {
             .unwrap()
             .caller;
         caller.role = Role::Coordinator;
-        quarantine_release(&state, &caller, "c02", "evidence checked").unwrap();
+        let called = std::cell::Cell::new(false);
+        quarantine_release(&state, &caller, "c02", "evidence checked", |slot, released_utc, _| {
+            assert_eq!(slot, "c02");
+            assert!(parse_utc_seconds(released_utc).is_some());
+            assert!(state.path("state/audit.jsonl")?.is_file());
+            assert!(SlotRecord::read(&state, slot)?.state == SlotState::Quarantined);
+            called.set(true);
+            Ok("fixture-fingerprint".into())
+        })
+        .unwrap();
+        assert!(called.get());
         let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
         let audit: Value = serde_json::from_str(&audit).unwrap();
         assert_eq!(
@@ -328,7 +338,12 @@ fn audit_failure_leaves_slot_quarantined() {
         .caller;
     caller.role = Role::Coordinator;
     fs::create_dir(state.path("state/audit.jsonl").unwrap()).unwrap();
-    assert!(quarantine_release(&state, &caller, "c02", "evidence checked").is_err());
+    assert!(
+        quarantine_release(&state, &caller, "c02", "evidence checked", |_, _, _| panic!(
+            "issued before audit"
+        ))
+        .is_err()
+    );
     let saved = SlotRecord::read(&state, "c02").unwrap();
     assert!(saved.state == SlotState::Quarantined);
     assert!(saved.quarantine.unwrap().release_reason.is_none());

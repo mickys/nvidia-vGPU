@@ -143,12 +143,15 @@ fn ssh() -> Command {
 
 fn host_call(args: &[&str], timeout: u64) -> io::Result<Value> {
     let mut command = ssh();
-    command.args(["host", "--json"]).args(args);
-    let response = process::run(
+    command.args(crate::host::MACHINE_ARGS);
+    let mut input = Vec::new();
+    crate::host::write_operands(&mut input, args)?;
+    let response = process::run_with_input(
         command,
         args.iter().map(|arg| (*arg).into()).collect(),
-        b"",
+        &input,
         Duration::from_secs(timeout),
+        true,
     )?;
     if !matches!(response.end()?, ReplayEnd::Exit(0)) {
         return Err(io::Error::other(format!(
@@ -215,7 +218,8 @@ impl SlotBackend for Backend<'_> {
             if reset {
                 session.job.catch_up_host_journal()?;
                 session.check_interruption()?;
-                session.child_call(&["child", "reset", slot], 300)?;
+                let release = session.job.audit_slot_reset(slot)?;
+                session.reset_child(release.as_deref())?;
                 session.job.record_slot_reset(slot);
             }
             if reset || before == "shut off" {
@@ -323,16 +327,18 @@ impl Relay {
         let stdin: OwnedFd = peer.try_clone()?.into();
         let stdout: OwnedFd = peer.into();
         let child = ssh()
-            .args(["host", "runner", slot])
+            .args(crate::host::MACHINE_ARGS)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
             .spawn()?;
-        Ok(Self {
+        let mut relay = Self {
             child,
             stream,
             budget: limit.get(),
             limit,
-        })
+        };
+        crate::host::write_operands(&mut relay, &["runner", slot])?;
+        Ok(relay)
     }
 
     fn deadline(&self) -> io::Result<Duration> {
@@ -383,6 +389,36 @@ impl Relay {
             rounds_core::state::append(events, &event)
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_stop_veto(state: &State, slot: &str, job: &mut Job<'_>) -> io::Result<()> {
+    capture_stop_veto_with(state, slot, job, Relay::client)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_stop_veto_with<T: Read + Write>(
+    state: &State,
+    slot: &str,
+    job: &mut Job<'_>,
+    connect: Connect<T>,
+) -> io::Result<()> {
+    let result = job.result_mut();
+    let mut session = Session {
+        slot,
+        tool: result.tool.tool_id.clone(),
+        id: result.job_id.clone(),
+        state,
+        job,
+        client: None,
+        connect,
+        package: None,
+        deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
+        foreign_change: Default::default(),
+    };
+    session.capture_interruption();
+    session.index_log("evidence/guest/runner-events.jsonl")?;
+    session.index_log("evidence/guest/runner.jsonl")
 }
 
 struct Session<'a, 'job, T> {
@@ -454,6 +490,20 @@ impl<T: Read + Write> Session<'_, '_, T> {
         {
             self.infra("runner-lost", json!({"capture":"dumps","message":error.to_string()}));
         }
+    }
+
+    fn reset_child(&self, released_utc: Option<&str>) -> io::Result<()> {
+        let reply = crate::run::deployed::host::Edi::runner_check()
+            .mutate_child(self.state, self.slot, "reset", released_utc, Duration::from_secs(300))
+            .inspect_err(|error| {
+                if let Some(detail) = queue::foreign_change(error) {
+                    self.foreign_change.replace(Some(detail.clone()));
+                }
+            })?;
+        if reply.exit != 0 {
+            return Err(io::Error::other(format!("host child reset failed: {reply:?}")));
+        }
+        Ok(())
     }
 
     fn child_call(&self, args: &[&str], timeout: u64) -> io::Result<Value> {
