@@ -1,4 +1,5 @@
 use rounds_core::host::{self, Commands, Live, lifecycle};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{BufRead, Read};
@@ -52,22 +53,33 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
         };
     }
     let mut input = io::stdin().lock();
-    let result = operands(args, &mut input).and_then(|operands| {
+    let result = invocation(args, &mut input).and_then(|(operands, guard)| {
         let args: Vec<_> = operands.iter().map(String::as_str).collect();
-        if let ["put", path, size, digest] = args.as_slice() {
+        if guard.is_none()
+            && let ["put", path, size, digest] = args.as_slice()
+        {
             return transfer_put(root, path, size, digest, &mut input);
         }
         drop(input);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if matches!(
+        let child_mutation = matches!(
             args.as_slice(),
-            ["child", "start" | "stop" | "reset" | "release", ..]
-                | ["gc", "--apply"]
-                | ["custody", "take", ..]
-                | ["base", "build", ..]
-                | ["slot", "define", ..]
-                | ["snapshot", "create" | "restore" | "remove", ..]
-        ) {
+            ["child", "start" | "stop" | "reset" | "release", ..] | ["slot", "define", ..]
+        );
+        if child_mutation && guard.is_none() {
+            return Err(lifecycle::refuse(
+                "child mutation requires the scheduler's Edi fingerprint check",
+            ));
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if child_mutation
+            || matches!(
+                args.as_slice(),
+                ["gc", "--apply"]
+                    | ["custody", "take", ..]
+                    | ["base", "build", ..]
+                    | ["snapshot", "create" | "restore" | "remove", ..]
+            )
+        {
             let cancelled = Arc::clone(&cancelled);
             std::thread::spawn(move || {
                 let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
@@ -75,7 +87,10 @@ pub fn run(args: &[OsString], json_mode: bool) -> u8 {
             });
         }
         let cancelled = || cancelled.load(Ordering::Acquire);
-        let (exit, mut value) = dispatch(root, &args, &mut Live, &cancelled)?;
+        let (exit, mut value) = match guard {
+            Some(guard) => guarded_dispatch(root, &args, &mut Live, &cancelled, guard.fingerprint.as_deref()),
+            None => dispatch(root, &args, &mut Live, &cancelled),
+        }?;
         if exit == 0 && args == ["status"] {
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
             let active = Live.run_with_timeout(
@@ -259,19 +274,44 @@ fn response(result: io::Result<(u8, Value)>) -> (u8, Value) {
     (exit, reply)
 }
 
-fn operands(args: &[OsString], input: &mut impl BufRead) -> io::Result<Vec<String>> {
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ChildInvocation {
+    pub args: Vec<String>,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Invocation {
+    Args(Vec<String>),
+    Child(ChildInvocation),
+}
+
+fn invocation(args: &[OsString], input: &mut impl BufRead) -> io::Result<(Vec<String>, Option<ChildInvocation>)> {
     if args == ["--stdin-argv"] {
         let mut line = Vec::new();
         input.take(1 << 20).read_until(b'\n', &mut line)?;
-        return serde_json::from_slice(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
+        let invocation =
+            serde_json::from_slice(&line).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        return Ok(match invocation {
+            Invocation::Args(args) => (args, None),
+            Invocation::Child(mut child) => (std::mem::take(&mut child.args), Some(child)),
+        });
     }
-    args.iter()
+    let args = args
+        .iter()
         .map(|arg| {
             arg.clone()
                 .into_string()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host arguments must be UTF-8"))
         })
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok((args, None))
+}
+
+#[cfg(test)]
+fn operands(args: &[OsString], input: &mut impl BufRead) -> io::Result<Vec<String>> {
+    invocation(args, input).map(|(args, _)| args)
 }
 
 struct Cancellable<'a, C, F> {
@@ -305,6 +345,92 @@ fn dispatch(
     args: &[&str],
     commands: &mut impl Commands,
     cancelled: &impl Fn() -> bool,
+) -> io::Result<(u8, Value)> {
+    dispatch_inner(root, args, commands, cancelled, false)
+}
+
+fn guarded_dispatch(
+    root: &Path,
+    args: &[&str],
+    commands: &mut impl Commands,
+    cancelled: &impl Fn() -> bool,
+    expected: Option<&str>,
+) -> io::Result<(u8, Value)> {
+    let (slot, timeout, read_only) = match args {
+        ["child", "status", slot] => (*slot, Duration::from_secs(30), true),
+        [
+            "child",
+            action @ ("reset" | "start" | "stop" | "release"),
+            slot,
+            options @ ..,
+        ] => (*slot, child_timeout(action, options), false),
+        ["slot", "define", "--slot", slot, "--job", _] => (*slot, Duration::from_secs(120), false),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid guarded child step",
+            ));
+        }
+    };
+    if !host::SLOTS[1..].contains(&slot) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid guarded slot"));
+    }
+    let dir = lifecycle::slot_dir(root, slot)?;
+    let _slot = lifecycle::lock(&dir.join("slot.json"), timeout, cancelled)?;
+    let refusal = |observed: String| {
+        (
+            2,
+            json!({"refused_reason":"foreign-change","admission":null,
+            "foreign_change":{"expected":expected,"observed":observed}}),
+        )
+    };
+    let (before, valid_backing) = sample_child(root, commands, cancelled, slot)?;
+    if !valid_backing || expected.is_some_and(|expected| expected != before) {
+        return Ok(refusal(before));
+    }
+    let (exit, mut data) = match dispatch_inner(root, args, commands, cancelled, true) {
+        Ok(result) => result,
+        Err(error) => {
+            let (exit, envelope) = response(Err(error));
+            let mut data = envelope["data"].as_object().cloned().unwrap_or_default();
+            if envelope["error"].is_string() {
+                data.insert("error".into(), envelope["error"].clone());
+            }
+            (exit, Value::Object(data))
+        }
+    };
+    let after = if read_only || exit == 64 {
+        before
+    } else {
+        let (after, valid_backing) = sample_child(root, commands, cancelled, slot)?;
+        if !valid_backing {
+            return Ok(refusal(after));
+        }
+        after
+    };
+    data["edi_fingerprint"] = json!(after);
+    Ok((exit, data))
+}
+
+fn sample_child(
+    root: &Path,
+    commands: &mut impl Commands,
+    cancelled: &impl Fn() -> bool,
+    slot: &str,
+) -> io::Result<(String, bool)> {
+    let ledger = {
+        let _lock = lifecycle::lock(&root.join("ledger.lock"), Duration::from_secs(30), cancelled)?;
+        lifecycle::read_state(root)?
+    };
+    host::child_fingerprint(root, commands, slot, &ledger)
+}
+
+fn dispatch_inner(
+    root: &Path,
+    args: &[&str],
+    commands: &mut impl Commands,
+    cancelled: &impl Fn() -> bool,
+    slot_locked: bool,
 ) -> io::Result<(u8, Value)> {
     match args {
         ["audit"] => lifecycle::audit(root, commands).map(|findings| {
@@ -419,7 +545,9 @@ fn dispatch(
         ["child", "status", slot] if host::SLOTS.contains(slot) => {
             let lock_slot = if *slot == "c00" { "c01" } else { slot };
             let dir = lifecycle::slot_dir(root, lock_slot)?;
-            let _slot = lifecycle::lock(&dir.join("slot.json"), Duration::from_secs(30), cancelled)?;
+            let _slot = (!slot_locked)
+                .then(|| lifecycle::lock(&dir.join("slot.json"), Duration::from_secs(30), cancelled))
+                .transpose()?;
             host::status(commands, &lifecycle::read_state(root)?, slot).map(|status| (0, json!(status)))
         }
         ["child", "status", _] => Err(io::Error::other("unsupported host command")),
@@ -439,7 +567,7 @@ fn dispatch(
             let [_, action, _, options @ ..] = args else {
                 unreachable!()
             };
-            child(root, commands, cancelled, slot, action, options)
+            child(root, commands, cancelled, slot, action, options, slot_locked)
         }
         ["round", "open" | "close"] => {
             lifecycle::replay_round(&lifecycle::read_state(root)?)?;
@@ -490,7 +618,9 @@ fn dispatch(
             host::slot_define_argv(slot, job)?;
             let limit = Duration::from_secs(120);
             let dir = lifecycle::slot_dir(root, slot)?;
-            let _slot = lifecycle::lock(&dir.join("slot.json"), limit, cancelled)?;
+            let _slot = (!slot_locked)
+                .then(|| lifecycle::lock(&dir.join("slot.json"), limit, cancelled))
+                .transpose()?;
             let _ledger = lifecycle::lock(&root.join("ledger.lock"), limit, cancelled)?;
             let mut commands = Cancellable {
                 commands,
@@ -605,6 +735,16 @@ fn mutation_preflight(root: &Path) -> io::Result<Option<(u8, Value)>> {
         .then(|| (2, json!({"refused_reason":"custody not taken (10.2)","admission":null}))))
 }
 
+fn child_timeout(action: &str, options: &[&str]) -> Duration {
+    Duration::from_secs(match action {
+        "start" => 1080,
+        "reset" if !options.is_empty() => 1380,
+        "release" => 120,
+        "stop" if options == ["--hard"] => 120,
+        _ => 300,
+    })
+}
+
 fn child(
     root: &Path,
     commands: &mut impl Commands,
@@ -612,6 +752,7 @@ fn child(
     slot: &str,
     action: &str,
     options: &[&str],
+    slot_locked: bool,
 ) -> io::Result<(u8, Value)> {
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, "invalid host child arguments");
     let mut failed = false;
@@ -643,16 +784,11 @@ fn child(
     if let Some(refusal) = mutation_preflight(root)? {
         return Ok(refusal);
     }
-    let limit = match action {
-        "start" => 1080,
-        "reset" if !options.is_empty() => 1380,
-        "release" => 120,
-        "stop" if options == ["--hard"] => 120,
-        _ => 300,
-    };
-    let timeout = Duration::from_secs(limit);
+    let timeout = child_timeout(action, options);
     let dir = lifecycle::slot_dir(root, slot)?;
-    let _slot = lifecycle::lock(&dir.join("slot.json"), timeout, cancelled)?;
+    let _slot = (!slot_locked)
+        .then(|| lifecycle::lock(&dir.join("slot.json"), timeout, cancelled))
+        .transpose()?;
     let mut commands = Cancellable {
         commands,
         cancelled,
@@ -1231,39 +1367,54 @@ mod tests {
         assert_eq!(runner, b"runner");
     }
 
+    struct Running {
+        state: &'static str,
+        xml: &'static str,
+        backing: Option<PathBuf>,
+        mutations: Vec<Vec<String>>,
+    }
+
+    impl Commands for Running {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let stdout = match argv {
+                ["virsh", "domstate", "vgpu-round-c01"] => self.state,
+                ["virsh", "dumpxml", "--inactive", "vgpu-round-c01"] => self.xml,
+                ["qemu-img", "info", "-U", "--output=json", path] => {
+                    let parent = self
+                        .backing
+                        .as_ref()
+                        .unwrap()
+                        .join(Path::new(path).file_name().unwrap());
+                    return Ok(Exchange {
+                        exit: Some(0),
+                        stdout: Some(json!({"full-backing-filename": parent}).to_string()),
+                        ..Exchange::default()
+                    });
+                }
+                ["virsh", "destroy", "vgpu-round-c01"] => {
+                    self.state = "shut off";
+                    self.mutations
+                        .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
+                    ""
+                }
+                ["systemctl", "stop" | "reset-failed", "vgpu-round-c01-tpm"] => {
+                    assert_eq!(self.state, "shut off");
+                    self.mutations
+                        .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
+                    ""
+                }
+                _ => panic!("unexpected command {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout.into()),
+                ..Exchange::default()
+            })
+        }
+    }
+
     #[test]
     fn test_child_stop_hard_powers_off_at_once_and_keeps_the_disks() {
-        struct Running {
-            state: &'static str,
-            mutations: Vec<Vec<String>>,
-        }
-
-        impl Commands for Running {
-            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
-                let stdout = match argv {
-                    ["virsh", "domstate", "vgpu-round-c01"] => self.state,
-                    ["virsh", "destroy", "vgpu-round-c01"] => {
-                        self.state = "shut off";
-                        self.mutations
-                            .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
-                        ""
-                    }
-                    ["systemctl", "stop" | "reset-failed", "vgpu-round-c01-tpm"] => {
-                        assert_eq!(self.state, "shut off");
-                        self.mutations
-                            .push(argv.iter().map(|operand| (*operand).to_owned()).collect());
-                        ""
-                    }
-                    _ => panic!("unexpected command {argv:?}"),
-                };
-                Ok(Exchange {
-                    exit: Some(0),
-                    stdout: Some(stdout.into()),
-                    ..Exchange::default()
-                })
-            }
-        }
-
         let root = std::env::temp_dir().join(format!("pt39-hard-stop-{}", std::process::id()));
         let slot = root.join("slots/c01");
         fs::create_dir_all(&slot).unwrap();
@@ -1276,6 +1427,8 @@ mod tests {
         .unwrap();
         let mut commands = Running {
             state: "running",
+            xml: "<domain/>",
+            backing: None,
             mutations: Vec::new(),
         };
         let observed: [Vec<Vec<String>>; 3] =
@@ -1294,6 +1447,161 @@ mod tests {
             assert_eq!(commands.state, "shut off");
             assert_eq!(&std::mem::take(&mut commands.mutations), expected);
             assert_eq!(fs::read(slot.join("disk.qcow2")).unwrap(), b"retained disk");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_child_replacement_rejected_at_mutation() {
+        let root = std::env::temp_dir().join(format!("pt18-child-replacement-{}", std::process::id()));
+        let slot = root.join("slots/c01");
+        fs::create_dir_all(&slot).unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
+        fs::write(slot.join("disk.qcow2"), b"retained disk").unwrap();
+        let ledger = root.join("ledger.jsonl");
+        fs::write(root.join("ledger.lock"), b"").unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/host/pt18-c503-legacy-fake.json")).unwrap();
+        let recording = &fixture["replacement"];
+        assert_eq!(recording["before"]["state"], "running");
+        assert_eq!(recording["calls_before"], recording["calls_after"]);
+        let base = root.join("bases/b0001");
+        fs::create_dir_all(&base).unwrap();
+        let published = json!({"id":"base/b0001","kind":"base","op":"published","seq":2,"path":base});
+        let initial_seq = &recording["before"]["child_sequence"];
+        let replacement_seq = &recording["after"]["child_sequence"];
+        let child =
+            |seq: &Value| json!({"id":"child/rounds/c01","kind":"child","op":"created","seq":seq,"base":"base/b0001"});
+        let custody = json!({"id":"custody/rounds","kind":"custody","op":"created","seq":1});
+        let body = format!("{custody}\n{published}\n{}\n", child(initial_seq));
+        fs::write(&ledger, &body).unwrap();
+        let mut commands = Running {
+            state: "running",
+            xml: "<domain/>",
+            backing: Some(base),
+            mutations: Vec::new(),
+        };
+        let status = ["child", "status", "c01"];
+        let stop = ["child", "stop", "c01", "--hard"];
+        let (_, baseline) = guarded_dispatch(&root, &status, &mut commands, &|| false, None).unwrap();
+        let baseline = baseline["edi_fingerprint"].as_str().unwrap();
+        // The legacy broker fake advances only child_sequence before clean.
+        fs::write(&ledger, format!("{body}{}\n", child(replacement_seq))).unwrap();
+        let (exit, refused) = guarded_dispatch(&root, &stop, &mut commands, &|| false, Some(baseline)).unwrap();
+        assert_eq!(exit, 2);
+        assert!(commands.mutations.is_empty());
+        assert_eq!(refused["refused_reason"], "foreign-change");
+        assert_eq!(refused["foreign_change"]["expected"], baseline);
+        let observed = refused["foreign_change"]["observed"].as_str().unwrap();
+        let mut observed_fields: Value = serde_json::from_str(observed).unwrap();
+        assert_eq!(&observed_fields["child_seq"], replacement_seq);
+        observed_fields["child_seq"] = initial_seq.clone();
+        assert_eq!(observed_fields, serde_json::from_str::<Value>(baseline).unwrap());
+
+        let (exit, stopped) = guarded_dispatch(&root, &stop, &mut commands, &|| false, Some(observed)).unwrap();
+        assert_eq!(exit, 0);
+        let after = stopped["edi_fingerprint"].as_str().unwrap();
+        assert_eq!(after, observed);
+        let (exit, _) = guarded_dispatch(&root, &status, &mut commands, &|| false, Some(after)).unwrap();
+        assert_eq!(exit, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn child_fingerprint_allows_guest_write() {
+        replay_child_identity(
+            "write",
+            |disk, _| {
+                fs::write(disk, b"guest wrote more data").unwrap();
+            },
+            false,
+        );
+    }
+
+    #[test]
+    fn child_fingerprint_allows_planned_shutdown() {
+        replay_child_identity("shutdown", |_, commands| commands.state = "shut off", false);
+    }
+
+    #[test]
+    fn child_fingerprint_rejects_replaced_overlay() {
+        replay_child_identity(
+            "overlay",
+            |disk, _| {
+                let replacement = disk.with_extension("replacement");
+                fs::write(&replacement, fs::read(disk).unwrap()).unwrap();
+                fs::rename(replacement, disk).unwrap();
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn child_fingerprint_rejects_wrong_backing() {
+        replay_child_identity(
+            "backing",
+            |_, commands| {
+                commands.backing.as_mut().unwrap().set_file_name("b0002");
+            },
+            true,
+        );
+    }
+
+    #[test]
+    fn child_fingerprint_rejects_changed_inactive_xml() {
+        replay_child_identity("xml", |_, commands| commands.xml = "<domain id='2'/>", true);
+    }
+
+    fn replay_child_identity(case: &str, change: impl FnOnce(&Path, &mut Running), foreign: bool) {
+        let root = std::env::temp_dir().join(format!("pt18-child-{case}-{}", std::process::id()));
+        let slot = root.join("slots/c01");
+        let base = root.join("bases/b0001");
+        fs::create_dir_all(&slot).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(slot.join("slot.json"), "{}").unwrap();
+        fs::write(root.join("ledger.lock"), b"").unwrap();
+        let disk = slot.join("disk.qcow2");
+        fs::write(&disk, b"disk").unwrap();
+        fs::write(slot.join("work.qcow2"), b"work").unwrap();
+        let published = json!({"id":"base/b0001","kind":"base","op":"published","seq":2,"path":base});
+        fs::write(
+            root.join("ledger.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"id":"custody/rounds","kind":"custody","op":"created","seq":1}}"#,
+                    "\n{}\n",
+                    r#"{{"id":"child/rounds/c01","kind":"child","op":"created","seq":3,"base":"base/b0001"}}"#,
+                    "\n"
+                ),
+                published
+            ),
+        )
+        .unwrap();
+        let mut commands = Running {
+            state: "running",
+            xml: "<domain/>",
+            backing: Some(base),
+            mutations: Vec::new(),
+        };
+        let status = ["child", "status", "c01"];
+        let (exit, baseline) = guarded_dispatch(&root, &status, &mut commands, &|| false, None).unwrap();
+        assert_eq!(exit, 0);
+        let baseline = baseline["edi_fingerprint"].as_str().unwrap();
+        change(&disk, &mut commands);
+        let (exit, result) = guarded_dispatch(&root, &status, &mut commands, &|| false, Some(baseline)).unwrap();
+        assert_eq!(exit, if foreign { 2 } else { 0 });
+        if foreign {
+            assert_eq!(result["refused_reason"], "foreign-change");
+            assert_eq!(result["foreign_change"]["expected"], baseline);
+            assert_ne!(result["foreign_change"]["observed"], baseline);
+        } else {
+            assert_eq!(result["edi_fingerprint"], baseline);
+            assert_eq!(result["domain_state"], commands.state);
+        }
+        if case == "backing" {
+            let (exit, result) = guarded_dispatch(&root, &status, &mut commands, &|| false, None).unwrap();
+            assert_eq!(exit, 2);
+            assert_eq!(result["refused_reason"], "foreign-change");
         }
         fs::remove_dir_all(&root).unwrap();
     }

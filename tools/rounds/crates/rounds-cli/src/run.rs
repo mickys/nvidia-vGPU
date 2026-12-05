@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 #[cfg(target_os = "linux")]
-mod deployed;
+pub(crate) mod deployed;
 #[cfg(target_os = "linux")]
 pub(crate) use deployed::runner_check_journal;
 #[cfg(target_os = "linux")]

@@ -1,0 +1,73 @@
+{
+  "replacement": {
+    "before": {
+      "child_sequence": 50,
+      "state": "running",
+      "processes": {
+        "qemu": 60,
+        "tpm": {
+          "pid": 61,
+          "unit": "vgpu-round-c04-tpm.service",
+          "invocation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "start": "100",
+          "cgroup": "/fixture/epoch-a"
+        }
+      }
+    },
+    "after": {
+      "child_sequence": 51,
+      "state": "running",
+      "processes": {
+        "qemu": 60,
+        "tpm": {
+          "pid": 61,
+          "unit": "vgpu-round-c04-tpm.service",
+          "invocation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "start": "100",
+          "cgroup": "/fixture/epoch-a"
+        }
+      }
+    },
+    "operation": "clean",
+    "refused": "ledger child changed within custody",
+    "calls_before": [
+      "stage",
+      "start"
+    ],
+    "calls_after": [
+      "stage",
+      "start"
+    ]
+  },
+  "provisioned_tpm": [
+    [
+      "systemctl",
+      "reset-failed",
+      "vgpu-round-c04-tpm"
+    ],
+    [
+      "systemd-run",
+      "--unit",
+      "vgpu-round-c04-tpm",
+      "--uid=libvirt-qemu",
+      "--gid=libvirt-qemu",
+      "-p",
+      "Slice=machine-vgpuwork.slice",
+      "-p",
+      "RuntimeDirectory=vgpu-round-c04-tpm",
+      "-p",
+      "RuntimeDirectoryMode=0750",
+      "-p",
+      "UMask=0077",
+      "-E",
+      "LD_LIBRARY_PATH=/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime/usr/lib/x86_64-linux-gnu/swtpm:/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime/usr/lib/x86_64-linux-gnu",
+      "/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime/usr/bin/swtpm",
+      "socket",
+      "--tpm2",
+      "--tpmstate",
+      "dir=<root>/tpm-state,mode=0600",
+      "--ctrl",
+      "type=unixio,path=/run/vgpu-round-c04-tpm/swtpm.sock,mode=0600"
+    ]
+  ]
+}

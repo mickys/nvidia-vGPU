@@ -1,7 +1,8 @@
+use rounds_core::base::build::HostReply;
 use rounds_core::exchange::process;
 use rounds_core::run::Lifecycle;
 use rounds_core::runner_client::Client;
-use rounds_core::state::invalid;
+use rounds_core::state::{State, invalid};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -11,13 +12,13 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Deserialize)]
-pub(super) struct Edi {
+pub(crate) struct Edi {
     ssh_host: String,
     tool_dir: String,
 }
 
 impl Edi {
-    pub(super) fn runner_check() -> Self {
+    pub(crate) fn runner_check() -> Self {
         Self {
             ssh_host: "edi".into(),
             tool_dir: "/usr/local/libexec/rounds".into(),
@@ -53,13 +54,23 @@ impl Edi {
         timeout: Duration,
     ) -> io::Result<rounds_core::base::build::HostReply> {
         let mut input = serde_json::to_vec(args)?;
+        Self::request_input(self, args, &mut input, contents, timeout)
+    }
+
+    fn request_input(
+        &self,
+        args: &[&str],
+        input: &mut Vec<u8>,
+        contents: &[u8],
+        timeout: Duration,
+    ) -> io::Result<HostReply> {
         input.push(b'\n');
         input.extend_from_slice(contents);
         let wire = ["--json", "host", "--stdin-argv"];
         let report = process::run_with_input(
             self.command(&wire),
             args.iter().take(2).map(|arg| (*arg).into()).collect(),
-            &input,
+            input,
             timeout,
             true,
         )?;
@@ -73,24 +84,37 @@ impl Edi {
         Ok(serde_json::from_value(value)?)
     }
 
-    pub(super) fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
+    pub(crate) fn child_request(
+        &self,
+        state: &State,
+        slot: &str,
+        args: &[&str],
+        timeout: Duration,
+    ) -> io::Result<HostReply> {
+        rounds_core::queue::child_host_step(state, slot, |fingerprint| {
+            let mut input = serde_json::to_vec(&crate::host::ChildInvocation {
+                args: args.iter().map(|arg| (*arg).into()).collect(),
+                fingerprint: fingerprint.map(str::to_owned),
+            })?;
+            self.request_input(args, &mut input, &[], timeout)
+        })
+    }
+
+    pub(super) fn lifecycle(&self, state: &State, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
         if !rounds_core::host::SLOTS[1..].contains(&slot) {
             return Err(invalid("invalid lifecycle slot"));
         }
         let args: &[&str] = match action {
-            Lifecycle::Start => &["--json", "host", "child", "start", slot],
-            Lifecycle::Stop => &["--json", "host", "child", "stop", slot, "--require-clean"],
+            Lifecycle::Start => &["child", "start", slot],
+            Lifecycle::Stop => &["child", "stop", slot, "--require-clean"],
             Lifecycle::InsertMedia => return Err(unsupported("PT-18 host media staging is unavailable")),
         };
-        let report = process::run(
-            self.command(args),
-            args.iter().map(|arg| (*arg).into()).collect(),
-            b"",
-            timeout,
-        )?;
-        let reply: Value = serde_json::from_str(report.stdout.as_deref().unwrap_or_default())?;
-        if report.exit != Some(0) || reply["schema"] != "rounds.host/1" || reply["ok"] != true {
-            return Err(io::Error::other(format!("host child {action:?} failed: {reply}")));
+        let reply = self.child_request(state, slot, args, timeout)?;
+        if reply.exit != 0 {
+            return Err(io::Error::other(format!(
+                "host child {action:?} failed: {}",
+                reply.data
+            )));
         }
         Ok(())
     }

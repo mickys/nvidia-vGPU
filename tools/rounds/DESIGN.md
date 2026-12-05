@@ -5464,9 +5464,11 @@ open rounds: `rounds host round open|close` exist only for replay parity with th
 after custody. Every guest command needs `state/custody.json` (4.11).
 
 **Foreign-change check (cheap safety net).** After each of its host steps, the tool records `edi_fingerprint` in the
-aiswarm slot record: the Edi ledger `seq` of the last event for `child/rounds/<slot>`, the domain state, the SHA-256
-of `virsh dumpxml --inactive`, and `(size, mtime_ns)` of each child disk file. Before each host step it compares the
-record with the current values. Any difference the tool did not cause quarantines the slot
+aiswarm slot record: the Edi ledger `seq` of the last event for `child/rounds/<slot>`, the SHA-256 of
+`virsh dumpxml --inactive`, and each child overlay's path, device, inode and qcow2 backing path. Each overlay
+must back onto the corresponding disk of the child's published base. Before each host step the tool compares
+the record with the current values. Disk size and modification time may change during guest writes. Domain
+state is checked by the steps that need it. An unexpected identity change or incorrect backing quarantines the slot
 (`reason = "foreign-change"`), ends the job `quarantined` and preserves the evidence (8.8). It is a check, not a
 coexistence mechanism: nothing else is expected to write.
 
@@ -7748,3 +7750,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   `libgallium-26.1.6-1.so`, `libvulkan.so.1`, `libXcomposite.so.1`, `libXi.so.6`,
   `libXrandr.so.2`, `libXxf86vm.so.1`, `libXrender.so.1` and `libXext.so.6`.
   Include `/usr/share/glvnd/egl_vendor.d` and `/usr/share/drirc.d`.
+
+## Amendment 2026-12-05
+
+- **PT-18, card #503 (owner-approved 2026-12-05).** §10.2 uses stable child identity and verifies the published backing disk.
