@@ -40,6 +40,23 @@ pub enum DesktopObservation {
         instance_id: String,
         boot_start: u64,
     },
+    #[serde(rename = "window-drag")]
+    WindowDrag {
+        method: crate::qualification::DragMethod,
+        settle_ms: u32,
+    },
+    #[serde(rename = "flip-arm")]
+    FlipArm {
+        arm: crate::qualification::FlipArm,
+    },
+    #[serde(rename = "flip-logon")]
+    FlipLogon,
+    #[serde(rename = "flip-diagnostics")]
+    FlipDiagnostics {
+        instance_id: String,
+        boot_start: u64,
+        settle_ms: u32,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -148,4 +165,37 @@ pub struct ActivityObservation {
     pub processes: BrowserProcesses,
     pub gpu_engine: Vec<EngineCounter>,
     pub engine_utc: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct DragSample {
+    pub boot_id: String,
+    pub session_id: u32,
+    pub attempt: crate::qualification::DragAttempt,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FlipArmSample {
+    pub arm: crate::qualification::FlipArm,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FlipLogonSample {
+    pub boot_id: String,
+    pub user: Option<String>,
+    pub processes: Vec<FlipProcess>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FlipProcess {
+    pub pid: u32,
+    pub session: u32,
+    pub image: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FlipSample {
+    pub boot_id: String,
+    pub instance_id: String,
+    pub diagnostics: crate::qualification::FlipDiagnostics,
 }

@@ -21,6 +21,7 @@ pub(super) fn write_dwm_logon() -> io::Result<()> {
 }
 mod browser_observe;
 mod firefox_receipts;
+mod flip;
 mod ops;
 mod trust;
 mod process {
@@ -1153,6 +1154,7 @@ mod registry {
             key: *mut RawHandle,
             disposition: *mut u32,
         ) -> i32;
+        fn RegDeleteValueW(key: RawHandle, name: *const u16) -> i32;
         fn RegCloseKey(key: RawHandle) -> i32;
         fn RegQueryValueExW(
             key: RawHandle,
@@ -1223,6 +1225,45 @@ mod registry {
         })?;
         data.truncate(size as usize);
         Ok(Some((kind, data)))
+    }
+
+    pub(super) fn write_value(path: &str, name: &str, value: Option<&str>) -> io::Result<()> {
+        let mut key = null_mut();
+        // SAFETY: key name is terminated and the output handle is writable.
+        status(unsafe { RegOpenKeyExW(HKLM, wide(path).as_ptr(), 0, 0x0102, &mut key) })?;
+        let key = Key(key);
+        let name = wide(name);
+        if let Some(value) = value {
+            let value = wide(value);
+            // SAFETY: both UTF-16 strings remain live through the synchronous call.
+            status(unsafe {
+                RegSetValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    0,
+                    1,
+                    value.as_ptr().cast(),
+                    (value.len() * 2) as u32,
+                )
+            })
+        } else {
+            // SAFETY: the name is terminated and the owned key is open for writes.
+            let result = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+            if result == 2 { Ok(()) } else { status(result) }
+        }
+    }
+
+    pub(super) fn value(path: &str, name: &str) -> io::Result<Value> {
+        read(&open(path)?, name)?
+            .map(|(kind, bytes)| rounds_runner::portable::registry_value(kind, bytes).map(|(_, value)| value))
+            .transpose()
+            .map(|value| value.unwrap_or(Value::Null))
+    }
+
+    pub(super) fn qword(path: &str, name: &str) -> io::Result<Option<u64>> {
+        read(&open(path)?, name)?
+            .map(|(kind, bytes)| rounds_runner::portable::registry_qword(kind, bytes))
+            .transpose()
     }
 
     pub(super) fn values(key: &str, values: Vec<String>) -> Result<Value, Failure> {
@@ -1920,6 +1961,14 @@ impl Platform for Windows {
     ) -> Result<Value, Failure> {
         use rounds_runner::DesktopObservation::*;
         let start_id = match observation {
+            WindowDrag { method, settle_ms } => return self.window_drag(method, settle_ms, received, timeout),
+            FlipArm { arm } => return flip::set_arm(arm),
+            FlipLogon => return self.flip_logon_sample(),
+            FlipDiagnostics {
+                instance_id,
+                boot_start,
+                settle_ms,
+            } => return self.flip_diagnostics(&instance_id, boot_start, settle_ms, received, timeout),
             DwmShell { duration_ms } => return self.exercise_dwm(duration_ms, received, timeout),
             DwmEnd {
                 instance_id,
@@ -1961,7 +2010,12 @@ impl Platform for Windows {
                 }
                 activity
             }
-            DwmShell { .. } | DwmEnd { .. } => unreachable!("DWM selectors handled before browser lookup"),
+            DwmShell { .. }
+            | DwmEnd { .. }
+            | WindowDrag { .. }
+            | FlipArm { .. }
+            | FlipLogon
+            | FlipDiagnostics { .. } => unreachable!("DWM selectors handled before browser lookup"),
             Window { .. } | Invoke { .. } => result,
         })
     }
@@ -2519,7 +2573,7 @@ mod desktop {
         fn WTSFreeMemory(buffer: *mut u16);
     }
 
-    fn user(id: u32) -> io::Result<Option<String>> {
+    pub(super) fn user(id: u32) -> io::Result<Option<String>> {
         let mut buffer = null_mut();
         let mut bytes = 0;
         // SAFETY: null server denotes local host and both out pointers are writable.
@@ -2537,7 +2591,7 @@ mod desktop {
         Ok((!name.is_empty()).then(|| name.to_owned()))
     }
 
-    fn module_loaded(pid: u32, name: &str) -> io::Result<bool> {
+    pub(super) fn module_loaded(pid: u32, name: &str) -> io::Result<bool> {
         // SAFETY: pid is a snapshot process ID; successful open yields an owned handle.
         let process = handle(unsafe { OpenProcess(0x410, 0, pid) })?;
         Ok(module_paths(&process)?

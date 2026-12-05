@@ -1,0 +1,17 @@
+schema = 1
+name = "flip-logon"
+qualification = "flip-logon"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = ["--per-arm", "1", "--block", "1"]
+timeout_s = 3600
+risk = "user-mode"
+judged = []
+cards = [500, 522]
+cold = true
+steps = []
+collectors = []

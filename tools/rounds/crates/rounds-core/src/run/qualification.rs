@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::time::Instant;
 
+mod drag_flip;
 mod dwm;
 mod edge;
 
@@ -447,7 +448,11 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
                 }
                 return Ok(judgment);
             }
-            let capture = if plan == Qualification::DwmSoak {
+            let capture = if plan == Qualification::WindowDrag {
+                drag_flip::drag(runner, &request)
+            } else if plan == Qualification::FlipLogon {
+                self.acquire_flip(&request, child, package)?
+            } else if plan == Qualification::DwmSoak {
                 dwm::acquire(runner, &request, child)?
             } else if plan == Qualification::EdgeDesktop {
                 let page = self
@@ -461,7 +466,9 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             } else {
                 backend.acquire_qualification(runner, &request)?
             };
-            self.boundary("qualification-collectors")?;
+            if plan != Qualification::FlipLogon {
+                self.boundary("qualification-collectors")?;
+            }
             let Dispatch {
                 mut judgment,
                 collectors,

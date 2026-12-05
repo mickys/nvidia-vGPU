@@ -123,6 +123,72 @@ pub fn event_samples(application_xml: &str, system_xml: &str, bracket: RangeIncl
     Ok(faults)
 }
 
+#[derive(Default)]
+pub struct FlipEvents {
+    pub bugchecks: u32,
+    pub kernel_power: Vec<String>,
+    pub application: Vec<String>,
+    pub dwm_exits: u32,
+    pub display_timeouts: u32,
+}
+
+pub fn flip_events(application_xml: &str, system_xml: &str, bracket: RangeInclusive<u64>) -> io::Result<FlipEvents> {
+    let mut faults = FlipEvents::default();
+    for (xml, application_channel) in [(application_xml, true), (system_xml, false)] {
+        if xml.trim().is_empty() {
+            continue;
+        }
+        let document = Document::parse(xml).map_err(io::Error::other)?;
+        let root = document.root_element();
+        if !root.has_tag_name("Events") {
+            return Err(invalid("missing flip event query root"));
+        }
+        for event in root.children().filter(Node::is_element) {
+            let (provider, id, utc) = source(event)?;
+            if !bracket.contains(&utc) {
+                continue;
+            }
+            if application_channel {
+                if provider.eq_ignore_ascii_case("Dwminit") {
+                    faults.dwm_exits += 1;
+                }
+                if let Some(value) = application(event, provider, id)? {
+                    let field = |key| value[key].as_str().unwrap_or_default();
+                    match field("kind") {
+                        "crash" => faults.application.push(format!(
+                            "crash {} {} {}",
+                            field("app"),
+                            field("code"),
+                            field("module")
+                        )),
+                        "hang" => faults.application.push(format!("hang {}", field("app"))),
+                        _ => {}
+                    }
+                }
+            } else {
+                match id {
+                    41 => {
+                        let code = child(event, "EventData")
+                            .and_then(|data| {
+                                data.children()
+                                    .find(|node| node.attribute("Name") == Some("BugcheckCode"))
+                            })
+                            .and_then(|node| node.text())
+                            .unwrap_or_default();
+                        faults.kernel_power.push(format!("BugcheckCode={code}"));
+                    }
+                    1001 if provider.contains("BugCheck") || provider.contains("WER-SystemErrorReporting") => {
+                        faults.bugchecks += 1
+                    }
+                    4101 => faults.display_timeouts += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(faults)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +214,19 @@ mod tests {
         );
         assert_eq!(system.len(), 1);
         assert_eq!(system[0].value.id, 4101);
+    }
+
+    #[test]
+    fn flip_events_retain_only_events_inside_boot_window() {
+        let faults = flip_events(APPLICATION, SYSTEM, window()).unwrap();
+        assert_eq!(faults.application, ["crash dwm.exe 889800b3 dwmcore.dll"]);
+        assert_eq!(faults.display_timeouts, 1);
+
+        let before_boot = APPLICATION.replace(BOOT, "2026-12-05T05:00:00.0000000Z");
+        let after_end = SYSTEM.replace(END, "2026-12-05T05:10:00.0000001Z");
+        let faults = flip_events(&before_boot, &after_end, window()).unwrap();
+        assert!(faults.application.is_empty());
+        assert_eq!(faults.display_timeouts, 0);
     }
 
     #[test]

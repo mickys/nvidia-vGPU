@@ -405,6 +405,7 @@ struct Run<'a, 'job, 'state, B: Backend> {
     slot: &'a str,
     job: &'job mut Job<'state>,
     child_touched: bool,
+    retain_flip_boot: bool,
     runner: Option<Client<B::Transport>>,
     package_dir: Option<String>,
     block: RunBlock,
@@ -510,6 +511,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             slot,
             job,
             child_touched: false,
+            retain_flip_boot: false,
             runner: None,
             package_dir: None,
             block,
@@ -526,6 +528,10 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         );
         if held {
             outcome = Err(StepError::infra("paint disposition is unresolved"));
+        } else if self.retain_flip_boot && !interrupted {
+            self.collect_available_logs();
+            self.runner = None;
+            outcome = Err(StepError::infra("guest retained after flip logon timeout"));
         } else if (self.child_touched || interrupted) && self.block.quarantine.is_none() {
             if interrupted {
                 self.reconnect_for_incident();
@@ -714,6 +720,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 self.timing("first-test", run_started, Status::Pass);
             }
             self.test(index, &package, &child)?;
+            if self.retain_flip_boot {
+                break;
+            }
         }
         Ok(())
     }

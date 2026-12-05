@@ -7,7 +7,7 @@ use rounds_runner::{
 };
 use std::os::windows::fs::MetadataExt;
 
-mod shell;
+pub(crate) mod shell;
 
 pub(crate) fn shell_worker(duration: &str) -> io::Result<()> {
     let duration: u64 = duration.parse().map_err(io::Error::other)?;
@@ -140,7 +140,7 @@ impl Windows {
     }
 }
 
-fn live_reports(
+pub(super) fn live_reports(
     directory: &Path,
     bracket: std::ops::RangeInclusive<u64>,
     reports: &mut Vec<Timed<String>>,

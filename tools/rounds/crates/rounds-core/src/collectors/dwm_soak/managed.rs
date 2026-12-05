@@ -288,7 +288,7 @@ pub fn boot_filetime(cim: &str) -> Option<FileTime> {
 }
 
 mod events;
-pub use events::event_samples;
+pub use events::{event_samples, flip_events};
 
 #[cfg(test)]
 mod tests;

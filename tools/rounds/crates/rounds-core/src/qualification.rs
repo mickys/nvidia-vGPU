@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DragMethod {
     SetCursor,
     SendInput,
@@ -204,6 +205,8 @@ pub struct Logon {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FlipDiagnostics {
     pub booted: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_utc: Option<String>,
     pub driver: String,
     pub displays: Vec<String>,
     pub flip_env: String,
