@@ -350,7 +350,7 @@ fn archive(mirror: &Path, commit: &str, scratch: &Path) -> Result<Vec<ConfigFile
     let tar = scratch.join("tools.tar");
     let source = scratch.join("src");
     eprintln!("source archive: {}\nsource output: {}", tar.display(), source.display());
-    fs::create_dir(&source)?;
+    fs::create_dir_all(&source).map_err(infra)?;
     git(
         mirror,
         [
@@ -640,6 +640,48 @@ mod tests {
 
     fn success() -> StepOutcome {
         StepOutcome::Exited(ExitStatus::from_raw(0))
+    }
+
+    #[test]
+    fn archive_creates_scratch_and_reads_requested_commit_configuration() {
+        let fixture = Fixture::new();
+        let repo = fixture.root.join("src");
+        git(&repo, ["init", "-b", "main"]).unwrap();
+        let files = [
+            ("config/rounds.toml", "rounds.toml"),
+            ("gate.toml", "gate.toml"),
+            ("risk.toml", "risk.toml"),
+            ("bases/example.toml", "bases/example.toml"),
+        ];
+        for (from, _) in files {
+            let path = repo.join("tools/rounds").join(from);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, from).unwrap();
+        }
+        git(&repo, ["add", "tools"]).unwrap();
+        git(
+            &repo,
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        )
+        .unwrap();
+        let commit = resolve(&repo, "HEAD^{commit}").unwrap();
+        fs::write(repo.join("tools/rounds/config/rounds.toml"), b"dirty").unwrap();
+        let scratch = fixture.root.join("tmp/scratch");
+        let configs = archive(&repo, &commit, &scratch).unwrap();
+        assert_eq!(configs.len(), files.len());
+        for (config, (from, to)) in configs.iter().zip(files) {
+            assert_eq!(config.installed, Path::new(to));
+            assert_eq!(fs::read(&config.archived).unwrap(), from.as_bytes());
+            assert_eq!(config.digest, sha256(from.as_bytes()).unwrap());
+        }
     }
 
     #[test]
