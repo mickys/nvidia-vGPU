@@ -241,7 +241,7 @@ fn start(
     slot: &str,
     deadline: Instant,
     mut proceed: impl FnMut(Duration) -> io::Result<bool>,
-    mut retry_allowed: impl FnMut() -> io::Result<bool>,
+    mut host_clear: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<(Class, Outcome)> {
     let path = format!("jobs/{job}/boot.json");
     let mut boot = Boot {
@@ -327,14 +327,22 @@ fn start(
                 let reply = reply.as_ref().unwrap();
                 if !outcome.capture(state, request, (job, slot), attempt, class, &reply.data["start"]) {
                     terminal = Class::Failed;
-                } else if class == Class::Running && !hard_stop(request, slot) {
-                    outcome.events.push(event(
-                        "host-command-failed",
-                        &step,
-                        json!("hard stop failed after boot timeout"),
-                        None,
-                    ));
-                    terminal = Class::Uncertain;
+                } else if class == Class::Running {
+                    match host_clear() {
+                        // The watcher records host instability. Finish with the captured evidence.
+                        Err(_) => terminal = Class::Failed,
+                        Ok(false) => terminal = Class::Uncertain,
+                        Ok(true) if !hard_stop(request, slot) => {
+                            outcome.events.push(event(
+                                "host-command-failed",
+                                &step,
+                                json!("hard stop failed after boot timeout"),
+                                None,
+                            ));
+                            terminal = Class::Uncertain;
+                        }
+                        Ok(true) => {}
+                    }
                 }
             }
             Class::Ready | Class::Internal | Class::Admission => {}
@@ -363,7 +371,7 @@ fn start(
         if n == ATTEMPTS || !matches!(terminal, Class::Ended | Class::Running) {
             return Ok((terminal, outcome));
         }
-        if !retry_allowed()? {
+        if !host_clear()? {
             return Ok((terminal, outcome));
         }
     }
@@ -1100,25 +1108,58 @@ mod tests {
 
     #[test]
     fn xid_at_failed_boot_boundary_quarantines_before_retry() {
+        check_failed_boot_journal("retry-xid", false, BoundaryResult::Xid);
+    }
+
+    #[test]
+    fn readiness_timeout_xid_captures_and_quarantines_before_hard_stop() {
+        check_failed_boot_journal("readiness-xid", true, BoundaryResult::Xid);
+    }
+
+    #[test]
+    fn readiness_timeout_without_xid_captures_stops_and_retries() {
+        check_failed_boot_journal("readiness-clear", true, BoundaryResult::Clear);
+    }
+
+    #[test]
+    fn readiness_timeout_journal_failure_finishes_as_host_instability() {
+        check_failed_boot_journal("readiness-journal-error", true, BoundaryResult::Error);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BoundaryResult {
+        Clear,
+        Xid,
+        Error,
+    }
+
+    fn check_failed_boot_journal(name: &str, readiness_timeout: bool, boundary_result: BoundaryResult) {
         use rounds_core::host::xid::{Feed, Row};
-        use rounds_core::job::Measurement;
+        use rounds_core::job::{JobRecord, Measurement};
         use rounds_core::queue::{SlotBackend, run_local_with};
         use rounds_core::result::{Document, Pending};
         use std::collections::{BTreeMap, VecDeque};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
 
         const MDEV: &str = "d09191a1-9f2a-4b1e-aa85-1eb870637d73";
         const XID: &str = "NVRM: Xid (PCI:0000:01:00): 43, pid=123";
         struct Journal {
             slots: BTreeMap<String, String>,
-            boundary: u32,
+            boundary: Arc<AtomicU32>,
+            boundary_result: BoundaryResult,
             rows: VecDeque<Row>,
         }
         impl Feed for Journal {
             fn begin_boundary(&mut self) -> io::Result<()> {
-                self.boundary += 1;
-                let (message, historical) = match self.boundary {
+                let (message, historical) = match self.boundary.fetch_add(1, Ordering::SeqCst) + 1 {
                     1 => (format!("nvidia-vgpu-mgr[123]: started {MDEV}"), true),
-                    2 => (XID.into(), false),
+                    2 if self.boundary_result == BoundaryResult::Xid => (XID.into(), false),
+                    2 if self.boundary_result == BoundaryResult::Error => {
+                        return Err(io::Error::other("fake journal disconnected"));
+                    }
                     _ => return Ok(()),
                 };
                 self.rows.push_back(Row {
@@ -1139,7 +1180,12 @@ mod tests {
             }
         }
 
-        struct Backend<'a>(&'a State);
+        struct Backend<'a> {
+            state: &'a State,
+            boundary: Arc<AtomicU32>,
+            readiness_timeout: bool,
+            boundary_result: BoundaryResult,
+        }
         impl SlotBackend for Backend<'_> {
             fn slots(&self) -> &[&str] {
                 &["c04"]
@@ -1150,7 +1196,8 @@ mod tests {
             fn journal(&self, _: &str) -> io::Result<Option<Box<dyn Feed>>> {
                 Ok(Some(Box::new(Journal {
                     slots: [("c04".into(), MDEV.into())].into(),
-                    boundary: 0,
+                    boundary: Arc::clone(&self.boundary),
+                    boundary_result: self.boundary_result,
                     rows: VecDeque::new(),
                 })))
             }
@@ -1158,24 +1205,63 @@ mod tests {
                 unreachable!()
             }
             fn execute(&self, slots: &[LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
-                start_leased(
-                    self.0,
+                let mut stopped = false;
+                let result = start_leased(
+                    self.state,
                     &mut |args, _| {
                         Ok(match args {
+                            ["child", "start", "c04", "--job", JOB, "--attempt", "1"] if self.readiness_timeout => {
+                                let mut reply = failed(1, "kept-running", "running", "running (booted)");
+                                reply.data["start"]["failure_kind"] = json!(StartFailureKind::ReadinessDeadline);
+                                reply.data["start"]["screenshot"] = json!("screenshot.png");
+                                reply.data["start"]["screenshot_mime"] = json!("image/png");
+                                reply
+                            }
                             ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => {
                                 failed(3, "tpm-stopped", "shut off", "shut off (shutdown)")
                             }
                             ["get", path] if path.contains("/start-1/") => evidence(path),
-                            _ => panic!("unexpected host call before Xid quarantine: {args:?}"),
+                            ["child", "stop", "c04", "--hard"]
+                                if self.boundary_result == BoundaryResult::Clear && !stopped =>
+                            {
+                                assert_eq!(
+                                    self.boundary.load(Ordering::SeqCst),
+                                    2,
+                                    "hard stop preceded the Xid sample"
+                                );
+                                assert!(
+                                    self.state
+                                        .path(format!("runs/{JOB}/evidence/host/start-1/screenshot.png"))
+                                        .unwrap()
+                                        .is_file()
+                                );
+                                stopped = true;
+                                reply(0, Value::Null)
+                            }
+                            ["child", "start", "c04", "--job", JOB, "--attempt", "2"]
+                                if self.boundary_result == BoundaryResult::Clear && stopped =>
+                            {
+                                assert_eq!(self.boundary.load(Ordering::SeqCst), 3, "retry preceded the Xid sample");
+                                reply(0, Value::Null)
+                            }
+                            _ => panic!("unexpected host call {args:?}"),
                         })
                     },
                     &slots[0],
                     job,
-                )
+                );
+                if self.boundary_result == BoundaryResult::Error && result.is_ok() {
+                    let boot: Boot =
+                        serde_json::from_slice(&fs::read(self.state.path(format!("jobs/{JOB}/boot.json"))?)?)?;
+                    assert_eq!(boot.attempts.len(), 1);
+                    assert_eq!(boot.attempts[0].class.as_deref(), Some("first-boot-failed"));
+                    assert!(boot.attempts[0].finished_utc.is_some());
+                }
+                result
             }
         }
 
-        let fixture = Fixture::new("retry-xid");
+        let fixture = Fixture::new(name);
         let state = &fixture.1;
         state.json("state/custody.json", &json!({})).unwrap();
         let mut draft: Document =
@@ -1185,7 +1271,12 @@ mod tests {
         draft.request = json!({"action":"start","slot":"c04"});
         let result = run_local_with(
             state,
-            &Backend(state),
+            &Backend {
+                state,
+                boundary: Arc::new(AtomicU32::new(0)),
+                readiness_timeout,
+                boundary_result,
+            },
             Pending::from(&draft),
             None,
             || {
@@ -1203,6 +1294,41 @@ mod tests {
             || panic!("fixture unexpectedly refused local admission"),
         )
         .unwrap();
+        if readiness_timeout {
+            let failure = &result.infra_events[0];
+            assert_eq!(failure.kind, "first-boot-failed");
+            assert_eq!(failure.detail["files"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                failure.evidence.as_deref(),
+                Some("evidence/host/start-1/screenshot.png")
+            );
+        }
+        let slot: Value =
+            serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
+        if boundary_result == BoundaryResult::Error {
+            assert_eq!(result.status, Status::Infra);
+            assert_eq!(result.summary, "host-instability");
+            assert_eq!(result.block["child"]["attempts"], 1);
+            assert!(result.infra_events.iter().any(|event| event.kind == "host-instability"));
+            assert!(result.evidence.iter().any(|evidence| evidence.kind == "screenshot"));
+            let published: Document =
+                serde_json::from_slice(&fs::read(state.path(format!("runs/{JOB}/result.json")).unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!(published.status, Status::Infra);
+            let record: JobRecord =
+                serde_json::from_slice(&fs::read(state.path(format!("runs/{JOB}/logs/job.json")).unwrap()).unwrap())
+                    .unwrap();
+            assert!(record.resources.is_empty());
+            assert_eq!(slot["state"], "needs-reset");
+            assert!(slot["lease_job"].is_null());
+            return;
+        }
+        if boundary_result == BoundaryResult::Clear {
+            assert_eq!(result.status, Status::Pass);
+            assert_eq!(result.block["child"]["attempts"], 2);
+            assert_ne!(slot["state"], "quarantined");
+            return;
+        }
         assert_eq!(result.status, Status::Quarantined);
         assert_eq!(result.summary, "xid");
         assert_eq!(result.block["child"]["attempts"], 1);
@@ -1211,8 +1337,6 @@ mod tests {
             fs::read_to_string(state.path(format!("runs/{JOB}/{}", journal.path)).unwrap()).unwrap(),
             XID,
         );
-        let slot: Value =
-            serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
         assert_eq!(slot["state"], "quarantined");
         assert_eq!(slot["quarantine"]["xid"], 43);
     }

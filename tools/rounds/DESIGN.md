@@ -6536,6 +6536,8 @@ is `infra` (`runner-lost`).
 
   `first-boot-failed` is the kind for a running-domain timeout on **any** attempt (the name keeps #221's wording);
   the `crashed` row is retried because the domain is off and its TPM unit stopped, the same end state as exit 3.
+  Immediately before the readiness-timeout hard stop, run the 8.8 Xid check after the existing evidence capture
+  sequence, and on a new Xid quarantine the slot without issuing the hard stop or retrying.
   Before every retry the 8.8 Xid check runs; an Xid since the attempt started quarantines instead of retrying. After
   attempt 3 fails with a retried class, the job ends `infra` (4), as 4.11 says.
 - **Evidence naming.** Host side (only with `--job`; the first write appends the `evidence` ledger lines of 10.1
@@ -7971,6 +7973,9 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   (7.3 appends the reference part). No new field, enum, command, exit code or file names. Q1 stays pending owner
   confirmation.
 
+
+- 2026-12-05, v7.4 amendment (FU-PT27, card #510, owner-approved 2026-12-05): §16.2 samples Xid before the
+  readiness-timeout hard stop and quarantines on a new Xid.
 
 ## Errata 2026-12-04 (GATE-1)
 
