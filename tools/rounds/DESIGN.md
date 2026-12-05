@@ -1589,6 +1589,7 @@ ext4 filesystem, which has no reflink). The measured `wddm-trial-package` build 
 |---|---|
 | Toolchain | Verify §5.1 `[toolchain].driver` and resolve its tools through §4.4. Recipe `tools` maps missing tools listed below to absolute `{path, sha256}`; verify before invocation. No PATH fallback. |
 | All modes | `git` and `tar` archive the pinned Mesa tree, vkd3d headers and project inputs. Take `windrivers2/{include,src/compiler/compiler.c,src/compiler/compiler.def,src/shader.c,tools/nak_shader_probe.c,tools/patches/mesa-26.3-nak-only.patch}` from the project commit. Use archived paths in the attachment and bridge. |
+| Meson backend (standalone/full) | Resolve pinned `ninja`, `bindgen`, `cbindgen` and libclang through the same verified inputs; pass their paths to setup. |
 | Attach | amd64; use the common tools. Require `host_frontend`, `windows_frontend` as `{path, sha256}` for libraries built against the pinned vkd3d revision. |
 | Standalone | amd64 or x86; also require `patch`, `meson`, `rustc`, `pkg-config`, and target-prefixed `gcc-posix`, `g++-posix`, `ar`, `strip`, `windres`, `objdump`, `dlltool`. Prefix is `x86_64-w64-mingw32-` or `i686-w64-mingw32-` respectively. Require `frontend_dll` as `{path, sha256}` and the matching PE format and exports. |
 | Full | amd64; attach inputs plus `meson`, `rustc`, `pkg-config`, `x86_64-w64-mingw32-{gcc-posix,g++-posix,ar,strip,windres}` and the host `mesa_clc`, `spirv-as` and `spirv-val` executables. |
@@ -1959,7 +1960,8 @@ rounds host-admission resume --reason <text>                                    
   with the current domain XML (3.4, including the runner channel) and keeps its UUID, as the deployed tool's
   redefine does. It is a job of kind `child` (`action: "define"`) and needs custody.
 - **Quarantine.** A slot in `quarantined` refuses leases until `quarantine-release`. That command records the reason,
-  agent and time in the slot record and in `audit.jsonl`.
+  agent and time in the slot record and in `audit.jsonl`. Before release, under the slot lock,
+  check any paint disposition for the quarantined job (§16.8); refuse (2) if kept, unresolved or unreadable.
 - **Host admission.** `host-admission resume` reopens admission after a host-wide stop (8.8).
 - **Custody.** `custody take` and `custody show` are defined in 10.2. `child reset|start|stop|runner-check`, `slot define`,
   `base build|publish` and `run` are refused (2) until custody has been taken: `refused: custody not taken (10.2)`. The read-only
@@ -2328,6 +2330,9 @@ and it is audited like every command. It is the only command that acts on such a
    finished job, a kept entry of another kind or reason, and an entry already released); `tmp/jobs/<job-id>/`
    does not exist (`refused: tmp/jobs/<job-id> is missing`; the entry stays listed in `status`, and the
    coordinator reports it on the card); the role is not coordinator or owner.
+   A job kept by the paint hook qualifies under the same authorization and job lock. Dispatch it
+   through §8.3 case 4 with the slot lock in the existing hook. Finish normally only if it clears;
+   otherwise return `kept` (4). The remaining Wine-stop steps apply only to Wine jobs.
 4. **Classify** the job by 8.3 b: case 1 (`tmp/runs/<job-id>/result.json` exists) or case 2
    (`tmp/runs/<job-id>/logs/job.json` exists in state `done:*`). A kept job is always one of the two, because the
    Wine stop is end step 3 (3.3). Anything else, or an unreadable `job.json`, is `internal` (70) with nothing
@@ -3169,7 +3174,7 @@ Run status (v7.4 r8, review PT-01-29 S1, coordinator decision; replaces "the run
 
 `merge` block: `{refs: [{ref, old_tree, new_tree, patch_id, review_id, carried_review: bool, gate_job, commit}], main_before, main_after, pushed: bool}`.
 
-`base` block: replaced in v7.4 r3 by 16.1 "aiswarm `base` result block" (`base_id` and `components` nullable, the nine-field `components`, `gate.result` `pass|fail` with `mismatches`).
+`base` block: replaced in v7.4 r3 by 16.1 "aiswarm `base` result block" (`base_id` and `components` nullable, `components`, `gate.result` `pass|fail` with `mismatches`).
 
 `child` block: `{slot, action: "reset|start|stop|status|runner-check|define", domain_state_before, domain_state_after, attempts: int, host_exit: int, runner_check: {cases: [{name, status: "pass|fail|skipped", detail: str|null, duration_ms}], hello: object} | null}`. `runner_check` is non-null only for `runner-check` (9.7).
 
@@ -3916,7 +3921,8 @@ is listed for visibility and is outside "every native test" until a card adds a 
 or 2); its dispositions are `host` or `source-only`.
 
 **Make target.** The `manifests` suite checks that `make -n -C windrivers2 BUILD=../../build ../../build/<program>`
-(the 4.3 spelling, v7) resolves for every manifest. PT-04 and PT-24 provide the targets.
+(the 4.3 spelling, v7) resolves for every manifest that names a `program` (see the
+program-less qualification exception above). PT-04 and PT-24 provide the targets.
 
 **Verdict.** A test passes if and only if all of these hold:
 
@@ -4282,6 +4288,8 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
        PT-01-29 nit 4).
     4. **Native resources** (rule f): run the registered recovery hook of each resource in `job.json.resources`, in
        the order of (f). A hook may add infra events and evidence and may set the status to `quarantined`.
+       A kept paint disposition from `slot-lease` (§16.8) records `failed` with `keep = true` and ends
+       this pass before step 5.
     5. Finish through the end steps 1–5 of 3.3: rewrite `job.json` as `done:infra` (or `done:quarantined` if a hook
        set it) with every end field, filled from the pending result envelope in the job's ledger `intent` (3.2) and
        the events above; move the logs; stop Wine and remove `scratch/`; write `result.json`; remove the directory.
@@ -4432,7 +4440,7 @@ Every rule (a)–(f) is idempotent and driven from the ledger:
     `HookOutcome = {infra_events, evidence, quarantine: Option<QuarantineReason>}`. `rounds-cli` builds the list once
     at start (`recovery::Registry::new(vec![...])`); there is no dynamic loading.
   - **Order and owners.** `runner-session` (PT-19 with PT-21: open a new session and collect what the runner still
-    gives, within 120 s; then `cleanup`) → `host-step` (PT-18: nothing local beyond step 2; it checks the slot's
+    gives, within 120 s; then `cleanup` unless prohibited by §16.8) → `host-step` (PT-18: nothing local beyond step 2; it checks the slot's
     Edi lock is free within the step timeout) → `xid` (PT-30: when `job.json.xid` is set, returns `quarantine`) →
     `slot-lease` (PT-22: the slot becomes `needs-reset`, or `quarantined` when any earlier hook returned quarantine).
   - **Missing hook.** A recorded resource whose kind has no registered hook stops recovery of that job (directory left
@@ -4511,7 +4519,7 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | binding check | 120 s | invalid on a mismatch; infra on timeout |
 | reference capture | manifest `timeout_s` | infra |
 | test | manifest `timeout_s` (1..3600) | fail (the test hung) |
-| collector | 600 s | infra |
+| collector | 600 s, capped by the remaining §6.9 qualification deadline | infra |
 | ring log and event log collection | 300 s | infra event only; the run status is unchanged |
 | evidence pull | 600 s + 60 s per GiB | infra |
 | result post (`t3-kb`) | 60 s | the post is retried by `serve`; the run status is unchanged |
@@ -4843,7 +4851,7 @@ call below is in KERNEL32, ADVAPI32, USERENV, WTSAPI32, USER32, GDI32 or ntdll. 
 
 | Op | Args | Streams | Result |
 |---|---|---|---|
-| `exec` | `{path, args: [str], env: {str: str}, cwd, session: "system"\|"interactive", stdin: {sha256, bytes} \| null}` | in: 3 when `stdin` is set; out: 1, 2 | `{exit_code: u32, stdout_sha256, stderr_sha256, stdout_bytes, stderr_bytes, stdout_truncated: bool, stderr_truncated: bool, duration_ms}` |
+| `exec` | `{path, args: [str], env: {str: str}, cwd, session: "system"\|"interactive", stdin: {sha256, bytes} \| null}`; managed and paint variants in §§9.4.9/16.8 | in: 3 when `stdin` is set; out: 1, 2 except managed start | `{exit_code: u32, stdout_sha256, stderr_sha256, stdout_bytes, stderr_bytes, stdout_truncated: bool, stderr_truncated: bool, duration_ms}` |
 | `put` | `{guest_path, sha256, bytes}` (`bytes` ≤ 2 GiB) | in: 0 | `{sha256, bytes}` |
 | `get` | `{guest_path, max_bytes}` | out: 0 | `{sha256, bytes}` |
 | `hash` | `{guest_paths: [..]}` | none | `{files: [{path, sha256, bytes} \| {path, error: "not-found"\|"access-denied"}]}` |
@@ -4853,14 +4861,14 @@ call below is in KERNEL32, ADVAPI32, USERENV, WTSAPI32, USER32, GDI32 or ntdll. 
 | `install` | `{package_guest_dir, driver_ver}` | none | `{installer_exit: u32, reboot_required: bool, published_name: str\|null}` 9.4.7; status mapping in 8.4 |
 | `device` | `{instance_id, action: "disable"\|"enable"\|"restart"}` | none | `{problem_code: u32}` **(in-box)** `pnputil.exe /disable-device`, `/enable-device`, `/restart-device` |
 | `power` | `{action: "shutdown"}` | none | `{accepted: true}` |
-| `eventlog` | `{channel, since_utc}` | out: 0 | `{sha256, bytes, format: "evtx"}` **(in-box)** `wevtutil.exe epl <channel> <scratch file> /q:"*[System[TimeCreated[@SystemTime>='<since>']]]"` |
+| `eventlog` | `{channel, since_utc}`; CI variants §16.8 | out: 0 on export only | `{sha256, bytes, format: "evtx"}` **(in-box)** `wevtutil.exe epl <channel> <scratch file> /q:"*[System[TimeCreated[@SystemTime>='<since>']]]"` |
 | `dumps` | `{}` | none | `{dumps: [{guest_path, kind: "full"\|"mini", bytes, mtime_utc}]}` |
 | `verifier` | `{action: "query"}` \| `{action: "set", flags: "0x…", drivers: [str]}` \| `{action: "reset"}` | none | 9.4.3 |
 | `trace` | `{action: "start", name, providers: [{guid, level, keywords}]}` \| `{action: "stop", name}` | out: 0 on stop | start `{}`; stop `{sha256, bytes, format: "etl"}` **(in-box)** `logman.exe start <name> -ets -o <scratch file> -p ...`, `logman.exe stop <name> -ets` (the ETL stays in the scratch of the session that started it; a session end loses it) |
 | `ringlog` | `{package_guest_dir}` | out: 0 | `{sha256, bytes, events: u32}` (9.4.4) |
-| `desktop` | `{umd_name}` | none | 9.4.5 |
-| `screenshot` | `{}` | out: 0 | `{sha256, bytes, format: "png", width, height}` 9.4.8 |
-| `cleanup` | `{keep_job_id: str\|null}` | none | `{removed: [dir names], removed_bytes}` (9.5) |
+| `desktop` | `{umd_name}`; observation variants §9.4.9 | none | 9.4.5 |
+| `screenshot` | `{}` or `{display}` (§9.4.9) | out: 0 | `{sha256, bytes, format: "png", width, height}` 9.4.8 |
+| `cleanup` | `{keep_job_id: str\|null}`; paint inventory/removal §16.8 | none | `{removed: [dir names], removed_bytes}` (9.5) |
 
 Rules for all streamed results: the payload digest and length in the result cover exactly the bytes sent on the
 stream; the host recomputes both and treats a difference as a protocol error. A file the runner produced for a
@@ -5167,7 +5175,7 @@ the exec result under **its own** request ID, with whether termination was force
 requests window close. Deadline, cancel or session loss kills the tree. Never retry an
 uncertain start.
 
-The coordinator pins `firefox` and `edge` as `{path,sha256}` entries in optional
+PT-29 publishes verified `firefox` and `edge` `{path,sha256}` entries in
 `base.json.components.browsers` (§16.1). Refuse the qualification if its verified base
 inventory lacks that browser. PT-21 takes the entry from the leased base, supplies it as the managed
 exec path and expected digest, and the runner checks the canonical installed file and digest
@@ -6402,10 +6410,13 @@ is `infra` (`runner-lost`).
   registry: [{hive, key, name, type: str|null, value: int|str|null}]}` (each pin as **observed**). `gate` is
   `{result: "pass", ts, detail: {pins: [{pin, expected, actual}]}}` with `ts` the UTC time the gate ended, because
   the deployed `base publish` requires `gate.result == "pass"` (`:761–762`); a failed gate writes no `base.json`.
+  PT-29 accepts optional recipe `browsers` entries (`firefox` and/or `edge`, each `{path,sha256}`).
+  The base gate measures the installed paths and digests, requires a match, and publishes the measured
+  entries as optional `components.browsers` in both base records. Omit the field for recipes without pins.
 - **aiswarm `base` result block (v7.4 r3, review PT-01-24 S3; replaces 6.1's line).**
   `{base_id: str|null, recipe: str, recipe_sha256: str, components: object|null, gate: {result: "pass"|"fail", ts:
   str, detail: {pins: [{pin, expected, actual}]}, mismatches: [{pin, expected, actual}]} | null}`. `components` is
-  the whole `base.json` `components` object above (nine fields); `base_id` and `components` are null when no base was
+  the whole `base.json` `components` object above; `base_id` and `components` are null when no base was
   written. `gate` is null when the build failed before step 10. Like every kind block, it is serialised with keys in
   code-point order at every level (16.10 D4). Host exit 1 is mapped on aiswarm as: `data.build.mismatches` present and
   non-empty → status `fail` (1) with `gate.result` `"fail"` and `gate.mismatches` = that list (`gate.ts` the reply
@@ -6855,9 +6866,14 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   browser launch and samples the CI Operational bookmark. Before invoking the workload, seal an
   independent root/GPU worker process receipt and a separate mapped module receipt (§9.4.9). Bind
   their digests in the launch journal and activity capture, respectively. After browser exit,
-  PT-19's runner finalizes the trace and reads the ending CI bookmark in the same boot. Its typed
+  PT-19's runner finalizes the trace and waits for the ending CI bookmark. Its typed
   `eventlog` CI variants take `{action:"ci-bookmark"}` (return boot/time and channel record ID)
-  and `{action:"ci-export",before,after}` (export the inclusive record-ID range as EVTX on stream 0).
+  and `{action:"ci-bookmark",before,capture_end_utc}` (poll once per second for up to 30 s,
+  capped by the remaining manifest deadline). Require the same boot, a strictly newer record
+  ID, and a record timestamp between capture end and current guest UTC. On expiry the runner
+  returns `timeout`; the dispatcher records incomplete acquisition as `infra` and retains
+  partial evidence. Replay a stale first read followed by a qualifying record.
+  `{action:"ci-export",before,after}` exports the inclusive record-ID range as EVTX on stream 0.
   PT-19 renders the finalized ETL and EVTX via Windows Event Log rendering into the legacy
   one-event-per-line kernel and CI XML in the job output directory for verified §9.4 hash/get.
   Retain the raw files, XML, hashes, counts, loss/cap metadata
@@ -6874,9 +6890,10 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   catalog's signer as the reference for each installed member's Windows trust check (including
   catalog membership). This is qualification evidence; §16.6's general binding set is unchanged.
   Diagnostic activity, screen pixels and page readback cannot stand in for strict GPU proof.
-- **DWM soak.** One test judges one cold boot; the plan schedules repeats, three by default as in
-  the legacy recipe, and judges each boot. PT-19 reads Windows `Win32_OperatingSystem.LastBootUpTime`
-  in UTC, tied to the runner boot ID. At console readiness take the logon sample, run the bounded
+- **DWM soak.** One test judges one cold boot. The qualification caller (coordinator for #500)
+  submits three successive ordinary `rounds run <tree> --tests <manifest> --cold` jobs for the
+  same manifest and reads each job's own `result.json` (§7.2). All three must pass. PT-19 reads
+  Windows `Win32_OperatingSystem.LastBootUpTime` in UTC, tied to the runner boot ID. At console readiness take the logon sample, run the bounded
   shell exercise inside the test, then take the end sample. An ordinary pre-test `soak:` step
   cannot supply this bracket. Retain ordered shell steps, legacy taskbar response times and DWM
   PID/FILETIME birth/session at logon, each step and end. Scope DWM/application crashes, System
@@ -6912,8 +6929,12 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   removal, missing/torn intent or uncertain custody retains evidence. While a paint start has
   no safe terminal disposition, ordinary §9.5 cleanup must skip the job and slot release must
   withhold it from reset/reassignment through existing kept-job recovery and quarantine
-  (§§3.3/8.3/8.8). The same journal supplies recovery state. Without a verified cleanup or
-  evidence-preserving disposition, no subsequent job may clear the retained guest files.
+  (§§3.3/8.3/8.8). In §8.3 case 4 step 4, the existing `SlotLeaseRecovery` (`slot-lease`)
+  hook reads `steps.jsonl` under the slot lock. If the intent remains unresolved after any
+  allowed same-custody readback, quarantine the slot against that job ID and return kept
+  before finalization. `recover --retry` rechecks a kept paint case 4 through that same hook;
+  it never reruns paint. §4.11 release requires a verified terminal disposition in that
+  journal or its archived copy.
 
 - **§1 lint table (PT-23-6).** `[workspace.lints.cargo] unused_workspace_dependencies = "deny"` is part of the
   table (on main since PT-23-6). `missing_lints_inheritance` is **not** added: measured on cargo 1.100.0, a
@@ -7384,7 +7405,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
 
 - **#478 and #481 (owner-approved 2026-12-05).** Specify browser and desktop qualification manifests,
   managed runner observations and collector receipts (§§6.9, 9.4.9, 16.8), and resolve Mesa preparation
-  and the live compiler replay caller (§§4.4, 15.2).
+  and the live compiler replay caller (§§4.4, 6.4, 8.4, 15.2).
 
 - 2026-12-03, v1: first contract (PT-01, card #443).
 - 2026-12-03, v2: revised after review PT-01-1 (findings 1–30, C1–C6) and the owner decisions D1–D7.
