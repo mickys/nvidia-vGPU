@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+pub mod edge_desktop;
 pub mod manifests;
 pub mod profile;
 pub mod repro;

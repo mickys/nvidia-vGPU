@@ -1,0 +1,2 @@
+| default | WARP only | WARP | 0/10: canvas showed Chromium's lost-context icon |
+| per-app `GpuPreference=2` | WARP only | WARP | **10/10** |
