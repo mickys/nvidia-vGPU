@@ -153,12 +153,32 @@ pub mod process {
         run_with_input(command, argv, stdin, timeout, false)
     }
 
+    pub fn run_bounded(
+        command: Command,
+        argv: Vec<String>,
+        timeout: Duration,
+        max_stream_bytes: u64,
+    ) -> io::Result<Exchange> {
+        run_inner(command, argv, b"", timeout, false, Some(max_stream_bytes))
+    }
+
     pub fn run_with_input(
+        command: Command,
+        argv: Vec<String>,
+        stdin: &[u8],
+        timeout: Duration,
+        keep_open: bool,
+    ) -> io::Result<Exchange> {
+        run_inner(command, argv, stdin, timeout, keep_open, None)
+    }
+
+    fn run_inner(
         mut command: Command,
         argv: Vec<String>,
         stdin: &[u8],
         timeout: Duration,
         keep_open: bool,
+        max_stream_bytes: Option<u64>,
     ) -> io::Result<Exchange> {
         let start = Instant::now();
         let mut child = command
@@ -173,7 +193,14 @@ pub mod process {
         let read = |mut pipe: Box<dyn Read + Send>| {
             thread::spawn(move || {
                 let mut bytes = Vec::new();
-                pipe.read_to_end(&mut bytes)?;
+                if let Some(max) = max_stream_bytes {
+                    pipe.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > max {
+                        return Err(io::Error::other("command output exceeded capture limit"));
+                    }
+                } else {
+                    pipe.read_to_end(&mut bytes)?;
+                }
                 String::from_utf8(bytes).map_err(io::Error::other)
             })
         };
@@ -247,6 +274,14 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn bounded_command_rejects_output_over_the_limit() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 12345"]);
+        let error = process::run_bounded(command, vec!["fixture".into()], Duration::from_secs(1), 4).unwrap_err();
+        assert!(error.to_string().contains("exceeded capture limit"));
+    }
 
     #[test]
     fn timed_out_command_kills_descendants_holding_capture_pipes() {

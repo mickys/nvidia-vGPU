@@ -187,9 +187,16 @@ pub struct Verified {
 
 impl Verified {
     pub fn open(toolchains: &Path, name: &str) -> io::Result<Self> {
-        let deadline = Instant::now() + Duration::from_secs(600);
+        Self::verify_until(toolchains, name, Instant::now() + Duration::from_secs(600), true)
+    }
+
+    pub fn open_read_only_until(toolchains: &Path, name: &str, deadline: Instant) -> io::Result<Self> {
+        Self::verify_until(toolchains, name, deadline, false)
+    }
+
+    fn verify_until(toolchains: &Path, name: &str, deadline: Instant, refresh: bool) -> io::Result<Self> {
         let now = Instant::now;
-        let verified = Self::open_inventory_until(toolchains, name, deadline, now)?;
+        let verified = Self::open_inventory_until(toolchains, name, deadline, now, refresh)?;
         if !name.starts_with("rust-") {
             provision::check_manifest_requirements(&verified.root, &verified.manifest.entries, |program, _| {
                 invalid(format!("bin/{program}"))
@@ -211,6 +218,7 @@ impl Verified {
             name,
             Instant::now() + Duration::from_secs(600),
             Instant::now,
+            true,
         )
     }
 
@@ -219,6 +227,7 @@ impl Verified {
         name: &str,
         deadline: Instant,
         mut now: impl FnMut() -> Instant,
+        refresh: bool,
     ) -> io::Result<Self> {
         let mut check = || check_deadline(deadline, now());
         let rust = name.strip_prefix("rust-").is_some_and(|version| {
@@ -344,7 +353,7 @@ impl Verified {
             }
         }
         check()?;
-        if !rust && current != previous {
+        if refresh && !rust && current != previous {
             let _ = refresh_cache(&cache_path, &current);
             check()?;
         }
@@ -1079,12 +1088,33 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(600);
         let mut calls = 0;
-        let error = Verified::open_inventory_until(&temp.0, &digest, deadline, || {
-            calls += 1;
-            if calls == 4 { deadline } else { start }
-        })
+        let error = Verified::open_inventory_until(
+            &temp.0,
+            &digest,
+            deadline,
+            || {
+                calls += 1;
+                if calls == 4 { deadline } else { start }
+            },
+            true,
+        )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn read_only_inventory_does_not_write_a_verification_cache() {
+        let temp = Temporary::new();
+        let (digest, _) = fixture(&temp.0);
+        Verified::open_inventory_until(
+            &temp.0,
+            &digest,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now,
+            false,
+        )
+        .unwrap();
+        assert!(!temp.0.join(format!("{digest}.verified.json")).exists());
     }
 
     #[test]
