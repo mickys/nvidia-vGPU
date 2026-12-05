@@ -488,7 +488,7 @@ mod live_inventory {
         let build = build.to_str().unwrap();
         let prefix = format!("{build}/");
         let root = windrivers();
-        let mut make = Command::new("make");
+        let mut make = Command::new("/usr/bin/make");
         make.current_dir(&root)
             .args(["-pq", "--no-print-directory"])
             .args(["--eval=.PHONY: __inventory_probe", "--eval=__inventory_probe: ; @:"])
@@ -519,7 +519,9 @@ mod live_inventory {
                     && (basename.starts_with("test_")
                         || rule.prerequisites.iter().any(|path| path.starts_with("tests/"))
                         || (basename.starts_with("osvgpu-")
-                            && (basename.ends_with("-test.exe") || basename.ends_with("-probe.exe"))
+                            && (basename.ends_with("-test.exe")
+                                || basename.ends_with("-probe.exe")
+                                || basename == "osvgpu-desktop-paint.exe")
                             && rule
                                 .prerequisites
                                 .iter()

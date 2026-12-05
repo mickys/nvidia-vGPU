@@ -1,0 +1,15 @@
+usage: dwm_soak.py [-h] [--host HOST] --slot {c01,c02,c03,c04} [--boots BOOTS]
+                   [--seconds SECONDS] [--expect-version EXPECT_VERSION]
+                   --out OUT
+
+Cold boot a vgpu-rounds child repeatedly and check that DWM stays put.
+
+options:
+  -h, --help            show this help message and exit
+  --host HOST
+  --slot {c01,c02,c03,c04}
+  --boots BOOTS
+  --seconds SECONDS     shell use per boot
+  --expect-version EXPECT_VERSION
+                        driver version every boot must report
+  --out OUT

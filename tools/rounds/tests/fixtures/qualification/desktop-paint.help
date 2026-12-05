@@ -1,0 +1,13 @@
+usage: run_desktop_paint.py [options] evidence_dir -- probe_command [args ...]
+
+Run the desktop paint diagnostic on the current desktop and retain its
+evidence.
+
+positional arguments:
+  evidence_dir          parent for a fresh run directory
+
+options:
+  -h, --help            show this help message and exit
+  --display DISPLAY     GDI display name
+  --budget-ms BUDGET_MS
+  --watchdog-seconds WATCHDOG_SECONDS

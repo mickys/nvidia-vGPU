@@ -1291,7 +1291,8 @@ callers = []
 dest_kind = "guest-runner"
 dest_detail = "rounds run desktop paint qualification plan"
 owner_card = "PT-36"
-status = "open"
+status = "ported"
+evidence = "repository_dwm_and_paint_select_approved_artifacts; registered_paint_uses_wire_preflight_before_exec; registered_paint_runs_manifest_soak_before_exec; paint_wire_replays_pt39_18"
 
 [[script]]
 path = "windrivers2/tools/run_desktop_paint_guest.py"
