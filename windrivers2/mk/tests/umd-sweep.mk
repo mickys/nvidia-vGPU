@@ -1,16 +1,9 @@
-# Every UMD replay, with the arguments and files it needs. Fails unless each run
-# exits 0, so a merge can require a clean sweep. tools/umd_sweep.sh runs this
-# target with the compilers it builds and a private Wine; see README.md here.
+# The offline-goals gate supplies the verified toolchain compiler inputs and
+# private Wine runner for this target. See README.md.
 #
-#   make umd-sweep WINDOWS_TEST_RUNNER=<wine> \
-#       UMD_SWEEP_COMPILER=<dir with the tree's compiler DLL and its runtime DLLs> \
-#       UMD_SWEEP_TESS_COMPILER=<compiler DLL with the tessellation export> \
-#       UMD_SWEEP_D3DCOMPILER=<Microsoft's d3dcompiler_47.dll, from the SDK>
-#
-# The shader fixtures are built from tests/shaders/ during the run.
-# The bounded C sweep writes run/result. Missing
-# inputs leave the verdict absent. tools/umd_sweep.sh reads run/result to
-# distinguish a failed replay from a sweep that could not run.
+# The C sweep builds shader fixtures from tests/shaders/ during the run.
+# The gate reads run/result to distinguish failed checks from setup failures,
+# which leave the verdict absent.
 UMD_SWEEP_DIR ?= $(BUILD)/umd-sweep
 UMD_SWEEP_COMPILER ?=
 UMD_SWEEP_TESS_COMPILER ?=
@@ -47,12 +40,12 @@ umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd
     $(BUILD)/hlsl_to_dxbc.exe $(BUILD)/compiler-abi-probe.exe $(BUILD)/tessellation_fixtures.exe \
     $(BUILD)/test_capture_program_compile.exe $(BUILD)/c_run_umd_sweep $(BUILD)/c_test_umd_sweep_list
 	@rm -f "$(UMD_SWEEP_DIR)/run/result"
-	$(MAKE) BUILD="$(UMD_SWEEP_DIR)/msaa4x-build" OSVGPU_INTERNAL_RGBA8_4X=1 \
-	  "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll"
 	"$(BUILD)/c_test_umd_sweep_list" || { \
 	  mkdir -p "$(UMD_SWEEP_DIR)/run" && \
 	  printf 'failed\n' > "$(UMD_SWEEP_DIR)/run/result.tmp" && \
 	  mv -f "$(UMD_SWEEP_DIR)/run/result.tmp" "$(UMD_SWEEP_DIR)/run/result"; exit 1; }
+	$(MAKE) BUILD="$(UMD_SWEEP_DIR)/msaa4x-build" OSVGPU_INTERNAL_RGBA8_4X=1 \
+	  "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll"
 	mkdir -p "$(UMD_SWEEP_DIR)/run"
 	"$(BUILD)/c_run_umd_sweep" "$(BUILD)" "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll" \
 	  "$(UMD_SWEEP_DIR)/run" "$(UMD_SWEEP_COMPILER)" "$(UMD_SWEEP_TESS_COMPILER)" \

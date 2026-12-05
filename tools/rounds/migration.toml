@@ -110,11 +110,11 @@ path = "windrivers2/tests/run_umd_sweep.py"
 kind = "py"
 lines = 284
 purpose = "Validate the UMD sweep list and run each replay with its required arguments and fixtures."
-callers = ["make:test", "make:umd-sweep"]
+callers = []
 dest_kind = "c-test"
-dest_detail = "C inventory suite via test-c and bounded C replay via umd-sweep"
+dest_detail = "C inventory suite via test and test-c, and bounded C replay via offline-goals and umd-sweep"
 owner_card = "PT-39"
-status = "ported"
+status = "open"
 
 [[script]]
 path = "windrivers2/tests/test_active_display_paths.py"
@@ -1397,7 +1397,7 @@ path = "windrivers2/tools/umd_sweep.sh"
 kind = "sh"
 lines = 143
 purpose = "Build and replay the UMD sweep over a read-only Wine base with private writes."
-callers = ["doc:windrivers2/mk/tests/README.md", "doc:windrivers2/notes/d3d9-combiners-20261130.md", "make:umd-sweep"]
+callers = ["doc:windrivers2/notes/d3d9-combiners-20261130.md"]
 dest_kind = "tool-command"
 dest_detail = "rounds gate UMD sweep and isolated Wine setup"
 owner_card = "PT-12"

@@ -1684,11 +1684,52 @@ mod tests {
     }
 
     #[test]
-    fn sweep_requires_an_explicit_verdict() {
-        assert_eq!(sweep_status("passed\n", true), "pass");
-        assert_eq!(sweep_status("failed", false), "fail");
-        assert_eq!(sweep_status("", true), "cannot-run");
-        assert_eq!(sweep_status("passed", false), "cannot-run");
+    fn sweep_receipt_distinguishes_replay_failures_from_infrastructure_failures() {
+        let f = SuiteFixture::new("offline-goals");
+        let inventory = f.root.join("inventory");
+        fs::write(
+            &inventory,
+            "test_umd_counters.exe\toffline; umd-sweep runs this program.\n",
+        )
+        .unwrap();
+        let stdout = File::create(f.root.join("stdout")).unwrap();
+        let stderr = File::create(f.root.join("stderr")).unwrap();
+        let receipt_path = f.work.suite_dir.join("offline-goals.json");
+
+        for (verdict, exit, expected) in [
+            (Some("passed\n"), 0, "pass"),
+            (Some("failed\n"), 2, "fail"),
+            (None, 2, "cannot-run"),
+            (None, 0, "cannot-run"),
+            (Some("passed\n"), 2, "cannot-run"),
+        ] {
+            let passed = run_offline_goals(
+                &f.work,
+                inventory_goals(&fs::read_to_string(&inventory).unwrap(), &BTreeSet::new()).unwrap(),
+                &stdout,
+                &stderr,
+                &inventory,
+                |_, path, _, _| {
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    if let Some(verdict) = verdict {
+                        fs::write(path, verdict)?;
+                    } else if path.exists() {
+                        fs::remove_file(path)?;
+                    }
+                    Ok(Some(ExitStatus::from_raw(exit << 8)))
+                },
+                || Ok(()),
+            )
+            .unwrap();
+            let receipt: serde_json::Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+            let goal = &receipt["goals"][0];
+            assert_eq!(goal["goal"], "umd-sweep");
+            assert_eq!(goal["programs"], json!(["test_umd_counters.exe"]));
+            assert_eq!(goal["status"], expected);
+            assert_eq!(goal["exit"], exit);
+            assert_eq!(passed, expected == "pass");
+            assert_eq!(receipt["exit_code"], u8::from(!passed));
+        }
     }
 
     #[test]
