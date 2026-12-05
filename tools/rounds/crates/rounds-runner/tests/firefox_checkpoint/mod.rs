@@ -99,6 +99,9 @@ impl Recording {
         rounds_core::png::write_bgrx(&mut png, self.width as u32, self.height as u32, &bgrx).unwrap();
         let observe = |key| {
             let mut value = meta[key].clone();
+            for key in ["hwnd", "foregroundHwnd"] {
+                value[key] = json!(value[key].as_str().unwrap().parse::<u64>().unwrap());
+            }
             for (key, extra) in [
                 ("page", meta["page"].clone()),
                 ("session_id", json!(3)),
@@ -179,7 +182,7 @@ fn checkpoint_rejects_changes_during_the_bracket() {
         ("page", json!(null), "page checkpoint changed"),
         ("boot_id", json!("another boot"), "crossed boot or console session"),
         ("session_id", json!(4), "crossed boot or console session"),
-        ("foregroundHwnd", json!("66"), "not a verified foreground browser"),
+        ("foregroundHwnd", json!(66), "not a verified foreground browser"),
         ("visible", json!(false), "not a verified foreground browser"),
         ("minimized", json!(true), "not a verified foreground browser"),
         ("cloaked", json!(true), "not a verified foreground browser"),
@@ -198,17 +201,19 @@ fn checkpoint_rejects_changes_during_the_bracket() {
             assert!(error.message.contains(failure), "{field}: {}", error.message);
         });
     }
-    let mut steps = recording.steps(0);
-    let Step::Screenshot(shot, _) = &mut steps[1] else {
-        unreachable!()
-    };
-    shot["width"] = json!(1);
-    with_console(steps, |client| {
-        let error = capture(client, 1, Instant::now() + Duration::from_secs(4))
-            .err()
-            .unwrap();
-        assert!(error.message.contains("screenshot does not match"));
-    });
+    for (field, replacement) in [("width", json!(1)), ("format", json!("jpeg"))] {
+        let mut steps = recording.steps(0);
+        let Step::Screenshot(shot, _) = &mut steps[1] else {
+            unreachable!()
+        };
+        shot[field] = replacement;
+        with_console(steps, |client| {
+            let error = capture(client, 1, Instant::now() + Duration::from_secs(4))
+                .err()
+                .unwrap();
+            assert!(error.message.contains("screenshot does not match"), "{field}");
+        });
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ pub struct CheckpointCapture {
 impl CheckpointCapture {
     pub fn launch(&self, run_id: &str, webgl: u8, launch_utc: &str, invoke_utc: &str) -> Result<Launch, Failure> {
         serde_json::from_value(json!({
-            "webgl":webgl,"runId":run_id,"hwnd":self.window["hwnd"],
+            "webgl":webgl,"runId":run_id,"hwnd":self.window["hwnd"].to_string(),
             "ownerPid":self.window["ownerPid"],"ownerCreatedUtc":self.window["ownerCreatedUtc"],
             "dpiAwareness":self.window["dpi_awareness"],"device":self.window["screen"]["device"],
             "launchUtc":launch_utc,"invokeUtc":invoke_utc,
@@ -106,11 +106,15 @@ fn mismatch(message: &str) -> Failure {
     Failure::new(ErrorCode::Io, message)
 }
 
+pub fn window_handles(hwnd: u64) -> Value {
+    json!({"hwnd":hwnd,"foregroundHwnd":hwnd})
+}
+
 fn verify_observation(observation: &Value) -> Result<(), Failure> {
     if observation["visible"] != true
         || observation["minimized"] != false
         || observation["cloaked"] != false
-        || observation["hwnd"].as_str().is_none()
+        || observation["hwnd"].as_u64().is_none_or(|hwnd| hwnd == 0)
         || observation["hwnd"] != observation["foregroundHwnd"]
         || observation["birth_filetime"].as_u64().is_none()
     {
@@ -157,6 +161,13 @@ fn project(mut before: Value, shot: Value, mut after: Value, png: Vec<u8>) -> Re
     {
         return Err(mismatch("screenshot does not match the observed display"));
     }
+    let window = before.clone();
+    // The retained canvas collector uses decimal HWND strings.
+    for observation in [&mut before, &mut after] {
+        for key in ["hwnd", "foregroundHwnd"] {
+            observation[key] = json!(observation[key].to_string());
+        }
+    }
     before["titleMatches"] = json!(true);
     after["titleMatches"] = json!(true);
     let checkpoint = serde_json::from_value(json!({
@@ -168,7 +179,7 @@ fn project(mut before: Value, shot: Value, mut after: Value, png: Vec<u8>) -> Re
         page,
         checkpoint,
         png,
-        window: before,
+        window,
     })
 }
 

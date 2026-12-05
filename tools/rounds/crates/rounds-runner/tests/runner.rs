@@ -24,6 +24,11 @@ struct Fixture {
     capture: Option<Vec<u8>>,
     browser: Option<u64>,
     session_ended: Arc<Mutex<bool>>,
+    wait_probe: Option<(Sender<()>, Receiver<()>)>,
+    host_lost: bool,
+    fake_lifetime: bool,
+    launched: Option<(Instant, Duration, Duration)>,
+    hwnd: Option<u64>,
 }
 
 struct Pending(Vec<u8>, Arc<Mutex<Vec<u8>>>);
@@ -85,6 +90,7 @@ impl Platform for Fixture {
         assert_eq!(timeout, Duration::from_secs(1));
         assert_eq!(args.lifetime_ms, 10_000);
         self.browser = Some(id);
+        self.launched = Some((received, timeout, Duration::from_millis(args.lifetime_ms)));
         Ok(BrowserLauncher {
             session_id: 3,
             image: args.path,
@@ -103,6 +109,36 @@ impl Platform for Fixture {
         if self.browser != Some(start_id) {
             return Err(Failure::new(ErrorCode::NotFound, "unknown browser start"));
         }
+        if let Some((entered, connected)) = &self.wait_probe {
+            let (_send, receive) = mpsc::channel::<()>();
+            entered.send(()).unwrap();
+            let start = Instant::now();
+            return rounds_runner::portable::wait_managed(
+                &receive,
+                || Duration::from_secs(3).saturating_sub(start.elapsed()),
+                || match connected.try_recv() {
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.host_lost = true;
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
+                    _ => Ok(()),
+                },
+            )
+            .map(|()| unreachable!());
+        }
+        let forced_by_lifetime = if self.fake_lifetime {
+            let (started, start_budget, lifetime) = self.launched.unwrap();
+            let deadline = started + lifetime;
+            let running = || self.browser == Some(start_id);
+            assert!(!rounds_runner::portable::managed_tree_expired(
+                started + start_budget + Duration::from_millis(1),
+                deadline,
+                running,
+            ));
+            rounds_runner::portable::managed_tree_expired(deadline, deadline, running)
+        } else {
+            false
+        };
         self.browser = None;
         Ok((
             Execution {
@@ -112,8 +148,12 @@ impl Platform for Fixture {
                 stdout_truncated: false,
                 stderr_truncated: false,
             },
-            stop,
+            stop || forced_by_lifetime,
         ))
+    }
+
+    fn terminal_session_lost(&self) -> bool {
+        self.host_lost
     }
 
     fn desktop_observe(&mut self, observation: DesktopObservation, _: Instant, _: Duration) -> Result<Value, Failure> {
@@ -126,14 +166,23 @@ impl Platform for Fixture {
                 pid: 41,
                 birth_filetime: 501,
             } if self.browser == Some(start_id) => Ok(json!({"modules":[]})),
+            DesktopObservation::Window { start_id } if self.browser == Some(start_id) => {
+                Ok(rounds_runner::qualification::window_handles(self.hwnd.unwrap_or(41)))
+            }
             DesktopObservation::Invoke { start_id, hwnd } if self.browser == Some(start_id) => {
+                if self.hwnd.is_some_and(|current| current != hwnd) {
+                    return Err(Failure::new(ErrorCode::NotFound, "stale HWND"));
+                }
                 let (pid, birth, live) = match hwnd {
-                    41 => (41, 501, true),
+                    41 | 45 => (41, 501, true),
                     42 => (41, 502, true),
                     43 => (45, 501, true),
                     _ => (41, 501, false),
                 };
                 rounds_runner::qualification::verify_window_owner(pid, birth, 41, 501, live)?;
+                if self.hwnd.is_some() {
+                    self.hwnd = Some(45);
+                }
                 Ok(json!({"invoked":true,"utc":"2026-12-03T00:00:00Z"}))
             }
             _ => Err(Failure::new(ErrorCode::NotFound, "unknown process birth")),
@@ -912,6 +961,117 @@ fn managed_browser_session_loss_calls_platform_cleanup() {
     });
     assert!(*session_ended.lock().unwrap());
     assert_eq!(fixture.browser, None);
+}
+
+#[test]
+fn managed_browser_disconnect_during_wait_cleans_up_session() {
+    let (mut host, mut guest) = pair();
+    let (entered, waiting) = mpsc::channel();
+    let (connected, probe) = mpsc::channel();
+    let mut fixture = Fixture {
+        wait_probe: Some((entered, probe)),
+        ..Default::default()
+    };
+    let (done, ended) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = serve(&mut guest, &hello(), &mut fixture);
+            done.send(result).unwrap();
+        });
+        rounds_core::runner_session::host_hello(&mut host, "host").unwrap();
+        request(1, "exec", firefox_start(), 1000).write(&mut host).unwrap();
+        assert!(matches!(Frame::read(&mut host).unwrap(), Some(Frame::Response(value)) if value["ok"] == true));
+        request(2, "exec", json!({"action":"wait","start_id":1}), 10_000)
+            .write(&mut host)
+            .unwrap();
+        waiting.recv_timeout(WAIT).unwrap();
+        drop(host);
+        drop(connected);
+        let error = ended.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    });
+    assert!(fixture.host_lost);
+    assert!(*fixture.session_ended.lock().unwrap());
+    assert_eq!(fixture.browser, None);
+}
+
+#[test]
+fn managed_browser_outlives_start_budget_and_is_forced_at_lifetime_expiry() {
+    let (host, mut guest) = pair();
+    let mut fixture = Fixture {
+        fake_lifetime: true,
+        ..Default::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&mut guest, &hello(), &mut fixture).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        client
+            .call("exec", firefox_start(), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let reply = client
+            .call(
+                "exec",
+                json!({"action":"wait","start_id":1}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["forced"], true);
+    });
+}
+
+#[test]
+fn observed_window_handle_can_be_echoed_to_invoke_and_then_becomes_stale() {
+    let (host, mut guest) = pair();
+    let mut fixture = Fixture {
+        hwnd: Some(41),
+        ..Default::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&mut guest, &hello(), &mut fixture).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        client
+            .call("exec", firefox_start(), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let observed = client
+            .call(
+                "desktop",
+                json!({"observe":"window","start_id":1}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed["hwnd"], 41);
+        assert_eq!(observed["foregroundHwnd"], observed["hwnd"]);
+        let invoke = json!({"observe":"invoke","start_id":1,"hwnd":observed["hwnd"]});
+        let reply = client
+            .call("desktop", invoke.clone(), 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["invoked"], true);
+        let new_window = client
+            .call(
+                "desktop",
+                json!({"observe":"window","start_id":1}),
+                1000,
+                Transfers::default(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_window["hwnd"], 45);
+        let stale = client
+            .call("desktop", invoke, 1000, Transfers::default(), |_| Ok(()))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::NotFound);
+    });
 }
 
 #[test]

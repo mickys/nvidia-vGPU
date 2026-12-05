@@ -354,12 +354,15 @@ pub(super) fn window(member: &Member) -> Result<Value, Failure> {
             GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window)),
         )
     };
-    Ok(json!({
-        "hwnd": (window as usize).to_string(), "foregroundHwnd": (window as usize).to_string(),
+    let mut observation = json!({
         "ownerPid": member.pid, "ownerCreatedUtc": file_mtime(member.birth)?, "birth_filetime":member.birth,
         "title":title,"window":window_rect.bounds(),"canvas":canvas_rect.bounds(),"screen":screen,
         "dpi_awareness":dpi,"visible":visible,"minimized":minimized,"cloaked":cloaked,"page":record,
-    }))
+    });
+    let handles = rounds_runner::qualification::window_handles(window as u64);
+    observation["hwnd"] = handles["hwnd"].clone();
+    observation["foregroundHwnd"] = handles["foregroundHwnd"].clone();
+    Ok(observation)
 }
 
 fn cloaked(window: RawHandle) -> io::Result<bool> {

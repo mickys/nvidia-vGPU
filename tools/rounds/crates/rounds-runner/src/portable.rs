@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub struct ScratchFile {
     file: Option<File>,
@@ -587,4 +588,31 @@ mod ringlog_tests {
             assert_eq!(ringlog_events(0, malformed), None);
         }
     }
+}
+
+/// Poll the outer session while the worker is blocked in its own exchange.
+pub fn wait_managed<T>(
+    receive: &std::sync::mpsc::Receiver<T>,
+    mut remaining: impl FnMut() -> Duration,
+    mut host_check: impl FnMut() -> io::Result<()>,
+) -> Result<T, Failure> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        host_check()?;
+        let remaining = remaining();
+        if remaining.is_zero() {
+            return Err(Failure::new(ErrorCode::Timeout, "managed worker request expired"));
+        }
+        match receive.recv_timeout(remaining.min(Duration::from_millis(20))) {
+            Ok(result) => return Ok(result),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Failure::new(ErrorCode::Io, "managed worker exchange failed"));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+pub fn managed_tree_expired(now: Instant, deadline: Instant, running: impl FnOnce() -> bool) -> bool {
+    now >= deadline && running()
 }

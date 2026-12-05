@@ -285,6 +285,9 @@ pub trait Platform {
     ) -> Result<Value, Failure> {
         Err(bad("desktop observation unavailable"))
     }
+    fn terminal_session_lost(&self) -> bool {
+        false
+    }
     fn session_ended(&mut self) {}
     /// Open a temporary upload sink. It is finalized only after digest and
     /// size validation. Dropping the sink must abandon the upload.
@@ -453,12 +456,19 @@ fn managed_exec(
                 .map(|launcher| json!(launcher))
         })),
         Some(action @ ("wait" | "stop")) => {
-            let (output, forced) = match arguments::<BrowserTerminal>(args).and_then(|args| {
+            let terminal = arguments::<BrowserTerminal>(args).and_then(|args| {
                 if args.start_id == 0 || args.start_id >= id {
                     return Err(bad("invalid managed start ID"));
                 }
                 platform.browser_terminal(args.start_id, action == "stop", received, timeout)
-            }) {
+            });
+            if platform.terminal_session_lost() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "host disconnected during managed exec",
+                ));
+            }
+            let (output, forced) = match terminal {
                 Ok(result) => result,
                 Err(failure) => return Ok(Err(failure)),
             };

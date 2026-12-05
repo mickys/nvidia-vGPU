@@ -83,10 +83,15 @@ impl ManagedWorker {
             worker,
             pipe: File::from(pipe),
         };
-        let launcher = managed.exchange(received, timeout, |pipe| {
-            send_json(pipe, &Start { request, profile })?;
-            recv_json::<Result<BrowserLauncher, WireError>>(pipe)?.map_err(Failure::from)
-        })?;
+        let launcher = managed.exchange(
+            received,
+            timeout,
+            || Ok(()),
+            |pipe| {
+                send_json(pipe, &Start { request, profile })?;
+                recv_json::<Result<BrowserLauncher, WireError>>(pipe)?.map_err(Failure::from)
+            },
+        )?;
         Ok((managed, launcher))
     }
 
@@ -94,6 +99,7 @@ impl ManagedWorker {
         &mut self,
         received: Instant,
         timeout: Duration,
+        host_check: impl FnMut() -> io::Result<()>,
         call: impl FnOnce(&mut File) -> Result<T, Failure> + Send,
     ) -> Result<T, Failure> {
         let pipe = &mut self.pipe;
@@ -103,22 +109,23 @@ impl ManagedWorker {
             scope.spawn(move || {
                 let _ = send.send(call(pipe));
             });
-            loop {
-                let remaining = timeout.saturating_sub(received.elapsed());
-                if remaining.is_zero() || stopped() {
-                    // SAFETY: this is the owned console worker. Closing its job
-                    // and pipe unblocks the exchange thread and kills the tree.
-                    unsafe { TerminateProcess(worker.as_raw_handle(), 1) };
-                    return Err(Failure::new(ErrorCode::Timeout, "managed worker request expired"));
-                }
-                match receive.recv_timeout(remaining.min(Duration::from_millis(20))) {
-                    Ok(result) => return result,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(Failure::new(ErrorCode::Io, "managed worker exchange failed"));
+            let result = rounds_runner::portable::wait_managed(
+                &receive,
+                || {
+                    if stopped() {
+                        Duration::ZERO
+                    } else {
+                        timeout.saturating_sub(received.elapsed())
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                }
+                },
+                host_check,
+            );
+            if result.is_err() {
+                // SAFETY: this is the owned console worker. Closing its job
+                // and pipe unblocks the exchange thread and kills the tree.
+                unsafe { TerminateProcess(worker.as_raw_handle(), 1) };
             }
+            result?
         })
     }
 
@@ -128,10 +135,15 @@ impl ManagedWorker {
         received: Instant,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        self.exchange(received, timeout, |pipe| {
-            send_json(pipe, &Command::Observe(selector))?;
-            recv_json::<Result<Value, WireError>>(pipe)?.map_err(Failure::from)
-        })
+        self.exchange(
+            received,
+            timeout,
+            || Ok(()),
+            |pipe| {
+                send_json(pipe, &Command::Observe(selector))?;
+                recv_json::<Result<Value, WireError>>(pipe)?.map_err(Failure::from)
+            },
+        )
     }
 
     pub(in crate::win32) fn terminal(
@@ -139,8 +151,9 @@ impl ManagedWorker {
         stop: bool,
         received: Instant,
         timeout: Duration,
+        host_check: impl FnMut() -> io::Result<()>,
     ) -> Result<(Execution, bool), Failure> {
-        self.exchange(received, timeout, |pipe| {
+        self.exchange(received, timeout, host_check, |pipe| {
             send_json(pipe, &Command::Terminal { stop })?;
             let reply = recv_json::<Result<Terminal, WireError>>(pipe)?.map_err(Failure::from)?;
             if reply.stdout > OUTPUT_LIMIT || reply.stderr > OUTPUT_LIMIT {
@@ -378,7 +391,9 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
         scope.spawn(move || {
             while !done.load(Ordering::Acquire) {
                 check_service_pipe(&watchdog_pipe);
-                if Instant::now() >= deadline && active(child_job).unwrap_or(true) {
+                if rounds_runner::portable::managed_tree_expired(Instant::now(), deadline, || {
+                    active(child_job).unwrap_or(true)
+                }) {
                     forced_by_deadline.store(true, Ordering::Release);
                     // SAFETY: the job lives in the outer scope and belongs to this worker.
                     unsafe { TerminateJobObject(child_job.as_raw_handle(), 1) };
@@ -393,7 +408,9 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
             let mut forced = false;
             loop {
                 let running = active(&job)?;
-                if running && wait_until.is_some_and(|stop| Instant::now() >= stop) {
+                if wait_until
+                    .is_some_and(|stop| rounds_runner::portable::managed_tree_expired(Instant::now(), stop, || running))
+                {
                     // SAFETY: this worker owns the browser job.
                     checked(unsafe { TerminateJobObject(job.as_raw_handle(), 1) })?;
                     forced = true;

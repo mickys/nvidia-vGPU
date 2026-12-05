@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1393,8 +1394,81 @@ struct Overlapped {
 }
 
 struct Port {
-    handle: OwnedHandle,
+    handle: Arc<OwnedHandle>,
     closing: bool,
+}
+
+/// A pending read detects EOF even while the service is waiting on the
+/// console worker. During a response the host may neither pipeline a new
+/// request nor send more data, so a completed nonempty read also ends the session.
+struct HostProbe<'a> {
+    port: RawHandle,
+    pending: Option<&'a mut Overlapped>,
+    lost: &'a mut bool,
+}
+
+impl HostProbe<'_> {
+    fn check(&mut self) -> io::Result<()> {
+        if let Some(io) = self.pending.as_deref_mut() {
+            let mut bytes = 0;
+            // SAFETY: I/O storage, event and port are still live. The call does not wait.
+            let result = checked(unsafe { GetOverlappedResult(self.port, io, &mut bytes, 0) });
+            if result.as_ref().is_err_and(|error| error.raw_os_error() == Some(996)) {
+                return Ok(());
+            }
+            self.pending = None;
+        }
+        *self.lost = true;
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "host port closed or sent data during managed exec",
+        ))
+    }
+}
+
+impl Drop for HostProbe<'_> {
+    fn drop(&mut self) {
+        if let Some(io) = self.pending.as_deref_mut() {
+            let mut bytes = 0;
+            // SAFETY: cancel and reap this read before its stack buffer, event,
+            // or OVERLAPPED storage can be dropped.
+            unsafe {
+                CancelIoEx(self.port, io);
+                GetOverlappedResult(self.port, io, &mut bytes, 1);
+            }
+        }
+    }
+}
+
+fn probe_host<T>(
+    port: &OwnedHandle,
+    lost: &mut bool,
+    operation: impl FnOnce(&mut HostProbe<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    // SAFETY: null optional parameters request an unnamed, owned manual-reset event.
+    let event = handle(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+    let mut io = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: [0; 2],
+        event: event.as_raw_handle(),
+    };
+    let mut byte = 0;
+    let port = port.as_raw_handle();
+    // SAFETY: the stack buffer and OVERLAPPED remain live until the probe
+    // completes or its Drop cancels and reaps this exact read.
+    let result = checked(unsafe { ReadFile(port, &mut byte, 1, null_mut(), &mut io) });
+    let pending = result.as_ref().is_err_and(|error| error.raw_os_error() == Some(997));
+    let mut probe = HostProbe {
+        port,
+        pending: pending.then_some(&mut io),
+        lost,
+    };
+    probe.check()?;
+    let result = operation(&mut probe);
+    // Catch completion coincident with the worker's terminal response.
+    probe.check()?;
+    result
 }
 
 impl Port {
@@ -1528,7 +1602,7 @@ fn run() -> io::Result<()> {
             continue;
         };
         let mut port = Port {
-            handle: port,
+            handle: Arc::new(port),
             closing: false,
         };
         counter += 1;
@@ -1546,6 +1620,8 @@ fn run() -> io::Result<()> {
             powered_off: false,
             browsers: Default::default(),
             boot_id: boot_id.clone(),
+            host_port: Arc::clone(&port.handle),
+            host_lost: false,
         };
         let hello = Hello {
             protocol: PROTOCOL,
@@ -1594,6 +1670,8 @@ struct Windows {
     powered_off: bool,
     browsers: std::collections::BTreeMap<u64, process::ManagedWorker>,
     boot_id: String,
+    host_port: Arc<OwnedHandle>,
+    host_lost: bool,
 }
 
 impl Drop for Windows {
@@ -1662,15 +1740,18 @@ impl Platform for Windows {
         received: Instant,
         timeout: Duration,
     ) -> Result<(Execution, bool), Failure> {
-        self.browsers
-            .remove(&start_id)
-            .ok_or_else(|| {
-                Failure::new(
-                    rounds_core::runner_session::ErrorCode::NotFound,
-                    "unknown browser start",
-                )
-            })?
-            .terminal(stop, received, timeout)
+        let worker = self.browsers.remove(&start_id).ok_or_else(|| {
+            Failure::new(
+                rounds_core::runner_session::ErrorCode::NotFound,
+                "unknown browser start",
+            )
+        })?;
+        probe_host(&self.host_port, &mut self.host_lost, |probe| {
+            worker.terminal(stop, received, timeout, || probe.check())
+        })
+    }
+    fn terminal_session_lost(&self) -> bool {
+        self.host_lost
     }
 
     fn desktop_observe(
