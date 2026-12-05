@@ -59,8 +59,7 @@ pub(crate) struct Deployment<'a> {
 
 impl<'a> Deployment<'a> {
     pub(crate) fn load(state: &'a State) -> Result<Self, Error> {
-        let binary = std::env::current_exe()?.canonicalize()?;
-        require_installed_root(state, &binary)?;
+        let binary = Self::installed_binary(state)?;
         let directory = binary.parent().ok_or_else(|| error(70, "binary has no parent"))?;
         let settings: Settings = toml::from_str(&fs::read_to_string(directory.join("config/rounds.toml"))?)
             .map_err(|err| error(2, format!("invalid installed rounds.toml: {err}")))?;
@@ -89,6 +88,25 @@ impl<'a> Deployment<'a> {
             settings,
             tool,
         })
+    }
+    fn installed_binary(state: &State) -> Result<PathBuf, Error> {
+        let binary = std::env::current_exe()?.canonicalize()?;
+        require_installed_root(state, &binary)?;
+        Ok(binary)
+    }
+
+    fn load_edi(state: &State) -> Result<host::Edi, Error> {
+        #[derive(Deserialize)]
+        struct HostSettings {
+            edi: host::Edi,
+        }
+
+        let binary = Self::installed_binary(state)?;
+        let config = fs::read_to_string(binary.with_file_name("config").join("rounds.toml"))?;
+        let settings: HostSettings =
+            toml::from_str(&config).map_err(|err| error(2, format!("invalid installed rounds.toml: {err}")))?;
+        settings.edi.validate()?;
+        Ok(settings.edi)
     }
 }
 
@@ -444,8 +462,8 @@ impl SlotBackend for Deployment<'_> {
         let result = job.result_mut();
         match result.kind.as_str() {
             "base" => self.execute_base(slots, job),
-            "child" if result.request["action"] == "start" => self.execute_start(slots, job),
-            "child" => self.execute_define(slots, job),
+            "child" if result.request["action"] == "define" => self.execute_define(slots, job),
+            "child" => self.execute_child(slots, job),
             _ => {
                 let [slot] = slots else {
                     return Err(invalid("run requires one slot"));

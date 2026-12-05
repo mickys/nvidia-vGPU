@@ -117,6 +117,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             Err(error) => report(json, &error, &usage),
         };
     }
+    if matches!(args_left, [cmd, flag] if matches!(cmd.to_str(), Some("child" | "slot" | "custody")) && flag == "--help")
+    {
+        println!("{usage}");
+        return 0;
+    }
     let result = (|| {
         #[cfg(target_os = "linux")]
         let toolchain = match args_left {
@@ -225,7 +230,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             #[cfg(target_os = "linux")]
             Some(Command::Merge(args)) => super::merge::execute(&state, &caller, args, json, &mut job_id),
             #[cfg(target_os = "linux")]
-            Some(Command::Managed(action)) => super::run::managed::execute(&state, &caller, action, json),
+            Some(Command::Managed(action)) => super::run::managed::execute(&state, &caller, action, json, &mut job_id),
             Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
             Some(Command::Gc(apply)) => execute_gc(&state, &root, &caller, apply, json),
             Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
@@ -357,8 +362,10 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         return Ok(Command::QuarantineRelease(slot, reason));
     }
     #[cfg(target_os = "linux")]
-    if args.first().is_some_and(|arg| arg == "base" || arg == "slot")
-        || matches!(args, [command, sub, ..] if command == "child" && sub == "start")
+    if args
+        .first()
+        .is_some_and(|arg| arg == "base" || arg == "slot" || arg == "custody")
+        || matches!(args, [command, sub, ..] if command == "child" && matches!(sub.to_str(), Some("start" | "reset" | "stop" | "status")))
     {
         return super::run::managed::parse(args).map(Command::Managed);
     }

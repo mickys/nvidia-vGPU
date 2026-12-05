@@ -43,10 +43,24 @@ const COMMAND_HELP: &[&str] = &[
     "rounds gc [--apply] [--report]",
     "rounds serve",
     "rounds recover --retry <job-id>",
+    #[cfg(target_os = "linux")]
+    "rounds child reset <slot>",
+    #[cfg(target_os = "linux")]
     "rounds child start <slot>",
+    #[cfg(target_os = "linux")]
+    "rounds child stop <slot> [--hard | --require-clean]",
+    #[cfg(target_os = "linux")]
+    "rounds child status <slot>",
     "rounds child runner-check <slot> [--package <artifact-key>] [--cycle]",
     #[cfg(target_os = "linux")]
     "rounds slot define <slot>",
+    #[cfg(target_os = "linux")]
+    "rounds slot status [<slot>]",
+    "rounds slot quarantine-release <slot> --reason <text>",
+    #[cfg(target_os = "linux")]
+    "rounds custody take --reason <text>",
+    #[cfg(target_os = "linux")]
+    "rounds custody show",
     #[cfg(target_os = "linux")]
     "rounds base build --recipe <name> [--publish] [--no-wait]",
     #[cfg(target_os = "linux")]
@@ -227,8 +241,9 @@ fn main() -> ExitCode {
                 "child",
                 #[cfg(target_os = "linux")]
                 "base",
-                #[cfg(target_os = "linux")]
                 "slot",
+                #[cfg(target_os = "linux")]
+                "custody",
                 "serve",
                 "migration",
                 "gate",
