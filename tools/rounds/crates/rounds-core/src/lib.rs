@@ -114,6 +114,7 @@ pub mod handoff;
 #[cfg(unix)]
 pub mod risk;
 
+pub mod qualification;
 #[cfg(unix)]
 pub mod run;
 

@@ -1,0 +1,26 @@
+usage: flip_logon_loop.py [-h] [--host HOST] --slot {c01,c02,c03,c04}
+                          [--per-arm PER_ARM] [--block BLOCK] [--limit LIMIT]
+                          --expect-version EXPECT_VERSION --out OUT
+
+Cold boot a round child again and again with the vGPU as the only display, with
+desktop flipping on and off in alternating blocks, until every boot has reached a
+desktop session or one has not (card #76).
+
+The child must already have the driver installed and the emulated VGA disabled.
+Each boot is `vgpu-rounds child stop` and `child start`. A boot logs on when
+explorer.exe runs under a user within --limit seconds. After each such boot the
+guest's state is recorded: displays, DWM and its UMD, the flip switch, the
+miniport's MPO3 counters, and a bugcheck check. A boot that does not log on ends
+the run: its state is collected and the guest is left running, untouched.
+
+The caller owns the slot and its lock.
+
+options:
+  -h, --help            show this help message and exit
+  --host HOST
+  --slot {c01,c02,c03,c04}
+  --per-arm PER_ARM
+  --block BLOCK
+  --limit LIMIT         seconds to wait for a desktop session
+  --expect-version EXPECT_VERSION
+  --out OUT
