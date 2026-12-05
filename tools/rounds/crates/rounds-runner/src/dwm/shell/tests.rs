@@ -97,6 +97,26 @@ fn shell_requires_full_cycles() {
 }
 
 #[test]
+fn shell_retains_failed_drag_with_step_observations() {
+    let mut output = output(CYCLE, 100, 1);
+    let mut worker: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let drag = &mut worker["observation"]["steps"][4];
+    drag["ok"] = json!(false);
+    drag["detail"] = json!("display 1: title bar covered");
+    drag["taskbar_ms"] = json!(-1);
+    drag["dwm"] = json!([{"pid": 42, "birth": 123, "session": 1}]);
+    output.stdout = serde_json::to_vec(&worker).unwrap();
+
+    let receipt = validate(&output, Some(1)).unwrap();
+    let drag = &receipt.steps[4];
+    assert_eq!(drag.name, "drag");
+    assert!(!drag.ok);
+    assert_eq!(drag.detail, "display 1: title bar covered");
+    assert_eq!(drag.taskbar_ms, Some(-1));
+    assert_eq!((drag.dwm[0].pid, drag.dwm[0].birth, drag.dwm[0].session), (42, 123, 1));
+}
+
+#[test]
 fn shell_checks_start_foreground() {
     assert!(start_foreground("startmenuexperiencehost.exe"));
     assert!(start_foreground("searchhost.exe"));
