@@ -157,11 +157,10 @@ fn require_installed_root(state: &State, binary: &std::path::Path) -> Result<(),
 }
 
 pub(crate) fn quarantine_release_child(state: &State, caller: &Caller, slot: &str, reason: &str) -> Result<(), Error> {
-    let binary = std::env::current_exe()?.canonicalize()?;
-    require_installed_root(state, &binary)?;
+    let edi = Deployment::load_edi(state)?;
     queue::quarantine_release(state, caller, slot, reason, |slot, released_utc, fingerprint| {
         release_child_with(slot, released_utc, |slot, action, release, timeout| {
-            host::Edi::runner_check().release_child(slot, action, release, fingerprint, timeout)
+            edi.release_child(slot, action, release, fingerprint, timeout)
         })
     })
     .map_err(crate::serve::queue_error)
