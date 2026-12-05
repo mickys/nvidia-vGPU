@@ -1,5 +1,12 @@
 schema = 1
 
+[edi]
+ssh_host = "edi"
+root = "/mnt/vgpu"
+tool_dir = "/usr/local/libexec/rounds"
+slots = ["c01", "c02", "c03", "c04"]
+input_roots = ["/mnt/support"]
+
 [toolchain]
 driver = "628ca1dba69883292247beffc1c1dd7eb965df544a0d0a001d8a1b70274fcaf5"
 rust = "rust-1.100.0"
