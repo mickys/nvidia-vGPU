@@ -296,12 +296,14 @@ impl<T: Read + Write> Client<T> {
                 Ok(result)
             }
             Some(false) => {
-                let mut refusal: Refusal = serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?;
+                let refusal: Refusal = serde_json::from_value(reply["error"].clone()).map_err(protocol_error)?;
                 if op == "exec"
+                    && refusal.detail.get("paint").is_some()
                     && streams.iter().any(|stream| stream.sequence != 0 || stream.ended())
-                    && let Some(detail) = refusal.detail.as_object_mut()
                 {
-                    detail.remove("paint");
+                    return Err(protocol_error(format!(
+                        "paint refusal conflicts with output streams: {refusal:?}"
+                    )));
                 }
                 Err(refusal)
             }

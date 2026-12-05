@@ -601,7 +601,7 @@ mod wire {
             );
         } else {
             if present("stdout.log") {
-                send_stream(&mut wire, 4, 1, b"conflicting".as_slice()).unwrap();
+                send_stream(&mut wire, 4, 1, b"".as_slice()).unwrap();
             }
             refusal(4, ErrorCode::ToolFailed, "prelaunch", json!({"paint":life}))
                 .write(&mut wire)
