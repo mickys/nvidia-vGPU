@@ -17,12 +17,15 @@ pub type QuarantineReason = String;
 
 #[derive(Default)]
 pub struct HookOutcome {
+    pub keep: bool,
     pub infra_events: Vec<InfraEvent>,
     pub evidence: Vec<Evidence>,
     pub quarantine: Option<QuarantineReason>,
 }
 
 pub struct RecoveryCtx<'a> {
+    pub(crate) paint: Option<&'a crate::paint::Reconnect>,
+    pub(crate) paint_retry: bool,
     pub state: &'a State,
     pub quarantine: Option<QuarantineReason>,
 }
@@ -33,11 +36,19 @@ pub trait RecoveryHook: Send + Sync {
 }
 
 #[derive(Default)]
-pub struct Registry(Vec<Box<dyn RecoveryHook>>);
+pub struct Registry {
+    hooks: Vec<Box<dyn RecoveryHook>>,
+    pub(crate) paint: Option<Box<crate::paint::Reconnect>>,
+}
 
 impl Registry {
     pub fn new(hooks: Vec<Box<dyn RecoveryHook>>) -> Self {
-        Self(hooks)
+        Self { hooks, paint: None }
+    }
+
+    pub fn with_paint_reconnect(mut self, reconnect: Box<crate::paint::Reconnect>) -> Self {
+        self.paint = Some(reconnect);
+        self
     }
 
     pub(crate) fn ordered<'a>(
@@ -48,7 +59,7 @@ impl Registry {
         let mut hooks = Vec::new();
         for res in resources {
             let hook = self
-                .0
+                .hooks
                 .iter()
                 .find(|hook| hook.kind() == res.kind)
                 .ok_or_else(|| io::Error::other(format!("missing recovery hook for {}", res.kind)))?;

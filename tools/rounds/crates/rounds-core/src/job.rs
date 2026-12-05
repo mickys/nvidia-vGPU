@@ -852,23 +852,37 @@ impl<'a> Scheduler<'a> {
         {
             return Ok(());
         }
-        let evidence = classify_dead_job(&paths, event)?;
+        self.recover_dead_job(event, registry, &paths, 0)
+    }
+
+    fn recover_dead_job(
+        &self,
+        event: &mut Event,
+        registry: &Registry,
+        paths: &JobPaths,
+        retries: u64,
+    ) -> io::Result<()> {
+        let evidence = classify_dead_job(paths, event)?;
         if let DeadJob::Published(result) = evidence {
-            if paths.scratch.try_exists()? {
+            if paths.scratch.try_exists()?
+                && crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed
+            {
+                self.state.remove(&paths.scratch)?;
+            } else if paths.scratch.try_exists()? {
                 // The published run is immutable. Journal any Wine retry in
                 // the job directory, even when the archived journal exists.
                 let journal = paths.job.join("steps.jsonl");
                 wine::stop_unfinished(&journal)?;
-                recover_wine(self.state, event, &paths, &result, &journal)?;
+                recover_wine(self.state, event, paths, &result, &journal)?;
             }
-            record_published_run(self.state, &paths, &result)?;
+            record_published_run(self.state, paths, &result)?;
             if event.op == Op::Intent {
-                return remove_before_start(self.state, event, &paths);
+                return remove_before_start(self.state, event, paths);
             }
-            return remove_job(self.state, event, &paths);
+            return remove_job(self.state, event, paths);
         }
         if let DeadJob::Archived(record) = evidence {
-            return finish_recovered(self.state, event, &paths, completed_result(&record)?);
+            return finish_recovered(self.state, event, paths, completed_result(&record)?);
         }
         let record_path = &paths.job.join("job.json");
         if let DeadJob::Live(mut record) = evidence {
@@ -876,11 +890,11 @@ impl<'a> Scheduler<'a> {
                 Some(result) => result,
                 None => {
                     let mut result = result_from_pending(record.spec.clone())?;
-                    restore_run_binding(&mut result, &record, &paths)?;
+                    restore_run_binding(&mut result, &record, paths)?;
                     result
                 }
             };
-            let steps = steps_for(&paths)?;
+            let steps = steps_for(paths)?;
             stop_job_steps(self.state, record_path, &mut record, &steps)?;
             result.infra_events.extend(record.recovery_events.iter().cloned());
             let hooks = registry.ordered(&record.resources)?;
@@ -893,6 +907,8 @@ impl<'a> Scheduler<'a> {
                 event_for(&mut result, "tool-recovered", last, last);
                 let mut ctx = RecoveryCtx {
                     state: self.state,
+                    paint: registry.paint.as_deref(),
+                    paint_retry: retries != 0,
                     quarantine: None,
                 };
                 let completed_quarantine = result.status == Status::Quarantined && record.completed.is_some();
@@ -914,10 +930,20 @@ impl<'a> Scheduler<'a> {
                 }
                 for (resource, hook) in hooks {
                     let outcome = hook.recover(&record, resource, &mut ctx)?;
+                    if outcome.keep {
+                        return keep_paint(self.state, event, retries);
+                    }
                     result.infra_events.extend(outcome.infra_events);
                     result.evidence.extend(outcome.evidence);
                     if let Some(reason) = outcome.quarantine {
                         ctx.quarantine = Some(reason);
+                    }
+                }
+                if crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed {
+                    for item in crate::paint::evidence(&step_journal(paths)?)? {
+                        if !result.evidence.iter().any(|existing| existing.path == item.path) {
+                            result.evidence.push(item);
+                        }
                     }
                 }
                 let status = if ctx.quarantine.is_some() {
@@ -951,7 +977,7 @@ impl<'a> Scheduler<'a> {
                 event.bytes = Some(directory_size(&paths.job)?);
                 self.state.ledger()?.record(event, Op::Created)?;
             }
-            finish_recovered(self.state, event, &paths, &result)?;
+            finish_recovered(self.state, event, paths, &result)?;
         } else if event.op == Op::Intent {
             let spec = {
                 let ledger = self.state.ledger()?;
@@ -975,9 +1001,9 @@ impl<'a> Scheduler<'a> {
                 result.finished_utc = utc_now();
                 event_for(&mut result, "tool-recovered", "", "before-start");
                 result.encode()?;
-                write_result(self.state, &paths, &result)?;
+                write_result(self.state, paths, &result)?;
             }
-            remove_before_start(self.state, event, &paths)?;
+            remove_before_start(self.state, event, paths)?;
         } else {
             return Err(io::Error::other(
                 "admitted job has no readable live or archived job record",
@@ -1211,9 +1237,15 @@ pub fn show_result(state: &State, id: &str) -> Result<ShownResult, crate::work::
                 if path.try_exists()? {
                     return Ok(ShownResult::Complete);
                 }
-                return Err(refuse(format!(
-                    "{id} is kept after a failed Wine stop (rounds recover --retry)"
-                )));
+                let reason = if event
+                    .and_then(|event| event.detail.as_ref())
+                    .is_some_and(|detail| detail.reason == "paint-retained")
+                {
+                    "an unresolved paint disposition"
+                } else {
+                    "a failed Wine stop"
+                };
+                return Err(refuse(format!("{id} is kept after {reason} (rounds recover --retry)")));
             }
             Err(err) if err.kind() == io::ErrorKind::TimedOut || err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -1391,6 +1423,28 @@ impl<'a> Job<'a> {
             Some(detail) => Err(detail.error()),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn retain_paint(&self) -> io::Result<()> {
+        let mut event = Event::path("job", &self.record.spec.job_id, &self.paths.job);
+        keep_paint(self.state, &mut event, 0)
+    }
+
+    /// Dispatch through the runner while the caller owns this job's slot lease.
+    pub fn dispatch_paint(
+        &mut self,
+        attempt: crate::paint::Attempt,
+        runner: &mut dyn crate::paint::Runner,
+    ) -> io::Result<u8> {
+        if !self
+            .record
+            .resources
+            .iter()
+            .any(|resource| resource.kind == "slot-lease" && resource.slot == attempt.custody.slot)
+        {
+            return Err(invalid("paint requires the job's slot lease"));
+        }
+        crate::paint::dispatch(self.state, &self.paths.job.join("steps.jsonl"), attempt, runner)
     }
 
     /// Record the intent before acquiring a resource.
@@ -2394,6 +2448,10 @@ fn stop_active_steps(
 ) -> io::Result<()> {
     let mut active = std::collections::BTreeMap::new();
     for step in steps {
+        if step.step == "paint" {
+            // Paint is a guest action. The slot hook owns its recovery.
+            continue;
+        }
         match step.op {
             StepOp::End => {
                 active.remove(&step.step);
@@ -2610,7 +2668,10 @@ fn publish_finished(
     if result.job_id != event.id {
         return Err(io::Error::other("archived job ID mismatch"));
     }
-    if recovery {
+    if recovery && crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed {
+        state.remove(&paths.scratch)?;
+        checkpoint("scratch-removed");
+    } else if recovery {
         let journal = step_journal(paths)?;
         wine::stop_unfinished(&journal)?;
         recover_wine(state, event, paths, result, &journal)?;
@@ -2803,7 +2864,8 @@ pub struct RecoverRetry {
     job_id: String,
     pub outcome: &'static str,
     case: u8,
-    wine_stop: WineStop,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wine_stop: Option<WineStop>,
     result: Option<RetryResult>,
     retries: u64,
     pub exit_code: u8,
@@ -2813,6 +2875,27 @@ pub struct RecoverRetry {
 struct RetryResult {
     path: PathBuf,
     sha256: String,
+}
+
+fn keep_paint(state: &State, event: &mut Event, retries: u64) -> io::Result<()> {
+    event.keep = Some(true);
+    event.detail = Some(WineStopDetail {
+        reason: "paint-retained".into(),
+        cause: "paint-retained".into(),
+        digest: String::new(),
+        processes: Vec::new(),
+        message: "Paint disposition is unresolved".into(),
+        retries,
+    });
+    state.ledger()?.record(event, Op::Failed)
+}
+
+pub(crate) fn paint_journal(state: &State, id: &str) -> io::Result<PathBuf> {
+    step_journal(&JobPaths::new(state, id)?)
+}
+
+pub(crate) fn paint_disposition(state: &State, id: &str) -> io::Result<crate::paint::Disposition> {
+    crate::paint::disposition(&paint_journal(state, id)?)
 }
 
 pub fn recover_retry(
@@ -2834,7 +2917,7 @@ pub fn recover_retry(
     if !matches!(caller.role, Role::Coordinator | Role::Owner) {
         return Err(error(2, "role may not call recover --retry".into()));
     }
-    let _scheduler = state.scheduler()?;
+    let scheduler = state.scheduler()?;
     let paths = JobPaths::new(state, id)?;
     let (mut event, pending) = {
         let ledger = state.ledger()?;
@@ -2850,7 +2933,10 @@ pub fn recover_retry(
             .filter(|event| {
                 event.op == Op::Failed
                     && event.keep == Some(true)
-                    && event.detail.as_ref().is_some_and(|detail| detail.reason == "wine-stop")
+                    && event
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| matches!(detail.reason.as_str(), "paint-retained" | "wine-stop"))
             })
             .cloned()
             .ok_or_else(|| error(2, format!("{id} is not a job kept after a failed Wine stop")))?;
@@ -2868,6 +2954,59 @@ pub fn recover_retry(
         Err(err) if err.kind() == io::ErrorKind::TimedOut => return Err(error(2, "job lock held".into())),
         Err(err) => return Err(err.into()),
     };
+    let detail = event.detail.as_ref().expect("eligible event has detail");
+    if detail.reason == "paint-retained" {
+        if _job_lock.is_none() {
+            return Err(error(2, "kept paint job lock is missing".into()));
+        }
+        if event.path.as_deref() != Some(&paths.job) {
+            return Err(error(70, "job ledger path mismatch".into()));
+        }
+        let retries = detail
+            .retries
+            .checked_add(1)
+            .ok_or_else(|| error(70, "paint retries overflow".into()))?;
+        if let Some(record) = read_json::<JobRecord>(&paths.job.join("job.json"))? {
+            for resource in record.resources.iter().filter(|resource| resource.kind == "slot-lease") {
+                let _probe = state
+                    .lock(&format!("slot-{}", resource.slot), Duration::ZERO)
+                    .map_err(|err| {
+                        error(
+                            if err.kind() == io::ErrorKind::TimedOut { 2 } else { 70 },
+                            err.to_string(),
+                        )
+                    })?;
+            }
+        }
+        scheduler
+            .recover_dead_job(&mut event, &state.recovery, &paths, retries)
+            .map_err(|err| {
+                error(
+                    if err.kind() == io::ErrorKind::TimedOut { 2 } else { 70 },
+                    err.to_string(),
+                )
+            })?;
+        let path = paths.run.join("result.json");
+        let kept = event.op == Op::Failed;
+        let result = if kept {
+            None
+        } else {
+            Some(RetryResult {
+                sha256: crate::sha256_file(&path)?,
+                path,
+            })
+        };
+        return Ok(RecoverRetry {
+            schema: "rounds.recover/1",
+            job_id: id.into(),
+            outcome: if kept { "kept" } else { "released" },
+            case: 4,
+            wine_stop: None,
+            result,
+            retries,
+            exit_code: if kept { 4 } else { 0 },
+        });
+    }
     let run = || -> io::Result<RecoverRetry> {
         if event.path.as_deref() != Some(&paths.job) {
             return Err(invalid("job ledger path mismatch"));
@@ -2902,14 +3041,14 @@ pub fn recover_retry(
             job_id: id.into(),
             outcome: "released",
             case,
-            wine_stop: report,
+            wine_stop: None,
             result: None,
             retries,
             exit_code: 0,
         };
-        if output.wine_stop.cause.is_some() {
+        if report.cause.is_some() {
             output.retries = retries.checked_add(1).ok_or_else(|| invalid("Wine retries overflow"))?;
-            event.detail = output.wine_stop.detail(digest, output.retries);
+            event.detail = report.detail(digest, output.retries);
             state.ledger()?.record(&mut event, Op::Failed)?;
             output.outcome = "kept";
             output.exit_code = 4;
@@ -2928,6 +3067,7 @@ pub fn recover_retry(
             });
             remove_job(state, &mut event, &paths)?;
         }
+        output.wine_stop = Some(report);
         Ok(output)
     };
     run().map_err(|err| error(70, err.to_string()))

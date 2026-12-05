@@ -76,6 +76,8 @@ pub mod result;
 #[cfg(unix)]
 pub mod job;
 #[cfg(unix)]
+pub mod paint;
+#[cfg(unix)]
 pub mod state;
 #[cfg(unix)]
 mod sys_unix;

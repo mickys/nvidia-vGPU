@@ -1,0 +1,461 @@
+use super::*;
+use crate::paint::{Attempt, Custody, FileReceipt, Inventory, Receipt, Runner};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+const RECEIPTS: &str =
+    include_str!("../../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl");
+
+#[derive(Debug, Deserialize)]
+struct Recording {
+    task_result: i64,
+    probe_pid: Option<u64>,
+    process_status: Option<i64>,
+    watchdog_expired: bool,
+    probe_error: Option<String>,
+    identity_matches: bool,
+    inventory: Vec<String>,
+    input: Option<String>,
+    expected: Value,
+}
+
+fn recordings() -> impl Iterator<Item = Recording> {
+    RECEIPTS.lines().map(|line| serde_json::from_str(line).unwrap())
+}
+
+fn success() -> Recording {
+    recordings()
+        .find(|row| row.expected["qualification_exit_code"] == 0)
+        .unwrap()
+}
+
+fn file(bytes: &[u8]) -> FileReceipt {
+    FileReceipt {
+        bytes: bytes.len() as u64,
+        sha256: crate::sha256(bytes).unwrap(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Removal {
+    Normal,
+    LostAck,
+    Partial,
+    Untouched,
+}
+
+struct Guest {
+    launches: usize,
+    pulls: usize,
+    removals: usize,
+    inventory: Inventory,
+    change: Removal,
+    fail_inventory: bool,
+    interrupt_pull: bool,
+    substitute: bool,
+    wrong_custody: bool,
+    now_ms: u64,
+}
+
+impl Default for Guest {
+    fn default() -> Self {
+        Self {
+            launches: 0,
+            pulls: 0,
+            removals: 0,
+            inventory: Inventory::Absent,
+            change: Removal::Normal,
+            fail_inventory: false,
+            interrupt_pull: false,
+            substitute: false,
+            wrong_custody: false,
+            now_ms: 10,
+        }
+    }
+}
+
+struct Fake {
+    guest: Arc<Mutex<Guest>>,
+    row: Recording,
+    journal: PathBuf,
+}
+
+impl Runner for Fake {
+    fn now_ms(&self) -> u64 {
+        self.guest.lock().unwrap().now_ms
+    }
+    fn custody(&mut self, attempt: &Attempt) -> io::Result<Custody> {
+        let mut custody = attempt.custody.clone();
+        if self.guest.lock().unwrap().wrong_custody {
+            custody.child.push_str("-different");
+        }
+        Ok(custody)
+    }
+    fn validate(&mut self, attempt: &Attempt) -> io::Result<()> {
+        assert_eq!(attempt.argv(), ["display-1", "25", "expected-out\\result.frames"]);
+        Ok(())
+    }
+    fn exec(
+        &mut self,
+        attempt: &Attempt,
+        streams: &mut dyn FnMut(usize, &[u8]) -> io::Result<()>,
+    ) -> io::Result<Receipt> {
+        let entries = read_lines::<Value>(&self.journal)?;
+        assert_eq!(entries.last().unwrap()["op"], "start");
+        assert_eq!(entries.last().unwrap()["paint"]["pull_retries"], 0);
+        let mut guest = self.guest.lock().unwrap();
+        guest.launches += 1;
+        guest.inventory = self.row.input.as_ref().map_or(Inventory::Absent, |frames| {
+            Inventory::Present(Some(file(frames.as_bytes())))
+        });
+        let mut stream = |n, name| {
+            if self.row.inventory.iter().any(|entry| entry == name) {
+                streams(n, b"")?;
+                return Ok::<_, io::Error>(Some(file(b"")));
+            }
+            Ok(None)
+        };
+        Ok(Receipt {
+            task_result: self.row.task_result,
+            launched: self.row.probe_pid.is_some(),
+            exit_code: self.row.process_status,
+            watchdog_expired: self.row.watchdog_expired,
+            worker_error: self.row.probe_error.is_some(),
+            image_sha256: self.row.identity_matches.then(|| attempt.image_sha256.clone()),
+            stdout: stream(1, "stdout.log")?,
+            stderr: stream(2, "stderr.log")?,
+        })
+    }
+    fn inventory(&mut self, _: &Attempt) -> io::Result<Inventory> {
+        let guest = self.guest.lock().unwrap();
+        if guest.fail_inventory && guest.launches != 0 {
+            return Err(invalid("inventory unavailable"));
+        }
+        Ok(guest.inventory.clone())
+    }
+    fn pull_frames(&mut self, _: &Attempt, _: &FileReceipt) -> io::Result<Vec<u8>> {
+        let mut guest = self.guest.lock().unwrap();
+        guest.pulls += 1;
+        if guest.interrupt_pull && guest.pulls == 1 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        if guest.interrupt_pull {
+            let entries = read_lines::<Value>(&self.journal)?;
+            assert_eq!(entries.last().unwrap()["paint"]["pull_retries"], 1);
+        }
+        let mut data = self.row.input.as_ref().unwrap().as_bytes().to_vec();
+        if guest.substitute {
+            data[0] ^= 1;
+        }
+        Ok(data)
+    }
+    fn remove(&mut self, attempt: &Attempt) -> io::Result<()> {
+        let path = crate::paint::evidence_path(&self.journal, &attempt.test, "judgment.json");
+        assert!(path.exists());
+        let mut guest = self.guest.lock().unwrap();
+        let entries = read_lines::<Value>(&self.journal)?;
+        let intent = &entries.last().unwrap()["paint"];
+        assert_eq!(intent["judgment_sha256"], crate::sha256_file(path)?);
+        assert_eq!(intent["remove_retries"], guest.removals);
+        guest.removals += 1;
+        match guest.change {
+            Removal::Normal | Removal::LostAck => guest.inventory = Inventory::Absent,
+            Removal::Partial => guest.inventory = Inventory::Present(None),
+            Removal::Untouched => {}
+        }
+        if guest.change == Removal::Normal {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+}
+
+fn attempt() -> Attempt {
+    Attempt {
+        test: "desktop-paint".into(),
+        custody: Custody {
+            lease: "lease-1".into(),
+            child: "child-1".into(),
+            slot: "c01".into(),
+        },
+        image: "approved.exe".into(),
+        image_sha256: "a".repeat(64),
+        display: "display-1".into(),
+        output: "expected-out".into(),
+        budget_ms: 25,
+        watchdog_ms: 100,
+        deadline_ms: 500,
+    }
+}
+
+#[test]
+fn paint_pt39_18_receipt_matrix() {
+    for row in recordings() {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let path = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let expected = row.expected.clone();
+        let guest = Arc::new(Mutex::new(Guest::default()));
+        let mut runner = Fake {
+            guest: Arc::clone(&guest),
+            row,
+            journal: path.clone(),
+        };
+        let attempt = attempt();
+        let exit = crate::paint::dispatch(&state, &path, attempt.clone(), &mut runner).unwrap();
+        assert_eq!(expected["qualification_exit_code"], exit);
+        let judgment = crate::paint::evidence_path(&path, &attempt.test, "judgment.json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(judgment).unwrap()).unwrap(),
+            expected
+        );
+        assert!(crate::paint::dispatch(&state, &path, attempt, &mut runner).is_err());
+        assert_eq!(guest.lock().unwrap().launches, 1);
+    }
+}
+
+#[test]
+fn paint_preflight_and_transfer_fail_closed() {
+    for (invalid, failed_inventory, interrupted, substituted, wrong_custody) in [
+        (true, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, false, true, false),
+        (false, false, false, false, true),
+    ] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let path = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let guest = Arc::new(Mutex::new(Guest {
+            fail_inventory: failed_inventory,
+            interrupt_pull: interrupted,
+            substitute: substituted,
+            wrong_custody,
+            ..Guest::default()
+        }));
+        let mut runner = Fake {
+            guest: Arc::clone(&guest),
+            row: success(),
+            journal: path.clone(),
+        };
+        let mut attempt = attempt();
+        if invalid {
+            attempt.watchdog_ms = 0;
+        }
+        let result = crate::paint::dispatch(&state, &path, attempt, &mut runner);
+        let guest = guest.lock().unwrap();
+        assert_eq!(result.is_ok(), interrupted);
+        assert_eq!(guest.launches, usize::from(!invalid && !wrong_custody));
+        assert_eq!(guest.removals, usize::from(interrupted));
+        if substituted {
+            assert!(!crate::paint::evidence_path(&path, "desktop-paint", "result.frames").exists());
+        }
+        if interrupted {
+            assert_eq!(guest.pulls, 2);
+        }
+    }
+}
+
+#[test]
+fn paint_dead_owner_retry_and_quarantine_release() {
+    for removal in [Removal::LostAck, Removal::Partial, Removal::Untouched] {
+        let mut fixture = Fixture::new();
+        fixture.1 = fixture.1.replacen("test-", "run-", 1);
+        let state = State::open(&fixture.0).unwrap();
+        let paths = JobPaths::new(&state, &fixture.1).unwrap();
+        let journal = paths.job.join("steps.jsonl");
+        let guest = Arc::new(Mutex::new(Guest {
+            change: removal,
+            ..Guest::default()
+        }));
+        let recovery_guest = Arc::clone(&guest);
+        let recovery_journal = journal.clone();
+        let registry =
+            Registry::new(vec![Box::new(crate::queue::SlotLeaseRecovery)]).with_paint_reconnect(Box::new(move |_| {
+                Ok(Box::new(Fake {
+                    guest: Arc::clone(&recovery_guest),
+                    row: success(),
+                    journal: recovery_journal.clone(),
+                }))
+            }));
+        let state = State::open_with_registry(&fixture.0, registry).unwrap();
+        let scheduler = state.scheduler().unwrap();
+        let mut document = Document::decode(include_bytes!("../../../../../tests/fixtures/results/run.json")).unwrap();
+        document.job_id.clone_from(&fixture.1);
+        let mut job = scheduler.create_admitted(document).unwrap();
+        job.record_resource(Resource {
+            kind: "slot-lease".into(),
+            slot: "c01".into(),
+            since_utc: utc_now(),
+        })
+        .unwrap();
+        state
+            .json(
+                "state/slots/c01.json",
+                &json!({
+                    "schema":"rounds.slot/1", "slot":"c01", "state":"leased",
+                    "lease_job":fixture.1, "leased_utc":utc_now(), "updated_utc":utc_now(),
+                }),
+            )
+            .unwrap();
+        drop(scheduler);
+        let mut runner = Fake {
+            guest: Arc::clone(&guest),
+            row: success(),
+            journal: journal.clone(),
+        };
+        assert!(job.dispatch_paint(attempt(), &mut runner).is_err());
+        guest.lock().unwrap().wrong_custody = true;
+        drop(job);
+        wait_for_job_unlock(&state, &paths.job);
+        {
+            let scheduler = state.scheduler().unwrap();
+            assert!(scheduler.recovery_errors.is_empty(), "{:?}", scheduler.recovery_errors);
+        }
+        let kept = latest_job(&state, &fixture.1);
+        assert_eq!(kept.detail.unwrap().reason, "paint-retained");
+        assert!(!paths.run.join("result.json").exists());
+        assert_eq!(
+            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let lock = state.lock("slot-c01", Duration::ZERO).unwrap();
+        assert_eq!(recover_retry(&state, &coordinator(), &fixture.1).unwrap_err().code, 2);
+        drop(lock);
+        let retry = recover_retry(&state, &coordinator(), &fixture.1).unwrap();
+        let reply = serde_json::to_value(retry).unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "schema":"rounds.recover/1", "job_id":fixture.1, "case":4,
+                "outcome":"kept", "result":null, "retries":1, "exit_code":4,
+            })
+        );
+        {
+            let mut guest = guest.lock().unwrap();
+            guest.wrong_custody = false;
+            guest.now_ms = attempt().deadline_ms;
+        }
+        let retry = recover_retry(&state, &coordinator(), &fixture.1).unwrap();
+        assert_eq!(retry.outcome, "kept");
+        {
+            let mut guest = guest.lock().unwrap();
+            guest.now_ms = 10;
+            if removal == Removal::Untouched {
+                guest.change = Removal::Normal;
+            }
+        }
+        let reply = serde_json::to_value(recover_retry(&state, &coordinator(), &fixture.1).unwrap()).unwrap();
+        assert!(reply.get("wine_stop").is_none());
+        assert_eq!(reply["retries"], 3);
+        if removal == Removal::Partial {
+            assert_eq!(reply["outcome"], "kept");
+            assert_eq!(reply["exit_code"], 4);
+            assert!(crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked").is_err());
+        } else {
+            assert_eq!(reply["outcome"], "released");
+            assert_eq!(reply["exit_code"], 0);
+            assert_eq!(
+                reply["result"]["sha256"],
+                crate::sha256_file(paths.run.join("result.json")).unwrap()
+            );
+            assert!(!paths.job.exists());
+            let archived = fs::read_to_string(paths.log.join("steps.jsonl")).unwrap();
+            assert!(!archived.contains("wineserver"));
+            crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked").unwrap();
+        }
+        let guest = guest.lock().unwrap();
+        assert_eq!(guest.launches, 1);
+        assert_eq!(guest.removals, if removal == Removal::Untouched { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn paint_refuses_unresolved_release_without_kept_ledger() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let journal = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let guest = Arc::new(Mutex::new(Guest {
+        fail_inventory: true,
+        ..Guest::default()
+    }));
+    let mut runner = Fake {
+        guest,
+        row: success(),
+        journal: journal.clone(),
+    };
+    assert!(crate::paint::dispatch(&state, &journal, attempt(), &mut runner).is_err());
+    state
+        .json(
+            "state/slots/c01.json",
+            &json!({
+                "schema":"rounds.slot/1", "slot":"c01", "state":"quarantined", "updated_utc":utc_now(),
+                "quarantine":{"reason":"xid","at_utc":utc_now(),"job_id":fixture.1},
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::queue::quarantine_release(&state, &coordinator(), "c01", "checked")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let audit = state.path("state/audit.jsonl").unwrap();
+    assert!(read_lines::<Value>(&audit).unwrap().is_empty());
+}
+
+#[test]
+fn paint_readback_requires_intact_intent_and_local_evidence() {
+    for fault in ["missing", "torn", "substituted"] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let journal = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let guest = Arc::new(Mutex::new(Guest {
+            change: Removal::LostAck,
+            ..Guest::default()
+        }));
+        let mut runner = Fake {
+            guest: Arc::clone(&guest),
+            row: success(),
+            journal: journal.clone(),
+        };
+        assert!(crate::paint::dispatch(&state, &journal, attempt(), &mut runner).is_err());
+        let bytes = fs::read(&journal).unwrap();
+        let prior = bytes[..bytes.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap()
+            + 1;
+        match fault {
+            "missing" => state.write(&journal, &bytes[..prior]).unwrap(),
+            "torn" => state.write(&journal, &bytes[..bytes.len() - 1]).unwrap(),
+            _ => state
+                .write(
+                    crate::paint::evidence_path(&journal, &attempt().test, "result.frames"),
+                    b"substituted",
+                )
+                .unwrap(),
+        }
+        let reconnect_guest = Arc::clone(&guest);
+        let reconnect_journal = journal.clone();
+        let reconnect = move |_: &Attempt| {
+            Ok(Box::new(Fake {
+                guest: Arc::clone(&reconnect_guest),
+                row: success(),
+                journal: reconnect_journal.clone(),
+            }) as Box<dyn Runner>)
+        };
+        assert!(
+            crate::paint::recover(&state, &journal, "c01", &reconnect).is_err(),
+            "{fault}"
+        );
+        assert_eq!(guest.lock().unwrap().removals, 1);
+    }
+}

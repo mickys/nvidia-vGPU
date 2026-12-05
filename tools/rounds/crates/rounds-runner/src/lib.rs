@@ -70,6 +70,13 @@ pub struct Transfer {
     pub bytes: u64,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaintExec {
+    pub expected_sha256: String,
+    pub watchdog_ms: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
@@ -79,6 +86,8 @@ pub struct Exec {
     pub cwd: String,
     pub session: Session,
     pub stdin: Option<Transfer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<PaintExec>,
 }
 
 /// Arguments for the console screenshot operation (DESIGN §9.4.8).
@@ -88,6 +97,7 @@ pub struct Screenshot {}
 
 pub struct Execution {
     pub exit_code: u32,
+    pub watchdog_expired: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub stdout_truncated: bool,
@@ -370,6 +380,20 @@ fn exec(
     if let Err(error) = upload_deadline(received, timeout) {
         return Ok(Err(error));
     }
+    let paint = args.paint.clone();
+    if let Some(paint) = &paint
+        && (args.session != Session::Interactive
+            || stdin.is_some()
+            || args.args.len() != 3
+            || args.args[0].is_empty()
+            || !args.args[1].parse::<u64>().is_ok_and(|ms| (1..=60_000).contains(&ms))
+            || !(1..=120_000).contains(&paint.watchdog_ms)
+            || paint.expected_sha256.len() != 64
+            || !paint.expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || Duration::from_millis(paint.watchdog_ms) > timeout.saturating_sub(received.elapsed()))
+    {
+        return Ok(Err(bad("invalid paint execution binding")));
+    }
     let frames = OutputFrames::new(id, transport);
     let output = platform.exec(args, stdin, received, timeout, &frames);
     let [stdout, stderr] = frames.finish()?;
@@ -380,12 +404,19 @@ fn exec(
     if !stdout.ended() || !stderr.ended() {
         return Err(protocol_error("exec completed without ending output streams"));
     }
-    Ok(Ok(json!({
+    let mut reply = json!({
         "exit_code": output.exit_code,
         "stdout_sha256": stdout.digest(), "stdout_bytes": stdout.bytes(), "stdout_truncated": output.stdout_truncated,
         "stderr_sha256": stderr.digest(), "stderr_bytes": stderr.bytes(), "stderr_truncated": output.stderr_truncated,
         "duration_ms": received.elapsed().as_millis() as u64,
-    })))
+    });
+    if let Some(paint) = paint {
+        reply["paint"] = json!({
+            "task_result":0,"launched":true,"exit_code":output.exit_code,
+            "watchdog_expired":output.watchdog_expired,"worker_error":false,"image_sha256":paint.expected_sha256,
+        });
+    }
+    Ok(Ok(reply))
 }
 
 // A payload read failure can still be reported over a healthy transport.

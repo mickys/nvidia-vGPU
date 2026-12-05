@@ -5,7 +5,7 @@ use rounds_runner::{
     portable::{self, ScratchFile, scratch_result},
 };
 use serde::Deserialize;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
 fn denied() -> Failure {
     Failure::new(
@@ -184,6 +184,13 @@ struct Cleanup {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum PaintCleanup {
+    PaintInventory { job_id: String, test: String },
+    PaintRemove { job_id: String, test: String },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Desktop {
     umd_name: String,
@@ -270,6 +277,7 @@ impl Windows {
                 cwd: self.scratch.to_string_lossy().into_owned(),
                 session: Session::System,
                 stdin: None,
+                paint: None,
             },
             None,
             started,
@@ -447,6 +455,14 @@ impl Windows {
                 })
             }
             "cleanup" => {
+                if args.get("action").is_some() {
+                    let action: PaintCleanup = arguments(args)?;
+                    let (job_id, test, remove) = match action {
+                        PaintCleanup::PaintInventory { job_id, test } => (job_id, test, false),
+                        PaintCleanup::PaintRemove { job_id, test } => (job_id, test, true),
+                    };
+                    return self.paint_cleanup(&job_id, &test, remove).map(Reply::from);
+                }
                 if args.get("keep_job_id").is_none() {
                     return Err(bad("missing keep_job_id"));
                 }
@@ -622,6 +638,92 @@ impl Windows {
         }
     }
 
+    pub(super) fn paint_image(&self, args: &Exec, expected_sha256: &str) -> Result<File, Failure> {
+        let path = self.allowed_path(&args.path, false)?;
+        let out = args
+            .env
+            .get("ROUNDS_OUT_DIR")
+            .ok_or_else(|| bad("paint output directory is missing"))?;
+        let out = self.allowed_path(out, true)?;
+        let tests = self.root.join("tests");
+        let probe_output = normalize(&args.args[2])?;
+        let test_dir = out.parent().ok_or_else(denied)?;
+        let job_dir = test_dir.parent().ok_or_else(denied)?;
+        let job_id = job_dir.file_name().and_then(|id| id.to_str()).ok_or_else(denied)?;
+        if rounds_core::result::job_id_kind(job_id) != Some("run")
+            || test_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|name| !simple_name(name))
+            || job_dir.parent() != Some(tests.as_path())
+            || !beneath(&path, &self.root.join("media").join(job_id))
+            || out.file_name().is_none_or(|name| name != "out")
+            || out.join("result.frames") != probe_output
+        {
+            return Err(denied());
+        }
+        // Keep the verified image open through execution, sharing reads only.
+        let image = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x0020_0000)
+            .open(path)?;
+        let metadata = image.metadata()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & 0x400 != 0
+            || !rounds_core::sha256(&image)?.eq_ignore_ascii_case(expected_sha256)
+        {
+            return Err(denied());
+        }
+        fs::create_dir_all(test_dir)?;
+        check_reparse(test_dir)?;
+        fs::create_dir(&out)?;
+        Ok(image)
+    }
+
+    fn paint_cleanup(&self, job_id: &str, test: &str, remove: bool) -> Result<Value, Failure> {
+        if rounds_core::result::job_id_kind(job_id) != Some("run") || !simple_name(test) {
+            return Err(bad("invalid paint job or test"));
+        }
+        let out = self.root.join("tests").join(job_id).join(test).join("out");
+        check_reparse(&out)?;
+        let entries = match fs::read_dir(&out) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(json!({"present":false,"files":[]}));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() != "result.frames" {
+                return Err(denied());
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x0020_0000)
+                .open(entry.path())?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+                return Err(denied());
+            }
+            files.push(json!({
+                "name":"result.frames", "bytes":meta.len(), "sha256":rounds_core::sha256(file)?
+            }));
+        }
+        if remove {
+            if !files.is_empty() {
+                fs::remove_file(out.join("result.frames"))?;
+            }
+            // Never recurse. If anything was added, removal fails and the
+            // host's intact intent can distinguish partial removal.
+            fs::remove_dir(&out)?;
+        }
+        Ok(json!({"present":!remove,"files":if remove { Vec::new() } else { files }}))
+    }
+
     fn cleanup(&self, keep: Option<&str>) -> Result<Value, Failure> {
         let mut removed = Vec::new();
         let mut bytes = 0u64;
@@ -722,6 +824,7 @@ mod tests {
     fn output(stdout: &[u8]) -> Execution {
         Execution {
             exit_code: 0,
+            watchdog_expired: false,
             stdout: stdout.into(),
             stderr: Vec::new(),
             stdout_truncated: false,
