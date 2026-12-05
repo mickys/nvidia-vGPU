@@ -801,3 +801,74 @@ fn cold_cycle_checks_pending_xid_before_power() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn documented_host_stop_veto_reaches_scheduler_guest_capture() {
+    use crate::host::wire_tests::{HostFixture, stop_veto};
+
+    struct Backend<'a> {
+        state: &'a State,
+        host: HostFixture,
+    }
+
+    impl SlotBackend for Backend<'_> {
+        fn slots(&self) -> &[&str] {
+            &["c04"]
+        }
+        fn supports(&self, kind: &str) -> bool {
+            kind == "child"
+        }
+
+        fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+            job.record_stop_fault(stop_veto(&self.host)?)?;
+            capture_stop_veto_with(self.state, slot, job, Fixture::<false>::connect)?;
+            job.result_mut().block.insert(
+                "child".into(),
+                json!({
+                    "slot":slot, "action":"runner-check", "domain_state_before":"running",
+                    "domain_state_after":"running", "attempts":0, "host_exit":2,
+                    "runner_check":{"cases":[],"hello":{}}
+                }),
+            );
+            Ok((Status::Infra, "host stop veto replay".into()))
+        }
+    }
+
+    let (state, _temp) = fixture_state("host-stop-veto");
+    state.json("state/custody.json", &json!({})).unwrap();
+    let mut spec = Pending::from(&fixture_document());
+    spec.request = json!({"slot":"c04","action":"runner-check"});
+    let backend = Backend {
+        state: &state,
+        host: HostFixture::new(),
+    };
+    let result = queue::run_local_with(
+        &state,
+        &backend,
+        spec,
+        None,
+        || {
+            Ok((
+                state.scheduler()?,
+                Some(rounds_core::job::Measurement {
+                    cpu_percent: 5.0,
+                    cpus: 22,
+                    total_memory: 117 << 30,
+                    available_memory: 90 << 30,
+                    free_bytes: 500 << 30,
+                }),
+            ))
+        },
+        || panic!("unexpected admission wait"),
+    )
+    .unwrap();
+    assert_eq!(result.status, Status::Quarantined, "{}", result.summary);
+    for path in [
+        "evidence/guest/eventlog/System.evtx",
+        "evidence/guest/dump-0.dmp",
+        "evidence/host/journal.txt",
+    ] {
+        assert!(result.evidence.iter().any(|entry| entry.path == path), "{path}");
+    }
+}

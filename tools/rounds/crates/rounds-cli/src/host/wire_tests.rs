@@ -1,0 +1,347 @@
+use super::*;
+use rounds_core::base::build::HostReply;
+use rounds_core::exchange::Exchange;
+use std::process::Command;
+
+const SLOT: &str = "c04";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) struct HostFixture(PathBuf);
+
+impl HostFixture {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::AtomicUsize;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "w506-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let slot = root.join("slots/c04");
+        let base = root.join("bases/b0003");
+        fs::create_dir_all(&slot).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        for path in [
+            root.join("ledger.lock"),
+            slot.join("slot.json"),
+            base.join("nvram.fd"),
+            base.join("tpm-state"),
+        ] {
+            fs::write(path, b"").unwrap();
+        }
+        let ledger = [
+            json!({"id":"custody/rounds","kind":"custody","op":"created","seq":1}),
+            json!({"id":"base/b0003","kind":"base","op":"published","seq":2}),
+            json!({"id":"child/rounds/c04","kind":"child","op":"created","seq":3,"base":"base/b0003"}),
+        ];
+        fs::write(
+            root.join("ledger.jsonl"),
+            ledger.iter().map(|row| format!("{row}\n")).collect::<String>(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("config.json"),
+            json!({"slots":{"c04":{"mdev":"d09191a1-9f2a-4b1e-aa85-1eb870637d73"}}}).to_string(),
+        )
+        .unwrap();
+        Self(root)
+    }
+
+    fn key(&self) -> PathBuf {
+        self.0.join("scheduler")
+    }
+
+    fn configure_signer(&self) {
+        let result = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(self.key())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let public = fs::read_to_string(self.0.join("scheduler.pub")).unwrap();
+        fs::write(self.0.join("allowed"), format!("rounds-scheduler {public}")).unwrap();
+    }
+
+    pub(crate) fn request(&self, args: &[&str], timeout: Duration) -> io::Result<HostReply> {
+        self.guarded_request(args, None, timeout)
+    }
+
+    fn guarded_request(&self, args: &[&str], fingerprint: Option<&str>, timeout: Duration) -> io::Result<HostReply> {
+        let input = serde_json::to_vec(&ChildInvocation {
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            fingerprint: fingerprint.map(str::to_owned),
+        })?;
+        crate::run::request_input(self.command()?, args, input, &[], timeout)
+    }
+
+    fn command(&self) -> io::Result<Command> {
+        let design = include_str!("../../../../DESIGN.md");
+        let forced = design
+            .split_once("command=\"/usr/local/libexec/rounds/current/rounds ")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        // The helper exits through the host CLI before libtest can print a result.
+        // On stdout the harness contributes only its blank line and running count.
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", r#"set -o pipefail; "$@" | sed '1,2d'"#, "host-entry"])
+            .arg(std::env::current_exe()?)
+            .args(["--exact", "host::wire_tests::host_entry_child", "--nocapture"])
+            .env("PT506_HOST_FIXTURE", &self.0)
+            .env("PT506_FORCED_ARGS", forced);
+        Ok(command)
+    }
+
+    fn mutate(&self, slot: &str, action: &str, released: Option<&str>, timeout: Duration) -> io::Result<HostReply> {
+        let mut fingerprint = None;
+        crate::run::mutate_child_with(
+            slot,
+            action,
+            released,
+            timeout,
+            |args, timeout| {
+                let reply = self.guarded_request(args, fingerprint.as_deref(), timeout)?;
+                if let Some(after) = rounds_core::queue::child_step_fingerprint(fingerprint.as_deref(), &reply)? {
+                    fingerprint = Some(after.to_owned());
+                }
+                Ok(reply)
+            },
+            |slot, action, scope, released| permit::issue_with_key(slot, action, scope, released, &self.key()),
+        )
+    }
+}
+
+impl Drop for HostFixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+struct Fake(PathBuf);
+
+impl Commands for Fake {
+    fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+        let stdout = match argv {
+            ["virsh", "domstate", "vgpu-round-c04"] => if self.0.join("running").is_file() {
+                "running"
+            } else {
+                "shut off"
+            }
+            .to_owned(),
+            ["virsh", "dumpxml", "--inactive", "vgpu-round-c04"] => if self.0.join("foreign-xml").is_file() {
+                "<changed/>"
+            } else {
+                "<domain/>"
+            }
+            .into(),
+            ["qemu-img", "info", "-U", "--output=json", path] => {
+                let name = Path::new(path).file_name().unwrap();
+                json!({"full-backing-filename":self.0.join("bases/b0003").join(name)}).to_string()
+            }
+            ["virsh", "dumpxml", "vgpu-round-c04"] => format!(
+                "<domain><devices><channel type='unix'><source mode='bind' path='{}'/><target type='virtio' name='org.osvgpu.runner.0'/></channel></devices></domain>",
+                self.0.join("r").display()
+            ),
+            ["journalctl", ..] => fs::read_to_string(self.0.join("journal"))?,
+            ["virsh", "shutdown" | "destroy", "vgpu-round-c04"] => {
+                fs::remove_file(self.0.join("running"))?;
+                String::new()
+            }
+            ["qemu-img", "create", .., target] => {
+                fs::write(target, b"reset")?;
+                String::new()
+            }
+            ["chown" | "systemctl", ..] => String::new(),
+            ["ssh-keygen", "-Y", "match-principals", ..] => return self.run_with_input(argv, b"", TIMEOUT),
+            _ => panic!("unexpected host transport call {argv:?}"),
+        };
+        Ok(Exchange {
+            exit: Some(0),
+            stdout: Some(stdout),
+            ..Exchange::default()
+        })
+    }
+
+    fn run_with_input(&mut self, argv: &[&str], input: &[u8], timeout: Duration) -> io::Result<Exchange> {
+        assert_eq!(argv[0], "ssh-keygen");
+        let allowed = self.0.join("allowed");
+        let args = argv
+            .iter()
+            .map(|arg| {
+                if *arg == "/etc/rounds/scheduler-signers" {
+                    allowed.to_str().unwrap()
+                } else {
+                    *arg
+                }
+            })
+            .collect::<Vec<_>>();
+        Live.run_with_input(&args, input, timeout)
+    }
+}
+
+#[test]
+fn host_entry_child() {
+    let Some(root) = std::env::var_os("PT506_HOST_FIXTURE").map(PathBuf::from) else {
+        return;
+    };
+    let args: Vec<OsString> = std::env::var("PT506_FORCED_ARGS")
+        .unwrap()
+        .split_whitespace()
+        .map(Into::into)
+        .collect();
+    let exit = crate::host_entry(&args, |args, json| run_at(args, json, &root, &mut Fake(root.clone())));
+    std::process::exit(exit.into());
+}
+
+#[test]
+fn documented_host_entry_completes_signed_reset() {
+    let host = HostFixture::new();
+    let missing = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+    assert_eq!(missing.exit, 2);
+    assert!(missing.refused_reason.unwrap().contains("scheduler-signers"));
+    host.configure_signer();
+    let reset = host.mutate(SLOT, "reset", None, TIMEOUT).unwrap();
+    assert_eq!(reset.exit, 0, "{reset:?}");
+    assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
+}
+
+#[test]
+fn audited_release_issues_the_release_permit_before_slot_reopens() {
+    use rounds_core::{
+        queue,
+        result::{Document, Role},
+        state::State,
+    };
+    let host = HostFixture::new();
+    host.configure_signer();
+    let site = host.0.join("site");
+    fs::create_dir_all(site.join("src/.git")).unwrap();
+    fs::create_dir(site.join("tmp")).unwrap();
+    let state = State::open(&site).unwrap();
+    let record = json!({
+        "schema":"rounds.slot/1", "slot":SLOT, "state":"quarantined",
+        "updated_utc":"2026-12-05T00:00:00Z",
+        "quarantine":{"reason":"xid","at_utc":"2026-12-05T00:00:00Z"}
+    });
+    state.json("state/slots/c04.json", &record).unwrap();
+    let mut caller = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json"))
+        .unwrap()
+        .caller;
+    caller.role = Role::Coordinator;
+    let disk = host.0.join("slots/c04/disk.qcow2");
+    fs::write(&disk, b"evidence").unwrap();
+    queue::quarantine_release(&state, &caller, SLOT, "capture verified", |slot, released, _| {
+        let audit = fs::read_to_string(state.path("state/audit.jsonl")?)?;
+        assert!(audit.contains("capture verified"));
+        crate::run::release_child_with(slot, released, |slot, action, released, timeout| {
+            host.mutate(slot, action, Some(released), timeout)
+        })
+    })
+    .unwrap();
+    assert!(!disk.exists());
+    assert_eq!(
+        lifecycle::read_state(&host.0).unwrap()["child/rounds/c04"]["op"],
+        "removed"
+    );
+    let slot: Value = serde_json::from_slice(&fs::read(state.path("state/slots/c04.json").unwrap()).unwrap()).unwrap();
+    assert_eq!(slot["state"], "needs-reset");
+}
+
+#[test]
+fn documented_host_entry_relays_runner_bytes_after_argv() {
+    use std::{io::Write, os::unix::net::UnixListener};
+    let host = HostFixture::new();
+    let socket = UnixListener::bind(host.0.join("r")).unwrap();
+    // Bound the fake accept even if CLI routing regresses before it connects.
+    socket.set_nonblocking(true).unwrap();
+    let runner = std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        let mut peer = loop {
+            match socket.accept() {
+                Ok((peer, _)) => break peer,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && began.elapsed() < TIMEOUT => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("fake runner accept: {error}"),
+            }
+        };
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut bytes = [0; 5];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hello");
+        peer.write_all(b"runner").unwrap();
+    });
+    let mut input = Vec::new();
+    write_operands(&mut input, &["runner", SLOT]).unwrap();
+    input.extend_from_slice(b"hello");
+    let reply = rounds_core::exchange::process::run_with_input(host.command().unwrap(), vec![], &input, TIMEOUT, true);
+    runner.join().unwrap();
+    let reply = reply.unwrap();
+    assert_eq!(reply.exit, Some(0), "{reply:?}");
+    assert_eq!(reply.stdout.as_deref(), Some("runner"));
+}
+
+fn baseline(host: &HostFixture) -> io::Result<String> {
+    let ledger = lifecycle::read_state(&host.0)?;
+    let (fingerprint, valid) = host::child_fingerprint(&host.0, &mut Fake(host.0.clone()), SLOT, &ledger)?;
+    assert!(valid);
+    Ok(fingerprint)
+}
+
+#[test]
+fn guarded_hard_stop_refuses_foreign_change_before_xid_check() {
+    let host = HostFixture::new();
+    let fingerprint = baseline(&host).unwrap();
+    fs::write(host.0.join("running"), b"").unwrap();
+    fs::write(host.0.join("foreign-xml"), b"").unwrap();
+    fs::write(
+        host.0.join("journal"),
+        format!(
+            "{}\n",
+            json!({
+                "__REALTIME_TIMESTAMP":"12", "MESSAGE":"NVRM: Xid 43"
+            })
+        ),
+    )
+    .unwrap();
+    let args = ["child", "stop", SLOT, "--since-us", "10", "--hard"];
+    let refusal = host.guarded_request(&args, Some(&fingerprint), TIMEOUT).unwrap();
+    assert_eq!(refusal.refused_reason.as_deref(), Some("foreign-change"));
+    assert!(refusal.data["stop_fault"].is_null());
+    assert!(!lifecycle::read_state(&host.0).unwrap().contains_key("stop-hold/c04"));
+    fs::remove_file(host.0.join("foreign-xml")).unwrap();
+
+    let veto = host.guarded_request(&args, Some(&fingerprint), TIMEOUT).unwrap();
+    assert_eq!(veto.data["stop_fault"]["fault"]["xid"], 43);
+    assert_eq!(veto.data["edi_fingerprint"], fingerprint);
+    assert!(host.0.join("running").is_file());
+}
+
+pub(crate) fn stop_veto(host: &HostFixture) -> io::Result<host::xid::StopFault> {
+    fs::write(host.0.join("running"), b"")?;
+    let row = |msg: &str| format!("{}\n", json!({"__REALTIME_TIMESTAMP":"12","MESSAGE":msg}));
+    fs::write(
+        host.0.join("journal"),
+        [
+            row("nvidia-vgpu-mgr[321]: start d09191a1-9f2a-4b1e-aa85-1eb870637d73"),
+            row("NVRM: Xid 43, pid=321"),
+        ]
+        .concat(),
+    )?;
+    let fingerprint = baseline(host)?;
+    let reply = host.guarded_request(
+        &["child", "stop", SLOT, "--since-us", "10", "--require-clean"],
+        Some(&fingerprint),
+        TIMEOUT,
+    )?;
+    let fault = crate::run::stop_fault(reply)?.expect("real host CLI must deliver data.stop_fault");
+    assert_eq!(fault.fault.xid, 43);
+    assert!(
+        host.0.join("running").is_file(),
+        "host powered off before scheduler capture"
+    );
+    Ok(fault)
+}

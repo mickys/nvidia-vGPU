@@ -4,7 +4,7 @@ use crate::job::read_json;
 use crate::result::{Document, Evidence, InfraEvent, Status};
 use crate::state::{State, utc_now};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -16,7 +16,7 @@ pub enum Event {
     Fault(Fault),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Fault {
     pub xid: u64,
     pub pid: Option<u64>,
@@ -81,6 +81,54 @@ fn is_uuid(token: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StopFault {
+    pub fault: Fault,
+    pub timestamp_us: u64,
+    pub journal: String,
+}
+
+impl std::fmt::Display for StopFault {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "shutdown withheld after Xid {}", self.fault.xid)
+    }
+}
+
+impl std::error::Error for StopFault {}
+
+pub fn journal_row(row: &Value, since_us: u64) -> io::Result<Option<Row>> {
+    let message = match &row["MESSAGE"] {
+        Value::String(message) => message.clone(),
+        Value::Array(bytes) => {
+            let bytes = bytes
+                .iter()
+                .map(|value| value.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| crate::state::invalid("invalid journal message bytes"))?;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        _ => return Ok(None),
+    };
+    let timestamp_us = row["__REALTIME_TIMESTAMP"]
+        .as_str()
+        .and_then(|timestamp| timestamp.parse::<u64>().ok());
+    let historical = timestamp_us.is_none_or(|timestamp| timestamp < since_us);
+    let message = if row["SYSLOG_IDENTIFIER"] == "nvidia-vgpu-mgr" {
+        let pid = row["SYSLOG_PID"]
+            .as_str()
+            .or_else(|| row["_PID"].as_str())
+            .unwrap_or_default();
+        format!("nvidia-vgpu-mgr[{pid}]: {message}")
+    } else {
+        message
+    };
+    Ok(Some(Row {
+        message,
+        historical,
+        timestamp_us,
+    }))
 }
 
 pub trait Feed: Send {

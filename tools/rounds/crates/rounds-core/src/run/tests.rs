@@ -107,6 +107,7 @@ enum Case {
     XidOnFinalDropWithEventlogTimeout,
     XidOnFinalDropWithTransportTimeout,
     XidAfterFinalStop,
+    XidVetoAtFinalStop,
     Timeout,
 }
 
@@ -562,6 +563,27 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(observed)
     }
 
+    fn stop(&self, slot: &str, since: &str, timeout: Duration) -> io::Result<Option<xid::StopFault>> {
+        if self.case == Case::XidVetoAtFinalStop && self.starts.load(Ordering::Relaxed) == 2 {
+            assert!(self.running.load(Ordering::Relaxed));
+            assert!(!self.connected.load(Ordering::Relaxed));
+            self.calls.lock().unwrap().push("StopVeto".into());
+            let timestamp = crate::state::parse_utc_seconds(since).unwrap().as_micros() as u64;
+            return Ok(Some(xid::StopFault {
+                fault: xid::Fault {
+                    xid: 43,
+                    pid: Some(321),
+                    mdev: None,
+                    slot: Some(slot.into()),
+                },
+                timestamp_us: timestamp,
+                journal: "NVRM: Xid 43, pid=321".into(),
+            }));
+        }
+        self.lifecycle(slot, Lifecycle::Stop, timeout)?;
+        Ok(None)
+    }
+
     fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
         assert_eq!(timeout, Duration::from_secs(600));
         assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
@@ -603,7 +625,7 @@ impl<'a> Backend for &'a Fake<'a> {
             let mut id = 1;
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
             id += 1;
-            if self.case != Case::XidOnFinalDrop {
+            if !matches!(self.case, Case::XidOnFinalDrop | Case::XidVetoAtFinalStop) {
                 let capture = send_stream(&mut wire, id, 0, b"recorded event data".as_slice())?;
                 reply(
                     &mut wire,
@@ -1114,7 +1136,8 @@ collectors = ["dwm_soak"]
     assert!(!state.path(format!("jobs/{}", fixture.job_id)).unwrap().exists());
     if matches!(
         case,
-        Case::XidOnRestartDrop
+        Case::XidVetoAtFinalStop
+            | Case::XidOnRestartDrop
             | Case::XidOnFinalDrop
             | Case::XidOnFinalDropWithEventlogTimeout
             | Case::XidOnFinalDropWithTransportTimeout
@@ -1137,7 +1160,8 @@ collectors = ["dwm_soak"]
     }
     if matches!(
         case,
-        Case::XidOnRestartDrop
+        Case::XidVetoAtFinalStop
+            | Case::XidOnRestartDrop
             | Case::XidOnFinalDrop
             | Case::XidOnFinalDropWithEventlogTimeout
             | Case::XidOnFinalDropWithTransportTimeout
@@ -1146,7 +1170,8 @@ collectors = ["dwm_soak"]
     }
     if matches!(
         case,
-        Case::XidAtRestart
+        Case::XidVetoAtFinalStop
+            | Case::XidAtRestart
             | Case::XidOnRestartDrop
             | Case::XidOnFinalDrop
             | Case::XidOnFinalDropWithEventlogTimeout
@@ -1627,6 +1652,30 @@ fn xid_on_restart_runner_drop_captures_before_stop() {
             "get",
             "PullEvidence",
         ],
+    );
+}
+
+#[test]
+fn host_stop_veto_reconnects_and_captures_before_quarantine() {
+    let calls = [
+        &NORMAL[..NORMAL.len() - 2],
+        &[
+            "StopVeto",
+            "incident-reconnect",
+            "hello",
+            "ringlog",
+            "dumps",
+            "get",
+            "PullEvidence",
+        ],
+    ]
+    .concat();
+    check(
+        Case::XidVetoAtFinalStop,
+        Status::Quarantined,
+        TestStatus::Pass,
+        &[],
+        &calls,
     );
 }
 

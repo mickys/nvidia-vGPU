@@ -13,7 +13,7 @@ pub struct BuildRequest<'a> {
     pub publish: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct HostReply {
     pub exit: u8,
     pub refused_reason: Option<String>,

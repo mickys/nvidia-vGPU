@@ -255,6 +255,13 @@ pub trait Commands {
         self.run(argv)
     }
 
+    fn run_with_input(&mut self, _argv: &[&str], _input: &[u8], _timeout: Duration) -> io::Result<Exchange> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "host command input is unavailable",
+        ))
+    }
+
     /// Reconcile host state after a failed or cancelled command.
     fn cleanup(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
         self.run_with_timeout(argv, timeout)
@@ -275,9 +282,13 @@ impl Commands for Live {
     }
 
     fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+        self.run_with_input(argv, b"", timeout)
+    }
+
+    fn run_with_input(&mut self, argv: &[&str], input: &[u8], timeout: Duration) -> io::Result<Exchange> {
         let mut command = Command::new(argv[0]);
         command.args(&argv[1..]).env("LC_ALL", "C");
-        process::run(command, argv.iter().map(|arg| (*arg).into()).collect(), b"", timeout)
+        process::run(command, argv.iter().map(|arg| (*arg).into()).collect(), input, timeout)
     }
 }
 

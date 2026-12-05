@@ -51,41 +51,70 @@ impl Edi {
         ssh
     }
 
+    fn stream(&self, args: &[&str], timeout: Duration) -> io::Result<Relay> {
+        let mut relay = Relay::spawn(self.command(&crate::host::MACHINE_ARGS), timeout)?;
+        crate::host::write_operands(&mut relay, args)?;
+        Ok(relay)
+    }
+
     pub(super) fn request(
         &self,
         args: &[&str],
         contents: &[u8],
         timeout: Duration,
     ) -> io::Result<rounds_core::base::build::HostReply> {
-        let mut input = serde_json::to_vec(args)?;
-        Self::request_input(self, args, &mut input, contents, timeout)
+        request_wire(self.command(&crate::host::MACHINE_ARGS), args, contents, timeout)
     }
 
-    fn request_input(
+    pub(crate) fn mutate_child(
         &self,
-        args: &[&str],
-        input: &mut Vec<u8>,
-        contents: &[u8],
+        state: &State,
+        slot: &str,
+        action: &str,
+        released_utc: Option<&str>,
         timeout: Duration,
     ) -> io::Result<HostReply> {
-        input.push(b'\n');
-        input.extend_from_slice(contents);
-        let wire = ["--json", "host", "--stdin-argv"];
-        let report = process::run_with_input(
-            self.command(&wire),
-            args.iter().take(2).map(|arg| (*arg).into()).collect(),
-            input,
+        mutate_child_with(
+            slot,
+            action,
+            released_utc,
             timeout,
-            true,
-        )?;
-        let value: Value = serde_json::from_str(report.stdout.as_deref().unwrap_or_default())?;
-        if value["schema"] != "rounds.host/1"
-            || value["exit"].as_i64() != report.exit.map(i64::from)
-            || value["ok"] != (report.exit == Some(0))
-        {
-            return Err(invalid("invalid host response envelope"));
-        }
-        Ok(serde_json::from_value(value)?)
+            |args, timeout| self.child_request(state, slot, args, timeout),
+            crate::host::permit::issue,
+        )
+    }
+
+    pub(super) fn release_child(
+        &self,
+        slot: &str,
+        action: &str,
+        released_utc: &str,
+        fingerprint: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<HostReply> {
+        let mut expected = fingerprint.map(str::to_owned);
+        mutate_child_with(
+            slot,
+            action,
+            Some(released_utc),
+            timeout,
+            |args, timeout| {
+                let reply = self.request_child(expected.as_deref(), args, timeout)?;
+                if let Some(after) = rounds_core::queue::child_step_fingerprint(expected.as_deref(), &reply)? {
+                    expected = Some(after.to_owned());
+                }
+                Ok(reply)
+            },
+            crate::host::permit::issue,
+        )
+    }
+
+    fn request_child(&self, fingerprint: Option<&str>, args: &[&str], timeout: Duration) -> io::Result<HostReply> {
+        let input = serde_json::to_vec(&crate::host::ChildInvocation {
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            fingerprint: fingerprint.map(str::to_owned),
+        })?;
+        request_input(self.command(&crate::host::MACHINE_ARGS), args, input, &[], timeout)
     }
 
     pub(crate) fn child_request(
@@ -96,21 +125,14 @@ impl Edi {
         timeout: Duration,
     ) -> io::Result<HostReply> {
         rounds_core::queue::child_host_step(state, slot, |fingerprint| {
-            let mut input = serde_json::to_vec(&crate::host::ChildInvocation {
-                args: args.iter().map(|arg| (*arg).into()).collect(),
-                fingerprint: fingerprint.map(str::to_owned),
-            })?;
-            self.request_input(args, &mut input, &[], timeout)
+            self.request_child(fingerprint, args, timeout)
         })
     }
 
     pub(super) fn lifecycle(&self, state: &State, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
-        if !rounds_core::host::SLOTS[1..].contains(&slot) {
-            return Err(invalid("invalid lifecycle slot"));
-        }
         let args: &[&str] = match action {
             Lifecycle::Start => &["child", "start", slot],
-            Lifecycle::Stop => &["child", "stop", slot, "--require-clean"],
+            Lifecycle::Stop => return Err(invalid("Stop requires a job journal boundary")),
             Lifecycle::InsertMedia => return Err(unsupported("PT-18 host media staging is unavailable")),
         };
         let reply = self.child_request(state, slot, args, timeout)?;
@@ -121,6 +143,102 @@ impl Edi {
             )));
         }
         Ok(())
+    }
+
+    pub(super) fn stop(
+        &self,
+        state: &State,
+        slot: &str,
+        since: &str,
+        timeout: Duration,
+    ) -> io::Result<Option<rounds_core::host::xid::StopFault>> {
+        let reply = self.stop_request(state, slot, since, "--require-clean", timeout)?;
+        stop_fault(reply)
+    }
+
+    pub(super) fn stop_request(
+        &self,
+        state: &State,
+        slot: &str,
+        since: &str,
+        mode: &str,
+        timeout: Duration,
+    ) -> io::Result<rounds_core::base::build::HostReply> {
+        let since =
+            rounds_core::state::parse_utc_seconds(since).ok_or_else(|| invalid("invalid job journal boundary"))?;
+        self.child_request(
+            state,
+            slot,
+            &[
+                "child",
+                "stop",
+                slot,
+                "--since-us",
+                &since.as_micros().to_string(),
+                mode,
+            ],
+            timeout,
+        )
+    }
+}
+
+pub(crate) fn request_wire(
+    command: Command,
+    args: &[&str],
+    contents: &[u8],
+    timeout: Duration,
+) -> io::Result<HostReply> {
+    request_input(command, args, serde_json::to_vec(args)?, contents, timeout)
+}
+
+pub(crate) fn request_input(
+    command: Command,
+    args: &[&str],
+    mut input: Vec<u8>,
+    contents: &[u8],
+    timeout: Duration,
+) -> io::Result<HostReply> {
+    input.push(b'\n');
+    input.extend_from_slice(contents);
+    let report = process::run_with_input(
+        command,
+        args.iter().take(2).map(|arg| (*arg).into()).collect(),
+        &input,
+        timeout,
+        true,
+    )?;
+    let value: Value = serde_json::from_str(report.stdout.as_deref().unwrap_or_default())?;
+    if value["schema"] != "rounds.host/1"
+        || value["exit"].as_i64() != report.exit.map(i64::from)
+        || value["ok"] != (report.exit == Some(0))
+    {
+        return Err(invalid("invalid host response envelope"));
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
+pub(crate) fn mutate_child_with(
+    slot: &str,
+    action: &str,
+    released_utc: Option<&str>,
+    timeout: Duration,
+    mut request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
+    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>) -> io::Result<(String, String)>,
+) -> io::Result<HostReply> {
+    let reply = request(&["child", "permit-scope", slot], Duration::from_secs(30))?;
+    if reply.exit != 0 {
+        return Ok(reply);
+    }
+    let scope = serde_json::from_value(reply.data)?;
+    let (body, signature) = issue(slot, action, scope, released_utc)?;
+    request(&["child", action, slot, "--permit", &body, &signature], timeout)
+}
+
+pub(crate) fn stop_fault(reply: HostReply) -> io::Result<Option<rounds_core::host::xid::StopFault>> {
+    match reply.exit {
+        0 => Ok(None),
+        2 if !reply.data["stop_fault"].is_null() => Ok(Some(serde_json::from_value(reply.data["stop_fault"].clone())?)),
+        _ => Err(io::Error::other(format!("host child stop failed: {reply:?}"))),
     }
 }
 
@@ -152,7 +270,7 @@ impl RelayTransport for Edi {
         if !rounds_core::host::SLOTS[1..].contains(&slot) {
             return Err(invalid("invalid relay slot"));
         }
-        Relay::spawn(self.command(&["host", "runner", slot]), timeout)
+        self.stream(&["runner", slot], timeout)
     }
 }
 
@@ -316,19 +434,15 @@ impl Journal {
             return Ok(());
         }
         self.next_probe = Instant::now() + Duration::from_secs(60);
-        let args = ["--json", "host", "status"];
-        let status = process::run(
-            self.edi.command(&args),
-            args.map(str::to_owned).to_vec(),
-            b"",
-            Duration::from_secs(15),
-        )
-        .and_then(|report| {
-            if report.exit != Some(0) {
-                return Err(io::Error::other("host status failed"));
-            }
-            serde_json::from_str::<Value>(report.stdout.as_deref().unwrap_or_default()).map_err(Into::into)
-        });
+        let status = self
+            .edi
+            .request(&["status"], &[], Duration::from_secs(15))
+            .and_then(|reply| {
+                if reply.exit != 0 {
+                    return Err(io::Error::other("host status failed"));
+                }
+                Ok(reply.data)
+            });
         let status = match status {
             Ok(status) => {
                 self.failed_probes = 0;
@@ -343,7 +457,6 @@ impl Journal {
                 };
             }
         };
-        let status = &status["data"];
         if status["manager_state"] != "active" {
             return Err(invalid("nvidia-vgpu-mgr unit is not active"));
         }
@@ -354,9 +467,11 @@ impl Journal {
     }
 
     fn follow(&self) -> io::Result<BufReader<Relay>> {
-        let cursor = quote_cursor(&self.cursor)?;
-        let cmd = self.edi.command(&["host", "journal", "follow", "--since", &cursor]);
-        Ok(BufReader::new(Relay::spawn(cmd, Duration::from_secs(30))?))
+        validate_cursor(&self.cursor)?;
+        let stream = self
+            .edi
+            .stream(&["journal", "follow", "--since", &self.cursor], Duration::from_secs(30))?;
+        Ok(BufReader::new(stream))
     }
 
     fn header(&mut self, stream: &mut BufReader<Relay>) -> io::Result<()> {
@@ -375,7 +490,7 @@ impl Journal {
         self.boundary = match &header["tail"] {
             Value::Null if header.get("tail").is_some() => None,
             Value::String(cursor) => {
-                quote_cursor(cursor)?;
+                validate_cursor(cursor)?;
                 Some(cursor.clone())
             }
             _ => return Err(invalid("missing journal tail")),
@@ -406,40 +521,11 @@ impl Journal {
             self.cursor = cursor.into();
         }
         self.reconnects = 0;
-        let message = match &row["MESSAGE"] {
-            Value::String(message) => message.clone(),
-            Value::Array(bytes) => {
-                let bytes = bytes
-                    .iter()
-                    .map(|value| value.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| invalid("invalid journal message bytes"))?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            _ => return Ok(None),
-        };
-        let timestamp_us = row["__REALTIME_TIMESTAMP"]
-            .as_str()
-            .and_then(|timestamp| timestamp.parse::<u64>().ok());
-        let historical = timestamp_us.is_none_or(|timestamp| timestamp < self.since_us);
-        let message = if row["SYSLOG_IDENTIFIER"] == "nvidia-vgpu-mgr" {
-            let pid = row["SYSLOG_PID"]
-                .as_str()
-                .or_else(|| row["_PID"].as_str())
-                .unwrap_or_default();
-            format!("nvidia-vgpu-mgr[{pid}]: {message}")
-        } else {
-            message
-        };
-        Ok(Some(Row {
-            message,
-            historical,
-            timestamp_us,
-        }))
+        rounds_core::host::xid::journal_row(&row, self.since_us)
     }
 }
 
-fn quote_cursor(cursor: &str) -> io::Result<String> {
+fn validate_cursor(cursor: &str) -> io::Result<()> {
     if cursor.is_empty()
         || !cursor
             .bytes()
@@ -447,7 +533,7 @@ fn quote_cursor(cursor: &str) -> io::Result<String> {
     {
         return Err(invalid("invalid journal cursor"));
     }
-    Ok(format!("'{cursor}'"))
+    Ok(())
 }
 
 impl Feed for Journal {

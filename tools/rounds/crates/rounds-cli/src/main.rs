@@ -91,6 +91,15 @@ mod toolchain;
 #[cfg(target_os = "linux")]
 mod xrun;
 
+#[cfg(unix)]
+fn host_entry(args: &[std::ffi::OsString], run: impl FnOnce(&[std::ffi::OsString], bool) -> u8) -> u8 {
+    if args[0] == "--json" {
+        return run(&args[2..], true);
+    }
+    let (options, operands): (Vec<_>, Vec<_>) = args[1..].iter().cloned().partition(|arg| arg == "--json");
+    run(&operands, !options.is_empty())
+}
+
 fn main() -> ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next();
@@ -194,13 +203,8 @@ fn main() -> ExitCode {
             return ExitCode::from(4);
         }
         #[cfg(unix)]
-        [first, tail @ ..] if first == OsStr::new("host") => {
-            let (options, operands): (Vec<_>, Vec<_>) = tail.iter().cloned().partition(|arg| arg == "--json");
-            return ExitCode::from(host::run(&operands, !options.is_empty()));
-        }
-        #[cfg(unix)]
-        [flag, first, tail @ ..] if flag == "--json" && first == "host" => {
-            return ExitCode::from(host::run(tail, true));
+        [first, ..] if first == "host" || (first == "--json" && args.get(1).is_some_and(|arg| arg == "host")) => {
+            return ExitCode::from(host_entry(&args, host::run));
         }
         #[cfg(unix)]
         [first, ..]

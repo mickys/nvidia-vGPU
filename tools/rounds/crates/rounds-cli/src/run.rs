@@ -11,8 +11,18 @@ pub(crate) mod deployed;
 pub(super) use deployed::Edi;
 #[cfg(target_os = "linux")]
 pub(crate) use deployed::runner_check_journal;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use deployed::{mutate_child_with, release_child_with, request_input, stop_fault};
+
 #[cfg(target_os = "linux")]
 pub(super) use deployed::{boot, managed, register_paint_recovery};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn quarantine_release_child(_: &State, _: &Caller, _: &str, _: &str) -> Result<(), Error> {
+    Err(error(2, "scheduler release requires Linux"))
+}
+#[cfg(target_os = "linux")]
+pub(crate) use deployed::quarantine_release_child;
 
 pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
     let bad = || error(64, "invalid run arguments");

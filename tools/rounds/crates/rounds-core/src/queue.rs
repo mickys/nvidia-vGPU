@@ -610,7 +610,13 @@ impl SlotRecord {
 }
 
 /// Keep the audit durable before making the slot eligible for a reset.
-pub fn quarantine_release(state: &State, caller: &Caller, slot: &str, reason: &str) -> io::Result<()> {
+pub fn quarantine_release(
+    state: &State,
+    caller: &Caller,
+    slot: &str,
+    reason: &str,
+    release_child: impl FnOnce(&str, &str, Option<&str>) -> io::Result<String>,
+) -> io::Result<()> {
     if !matches!(caller.role, Role::Coordinator | Role::Owner) {
         return Err(denied("quarantine release requires coordinator"));
     }
@@ -652,11 +658,15 @@ pub fn quarantine_release(state: &State, caller: &Caller, slot: &str, reason: &s
             return Err(denied("paint disposition is unresolved"));
         }
     }
-    quarantine.released_utc = Some(utc_now());
+    let released_utc = utc_now();
+    quarantine.released_utc = Some(released_utc.clone());
     quarantine.released_by = Some(caller.agent.clone());
     quarantine.release_reason = Some(reason.into());
     let argv = ["slot", "quarantine-release", slot, "--reason", reason].map(str::to_owned);
     state.audit(caller, quarantine.job_id.as_deref(), &argv, 0)?;
+    // The slot lock keeps this release exclusive while other slots can progress.
+    drop(_scheduler);
+    record.edi_fingerprint = Some(release_child(slot, &released_utc, record.edi_fingerprint.as_deref())?);
     record.set(SlotState::NeedsReset, None);
     record.save(state)
 }
@@ -690,9 +700,20 @@ pub fn child_host_step(
         ));
     }
     let reply = send(record.edi_fingerprint.as_deref())?;
+    if let Some(fingerprint) = child_step_fingerprint(record.edi_fingerprint.as_deref(), &reply)? {
+        record.edi_fingerprint = Some(fingerprint.to_owned());
+        record.save(state)?;
+    }
+    Ok(reply)
+}
+
+pub fn child_step_fingerprint<'a>(
+    expected: Option<&str>,
+    reply: &'a crate::base::build::HostReply,
+) -> io::Result<Option<&'a str>> {
     if reply.exit == 2 && reply.refused_reason.as_deref() == Some("foreign-change") {
         let detail = &reply.data["foreign_change"];
-        if detail["expected"].as_str() != record.edi_fingerprint.as_deref() || detail["observed"].as_str().is_none() {
+        if detail["expected"].as_str() != expected || detail["observed"].as_str().is_none() {
             return Err(invalid("invalid foreign-change evidence"));
         }
         return Err(io::Error::new(
@@ -700,13 +721,19 @@ pub fn child_host_step(
             ForeignChange(detail.clone()),
         ));
     }
-    if let Some(fingerprint) = reply.data["edi_fingerprint"].as_str() {
-        record.edi_fingerprint = Some(fingerprint.into());
-        record.save(state)?;
-    } else if reply.exit == 0 {
+    let fingerprint = reply.data["edi_fingerprint"].as_str();
+    if fingerprint.is_none() && reply.exit == 0 {
         return Err(invalid("missing post-step Edi fingerprint"));
     }
-    Ok(reply)
+    Ok(fingerprint)
+}
+
+pub(crate) fn reset_release_audit(state: &State, slot: &str, job: &str) -> io::Result<Option<String>> {
+    let record = SlotRecord::read(state, slot)?;
+    if record.lease_job.as_deref() != Some(job) {
+        return Err(denied("slot reset requires the active scheduler lease"));
+    }
+    Ok(record.quarantine.and_then(|hold| hold.released_utc))
 }
 
 fn readable_slot(state: &State, slot: &str) -> io::Result<Option<SlotRecord>> {
@@ -1589,11 +1616,27 @@ pub fn host_admission_resume(state: &State, caller: &Caller, reason: &str) -> io
     set_host_admission(state, "open", reason)
 }
 
+pub(crate) fn apply_stop_fault(state: &State, job: &str, stop: xid::StopFault) -> io::Result<()> {
+    let at = stop.timestamp_us;
+    let event = xid::Event::Fault(stop.fault);
+    apply_journal_event_inner(state, Some(event), Some(at), &stop.journal, Some(job))
+}
+
 fn apply_journal_event(
     state: &State,
     event: Option<xid::Event>,
     timestamp_us: Option<u64>,
     window: &str,
+) -> io::Result<()> {
+    apply_journal_event_inner(state, event, timestamp_us, window, None)
+}
+
+fn apply_journal_event_inner(
+    state: &State,
+    event: Option<xid::Event>,
+    timestamp_us: Option<u64>,
+    window: &str,
+    stop_job: Option<&str>,
 ) -> io::Result<()> {
     let _scheduler = state.lock("scheduler", Duration::from_secs(30))?;
     let (reason, fault) = match &event {
@@ -1616,9 +1659,10 @@ fn apply_journal_event(
         let Some(id) = record.lease_job else {
             continue;
         };
-        if timestamp_us
-            .zip(record.leased_utc.as_deref().and_then(parse_utc_seconds))
-            .is_some_and(|(event, lease)| u128::from(event) < lease.as_micros())
+        if stop_job != Some(id.as_str())
+            && timestamp_us
+                .zip(record.leased_utc.as_deref().and_then(parse_utc_seconds))
+                .is_some_and(|(event, lease)| u128::from(event) < lease.as_micros())
         {
             continue;
         }

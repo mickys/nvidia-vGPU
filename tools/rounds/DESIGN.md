@@ -679,7 +679,7 @@ The existing managed root and its rules (`vgpu-rounds-spec.md`) stay. The port u
 | New tool binary | `/usr/local/libexec/rounds/<tool-id>/rounds`. One or two versions are kept. Deployed by `rounds self deploy-host`. | PT-18 |
 | Runner binary staged for `base build` (v7.4 r2, 16.1) | `/mnt/vgpu/inputs/runner/<tool-id>/rounds-runner.exe`, Edi ledger kind `input`, id `input/runner/<tool-id>`, `paths` = that file. Outside `slots/c00/`, so the deployed leftover-builder check and the 10.2 custody check never see it. Written only by `rounds host put` (10.1). | PT-29 |
 | Runner channel socket | libvirt-generated path, read from the live domain XML (`virsh dumpxml` → `channel[target/@name='org.osvgpu.runner.0']/source/@path`) | PT-29 |
-| SSH forced command | `command="/usr/local/libexec/rounds/current/rounds host --stdin-argv",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in root's `authorized_keys`, for the tool's key only | PT-32 |
+| SSH forced command | `command="/usr/local/libexec/rounds/current/rounds host --json --stdin-argv",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding` in root's `authorized_keys`, for the tool's key only | PT-32 |
 | Host journal | read through `journalctl` (PT-30); nothing is written | PT-30 |
 | Read-only input roots | `/mnt/support/` (virtio-win and other support ISOs) | existing |
 
@@ -2999,6 +2999,25 @@ argv = ["gc", "--apply"]
 - Agents use the MCP server. The CLI remains for the coordinator, for tests and for agents without MCP.
 - Every request is logged in `audit.jsonl` with caller, card and job ID.
 
+**Audited child release permit (card #506).** Edi cannot read the scheduler slot state. After custody, every
+host `child reset|release` therefore requires a permit over the scheduler's SSH stdin-argv transport. The
+scheduler signs a reset for the current lease after writing its audit entry. For a quarantined slot,
+`quarantine-release` records the coordinator's audit, signs a release and waits for Edi to release the child
+before making the slot eligible for a reset. The scheduler reads the permit scope and sends the mutation as
+fingerprint-checked child steps. The release uses the quarantine's recorded fingerprint while holding the
+scheduler slot lock and records the post-release fingerprint before making the slot eligible.
+
+The scheduler uses its dedicated Edi SSH private key (`~/.ssh/rounds-edi`) with OpenSSH SSHSIG namespace
+`rounds-child-release`. Install the corresponding public key for principal `rounds-scheduler` in Edi's root-owned
+`/etc/rounds/scheduler-signers`. Role tokens stay on the scheduler. The scheduler reads the current scope via
+`host child permit-scope <slot>` and signs the JSON body covering slot, child ID, latest child ledger sequence
+(zero for a slot with no child history), current host stop-hold sequence if present, action, issuance time
+(UTC microseconds), and the audited quarantine release time if present. It passes body and signature in
+`--permit <body> <signature>`. Under the slot and ledger locks, Edi verifies the signature and current scope,
+rejects future permits or permits aged 60 seconds or more, and records the consumed issuance time durably
+before any mutation. A permit at or below the last consumed issuance time for the slot is refused. A host stop
+hold also requires a signed release time at or after the hold. A successful reset or release clears that hold.
+
 ## 6. Schemas
 
 Every JSON document has a `schema` string `"<name>/<major>"`. A reader MUST refuse a major it does not know. Additive
@@ -4696,6 +4715,14 @@ when there is no `serve`.
   - Host admission becomes `stopped` (`state/host.json`), and nothing new starts on Edi.
   - Only `rounds host-admission resume --reason` (coordinator) reopens it. Each quarantined slot still needs its own
     `quarantine-release`.
+- **Host Stop boundary (card #506).** The scheduler sends the current job journal boundary (`--since-us`,
+  UTC microseconds) with clean Stops and hard Stops during a boot attempt. Without a supplied boundary, Edi uses
+  the managed child's latest ledger time. While holding the slot lock, after checking domain state and before sending shutdown or
+  destroy, Edi samples its boot journal and applies the same attribution and historical-row rules. On a new
+  matching or unattributed Xid it records a durable stop hold and replies with the fault and journal, leaving
+  the guest running. The scheduler records the incident, reconnects using the existing evidence sequence and
+  finishes the job in quarantine after best-effort guest capture. The slot lock must be released before the
+  scheduler opens its runner relay. A failed journal sample prevents the destructive Stop.
 - **Known message.** `VGPU message 1 failed, guest VGX version is already initialized` is recorded as the infra event
   `xid-known` and is not a fault.
 - **Host instability.** Any of these sets host admission to `stopped`, records the infra event `host-instability` on
@@ -7972,6 +7999,8 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   the hooks on that path resume. **N4:** the r10 PT-34 `result_post_env.rs` per-test assertion is a line-prefix match
   (7.3 appends the reference part). No new field, enum, command, exit code or file names. Q1 stays pending owner
   confirmation.
+- 2026-12-05, card #506 (owner-approved 2026-12-05): scheduler-signed child release permits (5.3) and an Edi-side
+  Xid check before guest shutdown (8.8). Fix attempt 1 selects the JSON envelope in the forced host command (3.4).
 
 
 - 2026-12-05, v7.4 amendment (FU-PT27, card #510, owner-approved 2026-12-05): §16.2 samples Xid before the
