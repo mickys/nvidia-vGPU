@@ -66,6 +66,18 @@ pub struct WorkloadCapture {
 
 type Workload<'a, T> = &'a mut dyn FnMut(&mut Client<T>, u64, Instant) -> Result<WorkloadCapture>;
 
+pub(crate) struct WorkloadContext<'a> {
+    pub start_id: u64,
+    pub hwnd: u64,
+    pub root_pid: u32,
+    pub root_birth: u64,
+    pub launch_utc: &'a str,
+    pub invoke_utc: &'a str,
+}
+
+type PlanWorkload<'a, T> =
+    &'a mut dyn FnMut(&mut Client<T>, WorkloadContext<'_>, Instant) -> Result<(Option<String>, WorkloadCapture)>;
+
 /// Sample managed activity under the shared attempt deadline.
 pub fn sample_activity<T: Read + Write>(
     client: &mut Client<T>,
@@ -118,9 +130,10 @@ struct Adapter<'a, T> {
     kernel: Vec<u8>,
     activity: Value,
     module_digest: String,
-    wait_workload: Workload<'a, T>,
+    wait_workload: PlanWorkload<'a, T>,
     tracing: bool,
     terminal_requested: bool,
+    inventory: Option<&'a mut Inventory>,
 }
 
 #[derive(Deserialize)]
@@ -168,12 +181,67 @@ fn ready_retry(deadline: Instant, missing: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct Seal {
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+pub(crate) type Inventory = BTreeMap<String, Seal>;
+
 pub fn acquire<'a, T: Read + Write>(
     client: &'a mut Client<T>,
     acquisition: Acquisition<'a>,
     deadline: Instant,
     wait_workload: Workload<'a, T>,
 ) -> Result<Vec<super::firefox_gpu_activity::Activity>> {
+    acquire_inner(
+        client,
+        acquisition,
+        deadline,
+        &mut |client, context, deadline| {
+            wait_workload(client, context.start_id, deadline).map(|capture| (None, capture))
+        },
+        None,
+        |runner, base, binding, deadline| {
+            let activity = dispatch(runner, base, binding, deadline)?;
+            let report = json!({"status":"pass","activity":activity.iter().map(|row| json!({
+                "luid":row.luid,"pci":row.pci,"samples":row.samples,"description":row.description
+            })).collect::<Vec<_>>()});
+            Ok((activity, report))
+        },
+    )
+}
+
+pub(crate) fn acquire_plan<'a, T: Read + Write>(
+    client: &'a mut Client<T>,
+    acquisition: Acquisition<'a>,
+    deadline: Instant,
+    wait_workload: PlanWorkload<'a, T>,
+    inventory: &'a mut Inventory,
+) -> Result<StrictContext> {
+    acquire_inner(
+        client,
+        acquisition,
+        deadline,
+        wait_workload,
+        Some(inventory),
+        |runner, base, binding, deadline| {
+            let prepared = prepare(runner, base, binding, deadline)?;
+            runner.seal("package-pin.json", &prepared.package_pin)?;
+            Ok((prepared.context, json!({"status":"acquired"})))
+        },
+    )
+}
+
+fn acquire_inner<'a, T: Read + Write, J>(
+    client: &'a mut Client<T>,
+    acquisition: Acquisition<'a>,
+    deadline: Instant,
+    wait_workload: PlanWorkload<'a, T>,
+    inventory: Option<&'a mut Inventory>,
+    finish: impl FnOnce(&mut Adapter<'a, T>, &Value, &Binding<'_>, Instant) -> Result<(J, Value)>,
+) -> Result<J> {
     let Acquisition {
         state,
         attempt,
@@ -263,6 +331,7 @@ pub fn acquire<'a, T: Read + Write>(
         wait_workload,
         tracing: false,
         terminal_requested: false,
+        inventory,
     };
     // O_EXCL custody: an interrupted attempt keeps its directory and cannot be reused.
     let directory = state
@@ -321,7 +390,7 @@ pub fn acquire<'a, T: Read + Write>(
         return Err(invalid("current installed files disagree with bound device"));
     }
     let members = BTreeMap::from([(COMPILER.into(), compiler.sha256.clone())]);
-    let result = dispatch(
+    let result = finish(
         &mut runner,
         base,
         &Binding {
@@ -348,15 +417,13 @@ pub fn acquire<'a, T: Read + Write>(
         let _ = runner.finalize_trace(deadline);
     }
     let outcome = match &result {
-        Ok(activity) => json!({"status":"pass","activity":activity.iter().map(|row| json!({
-            "luid":row.luid,"pci":row.pci,"samples":row.samples,"description":row.description
-        })).collect::<Vec<_>>()}),
+        Ok((_, report)) => report.clone(),
         Err(Failure::Infra(reason)) => json!({"status":"infra","reason":reason}),
         Err(Failure::Invalid(reason)) => json!({"status":"invalid","reason":reason}),
         Err(Failure::Fail(reason)) => json!({"status":"fail","reason":reason}),
     };
     runner.seal("outcome.json", outcome.to_string())?;
-    result
+    result.map(|(judgment, _)| judgment)
 }
 
 impl<T: Read + Write> Adapter<'_, T> {
@@ -437,10 +504,21 @@ impl<T: Read + Write> Adapter<'_, T> {
         Ok(format!("{device}{tail}"))
     }
 
-    fn seal(&self, name: &str, bytes: impl AsRef<[u8]>) -> Result<()> {
+    fn seal(&mut self, name: &str, bytes: impl AsRef<[u8]>) -> Result<()> {
+        let bytes = bytes.as_ref();
         self.state
-            .write(self.attempt.evidence_dir.join(name), bytes.as_ref())
-            .map_err(|e| infra(e.to_string()))
+            .write(self.attempt.evidence_dir.join(name), bytes)
+            .map_err(|e| infra(e.to_string()))?;
+        if let Some(inventory) = &mut self.inventory {
+            inventory.insert(
+                name.to_owned(),
+                Seal {
+                    sha256: digest(bytes),
+                    bytes: bytes.len() as u64,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn guest(&self, name: &str) -> String {
@@ -740,9 +818,26 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         if invoke["invoked"] != true {
             return Err(infra("Firefox workload invocation unconfirmed"));
         }
-        let workload = (self.wait_workload)(self.client, self.start_id, deadline)?;
-        let after = sample_activity(self.client, self.start_id, deadline)?;
         let root = self.root.as_ref().expect("independent process observation");
+        let invocation = field(&invoke, "utc")?;
+        let launch_utc = self
+            .launcher
+            .as_ref()
+            .and_then(|launcher| filetime_utc(launcher.birth_filetime))
+            .unwrap_or_else(|| self.capture_start.clone());
+        let (measured_start, workload) = (self.wait_workload)(
+            self.client,
+            WorkloadContext {
+                start_id: self.start_id,
+                hwnd,
+                root_pid: root.pid,
+                root_birth: root.birth_filetime,
+                launch_utc: &launch_utc,
+                invoke_utc: invocation,
+            },
+            deadline,
+        )?;
+        let after = sample_activity(self.client, self.start_id, deadline)?;
         let worker = self.worker.as_ref().expect("independent worker observation");
         for sample in std::iter::once(&before).chain(&workload.samples).chain([&after]) {
             self.check_identity(&sample.stamp)?;
@@ -762,7 +857,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         let owner = json!({"ownerPid":root.pid,
             "ownerCreatedUtc":filetime_utc(root.birth_filetime).ok_or_else(|| invalid("invalid Firefox root birth"))?,
             "moduleReceiptStatus":"captured","moduleReceiptSha256":self.module_digest});
-        let start = field(&invoke, "utc")?;
+        let start = measured_start.as_deref().unwrap_or(invocation);
         self.activity = json!({
             "desktop_before":legacy_desktop(&before)?, "desktop_after":legacy_desktop(&after)?,
             "process_before":legacy_processes(&before, worker.pid)?, "process_after":legacy_processes(&after, worker.pid)?,
@@ -770,7 +865,8 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             "root":root.pid.to_string(),"worker":worker.pid.to_string(),"role":"gpu",
             "start":start,"end":workload.end_utc,"profile":self.profile,"executable":self.executable,
         });
-        self.seal("activity.json", self.activity.to_string())?;
+        let activity = self.activity.to_string();
+        self.seal("activity.json", activity)?;
         self.terminal_requested = true;
         let terminal = self.call(
             "exec",
@@ -843,9 +939,10 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         meta["start"] = json!(self.capture_start);
         meta["end"] = json!(self.capture_end);
         meta["logger"] = json!(self.attempt.logger);
-        self.seal("capture.json", meta.to_string())?;
+        let metadata = meta.to_string();
+        self.seal("capture.json", &metadata)?;
         Ok(Exports {
-            metadata: meta.to_string(),
+            metadata,
             kernel_etl: kernel,
             ci_evtx: evtx,
             kernel_xml,

@@ -17,34 +17,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[derive(Debug)]
-pub struct Failure {
-    pub code: ErrorCode,
-    pub message: String,
-    pub detail: Value,
-}
-
-impl Failure {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            detail: Value::Null,
-        }
-    }
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Self {
-        let code = match error.kind() {
-            io::ErrorKind::NotFound => ErrorCode::NotFound,
-            io::ErrorKind::PermissionDenied => ErrorCode::AccessDenied,
-            io::ErrorKind::TimedOut => ErrorCode::Timeout,
-            _ => ErrorCode::Io,
-        };
-        Self::new(code, error.to_string())
-    }
-}
+pub use rounds_core::runner_client::Failure;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

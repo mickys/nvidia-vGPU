@@ -92,7 +92,7 @@ fn fixture() -> Value {
 
 const BROWSER_PATH: &str = r"C:\Browser\firefox.exe";
 
-fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
+fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     let trace = &row["trace"];
     let file = |name| trace[name].as_str().unwrap();
     let journal: Value = serde_json::from_str(file("launch.json")).unwrap();
@@ -184,7 +184,7 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
             vendor: 0x10de,
             device: 0x26b1,
             luid: args["expected_luid"].as_str().unwrap().into(),
-            software: false,
+            software: case == "plan-no-activity",
             displays: vec![DxgiOutput {
                 device: r"\\.\DISPLAY1".into(),
                 desktop: [0, 0, 1920, 1080],
@@ -238,7 +238,7 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
         return transcript(replies);
     }
     let mut observed_worker = worker;
-    if case == "birth" {
+    if matches!(case, "birth" | "plan-stale-receipt") {
         observed_worker.birth_filetime += 1;
     }
     let mut module_stamp = stamp(native["observed_utc"].as_str().unwrap());
@@ -261,7 +261,7 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
         modules
     }));
     let etl = file("kernel.etl").as_bytes();
-    if matches!(case, "birth" | "boot" | "session") {
+    if matches!(case, "birth" | "boot" | "session" | "plan-stale-receipt") {
         replies.stop();
         replies.payload(etl, json!({"capture_utc":journal["end"]}));
         return transcript(replies);
@@ -280,12 +280,29 @@ fn fake(row: &Value, case: &str) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"utc":"2026-11-19T19:44:09Z"}));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
-    replies.plain(json!(activity("2026-11-19T19:44:10Z", "2026-11-19T19:44:10Z", 0.0)));
-    replies.plain(json!(activity("2026-11-19T19:44:11Z", "2026-11-19T19:44:11Z", 3.0)));
+    if let Some((marker, webgl)) = plan {
+        let abort = matches!(case, "plan-stale" | "plan-owner");
+        plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 0, case);
+        if abort {
+            replies.stop();
+            replies.payload(etl, json!({"capture_utc":journal["end"]}));
+            return transcript(replies);
+        }
+        replies.plain(json!(activity("2026-11-19T19:44:15Z", "2026-11-19T19:44:15Z", 3.0)));
+        replies.plain(
+            json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"ownerPid":processes.root.pid,
+            "birth_filetime":processes.root.birth_filetime,"page":null}),
+        );
+        replies.plain(json!(activity("2026-11-19T19:44:16Z", "2026-11-19T19:44:16Z", 3.0)));
+        plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 1, case);
+    } else {
+        replies.plain(json!(activity("2026-11-19T19:44:10Z", "2026-11-19T19:44:10Z", 0.0)));
+        replies.plain(json!(activity("2026-11-19T19:44:11Z", "2026-11-19T19:44:11Z", 3.0)));
+    }
     replies.plain(json!(activity("2026-11-19T19:44:23Z", "2026-11-19T19:44:24Z", 0.0)));
     replies.stop();
     replies.payload(etl, json!({"capture_utc":journal["end"]}));
-    if case == "timeout" {
+    if matches!(case, "timeout" | "plan-no-launch") {
         refusal(
             replies.id,
             ErrorCode::Timeout,
@@ -391,30 +408,35 @@ fn managed_exchange(case: &str) {
         tree_is_ancestor_of_candidate: None,
         checked_utc: String::new(),
     };
-    let (transport, sent) = fake(&row, case);
-    let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
     let directory = Path::new(case);
+    let acquisition = Acquisition {
+        state: &state,
+        attempt: Attempt {
+            evidence_dir: directory,
+            guest_dir: JOB,
+            logger: "OSVGPU-browser-test",
+            instance_id: DEVICE,
+            browser_args: &[],
+            tdh_reader: (case == "tdh").then_some((r"W:\tests\job\out\browser-etl-loss.exe", DIGEST)),
+        },
+        base: &base,
+        artifact: &artifact,
+        binding: &binding,
+        catalog: VerifiedCatalog {
+            guest_path: r"W:\tests\job\out\osvgpu.cat",
+            artifact_path: "package/osvgpu.cat",
+            signer: DIGEST,
+        },
+    };
+    if case.starts_with("plan-") {
+        plan_exchange(case, &row, acquisition);
+        return;
+    }
+    let (transport, sent) = fake(&row, case, None);
+    let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
     let result = acquire(
         &mut client,
-        Acquisition {
-            state: &state,
-            attempt: Attempt {
-                evidence_dir: directory,
-                guest_dir: JOB,
-                logger: "OSVGPU-browser-test",
-                instance_id: DEVICE,
-                browser_args: &[],
-                tdh_reader: (case == "tdh").then_some((r"W:\tests\job\out\browser-etl-loss.exe", DIGEST)),
-            },
-            base: &base,
-            artifact: &artifact,
-            binding: &binding,
-            catalog: VerifiedCatalog {
-                guest_path: r"W:\tests\job\out\osvgpu.cat",
-                artifact_path: "package/osvgpu.cat",
-                signer: DIGEST,
-            },
-        },
+        acquisition,
         Instant::now() + std::time::Duration::from_secs(120),
         &mut |client, start_id, deadline| {
             Ok(WorkloadCapture {
@@ -552,4 +574,310 @@ replay!(
     managed_rejects_render_digest_mismatch: "render-hash",
     managed_rejects_changed_tdh: "tdh",
     managed_rejects_incomplete_etl: "loss",
+);
+
+const RENDERER: &str = "ANGLE (NVIDIA, Open Source vGPU WDDM Miniport Direct3D11 vs_5_0 ps_5_0)";
+
+fn plan_checkpoint(replies: &mut Replies, marker: &str, webgl: u8, birth: u64, index: usize, case: &str) {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/collectors/visible_canvas/case.json"
+    ))
+    .unwrap();
+    let check = &fixture["checks"][index];
+    let mut meta = check["meta"].clone();
+    let offset = index * 8;
+    let dx = u32::from_str_radix(&marker[offset..offset + 8], 16).unwrap() as usize % 280;
+    let dx = (dx as f64) / 2.0;
+    for i in [0, 2] {
+        let x = meta["page"]["presentation"]["marker"][i].as_f64().unwrap() + dx;
+        meta["page"]["presentation"]["marker"][i] = json!(x);
+    }
+    let x = meta["page"]["presentation"]["samples"][4][0].as_f64().unwrap() + dx;
+    meta["page"]["presentation"]["samples"][4][0] = json!(x);
+    let shift = |value: &mut Value| {
+        let stamp = value.as_str().unwrap();
+        let second = stamp[17..19].parse::<u8>().unwrap() + 7;
+        *value = json!(format!("{}{second:02}Z", &stamp[..17]));
+    };
+    for key in ["publishedUtc", "expiresUtc"] {
+        shift(&mut meta["page"]["presentation"][key]);
+    }
+    for key in ["captureStartUtc", "captureEndUtc"] {
+        shift(&mut meta[key]);
+    }
+    meta["page"]["startUtc"] = json!("2026-11-19T19:44:10.250Z");
+    if index == 1 {
+        meta["page"]["endUtc"] = json!("2026-11-19T19:44:20Z");
+    }
+    meta["page"]["runId"] = json!(marker);
+    meta["page"]["webgl"] = json!(webgl);
+    let rgba = "/wAA/wD/AP8AAP////8A//////8AAAD/";
+    meta["page"]["actualRGBA"] = json!(if (index == 0 && case == "plan-readback-first")
+        || (index == 1 && case == "plan-readback-last")
+    {
+        "AAAAAA==".to_owned()
+    } else {
+        rgba.repeat(index + 1)
+    });
+    meta["page"]["renderer"] = json!(match (case, index) {
+        ("plan-renderer", _) => "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11)",
+        ("plan-renderer-disagreement", 0) => "ANGLE (NVIDIA, Open Source vGPU WDDM Miniport Direct3D11 vs_4_1 ps_4_1)",
+        _ => RENDERER,
+    });
+    let wire = |side: &str| {
+        let mut window = meta[side].clone();
+        shift(&mut window["utc"]);
+        window["boot_id"] = json!(BOOT);
+        window["session_id"] = json!(1);
+        window["hwnd"] = json!(77);
+        window["foregroundHwnd"] = json!(77);
+        window["birth_filetime"] = json!(if case == "plan-owner" { birth + 1 } else { birth });
+        window["ownerCreatedUtc"] = json!(filetime_utc(birth).unwrap());
+        window["dpi_awareness"] = json!(2);
+        window["visible"] = json!(true);
+        window["cloaked"] = json!(false);
+        window["minimized"] = json!(false);
+        window["title"] = json!("vGPU ANGLE");
+        window["screen"]["device"] = json!(r"\\.\DISPLAY1");
+        window["page"] = meta["page"].clone();
+        window
+    };
+    replies.plain(wire("before"));
+    if matches!(case, "plan-stale" | "plan-owner") {
+        return;
+    }
+    let mut pixels = vec![0; 320 * 180 * 4];
+    if !(case == "plan-frame1" && index == 0 || case == "plan-complete" && index == 1) {
+        for (i, shape) in check["shapes"].as_array().unwrap().iter().enumerate() {
+            let ([mut l, t, mut r, b], [red, green, blue]): ([usize; 4], [u8; 3]) =
+                serde_json::from_value(shape.clone()).unwrap();
+            if i == 4 {
+                l += dx.round() as usize;
+                r += dx.round() as usize;
+            }
+            for y in t..b {
+                for x in l..r {
+                    let offset = (y * 320 + x) * 4;
+                    pixels[offset..offset + 4].copy_from_slice(&[blue, green, red, 0]);
+                }
+            }
+        }
+    }
+    let mut png = Vec::new();
+    crate::png::write_bgrx(&mut png, 320, 180, &pixels).unwrap();
+    replies.payload(
+        &png,
+        json!({"boot_id":BOOT,"session_id":1,"format":"png","width":320,"height":180,
+        "capture_start_utc":meta["captureStartUtc"],"capture_end_utc":meta["captureEndUtc"]}),
+    );
+    replies.plain(wire("after"));
+}
+
+fn plan_exchange(case: &str, row: &Value, acquisition: Acquisition<'_>) {
+    use crate::run::{
+        firefox,
+        qualification::{Custody, Outcome, Qualification, Request},
+    };
+    let profiles =
+        crate::profile::Profiles::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../windrivers2")).unwrap();
+    let mut text = r#"
+schema = 1
+name = "firefox-qualification"
+profile = "default"
+qualification = "firefox"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+cold = false
+steps = []
+timeout_s = 120
+risk = "user-mode"
+judged = []
+cards = [478]
+collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity"]
+"#
+    .to_owned();
+    if case == "plan-webgl1" {
+        text.push_str("args = [\"--webgl\", \"1\"]\n");
+    }
+    if case != "plan-webgl1" {
+        text.push_str("args = []\n");
+    }
+    let manifest =
+        crate::manifests::TestManifest::parse(Path::new("firefox-qualification.test.toml"), &text, &profiles).unwrap();
+    let custody = Custody {
+        job: "run-fixture".into(),
+        test: manifest.name.clone(),
+        attempt: 2,
+        manifest_sha256: digest(text.as_bytes()),
+        child: "child-fixture".into(),
+        boot: BOOT.into(),
+        console_session: 1,
+    };
+    let request = Request {
+        plan: manifest.qualification.unwrap(),
+        slot: "c01",
+        manifest: &manifest,
+        custody: &custody,
+        binding: acquisition.binding,
+        program: None,
+        deadline: Instant::now() + Duration::from_secs(120),
+    };
+    assert_eq!(request.plan, Qualification::Firefox);
+    let marker = firefox::attempt_marker(&Custody {
+        attempt: if case == "plan-stale" { 1 } else { custody.attempt },
+        ..custody.clone()
+    });
+    let webgl = if case == "plan-webgl1" { 1 } else { 2 };
+    let (transport, outgoing) = fake(row, case, Some((&marker, webgl)));
+    let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
+    let state = acquisition.state;
+    let output = state.tmp().join("published");
+    let retained_etl = acquisition.attempt.evidence_dir.join("kernel.etl");
+    let original_etl = row["trace"]["kernel.etl"].as_str().unwrap().as_bytes();
+    let mut substituted = false;
+    let source = "file:///W:/tests/job/out/angle.html";
+    let (judgment, reports) = firefox::execute(&mut client, &request, acquisition, source, |path, bytes, _kind| {
+        if case == "plan-substituted-etl" && path.ends_with("/kernel.etl") {
+            assert_eq!(bytes, original_etl);
+            // The registry has judged the sealed inputs and is publishing
+            // evidence. Replace the retained file without changing its size.
+            state.write(&retained_etl, &vec![b'x'; original_etl.len()])?;
+            substituted = true;
+        }
+        state.write(output.join(path), bytes)
+    })
+    .unwrap();
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(output.join(format!("evidence/tests/{}/qualification.json", custody.test))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(published["custody"], json!(custody));
+    assert_eq!(published["judgment"], json!(judgment));
+    let report = |name| -> Value {
+        serde_json::from_slice(
+            &std::fs::read(output.join(format!("evidence/collectors/{name}/{}.json", custody.test))).unwrap(),
+        )
+        .unwrap()
+    };
+    if case == "plan-substituted-etl" {
+        assert!(substituted);
+        assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
+        assert_eq!(judgment.reason, "retained Firefox evidence changed: kernel.etl");
+        assert!(reports.is_empty());
+        assert!(!output.join("evidence/collectors").exists());
+        return;
+    }
+    assert_eq!(reports.len(), 3);
+    let canvas = report("visible_canvas");
+    let launch = report("firefox_launch_boundary");
+    let strict = report("firefox_gpu_activity");
+    assert_eq!(canvas["custody"], json!(custody));
+    assert_eq!(launch["custody"], json!(custody));
+    assert_eq!(strict["custody"], json!(custody));
+    match case {
+        "plan-pass" | "plan-webgl1" => {
+            assert_eq!(judgment.outcome, Outcome::Pass, "{}", judgment.reason);
+            assert_eq!(judgment.detail, json!({"renderer":RENDERER,"readback":[6,12]}));
+            for phase in ["frame1", "complete"] {
+                assert_eq!(canvas["judgment"]["detail"][phase]["quad"], json!([80, 45, 240, 135]));
+            }
+            assert_eq!(launch["judgment"]["detail"]["root"]["pid"], 4824);
+            assert_eq!(strict["judgment"]["detail"][0]["luid"], "00000000:000071d9");
+            let scope = output.join(format!("evidence/tests/{}/qualification/2", custody.test));
+            let activity: Value = serde_json::from_slice(&std::fs::read(scope.join("activity.json")).unwrap()).unwrap();
+            assert_eq!(activity["start"], "2026-11-19T19:44:10.250Z");
+            assert_eq!(activity["end"], "2026-11-19T19:44:20Z");
+        }
+        "plan-frame1" | "plan-complete" => {
+            assert_eq!(judgment.outcome, Outcome::Fail, "{}", judgment.reason);
+            assert_eq!(canvas["judgment"]["outcome"], "fail");
+            assert_eq!(strict["judgment"]["outcome"], "pass");
+        }
+        "plan-readback-first" | "plan-readback-last" | "plan-renderer" | "plan-renderer-disagreement" => {
+            assert_eq!(judgment.outcome, Outcome::Fail, "{}", judgment.reason);
+            if case == "plan-renderer-disagreement" {
+                assert_eq!(judgment.reason, "wrong or inconsistent Firefox renderer");
+            }
+            assert_eq!(canvas["judgment"]["outcome"], "pass", "{canvas}");
+            assert_eq!(strict["judgment"]["outcome"], "pass");
+        }
+        "plan-stale" | "plan-owner" => {
+            assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
+            let reason = if case == "plan-stale" {
+                "different attempt"
+            } else {
+                "owner disagrees"
+            };
+            assert!(judgment.reason.contains(reason), "{}", judgment.reason);
+        }
+        "plan-stale-receipt" => {
+            assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
+            assert!(judgment.reason.contains("worker"), "{}", judgment.reason);
+        }
+        "plan-no-launch" => {
+            assert_eq!(judgment.outcome, Outcome::Infra);
+            assert_eq!(launch["judgment"]["outcome"], "infra");
+            assert_eq!(
+                strict["judgment"]["reason"],
+                "strict Firefox activity requires a verified launch boundary"
+            );
+        }
+        "plan-no-activity" => {
+            assert_ne!(judgment.outcome, Outcome::Pass);
+            assert_eq!(launch["judgment"]["outcome"], "pass");
+            assert_ne!(strict["judgment"]["outcome"], "pass");
+            let path = output.join(format!("evidence/tests/{}/qualification/2/activity.json", custody.test));
+            let activity = std::fs::read(path).unwrap();
+            let activity: Value = serde_json::from_slice(&activity).unwrap();
+            let input = super::super::firefox_gpu_activity::Input::deserialize(&activity).unwrap();
+            let diagnostic = super::super::firefox_gpu_activity::collect(&input).unwrap();
+            assert!(diagnostic.iter().any(|adapter| adapter.software && adapter.samples > 0));
+        }
+        _ => unreachable!(),
+    }
+    let outgoing = outgoing.borrow();
+    let mut frames = io::Cursor::new(outgoing.as_slice());
+    let requests: Vec<_> = std::iter::from_fn(|| Frame::read(&mut frames).unwrap())
+        .filter_map(|frame| match frame {
+            Frame::Request(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    let starts: Vec<_> = requests
+        .iter()
+        .filter(|request| request["args"]["action"] == "start" && request["op"] == "exec")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    let args = format!(
+        "{source}?webgl={webgl}&capture=firefox&run={}",
+        firefox::attempt_marker(&custody)
+    );
+    assert_eq!(starts[0]["args"]["args"], json!([args]));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["args"]["observe"] == "invoke")
+            .count(),
+        usize::from(case != "plan-stale-receipt")
+    );
+}
+
+replay!(
+    qualification_registry_pass: "plan-pass",
+    qualification_registry_webgl1: "plan-webgl1",
+    qualification_registry_first_pixels: "plan-frame1",
+    qualification_registry_final_pixels: "plan-complete",
+    qualification_registry_first_readback: "plan-readback-first",
+    qualification_registry_final_readback: "plan-readback-last",
+    qualification_registry_renderer: "plan-renderer",
+    qualification_registry_renderer_disagreement: "plan-renderer-disagreement",
+    qualification_registry_substituted_etl: "plan-substituted-etl",
+    qualification_registry_stale: "plan-stale",
+    qualification_registry_stale_receipt: "plan-stale-receipt",
+    qualification_registry_owner: "plan-owner",
+    qualification_registry_launch_required: "plan-no-launch",
+    qualification_registry_activity_required: "plan-no-activity",
 );

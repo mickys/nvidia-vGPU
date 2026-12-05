@@ -144,6 +144,57 @@ pub fn dispatch(
     binding: &Binding<'_>,
     deadline: Instant,
 ) -> Result<Vec<Activity>> {
+    let prepared = prepare(runner, verified_base, binding, deadline)?;
+    let launch = prepared.launch();
+    firefox_launch_boundary::collect(&launch).map_err(|error| invalid(error.0))?;
+    collect_activity(
+        launch,
+        &prepared.activity,
+        &prepared.normalized,
+        &prepared.package_pin,
+        &prepared.module,
+        prepared.exports.native_payload.as_deref(),
+        &prepared.context,
+    )
+}
+
+pub(super) struct Prepared {
+    exports: Exports,
+    journal: String,
+    process: String,
+    module: String,
+    normalized: Vec<u8>,
+    pub package_pin: String,
+    activity: String,
+    pub context: StrictContext,
+}
+
+impl Prepared {
+    fn launch(&self) -> firefox_launch_boundary::Input<'_> {
+        firefox_launch_boundary::Input {
+            capture: &self.exports.metadata,
+            journal: &self.journal,
+            kernel_etl: &self.exports.kernel_etl,
+            ci_evtx: &self.exports.ci_evtx,
+            kernel_xml: &self.exports.kernel_xml,
+            ci_xml: &self.exports.ci_xml,
+            receipt: Some(&self.process),
+            require_native_receipt: true,
+        }
+    }
+}
+
+pub(crate) struct StrictContext {
+    executable: String,
+    luid: String,
+}
+
+pub(super) fn prepare(
+    runner: &mut impl Runner,
+    verified_base: &Value,
+    binding: &Binding<'_>,
+    deadline: Instant,
+) -> Result<Prepared> {
     let pin = browser_pin(verified_base)?;
     let before = runner.ci_before(deadline)?;
     if !before.valid() || before.boot_id != binding.boot_id {
@@ -242,22 +293,46 @@ pub fn dispatch(
     .map_err(|error| invalid(error.0))?
     .legacy_bytes();
     runner.retain_normalized_trace(&normalized)?;
-    firefox_launch_boundary::collect(&launch).map_err(|error| invalid(error.0))?;
-    let activity =
-        firefox_gpu_activity::Input::deserialize(&exports.activity).map_err(|error| infra(error.to_string()))?;
-    if !activity.executable.eq_ignore_ascii_case(&pin.path) {
+    let package_pin = json!({"source":"trusted-package-pin-v1","modules":pins}).to_string();
+    let activity = exports.activity.to_string();
+    Ok(Prepared {
+        exports,
+        journal,
+        process,
+        module,
+        normalized,
+        package_pin,
+        activity,
+        context: StrictContext {
+            executable: pin.path,
+            luid: binding.luid.into(),
+        },
+    })
+}
+
+pub(crate) fn collect_activity(
+    launch: firefox_launch_boundary::Input<'_>,
+    activity: &str,
+    normalized: &[u8],
+    package_pin: &str,
+    module: &str,
+    native_payload: Option<&[u8]>,
+    context: &StrictContext,
+) -> Result<Vec<Activity>> {
+    let value = parse(activity)?;
+    let activity = firefox_gpu_activity::Input::deserialize(&value).map_err(|error| infra(error.to_string()))?;
+    if !activity.executable.eq_ignore_ascii_case(&context.executable) {
         return Err(invalid("activity executable disagrees with verified base pin"));
     }
-    let package_pin = json!({"source":"trusted-package-pin-v1","modules":pins}).to_string();
     firefox_gpu_activity::collect_strict(
         &activity,
         &ModuleEvidence {
             launch,
-            bundle: std::str::from_utf8(&normalized).expect("collector emits UTF-8"),
-            package_pin: &package_pin,
-            module_receipt: &module,
-            native_payload: exports.native_payload.as_deref(),
-            expected_luid: binding.luid,
+            bundle: std::str::from_utf8(normalized).map_err(|error| invalid(error.to_string()))?,
+            package_pin,
+            module_receipt: module,
+            native_payload,
+            expected_luid: &context.luid,
         },
     )
     .map_err(|reason| match reason.as_str() {

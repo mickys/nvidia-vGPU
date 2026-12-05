@@ -18,14 +18,14 @@ const YELLOW: Pixel = [255, 255, 0];
 const WHITE: Pixel = [255; 3];
 const BLACK: Pixel = [0; 3];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Launch {
     webgl: u8,
     run_id: String,
     hwnd: String,
     owner_pid: u32,
-    owner_created_utc: String,
+    pub(crate) owner_created_utc: String,
     dpi_awareness: u8,
     device: String,
     launch_utc: String,
@@ -53,6 +53,12 @@ struct Observation {
     canvas: Rect,
     screen: Screen,
     utc: String,
+}
+
+impl Observation {
+    fn matches_process(&self, launch: &Launch, birth: Duration) -> Result<bool> {
+        Ok(self.owner_pid == launch.owner_pid && stamp(&self.owner_created_utc)? == birth)
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,6 +94,19 @@ pub struct Checkpoint {
     after: Observation,
     capture_start_utc: String,
     capture_end_utc: String,
+}
+
+#[cfg(unix)]
+impl Checkpoint {
+    pub(crate) fn matches_window_owner(&self, launch: &Launch) -> Result<bool> {
+        let birth = stamp(&launch.owner_created_utc)?;
+        for observation in [&self.before, &self.after] {
+            if observation.hwnd != launch.hwnd || !observation.matches_process(launch, birth)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 pub struct Capture<'a> {
@@ -344,7 +363,7 @@ fn checkpoint(launch: &Launch, capture: &Capture<'_>, last: bool) -> Result<Fram
             "foreground HWND or checkpoint title changed",
         )?;
         require(
-            obs.owner_pid == launch.owner_pid && stamp(&obs.owner_created_utc)? == birth,
+            obs.matches_process(launch, birth)?,
             "HWND owner PID or process lifetime changed",
         )?;
         require(

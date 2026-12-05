@@ -174,8 +174,22 @@ pub(super) struct Dispatch {
 pub(super) fn dispatch(
     request: &Request<'_>,
     capture: Capture,
+    judge: impl FnMut(CollectorKind, &[SealedInput<'_>]) -> io::Result<Judgment>,
+    publish: impl FnMut(String, &[u8], &str) -> io::Result<()>,
+) -> io::Result<Dispatch> {
+    dispatch_checked(request, capture, judge, publish, None)
+}
+
+type RetainedCheck<'a> = &'a dyn Fn() -> Result<(), Judgment>;
+
+/// For acquisitions with retained files, hold reports until the retained files
+/// have been checked again at the publication boundary.
+pub(super) fn dispatch_checked(
+    request: &Request<'_>,
+    capture: Capture,
     mut judge: impl FnMut(CollectorKind, &[SealedInput<'_>]) -> io::Result<Judgment>,
     mut publish: impl FnMut(String, &[u8], &str) -> io::Result<()>,
+    check_retained: Option<RetainedCheck<'_>>,
 ) -> io::Result<Dispatch> {
     if let Err(judgment) = capture.verify(request) {
         return Ok(Dispatch {
@@ -200,8 +214,11 @@ pub(super) fn dispatch(
     }
     let mut collectors = Vec::new();
     let mut launch = None;
-    for input in &inputs {
-        publish(input.inventory.path.clone(), &input.bytes, &input.inventory.kind)?;
+    let mut reports = Vec::new();
+    if check_retained.is_none() {
+        for input in &inputs {
+            publish(input.inventory.path.clone(), &input.bytes, &input.inventory.kind)?;
+        }
     }
     for &kind in request.plan.collectors() {
         let sealed: Vec<_> = inputs
@@ -241,7 +258,12 @@ pub(super) fn dispatch(
             inputs: sealed.iter().map(|input| input.inventory).collect(),
             judgment: &collected,
         };
-        publish(report_path.clone(), &serde_json::to_vec_pretty(&report)?, "collector")?;
+        let report = serde_json::to_vec_pretty(&report)?;
+        if check_retained.is_some() {
+            reports.push((report_path.clone(), report));
+        } else {
+            publish(report_path.clone(), &report, "collector")?;
+        }
         collectors.push(Collector {
             name: kind.name().into(),
             version: "1".into(),
@@ -261,11 +283,36 @@ pub(super) fn dispatch(
             Judgment::new(Outcome::Infra, "qualification deadline elapsed"),
         );
     }
+    if let Some(check) = check_retained {
+        let rejected = |judgment| Dispatch {
+            judgment,
+            collectors: vec![],
+            exec: None,
+        };
+        if let Err(judgment) = check() {
+            return Ok(rejected(judgment));
+        }
+        for input in &inputs {
+            publish(input.inventory.path.clone(), &input.bytes, &input.inventory.kind)?;
+        }
+        if let Err(judgment) = check() {
+            return Ok(rejected(judgment));
+        }
+        for (path, report) in reports {
+            publish(path, &report, "collector")?;
+        }
+    }
     Ok(Dispatch {
         judgment,
         collectors,
         exec,
     })
+}
+
+pub(super) fn plan_report(custody: Option<&Custody>, plan: Qualification, judgment: &Judgment) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec_pretty(
+        &serde_json::json!({"custody": custody, "plan": plan, "judgment": judgment}),
+    )?)
 }
 
 pub(super) fn take_worse(current: &mut Judgment, candidate: Judgment) {
@@ -464,12 +511,8 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             Outcome::Infra => crate::result::Status::Infra,
             Outcome::Invalid => crate::result::Status::Invalid,
         };
-        let report = serde_json::json!({"custody": identity, "plan": plan, "judgment": judgment});
-        evidence.push(self.evidence(
-            format!("evidence/tests/{name}/qualification.json"),
-            &serde_json::to_vec_pretty(&report).map_err(io::Error::from)?,
-            "report",
-        )?);
+        let report = plan_report(identity.as_ref(), plan, &judgment)?;
+        evidence.push(self.evidence(format!("evidence/tests/{name}/qualification.json"), &report, "report")?);
         let test = &mut self.block.tests[index];
         test.attempt = attempt;
         test.status = judgment.outcome.test_status();
