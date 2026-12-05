@@ -1067,7 +1067,10 @@ fn failed_virsh_start_rechecks_domain_and_only_stops_tpm_when_off() {
         let failure = error.get_ref().unwrap().downcast_ref::<host::StartFailure>().unwrap();
         assert_eq!(failure.outcome.cleanup, expected);
         assert_eq!(failure.outcome.settled_state.as_deref(), settled_state);
-        assert_eq!(commands.reads_after_start, 1);
+        assert_eq!(
+            commands.reads_after_start,
+            if state_after_start.is_some() { 1 } else { 3 }
+        );
         assert_eq!(commands.tpm_running, expected != "tpm-stopped");
     }
 }

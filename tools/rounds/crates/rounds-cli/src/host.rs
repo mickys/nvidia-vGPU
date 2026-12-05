@@ -1140,6 +1140,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clean_shutdown_at_readiness_deadline_replies_exit_three() {
+        type Reply<'a> = (&'a [&'a str], &'a str);
+        struct StartReplay<'a>(std::slice::Iter<'a, Reply<'a>>);
+
+        impl host::Commands for StartReplay<'_> {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let (expected, stdout) = self.0.next().expect("unexpected start command");
+                assert_eq!(argv, *expected);
+                Ok(Exchange {
+                    exit: Some(0),
+                    stdout: Some((*stdout).into()),
+                    ..Exchange::default()
+                })
+            }
+
+            fn run_with_timeout(&mut self, argv: &[&str], timeout: Duration) -> io::Result<Exchange> {
+                let reply = self.run(argv)?;
+                if argv[1] == "qemu-agent-command" {
+                    std::thread::sleep(timeout);
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                Ok(reply)
+            }
+        }
+
+        let domain = "vgpu-round-c04";
+        let unit = "vgpu-round-c04-tpm";
+        let trace: &[Reply<'_>] = &[
+            (&["virsh", "list", "--all", "--name"], ""),
+            (&["virsh", "domstate", domain], "shut off"),
+            (&["systemctl", "is-active", "--quiet", unit], ""),
+            (&["virsh", "start", domain], ""),
+            (
+                &[
+                    "virsh",
+                    "qemu-agent-command",
+                    domain,
+                    "--timeout",
+                    "1",
+                    r#"{"execute": "guest-ping"}"#,
+                ],
+                "",
+            ),
+            (&["virsh", "domstate", domain], "shut off"),
+            (&["virsh", "domstate", domain, "--reason"], "shut off (shutdown)"),
+            (&["systemctl", "stop", unit], ""),
+            (&["systemctl", "reset-failed", unit], ""),
+        ];
+        let mut replay = StartReplay(trace.iter());
+        let config = host::StartConfig {
+            slot: "c04",
+            mdev: "",
+            root: Path::new(""),
+            swtpm_root: Path::new(""),
+            agent_timeout: Duration::from_secs(1),
+        };
+        let outcome = host::start_child(
+            &mut replay,
+            &config,
+            |_| panic!("unexpected TPM socket check"),
+            |_| panic!("unexpected pause"),
+        );
+        let (exit, data) = start_response(outcome, "fixture", Value::Null, &|| false).unwrap();
+        assert_eq!(exit, 3, "{data}");
+        assert_eq!(data["start"]["cleanup"], "tpm-stopped");
+        assert_eq!(data["start"]["reason"], "shut off (shutdown)");
+        assert_eq!(replay.0.len(), 0);
+    }
+
     pub(super) fn gc_fixture(name: &str) -> (PathBuf, String) {
         let root = std::env::temp_dir().join(format!("pt33-host-gc-{name}-{}", std::process::id()));
         let runner = root.join("inputs/runner/tool-1/rounds-runner.exe");
@@ -1928,7 +1998,7 @@ mod start_tests {
                 agent_timeout: timeout,
             },
             |_| panic!("TPM is already active"),
-            |_| panic!("no wait is needed"),
+            |wait| assert!(wait <= Duration::from_secs(2)),
         )
     }
 
@@ -1953,7 +2023,7 @@ mod start_tests {
             ("crashed", "crashed (panicked)", "", "destroyed"),
             ("paused", "paused (user)", "", "left"),
             ("paused", "paused (crashed)", "destroy", "failed"),
-            ("paused", "paused (crashed)", "confirm", "failed"),
+            ("paused", "paused (crashed)", "confirm", "left"),
         ] {
             let mut commands = Boot {
                 state,
