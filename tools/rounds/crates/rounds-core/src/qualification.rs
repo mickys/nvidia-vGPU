@@ -410,6 +410,10 @@ mod tests {
         records: VecDeque<FlipDiagnostics>,
         calls: Vec<&'static str>,
         wrong_boot: bool,
+        wrong_envelope: bool,
+        wrong_logon_boot: bool,
+        logon_user: &'static str,
+        child: &'static str,
         wrong_driver: bool,
         xid: u64,
         stuck: bool,
@@ -424,6 +428,10 @@ mod tests {
                     .collect(),
                 calls: Vec::new(),
                 wrong_boot: false,
+                wrong_envelope: false,
+                wrong_logon_boot: false,
+                logon_user: "fixture-user",
+                child: "fake-child",
                 wrong_driver: false,
                 xid: 0,
                 stuck: false,
@@ -454,7 +462,7 @@ mod tests {
             self.calls.push("start");
             Ok((
                 BootIdentity {
-                    child: "fake-child".into(),
+                    child: self.child.into(),
                     booted: self.records.front().unwrap().booted.clone(),
                 },
                 Duration::from_secs(17),
@@ -465,8 +473,15 @@ mod tests {
             self.calls.push("logon");
             assert!(limit.saturating_duration_since(Instant::now()) <= Duration::from_secs(600));
             Ok((!self.stuck).then(|| Logon {
-                boot: boot.clone(),
-                user: "fixture-user".into(),
+                boot: BootIdentity {
+                    booted: if self.wrong_logon_boot {
+                        "foreign boot".into()
+                    } else {
+                        boot.booted.clone()
+                    },
+                    child: boot.child.clone(),
+                },
+                user: self.logon_user.into(),
                 elapsed: Duration::from_secs(22),
             }))
         }
@@ -486,7 +501,11 @@ mod tests {
             if self.wrong_driver {
                 record.driver = "different driver".into();
             }
-            Ok((boot.clone(), record))
+            let mut receipt_boot = boot.clone();
+            if self.wrong_envelope {
+                receipt_boot.child = "foreign child".into();
+            }
+            Ok((receipt_boot, record))
         }
 
         fn retain_stuck(&mut self, _: &BootIdentity, _: Instant) -> Result<(), PlanError> {
@@ -496,6 +515,10 @@ mod tests {
     }
 
     fn play(host: &mut Host, receipts: &mut Vec<serde_json::Value>) -> Result<(), PlanError> {
+        play_until(host, receipts, deadline())
+    }
+
+    fn play_until(host: &mut Host, receipts: &mut Vec<serde_json::Value>, deadline: Instant) -> Result<(), PlanError> {
         flip_logon(
             host,
             FlipOptions {
@@ -505,7 +528,7 @@ mod tests {
             },
             "fake-child",
             "2026.11.29.5214",
-            deadline(),
+            deadline,
             |receipt| {
                 receipts.push(serde_json::to_value(receipt).unwrap());
                 Ok(())
@@ -550,6 +573,74 @@ mod tests {
         assert_eq!(play(&mut host, &mut receipts).unwrap_err().status, TestStatus::Invalid);
         assert!(receipts.is_empty());
         assert_eq!(host.calls.last(), Some(&"record"));
+    }
+
+    #[test]
+    fn refuses_expired_plans_before_guest_work() {
+        let mut console = Console(VecDeque::new());
+        assert_eq!(
+            window_drag(&mut console, DragOptions::default(), Instant::now(), |_| Ok(()))
+                .unwrap_err()
+                .status,
+            TestStatus::Fail
+        );
+        let mut host = Host::new();
+        assert_eq!(
+            play_until(&mut host, &mut Vec::new(), Instant::now())
+                .unwrap_err()
+                .status,
+            TestStatus::Fail
+        );
+        assert!(host.calls.is_empty());
+    }
+
+    #[test]
+    fn flip_rejects_unbound_observations() {
+        let mut repeated = Host::new();
+        repeated.records[1].booted = repeated.records[0].booted.clone();
+        let mut missing = Host::new();
+        missing.records[0].booted.clear();
+        for (mut host, retained, last_call) in [
+            (
+                Host {
+                    child: "foreign child",
+                    ..Host::new()
+                },
+                0,
+                "start",
+            ),
+            (missing, 0, "start"),
+            (repeated, 1, "start"),
+            (
+                Host {
+                    wrong_logon_boot: true,
+                    ..Host::new()
+                },
+                0,
+                "logon",
+            ),
+            (
+                Host {
+                    logon_user: " ",
+                    ..Host::new()
+                },
+                0,
+                "logon",
+            ),
+            (
+                Host {
+                    wrong_envelope: true,
+                    ..Host::new()
+                },
+                0,
+                "record",
+            ),
+        ] {
+            let mut receipts = Vec::new();
+            assert_eq!(play(&mut host, &mut receipts).unwrap_err().status, TestStatus::Invalid);
+            assert_eq!(receipts.len(), retained);
+            assert_eq!(host.calls.last(), Some(&last_call));
+        }
     }
 
     #[test]
