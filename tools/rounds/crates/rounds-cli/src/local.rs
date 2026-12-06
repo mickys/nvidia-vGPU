@@ -182,6 +182,10 @@ pub(super) fn dispatch(
             return Err(error(2, "role may not prepare a toolchain"));
         }
         #[cfg(target_os = "linux")]
+        [cmd, sub, ..] if cmd == "toolchain" && sub == "import" => {
+            return super::toolchain::supervised_import(state, root, caller, &args[1..]);
+        }
+        #[cfg(target_os = "linux")]
         [cmd, rest @ ..] if cmd == "toolchain" => return super::toolchain::execute(state, root, caller, rest, json),
         #[cfg(target_os = "linux")]
         [cmd, rest @ ..] if cmd == "gen" => return super::r#gen::execute(state, caller, rest),

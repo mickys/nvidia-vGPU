@@ -171,16 +171,16 @@ fn cli_show_pending_diff_and_verify() {
     assert_eq!(diff["tests"][0]["a"], "pass");
 
     fs::write(workspace.0.join(format!("tmp/state/queue/{QUEUED}.json")), "{}").unwrap();
-    let expected = format!(
-        "{{\n  \"schema\": \"rounds.pending/1\",\n  \"job_id\": \"{QUEUED}\",\n  \"exit_code\": 7,\n  \"state\": \"queued\",\n  \"queue_position\": null\n}}\n"
-    );
+    let expected = json!({
+        "schema":"rounds.pending/1", "job_id":QUEUED, "exit_code":7, "state":"queued", "queue_position":null
+    });
     for action in ["show", "verify"] {
         let output = workspace
             .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", &[action, QUEUED])
             .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(7), "{output:?}");
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), expected);
     }
     let unknown = "run-20261203T233000Z-00000003";
     workspace.result(&["verify", unknown], 2);
@@ -372,6 +372,14 @@ fn kept_without_result_is_refused_by_all_commands() {
             .lock_path(&job.join("job.lock"), std::time::Duration::ZERO)
             .unwrap(),
     );
+    let mut spec: Value = serde_json::from_slice(fixture).unwrap();
+    spec["job_id"] = json!(QUEUED);
+    spec["kind"] = json!("run");
+    fs::write(
+        job.join("job.json"),
+        json!({"state": "running", "spec": spec, "resources": []}).to_string(),
+    )
+    .unwrap();
     let mut event = Event::path("job", QUEUED, &job);
     event.keep = Some(true);
     event.detail = Some(rounds_core::job::WineStopDetail {

@@ -1,4 +1,9 @@
 #[cfg(unix)]
+mod serve_fixture;
+#[cfg(unix)]
+use serve_fixture::ServeFixture as _;
+
+#[cfg(unix)]
 fn main() {
     use serde_json::json;
     use std::{env, fs, io::Write as _, path::PathBuf, process::Command};
@@ -136,6 +141,7 @@ fn main() {
         .env("CLAUDE_CODE_SESSION_ID", "fake-session")
         .env("CODEX_THREAD_ID", "fake-codex-thread");
     fs::write(home.join("wrong-board"), []).unwrap();
+    let _daemon = command.serve_session().unwrap();
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -215,7 +221,7 @@ fn main() {
             let config = tool.join("config/rounds.toml");
             let backup = tool.join("config/rounds.saved");
             fs::rename(&config, &backup).unwrap();
-            let failed = cli().args(["result", "post", &id]).output().unwrap();
+            let failed = cli().args(["result", "post", &id]).serve_output().unwrap();
             fs::rename(&backup, &config).unwrap();
             assert_eq!(failed.status.code(), Some(2), "{failed:?}");
             assert_eq!(fs::read(&intent).unwrap(), initial);

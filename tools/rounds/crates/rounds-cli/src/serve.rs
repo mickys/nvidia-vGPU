@@ -37,30 +37,7 @@ pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], j
                 json_output(&listing)
             } else {
                 let listing = serde_json::to_value(listing).map_err(|err| error(70, err.to_string()))?;
-                let field = |job: &Value, key: &str| job[key].as_str().unwrap_or("-").to_owned();
-                let mut summary = String::new();
-                for label in ["waiting", "running", "finished"] {
-                    for job in listing[label].as_array().into_iter().flatten() {
-                        let id = field(job, "job_id");
-                        let line = match label {
-                            "waiting" => format!(
-                                "{id} waiting {} p{} {}\n",
-                                job["queue_position"],
-                                job["priority"],
-                                field(&job["wait"], "last_reason")
-                            ),
-                            "running" => format!(
-                                "{id} {} {} {}\n",
-                                field(job, "state"),
-                                field(job, "slot"),
-                                field(job, "step")
-                            ),
-                            _ => format!("{id} {} {}\n", field(job, "status"), field(job, "finished_utc")),
-                        };
-                        summary.push_str(&line);
-                    }
-                }
-                Ok(summary)
+                Ok(queue_summary(&listing))
             }
         }
         ["priority", id, value] => {
@@ -78,6 +55,33 @@ pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], j
         }
         _ => Err(error(64, "invalid queue arguments")),
     }
+}
+
+fn queue_summary(listing: &Value) -> String {
+    let field = |job: &Value, key: &str| job[key].as_str().unwrap_or("-").to_owned();
+    let mut summary = String::new();
+    for label in ["waiting", "running", "finished"] {
+        for job in listing[label].as_array().into_iter().flatten() {
+            let id = field(job, "job_id");
+            let line = match label {
+                "waiting" => format!(
+                    "{id} waiting {} p{} {}\n",
+                    job["queue_position"],
+                    job["priority"],
+                    field(&job["wait"], "last_reason")
+                ),
+                "running" => format!(
+                    "{id} {} {} {}\n",
+                    field(job, "state"),
+                    field(job, "slot"),
+                    field(job, "step")
+                ),
+                _ => format!("{id} {} {}\n", field(job, "status"), field(job, "finished_utc")),
+            };
+            summary.push_str(&line);
+        }
+    }
+    summary
 }
 
 pub(super) fn is_cancel(argv: &[impl AsRef<OsStr>]) -> bool {
@@ -438,7 +442,78 @@ fn human_summary(document: &Value) -> String {
         );
     }
     match document["schema"].as_str() {
+        Some("rounds.queue/1") => return queue_summary(document),
+        Some("rounds.work-list/1") => {
+            return document["clones"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["path"].as_str())
+                .map(|path| format!("{path}\n"))
+                .collect();
+        }
+        Some("rounds.work-status/1") => {
+            let count = |field| document[field].as_array().map_or(0, Vec::len);
+            let path = document["path"].as_str().unwrap_or_default();
+            let head = document["head"].as_str().unwrap_or_default();
+            return format!(
+                "{path}: HEAD {head}, {} staged, {} unstaged, {} untracked\n",
+                count("staged"),
+                count("unstaged"),
+                count("untracked")
+            );
+        }
+        Some("rounds.work-drop/1") => return format!("dropped {}\n", document["path"].as_str().unwrap_or_default()),
+        Some("rounds.review-list/1") => {
+            return document["reviews"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["review_id"].as_str())
+                .map(|id| format!("{id}\n"))
+                .collect();
+        }
+        Some("rounds.version/1") => {
+            let version = document["crate_version"].as_str().unwrap_or_default();
+            let tool = document["tool_id"].as_str().unwrap_or("dev");
+            return format!("rounds {version} ({tool})\n");
+        }
         Some("rounds.which/1") => return format!("{}\n", document["registry"]),
+        Some("rounds.gc/1") => {
+            if let Some(bytes) = document["bytes"].as_object() {
+                return bytes
+                    .iter()
+                    .map(|(category, value)| format!("{category}\t{value}\n"))
+                    .collect();
+            }
+        }
+        Some("rounds.queue-refs/1") => {
+            if let Some(refs) = document["refs"].as_array() {
+                return refs
+                    .iter()
+                    .map(|entry| {
+                        let record = &entry["record"];
+                        let field = |key| record[key].as_str().unwrap_or("-");
+                        let verdict = entry["latest_review"]["verdict"].as_str().unwrap_or("-");
+                        let merge = entry["merge_status"].as_str().unwrap_or("-");
+                        let native = entry["native"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|job| job["status"].as_str().unwrap_or("-"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let native = if native.is_empty() { "-" } else { &native };
+                        format!(
+                            "{} {} gate {} review {verdict} native {native} merge {merge}\n",
+                            field("ref"),
+                            field("state"),
+                            field("gate_job")
+                        )
+                    })
+                    .collect();
+            }
+        }
         Some("rounds.custody-show/1") => {
             return if let Some(agent) = document["custody"]["agent"].as_str() {
                 format!(
@@ -524,6 +599,14 @@ fn client_args(root: &Path, args: &[OsString]) -> Result<Vec<String>, Error> {
         }
         [cmd, tree, ..] if matches!(cmd.as_str(), "build" | "run") => absolute_tree(tree)?,
         _ => {}
+    }
+    if let [cmd, sub, staging, flag, list, ..] = argv.as_mut_slice()
+        && cmd == "toolchain"
+        && sub == "import"
+        && flag == "--system-list"
+    {
+        absolute(staging)?;
+        absolute(list)?;
     }
     let path_start = match argv.first().map(String::as_str) {
         Some("submit") => Some(1),

@@ -495,6 +495,7 @@ switches = {}
         let directory = fs::File::open(&state).unwrap();
         use std::os::fd::AsRawFd;
         let address = format!("/proc/self/fd/{}/rounds.sock", directory.as_raw_fd());
+        fs::remove_file(state.join("rounds.sock")).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(address).unwrap();
         drop(listener);
         let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
@@ -524,6 +525,31 @@ switches = {}
         assert_eq!(code, Some(2), "{result}");
         assert_eq!(result["reason"], "role publisher may not call build");
 
+        let mut queued = Command::new(installed.join("rounds"));
+        queued
+            .args(["--json", "--root"])
+            .arg(&fixture.0)
+            .args(["build", &tree, "--no-wait", "--profile", "default"])
+            .env("ROUNDS_ROLE", "worker")
+            .env("ROUNDS_AGENT", "tester")
+            .env_remove("ROUNDS_CARD");
+        let daemon = queued.serve_session().unwrap().unwrap();
+        let reply = queued.output().unwrap();
+        assert_eq!(reply.status.code(), Some(7), "{reply:?}");
+        let pending: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(pending["schema"], "rounds.pending/1");
+        let job = pending["job_id"].as_str().unwrap();
+        let path = fixture.0.join("tmp/runs").join(job).join("result.json");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "queued build did not finish");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let built: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(built["status"], "pass");
+        assert_eq!(built["build"]["artifact"]["reused"], true);
+        drop(daemon);
+
         let import = fixture.0.join("tmp/toolchain").join(&toolchain);
         fs::create_dir_all(&import).unwrap();
         fs::write(import.join("MANIFEST"), "modified").unwrap();
@@ -543,6 +569,9 @@ switches = {}
 
         let fixture = Fixture::new("queue-cancel");
         let state = State::open(&fixture.0).unwrap();
+        state
+            .json("state/host.json", &serde_json::json!({"admission":"stopped"}))
+            .unwrap();
         let document: Document =
             serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
         state
@@ -621,7 +650,7 @@ switches = {}
         assert_eq!(rows.len(), 2);
         for row in rows {
             assert_eq!(row["exit_code"], 2);
-            assert!(row["job_id"].is_null());
+            assert_eq!(row["job_id"], id);
         }
     }
 
@@ -1057,12 +1086,9 @@ preserved = "{}"
         let test = Fixture::new("reservation");
         let state = State::open(&test.0).unwrap();
         let mirror = state.lock("mirror", Duration::ZERO).unwrap();
-        let mut start = test
-            .start("alice")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut command = test.start("alice");
+        let daemon = command.serve_session().unwrap().unwrap();
+        let mut start = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let reservation = state.tmp().join("state/locks/work-457-1.lock");
         let probe = || state.lock("scheduler", Duration::ZERO);
@@ -1107,7 +1133,8 @@ preserved = "{}"
             assert!(reservation.is_file());
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(result));
-        start.kill().unwrap();
+        drop(daemon);
+        let _ = start.kill();
         start.wait().unwrap();
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
@@ -1169,16 +1196,16 @@ preserved = "{}"
         let inputs = test.0.join("inputs");
         fs::create_dir(&staging).unwrap();
         assert!(Command::new("/usr/bin/mkfifo").arg(&inputs).status().unwrap().success());
-        let mut supervisor = test
-            .command("alice")
+        let mut command = test.command("alice");
+        command
             .env("ROUNDS_ROLE", "coordinator")
             .args(["toolchain", "import"])
             .arg(staging)
             .arg("--system-list")
             .arg(inputs)
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let daemon = command.serve_session().unwrap().unwrap();
+        let mut client = command.spawn().unwrap();
         let toolchains = test.0.join("tmp/toolchain");
         let start = Instant::now();
         let worker = loop {
@@ -1192,15 +1219,15 @@ preserved = "{}"
                 break worker;
             }
             if start.elapsed() >= Duration::from_secs(5) {
-                supervisor.kill().unwrap();
-                supervisor.wait().unwrap();
+                let _ = client.kill();
+                client.wait().unwrap();
                 panic!("worker did not create its import scratch directory");
             }
             std::thread::sleep(Duration::from_millis(25));
         };
         assert!(state.try_toolchain_lock().unwrap().is_none());
-        supervisor.kill().unwrap();
-        supervisor.wait().unwrap();
+        drop(daemon);
+        client.wait().unwrap();
 
         let start = Instant::now();
         let mut stopped = false;

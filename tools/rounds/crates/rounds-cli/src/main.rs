@@ -222,6 +222,10 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(64);
         }
+        #[cfg(target_os = "linux")]
+        [arg, root] if arg == toolchain::IMPORT_WORKER => {
+            return ExitCode::from(toolchain::import_worker(std::path::Path::new(root)));
+        }
         #[cfg(unix)]
         [arg, tail @ ..] if arg == OsStr::new(rounds_core::job::STEP_GATE) => {
             eprintln!("{}", rounds_core::job::step_gate(tail.iter().cloned()));

@@ -79,7 +79,7 @@ fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
         ),
         (&["run", "main", "--tests", "fixture", "--no-wait"], pending, 7),
         (&["run", "main", "--tests", "fixture"], result.clone(), 1),
-        (&["result", "show", JOB], result, 1),
+        (&["result", "show", JOB], result, 0),
     ];
     std::thread::scope(|scope| {
         let daemon = scope.spawn(|| {
@@ -151,4 +151,19 @@ fn cli_refuses_missing_and_stale_daemon_without_executing_locally() {
     for path in ["tmp/work", "tmp/jobs", "tmp/state/queue", "tmp/state/audit.jsonl"] {
         assert!(!fixture.0.join(path).exists(), "unexpected local output {path}");
     }
+}
+
+#[test]
+fn cli_refuses_direct_toolchain_worker_without_scheduler_parent() {
+    let fixture = Fixture::new("import-worker");
+    let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
+        .arg("--rounds-import-worker")
+        .arg(&fixture.0)
+        .env("ROUNDS_ROLE", "owner")
+        .env("ROUNDS_AGENT", "forged")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stderr, b"refused: expected the scheduler import supervisor\n");
+    assert!(!fixture.0.join("tmp/toolchain").exists());
 }

@@ -695,10 +695,19 @@ pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(3600);
 const IMPORT_SHUTDOWN_GRACE: Duration = Duration::from_secs(45);
 
 pub fn watch_import(command: &mut Command, timeout: Duration) -> io::Result<u8> {
+    watch_import_with_request(command, timeout, &[])
+}
+
+pub fn watch_import_with_request(command: &mut Command, timeout: Duration, request: &[u8]) -> io::Result<u8> {
     use std::os::unix::process::CommandExt as _;
     let start = Instant::now();
     let mut shutdown = None;
     let mut child = command.process_group(0).stdin(Stdio::piped()).spawn()?;
+    if let Err(error) = child.stdin.as_mut().expect("piped stdin").write_all(request) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     loop {
         if let Some(status) = child.try_wait()? {
             if shutdown.is_some() {

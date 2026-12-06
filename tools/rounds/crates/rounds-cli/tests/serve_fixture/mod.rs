@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 static DAEMONS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Daemon>>>> = LazyLock::new(Mutex::default);
 
-struct Daemon(Mutex<Child>);
+pub struct Daemon(Mutex<Child>);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -23,13 +23,14 @@ impl Drop for Daemon {
 }
 
 pub trait ServeFixture {
+    fn serve_session(&mut self) -> io::Result<Option<Arc<Daemon>>>;
     fn serve_output(&mut self) -> io::Result<Output>;
 }
 
 impl ServeFixture for Command {
-    fn serve_output(&mut self) -> io::Result<Output> {
+    fn serve_session(&mut self) -> io::Result<Option<Arc<Daemon>>> {
         let Some((root, role, subject)) = fixture_caller(self) else {
-            return self.output();
+            return Ok(None);
         };
         let state = State::open(&root)?;
         let token = rounds_core::sha256(format!("{}:{role}:{subject}", std::process::id()).as_bytes())?;
@@ -80,9 +81,13 @@ impl ServeFixture for Command {
             daemon
         };
         drop(daemons);
-        let output = self.env("ROUNDS_TOKEN", token).output();
-        drop(daemon);
-        output
+        self.env("ROUNDS_TOKEN", token);
+        Ok(Some(daemon))
+    }
+
+    fn serve_output(&mut self) -> io::Result<Output> {
+        let _daemon = self.serve_session()?;
+        self.output()
     }
 }
 

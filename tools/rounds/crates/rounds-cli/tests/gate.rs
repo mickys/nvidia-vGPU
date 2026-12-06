@@ -245,6 +245,47 @@ fn passed_tree_reuses_evidence_without_running_again() {
 }
 
 #[test]
+fn authenticated_background_gate_matches_waited_gate() {
+    let fixture = Fixture::new("queued-cache", MANIFESTS);
+    let waited = fixture.result(&[], 0);
+    let mut command = Command::new(fixture.installed.join("rounds"));
+    command
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "fixture")
+        .env_remove("ROUNDS_ROOT")
+        .env_remove("ROUNDS_CARD")
+        .args(["--json", "gate", "main", "--no-wait"]);
+    let _daemon = command.serve_session().unwrap().unwrap();
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let pending: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pending["schema"], "rounds.pending/1");
+    let id = pending["job_id"].as_str().unwrap();
+    let mut command = Command::new(fixture.installed.join("rounds"));
+    command
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "fixture")
+        .env_remove("ROUNDS_ROOT")
+        .env_remove("ROUNDS_CARD")
+        .args(["--json", "result", "show", id]);
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        let output = command.serve_output().unwrap();
+        if output.status.code() != Some(7) {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            break serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        }
+        assert!(Instant::now() < deadline, "queued gate did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(result["job_id"], id);
+    assert_eq!(result["status"], "pass");
+    assert_eq!(result["inputs"], waited["inputs"]);
+    assert_eq!(result["gate"]["suites"], waited["gate"]["suites"]);
+    assert_eq!(result["gate"]["cache"]["hit"], true);
+}
+
+#[test]
 fn corrupt_cache_entries_rerun_the_gate() {
     let fixture = Fixture::new("corrupt-cache", MANIFESTS);
     let first = fixture.result(&[], 0);
