@@ -38,6 +38,7 @@
 #include "vulkan_fake_kmt.hpp"
 #else
 #include <windows.h>
+#include "vulkan_native_probe.hpp"
 #endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
@@ -65,9 +66,19 @@ static unsigned section_failures;
 #define CHECK(expression) do { ++checks; if (!(expression)) { \
     ++failures; ++section_failures; \
     std::printf("FAIL [%s] line %d: %s\n", section, __LINE__, #expression); } } while (0)
+static int finish_probe(int code)
+{
+#ifdef OSVGPU_TEST_FAKE_KMT
+    std::fflush(stdout);
+    return code;
+#else
+    return probe_finish(stdout, code);
+#endif
+}
+
 #define REQUIRE(expression) do { ++checks; if (!(expression)) { \
     std::printf("FATAL [%s] line %d: %s\nRESULT fail\n", section, __LINE__, #expression); \
-    std::fflush(stdout); std::exit(1); } } while (0)
+    std::exit(finish_probe(1)); } } while (0)
 #define ROBUST(expression) do { ++robustness_checks; if (!(expression)) { \
     ++robustness_failures; ++section_failures; \
     std::printf("FAIL [%s] line %d: %s\n", section, __LINE__, #expression); } } while (0)
@@ -165,6 +176,8 @@ static void create_instance_and_pick(const char *loader_path, const char *icd_pa
     }
     GetModuleFileNameA(icd, module_path, MAX_PATH);
     std::printf("icd=%s\n", module_path);
+    if (probe_running_under_wine())
+        vulkan_probe::stop("native Vulkan on Wine", 2);
 #endif
     info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
@@ -737,7 +750,7 @@ struct Arena {
         // would have its source overwritten by seed().
         if (read_before_write[offset]) {
             std::printf("FATAL test error: byte %zu is read, then written\n", offset);
-            std::exit(1);
+            std::exit(finish_probe(1));
         }
         model[offset] = value;
         written[offset] = 1;
@@ -1826,25 +1839,26 @@ int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #ifdef OSVGPU_TEST_FAKE_KMT
-    const int profile_argument = 1;
     const char *loader_path = nullptr, *icd_path = nullptr;
     if (argc < 2) { std::puts("usage: <released|fixed|graphics|compute|both>"); return 2; }
+    const char *wanted = argv[1];
 #else
-    const int profile_argument = 3;
-    if (argc < 4) {
-        std::puts("usage: <vulkan-1.dll> <icd.dll> <released|fixed|graphics|compute|both> [--icd-direct]");
-        return 2;
-    }
-    const char *loader_path = argv[1], *icd_path = argv[2];
-    direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
+    vulkan_probe::Arguments args;
+    if (!vulkan_probe::parse_profiled_icd(argc, argv, args, direct_icd))
+        return vulkan_probe::finish("arguments", 2);
+    const char *loader_path = args.positional[0], *icd_path = args.positional[1];
+    const char *wanted = args.positional[2];
 #endif
-    const char *wanted = argv[profile_argument];
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
     else if (!std::strcmp(wanted, "graphics")) profile = profile_kind::graphics;
     else if (!std::strcmp(wanted, "compute")) profile = profile_kind::compute;
     else if (!std::strcmp(wanted, "both")) profile = profile_kind::both;
+#ifdef OSVGPU_TEST_FAKE_KMT
     else { std::puts("unknown profile"); return 2; }
+#else
+    else return vulkan_probe::finish("arguments", 2);
+#endif
 #ifdef OSVGPU_TEST_FAKE_KMT
     osvgpu_fake_kmt::released_miniport = profile == profile_kind::released;
     osvgpu_fake_kmt::graphics_miniport = has_graphics();
@@ -1883,5 +1897,5 @@ int main(int argc, char **argv)
     std::printf("robustness (invalid input) checks=%u failures=%u\n", robustness_checks,
         robustness_failures);
     std::printf("RESULT %s\n", failures || robustness_failures ? "fail" : "pass");
-    return failures || robustness_failures ? 1 : 0;
+    return finish_probe(failures || robustness_failures ? 1 : 0);
 }

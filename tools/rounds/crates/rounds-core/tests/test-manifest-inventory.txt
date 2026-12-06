@@ -144,7 +144,7 @@ test_vulkan_fragment_restriction.exe	unresolved; PT-21:  qualify native mode and
 test_vulkan_fragment_restriction_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_headless_surface.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_headless_surface_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
-test_vulkan_host_image_copy.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
+test_vulkan_host_image_copy.exe	unresolved; PT-24/#500: harness port; native loader and direct ICD parity needs the staged DLLs and matching trial profile.
 test_vulkan_host_image_copy_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_host_objects.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_host_objects_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.

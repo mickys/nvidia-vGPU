@@ -124,6 +124,12 @@ inline bool parse_debug_marker(int argc, char **argv, Arguments &args)
         value_is(argv[3], {"loader", "icd"}) && parse(argc, argv, {3}, args);
 }
 
+inline bool parse_profiled_icd(int argc, char **argv, Arguments &args, bool &direct)
+{
+    direct = argc == 5 && !std::strcmp(argv[4], "--icd-direct");
+    return parse(argc - (direct ? 1 : 0), argv, {3}, args);
+}
+
 inline bool parse_fragment(int argc, char **argv, Arguments &args)
 {
     return parse(argc, argv, {1, {"gating", "instance-dependency", "boxes", "core-mask", "static", "dynamic-rects",
