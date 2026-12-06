@@ -118,7 +118,7 @@ test_vulkan_catalog_sweep.exe	unresolved; PT-21:  generated catalogue sweep uses
 test_vulkan_clear_depth_stencil_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_compute_pipeline.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_compute_sync_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
-test_vulkan_copy_compat.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
+test_vulkan_copy_compat.exe	offline; vulkan-copy-compat-replay runs this program. linked Vulkan ICD fixture uses fake KMT and miniport.
 test_vulkan_core_basics.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_core_lifetime.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_debug_marker.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
