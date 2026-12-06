@@ -96,6 +96,34 @@ test-vulkan-native-probe-cli: $(pt24_vulkan_exes) $(BUILD)/osvgpu-vulkan-icd.dll
 		printf 'PASS %s CLI\n' "$$exe"; \
 	done
 
+.PHONY: test-vulkan-host-image-copy-cli
+test-vulkan-host-image-copy-cli: $(BUILD)/test_vulkan_host_image_copy.exe $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/libwinpthread-1.dll
+	@set -eu; \
+	exe="$(BUILD)/test_vulkan_host_image_copy.exe"; \
+	check() { \
+		expected=$$1; result=$$2; fatal=$$3; shift 3; \
+		status=0; output=$$(timeout 45s $(WINDOWS_TEST_RUNNER) "$$exe" "$$@") || status=$$?; \
+		output=$$(printf '%s' "$$output" | tr -d '\r'); \
+		tail=$$(printf '%s\n' "$$output" | tail -n 2); \
+		want=$$(printf '%s\nEXIT %s' "$$result" "$$expected"); \
+		if [ -n "$$fatal" ] && ! printf '%s\n' "$$output" | grep -Eq "^FATAL \\[setup\\] line [0-9]+: $$fatal$$"; then \
+			printf '%s [%s]: missing %s load diagnostic\n%s\n' "$$exe" "$$*" "$$fatal" "$$output" >&2; exit 1; \
+		fi; \
+		if [ "$$status" -ne "$$expected" ] || [ "$$tail" != "$$want" ]; then \
+			printf '%s [%s]: expected status %s and final lines:\n%s\ngot status %s and stdout:\n%s\n' \
+				"$$exe" "$$*" "$$expected" "$$want" "$$status" "$$output" >&2; exit 1; \
+		fi; \
+	}; \
+	check 2 'RESULT arguments FAIL' '' missing-loader.dll; \
+	check 2 'RESULT arguments FAIL' '' missing-loader.dll missing-icd.dll unknown; \
+	check 2 'RESULT arguments FAIL' '' missing-loader.dll missing-icd.dll fixed --unknown; \
+	check 2 'RESULT arguments FAIL' '' missing-loader.dll missing-icd.dll fixed --icd-direct --icd-direct; \
+	check 2 'RESULT arguments FAIL' '' missing-loader.dll missing-icd.dll fixed --reference warp; \
+	check 1 'RESULT fail' icd missing-loader.dll missing-icd.dll fixed; \
+	check 1 'RESULT fail' loader missing-loader.dll osvgpu-vulkan-icd.dll fixed; \
+	check 2 'RESULT native Vulkan on Wine FAIL' '' missing-loader.dll osvgpu-vulkan-icd.dll fixed --icd-direct; \
+	printf 'PASS Vulkan host-image copy CLI\n'
+
 $(BUILD)/test_vulkan_native_probe_cli_host: tests/test_vulkan_native_probe_cli.cpp tests/vulkan_native_probe.hpp tests/native_harness/harness.c tests/native_harness/harness.h
 	@mkdir -p "$(@D)"
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -c tests/native_harness/harness.c -o "$@.o"

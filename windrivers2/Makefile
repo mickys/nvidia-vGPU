@@ -1294,10 +1294,10 @@ $(BUILD)/test_vulkan_timestamp_fixture.exe: tests/test_vulkan_timestamp.cpp test
 .PHONY: vulkan-host-image-copy-test
 vulkan-host-image-copy-test: $(BUILD)/test_vulkan_host_image_copy.exe $(BUILD)/test_vulkan_host_image_copy_fixture.exe
 
-$(BUILD)/test_vulkan_host_image_copy.exe: tests/test_vulkan_host_image_copy.cpp Makefile
+$(BUILD)/test_vulkan_host_image_copy.exe: tests/test_vulkan_host_image_copy.cpp Makefile tests/vulkan_native_probe.hpp tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a"
 
 $(BUILD)/test_vulkan_host_image_copy_fixture.exe: tests/test_vulkan_host_image_copy.cpp tests/vulkan_fake_kmt.hpp tests/vulkan_fake_miniport.h $(VULKAN_FAKE_MINIPORT) src/um/osvgpu_vulkan_icd.cpp src/shader.c $(VULKAN_ICD_PARTS) src/um/osvgpu_vulkan_wddm.hpp include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h Makefile
 	mkdir -p "$(BUILD)"
