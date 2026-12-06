@@ -10,6 +10,8 @@ struct Recording {
     result: &'static str,
 }
 
+const LARGE_FRAMEBUFFER: &str = "vulkan-large-framebuffer-installed";
+
 const RECORDINGS: &[Recording] = &[
     Recording {
         manifest: "d3d10-default-sampler-empty-slot",
@@ -121,7 +123,7 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
 
     for manifest in manifests
         .into_iter()
-        .filter(|manifest| manifest.qualification.is_none())
+        .filter(|manifest| manifest.qualification.is_none() && manifest.name != LARGE_FRAMEBUFFER)
     {
         let recording = RECORDINGS
             .iter()
@@ -152,5 +154,40 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
                 manifest.name
             );
         }
+    }
+}
+
+#[test]
+fn pt24_large_framebuffer_judges_trial_14026_summary() {
+    let rounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest = load_plan_inputs(&rounds.join("../../windrivers2"))
+        .unwrap()
+        .into_iter()
+        .find(|manifest| manifest.name == LARGE_FRAMEBUFFER)
+        .expect("missing large framebuffer manifest");
+    let receipts = include_str!("../../../tests/fixtures/pt24/vulkan-raster-receipts.md");
+    let summary = "RESULT PASS: 6 groups, 51 checks";
+
+    for mode in ["installed", "direct-installed"] {
+        let heading = format!("## Large framebuffer ({mode})\n");
+        let (_, receipt) = receipts.split_once(&heading).unwrap();
+        let (_, block) = receipt.split_once("```text\n").unwrap();
+        let (block, _) = block.split_once("```").unwrap();
+        let stdout = block.strip_suffix("RUNNER_EXIT=0\n").unwrap();
+        assert_eq!(stdout.lines().last(), Some(summary));
+        // Retain the native output and translate the recorded process exit to
+        // the terminal line emitted by the current harness.
+        let stdout = format!("{stdout}EXIT 0\n");
+        let verdict = verdict::judge(&manifest, stdout.as_bytes(), Some(0), None);
+        assert_eq!(verdict.status, Status::Pass, "{mode}: {verdict:?}");
+
+        for count in [53, 55] {
+            let mutant = stdout.replace(summary, &format!("RESULT PASS: 6 groups, {count} checks"));
+            let verdict = verdict::judge(&manifest, mutant.as_bytes(), Some(0), None);
+            assert_eq!(verdict.status, Status::Fail, "{mode}, {count}: {verdict:?}");
+            assert!(verdict.exit_line_ok);
+            assert_eq!(verdict.unmatched_patterns, manifest.judged);
+        }
+        assert_eq!(manifest.judged, [format!("^{summary}$")]);
     }
 }

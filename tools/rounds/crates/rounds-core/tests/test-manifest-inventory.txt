@@ -154,7 +154,6 @@ test_vulkan_icd.exe	unresolved; PT-21:  establish the current native device and 
 test_vulkan_images.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_images_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_index_type_uint8.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
-test_vulkan_large_framebuffer.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_large_framebuffer_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_limit_values_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_linear_formats.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
