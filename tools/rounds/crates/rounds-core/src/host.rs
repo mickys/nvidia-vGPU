@@ -565,7 +565,6 @@ pub fn child_fingerprint(
 
 const RUNNER_CHANNEL: &str = concat!(
     "    <channel type='unix'>\n",
-    "      <source mode='bind'/>\n",
     "      <target type='virtio' name='org.osvgpu.runner.0'/>\n",
     "      <address type='virtio-serial' controller='0' bus='0' port='2'/>\n",
     "    </channel>\n",
@@ -956,7 +955,6 @@ mod tests {
             replay.finish().unwrap();
             let channel = concat!(
                 "    <channel type='unix'>\n",
-                "      <source mode='bind'/>\n",
                 "      <target type='virtio' name='org.osvgpu.runner.0'/>\n",
                 "      <address type='virtio-serial' controller='0' bus='0' port='2'/>\n",
                 "    </channel>\n",

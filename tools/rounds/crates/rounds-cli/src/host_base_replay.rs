@@ -946,7 +946,7 @@ fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
     );
     assert_eq!(
         result["xml_sha256_after"],
-        "94d114172c17df80926863ab01b13b956ef8a92fca5fe0bd5bd55b349441e01c"
+        "1574c89ba4b2897e968c6c3e78f23cae36e45d7b13795c87da502e70f581db12"
     );
     let partition = "<resource><partition>/machine/vgpuwork</partition></resource>";
     assert_eq!(fake.xml.matches(partition).count(), 1);
@@ -984,6 +984,36 @@ fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
         crate::run::managed::parse(&["slot", "define", "c04"].map(OsString::from)).unwrap(),
         crate::run::managed::Action::Define("c04")
     ));
+}
+
+#[test]
+fn slot_define_c04_replays_libvirt7_inactive_readback() {
+    const BEFORE: &str = include_str!("../../../tests/fixtures/host/c04-libvirt7-before.xml");
+    const AFTER: &str = include_str!("../../../tests/fixtures/host/c04-libvirt7-after.xml");
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.xml = BEFORE.to_owned();
+    fake.redefine_xml = Some(|_| AFTER.to_owned());
+
+    for job in [JOB, "child-20261204T161500Z-12345679"] {
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "define", "--slot", "c04", "--job", job],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, 0, "{result}");
+        let result = &result["data"];
+        assert_eq!(
+            result["xml_sha256_after"],
+            rounds_core::sha256(AFTER.as_bytes()).unwrap()
+        );
+        if job != JOB {
+            assert_eq!(result["xml_sha256_before"], result["xml_sha256_after"]);
+        }
+    }
+    assert_eq!(fake.definitions, 2);
 }
 
 #[test]
@@ -1060,7 +1090,7 @@ fn slot_define_records_and_hashes_normalized_readback() {
         assert!(xml.contains(partition));
         xml.replace(&format!("  {partition}\n"), "")
             .replace("  <os>", &format!("  {partition}\n  <os>"))
-            .replace("<source mode='bind'/>", "<source mode='bind' />")
+            .replace("name='org.osvgpu.runner.0'/>", "name='org.osvgpu.runner.0' />")
     });
     let (exit, result) = dispatch(
         &root.0,
@@ -1070,7 +1100,7 @@ fn slot_define_records_and_hashes_normalized_readback() {
     )
     .unwrap();
     assert_eq!(exit, 0);
-    assert!(fake.xml.contains("<source mode='bind' />"));
+    assert!(fake.xml.contains("name='org.osvgpu.runner.0' />"));
     let after = root.0.join(format!("evidence/jobs/{JOB}/c04/define/after.xml"));
     assert_eq!(fs::read_to_string(after).unwrap(), fake.xml);
     assert_eq!(
