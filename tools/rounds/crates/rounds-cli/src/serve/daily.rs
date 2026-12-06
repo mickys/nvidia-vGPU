@@ -41,16 +41,17 @@ pub(super) struct Daily {
 impl Daily {
     pub(super) fn installed() -> Result<Option<Self>, Error> {
         let rounds = std::env::current_exe()?.canonicalize()?;
-        if crate::local::installed_root(&rounds).is_none() {
-            return Ok(None);
-        }
         let source = match fs::read_to_string(rounds.with_file_name("config").join("rounds.toml")) {
             Ok(source) => source,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
         let config: toml::Value = toml::from_str(&source).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
-        let entries = Self::build_entries(&config)?;
+        let entries = if crate::local::installed_root(&rounds).is_some() {
+            Self::build_entries(&config)?
+        } else {
+            Vec::new()
+        };
         let gate_jobs = config
             .get("budget")
             .and_then(|budget| budget.get("build_jobs"))

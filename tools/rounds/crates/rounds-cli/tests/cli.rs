@@ -378,6 +378,7 @@ results = "exit"
         use rounds_core::{build, profile::Profiles};
 
         let fixture = Fixture::new("build-cache");
+        fs::write(fixture.0.join("tmp/test-admission-cpu"), "5\n").unwrap();
         let src = fixture.0.join("src");
         let driver = src.join("windrivers2");
         fs::create_dir(&driver).unwrap();
