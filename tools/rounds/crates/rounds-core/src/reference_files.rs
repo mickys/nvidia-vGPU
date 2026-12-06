@@ -7,9 +7,9 @@ use std::path::Path;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct OutputFile {
-    components: Vec<String>,
-    bytes: u64,
+pub(crate) struct OutputFile {
+    pub(crate) components: Vec<String>,
+    pub(crate) bytes: u64,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -20,7 +20,7 @@ fn valid_component(name: &str) -> bool {
     !name.is_empty() && !name.ends_with(['.', ' ']) && !name.contains(['\\', '/', ':', '\0'])
 }
 
-fn inspect(root: &Path) -> io::Result<Vec<OutputFile>> {
+pub(crate) fn inspect(root: &Path) -> io::Result<Vec<OutputFile>> {
     fn walk(path: &Path, components: &mut Vec<String>, files: &mut Vec<OutputFile>) -> io::Result<()> {
         for entry in fs::read_dir(path)? {
             let entry = entry?;

@@ -6,6 +6,7 @@ use crate::binding::{self, DriverFiles, HashReply, TestBinary};
 use crate::job::Job;
 use crate::manifests::{self, TestManifest};
 use crate::queue::SlotBackend;
+use crate::reference_files::GuestOutputs;
 use crate::result::{
     self, BoundHost, Evidence, InfraEvent, Pending, RunBlock, Status, StepTiming, TestStatus, TestVerdict,
 };
@@ -13,13 +14,12 @@ use crate::runner_client::{Client, Transfers};
 use crate::runner_session::ErrorCode;
 use crate::state::{State, invalid, utc_now};
 use crate::verdict;
+use crate::{reference_cache, reference_identity};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-#[cfg(any(test, target_os = "linux"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub mod firefox;
@@ -955,7 +955,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return self.qualification_test(index, package, child, plan, start);
         }
         let mut evidence = Vec::new();
-        let result = self.invoke_test(manifest, package, child, &mut evidence);
+        let result = self.invoke_test(index, manifest, package, child, &mut evidence);
         let cancelled = self.job.cancellation_requested()?;
         let test = &mut self.block.tests[index];
         test.evidence = evidence;
@@ -993,6 +993,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
 
     fn invoke_test(
         &mut self,
+        index: usize,
         manifest: &TestManifest,
         package: &Package,
         child: &Child,
@@ -1003,35 +1004,20 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return Ok(None);
         }
         self.precondition(manifest, package, child, None)?;
-        let reference = match manifest.reference {
-            manifests::Reference::None => None,
-            kind => {
-                self.boundary("reference")?;
-                let defaults = vec![
-                    "--reference".into(),
-                    match kind {
-                        manifests::Reference::Warp => "warp",
-                        _ => "basic-render",
-                    }
-                    .into(),
-                ];
-                let args = if manifest.reference_args.is_empty() {
-                    &defaults
-                } else {
-                    &manifest.reference_args
-                };
-                let reference = self.exec(manifest, package, args, &format!("{prefix}/reference"), evidence, None)?;
-                let mut reference_manifest = manifest.clone();
-                reference_manifest.expected_exit = Some(0);
-                reference_manifest.legacy_exit_line = Some(true);
-                if judge_prerequisite(&reference_manifest, &reference).status != verdict::Status::Pass {
-                    return Err(StepError::infra("reference capture failed"));
-                }
-                Some(reference)
-            }
+        let (reference, env, deadline) = if manifest.reference == manifests::Reference::None {
+            self.boundary("test")?;
+            (None, None, None)
+        } else {
+            self.boundary("reference")?;
+            let job_id = self.job.result_mut().job_id.clone();
+            let outputs = GuestOutputs::new(&self.runner()?.hello.work_volume, &job_id, &manifest.name)?;
+            let entry = self.reference(index, manifest, package, &outputs, evidence)?;
+            self.boundary("test")?;
+            let end = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
+            let env = outputs.prepare_test(self.runner()?, Some(&entry.files), end)?;
+            (Some(entry.capture), Some(env), Some(end))
         };
-        self.boundary("test")?;
-        let capture = self.exec(manifest, package, &[], &prefix, evidence, None)?;
+        let capture = self.exec(manifest, package, env.as_ref(), &prefix, evidence, deadline)?;
         let checked = verdict::judge(
             manifest,
             &capture.stdout,
@@ -1041,7 +1027,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 .map(|reference| verdict::Capture {
                     stdout: &reference.stdout,
                     stderr: &reference.stderr,
-                    exit_code: reference.exit.and_then(|exit| exit.try_into().ok()),
+                    exit_code: Some(reference.exit_code),
                 })
                 .as_ref(),
         );
@@ -1053,6 +1039,140 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .join("\n");
         evidence.push(self.evidence(format!("{prefix}/judged.txt"), judged.as_bytes(), "log")?);
         Ok(Some(checked))
+    }
+
+    fn reference(
+        &mut self,
+        index: usize,
+        manifest: &TestManifest,
+        package: &Package,
+        outputs: &GuestOutputs,
+        evidence: &mut Vec<String>,
+    ) -> StepResult<reference_cache::Entry> {
+        let (artifact_path, path) = test_program(manifest, package)?;
+        let mut measured = manifest.clone();
+        if manifest.reference_args.is_empty() {
+            let kind = match manifest.reference {
+                manifests::Reference::Warp => "warp",
+                manifests::Reference::BasicRender => "basic-render",
+                manifests::Reference::None => return Err(invalid("missing reference kind").into()),
+            };
+            measured.args.extend(["--reference".into(), kind.into()]);
+        } else {
+            measured.args.extend(manifest.reference_args.iter().cloned());
+        }
+        measured.expected_exit = Some(0);
+        measured.legacy_exit_line = Some(true);
+        let identity = reference_identity::resolve(self.runner()?, path, manifest.reference, manifest.session)?;
+        let state = self.dispatch.state;
+        let key = if let Some(identity) = identity {
+            let binary = package
+                .artifact
+                .files
+                .iter()
+                .find(|file| file.path == artifact_path)
+                .ok_or_else(|| invalid("missing bound reference executable"))?;
+            Some(
+                reference_cache::key(reference_cache::KeyInput {
+                    binary_sha256: &binary.sha256,
+                    argv: &measured.args,
+                    windows_build: reference_windows_build(&identity.windows_build)?,
+                    kind: identity.kind,
+                    description: &identity.description,
+                    vendor_id: identity.vendor_id,
+                    device_id: identity.device_id,
+                    session: identity.session,
+                })?
+                .0,
+            )
+        } else {
+            None
+        };
+        let prefix = format!("evidence/tests/{}/reference", manifest.name);
+        if let Some(key) = &key
+            && let Some(entry) = reference_cache::lookup(state, key)?
+        {
+            evidence.push(self.evidence(format!("{prefix}/stdout.txt"), &entry.capture.stdout, "log")?);
+            evidence.push(self.evidence(format!("{prefix}/stderr.txt"), &entry.capture.stderr, "log")?);
+            self.reference_exit(&prefix, Some(entry.capture.exit_code), evidence)?;
+            if judge_without_reference(&measured, &entry.capture.stdout, Some(entry.capture.exit_code)).status
+                != verdict::Status::Pass
+            {
+                return Err(StepError::infra("cached reference capture failed"));
+            }
+            self.bind_reference(index, key, true)?;
+            return Ok(entry);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
+        let env = outputs.prepare_reference(self.runner()?, deadline)?;
+        let capture = self.exec(&measured, package, Some(&env), &prefix, evidence, Some(deadline))?;
+        let exit = capture.exit.and_then(|code| i32::try_from(code).ok());
+        self.reference_exit(&prefix, exit, evidence)?;
+        let accepted = judge_without_reference(&measured, &capture.stdout, exit).status == verdict::Status::Pass;
+        let files = state.path(self.job.scratch().join(format!("reference-{}", manifest.name)))?;
+        fs::create_dir_all(files.parent().expect("reference scratch parent"))?;
+        if capture.exit.is_some() {
+            outputs.collect(self.runner()?, &files, deadline)?;
+        }
+        if !accepted {
+            if files.is_dir() {
+                self.retain_reference_files(&prefix, &files, evidence)?;
+            }
+            return Err(StepError::infra("reference capture failed"));
+        }
+
+        let capture = reference_cache::Capture {
+            stdout: capture.stdout,
+            stderr: capture.stderr,
+            exit_code: 0,
+        };
+        if let Some(key) = key {
+            let job_id = &self.job.result_mut().job_id;
+            let entry = reference_cache::publish(state, &key, job_id, &capture, Some(&files))?;
+            self.bind_reference(index, &key, false)?;
+            Ok(entry)
+        } else {
+            Ok(reference_cache::Entry { capture, files })
+        }
+    }
+
+    fn reference_exit(&mut self, prefix: &str, exit: Option<i32>, evidence: &mut Vec<String>) -> io::Result<()> {
+        evidence.push(self.evidence(format!("{prefix}/exit.txt"), format!("{exit:?}\n").as_bytes(), "log")?);
+        Ok(())
+    }
+
+    fn retain_reference_files(&mut self, prefix: &str, files: &Path, evidence: &mut Vec<String>) -> io::Result<()> {
+        let state = self.dispatch.state;
+        let directory = self.run_dir();
+        let prefix = format!("{prefix}/files");
+        let target = state.path(directory.join(&prefix))?;
+        let mut entries = Vec::new();
+        for file in crate::reference_files::inspect(files)? {
+            let source: PathBuf = file.components.iter().collect();
+            entries.push(Evidence {
+                path: format!("{prefix}/{}", file.components.join("/")),
+                sha256: crate::sha256_file(files.join(source))?,
+                bytes: file.bytes,
+                kind: "capture".into(),
+            });
+        }
+        fs::rename(files, target)?;
+        evidence.extend(entries.iter().map(|entry| entry.path.clone()));
+        self.job.result_mut().evidence.extend(entries);
+        Ok(())
+    }
+
+    fn bind_reference(&mut self, index: usize, key: &str, reused: bool) -> io::Result<()> {
+        let mut binding = self.job.result_mut().binding_block()?;
+        if !binding.reference_capture_keys.iter().any(|bound| bound == key) {
+            binding.reference_capture_keys.push(key.into());
+            self.job.record_binding(&binding)?;
+        }
+        let reference = &mut self.block.tests[index].reference;
+        reference.capture_key = Some(key.into());
+        reference.reused = reused;
+        Ok(())
     }
 
     fn plan_steps(
@@ -1073,7 +1193,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 let capture = self.exec(
                     prerequisite,
                     package,
-                    &[],
+                    None,
                     &format!("{prefix}/prerequisite-{name}"),
                     evidence,
                     deadline,
@@ -1180,20 +1300,12 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         &mut self,
         manifest: &TestManifest,
         package: &Package,
-        extra: &[String],
+        env: Option<&BTreeMap<String, String>>,
         prefix: &str,
         evidence: &mut Vec<String>,
         deadline: Option<Instant>,
     ) -> StepResult<Capture> {
-        let program = manifest
-            .program
-            .as_deref()
-            .ok_or_else(|| invalid("missing test program"))?;
-        let path = package
-            .test_paths
-            .get(&format!("tests/{program}"))
-            .ok_or_else(|| invalid(format!("missing staged test {program}")))?;
-        let args: Vec<_> = manifest.args.iter().chain(extra).collect();
+        let (_, path) = test_program(manifest, package)?;
         let cwd = path
             .rsplit_once('\\')
             .map(|(dir, _)| dir)
@@ -1204,7 +1316,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             exit: None,
         };
         let args = json!({
-            "path":path,"args":args,"env":{"ROUNDS_OUT_DIR":cwd},"cwd":cwd,"session":session(manifest.session),"stdin":null,
+            "path":path,"args":manifest.args,"env":env.map_or_else(|| json!({"ROUNDS_OUT_DIR":cwd}), |env| json!(env)),
+            "cwd":cwd,"session":session(manifest.session),"stdin":null,
         });
         let transfers = Transfers {
             stdout: Some(&mut capture.stdout),
@@ -1463,16 +1576,42 @@ fn response(reply: io::Result<Result<Value, crate::runner_client::Refusal>>) -> 
     })
 }
 
+fn test_program<'a>(manifest: &TestManifest, package: &'a Package) -> io::Result<(&'a str, &'a str)> {
+    let program = manifest
+        .program
+        .as_deref()
+        .ok_or_else(|| invalid("missing test program"))?;
+    package
+        .test_paths
+        .get_key_value(&format!("tests/{program}"))
+        .map(|(artifact, guest)| (artifact.as_str(), guest.as_str()))
+        .ok_or_else(|| invalid(format!("missing staged test {program}")))
+}
+
+fn reference_windows_build(build: &str) -> io::Result<[u32; 4]> {
+    let fields = build
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("invalid reference Windows build"))?;
+    fields
+        .try_into()
+        .map_err(|_| invalid("reference Windows build must have four components"))
+}
+
 fn judge_prerequisite(manifest: &TestManifest, capture: &Capture) -> verdict::Verdict {
+    judge_without_reference(
+        manifest,
+        &capture.stdout,
+        capture.exit.and_then(|exit| exit.try_into().ok()),
+    )
+}
+
+fn judge_without_reference(manifest: &TestManifest, stdout: &[u8], exit: Option<i32>) -> verdict::Verdict {
     let mut manifest = manifest.clone();
     manifest.reference = manifests::Reference::None;
     manifest.compare.clear();
-    verdict::judge(
-        &manifest,
-        &capture.stdout,
-        capture.exit.and_then(|exit| exit.try_into().ok()),
-        None,
-    )
+    verdict::judge(&manifest, stdout, exit, None)
 }
 
 #[cfg(test)]
