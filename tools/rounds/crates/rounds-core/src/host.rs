@@ -549,7 +549,7 @@ pub fn child_fingerprint(
                 let parent = backing(commands, &path)?;
                 let expected = base.as_ref().map(|base| base.join(name));
                 valid_backing &= parent.is_some() && parent == expected;
-                json!({"device":meta.dev(), "inode":meta.ino(), "backing":parent})
+                json!({"inode":meta.ino(), "backing":parent})
             }
             Ok(_) => return Err(io::Error::other(format!("unexpected child disk type: {name}"))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,

@@ -443,6 +443,41 @@ fn guarded_dispatch(
     }
     let dir = lifecycle::slot_dir(root, slot)?;
     let _slot = lifecycle::lock(&dir.join("slot.json"), timeout, cancelled)?;
+    guarded_child_step(
+        commands,
+        expected,
+        read_only,
+        |commands| sample_child(root, commands, cancelled, slot),
+        |commands| dispatch_inner(root, args, commands, cancelled, true),
+    )
+}
+
+// A Linux device number can change on reboot. Strip it only from overlay
+// identities so a stored pre-upgrade fingerprint still protects the child.
+fn same_child_identity(expected: &str, observed: &str) -> bool {
+    fn stable_identity(fingerprint: &str) -> Option<Value> {
+        let mut value: Value = serde_json::from_str(fingerprint).ok()?;
+        for disk in value.get_mut("disks")?.as_array_mut()? {
+            if let Some(identity) = disk.get_mut("identity").and_then(Value::as_object_mut) {
+                identity.remove("device");
+            }
+        }
+        Some(value)
+    }
+
+    match (stable_identity(expected), stable_identity(observed)) {
+        (Some(expected), Some(observed)) => expected == observed,
+        _ => false,
+    }
+}
+
+fn guarded_child_step<C>(
+    commands: &mut C,
+    expected: Option<&str>,
+    read_only: bool,
+    mut sample: impl FnMut(&mut C) -> io::Result<(String, bool)>,
+    dispatch: impl FnOnce(&mut C) -> io::Result<(u8, Value)>,
+) -> io::Result<(u8, Value)> {
     let refusal = |observed: String| {
         (
             2,
@@ -450,11 +485,11 @@ fn guarded_dispatch(
             "foreign_change":{"expected":expected,"observed":observed}}),
         )
     };
-    let (before, valid_backing) = sample_child(root, commands, cancelled, slot)?;
-    if !valid_backing || expected.is_some_and(|expected| expected != before) {
+    let (before, valid_backing) = sample(commands)?;
+    if !valid_backing || expected.is_some_and(|expected| !same_child_identity(expected, &before)) {
         return Ok(refusal(before));
     }
-    let (exit, mut data) = match dispatch_inner(root, args, commands, cancelled, true) {
+    let (exit, mut data) = match dispatch(commands) {
         Ok(result) => result,
         Err(error) => {
             let (exit, envelope) = response(Err(error));
@@ -468,7 +503,7 @@ fn guarded_dispatch(
     let after = if read_only || exit == 64 {
         before
     } else {
-        let (after, valid_backing) = sample_child(root, commands, cancelled, slot)?;
+        let (after, valid_backing) = sample(commands)?;
         if !valid_backing {
             return Ok(refusal(after));
         }
