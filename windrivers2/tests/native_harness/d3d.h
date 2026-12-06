@@ -14,6 +14,9 @@
 extern "C" {
 #endif
 
+// Returns -1 for normal invocations, otherwise the identity-only process exit code.
+int probe_reference_identity(int argc, char **argv);
+
 // For probes that need the ordinal before creation, or create a D3D9Ex device.
 HRESULT probe_d3d9_select(IDirect3D9 *runtime, enum probe_adapter kind, UINT *ordinal);
 bool probe_d3d9_verify(IDirect3DDevice9 *device, enum probe_adapter kind, UINT ordinal);

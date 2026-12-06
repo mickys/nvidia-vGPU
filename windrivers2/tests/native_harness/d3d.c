@@ -4,6 +4,7 @@
 #include "d3d.h"
 
 #include <dxgi1_4.h>
+#include <string.h>
 
 static bool reference_runtime(enum probe_adapter kind)
 {
@@ -65,6 +66,28 @@ static HRESULT select_dxgi(enum probe_adapter kind, IDXGIAdapter1 **out,
         fprintf(stderr, "adapter: %ls %04x:%04x\n", description->Description,
                 description->VendorId, description->DeviceId);
     return hr;
+}
+
+int probe_reference_identity(int argc, char **argv)
+{
+    if (argc != 3 || strcmp(argv[1], "--reference-identity"))
+        return -1;
+
+    enum probe_adapter kind;
+    if (!strcmp(argv[2], "warp"))
+        kind = PROBE_WARP;
+    else if (!strcmp(argv[2], "basic-render"))
+        kind = PROBE_BASIC_RENDER;
+    else
+        return 2;
+
+    IDXGIAdapter1 *adapter;
+    DXGI_ADAPTER_DESC1 desc;
+    if (FAILED(select_dxgi(kind, &adapter, &desc)) || !adapter)
+        return 2;
+    IDXGIAdapter1_Release(adapter);
+    printf("%ls\n%04x:%04x\n", desc.Description, desc.VendorId, desc.DeviceId);
+    return 0;
 }
 
 static bool verify_dxgi(IUnknown *device, enum probe_adapter kind, const LUID *wanted)

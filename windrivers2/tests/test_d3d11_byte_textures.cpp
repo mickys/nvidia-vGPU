@@ -1372,6 +1372,9 @@ static int base_cases(probe_adapter adapter)
 
 int main(int argc, char **argv)
 {
+    const int identity = probe_reference_identity(argc, argv);
+    if (identity >= 0) return identity;
+
     arguments args;
     probe_options options;
     if (!probe_parse(argc, argv, parse_mode, &args, &options) ||
