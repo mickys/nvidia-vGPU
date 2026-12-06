@@ -8,6 +8,7 @@ pub mod catgen;
 pub mod desktop_qualification;
 pub mod r#gen;
 pub mod png;
+pub mod reference_identity;
 pub mod ringlog;
 pub mod runner_check;
 pub mod runner_client;

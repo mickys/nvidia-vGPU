@@ -293,6 +293,9 @@ static int parse_warp(int, char *const argv[], void *data)
 
 int main(int argc, char **argv)
 {
+    const int identity = probe_reference_identity(argc, argv);
+    if (identity >= 0) return identity;
+
     bool warp_alias = false;
     probe_options options;
     if (!probe_parse(argc, argv, parse_warp, &warp_alias, &options) ||
