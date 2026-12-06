@@ -436,24 +436,32 @@ impl Journal {
         }
     }
 
-    fn check_health(&mut self) -> io::Result<()> {
-        if Instant::now() < self.next_probe {
+    fn status(edi: &Edi) -> io::Result<Value> {
+        let reply = edi.request(&["status"], &[], Duration::from_secs(15))?;
+        if reply.exit != 0 {
+            return Err(io::Error::other("host status failed"));
+        }
+        Ok(reply.data)
+    }
+
+    fn check_health(
+        &mut self,
+        now: Instant,
+        silent: bool,
+        status: impl FnOnce(&Edi) -> io::Result<Value>,
+    ) -> io::Result<()> {
+        if !silent && now < self.next_probe {
             return Ok(());
         }
-        self.next_probe = Instant::now() + Duration::from_secs(60);
-        let status = self
-            .edi
-            .request(&["status"], &[], Duration::from_secs(15))
-            .and_then(|reply| {
-                if reply.exit != 0 {
-                    return Err(io::Error::other("host status failed"));
-                }
-                Ok(reply.data)
-            });
+        self.next_probe = now + Duration::from_secs(60);
+        let status = status(&self.edi);
         let status = match status {
             Ok(status) => {
                 self.failed_probes = 0;
                 status
+            }
+            Err(_) if silent => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "journal follow silent"));
             }
             Err(error) => {
                 self.failed_probes += 1;
@@ -519,11 +527,25 @@ impl Journal {
         if self.stream.is_none() {
             self.begin_follow()?;
         }
-        if self.last_row.elapsed() >= Duration::from_secs(30) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "journal follow silent"));
-        }
-        let Some(row) = self.line()? else { return Ok(None) };
-        self.last_row = Instant::now();
+        let row = self.line()?;
+        self.poll_row(row, Instant::now, Self::status)
+    }
+
+    fn poll_row(
+        &mut self,
+        row: Option<Value>,
+        now: impl Fn() -> Instant,
+        status: impl FnOnce(&Edi) -> io::Result<Value>,
+    ) -> io::Result<Option<Row>> {
+        let at = now();
+        let Some(row) = row else {
+            if at.duration_since(self.last_row) >= Duration::from_secs(30) {
+                self.check_health(at, true, status)?;
+                self.last_row = now();
+            }
+            return Ok(None);
+        };
+        self.last_row = at;
         if let Some(cursor) = row["__CURSOR"].as_str() {
             self.cursor = cursor.into();
         }
@@ -563,8 +585,17 @@ impl Feed for Journal {
     }
 
     fn next(&mut self) -> io::Result<Option<Row>> {
-        self.check_health()?;
-        match self.poll() {
+        self.check_health(Instant::now(), false, Self::status)?;
+        self.poll_with_reconnect(Self::poll)
+    }
+}
+
+impl Journal {
+    fn poll_with_reconnect(
+        &mut self,
+        poll: impl FnOnce(&mut Self) -> io::Result<Option<Row>>,
+    ) -> io::Result<Option<Row>> {
+        match poll(self) {
             Ok(row) => Ok(row),
             Err(error) if error.kind() != io::ErrorKind::InvalidInput && self.reconnects < 3 => {
                 self.reconnects += 1;
@@ -580,6 +611,85 @@ impl Feed for Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn journal_replay(start: Instant) -> Journal {
+        Journal {
+            edi: Edi::runner_check(),
+            stream: None,
+            slots: BTreeMap::new(),
+            boot: Some("initial".into()),
+            cursor: "boot".into(),
+            boundary: None,
+            since_us: 0,
+            partial: Vec::new(),
+            last_row: start,
+            reconnects: 0,
+            next_probe: start + Duration::from_secs(60),
+            failed_probes: 0,
+        }
+    }
+
+    #[test]
+    fn quiet_journal_continues_after_healthy_probe() {
+        let start = Instant::now();
+        let mut journal = journal_replay(start);
+        let quiet = start + Duration::from_secs(31);
+        let result = journal.poll_with_reconnect(|journal| {
+            journal.poll_row(
+                None,
+                || quiet,
+                |_| Ok(serde_json::json!({"manager_state": "active", "boot": "initial"})),
+            )
+        });
+        assert!(result.unwrap().is_none());
+        assert_eq!(journal.last_row, quiet, "successful probe restarts the silence timer");
+        assert_eq!(journal.reconnects, 0);
+        assert!(
+            journal
+                .poll_row(None, || quiet + Duration::from_secs(29), |_| panic!("unexpected probe"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn quiet_journal_with_failed_probe_exhausts_reconnects() {
+        let start = Instant::now();
+        let mut journal = journal_replay(start);
+        for attempt in 0..=3 {
+            // A re-established follower starts a fresh silence interval.
+            journal.last_row = start + Duration::from_secs(31 * attempt);
+            let quiet = journal.last_row + Duration::from_secs(31);
+            let result = journal
+                .poll_with_reconnect(|journal| journal.poll_row(None, || quiet, |_| Err(io::Error::other("offline"))));
+            if attempt < 3 {
+                assert!(result.unwrap().is_none());
+            } else {
+                let error = result.err().expect("journal must report instability");
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(error.to_string(), "journal follow silent");
+            }
+        }
+    }
+
+    #[test]
+    fn quiet_journal_with_changed_boot_reports_instability_immediately() {
+        let start = Instant::now();
+        let mut journal = journal_replay(start);
+        let quiet = start + Duration::from_secs(31);
+        let result = journal.poll_with_reconnect(|journal| {
+            journal.poll_row(
+                None,
+                || quiet,
+                |_| Ok(serde_json::json!({"manager_state": "active", "boot": "rebooted"})),
+            )
+        });
+        assert_eq!(
+            result.err().expect("reboot must report instability").to_string(),
+            "journal host rebooted"
+        );
+        assert_eq!(journal.reconnects, 0);
+    }
 
     #[test]
     fn relay_uses_bidirectional_stdio_and_honors_deadline() {
