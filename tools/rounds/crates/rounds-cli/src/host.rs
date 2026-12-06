@@ -142,8 +142,35 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
     exit
 }
 
+// The sampled cursor must also be visible in the follower's stream.
+const JOURNAL_MATCHES: [&str; 3] = ["_TRANSPORT=kernel", "+", "SYSLOG_IDENTIFIER=nvidia-vgpu-mgr"];
+
+fn journal_tail_argv() -> Vec<&'static str> {
+    let mut argv = vec![
+        "journalctl",
+        "--boot",
+        "--no-pager",
+        "--output=json",
+        "--lines=1",
+        "--output-fields=__CURSOR",
+    ];
+    argv.extend(JOURNAL_MATCHES);
+    argv
+}
+
+fn journal_follower(cursor: &str) -> std::process::Command {
+    use std::process::Command;
+    let mut command = Command::new("journalctl");
+    command.args(["--boot", "--follow", "--no-pager", "--output=json", "--lines=all"]);
+    if cursor != "boot" {
+        command.arg(format!("--after-cursor={cursor}"));
+    }
+    command.args(JOURNAL_MATCHES);
+    command
+}
+
 fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     if cursor != "boot"
         && (cursor.is_empty()
             || cursor.len() > 1024
@@ -164,17 +191,7 @@ fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
         })
         .collect::<io::Result<std::collections::BTreeMap<_, _>>>()?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    let tail = Live.run_with_timeout(
-        &[
-            "journalctl",
-            "--boot",
-            "--no-pager",
-            "--output=json",
-            "--lines=1",
-            "--output-fields=__CURSOR",
-        ],
-        Duration::from_secs(15),
-    )?;
+    let tail = Live.run_with_timeout(&journal_tail_argv(), Duration::from_secs(15))?;
     if tail.exit != Some(0) {
         return Err(io::Error::other("cannot read journal tail"));
     }
@@ -189,11 +206,7 @@ fn journal_follow(root: &Path, cursor: &str) -> io::Result<()> {
                 .to_owned(),
         )
     };
-    let mut command = Command::new("journalctl");
-    command.args(["--boot", "--follow", "--no-pager", "--output=json", "--lines=all"]);
-    if cursor != "boot" {
-        command.arg(format!("--after-cursor={cursor}"));
-    }
+    let mut command = journal_follower(cursor);
     // Read-only journal stream. EOF on SSH stdin ends the remote follower.
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     println!("{}", json!({"slots": slots, "boot": boot.trim(), "tail": tail}));
@@ -1174,6 +1187,34 @@ fn start_response(
 mod tests {
     use super::*;
     use rounds_core::exchange::Exchange;
+
+    #[test]
+    fn journal_tail_and_follower_argv() {
+        assert_eq!(
+            journal_tail_argv(),
+            [
+                "journalctl",
+                "--boot",
+                "--no-pager",
+                "--output=json",
+                "--lines=1",
+                "--output-fields=__CURSOR",
+                "_TRANSPORT=kernel",
+                "+",
+                "SYSLOG_IDENTIFIER=nvidia-vgpu-mgr",
+            ]
+        );
+        for cursor in ["boot", "s=abc;i=123"] {
+            let command = journal_follower(cursor);
+            let mut expected = vec!["--boot", "--follow", "--no-pager", "--output=json", "--lines=all"];
+            if cursor != "boot" {
+                expected.push("--after-cursor=s=abc;i=123");
+            }
+            expected.extend(["_TRANSPORT=kernel", "+", "SYSLOG_IDENTIFIER=nvidia-vgpu-mgr"]);
+            assert_eq!(command.get_program(), "journalctl");
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
 
     struct Domains;
 
