@@ -20,6 +20,9 @@ pub type Response = io::Result<Result<Reply, Refusal>>;
 pub trait Runner {
     fn open(&mut self) -> io::Result<Hello>;
     fn close(&mut self);
+    fn prepare_console(&mut self, _hello: &mut Hello) -> io::Result<()> {
+        Ok(())
+    }
     fn call(&mut self, call: Call, upload: Option<&[u8]>) -> Response;
     fn cold_start(&mut self) -> io::Result<()>;
     fn install(&mut self) -> io::Result<Result<(), String>>;
@@ -38,6 +41,8 @@ pub struct Case {
 pub struct Report {
     pub cases: Vec<Case>,
     pub hello: Value,
+    #[serde(skip)]
+    pub infra_kind: Option<&'static str>,
 }
 
 enum Problem {
@@ -123,6 +128,7 @@ pub fn run(
     let mut report = Report {
         cases: Vec::new(),
         hello: json!({}),
+        infra_kind: None,
     };
     let mut status = Status::Pass;
     let mut hello = None;
@@ -161,7 +167,7 @@ pub fn run(
                 None
             })
         } else {
-            let identity = hello.as_ref().expect("hello checked before cases");
+            let identity = hello.as_mut().expect("hello checked before cases");
             if name == "cycle" {
                 cold_cycle(runner, identity, expected_sha, expected_build).map(|value| {
                     hello = Some(value);
@@ -169,7 +175,18 @@ pub fn run(
                     None
                 })
             } else {
-                check(runner, name, job, identity, &mut desktop)
+                let prepared = if name == "exec-interactive" {
+                    runner.prepare_console(identity).inspect_err(|error| {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            report.infra_kind = Some("timeout");
+                        }
+                    })
+                } else {
+                    Ok(())
+                };
+                prepared
+                    .map_err(Problem::from)
+                    .and_then(|()| check(runner, name, job, identity, &mut desktop))
             }
         };
         let (case_status, detail) = match result {
