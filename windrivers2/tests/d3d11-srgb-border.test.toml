@@ -1,0 +1,24 @@
+# Trial 6308, card #154. The probe opens Microsoft WARP in-process.
+schema = 1
+name = "d3d11-srgb-border"
+program = "test_d3d11_srgb_border.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 240
+risk = "user-mode"
+judged = [
+    '^DONE$',
+    '^RESULT measurements PASS$',
+    '^regions vgpu border vs warp border: edge pixels=3520 over_1=[0-9]+ max=[0-9]+; interior pixels=576 over_1=[0-9]+ max=[0-9]+$',
+]
+cards = [154, 386]
+cold = false
+steps = []
+collectors = []
