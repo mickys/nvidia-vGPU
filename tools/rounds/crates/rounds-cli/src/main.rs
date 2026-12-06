@@ -34,6 +34,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds result post <job> [--card <card>]",
     "rounds result verify <job>",
     "rounds migration check [--cutover] [--tree <tree>]",
+    "rounds migration list [--open] [--tree <tree>]",
     "rounds --version",
     "rounds status",
     #[cfg(target_os = "linux")]
@@ -43,6 +44,7 @@ const COMMAND_HELP: &[&str] = &[
     "rounds gc [--apply] [--report]",
     "rounds serve",
     "rounds recover --retry <job-id>",
+    "rounds mcp",
     #[cfg(target_os = "linux")]
     "rounds child reset <slot>",
     #[cfg(target_os = "linux")]
@@ -82,6 +84,8 @@ mod handoff;
 mod host;
 #[cfg(unix)]
 mod local;
+#[cfg(unix)]
+mod mcp;
 #[cfg(target_os = "linux")]
 mod merge;
 #[cfg(unix)]

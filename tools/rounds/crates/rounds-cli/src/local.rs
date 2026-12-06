@@ -54,6 +54,10 @@ enum Command<'a> {
         tree: &'a str,
         cutover: bool,
     },
+    MigrationList {
+        tree: &'a str,
+        open: bool,
+    },
     #[cfg(target_os = "linux")]
     Build(rounds_core::build::Request<'a>),
     UsageReport,
@@ -129,6 +133,9 @@ pub fn run(args: &[OsString]) -> u8 {
             }
         };
         let root = resolve_root(root)?;
+        if args_left == ["mcp"] {
+            return super::mcp::run(&root).map(|code| (String::new(), code));
+        }
         if args_left != ["serve"] && recover.is_none() {
             return super::serve::client(&root, args_left, json);
         }
@@ -243,6 +250,11 @@ fn dispatch_document(
             let tree = super::migration::resolve(&mirror, tree)?;
             super::migration::execute(state, &mirror, &tree, cutover, json)
         }
+        Command::MigrationList { tree, open } => {
+            let mirror = state.path("mirror/vgpu-drivers.git")?;
+            let tree = super::migration::resolve(&mirror, tree)?;
+            super::migration::list(&mirror, &tree, open, json).map(|output| (output, 0))
+        }
         #[cfg(target_os = "linux")]
         Command::Build(request) => execute_build(state, caller, request, json, job_id),
         #[cfg(target_os = "linux")]
@@ -274,6 +286,9 @@ pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, 
             text("crate_version"),
             doc["tool_id"].as_str().unwrap_or("dev")
         ),
+        "rounds.migration-list/1" => rows("rows")
+            .map(|row| format!("{} {}\n", field(row, "status"), field(row, "path")))
+            .collect(),
         "rounds.migration-check/1" if rows("failures").count() == 0 => "Migration ledger passed\n".into(),
         "rounds.migration-check/1" => rows("failures")
             .map(|row| {
@@ -591,27 +606,32 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     if command == "result" {
         return super::result::parse(&args[1..]).map(Command::Result);
     }
-    if command == "migration" && sub == "check" {
-        let mut cutover = false;
+    if command == "migration"
+        && let Some(sub @ ("check" | "list")) = sub.to_str()
+    {
+        let filter_flag = if sub == "check" { "--cutover" } else { "--open" };
+        let mut filter = false;
         let mut tree = None;
         let mut tail = tail;
         loop {
             match tail {
                 [] => {
-                    return Ok(Command::Migration {
-                        tree: tree.unwrap_or("main"),
-                        cutover,
+                    let tree = tree.unwrap_or("main");
+                    return Ok(if sub == "check" {
+                        Command::Migration { tree, cutover: filter }
+                    } else {
+                        Command::MigrationList { tree, open: filter }
                     });
                 }
-                [flag, rest @ ..] if flag == "--cutover" && !cutover => {
-                    cutover = true;
+                [flag, rest @ ..] if flag == filter_flag && !filter => {
+                    filter = true;
                     tail = rest;
                 }
                 [flag, value, rest @ ..] if flag == "--tree" && tree.is_none() && is_path(value) => {
                     tree = Some(value.to_str().ok_or_else(|| error(64, "invalid tree argument"))?);
                     tail = rest;
                 }
-                _ => return Err(error(64, "invalid migration check arguments")),
+                _ => return Err(error(64, format!("invalid migration {sub} arguments"))),
             }
         }
     }
@@ -812,7 +832,7 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             Ok(String::new())
         }
         Command::QuarantineRelease(..) => unreachable!("quarantine release uses the guarded dispatch path"),
-        Command::Run(_) | Command::Migration { .. } | Command::Handoff(_) => {
+        Command::Run(_) | Command::Migration { .. } | Command::MigrationList { .. } | Command::Handoff(_) => {
             unreachable!("migration has its own verdict exit code")
         }
         #[cfg(target_os = "linux")]

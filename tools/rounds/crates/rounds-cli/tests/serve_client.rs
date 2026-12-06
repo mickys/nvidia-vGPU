@@ -60,6 +60,33 @@ impl Fixture {
         daemon
     }
 
+    fn mcp(&self, requests: &[Value], exit_code: i32) -> Vec<Value> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rounds"))
+            .arg("--root")
+            .arg(&self.0)
+            .arg("mcp")
+            .env("ROUNDS_TOKEN", TOKEN)
+            .env("ROUNDS_ROLE", "owner")
+            .env("ROUNDS_AGENT", "forged")
+            .env("ROUNDS_CARD", "474")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for request in requests {
+            writeln!(stdin, "{request}").unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+        output
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
     fn socket(&self) -> (fs::File, PathBuf) {
         let directory = fs::File::open(self.0.join("tmp/state")).unwrap();
         let address = Path::new("/proc/self/fd")
@@ -84,9 +111,7 @@ impl Drop for Daemon {
     }
 }
 
-#[test]
-fn cli_forwarded_output_matches_direct_bytes() {
-    let fixture = Fixture::new("output-parity");
+fn migration_mirror(fixture: &Fixture, rows: &str) -> String {
     let source = fixture.0.join("src");
     let git = |args: &[&str]| {
         let result = Command::new("/usr/bin/git")
@@ -104,7 +129,7 @@ fn cli_forwarded_output_matches_direct_bytes() {
     fs::create_dir_all(source.join("tools/rounds")).unwrap();
     fs::write(
         source.join("tools/rounds/migration.toml"),
-        format!("[ledger]\nschema = 1\ngenerated_from = \"{origin}\"\n"),
+        format!("[ledger]\nschema = 1\ngenerated_from = \"{origin}\"\n{rows}"),
     )
     .unwrap();
     git(&["add", "tools/rounds/migration.toml"]);
@@ -112,6 +137,13 @@ fn cli_forwarded_output_matches_direct_bytes() {
     let mirror = fixture.0.join("tmp/mirror/vgpu-drivers.git");
     git(&["clone", "--bare", ".", mirror.to_str().unwrap()]);
 
+    git(&["rev-parse", "HEAD"])
+}
+
+#[test]
+fn cli_forwarded_output_matches_direct_bytes() {
+    let fixture = Fixture::new("output-parity");
+    migration_mirror(&fixture, "");
     let _daemon = fixture.daemon();
     for json in [true, false] {
         let mut direct = Command::new(env!("CARGO_BIN_EXE_rounds"));
@@ -136,6 +168,25 @@ fn cli_forwarded_output_matches_direct_bytes() {
         forwarded.stdout,
         format!("{}\n", serde_json::to_string_pretty(&result).unwrap()).into_bytes()
     );
+
+    let version = fixture.cli(&["version"]);
+    let denied = fixture.cli(&["migration", "check", "--tree", "missing"]);
+    assert_eq!(denied.status.code(), Some(2));
+    let replies = fixture.mcp(
+        &[
+            call("version", json!({})),
+            call("result_show", json!({"job":result.job_id})),
+            call("migration_check", json!({"tree":"missing"})),
+        ],
+        0,
+    );
+    for (reply, cli) in replies.iter().zip([version, forwarded, denied]) {
+        assert_eq!(reply["result"]["isError"], !cli.status.success());
+        assert_eq!(
+            reply["result"]["content"][0]["text"].as_str().unwrap().as_bytes(),
+            cli.stdout
+        );
+    }
 
     let human = fixture.command(false).args(["migration", "check"]).output().unwrap();
     assert!(human.status.success(), "{human:?}");
@@ -230,6 +281,51 @@ fn recover_retry_runs_without_a_daemon_and_audits_the_token_role() {
 }
 
 #[test]
+fn migration_list_reads_selected_tree_and_filters_open_rows() {
+    let fixture = Fixture::new("migration-list");
+    let tree = migration_mirror(
+        &fixture,
+        r#"
+[[script]]
+path = "old.sh"
+status = "ported"
+
+[[untracked_helper]]
+path = "/usr/local/bin/legacy"
+status = "open"
+"#,
+    );
+    let _daemon = fixture.daemon();
+    let all = fixture.cli(&["migration", "list"]);
+    assert!(all.status.success(), "{all:?}");
+    assert!(all.stdout.ends_with(b"  \"exit_code\": 0\n}\n"));
+    let all: Value = serde_json::from_slice(&all.stdout).unwrap();
+    let open = fixture.cli(&["migration", "list", "--open", "--tree", &tree]);
+    assert!(open.status.success(), "{open:?}");
+    let replies = fixture.mcp(&[call("migration_list", json!({"open":true,"tree":tree}))], 0);
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(all["schema"], "rounds.migration-list/1");
+    assert_eq!(all["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        document(&replies[0]),
+        json!({"schema":"rounds.migration-list/1","rows":[{"path":"/usr/local/bin/legacy","status":"open"}],"exit_code":0})
+    );
+    let mcp_text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_text.ends_with("  \"exit_code\": 0\n}\n"));
+    assert!(open.stdout.ends_with(b"  \"exit_code\": 0\n}\n"));
+    assert_eq!(mcp_text.as_bytes(), open.stdout);
+    let human = fixture
+        .command(false)
+        .args(["migration", "list", "--open"])
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    assert_eq!(human.stdout, b"open /usr/local/bin/legacy\n");
+    let unknown = fixture.cli(&["migration", "list", "--tree", "missing"]);
+    assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+}
+
+#[test]
 fn invalid_gate_is_rejected_before_connecting() {
     let fixture = Fixture::new("invalid-gate");
     let args = ["gate", "main", "--no-wait", "--bogus"];
@@ -256,7 +352,7 @@ fn invalid_gate_is_rejected_before_connecting() {
 }
 
 #[test]
-fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
+fn mcp_and_cli_replay_worker_commands_with_identical_documents() {
     let fixture = Fixture::new("replay");
     let (_directory, address) = fixture.socket();
     let listener = UnixListener::bind(address).unwrap();
@@ -265,7 +361,10 @@ fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
     let result = json!({"schema":"rounds.result/1", "job_id": JOB, "status":"fail", "exit_code":1});
     let pending =
         json!({"schema":"rounds.pending/1", "job_id":JOB, "state":"queued", "queue_position":1, "exit_code":7});
-    let cases: [(&[&str], Value, u8); 7] = [
+    let findings_path = fixture.0.join("findings.txt");
+    let findings = "Fixture findings.\n";
+    fs::write(&findings_path, findings).unwrap();
+    let cases: [(&[&str], Value, u8); 8] = [
         (
             &["work", "start", "474"],
             json!({"schema":"rounds.work-start/1","exit_code":0}),
@@ -285,10 +384,35 @@ fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
         (&["run", "main", "--tests", "fixture", "--no-wait"], pending, 7),
         (&["run", "main", "--tests", "fixture"], result.clone(), 1),
         (&["result", "show", JOB], result, 0),
+        (
+            &[
+                "review",
+                "refs/queue/474/1",
+                "--verdict",
+                "accepted",
+                "--findings",
+                findings_path.to_str().unwrap(),
+            ],
+            json!({"schema":"rounds.review-ack/1","exit_code":0}),
+            0,
+        ),
+    ];
+    let calls = [
+        call("work_start", json!({"card":474})),
+        call("build", json!({"tree":"main","profile":"default"})),
+        call("gate", json!({"tree":"main"})),
+        call("submit", json!({"title":"fixture","path":"/fixture/work"})),
+        call("run", json!({"tree":"main","tests":"fixture","no-wait":true})),
+        call("run", json!({"tree":"main","tests":"fixture"})),
+        call("result_show", json!({"job":JOB})),
+        call(
+            "review",
+            json!({"ref":"refs/queue/474/1","verdict":"accepted","findings":findings}),
+        ),
     ];
     std::thread::scope(|scope| {
         let daemon = scope.spawn(|| {
-            for (argv, document, exit_code) in &cases {
+            for (index, (argv, document, exit_code)) in cases.iter().chain(&cases).enumerate() {
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let mut stream = loop {
                     match listener.accept() {
@@ -303,10 +427,15 @@ fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(
-                    request,
-                    json!({"schema":"rounds.serve-request/1","token":TOKEN,"card":474,"argv":argv,"json":true})
-                );
+                let mut expected =
+                    json!({"schema":"rounds.serve-request/1","token":TOKEN,"card":474,"argv":argv,"json":true});
+                if argv[0] == "review" {
+                    expected["findings"] = json!(findings);
+                    if index >= cases.len() {
+                        expected["argv"][5] = json!("<inline>");
+                    }
+                }
+                assert_eq!(request, expected);
                 writeln!(
                     stream,
                     "{}",
@@ -322,8 +451,76 @@ fn cli_replays_worker_commands_and_preserves_pending_and_waited_replies() {
             assert_eq!(output.status.code(), Some(i32::from(*code)), "{output:?}");
             assert_eq!(&serde_json::from_slice::<Value>(&output.stdout).unwrap(), expected);
         }
+        fs::remove_file(&findings_path).unwrap();
+        let replies = fixture.mcp(&calls, 0);
+        assert_eq!(replies.len(), cases.len());
+        for (reply, (_, expected, _)) in replies.iter().zip(&cases) {
+            assert_eq!(reply["result"]["isError"], false);
+            assert_eq!(&document(reply), expected);
+        }
         daemon.join().unwrap();
     });
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+fn document(reply: &Value) -> Value {
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn mcp_discovers_typed_tools_and_refuses_without_scheduler() {
+    let fixture = Fixture::new("mcp-discovery");
+    let requests = [
+        json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        call("work_start", json!({"card":"474"})),
+        call("build", json!({"tree":"--compare","profile":"default"})),
+        call("host", json!({"command":"status"})),
+        call("status", json!({})),
+    ];
+    let replies = fixture.mcp(&requests, 2);
+    assert_eq!(replies.len(), 6);
+    assert_eq!(replies[0]["result"]["capabilities"], json!({"tools":{}}));
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let names = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names.len(), tools.len());
+    for name in [
+        "host",
+        "host_status",
+        "serve",
+        "serve_stop",
+        "mcp",
+        "recover",
+        "recover_retry",
+    ] {
+        assert!(!names.contains(name), "{name}");
+    }
+    let schema = |name| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+    assert_eq!(schema("work_start")["properties"]["card"]["type"], "integer");
+    assert_eq!(schema("work_start")["required"], json!(["card"]));
+    assert_eq!(schema("build")["anyOf"][1]["properties"]["profile"]["type"], "array");
+    assert_eq!(schema("queue_priority")["properties"]["priority"]["maximum"], 9);
+    assert_eq!(schema("child_stop")["properties"]["hard"]["type"], "boolean");
+    for reply in &replies[2..5] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    assert_eq!(replies[5]["result"]["isError"], true);
+    let cli = fixture.cli(&["status"]);
+    assert_eq!(cli.status.code(), Some(2));
+    assert_eq!(document(&replies[5])["exit_code"], 2);
+    assert_eq!(
+        replies[5]["result"]["content"][0]["text"].as_str().unwrap().as_bytes(),
+        cli.stdout
+    );
+    assert_eq!(fs::read_dir(fixture.0.join("tmp/state")).unwrap().count(), 0);
 }
 
 #[test]

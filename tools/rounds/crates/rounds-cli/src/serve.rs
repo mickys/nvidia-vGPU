@@ -348,20 +348,19 @@ fn target_job(argv: &[String]) -> Option<&str> {
 }
 
 pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
-    let argv = client_args(root, args)?;
-    let (token, card) = client_identity()?;
-    let reply = exchange(
-        root,
-        Request {
-            schema: "rounds.serve-request/1".into(),
-            token,
-            card,
-            argv,
-            json,
-            findings: None,
-        },
-    )?;
-    let mut output = reply
+    let reply = client_request(root, args, json, None)?;
+    let (mut output, is_error) = rendered_output(&reply);
+    if !json && !output.is_empty() {
+        output = crate::local::render_human(args, output)?;
+    }
+    if !json || !is_error {
+        eprint!("{}", reply.stderr);
+    }
+    Ok((output, reply.exit_code))
+}
+
+fn rendered_output(reply: &Reply) -> (String, bool) {
+    let output = reply
         .document
         .as_ref()
         .map_or_else(String::new, |raw| format!("{}\n", raw.get().replace('\t', "\n")));
@@ -372,13 +371,28 @@ pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(Stri
         }
         serde_json::from_str::<Schema<'_>>(raw.get()).is_ok_and(|doc| doc.schema == "rounds.error/1")
     });
-    if !json && !output.is_empty() {
-        output = crate::local::render_human(args, output)?;
-    }
-    if !json || !is_error {
-        eprint!("{}", reply.stderr);
-    }
-    Ok((output, reply.exit_code))
+    (output, is_error)
+}
+
+pub(super) fn mcp_call(root: &Path, args: &[OsString], findings: Option<String>) -> Result<(String, bool), Error> {
+    let reply = client_request(root, args, true, findings)?;
+    Ok(rendered_output(&reply))
+}
+
+fn client_request(root: &Path, args: &[OsString], json: bool, findings: Option<String>) -> Result<Reply, Error> {
+    let argv = client_args(root, args)?;
+    let (token, card) = client_identity()?;
+    exchange(
+        root,
+        Request {
+            schema: "rounds.serve-request/1".into(),
+            token,
+            card,
+            argv,
+            json,
+            findings,
+        },
+    )
 }
 
 fn client_identity() -> Result<(Option<String>, Option<u32>), Error> {
@@ -420,14 +434,15 @@ pub(super) fn recover_locally(state: &State, args: &[OsString], id: &str, json: 
     Ok((output, code))
 }
 
+pub(super) const NO_SCHEDULER: &str = "no scheduler (rounds serve is not running)";
+
 fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
     let socket = root.join("tmp/state/rounds.sock");
-    let (_directory, address) =
-        socket_address(&socket).map_err(|_| error(2, "no scheduler (rounds serve is not running)"))?;
-    let mut stream =
-        UnixStream::connect(address).map_err(|_| error(2, "no scheduler (rounds serve is not running)"))?;
+    let (_directory, address) = socket_address(&socket).map_err(|_| error(2, NO_SCHEDULER))?;
+    let mut stream = UnixStream::connect(address).map_err(|_| error(2, NO_SCHEDULER))?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    if let [cmd, _, options @ ..] = request.argv.as_slice()
+    if request.findings.is_none()
+        && let [cmd, _, options @ ..] = request.argv.as_slice()
         && cmd == "review"
         && options.len() == 4
         && let Some(path) = options
@@ -443,6 +458,9 @@ fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
             return Err(error(2, "findings exceed 64 KiB"));
         }
         request.findings = Some(String::from_utf8(bytes).map_err(|_| error(2, "findings must be UTF-8"))?);
+    }
+    if request.findings.as_ref().is_some_and(|text| text.len() > 65536) {
+        return Err(error(2, "findings exceed 64 KiB"));
     }
     let mut frame = serde_json::to_vec(&request).map_err(|err| error(70, err.to_string()))?;
     frame.push(b'\n');
