@@ -141,7 +141,7 @@ fn main() {
         .env("CLAUDE_CODE_SESSION_ID", "fake-session")
         .env("CODEX_THREAD_ID", "fake-codex-thread");
     fs::write(home.join("wrong-board"), []).unwrap();
-    let _daemon = command.serve_session().unwrap();
+    let daemon = command.serve_session().unwrap();
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -175,6 +175,7 @@ fn main() {
         vars,
         json!({"HOME": home, "PATH": "/usr/local/bin:/usr/bin:/bin", "T3_KB_THREAD": "fake-thread"})
     );
+    drop(daemon);
     #[cfg(target_os = "linux")]
     for (suffix, crash, hours) in [("00000002", true, 0), ("00000003", true, 25), ("00000004", false, 25)] {
         use std::time::{Duration, Instant, SystemTime};
