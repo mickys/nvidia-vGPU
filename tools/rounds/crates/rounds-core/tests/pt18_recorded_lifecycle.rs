@@ -814,6 +814,8 @@ mod mutations {
     #[test]
     #[ignore = "requires PT-18 R1 recordings"]
     fn recorded_support_build_failure() {
+        // This capture preserves the legacy failure and its cleanup. FU-537
+        // replays exit 259 through the recipe build in host_base_replay.rs.
         let export = Export::open();
         let row = Row::new(&export, "20-base-build");
         let exchanges = row.exchange_subset(|_| true);

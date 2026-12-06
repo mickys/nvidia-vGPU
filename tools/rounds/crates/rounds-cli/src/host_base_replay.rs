@@ -79,6 +79,7 @@ struct Fake {
     guest_failure: bool,
     final_writes: usize,
     balloon: bool,
+    balloon_install_exit: i32,
     balloon_installed: bool,
     balloon_registered: bool,
     gate_calls: usize,
@@ -118,6 +119,7 @@ impl Fake {
             guest_failure: false,
             final_writes: 0,
             balloon: false,
+            balloon_install_exit: 3010,
             balloon_installed: false,
             balloon_registered: false,
             gate_calls: 0,
@@ -186,7 +188,7 @@ impl Fake {
                     }
                     ("pnputil.exe", ["/add-driver", r"E:\Balloon\w11\amd64\balloon.inf", "/install"]) => {
                         self.balloon_installed = true;
-                        exit = 3010;
+                        exit = self.balloon_install_exit;
                         String::new()
                     }
                     ("blnsvr.exe", ["-i"]) => {
@@ -475,7 +477,7 @@ fn run_adapter(root: &Path, fake: &mut Fake, publish: bool) -> rounds_core::base
     .unwrap()
 }
 
-fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
+fn fake_runner(mut socket: UnixStream, mismatch: bool, balloon_version: &str) -> io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(30)))?;
     socket.set_write_timeout(Some(Duration::from_secs(30)))?;
     assert!(runner_hello(
@@ -512,7 +514,7 @@ fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
                         "Start" => ("REG_DWORD", json!(2)),
                         "ImagePath" => ("REG_EXPAND_SZ", json!(r"C:\ProgramData\rounds\bin\rounds-runner.exe")),
                         "Driver" => ("REG_SZ", json!("{fixture}\\0001")),
-                        "DriverVersion" => ("REG_SZ", json!(VERSION)),
+                        "DriverVersion" => ("REG_SZ", json!(balloon_version)),
                         "fDenyTSConnections" => return json!({"name":name,"type":null,"value":null}),
                         other => panic!("unexpected registry pin {other}"),
                     };
@@ -545,6 +547,14 @@ fn fake_runner(mut socket: UnixStream, mismatch: bool) -> io::Result<()> {
 }
 
 fn with_runner(root: &Path, mismatch: bool) -> (Fake, std::thread::JoinHandle<io::Result<()>>) {
+    with_runner_balloon_version(root, mismatch, VERSION)
+}
+
+fn with_runner_balloon_version(
+    root: &Path,
+    mismatch: bool,
+    balloon_version: &'static str,
+) -> (Fake, std::thread::JoinHandle<io::Result<()>>) {
     // Keep the socket in the fixture without passing its full path to AF_UNIX.
     let directory = fs::File::open(root).unwrap();
     let path = PathBuf::from(format!("/proc/self/fd/{}/s", directory.as_raw_fd()));
@@ -555,7 +565,7 @@ fn with_runner(root: &Path, mismatch: bool) -> (Fake, std::thread::JoinHandle<io
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             match listener.accept() {
-                Ok((stream, _)) => return fake_runner(stream, mismatch),
+                Ok((stream, _)) => return fake_runner(stream, mismatch, balloon_version),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
@@ -611,6 +621,59 @@ fn balloon_media_build_converts_and_can_be_published_separately() {
     let (exit, _) = dispatch(&root.0, &["base", "publish", "b0004"], &mut fake, &|| false).unwrap();
     assert_eq!(exit, 0);
     assert_eq!(lifecycle::read_state(&root.0).unwrap()["base/b0004"]["op"], "published");
+}
+
+// PT-18 R1 row 20 stopped at pnputil exit 259. FU-537 sends that
+// same exit through the recipe build to the runner gate.
+#[test]
+fn balloon_media_259_reaches_gate_and_publishes_only_on_match() {
+    for version in [VERSION, "100.103.104.1"] {
+        let root = Temp::new();
+        fixture(&root.0);
+        fs::write(root.0.join("bases/b0003/base.json"), r#"{"id":"b0003"}"#).unwrap();
+        let (mut fake, thread) = with_runner_balloon_version(&root.0, false, version);
+        fake.balloon = true;
+        fake.balloon_install_exit = 259;
+
+        let result = run_adapter(&root.0, &mut fake, true);
+        let state = lifecycle::read_state(&root.0).unwrap();
+        assert_eq!(fake.gate_calls, 1, "{:?}", result.infra);
+        thread.join().unwrap().unwrap();
+        if version == VERSION {
+            assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+            assert_eq!(state["base/b0004"]["op"], "published");
+            assert!(root.0.join("bases/b0004/base.json").is_file());
+        } else {
+            assert_eq!(result.status, rounds_core::result::Status::Fail);
+            assert_eq!(
+                result.block["gate"]["mismatches"][0]["pin"],
+                "virtio_win.balloon_driver_version"
+            );
+            assert_eq!(fake.converts, 0);
+            assert!(!state.contains_key("base/b0004"));
+            assert!(!root.0.join("bases/b0004").exists());
+        }
+    }
+}
+
+#[test]
+fn balloon_media_unexpected_pnputil_exit_stops_before_gate() {
+    let root = Temp::new();
+    fixture(&root.0);
+    fs::write(root.0.join("bases/b0003/base.json"), r#"{"id":"b0003"}"#).unwrap();
+    let mut fake = Fake::new("c00");
+    fake.balloon = true;
+    fake.balloon_install_exit = 5;
+
+    let result = run_adapter(&root.0, &mut fake, true);
+    assert_eq!(result.status, rounds_core::result::Status::Infra);
+    let infra = result.infra.unwrap();
+    assert_eq!(infra.detail["step"], "guest-configuration");
+    assert_eq!(infra.detail["detail"], "pnputil.exe exited 5");
+    assert_eq!(fake.gate_calls, 0);
+    assert_eq!(fake.converts, 0);
+    assert!(!lifecycle::read_state(&root.0).unwrap().contains_key("base/b0004"));
+    assert!(!root.0.join("bases/b0004").exists());
 }
 
 fn image_info(path: &Path, backing: Option<&Path>) -> String {

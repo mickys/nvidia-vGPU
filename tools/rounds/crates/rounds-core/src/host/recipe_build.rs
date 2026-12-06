@@ -404,7 +404,9 @@ fn install_balloon(commands: &mut impl Commands) -> io::Result<()> {
         }
     };
     const BIN: &str = r"C:\Program Files\VirtioBalloon\blnsvr.exe";
-    exec("pnputil.exe", &["/add-driver", &inf, "/install"], 300, &[0, 3010])?;
+    // 259 (ERROR_NO_MORE_ITEMS) can mean the installed driver needed no update.
+    // The runner gate still verifies the bound driver version and BalloonService.
+    exec("pnputil.exe", &["/add-driver", &inf, "/install"], 300, &[0, 259, 3010])?;
     if exec("sc.exe", &["query", "BalloonService"], 60, &[0, 1060])? == 0 {
         exec(BIN, &["-u"], 60, &[0])?;
     }
