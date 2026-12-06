@@ -191,3 +191,18 @@ fn pt24_large_framebuffer_judges_trial_14026_summary() {
         assert_eq!(manifest.judged, [format!("^{summary}$")]);
     }
 }
+
+#[test]
+fn srgb_border_trial_6308_fixture_matches_recorded_capture() {
+    use sha2::{Digest, Sha256};
+
+    // The checked-in capture normalizes the #154 receipt's line endings
+    // and exit-record trailing space. Trial 6308 has no region summaries
+    // or harness verdict. Leave registration to #500's interactive run.
+    let capture = include_bytes!("../../../tests/fixtures/pt24/srgb-border-native.txt");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(capture)),
+        "6fe031d99c2a8811956408e296763e98babc10bf13e11955f3a9044fca67e7df",
+        "trial 6308 capture changed"
+    );
+}
