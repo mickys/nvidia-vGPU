@@ -113,6 +113,7 @@ pub fn execute(
     command: Command<'_>,
     json: bool,
     findings: Option<&str>,
+    job_id: &mut Option<String>,
 ) -> Result<(String, u8), Error> {
     let output = match command {
         #[cfg(target_os = "linux")]
@@ -137,6 +138,7 @@ pub fn execute(
                     card.to_string().into(),
                 ];
                 let doc = super::gate::run(state, caller, &args)?;
+                *job_id = Some(doc.job_id.clone());
                 if doc.status == rounds_core::result::Status::Pass && doc.exit_code == 0 {
                     if doc.inputs.tree != tree
                         || doc.inputs.base_tree.as_deref() != Some(base)

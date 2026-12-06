@@ -91,15 +91,11 @@ pub fn run(args: &[OsString]) -> u8 {
     }
     let usage = command_usage(args_left.first().and_then(|command| command.to_str()));
     if json && args_left == ["--version"] {
-        return match emit(&Version {
-            schema: "rounds.version/1",
-            binary: "rounds",
-            crate_version: env!("CARGO_PKG_VERSION"),
-            tool_id: option_env!("ROUNDS_TOOL_ID"),
-            commit: option_env!("ROUNDS_TOOL_COMMIT"),
-            rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
-        }) {
-            Ok(()) => 0,
+        return match version_output(true) {
+            Ok(output) => {
+                print!("{output}");
+                0
+            }
             Err(error) => report(json, &error, &usage),
         };
     }
@@ -114,6 +110,10 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         if args_left[0] == "host" {
             return Err(error(2, "host requires the Edi forced command"));
+        }
+        #[cfg(target_os = "linux")]
+        if args_left[0] == "gate" {
+            super::gate::validate_args(&args_left[1..])?;
         }
         // Reuse the dispatcher grammar for commands parsed here. The other
         // handlers validate their subcommands after authenticating the request.
@@ -152,27 +152,21 @@ pub(super) fn dispatch(
     args: &[OsString],
     context: &mut super::serve::DispatchContext<'_>,
 ) -> Result<(String, u8), Error> {
-    let json = true;
+    let json = context.json;
     let job_id = &mut context.job_id;
     let root = state.tmp().parent().expect("state root");
     match args {
         [cmd, ..] if cmd == "host" => return Err(error(2, "host requires the Edi forced command")),
         [cmd, ..] if cmd == "serve" || cmd == "mcp" => return Err(error(64, "unsupported socket command")),
-        [cmd] if cmd == "version" => {
-            return Ok((
-                json_output(&Version {
-                    schema: "rounds.version/1",
-                    binary: "rounds",
-                    crate_version: env!("CARGO_PKG_VERSION"),
-                    tool_id: option_env!("ROUNDS_TOOL_ID"),
-                    commit: option_env!("ROUNDS_TOOL_COMMIT"),
-                    rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
-                })?,
-                0,
-            ));
-        }
+        [cmd] if cmd == "version" => return Ok((version_output(json)?, 0)),
         #[cfg(target_os = "linux")]
-        [cmd, rest @ ..] if cmd == "gate" => return super::gate::execute(state, caller, rest, json),
+        [cmd, rest @ ..] if cmd == "gate" => {
+            return if json {
+                super::gate::execute(state, caller, rest, json)
+            } else {
+                super::gate::execute_with_job(state, caller, rest, json, job_id)
+            };
+        }
         #[cfg(target_os = "linux")]
         [cmd, sub, ..]
             if cmd == "toolchain"
@@ -244,10 +238,31 @@ pub(super) fn dispatch(
         Command::Merge(args) => super::merge::execute(state, caller, args, json, job_id),
         #[cfg(target_os = "linux")]
         Command::Managed(action) => super::run::managed::execute(state, caller, action, json, job_id),
-        Command::Run(args) => super::run::execute(state, caller, args, json),
+        Command::Run(args) => super::run::execute(state, caller, args, json, &mut context.job_ids),
         Command::Gc(apply) => execute_gc(state, root, caller, apply, json),
-        Command::Handoff(command) => super::handoff::execute(state, caller, command, json, context.findings),
+        Command::Handoff(command) => super::handoff::execute(state, caller, command, json, context.findings, job_id),
         command => execute(state, caller, command, json).map(|output| (output, 0)),
+    }
+}
+
+fn version_output(json: bool) -> Result<String, Error> {
+    let version = Version {
+        schema: "rounds.version/1",
+        binary: "rounds",
+        crate_version: env!("CARGO_PKG_VERSION"),
+        tool_id: option_env!("ROUNDS_TOOL_ID"),
+        commit: option_env!("ROUNDS_TOOL_COMMIT"),
+        rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
+    };
+    if json {
+        json_output(&version)
+    } else {
+        Ok(format!(
+            "{} {} ({})\n",
+            version.binary,
+            version.crate_version,
+            version.tool_id.unwrap_or("dev")
+        ))
     }
 }
 

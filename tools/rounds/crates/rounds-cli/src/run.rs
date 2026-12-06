@@ -24,7 +24,13 @@ pub(crate) fn quarantine_release_child(_: &State, _: &Caller, _: &str, _: &str) 
 #[cfg(target_os = "linux")]
 pub(crate) use deployed::quarantine_release_child;
 
-pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
+pub(super) fn execute(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    json: bool,
+    job_ids: &mut Vec<String>,
+) -> Result<(String, u8), Error> {
     let bad = || error(64, "invalid run arguments");
     let args: Vec<_> = args
         .iter()
@@ -90,13 +96,13 @@ pub(super) fn execute(state: &State, caller: &Caller, args: &[OsString], json: b
     }
     #[cfg(target_os = "linux")]
     if batch {
-        return deployed::batch::execute(state, caller, refs, &values, &seen, json);
+        return deployed::batch::execute(state, caller, refs, &values, &seen, json, job_ids);
     }
     #[cfg(target_os = "linux")]
-    return deployed::execute(state, caller, tree, &values, &seen, json);
+    return deployed::execute(state, caller, tree, &values, &seen, json, job_ids);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tree, json);
+        let _ = (tree, json, job_ids);
         Err(error(2, "run execution requires Linux"))
     }
 }

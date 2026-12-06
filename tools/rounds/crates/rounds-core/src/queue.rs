@@ -1398,7 +1398,7 @@ pub fn schedule(
     shutdown: &dyn Fn() -> bool,
     mut poll: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<usize> {
-    let result = dispatch(
+    dispatch(
         state,
         backend,
         || {
@@ -1410,11 +1410,8 @@ pub fn schedule(
             )
         },
         &mut poll,
-    );
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown() => Ok(0),
-        result => result,
-    }
+        shutdown,
+    )
 }
 
 #[cfg(test)]
@@ -1467,6 +1464,7 @@ pub(crate) fn schedule_with_sample<T>(
         backend,
         || measure_admission(state, &sample, &measure, &|| false),
         poll,
+        &|| false,
     )
     .map(|_| ())
 }
@@ -1476,6 +1474,7 @@ fn dispatch<'a>(
     backend: &impl SlotBackend,
     measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     poll: &mut impl FnMut() -> io::Result<bool>,
+    drain: &dyn Fn() -> bool,
 ) -> io::Result<usize> {
     let stopping = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -1495,7 +1494,7 @@ fn dispatch<'a>(
         let mut queue_modified = None;
         let mut reported_unsupported = BTreeSet::new();
         let mut reported_slots = BTreeMap::new();
-        while poll()? {
+        'scheduling: while poll()? {
             while let Ok(outcome) = receive.try_recv() {
                 outcome?;
                 retry_at = Instant::now();
@@ -1507,7 +1506,10 @@ fn dispatch<'a>(
                 Err(error) => return Err(error),
             };
             if modified != queue_modified || Instant::now() >= retry_at {
-                let (scheduler, measured) = measure()?;
+                let (scheduler, measured) = match measure() {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted && drain() => break,
+                    result => result?,
+                };
                 reported_slots.retain(|slot, _| scheduler.recovery_errors.contains_key(slot));
                 for (id, err) in &scheduler.recovery_errors {
                     if SLOTS.contains(&id.as_str()) {
@@ -1579,6 +1581,9 @@ fn dispatch<'a>(
                         result.infra_events.push(wait.event("admission")?);
                     }
                     let gate = result.kind == "gate";
+                    if drain() {
+                        break 'scheduling;
+                    }
                     let job = admit(&scheduler, result, &mut slots)?;
                     let send = send.clone();
                     workers.push(scope.spawn(move || {
@@ -1943,6 +1948,61 @@ mod xid_tests;
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn drain_requested_during_measurement_leaves_waiting_jobs_queued() {
+        struct NoRun;
+        impl SlotBackend for NoRun {
+            fn slots(&self) -> &[&str] {
+                &[]
+            }
+
+            fn supports(&self, kind: &str) -> bool {
+                kind == "build"
+            }
+
+            fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+                Err(io::Error::other("draining scheduler admitted a waiting job"))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("rounds-scheduler-drain-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let draft = Document::decode(include_bytes!("../../../tests/fixtures/results/build.json")).unwrap();
+        state.scheduler().unwrap().submit(Pending::from(&draft), None).unwrap();
+        let path = state.path(format!("state/queue/{}.json", draft.job_id)).unwrap();
+        let queued = fs::read(&path).unwrap();
+        let draining = std::cell::Cell::new(false);
+        let result = dispatch(
+            &state,
+            &NoRun,
+            || {
+                let scheduler = state.scheduler()?;
+                draining.set(true);
+                Ok((
+                    scheduler,
+                    Some(Measurement {
+                        cpu_percent: 5.0,
+                        cpus: 22,
+                        total_memory: 117 * (1 << 30),
+                        available_memory: 110 * (1 << 30),
+                        free_bytes: 110 * (1 << 30),
+                    }),
+                ))
+            },
+            &mut || Ok(!draining.get()),
+            &|| draining.get(),
+        );
+        assert_eq!(
+            fs::read(path).ok().as_deref(),
+            Some(queued.as_slice()),
+            "waiting job was admitted"
+        );
+        assert_eq!(result.unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn shutdown_interrupts_contended_scheduler_admission() {

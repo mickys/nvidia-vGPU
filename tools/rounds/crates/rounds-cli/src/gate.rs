@@ -261,10 +261,26 @@ pub(super) fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> 
     Ok((text, doc.exit_code))
 }
 
+pub(super) fn validate_args(args: &[OsString]) -> Result<(), Error> {
+    Request::parse(args).map(|_| ())
+}
+
 pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
+    execute_with_job(state, caller, args, json, &mut None)
+}
+
+pub(super) fn execute_with_job(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    json: bool,
+    job_id: &mut Option<String>,
+) -> Result<(String, u8), Error> {
     let request = Request::parse(args)?;
     if !request.no_wait {
-        return output(&run_until(state, caller, args, &|| false)?, json);
+        let document = run_until(state, caller, args, &|| false)?;
+        *job_id = Some(document.job_id.clone());
+        return output(&document, json);
     }
     let prepared = prepare(state, caller, request, None)?;
     let spec = prepared.pending(caller)?;

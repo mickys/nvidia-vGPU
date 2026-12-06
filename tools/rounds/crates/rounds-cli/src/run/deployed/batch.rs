@@ -34,6 +34,7 @@ pub(in super::super) fn execute(
     values: &BTreeMap<&str, &str>,
     flags: &BTreeSet<&str>,
     json_mode: bool,
+    job_ids: &mut Vec<String>,
 ) -> Result<(String, u8), Error> {
     let batch = BatchRun::load(
         state,
@@ -51,6 +52,7 @@ pub(in super::super) fn execute(
         first.request["no_wait"] = json!(true);
         let result =
             queue::submit_background(state, first, batch.priority).map_err(super::super::super::serve::queue_error)?;
+        record_job_ids(std::slice::from_ref(&result), job_ids);
         return output(vec![result], json_mode);
     }
     let mut results = Vec::new();
@@ -62,6 +64,7 @@ pub(in super::super) fn execute(
         }
         Ok(verdict)
     })?;
+    record_job_ids(&results, job_ids);
     output(results, json_mode)
 }
 

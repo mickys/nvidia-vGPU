@@ -199,6 +199,7 @@ pub(super) fn execute(
     values: &BTreeMap<&str, &str>,
     flags: &BTreeSet<&str>,
     json: bool,
+    job_ids: &mut Vec<String>,
 ) -> Result<(String, u8), Error> {
     let deployment = Deployment::load(state)?;
     let (repo, tree, commit) = build::resolve_source(state, reference)?;
@@ -288,6 +289,7 @@ pub(super) fn execute(
         };
         results.push(result);
     }
+    record_job_ids(&results, job_ids);
     output(results, json)
 }
 
@@ -336,6 +338,14 @@ impl RunRequest<'_> {
         }
         Ok(spec)
     }
+}
+
+fn record_job_ids(results: &[Value], job_ids: &mut Vec<String>) {
+    job_ids.extend(
+        results
+            .iter()
+            .filter_map(|result| result["job_id"].as_str().map(str::to_owned)),
+    );
 }
 
 fn output(mut results: Vec<Value>, json: bool) -> Result<(String, u8), Error> {
