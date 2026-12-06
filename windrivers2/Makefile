@@ -1314,7 +1314,7 @@ vulkan-linear-formats-test: $(BUILD)/test_vulkan_linear_formats.exe $(BUILD)/tes
 $(BUILD)/test_vulkan_linear_formats.exe: tests/test_vulkan_linear_formats.cpp Makefile
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers -O2 -idirafter "$(VULKAN_HEADERS)" \
-	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
+	  -static -Wl,--no-insert-timestamp -o "$@" "$<" $(BUILD)/libnative-harness.a
 
 # The ICD against both forms of the adapter record (24 and 28 bytes).
 $(BUILD)/test_vulkan_adapter_record_fixture.exe: tests/test_vulkan_adapter_record.cpp tests/vulkan_image_fake_kmt.hpp src/um/osvgpu_vulkan_icd.cpp src/um/osvgpu_vulkan_wddm.hpp src/shader.c include/osvgpu/shader.h include/osvgpu/umd_protocol.h include/osvgpu/compiler.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h $(VULKAN_ICD_PARTS) Makefile

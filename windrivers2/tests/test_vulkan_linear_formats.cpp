@@ -39,6 +39,7 @@
 #include "vulkan_image_fake_kmt.hpp"
 #else
 #include <windows.h>
+#include "vulkan_native_probe.hpp"
 #endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_icd.h>
@@ -55,6 +56,19 @@ extern "C" void WINAPI osvgpu_vulkan_set_discovery_backend(
     VkInstance, const osvgpu_vulkan_discovery_backend *);
 #endif
 
+#ifndef OSVGPU_TEST_FAKE_KMT
+static constexpr const char *probe_name = "vulkan linear formats";
+#endif
+
+[[noreturn]] static void fatal()
+{
+#ifdef OSVGPU_TEST_FAKE_KMT
+    std::exit(1);
+#else
+    vulkan_probe::stop(probe_name, 1);
+#endif
+}
+
 static unsigned failures, checks, robustness_failures, robustness_checks;
 static const char *section = "setup";
 static unsigned section_failures, section_reports;
@@ -63,11 +77,19 @@ static void report(const char *kind, int line, const char *what)
     if (section_reports++ < 12)
         std::printf("%s [%s] line %d: %s\n", kind, section, line, what);
 }
+[[noreturn]] static void required_check_failed()
+{
+#ifdef OSVGPU_TEST_FAKE_KMT
+    std::puts("RESULT fail");
+#endif
+    fatal();
+}
+
 #define CHECK(expression) do { ++checks; if (!(expression)) { \
     ++failures; ++section_failures; report("FAIL", __LINE__, #expression); } } while (0)
 #define REQUIRE(expression) do { ++checks; if (!(expression)) { \
-    std::printf("FATAL [%s] line %d: %s\nRESULT fail\n", section, __LINE__, #expression); \
-    std::fflush(stdout); std::exit(1); } } while (0)
+    std::printf("FATAL [%s] line %d: %s\n", section, __LINE__, #expression); \
+    required_check_failed(); } } while (0)
 #define ROBUST(expression) do { ++robustness_checks; if (!(expression)) { \
     ++robustness_failures; ++section_failures; report("FAIL", __LINE__, #expression); } } while (0)
 
@@ -380,7 +402,7 @@ struct Arena {
     {
         if (read_before_write[offset]) {
             std::printf("FATAL test error: byte %zu is read, then written\n", offset);
-            std::exit(1);
+            fatal();
         }
         model[offset] = value;
         written[offset] = 1;
@@ -611,7 +633,7 @@ static int nearest(int at, int source0, int source1, int destination0, int desti
     const double down = static_cast<double>(static_cast<long long>(u));
     if (u - down < 1e-9 || down + 1 - u < 1e-9) {
         std::printf("FATAL test error: ambiguous nearest texel %f\n", u);
-        std::exit(1);
+        fatal();
     }
     return static_cast<int>(down);
 }
@@ -1893,42 +1915,92 @@ static void test_array_layers(bool attachment)
     end_section("256 independently addressed layers and staging guards compared");
 }
 
+struct Selection {
+    bool large_image_only = false;
+    bool volume_cube_only = false;
+    bool full_cube_only = false;
+    bool self_copy_only = false;
+    bool array_only = false;
+    bool attachment_array_only = false;
+
+    bool consume(const char *arg)
+    {
+        if (!std::strcmp(arg, "--blend")) blend_state = true;
+        else if (!std::strcmp(arg, "--large-image-only")) large_image_only = true;
+        else if (!std::strcmp(arg, "--volume-cube-only")) volume_cube_only = true;
+        else if (!std::strcmp(arg, "--full-cube-only")) full_cube_only = true;
+        else if (!std::strcmp(arg, "--self-copy-only")) self_copy_only = true;
+        else if (!std::strcmp(arg, "--array-only")) array_only = true;
+        else if (!std::strcmp(arg, "--attachment-array-only")) attachment_array_only = true;
+        else return false;
+        return true;
+    }
+};
+
+#ifndef OSVGPU_TEST_FAKE_KMT
+static bool parse_native(int argc, char **argv, const char *(&positional)[3], Selection &selection)
+{
+    struct State {
+        const char *(&positional)[3];
+        Selection &selection;
+        unsigned count = 0;
+        bool first_option = true;
+    } state{positional, selection};
+
+    const auto consume = [](int, char *const *items, void *data) {
+        auto &state = *static_cast<State *>(data);
+        const char *arg = items[0];
+        if (state.count < 3) {
+            if (!vulkan_probe::path(arg))
+                return 0;
+            state.positional[state.count++] = arg;
+            return 1;
+        }
+        if (state.first_option) {
+            state.first_option = false;
+            direct_icd = !std::strcmp(arg, "--icd-direct");
+            installed_icd = !std::strcmp(arg, "--installed");
+            if (direct_icd || installed_icd)
+                return 1;
+        }
+        return state.selection.consume(arg) ? 1 : 0;
+    };
+
+    probe_options options{};
+    return probe_parse(argc, argv, consume, &state, &options) &&
+        options.adapter == PROBE_OURS && state.count == 3;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    Selection selection;
 #ifdef OSVGPU_TEST_FAKE_KMT
-    const int profile_argument = 1;
     const char *loader_path = nullptr, *icd_path = nullptr;
     if (argc < 2) { std::puts("usage: <released|fixed|graphics|compute|both>"); return 2; }
+    const char *wanted = argv[1];
+    for (int i = 2; i < argc; ++i)
+        selection.consume(argv[i]);
 #else
-    const int profile_argument = 3;
-    if (argc < 4) {
-        std::puts("usage: <vulkan-1.dll> <icd.dll> <released|fixed|graphics|compute|both> "
-            "[--icd-direct]");
-        return 2;
-    }
-    const char *loader_path = argv[1], *icd_path = argv[2];
-    direct_icd = argc > 4 && !std::strcmp(argv[4], "--icd-direct");
-    installed_icd = argc > 4 && !std::strcmp(argv[4], "--installed");
+    const char *positional[3]{};
+    if (!parse_native(argc, argv, positional, selection))
+        return vulkan_probe::finish("arguments", 2);
+    const char *loader_path = positional[0], *icd_path = positional[1], *wanted = positional[2];
 #endif
-    bool large_image_only = false, volume_cube_only = false, full_cube_only = false, self_copy_only = false;
-    bool array_only = false, attachment_array_only = false;
-    const char *wanted = argv[profile_argument];
-    for (int i = profile_argument + 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--blend")) blend_state = true;
-        if (!std::strcmp(argv[i], "--large-image-only")) large_image_only = true;
-        if (!std::strcmp(argv[i], "--volume-cube-only")) volume_cube_only = true;
-        if (!std::strcmp(argv[i], "--full-cube-only")) full_cube_only = true;
-        if (!std::strcmp(argv[i], "--self-copy-only")) self_copy_only = true;
-        if (!std::strcmp(argv[i], "--array-only")) array_only = true;
-        if (!std::strcmp(argv[i], "--attachment-array-only")) attachment_array_only = true;
-    }
     if (!std::strcmp(wanted, "released")) profile = profile_kind::released;
     else if (!std::strcmp(wanted, "fixed")) profile = profile_kind::fixed;
     else if (!std::strcmp(wanted, "graphics")) profile = profile_kind::graphics;
     else if (!std::strcmp(wanted, "compute")) profile = profile_kind::compute;
     else if (!std::strcmp(wanted, "both")) profile = profile_kind::both;
-    else { std::puts("unknown profile"); return 2; }
+    else {
+#ifdef OSVGPU_TEST_FAKE_KMT
+        std::puts("unknown profile");
+        return 2;
+#else
+        return vulkan_probe::finish("arguments", 2);
+#endif
+    }
 #ifdef OSVGPU_TEST_FAKE_KMT
     osvgpu_fake_kmt::graphics_capable = has_graphics();
     osvgpu_fake_kmt::fixed_copy = copy_fix();
@@ -1942,14 +2014,22 @@ int main(int argc, char **argv)
     std::printf("profile=%s\n", wanted);
     create_instance_and_pick(loader_path, icd_path);
     open_device();
-    if (large_image_only || volume_cube_only || full_cube_only || self_copy_only || array_only || attachment_array_only) {
-        if (array_only || attachment_array_only) test_array_layers(attachment_array_only);
-        else if (volume_cube_only || self_copy_only) test_volume_and_cube(self_copy_only);
-        else test_large_image(full_cube_only);
+    if (selection.large_image_only || selection.volume_cube_only || selection.full_cube_only ||
+        selection.self_copy_only || selection.array_only || selection.attachment_array_only) {
+        if (selection.array_only || selection.attachment_array_only)
+            test_array_layers(selection.attachment_array_only);
+        else if (selection.volume_cube_only || selection.self_copy_only)
+            test_volume_and_cube(selection.self_copy_only);
+        else
+            test_large_image(selection.full_cube_only);
         close_device();
         INSTANCE_FN(vkDestroyInstance);
         vkDestroyInstance(instance, nullptr);
+#ifdef OSVGPU_TEST_FAKE_KMT
         return failures ? 1 : 0;
+#else
+        return vulkan_probe::finish(probe_name, failures ? 1 : 0);
+#endif
     }
     test_queries();
     test_layout();
@@ -1983,6 +2063,11 @@ int main(int argc, char **argv)
     std::printf("valid-usage checks=%u failures=%u\n", valid_checks, valid_failures);
     std::printf("robustness (invalid input) checks=%u failures=%u\n", robustness_checks,
         robustness_failures);
-    std::printf("RESULT %s\n", failures || robustness_failures ? "fail" : "pass");
-    return failures || robustness_failures ? 1 : 0;
+    const int code = failures || robustness_failures ? 1 : 0;
+#ifdef OSVGPU_TEST_FAKE_KMT
+    std::printf("RESULT %s\n", code ? "fail" : "pass");
+    return code;
+#else
+    return vulkan_probe::finish(probe_name, code);
+#endif
 }

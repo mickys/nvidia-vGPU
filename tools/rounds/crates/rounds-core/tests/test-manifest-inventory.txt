@@ -157,8 +157,8 @@ test_vulkan_index_type_uint8.exe	unresolved; PT-21:  establish the current nativ
 test_vulkan_large_framebuffer.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
 test_vulkan_large_framebuffer_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
 test_vulkan_limit_values_native.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
-test_vulkan_linear_formats.exe	unresolved; PT-21:  qualify native mode and verdict with the loader/ICD paths required by the source.
-test_vulkan_linear_formats_fixture.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. make fixture links the implementation or substitutes test dependencies.
+test_vulkan_linear_formats.exe	unresolved; PT-21: shared harness ported; qualify loader and direct ICD modes and retain a receipt for the manifest.
+test_vulkan_linear_formats_fixture.exe	unresolved; PT-12/PT-24: test-vulkan-native-probe-cli runs the linked fixture under private Wine; needs a gate suite for offline disposition.
 test_vulkan_list_restart.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_loader_runtime_native.exe	unresolved; PT-21:  needs loader/installed-ICD paths and a private guest work directory.
 test_vulkan_maintenance3_execution.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.

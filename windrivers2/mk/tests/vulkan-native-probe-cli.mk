@@ -4,7 +4,7 @@ pt24_vulkan_exes := $(addprefix $(BUILD)/test_vulkan_,calibrated_timestamps.exe 
     push_constants_native.exe timestamp.exe synchronization2.exe \
     depth_clip_control.exe depth_clip_enable.exe index_type_uint8.exe list_restart.exe \
     raster_state.exe output_state.exe native_subpass.exe fragment_restriction.exe \
-    dynamic_state.exe large_framebuffer.exe)
+    dynamic_state.exe large_framebuffer.exe linear_formats.exe)
 
 $(pt24_vulkan_exes): tests/vulkan_native_probe.hpp tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 
@@ -14,7 +14,7 @@ $(BUILD)/libwinpthread-1.dll:
 	cp "$$($(WINCXX) -print-file-name=libwinpthread-1.dll)" "$@"
 
 .PHONY: test-vulkan-native-probe-cli
-test-vulkan-native-probe-cli: $(pt24_vulkan_exes) $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/libwinpthread-1.dll
+test-vulkan-native-probe-cli: $(pt24_vulkan_exes) $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/libwinpthread-1.dll $(BUILD)/test_vulkan_linear_formats_fixture.exe
 	@set -eu; \
 	check() { \
 		expected=$$1; shift; \
@@ -85,6 +85,31 @@ test-vulkan-native-probe-cli: $(pt24_vulkan_exes) $(BUILD)/osvgpu-vulkan-icd.dll
 				check arguments loader.dll --only=unknown --only=unknown; \
 				check 'vulkan setup' missing-loader.dll; \
 				check 'native Vulkan on Wine' kernel32.dll ;; \
+			*linear_formats.exe) \
+				check arguments missing-loader.dll osvgpu-vulkan-icd.dll unknown; \
+				for mode in loader direct; do \
+					set -- missing-loader.dll osvgpu-vulkan-icd.dll released; \
+					marker='FATAL \[setup\] line [0-9][0-9]*: loader'; \
+					if [ "$$mode" = direct ]; then \
+						set -- missing-loader.dll osvgpu-vulkan-icd.dll fixed --icd-direct; \
+						marker='mode=native icd-direct (no loader)'; \
+					fi; \
+					status=0; output=$$(timeout 45s $(WINDOWS_TEST_RUNNER) "$$exe" "$$@") || status=$$?; \
+					output=$$(printf '%s' "$$output" | tr -d '\r'); \
+					want=$$(printf 'RESULT vulkan linear formats FAIL\nEXIT 1'); \
+					if [ "$$status" -ne 1 ] || \
+						[ "$$(printf '%s\n' "$$output" | head -n 1)" != "profile=$$3" ] || \
+						! printf '%s\n' "$$output" | grep -qx "$$marker" || \
+						[ "$$(printf '%s\n' "$$output" | tail -n 2)" != "$$want" ]; then \
+						printf '%s [%s]: unexpected status %s and stdout:\n%s\n' "$$exe" "$$*" "$$status" "$$output" >&2; \
+						exit 1; \
+					fi; \
+				done; \
+				fixture="$(BUILD)/test_vulkan_linear_formats_fixture.exe"; \
+				output=$$(timeout 45s $(WINDOWS_TEST_RUNNER) "$$fixture" both); \
+				printf '%s\n' "$$output" | tr -d '\r' | \
+					diff -u ../tools/rounds/tests/fixtures/pt24/vulkan-linear-formats-fixture-both.txt -; \
+				printf 'PASS %s both\n' "$$fixture" ;; \
 			*depth_clear_native.exe|*timestamp.exe) \
 				check arguments loader.dll --only=unknown --only=unknown; \
 				check 'native Vulkan on Wine' missing-loader.dll ;; \
