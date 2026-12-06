@@ -792,7 +792,8 @@ esac
         let (_fixture, state, exe) = trial_gate_fixture(30, Some(suite));
         tests::EXE_OVERRIDE.replace(Some(exe));
         let started = Rc::new(Cell::new(false));
-        let polls = Cell::new(0);
+        let polls = Rc::new(Cell::new(0));
+        let trial_polls = Rc::clone(&polls);
         let trial_started = Rc::clone(&started);
         tests::BEFORE_TRIAL_ADMISSION.replace(Some(Box::new(move |state| {
             // Acquire on a different thread to model an independent scheduler owner.
@@ -805,7 +806,7 @@ esac
             });
             trial_started.set(true);
             if !shutdown {
-                tests::TRIAL_ADMISSION_POLLS.set(Some(0));
+                tests::TRIAL_ADMISSION_POLLS.replace(Some(trial_polls));
             }
             lock
         })));
@@ -834,6 +835,10 @@ esac
             tests::BEFORE_TRIAL_ADMISSION.take().is_none(),
             "Gate never reached a trial"
         );
+        if !shutdown {
+            // Poll four can only follow an unsuccessful attempt on the held lock.
+            assert_eq!(polls.get(), 4, "trial admission never reached the scheduler lock retry");
+        }
         verify(&state, result);
     }
 

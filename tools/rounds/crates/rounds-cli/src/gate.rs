@@ -691,22 +691,19 @@ pub(super) fn run_until(
                                     job.check_admission_until(&step_name, bounds, || {
                                         rounds_core::queue::check_shutdown(shutdown)?;
                                         #[cfg(test)]
-                                        if tests::TRIAL_ADMISSION_POLLS.with(|polls| {
-                                            let Some(count) = polls.get() else { return false };
-                                            polls.set(Some(count + 1));
-                                            // Expire on the first retry of the held lock.
-                                            count >= 3
-                                        }) {
-                                            return Ok(Duration::ZERO);
-                                        }
-                                        Ok(deadline.saturating_duration_since(Instant::now()))
+                                        tests::TRIAL_ADMISSION_POLLS.with_borrow(|polls| {
+                                            if let Some(polls) = polls {
+                                                polls.set(polls.get() + 1);
+                                            }
+                                        });
+                                        Ok(admission_remaining(deadline))
                                     })
                                 },
                                 std::thread::sleep,
                             );
                             #[cfg(test)]
                             {
-                                tests::TRIAL_ADMISSION_POLLS.set(None);
+                                tests::TRIAL_ADMISSION_POLLS.take();
                                 drop(fixture);
                             }
                             let refusal = refusal.map_err(change::TrialError::from_admission)?;
@@ -995,7 +992,7 @@ fn admit_suite(
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
     let refusal = loop {
         let decision = match measure(deadline) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut && admission_expired(deadline) => {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && admission_remaining(deadline).is_zero() => {
                 events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
                 break Some("Timeout: step admission deadline exceeded");
             }
@@ -1014,7 +1011,7 @@ fn admit_suite(
             }
             Decision::Wait(reason) => AdmissionWait::record(&mut waits, reason),
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = admission_remaining(deadline);
         if remaining.is_zero() {
             events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
             break Some("Timeout: step admission deadline exceeded");
@@ -1027,12 +1024,13 @@ fn admit_suite(
     Ok(refusal)
 }
 
-fn admission_expired(deadline: Instant) -> bool {
+fn admission_remaining(deadline: Instant) -> Duration {
     #[cfg(test)]
-    if tests::TRIAL_ADMISSION_POLLS.get().is_some_and(|count| count >= 4) {
-        return true;
+    if let Some(count) = tests::TRIAL_ADMISSION_POLLS.with_borrow(|polls| polls.as_ref().map(|polls| polls.get())) {
+        // Sampling takes two polls, and the first lock attempt takes one.
+        return if count < 4 { Duration::MAX } else { Duration::ZERO };
     }
-    Instant::now() >= deadline
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
@@ -1290,10 +1288,13 @@ mod tests {
 
     type TrialHook = Box<dyn FnOnce(&State) -> rounds_core::state::StateLock>;
 
+    type TrialPolls = std::rc::Rc<std::cell::Cell<u32>>;
+
     thread_local! {
         pub(super) static BEFORE_TRIAL_ADMISSION: std::cell::RefCell<Option<TrialHook>> =
             const { std::cell::RefCell::new(None) };
-        pub(super) static TRIAL_ADMISSION_POLLS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        pub(super) static TRIAL_ADMISSION_POLLS: std::cell::RefCell<Option<TrialPolls>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     struct Cleanup(PathBuf);
