@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::state::{Event, Op, State};
 use serde_json::{Value, json};
 use std::fs;
@@ -20,7 +23,7 @@ fn git(path: &Path, args: &[&str]) -> String {
         .env_clear()
         .args(["-c", "user.name=GC fixture", "-c", "user.email=gc@example.invalid"])
         .args(args)
-        .output()
+        .serve_output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap().trim().into()
@@ -107,7 +110,7 @@ fn cli_gc_respects_inventories_and_converges() {
             .env("ROUNDS_ROLE", "coordinator")
             .env("ROUNDS_AGENT", "gc-fixture")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();

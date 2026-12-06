@@ -148,20 +148,16 @@ fn recorder_keeps_nested_concurrent_lines_and_replays_outer_argv() {
 }
 
 #[test]
-fn host_cli_rejects_an_invalid_status_slot_in_json_mode() {
-    for argv in [
-        ["host", "child", "status", "c99", "--json"],
-        ["--json", "host", "child", "status", "c99"],
-    ] {
-        let reply = Command::new(env!("CARGO_BIN_EXE_rounds")).args(argv).output().unwrap();
-        assert_eq!(reply.status.code(), Some(1));
-        assert!(reply.stderr.is_empty());
-        let json: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
-        assert_eq!(json["schema"], "rounds.host/1");
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["exit"], 1);
-        assert_eq!(json["error"], "unsupported host command");
-    }
+fn host_cli_refuses_direct_dispatch() {
+    let reply = Command::new(env!("CARGO_BIN_EXE_rounds"))
+        .args(["--json", "host", "child", "status", "c99"])
+        .output()
+        .unwrap();
+    assert_eq!(reply.status.code(), Some(2));
+    assert!(reply.stderr.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&reply.stdout).unwrap();
+    assert_eq!(json["schema"], "rounds.error/1");
+    assert_eq!(json["reason"], "host requires the Edi forced command");
 }
 
 mod cancellation {

@@ -45,7 +45,6 @@ enum Command<'a> {
     Run(&'a [OsString]),
     #[cfg(target_os = "linux")]
     Managed(super::run::managed::Action<'a>),
-    Serve,
     HostAdmissionResume(&'a str),
     QuarantineRelease(&'a str, &'a str),
     Which(&'a str),
@@ -74,19 +73,6 @@ pub(super) fn error(code: u8, reason: impl Into<String>) -> Error {
 }
 
 pub fn run(args: &[OsString]) -> u8 {
-    run_inner(args, false)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) const IMPORT_WORKER: &str = "--rounds-import-worker";
-
-#[cfg(target_os = "linux")]
-pub fn import_worker(args: &[OsString]) -> u8 {
-    rounds_core::toolchain::monitor_import_supervisor();
-    run_inner(args, true)
-}
-
-fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     let mut args_left = args;
     let mut json = false;
     let mut root = None;
@@ -123,28 +109,24 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         return 0;
     }
     let result = (|| {
-        #[cfg(target_os = "linux")]
-        let toolchain = match args_left {
-            [command, rest @ ..] if matches!(command.to_str(), Some("toolchain" | "gen" | "nvos")) => {
-                Some((command, rest))
-            }
-            _ => None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let toolchain: Option<(&OsString, &[OsString])> = None;
-        #[cfg(target_os = "linux")]
-        let gate = match args_left {
-            [command, rest @ ..] if command == "gate" => Some(rest),
-            _ => None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let gate: Option<&[OsString]> = None;
-        let command = if toolchain.is_none() && gate.is_none() {
-            Some(parse(args_left)?)
-        } else {
-            None
-        };
+        if args_left.is_empty() || args_left[0].as_encoded_bytes().starts_with(b"-") {
+            return Err(error(64, "expected a command"));
+        }
+        if args_left[0] == "host" {
+            return Err(error(2, "host requires the Edi forced command"));
+        }
+        // Reuse the dispatcher grammar for commands parsed here. The other
+        // handlers validate their subcommands after authenticating the request.
+        if !matches!(
+            args_left.first().and_then(|command| command.to_str()),
+            Some("gate" | "gen" | "nvos" | "toolchain" | "version" | "serve" | "mcp")
+        ) {
+            parse(args_left)?;
+        }
         let root = resolve_root(root)?;
+        if args_left != ["serve"] {
+            return super::serve::client(&root, args_left, json);
+        }
         let registry = Registry::new(vec![
             Box::new(rounds_core::queue::SlotLeaseRecovery),
             #[cfg(target_os = "linux")]
@@ -153,109 +135,7 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         #[cfg(target_os = "linux")]
         let registry = super::run::register_paint_recovery(registry, root.clone());
         let state = State::open_with_registry(&root, registry)?;
-        let caller = caller()?;
-        #[cfg(target_os = "linux")]
-        if toolchain.is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
-            && !_import_worker
-        {
-            use std::process::Command;
-            let mut worker = Command::new(std::env::current_exe()?);
-            worker.arg(IMPORT_WORKER).args(args);
-            match rounds_core::toolchain::watch_import(&mut worker, rounds_core::toolchain::IMPORT_TIMEOUT) {
-                Ok(code) => return Ok((String::new(), code)),
-                Err(error) => {
-                    let argv = args
-                        .iter()
-                        .map(|arg| arg.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>();
-                    state.audit(&caller, None, &argv, 4)?;
-                    return Err(self::error(4, error.to_string()));
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if _import_worker
-            && !toolchain
-                .is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
-        {
-            return Err(error(64, "expected toolchain import"));
-        }
-        if let Some(Command::QuarantineRelease(slot, reason)) = command {
-            super::run::quarantine_release_child(&state, &caller, slot, reason)?;
-            return Ok((String::new(), 0));
-        }
-        let mut job_id = None;
-        let result = match command {
-            #[cfg(target_os = "linux")]
-            Some(Command::SelfTool(action)) => super::self_tool::execute(&state, &caller, action, json, &mut job_id),
-            Some(Command::Retry(id)) => rounds_core::job::recover_retry(&state, &caller, id).and_then(|result| {
-                let output = if json {
-                    json_output(&result)?
-                } else {
-                    format!("{} {id}\n", result.outcome)
-                };
-                Ok((output, result.exit_code))
-            }),
-            Some(Command::RunnerCheck(options)) => {
-                let result = super::runner_check::execute(&state, &caller, options);
-                result
-                    .map_err(|err| {
-                        error(
-                            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                                2
-                            } else {
-                                4
-                            },
-                            err.to_string(),
-                        )
-                    })
-                    .and_then(|result| {
-                        job_id = Some(result.job_id.clone());
-                        let output = if json {
-                            json_output(&result)?
-                        } else {
-                            format!("{} {}\n", result.job_id, result.summary)
-                        };
-                        Ok((output, result.exit_code))
-                    })
-            }
-            Some(Command::Result(action)) => super::result::execute(&state, &root, caller.role, action, json),
-            Some(Command::Migration { tree, cutover }) => {
-                let mirror = state.path("mirror/vgpu-drivers.git")?;
-                let tree = super::migration::resolve(&mirror, tree)?;
-                super::migration::execute(&state, &mirror, &tree, cutover, json)
-            }
-            #[cfg(target_os = "linux")]
-            Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
-            #[cfg(target_os = "linux")]
-            Some(Command::Merge(args)) => super::merge::execute(&state, &caller, args, json, &mut job_id),
-            #[cfg(target_os = "linux")]
-            Some(Command::Managed(action)) => super::run::managed::execute(&state, &caller, action, json, &mut job_id),
-            Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
-            Some(Command::Gc(apply)) => execute_gc(&state, &root, &caller, apply, json),
-            Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
-            Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
-            #[cfg(target_os = "linux")]
-            None => match gate {
-                Some(args) => super::gate::execute(&state, &caller, args, json),
-                None => match toolchain.unwrap() {
-                    (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
-                    (name, rest) if name == "nvos" => super::nvos::execute(&state, &caller, rest),
-                    (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
-                },
-            },
-            #[cfg(not(target_os = "linux"))]
-            None => unreachable!("toolchain commands are Linux-only"),
-        };
-        let argv = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
-        if code != 0 || !(super::serve::is_cancel(args_left) || is_host_admission_resume(args_left)) {
-            state.audit(&caller, job_id.as_deref(), &argv, code)?;
-        }
-        result
+        super::serve::serve(&state).map(|output| (output, 0))
     })();
     match result {
         Ok((output, code)) => {
@@ -263,6 +143,107 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             code
         }
         Err(error) => report(json, &error, &usage),
+    }
+}
+
+pub(super) fn dispatch(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    context: &mut super::serve::DispatchContext<'_>,
+) -> Result<(String, u8), Error> {
+    let json = true;
+    let job_id = &mut context.job_id;
+    let root = state.tmp().parent().expect("state root");
+    match args {
+        [cmd, ..] if cmd == "host" => return Err(error(2, "host requires the Edi forced command")),
+        [cmd, ..] if cmd == "serve" || cmd == "mcp" => return Err(error(64, "unsupported socket command")),
+        [cmd] if cmd == "version" => {
+            return Ok((
+                json_output(&Version {
+                    schema: "rounds.version/1",
+                    binary: "rounds",
+                    crate_version: env!("CARGO_PKG_VERSION"),
+                    tool_id: option_env!("ROUNDS_TOOL_ID"),
+                    commit: option_env!("ROUNDS_TOOL_COMMIT"),
+                    rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
+                })?,
+                0,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "gate" => return super::gate::execute(state, caller, rest, json),
+        #[cfg(target_os = "linux")]
+        [cmd, sub, ..]
+            if cmd == "toolchain"
+                && sub == "mesa-prepare"
+                && !matches!(caller.role, Role::Coordinator | Role::Owner) =>
+        {
+            return Err(error(2, "role may not prepare a toolchain"));
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "toolchain" => return super::toolchain::execute(state, root, caller, rest, json),
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "gen" => return super::r#gen::execute(state, caller, rest),
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "nvos" => return super::nvos::execute(state, caller, rest),
+        _ => {}
+    }
+    let command = parse(args)?;
+    if let Command::QuarantineRelease(slot, reason) = command {
+        super::run::quarantine_release_child(state, caller, slot, reason)?;
+        return Ok((String::new(), 0));
+    }
+    match command {
+        #[cfg(target_os = "linux")]
+        Command::SelfTool(action) => super::self_tool::execute(state, caller, action, json, job_id),
+        Command::Retry(id) => rounds_core::job::recover_retry(state, caller, id).and_then(|result| {
+            let output = if json {
+                json_output(&result)?
+            } else {
+                format!("{} {id}\n", result.outcome)
+            };
+            Ok((output, result.exit_code))
+        }),
+        Command::RunnerCheck(options) => {
+            let result = super::runner_check::execute(state, caller, options);
+            result
+                .map_err(|err| {
+                    error(
+                        if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            2
+                        } else {
+                            4
+                        },
+                        err.to_string(),
+                    )
+                })
+                .and_then(|result| {
+                    *job_id = Some(result.job_id.clone());
+                    let output = if json {
+                        json_output(&result)?
+                    } else {
+                        format!("{} {}\n", result.job_id, result.summary)
+                    };
+                    Ok((output, result.exit_code))
+                })
+        }
+        Command::Result(action) => super::result::execute(state, root, caller.role, action, json, &mut context.stderr),
+        Command::Migration { tree, cutover } => {
+            let mirror = state.path("mirror/vgpu-drivers.git")?;
+            let tree = super::migration::resolve(&mirror, tree)?;
+            super::migration::execute(state, &mirror, &tree, cutover, json)
+        }
+        #[cfg(target_os = "linux")]
+        Command::Build(request) => execute_build(state, caller, request, json, job_id),
+        #[cfg(target_os = "linux")]
+        Command::Merge(args) => super::merge::execute(state, caller, args, json, job_id),
+        #[cfg(target_os = "linux")]
+        Command::Managed(action) => super::run::managed::execute(state, caller, action, json, job_id),
+        Command::Run(args) => super::run::execute(state, caller, args, json),
+        Command::Gc(apply) => execute_gc(state, root, caller, apply, json),
+        Command::Handoff(command) => super::handoff::execute(state, caller, command, json, context.findings),
+        command => execute(state, caller, command, json).map(|output| (output, 0)),
     }
 }
 
@@ -333,9 +314,9 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_host_admission_resume(args: &[OsString]) -> bool {
+pub(super) fn is_host_admission_resume(args: &[impl AsRef<OsStr>]) -> bool {
     matches!(args, [cmd, action, flag, _]
-        if cmd == "host-admission" && action == "resume" && flag == "--reason")
+        if cmd.as_ref() == "host-admission" && action.as_ref() == "resume" && flag.as_ref() == "--reason")
 }
 
 fn is_quarantine_release(args: &[OsString]) -> bool {
@@ -397,7 +378,6 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         }
         [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
         [command, tail @ ..] if command == "run" => return Ok(Command::Run(tail)),
-        [command] if command == "serve" => return Ok(Command::Serve),
         _ => (),
     }
     let [command, sub, tail @ ..] = args else {
@@ -579,38 +559,10 @@ fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     Ok(root)
 }
 
-fn caller() -> Result<Caller, Error> {
-    let role = match std::env::var("ROUNDS_ROLE").as_deref() {
-        Ok("worker") => Role::Worker,
-        Ok("fixer") => Role::Fixer,
-        Ok("reviewer") => Role::Reviewer,
-        Ok("coordinator") => Role::Coordinator,
-        Ok("publisher") => Role::Publisher,
-        Ok("owner") => Role::Owner,
-        _ => return Err(error(2, "valid ROUNDS_ROLE is required")),
-    };
-    let agent = std::env::var("ROUNDS_AGENT").map_err(|_| error(2, "ROUNDS_AGENT is required"))?;
-    let card = std::env::var_os("ROUNDS_CARD")
-        .map(|card| {
-            card.to_str()
-                .and_then(work::parse_card)
-                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
-        })
-        .transpose()?;
-    if agent.trim().is_empty() {
-        return Err(error(2, "ROUNDS_AGENT is required"));
-    }
-    Ok(Caller { role, agent, card })
-}
-
 pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
     let mut output = serde_json::to_string_pretty(value).map_err(|e| error(70, e.to_string()))?;
     output.push('\n');
     Ok(output)
-}
-
-pub(super) fn socket_status(state: &State, caller: &Caller) -> Result<String, Error> {
-    execute(state, caller, Command::Overview, true)
 }
 
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
@@ -669,7 +621,6 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             Ok(String::new())
         }
         Command::QuarantineRelease(..) => unreachable!("quarantine release uses the guarded dispatch path"),
-        Command::Serve => super::serve::serve(state),
         Command::Run(_) | Command::Migration { .. } | Command::Handoff(_) => {
             unreachable!("migration has its own verdict exit code")
         }
@@ -747,12 +698,18 @@ fn execute_build(
     job_id: &mut Option<String>,
 ) -> Result<(String, u8), Error> {
     use rounds_core::build;
-    build::check_request(state, caller, &request)?;
+    if caller.role == Role::Publisher {
+        return Err(error(2, "role publisher may not call build"));
+    }
     let rounds = std::env::current_exe()?.canonicalize()?;
     let path = rounds.with_file_name("config").join("rounds.toml");
     let config: toml::Value =
         toml::from_str(&std::fs::read_to_string(path)?).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
     let settings = BuildSettings::load(rounds, &config)?;
+    if request.no_wait {
+        let pending = build::enqueue(state, caller, &settings.config(), &request)?;
+        return Ok((json_output(&pending)?, 7));
+    }
     let document = build::execute(state, caller, &settings.config(), &request)?;
     *job_id = Some(document.job_id.clone());
     let output = if json {

@@ -105,13 +105,28 @@ mod toolchain;
 #[cfg(target_os = "linux")]
 mod xrun;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn host_entry(args: &[std::ffi::OsString], run: impl FnOnce(&[std::ffi::OsString], bool) -> u8) -> u8 {
     if args[0] == "--json" {
         return run(&args[2..], true);
     }
     let (options, operands): (Vec<_>, Vec<_>) = args[1..].iter().cloned().partition(|arg| arg == "--json");
     run(&operands, !options.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn edi_forced_entry(args: &[std::ffi::OsString]) -> Option<u8> {
+    use std::path::Path;
+
+    // Only the Edi installation can enter the stdin-argv host protocol.
+    if args != ["host", "--json", "--stdin-argv"] {
+        return None;
+    }
+    let installed = Path::new("/usr/local/libexec/rounds/current/rounds")
+        .canonicalize()
+        .ok()?;
+    let running = std::env::current_exe().ok()?.canonicalize().ok()?;
+    (running == installed).then(|| host_entry(args, host::run))
 }
 
 fn main() -> ExitCode {
@@ -207,52 +222,28 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(64);
         }
-        #[cfg(target_os = "linux")]
-        [arg, tail @ ..] if arg == OsStr::new(local::IMPORT_WORKER) => {
-            return ExitCode::from(local::import_worker(tail));
-        }
         #[cfg(unix)]
         [arg, tail @ ..] if arg == OsStr::new(rounds_core::job::STEP_GATE) => {
             eprintln!("{}", rounds_core::job::step_gate(tail.iter().cloned()));
             return ExitCode::from(4);
         }
-        #[cfg(unix)]
-        [first, ..] if first == "host" || (first == "--json" && args.get(1).is_some_and(|arg| arg == "host")) => {
-            return ExitCode::from(host_entry(&args, host::run));
+        #[cfg(target_os = "linux")]
+        [first, ..] if first == "host" => {
+            if let Some(code) = edi_forced_entry(&args) {
+                return ExitCode::from(code);
+            }
+            return ExitCode::from(local::run(&args));
         }
         #[cfg(unix)]
         [first, ..]
-            if [
-                "--json",
-                "--root",
-                "work",
-                "build",
-                "toolchain",
-                "recover",
-                "gc",
-                "status",
-                #[cfg(target_os = "linux")]
-                "self",
-                "result",
-                "gen",
-                #[cfg(target_os = "linux")]
-                "nvos",
-                "queue",
-                "child",
-                #[cfg(target_os = "linux")]
-                "base",
-                "slot",
-                #[cfg(target_os = "linux")]
-                "custody",
-                "serve",
-                "migration",
-                "gate",
-                "submit",
-                #[cfg(target_os = "linux")]
-                "merge",
-                "review",
-            ]
-            .contains(&first.to_str().unwrap_or_default()) =>
+            if first == "--json"
+                || first == "--root"
+                || first == "version"
+                || first == "host-admission"
+                || (!first.as_encoded_bytes().starts_with(b"-")
+                    && COMMAND_HELP
+                        .iter()
+                        .any(|line| line.split_ascii_whitespace().nth(1).map(OsStr::new) == Some(first))) =>
         {
             return ExitCode::from(local::run(&args));
         }

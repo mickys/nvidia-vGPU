@@ -533,8 +533,25 @@ pub fn review(state: &State, caller: &Caller, reference: &str, verdict: Verdict,
     if bytes.len() > 65536 {
         return Err(Error::new(2, "findings exceed 64 KiB"));
     }
-    let digest = crate::sha256(bytes.as_slice())?;
     let findings = String::from_utf8(bytes).map_err(|_| Error::new(2, "findings must be UTF-8"))?;
+    review_text(state, caller, reference, verdict, &findings)
+}
+
+pub fn review_text(
+    state: &State,
+    caller: &Caller,
+    reference: &str,
+    verdict: Verdict,
+    findings: &str,
+) -> Result<String> {
+    if !matches!(caller.role, Role::Reviewer | Role::Owner) {
+        return Err(Error::new(2, "role may not record a review"));
+    }
+    if findings.len() > 65536 {
+        return Err(Error::new(2, "findings exceed 64 KiB"));
+    }
+    let digest = crate::sha256(findings.as_bytes())?;
+    let findings = findings.to_owned();
 
     let _mirror = state.lock("mirror", WAIT)?;
     let mut entry = lookup(state, reference)?;

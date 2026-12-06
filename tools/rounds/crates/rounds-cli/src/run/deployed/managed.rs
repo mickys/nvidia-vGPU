@@ -252,7 +252,7 @@ fn coordinator_host(
     }
 }
 
-fn slot_summary(data: &Value) -> String {
+pub(crate) fn slot_summary(data: &Value) -> String {
     let slot = data["slot"].as_str().unwrap_or("unknown");
     let domain_state = data["domain_state"].as_str().unwrap_or("unknown");
     let child = data["child"]["id"].as_str().unwrap_or("no child");

@@ -7,7 +7,6 @@ use rounds_core::work::git;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -142,22 +141,54 @@ fn check_gate(wrong_digest: Option<&str>) {
     gate["request"]["suite"] = json!([]);
     let gate_path = format!("runs/{}/result.json", gate["job_id"].as_str().unwrap());
     state.json(&gate_path, &gate).unwrap();
+    let token = "a".repeat(64);
+    let digest_path = rounds_core::sha256(token.as_bytes()).unwrap();
+    let token_path = format!("state/tokens/{digest_path}.json");
+    state
+        .json(
+            &token_path,
+            &json!({
+                "role":"worker", "subject":"fixture",
+                "issued_utc":"2000-01-01T00:00:00Z", "expires_utc":"9999-01-01T00:00:00Z",
+            }),
+        )
+        .unwrap();
+    fs::set_permissions(state.path(&token_path).unwrap(), fs::Permissions::from_mode(0o600)).unwrap();
     let invoke = |background: bool| {
         Command::new(&binary)
             .args(["--json", "run", tree, "--card", "363"])
             .args(background.then_some("--no-wait"))
-            .env("ROUNDS_ROLE", "worker")
-            .env("ROUNDS_AGENT", "fixture")
+            .env("ROUNDS_TOKEN", &token)
             .env_remove("ROUNDS_CARD")
             .output()
             .unwrap()
     };
+    let refusal = invoke(true);
+    assert_eq!(refusal.status.code(), Some(2), "{refusal:?}");
+    assert!(
+        String::from_utf8_lossy(&refusal.stdout).contains("no scheduler"),
+        "{refusal:?}"
+    );
+    assert!(!state.path("state/queue").unwrap().exists());
 
-    // Stop at a deterministic scheduler error after foreground preflight,
-    // before the test could acquire a slot or invoke the host backend.
-    let host = state.path("state/host.json").unwrap();
-    fs::write(&host, "{").unwrap();
-
+    // Keep accepted runs queued, since the test exercises preflight and
+    // profile resolution with no guest connections.
+    state.json("state/host.json", &json!({"admission":"stopped"})).unwrap();
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = Daemon(Command::new(&binary).arg("serve").spawn().unwrap());
+    let socket_path = state.path("state/rounds.sock").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !socket_path.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if wrong_digest.is_some() {
         for background in [false, true] {
             let refusal = invoke(background);
@@ -169,27 +200,6 @@ fn check_gate(wrong_digest: Option<&str>) {
         assert!(!state.path("jobs").unwrap().exists());
         return;
     }
-
-    let foreground = invoke(false);
-    assert_eq!(foreground.status.code(), Some(70), "{foreground:?}");
-    let result: Value = serde_json::from_slice(&foreground.stdout).unwrap();
-    assert!(result["reason"].as_str().unwrap().contains("EOF"), "{result}");
-    fs::remove_file(host).unwrap();
-
-    let refusal = invoke(true);
-    assert_eq!(refusal.status.code(), Some(2), "{refusal:?}");
-    assert!(
-        String::from_utf8_lossy(&refusal.stdout).contains("no scheduler"),
-        "{refusal:?}"
-    );
-    assert!(!state.path("state/queue").unwrap().exists());
-    let _lock = state.lock("serve", Duration::ZERO).unwrap();
-    let socket_path = state.path("state/rounds.sock").unwrap();
-    // Use a file descriptor for the parent so AF_UNIX's path bound is
-    // independent of the test scratch directory length.
-    use std::os::fd::AsRawFd;
-    let parent = fs::File::open(socket_path.parent().unwrap()).unwrap();
-    let _listener = UnixListener::bind(format!("/proc/self/fd/{}/rounds.sock", parent.as_raw_fd())).unwrap();
 
     let accepted = invoke(true);
     assert_eq!(accepted.status.code(), Some(7), "{accepted:?}");

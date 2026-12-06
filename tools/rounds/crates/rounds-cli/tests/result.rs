@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
@@ -31,7 +34,7 @@ impl Workspace {
     }
 
     fn run(&self, binary: &std::path::Path, role: &str, args: &[&str], code: i32) -> Value {
-        let output = self.command(binary, role, args).output().unwrap();
+        let output = self.command(binary, role, args).serve_output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -53,7 +56,7 @@ impl Workspace {
         let output = self
             .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", args)
             .env("PATH", "/usr/bin:/bin")
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         output
@@ -174,7 +177,7 @@ fn cli_show_pending_diff_and_verify() {
     for action in ["show", "verify"] {
         let output = workspace
             .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", &[action, QUEUED])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(7), "{output:?}");
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
@@ -314,7 +317,7 @@ fn show_reports_null_ancestry_when_git_cannot_spawn() {
     let output = workspace
         .command(env!("CARGO_BIN_EXE_rounds").as_ref(), "reviewer", &["show", id])
         .env("PATH", &workspace.0)
-        .output()
+        .serve_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("warning: ancestry unavailable:"));
@@ -469,7 +472,7 @@ fn show_uses_mirror_main_and_explicit_candidate() {
                 "user.email=result@example.test",
             ])
             .args(args)
-            .output()
+            .serve_output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
@@ -619,7 +622,7 @@ fn show_skips_ancestry_without_a_binding() {
                 "reviewer",
                 &["show", id, "--candidate", "main"],
             )
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
@@ -751,7 +754,7 @@ fn show_checks_run_verdicts_and_accepts_external_statuses() {
 fn help_lists_commands_in_design_order() {
     let output = Command::new(env!("CARGO_BIN_EXE_rounds"))
         .arg("--help")
-        .output()
+        .serve_output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -819,7 +822,7 @@ fn runner_check_custody_refusal_exits_two_before_host_io() {
         .env("ROUNDS_ROLE", "coordinator")
         .env("ROUNDS_AGENT", "PT-19 test")
         .env("PATH", "")
-        .output()
+        .serve_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();

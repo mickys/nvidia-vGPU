@@ -2,6 +2,9 @@
 
 mod fixture_executable;
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::state::State;
 use rounds_core::work::git;
 use serde_json::{Value, json};
@@ -126,7 +129,7 @@ impl Fixture {
         let generated = Command::new("/usr/bin/ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(ssh_dir.join("rounds-edi"))
-            .output()
+            .serve_output()
             .unwrap();
         assert!(generated.status.success(), "{generated:?}");
         let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
@@ -187,7 +190,7 @@ impl Fixture {
             .env("HOME", &self.root)
             .env("FAKE_HOST", &self.root)
             .env("FAKE_MODE", mode)
-            .output()
+            .serve_output()
             .unwrap()
     }
 

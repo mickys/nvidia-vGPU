@@ -7,14 +7,15 @@ use crate::local::{error, json_output};
 use rounds_core::admission::{AdmissionWait, Decision};
 use rounds_core::gate::{DEFAULT_UNCHANGED_LOG, DefaultUnchangedOutcome, HookError, default_unchanged};
 use rounds_core::job::{Job, LocalStep, Measurement, StepOutcome};
-use rounds_core::result::{Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Role, Status, Tool};
+use rounds_core::result::{
+    Admission, Bounds, Caller, Document, Evidence, InfraEvent, Inputs, Pending, Role, Status, Tool,
+};
 use rounds_core::state::{State, utc_now};
 use rounds_core::toolchain::Verified;
 use rounds_core::work::{Error, parse_card};
 use rounds_core::{sha256, sha256_file};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -27,7 +28,7 @@ pub const VERIFY_WORKER: &str = "__rounds-gate-verify";
 pub(crate) const RUST: &str = "rust-1.100.0";
 const CHANGE_CHECKS: &[&str] = &["fails-on-base", "mutants", "default-unchanged"];
 
-#[derive(Default, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct Request {
     tree: String,
     base: Option<String>,
@@ -261,7 +262,14 @@ pub(super) fn output(doc: &Document, json: bool) -> Result<(String, u8), Error> 
 }
 
 pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
-    output(&run(state, caller, args)?, json)
+    let request = Request::parse(args)?;
+    if !request.no_wait {
+        return output(&run_until(state, caller, args, &|| false)?, json);
+    }
+    let prepared = prepare(state, caller, request, None)?;
+    let spec = prepared.pending(caller)?;
+    let pending = rounds_core::queue::submit_background(state, spec, None).map_err(crate::serve::queue_error)?;
+    Ok((json_output(&pending)?, 7))
 }
 
 pub(super) fn installed_tool(exe: &Path) -> Result<Tool, Error> {
@@ -291,11 +299,112 @@ pub(super) fn run_until(
 ) -> Result<Document, Error> {
     rounds_core::queue::check_shutdown(shutdown).map_err(infra)?;
     let request = Request::parse(args)?;
+    if request.no_wait {
+        return Err(error(2, "background gate requires the scheduler dispatch"));
+    }
+    let prepared = prepare(state, caller, request, None)?;
+    let spec = prepared.pending(caller)?;
+    let bounds = prepared.bounds();
+    let job = admit_gate(
+        state,
+        |admission| spec.clone().result(admission),
+        || {
+            rounds_core::queue::check_shutdown(shutdown)?;
+            #[cfg(test)]
+            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                return Ok(rounds_core::job::CpuSample::fixture(5.0));
+            }
+            Measurement::sample_cpu(state)
+        },
+        |scheduler, sample, waited_ms| {
+            rounds_core::queue::check_shutdown(shutdown)?;
+            #[cfg(test)]
+            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
+                return Ok((None, tests::sample_document().admission));
+            }
+            scheduler.measure_admission(bounds, &sample, waited_ms)
+        },
+        |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
+        shutdown,
+    )?;
+    execute_prepared(state, prepared, job, shutdown)
+}
+
+pub(super) fn queued(state: &State, mut job: Job<'_>) -> io::Result<Document> {
+    let result = job.result_mut();
+    let prepared = (|| {
+        let request = serde_json::from_value(result.request.clone()).map_err(infra)?;
+        let prepared = prepare(state, &result.caller, request, Some(&result.inputs))?;
+        if prepared.tool.tool_id != result.tool.tool_id
+            || prepared.tool.binary_sha256 != result.tool.binary_sha256
+            || prepared.verify.driver.as_deref().unwrap_or("none") != result.inputs.toolchain
+        {
+            return Err(infra("queued gate requires the submitting tool and toolchain"));
+        }
+        Ok(prepared)
+    })();
+    match prepared {
+        Ok(prepared) => {
+            execute_prepared(state, prepared, job, &|| false).map_err(|error| io::Error::other(error.reason))
+        }
+        Err(error) => job.finish(Status::Infra, &error.reason),
+    }
+}
+
+struct Prepared {
+    exe: PathBuf,
+    tool: Tool,
+    jobs: u32,
+    request: Request,
+    tree: String,
+    base: Option<String>,
+    mirror: PathBuf,
+    declaration: Option<Result<change::Declaration, String>>,
+    suites: Vec<suite::Suite>,
+    covered_goals: std::collections::BTreeSet<String>,
+    c_tests: Option<suite::Suite>,
+    full: bool,
+    verify: VerifyRequest,
+}
+
+impl Prepared {
+    fn bounds(&self) -> Bounds {
+        Bounds {
+            cpus: self.jobs,
+            mem_gib: 4,
+        }
+    }
+
+    fn pending(&self, caller: &Caller) -> Result<Pending, Error> {
+        let mut bytes = [0; 4];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(infra)?;
+        let now = utc_now();
+        let stamp = now.replace(['-', ':'], "");
+        Ok(Pending {
+            schema: "rounds.result/1".into(),
+            kind: "gate".into(),
+            job_id: format!("gate-{stamp}-{:08x}", u32::from_be_bytes(bytes)),
+            created_utc: now,
+            tool: self.tool.clone(),
+            caller: caller.clone(),
+            request: serde_json::to_value(&self.request).map_err(infra)?,
+            inputs: Inputs {
+                tree: self.tree.clone(),
+                commit: None,
+                base_tree: self.base.clone(),
+                profile: None,
+                toolchain: self.verify.driver.clone().unwrap_or_else(|| "none".into()),
+            },
+            admission: None,
+        })
+    }
+}
+
+fn prepare(state: &State, caller: &Caller, request: Request, resolved: Option<&Inputs>) -> Result<Prepared, Error> {
     if caller.role == Role::Publisher {
         return Err(error(2, "role publisher may not call gate"));
-    }
-    if request.no_wait {
-        return Err(error(2, "no scheduler (rounds serve is not running)"));
     }
     let exe = std::env::current_exe().map_err(infra)?;
     #[cfg(test)]
@@ -314,12 +423,17 @@ pub(super) fn run_until(
     suite::validate_registry(registry.schema, &suites)?;
 
     let mirror = state.path("mirror/vgpu-drivers.git").map_err(infra)?;
-    let tree = crate::migration::resolve(&mirror, &request.tree)?;
-    let base = request
-        .base
-        .as_deref()
-        .map(|base| crate::migration::resolve(&mirror, base))
-        .transpose()?;
+    let (tree, base) = if let Some(inputs) = resolved {
+        (inputs.tree.clone(), inputs.base_tree.clone())
+    } else {
+        let tree = crate::migration::resolve(&mirror, &request.tree)?;
+        let base = request
+            .base
+            .as_deref()
+            .map(|base| crate::migration::resolve(&mirror, base))
+            .transpose()?;
+        (tree, base)
+    };
     let declaration = request
         .card
         .map(|card| change::Declaration::load(&mirror, &tree, card))
@@ -337,12 +451,6 @@ pub(super) fn run_until(
     } else {
         suites.retain(|suite| !CHANGE_CHECKS.contains(&suite.name.as_str()));
     }
-    let change_needs_driver = |name: &str| {
-        declaration
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .is_some_and(|declaration| declaration.has_cases(name))
-    };
     for name in &request.suite {
         if !suites.iter().any(|suite| &suite.name == name) {
             return Err(error(2, format!("unknown suite {name}")));
@@ -366,70 +474,56 @@ pub(super) fn run_until(
         driver: settings.toolchain.driver,
         needs_driver: suites
             .iter()
-            .any(|suite| suite.needs_driver() || change_needs_driver(&suite.name)),
+            .any(|suite| suite.needs_driver() || change_needs_driver(declaration.as_ref(), &suite.name)),
         needs_rust: suites.iter().any(|suite| suite.needs.iter().any(|need| need == "rust")),
     };
+    Ok(Prepared {
+        exe,
+        tool,
+        jobs,
+        request,
+        tree,
+        base,
+        mirror,
+        declaration,
+        suites,
+        covered_goals,
+        c_tests,
+        full,
+        verify,
+    })
+}
+
+fn change_needs_driver(declaration: Option<&Result<change::Declaration, String>>, name: &str) -> bool {
+    declaration
+        .and_then(|result| result.as_ref().ok())
+        .is_some_and(|declaration| declaration.has_cases(name))
+}
+
+fn execute_prepared(
+    state: &State,
+    prepared: Prepared,
+    mut job: Job<'_>,
+    shutdown: &dyn Fn() -> bool,
+) -> Result<Document, Error> {
+    let bounds = prepared.bounds();
+    let Prepared {
+        exe,
+        jobs,
+        request,
+        tree,
+        base,
+        mirror,
+        declaration,
+        suites,
+        covered_goals,
+        c_tests,
+        full,
+        verify,
+        ..
+    } = prepared;
     let driver_digest = verify.driver.as_deref().unwrap_or("none");
-    let mut bytes = [0; 4];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(infra)?;
-    let now = utc_now();
-    let stamp = now.replace(['-', ':'], "");
-    let job_id = format!("gate-{stamp}-{:08x}", u32::from_be_bytes(bytes));
-    let bounds = Bounds { cpus: jobs, mem_gib: 4 };
-    let request_json = serde_json::to_value(&request).map_err(infra)?;
-    let mut job = admit_gate(
-        state,
-        |admission| Document {
-            schema: "rounds.result/1".into(),
-            kind: "gate".into(),
-            job_id: job_id.clone(),
-            status: Status::Infra,
-            exit_code: 4,
-            summary: String::new(),
-            created_utc: now.clone(),
-            started_utc: now.clone(),
-            finished_utc: String::new(),
-            tool: tool.clone(),
-            caller: caller.clone(),
-            request: request_json.clone(),
-            inputs: Inputs {
-                tree: tree.clone(),
-                commit: None,
-                base_tree: base.clone(),
-                profile: None,
-                toolchain: driver_digest.into(),
-            },
-            admission,
-            timings: rounds_core::result::Timings {
-                total_ms: 0,
-                steps: vec![],
-            },
-            infra_events: vec![],
-            evidence: vec![],
-            binding: None,
-            block: BTreeMap::from([("gate".into(), json!({}))]),
-        },
-        || {
-            rounds_core::queue::check_shutdown(shutdown)?;
-            #[cfg(test)]
-            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
-                return Ok(rounds_core::job::CpuSample::fixture(5.0));
-            }
-            Measurement::sample_cpu(state)
-        },
-        |scheduler, sample, waited_ms| {
-            rounds_core::queue::check_shutdown(shutdown)?;
-            #[cfg(test)]
-            if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
-                return Ok((None, tests::sample_document().admission));
-            }
-            scheduler.measure_admission(bounds, &sample, waited_ms)
-        },
-        |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
-        shutdown,
-    )?;
+    let job_id = job.result_mut().job_id.clone();
     let run = format!("runs/{job_id}");
     let verification_request = job.scratch().join("toolchain-verify.json");
     state.json(&verification_request, &verify).map_err(infra)?;
@@ -627,7 +721,7 @@ pub(super) fn run_until(
             trial: None,
         };
         let request_path = work.suite_dir.join("request.json");
-        let skip_reason = if change_needs_driver(&suite.name) && work.driver.is_none() {
+        let skip_reason = if change_needs_driver(declaration.as_ref(), &suite.name) && work.driver.is_none() {
             Some("no-driver-toolchain")
         } else {
             work.missing()

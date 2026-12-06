@@ -5,7 +5,6 @@ use rounds_core::state::State;
 use rounds_core::work::{Error, valid_queue_ref};
 use serde_json::json;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
 
 pub enum Command<'a> {
     #[cfg(target_os = "linux")]
@@ -17,7 +16,6 @@ pub enum Command<'a> {
     Review {
         reference: &'a str,
         verdict: Verdict,
-        findings: &'a Path,
     },
     Show(&'a str),
     Override {
@@ -68,7 +66,7 @@ pub fn parse<'a>(command: &OsStr, sub: &'a OsStr, tail: &'a [OsString]) -> Resul
             if !valid_queue_ref(reference) {
                 return Err(error(2, "unknown queue ref"));
             }
-            let (verdict, findings) = match (a.to_str(), c.to_str()) {
+            let (verdict, _) = match (a.to_str(), c.to_str()) {
                 (Some("--verdict"), Some("--findings")) => (b, d),
                 (Some("--findings"), Some("--verdict")) => (d, b),
                 _ => return Err(bad()),
@@ -78,11 +76,7 @@ pub fn parse<'a>(command: &OsStr, sub: &'a OsStr, tail: &'a [OsString]) -> Resul
                 Some("changes") => Verdict::Changes,
                 _ => return Err(bad()),
             };
-            Ok(Command::Review {
-                reference,
-                verdict,
-                findings: Path::new(findings),
-            })
+            Ok(Command::Review { reference, verdict })
         }
         _ => Err(bad()),
     }
@@ -113,7 +107,13 @@ fn submit_args<'a>(first: &'a OsStr, rest: &'a [OsString]) -> Result<Command<'a>
     })
 }
 
-pub fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<(String, u8), Error> {
+pub fn execute(
+    state: &State,
+    caller: &Caller,
+    command: Command<'_>,
+    json: bool,
+    findings: Option<&str>,
+) -> Result<(String, u8), Error> {
     let output = match command {
         #[cfg(target_os = "linux")]
         Command::Submit { title, card, path } => {
@@ -156,12 +156,15 @@ pub fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool)
                 Err(failure) => return Ok(failure),
             }
         }
-        Command::Review {
-            reference,
-            verdict,
-            findings,
-        } => {
-            let review_id = handoff::review(state, caller, reference, verdict, findings)?;
+        Command::Review { reference, verdict } => {
+            if !matches!(
+                caller.role,
+                rounds_core::result::Role::Reviewer | rounds_core::result::Role::Owner
+            ) {
+                return Err(error(2, "role may not record a review"));
+            }
+            let findings = findings.ok_or_else(|| error(64, "missing review findings attachment"))?;
+            let review_id = handoff::review_text(state, caller, reference, verdict, findings)?;
             if json {
                 json_output(&json!({"schema":"rounds.review-ack/1", "review_id":review_id}))?
             } else {

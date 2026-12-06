@@ -477,6 +477,11 @@ pub trait SlotBackend: Sync {
         Ok(())
     }
 
+    /// Gates publish their cache pointer only after finishing their result.
+    fn execute_gate(&self, job: Job<'_>) -> io::Result<Document> {
+        job.finish(Status::Infra, "no queued gate backend")
+    }
+
     fn run(&self, slot: &str, reset: bool, job: &mut Job<'_>) -> io::Result<(Status, String)>;
 }
 
@@ -1392,7 +1397,7 @@ pub fn schedule(
     backend: &impl SlotBackend,
     shutdown: &dyn Fn() -> bool,
     mut poll: impl FnMut() -> io::Result<bool>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let result = dispatch(
         state,
         backend,
@@ -1407,7 +1412,7 @@ pub fn schedule(
         &mut poll,
     );
     match result {
-        Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown() => Ok(0),
         result => result,
     }
 }
@@ -1463,6 +1468,7 @@ pub(crate) fn schedule_with_sample<T>(
         || measure_admission(state, &sample, &measure, &|| false),
         poll,
     )
+    .map(|_| ())
 }
 
 fn dispatch<'a>(
@@ -1470,7 +1476,7 @@ fn dispatch<'a>(
     backend: &impl SlotBackend,
     measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     poll: &mut impl FnMut() -> io::Result<bool>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let stopping = AtomicBool::new(false);
     thread::scope(|scope| {
         // Signal workers on errors too, before the scope joins them.
@@ -1572,11 +1578,16 @@ fn dispatch<'a>(
                     if let Some(wait) = &entry.wait {
                         result.infra_events.push(wait.event("admission")?);
                     }
+                    let gate = result.kind == "gate";
                     let job = admit(&scheduler, result, &mut slots)?;
                     let send = send.clone();
                     workers.push(scope.spawn(move || {
-                        let outcome = run_leased(state, backend, job, slots, reset)
-                            .map(|result| backend.after_background_run(&result, &shutdown));
+                        let outcome = if gate {
+                            backend.execute_gate(job)
+                        } else {
+                            run_leased(state, backend, job, slots, reset)
+                        }
+                        .map(|result| backend.after_background_run(&result, &shutdown));
                         let _ = send.send(outcome);
                     }));
                 }
@@ -1585,6 +1596,7 @@ fn dispatch<'a>(
             }
             thread::sleep(CONTROL_POLL);
         }
+        let drained = workers.iter().filter(|worker| !worker.is_finished()).count();
         drop(stop_on_exit);
         for worker in workers {
             worker.join().map_err(|_| io::Error::other("slot worker panicked"))?;
@@ -1592,7 +1604,7 @@ fn dispatch<'a>(
         for outcome in receive.try_iter() {
             outcome?;
         }
-        Ok(())
+        Ok(drained)
     })
 }
 

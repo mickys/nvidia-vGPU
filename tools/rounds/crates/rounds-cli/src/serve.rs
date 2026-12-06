@@ -19,6 +19,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<String, Error> {
@@ -111,14 +113,17 @@ const REQUEST_LIMIT: usize = 1024 * 1024;
 const CONNECTION_LIMIT: usize = 16;
 const STDERR_LIMIT: usize = 64 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Request {
     schema: String,
     token: Option<String>,
     card: Option<u32>,
     argv: Vec<String>,
-    #[serde(rename = "json")]
-    _json: bool,
+    json: bool,
+    // The client opens the file with its own permissions. The daemon never
+    // opens a caller-supplied path using its service account's credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    findings: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -160,9 +165,9 @@ fn authenticated_caller(state: &State, token: Option<&str>, card: Option<u32>) -
     })
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Reply {
-    schema: &'static str,
+    schema: String,
     exit_code: u8,
     document: Option<Value>,
     stderr: String,
@@ -204,66 +209,346 @@ fn read_request(socket: &mut UnixStream, timeout: Duration) -> io::Result<Reques
     }
 }
 
-fn request(state: &State, mut socket: UnixStream, timeout: Duration) -> io::Result<()> {
+#[cfg(test)]
+fn request(state: &State, socket: UnixStream, timeout: Duration) -> io::Result<()> {
+    request_with(state, socket, timeout, crate::local::dispatch)
+}
+
+#[derive(Default)]
+pub(super) struct DispatchContext<'a> {
+    pub job_id: Option<String>,
+    pub findings: Option<&'a str>,
+    pub stderr: String,
+}
+
+fn request_with(
+    state: &State,
+    mut socket: UnixStream,
+    timeout: Duration,
+    dispatch: impl FnOnce(&State, &Caller, &[OsString], &mut DispatchContext<'_>) -> Result<(String, u8), Error>,
+) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_write_timeout(Some(REQUEST_TIMEOUT))?;
     let mut usage = crate::local::USAGE.into();
+    let mut stderr = String::new();
     let outcome = match read_request(&mut socket, timeout) {
         Ok(request) => {
             usage = crate::local::command_usage(request.argv.first().map(String::as_str));
             let caller = authenticated_caller(state, request.token.as_deref(), request.card);
-            let job_id = match request.argv.as_slice() {
-                [queue, action, id, ..]
-                    if queue == "queue"
-                        && matches!(action.as_str(), "priority" | "cancel")
-                        && rounds_core::result::job_id_kind(id).is_some() =>
-                {
-                    Some(id.as_str())
-                }
-                _ => None,
+            let mut context = DispatchContext {
+                job_id: target_job(&request.argv).map(str::to_owned),
+                findings: request.findings.as_deref(),
+                ..DispatchContext::default()
             };
             let outcome = if request.schema != "rounds.serve-request/1" {
                 Err(error(64, "invalid socket request schema"))
             } else if let Some(caller) = &caller {
-                match request.argv.as_slice() {
-                    [command, rest @ ..] if command == "queue" => {
-                        let args = rest.iter().map(OsString::from).collect::<Vec<_>>();
-                        queue_command(state, caller, &args, true)
-                    }
-                    [command] if command == "status" => super::local::socket_status(state, caller),
-                    _ => Err(error(64, "unsupported socket command")),
-                }
+                let args = request.argv.iter().map(OsString::from).collect::<Vec<_>>();
+                dispatch(state, caller, &args, &mut context).and_then(|(output, code)| {
+                    let document = if output.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::from_str::<Value>(&output).map_err(|err| error(70, err.to_string()))?)
+                    };
+                    Ok((document, code))
+                })
             } else {
                 Err(error(2, "invalid or missing role token"))
             };
-            let code = outcome.as_ref().map_or_else(|err| err.code, |_| 0);
+            stderr = context.stderr;
+            let code = outcome.as_ref().map_or_else(|err| err.code, |(_, code)| *code);
             let audit = match &caller {
-                Some(_) if code == 0 && is_cancel(&request.argv) => Ok(()),
-                Some(caller) => state.audit(caller, job_id, &request.argv, code),
-                None => state.audit_unauthenticated(job_id, &request.argv, code),
+                Some(_)
+                    if code == 0
+                        && (is_cancel(&request.argv)
+                            || crate::local::is_host_admission_resume(&request.argv)
+                            || matches!(request.argv.as_slice(), [slot, release, ..] if slot == "slot" && release == "quarantine-release")) =>
+                {
+                    Ok(())
+                }
+                Some(caller) => {
+                    let document = outcome.as_ref().ok().and_then(|(doc, _)| doc.as_ref());
+                    let ids = document
+                        .and_then(|doc| doc.get("results"))
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(document_job)
+                        .collect::<Vec<_>>();
+                    if ids.is_empty() {
+                        let id = context.job_id.as_deref().or_else(|| document.and_then(document_job));
+                        state.audit(caller, id, &request.argv, code)
+                    } else {
+                        ids.into_iter()
+                            .try_for_each(|id| state.audit(caller, Some(id), &request.argv, code))
+                    }
+                }
+                None => state.audit_unauthenticated(context.job_id.as_deref(), &request.argv, code),
             };
             audit.map_err(Error::from).and(outcome)
         }
         Err(err) => Err(error(64, err.to_string())),
     };
-    let (exit_code, document, stderr) = match outcome {
-        Ok(output) if output.is_empty() => (0, None, String::new()),
-        Ok(output) => (0, Some(serde_json::from_str(&output)?), String::new()),
+    let (exit_code, document) = match outcome {
+        Ok((document, code)) => (code, document),
         Err(err) => {
             let document = serde_json::to_value(crate::local::error_document(&err, &usage))?;
-            let mut stderr = crate::local::human_error(&err, &usage);
-            stderr.truncate(stderr.floor_char_boundary(STDERR_LIMIT));
-            (err.code, Some(document), stderr)
+            stderr.push_str(&crate::local::human_error(&err, &usage));
+            (err.code, Some(document))
         }
     };
+    stderr.truncate(stderr.floor_char_boundary(STDERR_LIMIT));
     let mut reply = serde_json::to_vec(&Reply {
-        schema: "rounds.serve-response/1",
+        schema: "rounds.serve-response/1".into(),
         exit_code,
         document,
         stderr,
     })?;
     reply.push(b'\n');
     socket.write_all(&reply)
+}
+
+fn document_job(document: &Value) -> Option<&str> {
+    document["job_id"].as_str().or_else(|| document["gate_job"].as_str())
+}
+
+fn target_job(argv: &[String]) -> Option<&str> {
+    let [cmd, action, id, ..] = argv else {
+        return None;
+    };
+    match (cmd.as_str(), action.as_str()) {
+        ("queue", "priority" | "cancel") | ("result", "show" | "diff" | "post" | "verify") | ("recover", "--retry")
+            if rounds_core::result::job_id_kind(id).is_some() =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
+    let argv = client_args(root, args)?;
+    let card = std::env::var_os("ROUNDS_CARD")
+        .map(|card| {
+            card.to_str()
+                .and_then(rounds_core::work::parse_card)
+                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
+        })
+        .transpose()?;
+    let token = std::env::var("ROUNDS_TOKEN").ok();
+    let reply = exchange(
+        root,
+        Request {
+            schema: "rounds.serve-request/1".into(),
+            token,
+            card,
+            argv,
+            json,
+            findings: None,
+        },
+    )?;
+    let output = match reply.document {
+        Some(ref document) if json => command_document(document)?,
+        Some(ref document) if document["schema"] != "rounds.error/1" => human_summary(document),
+        _ => String::new(),
+    };
+    if !json
+        || reply
+            .document
+            .as_ref()
+            .is_none_or(|doc| doc["schema"] != "rounds.error/1")
+    {
+        eprint!("{}", reply.stderr);
+    }
+    Ok((output, reply.exit_code))
+}
+
+fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
+    let socket = root.join("tmp/state/rounds.sock");
+    let (_directory, address) =
+        socket_address(&socket).map_err(|_| error(2, "no scheduler (rounds serve is not running)"))?;
+    let mut stream =
+        UnixStream::connect(address).map_err(|_| error(2, "no scheduler (rounds serve is not running)"))?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    if let [cmd, _, options @ ..] = request.argv.as_slice()
+        && cmd == "review"
+        && options.len() == 4
+        && let Some(path) = options
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|pair| pair[0] == "--findings")
+            .map(|pair| &pair[1])
+    {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            return Err(error(2, "findings exceed 64 KiB"));
+        }
+        request.findings = Some(String::from_utf8(bytes).map_err(|_| error(2, "findings must be UTF-8"))?);
+    }
+    let mut frame = serde_json::to_vec(&request).map_err(|err| error(70, err.to_string()))?;
+    frame.push(b'\n');
+    if frame.len() > REQUEST_LIMIT {
+        return Err(error(64, "socket request exceeds 1 MiB"));
+    }
+    stream.write_all(&frame)?;
+    let mut line = Vec::new();
+    use std::io::BufRead as _;
+    if std::io::BufReader::new(stream).read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+        return Err(error(70, "incomplete socket response"));
+    }
+    let reply: Reply = serde_json::from_slice(&line).map_err(|err| error(70, err.to_string()))?;
+    if reply.schema != "rounds.serve-response/1" {
+        return Err(error(70, "invalid socket response schema"));
+    }
+    Ok(reply)
+}
+
+fn command_document(document: &Value) -> Result<String, Error> {
+    struct Ordered<'a>(&'a Value);
+    impl Serialize for Ordered<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap as _;
+            let Some(fields) = self.0.as_object() else {
+                return self.0.serialize(serializer);
+            };
+            let mut map = serializer.serialize_map(Some(fields.len()))?;
+            for (name, value) in fields.iter().filter(|(name, _)| *name != "exit_code") {
+                map.serialize_entry(name, value)?;
+            }
+            if let Some(code) = fields.get("exit_code") {
+                map.serialize_entry("exit_code", code)?;
+            }
+            map.end()
+        }
+    }
+    json_output(&Ordered(document))
+}
+
+fn human_summary(document: &Value) -> String {
+    if let Some(results) = document["results"].as_array() {
+        return results.iter().map(human_summary).collect();
+    }
+    if document["schema"] == "rounds.pending/1" {
+        return format!(
+            "{} {}\n",
+            document["job_id"].as_str().unwrap_or_default(),
+            document["state"].as_str().unwrap_or_default()
+        );
+    }
+    match document["schema"].as_str() {
+        Some("rounds.which/1") => return format!("{}\n", document["registry"]),
+        Some("rounds.custody-show/1") => {
+            return if let Some(agent) = document["custody"]["agent"].as_str() {
+                format!(
+                    "Custody taken by {agent} (Edi seq {})\n",
+                    document["custody"]["edi_seq"]
+                )
+            } else {
+                "Custody not taken\n".into()
+            };
+        }
+        Some("rounds.status/1") => {
+            if let Some(attention) = document["attention"].as_array() {
+                if attention.is_empty() {
+                    return "No entries need attention\n".into();
+                }
+                return attention
+                    .iter()
+                    .map(|entry| {
+                        let text = |name| entry[name].as_str().unwrap_or_default();
+                        let line = format!("{} {} {}", text("kind"), text("id"), text("reason"));
+                        match entry["detail"]["message"].as_str().filter(|_| text("kind") == "slot") {
+                            Some(message) => format!("{line}: {message}\n"),
+                            None => format!("{line}\n"),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        _ => {}
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(slots) = document["slots"].as_array() {
+        return slots.iter().map(crate::run::managed::slot_summary).collect();
+    }
+    #[cfg(target_os = "linux")]
+    if document["domain_state"].is_string() {
+        return crate::run::managed::slot_summary(document);
+    }
+    for field in ["summary", "message", "path", "reference", "review_id", "outcome"] {
+        if let Some(text) = document[field].as_str() {
+            return format!("{text}\n");
+        }
+    }
+    json_output(document).unwrap_or_default()
+}
+
+fn client_args(root: &Path, args: &[OsString]) -> Result<Vec<String>, Error> {
+    let mut argv = args
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| error(64, "arguments must be UTF-8"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let cwd = std::env::current_dir()?;
+    let absolute = |arg: &mut String| -> Result<(), Error> {
+        if !Path::new(arg).is_absolute() {
+            *arg = cwd
+                .join(arg.as_str())
+                .into_os_string()
+                .into_string()
+                .map_err(|_| error(64, "path must be UTF-8"))?;
+        }
+        Ok(())
+    };
+    let absolute_tree = |arg: &mut String| -> Result<(), Error> {
+        if arg == "." || arg.starts_with("./") {
+            absolute(arg)?;
+        }
+        Ok(())
+    };
+    match argv.as_mut_slice() {
+        [cmd, sub, path, ..] if cmd == "work" && matches!(sub.as_str(), "status" | "drop") => absolute(path)?,
+        [cmd, sub] if cmd == "work" && sub == "status" => {
+            let mut path = ".".into();
+            absolute(&mut path)?;
+            argv.push(path);
+        }
+        [cmd, flag, base, tree, ..] if cmd == "build" && flag == "--compare" => {
+            absolute_tree(base)?;
+            absolute_tree(tree)?;
+        }
+        [cmd, tree, ..] if matches!(cmd.as_str(), "build" | "run") => absolute_tree(tree)?,
+        _ => {}
+    }
+    let path_start = match argv.first().map(String::as_str) {
+        Some("submit") => Some(1),
+        Some("gen") if argv.get(1).is_some_and(|name| name != "list") => Some(2),
+        Some("nvos") if argv.get(1..3).is_some_and(|sub| sub == ["catalog", "generate"]) => Some(3),
+        _ => None,
+    };
+    if let Some(start) = path_start {
+        if let Some(index) = argv[start..].iter().position(|arg| arg == "--path") {
+            if let Some(path) = argv.get_mut(start + index + 1) {
+                absolute(path)?;
+            }
+        } else {
+            let mut path = ".".to_owned();
+            if argv[0] == "submit" {
+                let work = root.join("tmp/work");
+                if let Some(clone) = cwd.ancestors().find(|ancestor| ancestor.parent() == Some(&work)) {
+                    path = clone.to_string_lossy().into_owned();
+                }
+            }
+            absolute(&mut path)?;
+            argv.extend(["--path".into(), path]);
+        }
+    }
+    Ok(argv)
 }
 
 pub(super) fn serve(state: &State) -> Result<String, Error> {
@@ -284,7 +569,8 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
     #[cfg(target_os = "linux")]
     let backend = super::run::DaemonBackend {
         state,
-        build: daily.as_ref().map(|daily| &daily.build),
+        build: daily.as_ref().and_then(|daily| daily.build.as_ref()),
+        gate_jobs: daily.as_ref().map_or(1, |daily| daily.gate_jobs),
     };
     #[cfg(not(target_os = "linux"))]
     let backend = Offline;
@@ -296,13 +582,45 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
     })
 }
 
+#[derive(Default)]
+struct Drain {
+    requested: AtomicBool,
+    outcome: Mutex<Option<Result<usize, String>>>,
+    finished: Condvar,
+}
+
+impl Drain {
+    fn stop(&self, caller: &Caller, waiting: &AtomicBool) -> Result<(String, u8), Error> {
+        use rounds_core::result::Role;
+        if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+            return Err(error(2, "serve stop requires coordinator"));
+        }
+        waiting.store(true, Ordering::Release);
+        if self.requested.swap(true, Ordering::AcqRel) {
+            waiting.store(false, Ordering::Release);
+            return Err(error(2, "scheduler is draining"));
+        }
+        let outcome = self
+            .finished
+            .wait_while(self.outcome.lock().unwrap(), |outcome| outcome.is_none())
+            .unwrap();
+        let drained = outcome.as_ref().unwrap().as_ref().map_err(|reason| error(70, reason))?;
+        Ok((
+            json_output(&serde_json::json!({
+                "schema": "rounds.serve-stop/1", "drained_jobs": drained, "exit_code": 0
+            }))?,
+            0,
+        ))
+    }
+}
+
 fn serve_with_backend(
     state: &State,
     backend: &impl SlotBackend,
     shutdown: impl Fn() -> bool,
     tick: impl Fn() + Sync,
 ) -> Result<String, Error> {
-    let _lock = state.lock("serve", Duration::ZERO).map_err(|err| {
+    let lock = state.lock("serve", Duration::ZERO).map_err(|err| {
         if err.kind() == io::ErrorKind::TimedOut {
             error(2, "serve lock held")
         } else {
@@ -323,16 +641,17 @@ fn serve_with_backend(
         Err(err) => return Err(err.into()),
     }
     let listener = bind_private(&path)?;
-    let result = std::thread::scope(|scope| {
+    let drain = Drain::default();
+    std::thread::scope(|scope| {
         listener.set_nonblocking(true)?;
-        let mut connections = Vec::new();
-        let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut connections: Vec<(std::thread::ScopedJoinHandle<'_, ()>, Arc<AtomicBool>)> = Vec::new();
+        let stopping = Arc::new(AtomicBool::new(false));
         let mut retry = None::<std::thread::ScopedJoinHandle<'_, ()>>;
         let mut next_retry_scan = Instant::now();
         let mut next_daily_scan = Instant::now();
         let mut daily = None::<std::thread::ScopedJoinHandle<'_, ()>>;
-        let scheduled = queue::schedule(state, backend, &shutdown, || {
-            if shutdown() {
+        let scheduled = queue::schedule(state, backend, &|| false, || {
+            if shutdown() || drain.requested.load(Ordering::Acquire) {
                 return Ok(false);
             }
             if Instant::now() >= next_daily_scan && daily.as_ref().is_none_or(|worker| worker.is_finished()) {
@@ -343,34 +662,65 @@ fn serve_with_backend(
                 next_retry_scan = Instant::now() + Duration::from_secs(10);
                 let stopping = stopping.clone();
                 retry = Some(scope.spawn(move || {
-                    if let Err(err) =
-                        super::result::retry_posts(state, || stopping.load(std::sync::atomic::Ordering::Acquire))
-                    {
+                    if let Err(err) = super::result::retry_posts(state, || stopping.load(Ordering::Acquire)) {
                         eprintln!("card post retry: {}", err.reason);
                     }
                 }));
             }
-            connections.retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
+            connections.retain(|(worker, _)| !worker.is_finished());
             while connections.len() < CONNECTION_LIMIT {
                 match listener.accept() {
-                    Ok((socket, _)) => connections.push(scope.spawn(move || {
-                        if let Err(err) = request(state, socket, REQUEST_TIMEOUT) {
-                            eprintln!("error: socket request: {err}");
-                        }
-                    })),
+                    Ok((socket, _)) => {
+                        let waiting = Arc::new(AtomicBool::new(false));
+                        let worker_waiting = waiting.clone();
+                        let drain = &drain;
+                        let worker = scope.spawn(move || {
+                            let dispatch =
+                                |state: &State,
+                                 caller: &Caller,
+                                 args: &[OsString],
+                                 context: &mut DispatchContext<'_>| {
+                                    if args == ["serve", "stop"] {
+                                        drain.stop(caller, &worker_waiting)
+                                    } else if drain.requested.load(Ordering::Acquire) {
+                                        Err(error(2, "scheduler is draining"))
+                                    } else {
+                                        crate::local::dispatch(state, caller, args, context)
+                                    }
+                                };
+                            if let Err(err) = request_with(state, socket, REQUEST_TIMEOUT, dispatch) {
+                                eprintln!("error: socket request: {err}");
+                            }
+                        });
+                        connections.push((worker, waiting));
+                    }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) => return Err(err),
                 }
             }
             Ok(true)
         });
-        stopping.store(true, std::sync::atomic::Ordering::Release);
-        scheduled
-    });
-    drop(listener);
-    state.remove(path)?;
-    result.map_err(queue_error)?;
-    Ok(String::new())
+        stopping.store(true, Ordering::Release);
+        drain.requested.store(true, Ordering::Release);
+        drop(listener);
+        let removed = state.remove(path);
+        for (worker, waiting) in connections {
+            if !waiting.load(Ordering::Acquire) && worker.join().is_err() {
+                eprintln!("internal: socket connection worker panicked");
+            }
+        }
+        if let Some(worker) = retry {
+            let _ = worker.join();
+        }
+        if let Some(worker) = daily {
+            let _ = worker.join();
+        }
+        drop(lock);
+        let outcome = scheduled.and_then(|count| removed.map(|()| count));
+        *drain.outcome.lock().unwrap() = Some(outcome.as_ref().copied().map_err(ToString::to_string));
+        drain.finished.notify_all();
+        outcome.map(|_| String::new()).map_err(queue_error)
+    })
 }
 
 fn socket_address(path: &Path) -> io::Result<(fs::File, PathBuf)> {
@@ -510,6 +860,106 @@ mod tests {
     }
 
     #[test]
+    fn serve_dispatch_uses_token_permissions_for_worker_reviewer_and_coordinator() {
+        let (root, state) = review2_state("dispatch-roles");
+        let reviewer = "c".repeat(64);
+        write_token(&state, &reviewer, "reviewer", "9999-01-01T00:00:00Z");
+        write_token(&state, COORDINATOR_TOKEN, "coordinator", "9999-01-01T00:00:00Z");
+
+        assert_eq!(
+            socket_call(&state, Some(WORKER_TOKEN), &["work", "list"], true)["exit_code"],
+            0
+        );
+        let job = ["run", "main", "--tests", "fixture", "--slot", "c04"];
+        let worker = socket_call(&state, Some(WORKER_TOKEN), &job, true);
+        assert!(
+            worker["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("require the coordinator role")
+        );
+        let coordinator = socket_call(&state, Some(COORDINATOR_TOKEN), &job, false);
+        assert!(coordinator["stderr"].as_str().unwrap().contains("custody not taken"));
+
+        let review = [
+            "review",
+            "refs/queue/474/1",
+            "--verdict",
+            "accepted",
+            "--findings",
+            "/unreadable",
+        ];
+        assert_eq!(socket_call(&state, Some(WORKER_TOKEN), &review, true)["exit_code"], 2);
+        let allowed = socket_call(&state, Some(&reviewer), &review, false);
+        assert_eq!(allowed["document"]["reason"], "missing review findings attachment");
+        assert_eq!(
+            socket_call(
+                &state,
+                Some(&reviewer),
+                &["result", "show", "run-20261206T150000Z-00000001"],
+                false
+            )["exit_code"],
+            2
+        );
+        assert_eq!(
+            socket_call(&state, Some(&reviewer), &["merge", "--bad"], false)["exit_code"],
+            2
+        );
+        assert_eq!(
+            socket_call(&state, Some(COORDINATOR_TOKEN), &["merge", "--bad"], false)["exit_code"],
+            64
+        );
+        assert_eq!(
+            socket_call(&state, Some(COORDINATOR_TOKEN), &["host", "--stdin-argv"], false)["exit_code"],
+            2
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_correlates_pending_and_finished_jobs_with_token_subject() {
+        let (root, state) = review2_state("dispatch-audit");
+        let id = "run-20261206T150000Z-00000001";
+        for (tail, schema, code) in [
+            (&["--no-wait"][..], "rounds.pending/1", 7),
+            (&[][..], "rounds.result/1", 1),
+        ] {
+            let argv = ["run", "main", "--tests", "fixture"]
+                .into_iter()
+                .chain(tail.iter().copied())
+                .collect::<Vec<_>>();
+            let frame = serde_json::json!({
+                "schema":"rounds.serve-request/1","token":WORKER_TOKEN,"card":474,"json":true,"argv":argv
+            });
+            let expected = serde_json::json!({"schema":schema,"job_id":id,"exit_code":code});
+            let (mut client, server) = UnixStream::pair().unwrap();
+            writeln!(client, "{frame}").unwrap();
+            request_with(&state, server, FIXTURE_TIMEOUT, |_, caller, args, _| {
+                assert_eq!(caller.role, rounds_core::result::Role::Worker);
+                assert_eq!(caller.agent, "fixture");
+                assert_eq!(caller.card, Some(474));
+                assert_eq!(args.iter().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>(), argv);
+                Ok((json_output(&expected)?, code))
+            })
+            .unwrap();
+            let reply: Value = serde_json::from_reader(client).unwrap();
+            assert_eq!(reply["document"], expected);
+            assert_eq!(reply["exit_code"], code);
+        }
+        let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
+        assert_eq!(audit.lines().count(), 2);
+        for (line, code) in audit.lines().zip([7, 1]) {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(entry["role"], "worker");
+            assert_eq!(entry["agent"], "fixture");
+            assert_eq!(entry["card"], 474);
+            assert_eq!(entry["job_id"], id);
+            assert_eq!(entry["exit_code"], code);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serve_token_paths_do_not_disclose_the_bearer() {
         let (root, state) = review2_state("token-path");
         let tokens = state.path("state/tokens").unwrap();
@@ -635,6 +1085,53 @@ mod tests {
             checked.unwrap();
         });
         assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn serve_stop_requires_coordinator_and_releases_the_listener_before_reply() {
+        let (root, state) = review2_state("dispatch-stop");
+        write_token(&state, COORDINATOR_TOKEN, "coordinator", "9999-01-01T00:00:00Z");
+        let socket = state.path("state/rounds.sock").unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| serve_until(&state, || stop.load(Ordering::Acquire)));
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let deadline = Instant::now() + FIXTURE_TIMEOUT;
+                while !socket.exists() && !daemon.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let stop_request = |token: &str| {
+                    exchange(
+                        &root,
+                        Request {
+                            schema: "rounds.serve-request/1".into(),
+                            token: Some(token.into()),
+                            card: Some(474),
+                            argv: ["serve".into(), "stop".into()].to_vec(),
+                            json: true,
+                            findings: None,
+                        },
+                    )
+                    .unwrap()
+                };
+                assert_eq!(stop_request(WORKER_TOKEN).exit_code, 2);
+                assert!(socket.exists());
+                let stopped = stop_request(COORDINATOR_TOKEN);
+                assert_eq!(stopped.exit_code, 0);
+                assert_eq!(
+                    stopped.document.unwrap(),
+                    serde_json::json!({
+                        "schema":"rounds.serve-stop/1", "drained_jobs":0, "exit_code":0
+                    })
+                );
+                assert!(!socket.exists());
+                assert!(state.lock("serve", Duration::ZERO).is_ok());
+            }));
+            stop.store(true, Ordering::Release);
+            daemon.join().unwrap().unwrap();
+            checked.unwrap();
+        });
         fs::remove_dir_all(root).unwrap();
     }
 

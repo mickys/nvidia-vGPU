@@ -2,6 +2,9 @@
 
 mod fixture_executable;
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::sha256_file;
 use serde_json::{Value, json};
 use std::fs;
@@ -137,7 +140,7 @@ switches = {}
             .env("ROUNDS_AGENT", "fixture")
             .env_remove("ROUNDS_ROOT")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     }
 
@@ -200,7 +203,7 @@ fn git(cwd: &Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
-        .output()
+        .serve_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -473,7 +476,7 @@ fn deny_stub_rejects_win32_clang_and_alternate_windows_tools() {
             .args(args)
             .env("ROUNDS_DENY_BIN", &bin)
             .env("ROUNDS_DENY_LOG", &log)
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(out.status.code(), Some(127), "{name}");
     }
@@ -529,7 +532,7 @@ impl Fixture {
             .env("ROUNDS_AGENT", agent)
             .env_remove("ROUNDS_ROOT")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     }
 
