@@ -616,7 +616,7 @@ impl<'a> Scheduler<'a> {
     fn recover_entries(&mut self, events: Vec<((String, String), Event)>, registry: &Registry) -> io::Result<()> {
         for ((kind, id), mut event) in events {
             #[cfg(target_os = "linux")]
-            let _artifact_lock = if matches!(kind.as_str(), "artifact" | "artifact-partial")
+            let _artifact_lock = if matches!(kind.as_str(), "artifact" | "artifact-partial" | "reference")
                 && matches!(event.op, Op::Intent | Op::Removing)
             {
                 let key = if kind == "artifact-partial" {
@@ -712,6 +712,13 @@ impl<'a> Scheduler<'a> {
                         }
                         event.bytes.get_or_insert(0);
                         self.state.ledger()?.record_removed(&mut event)?;
+                    }
+                    #[cfg(target_os = "linux")]
+                    Op::Intent if event.kind == "reference" && exists => {
+                        let path = crate::gc::checked_path(self.state, &event)?;
+                        crate::reference_cache::read_entry(self.state, &path)?;
+                        event.bytes = Some(directory_size(&path)?);
+                        self.state.ledger()?.record(&mut event, Op::Created)?;
                     }
                     Op::Intent if event.kind == "artifact" && exists => {
                         if !path.join("manifest.json").is_file() {

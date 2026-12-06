@@ -80,6 +80,8 @@ pub mod result;
 pub mod job;
 #[cfg(unix)]
 pub mod paint;
+#[cfg(target_os = "linux")]
+pub mod reference_cache;
 #[cfg(unix)]
 pub mod state;
 #[cfg(unix)]

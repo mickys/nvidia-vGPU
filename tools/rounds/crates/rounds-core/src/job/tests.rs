@@ -6062,3 +6062,70 @@ fn job_root_bind_refuses_archival_until_unmounted() {
 }
 
 mod paint_recovery;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reference_publish_child() {
+    let Some(root) = std::env::var_os("ROUNDS_TEST_RECOVERY_ROOT") else {
+        return;
+    };
+    let state = State::open(Path::new(&root)).unwrap();
+    crate::reference_cache::publish(
+        &state,
+        PUBLISH_KEY,
+        "run-20261206T150000Z-00000468",
+        &crate::reference_cache::Capture {
+            stdout: b"reference".to_vec(),
+            stderr: vec![],
+            exit_code: 0,
+        },
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn killed_reference_publication_recovers_complete_entries_only() {
+    for stage in ["reference-staged", "reference-published"] {
+        let fixture = Fixture::new();
+        let state = State::open(&fixture.0).unwrap();
+        let marker = state.path("checkpoint").unwrap();
+        let mut child = checkpoint_child(&fixture, "reference_publish_child", stage, &marker);
+        wait_marker(&mut child, &marker, stage);
+        let published = stage == "reference-published";
+        assert_eq!(
+            crate::reference_cache::lookup(&state, PUBLISH_KEY).unwrap().is_some(),
+            published
+        );
+        assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+        let latest = state.ledger().unwrap().latest();
+        assert_eq!(
+            latest
+                .values()
+                .find(|event| event.kind == "artifact-partial")
+                .unwrap()
+                .op,
+            Op::Intent
+        );
+
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(state.scheduler().unwrap().recovery_errors.is_empty());
+        let latest = state.ledger().unwrap().latest();
+        let partial = latest.values().find(|event| event.kind == "artifact-partial").unwrap();
+        assert_eq!(partial.op, Op::Failed);
+        assert!(!partial.path.as_ref().unwrap().exists());
+        assert_eq!(
+            latest
+                .values()
+                .find(|event| event.kind == "reference")
+                .map(|event| event.op),
+            published.then_some(Op::Created),
+        );
+        assert_eq!(
+            crate::reference_cache::lookup(&state, PUBLISH_KEY).unwrap().is_some(),
+            published
+        );
+    }
+}
