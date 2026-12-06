@@ -354,8 +354,15 @@ mod tests {
         let (_, actual_suffix) = actual_entry.rsplit_once("\n}").unwrap();
         assert_eq!(actual_prefix.as_bytes(), prefix.as_bytes());
         assert_eq!(actual_suffix.as_bytes(), suffix.as_bytes());
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+        fs::File::open(&config_path).unwrap().set_modified(old_mtime).unwrap();
         assert_eq!(replay(true, [None, None]).unwrap(), expected["admission"]);
         assert_eq!(fs::read(&config_path).unwrap(), adopted.as_bytes());
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().modified().unwrap(),
+            old_mtime,
+            "matching admission must leave config.json untouched",
+        );
         expected["admission"]["min_disk_gib"] = json!(40);
         expected["admission"]["min_gpu_mib"] = json!(8192);
         assert_eq!(replay(true, [Some(40), Some(8192)]).unwrap(), expected["admission"]);
