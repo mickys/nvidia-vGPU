@@ -86,18 +86,8 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         }?;
         if exit == 0 && args == ["status"] {
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-            let active = commands.run_with_timeout(
-                &[
-                    "systemctl",
-                    "show",
-                    "nvidia-vgpu-mgr.service",
-                    "--property=ActiveState",
-                    "--value",
-                ],
-                Duration::from_secs(10),
-            )?;
             value["boot"] = json!(boot.trim());
-            value["manager_state"] = json!(active.stdout.as_deref().map(str::trim));
+            value["manager_state"] = json!(manager_state(commands)?);
         }
         Ok((exit, value))
     });
@@ -140,6 +130,40 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         println!("{data}");
     }
     exit
+}
+
+fn manager_state(commands: &mut impl Commands) -> io::Result<Option<String>> {
+    let timeout = Duration::from_secs(10);
+    let unit = commands.run_with_timeout(
+        &[
+            "systemctl",
+            "show",
+            "nvidia-vgpu-mgr.service",
+            "--property=ActiveState,LoadState",
+        ],
+        timeout,
+    )?;
+    if unit.exit != Some(0) {
+        return Ok(None);
+    }
+    let properties = unit.stdout.as_deref().unwrap_or_default();
+    let state = properties.lines().find_map(|line| line.strip_prefix("ActiveState="));
+    if state != Some("active") && properties.lines().any(|line| line == "LoadState=not-found") {
+        // Anchor the match to the daemon executable rather than its arguments.
+        let processes = commands.run_with_timeout(
+            &["pgrep", "-f", r"^([^[:space:]]*/)?nvidia-vgpu-mgr([[:space:]]|$)"],
+            timeout,
+        )?;
+        if processes.exit == Some(0)
+            && processes
+                .stdout
+                .as_deref()
+                .is_some_and(|pids| pids.lines().count() == 1)
+        {
+            return Ok(Some("active".into()));
+        }
+    }
+    Ok(state.map(str::to_owned))
 }
 
 // The sampled cursor must also be visible in the follower's stream.
@@ -1187,6 +1211,45 @@ fn start_response(
 mod tests {
     use super::*;
     use rounds_core::exchange::Exchange;
+
+    #[test]
+    fn host_status_manager_state_replay() {
+        type Reply<'a> = (&'a [&'a str], i32, &'a str);
+        struct ManagerReplay<'a>(std::slice::Iter<'a, Reply<'a>>);
+
+        impl Commands for ManagerReplay<'_> {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let (expected, exit, stdout) = self.0.next().expect("unexpected manager health command");
+                assert_eq!(argv, *expected);
+                Ok(Exchange {
+                    exit: Some(*exit),
+                    stdout: Some((*stdout).into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let show = &[
+            "systemctl",
+            "show",
+            "nvidia-vgpu-mgr.service",
+            "--property=ActiveState,LoadState",
+        ][..];
+        let pgrep = &["pgrep", "-f", r"^([^[:space:]]*/)?nvidia-vgpu-mgr([[:space:]]|$)"][..];
+        let missing = (show, 0, "LoadState=not-found\nActiveState=inactive\n");
+        let active = [(show, 0, "ActiveState=active\nLoadState=loaded\n")];
+        let one = [missing, (pgrep, 0, "1234\n")];
+        let none = [missing, (pgrep, 1, "")];
+        for (case, exchanges, expected) in [
+            ("unit active", &active[..], "active"),
+            ("no unit, one process", &one[..], "active"),
+            ("no unit, no process", &none[..], "inactive"),
+        ] {
+            let mut replay = ManagerReplay(exchanges.iter());
+            assert_eq!(manager_state(&mut replay).unwrap().as_deref(), Some(expected), "{case}");
+            assert_eq!(replay.0.len(), 0, "{case}");
+        }
+    }
 
     #[test]
     fn journal_tail_and_follower_argv() {
