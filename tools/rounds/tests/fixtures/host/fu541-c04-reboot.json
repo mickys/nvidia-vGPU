@@ -1,0 +1,4 @@
+{
+  "expected": "{\"child_seq\":4767,\"disks\":[{\"identity\":{\"backing\":\"/mnt/vgpu/bases/b0009/disk.qcow2\",\"device\":66307,\"inode\":11797389},\"path\":\"/mnt/vgpu/slots/c04/disk.qcow2\"},{\"identity\":{\"backing\":\"/mnt/vgpu/bases/b0009/work.qcow2\",\"device\":66307,\"inode\":11797388},\"path\":\"/mnt/vgpu/slots/c04/work.qcow2\"}],\"inactive_xml_sha256\":\"6dffe1402640f5a68d72a7a4f8a025b5c04bbaf467f3f07f34bf1044455726fb\"}",
+  "observed": "{\"child_seq\":4767,\"disks\":[{\"identity\":{\"backing\":\"/mnt/vgpu/bases/b0009/disk.qcow2\",\"device\":66309,\"inode\":11797389},\"path\":\"/mnt/vgpu/slots/c04/disk.qcow2\"},{\"identity\":{\"backing\":\"/mnt/vgpu/bases/b0009/work.qcow2\",\"device\":66309,\"inode\":11797388},\"path\":\"/mnt/vgpu/slots/c04/work.qcow2\"}],\"inactive_xml_sha256\":\"6dffe1402640f5a68d72a7a4f8a025b5c04bbaf467f3f07f34bf1044455726fb\"}"
+}

@@ -97,8 +97,15 @@ impl HostFixture {
         Ok(command)
     }
 
-    fn mutate(&self, slot: &str, action: &str, released: Option<&str>, timeout: Duration) -> io::Result<HostReply> {
-        let mut fingerprint = None;
+    fn mutate(
+        &self,
+        slot: &str,
+        action: &str,
+        released: Option<&str>,
+        expected: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<HostReply> {
+        let mut fingerprint = expected.map(str::to_owned);
         crate::run::mutate_child_with(
             slot,
             action,
@@ -270,7 +277,9 @@ fn documented_host_entry_completes_signed_reset() {
     assert_eq!(missing.exit, 2);
     assert!(missing.refused_reason.unwrap().contains("scheduler-signers"));
     host.configure_signer();
-    let reset = host.mutate(SLOT, "reset", None, TIMEOUT).unwrap();
+    fs::write(host.0.join("slots/c04/disk.qcow2"), b"pre-reboot").unwrap();
+    let expected = legacy_baseline(&host);
+    let reset = host.mutate(SLOT, "reset", None, Some(&expected), TIMEOUT).unwrap();
     assert_eq!(reset.exit, 0, "{reset:?}");
     assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
 }
@@ -282,7 +291,7 @@ fn ssh81_preflight_and_signed_reset() {
     host.configure_signer();
     let scope = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
     assert_eq!(scope.exit, 0, "{scope:?}");
-    let reset = host.mutate(SLOT, "reset", None, TIMEOUT).unwrap();
+    let reset = host.mutate(SLOT, "reset", None, None, TIMEOUT).unwrap();
     assert_eq!(reset.exit, 0, "{reset:?}");
     assert!(host.0.join("verified").is_file(), "reset skipped SSHSIG verification");
     assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
@@ -368,25 +377,34 @@ fn audited_release_issues_the_release_permit_before_slot_reopens() {
     fs::create_dir_all(site.join("src/.git")).unwrap();
     fs::create_dir(site.join("tmp")).unwrap();
     let state = State::open(&site).unwrap();
+    let disk = host.0.join("slots/c04/disk.qcow2");
+    fs::write(&disk, b"evidence").unwrap();
+    let expected = legacy_baseline(&host);
     let record = json!({
         "schema":"rounds.slot/1", "slot":SLOT, "state":"quarantined",
         "updated_utc":"2026-12-05T00:00:00Z",
-        "quarantine":{"reason":"xid","at_utc":"2026-12-05T00:00:00Z"}
+        "edi_fingerprint":expected,
+        "quarantine":{"reason":"foreign-change","at_utc":"2026-12-05T00:00:00Z"}
     });
     state.json("state/slots/c04.json", &record).unwrap();
     let mut caller = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json"))
         .unwrap()
         .caller;
     caller.role = Role::Coordinator;
-    let disk = host.0.join("slots/c04/disk.qcow2");
-    fs::write(&disk, b"evidence").unwrap();
-    queue::quarantine_release(&state, &caller, SLOT, "capture verified", |slot, released, _| {
-        let audit = fs::read_to_string(state.path("state/audit.jsonl")?)?;
-        assert!(audit.contains("capture verified"));
-        crate::run::release_child_with(slot, released, |slot, action, released, timeout| {
-            host.mutate(slot, action, Some(released), timeout)
-        })
-    })
+    queue::quarantine_release(
+        &state,
+        &caller,
+        SLOT,
+        "capture verified",
+        |slot, released, fingerprint| {
+            assert_eq!(fingerprint, Some(expected.as_str()));
+            let audit = fs::read_to_string(state.path("state/audit.jsonl")?)?;
+            assert!(audit.contains("capture verified"));
+            crate::run::release_child_with(slot, released, |slot, action, released, timeout| {
+                host.mutate(slot, action, Some(released), fingerprint, timeout)
+            })
+        },
+    )
     .unwrap();
     assert!(!disk.exists());
     assert_eq!(
@@ -439,6 +457,71 @@ fn baseline(host: &HostFixture) -> io::Result<String> {
     let (fingerprint, valid) = host::child_fingerprint(&host.0, &mut Fake(host.0.clone()), SLOT, &ledger)?;
     assert!(valid);
     Ok(fingerprint)
+}
+
+fn legacy_baseline(host: &HostFixture) -> String {
+    let mut fingerprint: Value = serde_json::from_str(&baseline(host).unwrap()).unwrap();
+    fingerprint["disks"][0]["identity"]["device"] = json!(66307);
+    fingerprint.to_string()
+}
+
+#[test]
+fn guarded_child_step_replays_c04_reboot() {
+    let capture: Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/host/fu541-c04-reboot.json")).unwrap();
+    let expected = capture["expected"].as_str().unwrap();
+    let observed = capture["observed"].as_str().unwrap();
+    let replay = |expected: &str, observed: &str| {
+        let mut dispatched = false;
+        let (exit, result) = guarded_child_step(
+            &mut dispatched,
+            Some(expected),
+            false,
+            |_| Ok((observed.to_owned(), true)),
+            |dispatched| {
+                *dispatched = true;
+                Ok((0, json!({})))
+            },
+        )
+        .unwrap();
+        (dispatched, exit, result)
+    };
+
+    // Every guarded child mutation passes through this step before dispatch.
+    assert_eq!(
+        replay(expected, observed),
+        (true, 0, json!({"edi_fingerprint":observed}))
+    );
+
+    let mut without_device: Value = serde_json::from_str(observed).unwrap();
+    for disk in without_device["disks"].as_array_mut().unwrap() {
+        disk["identity"].as_object_mut().unwrap().remove("device");
+    }
+    let fresh = without_device.to_string();
+    assert_eq!(replay(expected, &fresh), (true, 0, json!({"edi_fingerprint":fresh})));
+
+    for field in [
+        "/disks/0/identity/inode",
+        "/disks/0/identity/backing",
+        "/inactive_xml_sha256",
+    ] {
+        let mut changed = without_device.clone();
+        let value = changed.pointer_mut(field).unwrap();
+        *value = if field.ends_with("inode") {
+            json!(11797390)
+        } else {
+            json!("changed")
+        };
+        let observed = changed.to_string();
+        let (dispatched, exit, result) = replay(expected, &observed);
+        assert!(!dispatched, "{field}");
+        assert_eq!(exit, 2, "{field}");
+        assert_eq!(result["refused_reason"], "foreign-change", "{field}");
+        assert_eq!(
+            result["foreign_change"],
+            json!({"expected":expected,"observed":observed})
+        );
+    }
 }
 
 #[test]
