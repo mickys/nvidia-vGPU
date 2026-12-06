@@ -19,7 +19,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,7 +57,7 @@ pub(super) fn queue_command(state: &State, caller: &Caller, args: &[OsString], j
     }
 }
 
-fn queue_summary(listing: &Value) -> String {
+pub(super) fn queue_summary(listing: &Value) -> String {
     let field = |job: &Value, key: &str| job[key].as_str().unwrap_or("-").to_owned();
     let mut summary = String::new();
     for label in ["waiting", "running", "finished"] {
@@ -174,8 +174,6 @@ struct Reply {
     schema: String,
     exit_code: u8,
     document: Option<Box<RawValue>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stdout: Option<String>,
     stderr: String,
 }
 
@@ -244,7 +242,7 @@ fn request_with(
             usage = crate::local::command_usage(request.argv.first().map(String::as_str));
             let caller = authenticated_caller(state, request.token.as_deref(), request.card);
             let mut context = DispatchContext {
-                json: request.json,
+                json: true,
                 job_id: target_job(&request.argv).map(str::to_owned),
                 findings: request.findings.as_deref(),
                 ..DispatchContext::default()
@@ -312,18 +310,19 @@ fn request_with(
         }
     };
     stderr.truncate(stderr.floor_char_boundary(STDERR_LIMIT));
-    // JSON strings produced by the handlers escape embedded newlines. Remove
-    // indentation between tokens for framing, and carry the original bytes separately.
-    let document = if output.starts_with('{') {
-        Some(RawValue::from_string(output.lines().map(str::trim).collect())?)
-    } else {
+    // Tabs are JSON whitespace and never occur literally inside serialized
+    // strings. Preserve pretty-print line breaks on the single-line wire.
+    let document = if output.is_empty() {
         None
+    } else {
+        Some(RawValue::from_string(
+            output.trim_end_matches('\n').replace('\n', "\t"),
+        )?)
     };
     let mut reply = serde_json::to_vec(&Reply {
         schema: "rounds.serve-response/1".into(),
         exit_code,
         document,
-        stdout: Some(output),
         stderr,
     })?;
     reply.push(b'\n');
@@ -350,14 +349,7 @@ fn target_job(argv: &[String]) -> Option<&str> {
 
 pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
     let argv = client_args(root, args)?;
-    let card = std::env::var_os("ROUNDS_CARD")
-        .map(|card| {
-            card.to_str()
-                .and_then(rounds_core::work::parse_card)
-                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
-        })
-        .transpose()?;
-    let token = std::env::var("ROUNDS_TOKEN").ok();
+    let (token, card) = client_identity()?;
     let reply = exchange(
         root,
         Request {
@@ -369,26 +361,63 @@ pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(Stri
             findings: None,
         },
     )?;
-    let document = reply
+    let mut output = reply
         .document
         .as_ref()
-        .map(|raw| serde_json::from_str::<Value>(raw.get()))
-        .transpose()
-        .map_err(|err| error(70, err.to_string()))?;
-    let is_error = document.as_ref().is_some_and(|doc| doc["schema"] == "rounds.error/1");
-    let output = if !json && is_error {
-        String::new()
-    } else if let Some(output) = reply.stdout {
-        output
-    } else if let Some(document) = &document {
-        json_output(document)?
-    } else {
-        String::new()
-    };
+        .map_or_else(String::new, |raw| format!("{}\n", raw.get().replace('\t', "\n")));
+    let is_error = reply.document.as_ref().is_some_and(|raw| {
+        #[derive(Deserialize)]
+        struct Schema<'a> {
+            schema: &'a str,
+        }
+        serde_json::from_str::<Schema<'_>>(raw.get()).is_ok_and(|doc| doc.schema == "rounds.error/1")
+    });
+    if !json && !output.is_empty() {
+        output = crate::local::render_human(args, output)?;
+    }
     if !json || !is_error {
         eprint!("{}", reply.stderr);
     }
     Ok((output, reply.exit_code))
+}
+
+fn client_identity() -> Result<(Option<String>, Option<u32>), Error> {
+    let card = std::env::var_os("ROUNDS_CARD")
+        .map(|card| {
+            card.to_str()
+                .and_then(rounds_core::work::parse_card)
+                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
+        })
+        .transpose()?;
+    let token = std::env::var("ROUNDS_TOKEN").ok();
+    Ok((token, card))
+}
+
+pub(super) fn recover_locally(state: &State, args: &[OsString], id: &str, json: bool) -> Result<(String, u8), Error> {
+    let (token, card) = client_identity()?;
+    let argv = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let caller = authenticated_caller(state, token.as_deref(), card);
+    let result = caller.as_ref().map_or_else(
+        || Err(error(2, "invalid or missing role token")),
+        |caller| rounds_core::job::recover_retry(state, caller, id),
+    );
+    let code = result
+        .as_ref()
+        .map_or_else(|err| err.code, |document| document.exit_code);
+    if let Some(caller) = &caller {
+        state.audit(caller, Some(id), &argv, code)?;
+    } else {
+        state.audit_unauthenticated(Some(id), &argv, code)?;
+    }
+    let document = result?;
+    let mut output = json_output(&document)?;
+    if !json {
+        output = crate::local::render_human(args, output)?;
+    }
+    Ok((output, code))
 }
 
 fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
@@ -508,18 +537,23 @@ fn client_args(root: &Path, args: &[OsString]) -> Result<Vec<String>, Error> {
 }
 
 pub(super) fn serve(state: &State) -> Result<String, Error> {
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain = Arc::new(Drain::default());
     if io::stdin().is_terminal() {
-        let stop = stop.clone();
+        let drain = drain.clone();
         std::thread::spawn(move || {
             let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
-            stop.store(true, std::sync::atomic::Ordering::Release);
+            drain.begin();
         });
     }
-    serve_until(state, || stop.load(std::sync::atomic::Ordering::Acquire))
+    serve_with_drain(state, || false, &drain)
 }
 
+#[cfg(test)]
 fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Error> {
+    serve_with_drain(state, shutdown, &Drain::default())
+}
+
+fn serve_with_drain(state: &State, shutdown: impl Fn() -> bool, drain: &Drain) -> Result<String, Error> {
     #[cfg(target_os = "linux")]
     let daily = daily::Daily::installed()?;
     #[cfg(target_os = "linux")]
@@ -530,7 +564,7 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
     };
     #[cfg(not(target_os = "linux"))]
     let backend = Offline;
-    serve_with_backend(state, &backend, shutdown, crate::local::dispatch, || {
+    serve_with_backend(state, &backend, drain, shutdown, crate::local::dispatch, || {
         #[cfg(target_os = "linux")]
         if let Some(daily) = &daily {
             daily.tick(state, std::time::SystemTime::now());
@@ -540,32 +574,15 @@ fn serve_until(state: &State, shutdown: impl Fn() -> bool) -> Result<String, Err
 
 #[derive(Default)]
 struct Drain {
-    requested: AtomicBool,
-    drained_foreground: AtomicUsize,
+    admission: queue::AdmissionDrain,
     outcome: Mutex<Option<Result<usize, String>>>,
     finished: Condvar,
 }
 
 impl Drain {
-    fn dispatch(
-        &self,
-        args: &[OsString],
-        context: &mut DispatchContext<'_>,
-        execute: impl FnOnce(&mut DispatchContext<'_>) -> Result<(String, u8), Error>,
-    ) -> Result<(String, u8), Error> {
-        if self.requested.load(Ordering::Acquire) {
-            return Err(error(2, "scheduler is draining"));
-        }
-        let result = execute(context);
-        if self.requested.load(Ordering::Acquire) && foreground_job(args) {
-            let has_job_id = context.job_id.is_some()
-                || result.as_ref().is_ok_and(|(output, _)| {
-                    serde_json::from_str::<Value>(output).is_ok_and(|doc| document_job(&doc).is_some())
-                });
-            let count = context.job_ids.len().max(usize::from(has_job_id));
-            self.drained_foreground.fetch_add(count, Ordering::Relaxed);
-        }
-        result
+    fn begin(&self) {
+        let _outcome = self.outcome.lock().unwrap();
+        self.admission.stop();
     }
 
     fn stop(&self, caller: &Caller, waiting: &AtomicBool) -> Result<(String, u8), Error> {
@@ -574,11 +591,11 @@ impl Drain {
             return Err(error(2, "serve stop requires coordinator"));
         }
         let outcome = self.outcome.lock().unwrap();
-        if self.requested.load(Ordering::Acquire) {
+        if self.admission.is_draining() {
             return Err(error(2, "scheduler is draining"));
         }
         waiting.store(true, Ordering::Release);
-        self.requested.store(true, Ordering::Release);
+        self.admission.stop();
         let outcome = self.finished.wait_while(outcome, |outcome| outcome.is_none()).unwrap();
         let drained = outcome.as_ref().unwrap().as_ref().map_err(|reason| error(70, reason))?;
         #[derive(Serialize)]
@@ -598,26 +615,10 @@ impl Drain {
     }
 }
 
-fn foreground_job(args: &[OsString]) -> bool {
-    if args.iter().any(|arg| arg == "--no-wait") {
-        return false;
-    }
-    match args {
-        [cmd, ..] if matches!(cmd.to_str(), Some("run" | "gate" | "build" | "merge" | "submit")) => true,
-        [cmd, sub, ..] => matches!(
-            (cmd.to_str(), sub.to_str()),
-            (Some("self"), Some("install"))
-                | (Some("base"), Some("build"))
-                | (Some("slot"), Some("define"))
-                | (Some("child"), Some("start" | "stop" | "reset" | "runner-check"))
-        ),
-        _ => false,
-    }
-}
-
 fn serve_with_backend(
     state: &State,
     backend: &impl SlotBackend,
+    drain: &Drain,
     shutdown: impl Fn() -> bool,
     execute: impl Fn(&State, &Caller, &[OsString], &mut DispatchContext<'_>) -> Result<(String, u8), Error> + Sync,
     tick: impl Fn() + Sync,
@@ -643,7 +644,6 @@ fn serve_with_backend(
         Err(err) => return Err(err.into()),
     }
     let listener = bind_private(&path)?;
-    let drain = Drain::default();
     std::thread::scope(|scope| {
         listener.set_nonblocking(true)?;
         let mut connections: Vec<(std::thread::ScopedJoinHandle<'_, ()>, Arc<AtomicBool>)> = Vec::new();
@@ -654,66 +654,64 @@ fn serve_with_backend(
         let mut daily = None::<std::thread::ScopedJoinHandle<'_, ()>>;
         let shutdown = || {
             if shutdown() {
-                let _outcome = drain.outcome.lock().unwrap();
-                drain.requested.store(true, Ordering::Release);
+                drain.begin();
             }
-            drain.requested.load(Ordering::Acquire)
+            drain.admission.is_draining()
         };
-        let scheduled = queue::schedule(state, backend, &shutdown, || {
-            if shutdown() {
-                return Ok(false);
-            }
-            if Instant::now() >= next_daily_scan && daily.as_ref().is_none_or(|worker| worker.is_finished()) {
-                next_daily_scan = Instant::now() + Duration::from_secs(10);
-                daily = Some(scope.spawn(&tick));
-            }
-            if Instant::now() >= next_retry_scan && retry.as_ref().is_none_or(|worker| worker.is_finished()) {
-                next_retry_scan = Instant::now() + Duration::from_secs(10);
-                let stopping = stopping.clone();
-                retry = Some(scope.spawn(move || {
-                    if let Err(err) = super::result::retry_posts(state, || stopping.load(Ordering::Acquire)) {
-                        eprintln!("card post retry: {}", err.reason);
-                    }
-                }));
-            }
-            connections.retain(|(worker, _)| !worker.is_finished());
-            while connections.len() < CONNECTION_LIMIT {
-                match listener.accept() {
-                    Ok((socket, _)) => {
-                        let waiting = Arc::new(AtomicBool::new(false));
-                        let worker_waiting = waiting.clone();
-                        let drain = &drain;
-                        let execute = &execute;
-                        let worker = scope.spawn(move || {
-                            let dispatch =
-                                |state: &State,
-                                 caller: &Caller,
-                                 args: &[OsString],
-                                 context: &mut DispatchContext<'_>| {
-                                    if args == ["serve", "stop"] {
-                                        drain.stop(caller, &worker_waiting)
-                                    } else {
-                                        drain.dispatch(args, context, |context| execute(state, caller, args, context))
-                                    }
-                                };
-                            if let Err(err) = request_with(state, socket, REQUEST_TIMEOUT, dispatch) {
-                                eprintln!("error: socket request: {err}");
-                            }
-                        });
-                        connections.push((worker, waiting));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => return Err(err),
+        let scheduled = drain.admission.scope(|| {
+            queue::schedule(state, backend, &shutdown, || {
+                if shutdown() {
+                    return Ok(false);
                 }
-            }
-            Ok(true)
+                if Instant::now() >= next_daily_scan && daily.as_ref().is_none_or(|worker| worker.is_finished()) {
+                    next_daily_scan = Instant::now() + Duration::from_secs(10);
+                    daily = Some(scope.spawn(|| drain.admission.scope(&tick)));
+                }
+                if Instant::now() >= next_retry_scan && retry.as_ref().is_none_or(|worker| worker.is_finished()) {
+                    next_retry_scan = Instant::now() + Duration::from_secs(10);
+                    let stopping = stopping.clone();
+                    retry = Some(scope.spawn(move || {
+                        if let Err(err) = super::result::retry_posts(state, || stopping.load(Ordering::Acquire)) {
+                            eprintln!("card post retry: {}", err.reason);
+                        }
+                    }));
+                }
+                connections.retain(|(worker, _)| !worker.is_finished());
+                while connections.len() < CONNECTION_LIMIT {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            let waiting = Arc::new(AtomicBool::new(false));
+                            let worker_waiting = waiting.clone();
+                            let execute = &execute;
+                            let worker = scope.spawn(move || {
+                                let dispatch =
+                                    |state: &State,
+                                     caller: &Caller,
+                                     args: &[OsString],
+                                     context: &mut DispatchContext<'_>| {
+                                        if args == ["serve", "stop"] {
+                                            drain.stop(caller, &worker_waiting)
+                                        } else if drain.admission.is_draining() {
+                                            Err(error(2, "scheduler is draining"))
+                                        } else {
+                                            drain.admission.scope(|| execute(state, caller, args, context))
+                                        }
+                                    };
+                                if let Err(err) = request_with(state, socket, REQUEST_TIMEOUT, dispatch) {
+                                    eprintln!("error: socket request: {err}");
+                                }
+                            });
+                            connections.push((worker, waiting));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(true)
+            })
         });
         stopping.store(true, Ordering::Release);
-        {
-            // Serialize interactive shutdown with registration of the stop waiter.
-            let _outcome = drain.outcome.lock().unwrap();
-            drain.requested.store(true, Ordering::Release);
-        }
+        drain.begin();
         drop(listener);
         for (worker, waiting) in connections {
             if !waiting.load(Ordering::Acquire) && worker.join().is_err() {
@@ -728,8 +726,7 @@ fn serve_with_backend(
         }
         let removed = state.remove(path);
         drop(lock);
-        let outcome =
-            scheduled.and_then(|count| removed.map(|()| count + drain.drained_foreground.load(Ordering::Relaxed)));
+        let outcome = scheduled.and_then(|_| removed.map(|()| drain.admission.stop()));
         *drain.outcome.lock().unwrap() = Some(outcome.as_ref().copied().map_err(ToString::to_string));
         drain.finished.notify_all();
         outcome.map(|_| String::new()).map_err(queue_error)
@@ -1152,6 +1149,42 @@ mod tests {
     }
 
     #[test]
+    fn serve_response_has_exact_wire_members() {
+        let (root, state) = review2_state("response-members");
+        let reply = socket_call(&state, Some(WORKER_TOKEN), &["version"], false);
+        assert_eq!(
+            reply
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["document", "exit_code", "schema", "stderr"]
+        );
+        assert_eq!(reply["schema"], "rounds.serve-response/1");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn human_request_carries_the_json_command_document() {
+        let (root, state) = review2_state("human-document");
+        let request = |json| {
+            socket_frame(
+                &state,
+                serde_json::json!({
+                    "schema": "rounds.serve-request/1", "argv": ["version"],
+                    "token": WORKER_TOKEN, "card": 474, "json": json
+                }),
+            )
+        };
+        let human = request(false);
+        assert_eq!(human["exit_code"], 0);
+        assert_eq!(human["document"]["schema"], "rounds.version/1");
+        assert_eq!(human["document"], request(true)["document"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn serve_stop_keeps_socket_until_foreground_dispatch_finishes_and_counts_it() {
         let (root, state) = review2_state("dispatch-drain");
         write_token(&state, COORDINATOR_TOKEN, "coordinator", "9999-01-01T00:00:00Z");
@@ -1177,15 +1210,28 @@ mod tests {
                 serve_with_backend(
                     &state,
                     &Offline,
+                    &Drain::default(),
                     || stop.load(Ordering::Acquire),
-                    |_, _, args, context| {
+                    |state, _, args, context| {
                         assert_eq!(args, ["gate", "main"]);
+                        let mut document = rounds_core::result::Document::decode(include_bytes!(
+                            "../../../tests/fixtures/results/gate.json"
+                        ))
+                        .unwrap();
+                        document.evidence.clear();
+                        document.block.get_mut("gate").unwrap()["suites"] = serde_json::json!([]);
+                        let first = state.scheduler()?.create_admitted(document.clone())?;
+                        context.job_ids.push(document.job_id.clone());
+                        first.finish(Status::Pass, "completed before stop").unwrap();
+                        document.job_id = "gate-20261206T150000Z-00000001".into();
+                        let running = state.scheduler()?.create_admitted(document.clone())?;
                         entered.store(true, Ordering::Release);
                         let deadline = Instant::now() + FIXTURE_TIMEOUT;
                         while !release.load(Ordering::Acquire) && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                        context.job_id = Some("gate-20261206T150000Z-00000001".into());
+                        context.job_ids.push(document.job_id);
+                        drop(running);
                         Ok((String::new(), 0))
                     },
                     || {},

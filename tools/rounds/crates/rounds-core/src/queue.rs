@@ -1029,6 +1029,69 @@ pub fn submit_background(state: &State, spec: Pending, priority: Option<u8>) -> 
     }))
 }
 
+/// Serializes a daemon's stop boundary with durable job admission and job exit.
+#[derive(Clone, Default)]
+pub struct AdmissionDrain(std::sync::Arc<std::sync::Mutex<DrainState>>);
+
+#[derive(Default)]
+struct DrainState {
+    active: usize,
+    drained: Option<usize>,
+}
+
+thread_local! {
+    static ADMISSION_DRAIN: std::cell::RefCell<Option<AdmissionDrain>> = const { std::cell::RefCell::new(None) };
+}
+
+impl AdmissionDrain {
+    pub fn scope<T>(&self, execute: impl FnOnce() -> T) -> T {
+        struct Restore(Option<AdmissionDrain>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ADMISSION_DRAIN.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(ADMISSION_DRAIN.replace(Some(self.clone())));
+        execute()
+    }
+
+    pub fn stop(&self) -> usize {
+        let mut state = self.0.lock().unwrap();
+        let active = state.active;
+        *state.drained.get_or_insert(active)
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.0.lock().unwrap().drained.is_some()
+    }
+}
+
+pub fn admission_is_draining() -> bool {
+    ADMISSION_DRAIN.with_borrow(|drain| drain.as_ref().is_some_and(AdmissionDrain::is_draining))
+}
+
+pub(crate) struct ActiveAdmission(AdmissionDrain);
+
+impl Drop for ActiveAdmission {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().active -= 1;
+    }
+}
+
+pub(crate) fn track_admission<T>(admit: impl FnOnce() -> io::Result<T>) -> io::Result<(T, Option<ActiveAdmission>)> {
+    let Some(drain) = ADMISSION_DRAIN.with_borrow(Clone::clone) else {
+        return admit().map(|job| (job, None));
+    };
+    let mut state = drain.0.lock().unwrap();
+    if state.drained.is_some() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown"));
+    }
+    let job = admit()?;
+    state.active += 1;
+    drop(state);
+    Ok((job, Some(ActiveAdmission(drain))))
+}
+
 /// Run a prepared job in the caller, including local-only admission retries.
 pub fn run_local(
     state: &State,
@@ -1047,6 +1110,7 @@ pub fn run_local_until(
     priority: Option<u8>,
     shutdown: &dyn Fn() -> bool,
 ) -> io::Result<Document> {
+    let shutdown = || shutdown() || admission_is_draining();
     run_local_admission(
         state,
         backend,
@@ -1057,11 +1121,11 @@ pub fn run_local_until(
                 state,
                 || Measurement::sample_cpu(state),
                 |cpu| read_measurement(state, &cpu),
-                shutdown,
+                &shutdown,
             )
         },
-        || wait_until_retry(RETRY, shutdown),
-        shutdown,
+        || wait_until_retry(RETRY, &shutdown),
+        &shutdown,
     )
 }
 
@@ -1584,16 +1648,27 @@ fn dispatch<'a>(
                     if drain() {
                         break 'scheduling;
                     }
-                    let job = admit(&scheduler, result, &mut slots)?;
+                    let job = match admit(&scheduler, result, &mut slots) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted && drain() => break 'scheduling,
+                        result => result?,
+                    };
                     let send = send.clone();
+                    let admission = ADMISSION_DRAIN.with_borrow(Clone::clone);
                     workers.push(scope.spawn(move || {
-                        let outcome = if gate {
-                            backend.execute_gate(job)
+                        let execute = || {
+                            let outcome = if gate {
+                                backend.execute_gate(job)
+                            } else {
+                                run_leased(state, backend, job, slots, reset)
+                            }
+                            .map(|result| backend.after_background_run(&result, &shutdown));
+                            let _ = send.send(outcome);
+                        };
+                        if let Some(admission) = admission {
+                            admission.scope(execute);
                         } else {
-                            run_leased(state, backend, job, slots, reset)
+                            execute();
                         }
-                        .map(|result| backend.after_background_run(&result, &shutdown));
-                        let _ = send.send(outcome);
                     }));
                 }
                 queue_modified = fs::metadata(&queue_path).and_then(|metadata| metadata.modified()).ok();
@@ -1950,6 +2025,44 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
+    fn admission_drain_serializes_admission_and_snapshots_only_active_jobs() {
+        let drain = AdmissionDrain::default();
+        drain.scope(|| {
+            let (_, finished) = track_admission(|| Ok(())).unwrap();
+            drop(finished);
+        });
+        let (admitted, in_admission) = std::sync::mpsc::channel();
+        let (stop_attempt, requested) = std::sync::mpsc::channel();
+        let (complete, wait_for_stop) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let admission = &drain;
+            scope.spawn(move || {
+                admission.scope(|| {
+                    let (_, running) = track_admission(|| {
+                        assert!(admission.0.try_lock().is_err(), "admission must hold the drain lock");
+                        admitted.send(()).unwrap();
+                        requested.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+                    wait_for_stop.recv().unwrap();
+                    drop(running);
+                });
+            });
+            in_admission.recv().unwrap();
+            stop_attempt.send(()).unwrap();
+            let drained = drain.stop();
+            complete.send(()).unwrap();
+            assert_eq!(drained, 1);
+        });
+        assert_eq!(drain.stop(), 1);
+        drain.scope(|| {
+            let result = track_admission(|| -> io::Result<()> { panic!("admitted after stop") });
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        });
+    }
+
+    #[test]
     fn drain_requested_during_measurement_leaves_waiting_jobs_queued() {
         struct NoRun;
         impl SlotBackend for NoRun {
@@ -2048,6 +2161,10 @@ mod tests {
         fs::create_dir(root.join("tmp")).unwrap();
         let state = State::open(&root).unwrap();
         let draft = Document::decode(include_bytes!("../../../tests/fixtures/results/build.json")).unwrap();
+        let drain = AdmissionDrain::default();
+        drain.stop();
+        let refused = drain.scope(|| run_local(&state, &NoAdmission, Pending::from(&draft), None));
+        assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::Interrupted));
         let stopping = AtomicBool::new(false);
         let shutdown = || stopping.load(Ordering::Acquire);
         let started = Instant::now();

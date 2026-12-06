@@ -193,6 +193,11 @@ fn main() -> ExitCode {
         [arg, jobs] if arg == self_tool::BUILD_WORKER => {
             return ExitCode::from(self_tool::build_worker(jobs));
         }
+        #[cfg(unix)]
+        [arg] if arg == OsStr::new("--version") => {
+            print!("{}", local::version_output(false).expect("version document"));
+        }
+        #[cfg(not(unix))]
         [arg] if arg == OsStr::new("--version") => println!(
             "rounds {} ({})",
             env!("CARGO_PKG_VERSION"),

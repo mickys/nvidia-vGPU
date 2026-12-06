@@ -265,6 +265,7 @@ pub(super) fn validate_args(args: &[OsString]) -> Result<(), Error> {
     Request::parse(args).map(|_| ())
 }
 
+#[cfg(test)]
 pub fn execute(state: &State, caller: &Caller, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
     execute_with_job(state, caller, args, json, &mut None)
 }
@@ -313,7 +314,8 @@ pub(super) fn run_until(
     args: &[OsString],
     shutdown: &dyn Fn() -> bool,
 ) -> Result<Document, Error> {
-    rounds_core::queue::check_shutdown(shutdown).map_err(infra)?;
+    let admission_shutdown = || shutdown() || rounds_core::queue::admission_is_draining();
+    rounds_core::queue::check_shutdown(&admission_shutdown).map_err(infra)?;
     let request = Request::parse(args)?;
     if request.no_wait {
         return Err(error(2, "background gate requires the scheduler dispatch"));
@@ -325,7 +327,7 @@ pub(super) fn run_until(
         state,
         |admission| spec.clone().result(admission),
         || {
-            rounds_core::queue::check_shutdown(shutdown)?;
+            rounds_core::queue::check_shutdown(&admission_shutdown)?;
             #[cfg(test)]
             if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
                 return Ok(rounds_core::job::CpuSample::fixture(5.0));
@@ -333,15 +335,15 @@ pub(super) fn run_until(
             Measurement::sample_cpu(state)
         },
         |scheduler, sample, waited_ms| {
-            rounds_core::queue::check_shutdown(shutdown)?;
+            rounds_core::queue::check_shutdown(&admission_shutdown)?;
             #[cfg(test)]
             if tests::EXECUTE_FIXTURE.with_borrow(Option::is_some) {
                 return Ok((None, tests::sample_document().admission));
             }
             scheduler.measure_admission(bounds, &sample, waited_ms)
         },
-        |delay| rounds_core::queue::wait_until_retry(delay, shutdown),
-        shutdown,
+        |delay| rounds_core::queue::wait_until_retry(delay, &admission_shutdown),
+        &admission_shutdown,
     )?;
     execute_prepared(state, prepared, job, shutdown)
 }
@@ -1269,6 +1271,15 @@ mod tests {
         assert_eq!(outcome.err().unwrap().reason, "daemon shutdown");
         drop(held);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreground_gate_refuses_admission_during_daemon_drain() {
+        let (_cleanup, state, _) = gate_fixture("daemon-drain", 1);
+        let drain = rounds_core::queue::AdmissionDrain::default();
+        drain.stop();
+        let reply = drain.scope(|| execute(&state, &sample_document().caller, &["main".into()], true));
+        assert_eq!(reply.unwrap_err().reason, "daemon shutdown");
     }
 
     #[test]

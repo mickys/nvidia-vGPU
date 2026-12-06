@@ -419,6 +419,7 @@ pub struct Job<'a> {
     final_guest_stopped: bool,
     pub(crate) journal_requests: Option<std::sync::mpsc::Sender<std::sync::mpsc::SyncSender<()>>>,
     _lock: crate::state::StateLock,
+    _active_admission: Option<crate::queue::ActiveAdmission>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -498,6 +499,19 @@ impl<'a> Scheduler<'a> {
 
     fn create_admitted_inner(
         &self,
+        spec: Document,
+        artifact_keys: Option<Vec<String>>,
+        admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
+    ) -> io::Result<Job<'a>> {
+        let (mut job, active) = crate::queue::track_admission(|| {
+            self.create_admitted_untracked(spec, artifact_keys, admitted_slot_states)
+        })?;
+        job._active_admission = active;
+        Ok(job)
+    }
+
+    fn create_admitted_untracked(
+        &self,
         mut spec: Document,
         artifact_keys: Option<Vec<String>>,
         admitted_slot_states: Option<std::collections::BTreeMap<String, AdmittedSlotState>>,
@@ -561,6 +575,7 @@ impl<'a> Scheduler<'a> {
             final_guest_stopped: false,
             journal_requests: None,
             _lock: lock,
+            _active_admission: None,
         })
     }
 

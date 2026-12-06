@@ -117,14 +117,19 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         // Reuse the dispatcher grammar for commands parsed here. The other
         // handlers validate their subcommands after authenticating the request.
-        if !matches!(
+        let recover = if matches!(
             args_left.first().and_then(|command| command.to_str()),
             Some("gate" | "gen" | "nvos" | "toolchain" | "version" | "serve" | "mcp")
         ) {
-            parse(args_left)?;
-        }
+            None
+        } else {
+            match parse(args_left)? {
+                Command::Retry(id) => Some(id),
+                _ => None,
+            }
+        };
         let root = resolve_root(root)?;
-        if args_left != ["serve"] {
+        if args_left != ["serve"] && recover.is_none() {
             return super::serve::client(&root, args_left, json);
         }
         let registry = Registry::new(vec![
@@ -135,7 +140,11 @@ pub fn run(args: &[OsString]) -> u8 {
         #[cfg(target_os = "linux")]
         let registry = super::run::register_paint_recovery(registry, root.clone());
         let state = State::open_with_registry(&root, registry)?;
-        super::serve::serve(&state).map(|output| (output, 0))
+        if let Some(id) = recover {
+            super::serve::recover_locally(&state, args_left, id, json)
+        } else {
+            super::serve::serve(&state).map(|output| (output, 0))
+        }
     })();
     match result {
         Ok((output, code)) => {
@@ -152,7 +161,20 @@ pub(super) fn dispatch(
     args: &[OsString],
     context: &mut super::serve::DispatchContext<'_>,
 ) -> Result<(String, u8), Error> {
-    let json = context.json;
+    let (output, code) = dispatch_document(state, caller, args, context)?;
+    if context.json || output.is_empty() {
+        return Ok((output, code));
+    }
+    Ok((render_human(args, output)?, code))
+}
+
+fn dispatch_document(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    context: &mut super::serve::DispatchContext<'_>,
+) -> Result<(String, u8), Error> {
+    let json = true;
     let job_id = &mut context.job_id;
     let root = state.tmp().parent().expect("state root");
     match args {
@@ -161,11 +183,7 @@ pub(super) fn dispatch(
         [cmd] if cmd == "version" => return Ok((version_output(json)?, 0)),
         #[cfg(target_os = "linux")]
         [cmd, rest @ ..] if cmd == "gate" => {
-            return if json {
-                super::gate::execute(state, caller, rest, json)
-            } else {
-                super::gate::execute_with_job(state, caller, rest, json, job_id)
-            };
+            return super::gate::execute_with_job(state, caller, rest, json, job_id);
         }
         #[cfg(target_os = "linux")]
         [cmd, sub, ..]
@@ -195,14 +213,7 @@ pub(super) fn dispatch(
     match command {
         #[cfg(target_os = "linux")]
         Command::SelfTool(action) => super::self_tool::execute(state, caller, action, json, job_id),
-        Command::Retry(id) => rounds_core::job::recover_retry(state, caller, id).and_then(|result| {
-            let output = if json {
-                json_output(&result)?
-            } else {
-                format!("{} {id}\n", result.outcome)
-            };
-            Ok((output, result.exit_code))
-        }),
+        Command::Retry(_) => Err(error(64, "recover --retry runs in the CLI process")),
         Command::RunnerCheck(options) => {
             let result = super::runner_check::execute(state, caller, options);
             result
@@ -245,7 +256,169 @@ pub(super) fn dispatch(
     }
 }
 
-fn version_output(json: bool) -> Result<String, Error> {
+pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, Error> {
+    let doc: serde_json::Value = serde_json::from_str(&output).map_err(std::io::Error::other)?;
+    let cmd = args.first().and_then(|arg| arg.to_str()).unwrap_or_default();
+    let sub = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
+    let id = args.get(2).and_then(|arg| arg.to_str()).unwrap_or_default();
+    let text = |key: &str| doc[key].as_str().unwrap_or_default();
+    let rows = |key: &str| doc[key].as_array().into_iter().flatten();
+    let line = |key: &str| format!("{}\n", text(key));
+    let job = text("job_id");
+    let summary = text("summary");
+    let rendered = match text("schema") {
+        "rounds.error/1" => String::new(),
+        "rounds.version/1" => format!(
+            "{} {} ({})\n",
+            text("binary"),
+            text("crate_version"),
+            doc["tool_id"].as_str().unwrap_or("dev")
+        ),
+        "rounds.migration-check/1" if rows("failures").count() == 0 => "Migration ledger passed\n".into(),
+        "rounds.migration-check/1" => rows("failures")
+            .map(|row| {
+                format!(
+                    "{} {} — {}\n",
+                    field(row, "check"),
+                    field(row, "path"),
+                    field(row, "detail")
+                )
+            })
+            .collect(),
+        "rounds.result/1" => match cmd {
+            "result" => format!("{job}: {summary}\n"),
+            "gate" | "submit" => format!(
+                "{job} {} {summary} {}\n",
+                field(&doc["inputs"], "tree"),
+                doc["gate"]["cache"]["hit"]
+            ),
+            "build" | "run" => line("summary"),
+            _ => format!("{job} {summary}\n"),
+        },
+        "rounds.pending/1" if cmd == "result" => format!("{job}: {}\n", text("state")),
+        "rounds.pending/1" if cmd == "run" => format!("{job} queued\n"),
+        "rounds.result-verify/1" if doc["exit_code"] == 0 => format!("{id}: verified\n"),
+        "rounds.result-verify/1" => format!("{id}: {} invalid entries\n", rows("bad").count()),
+        "rounds.recover/1" => format!("{} {job}\n", text("outcome")),
+        "rounds.work/1" => line("path"),
+        "rounds.work-drop/1" => format!("dropped {}\n", text("path")),
+        "rounds.work-list/1" => rows("clones").map(|row| format!("{}\n", field(row, "path"))).collect(),
+        "rounds.work-status/1" => format!(
+            "{}: HEAD {}, {} staged, {} unstaged, {} untracked\n",
+            text("path"),
+            text("head"),
+            rows("staged").count(),
+            rows("unstaged").count(),
+            rows("untracked").count()
+        ),
+        "rounds.which/1" => {
+            let allocation: rounds_core::versions::Allocation =
+                serde_json::from_value(doc["registry"].clone()).map_err(std::io::Error::other)?;
+            format!(
+                "{}\n",
+                serde_json::to_string(&allocation).map_err(std::io::Error::other)?
+            )
+        }
+        "rounds.status/1" if rows("attention").count() == 0 => "No entries need attention\n".into(),
+        "rounds.status/1" => rows("attention")
+            .map(|row| {
+                let kind = field(row, "kind");
+                let detail = row["detail"]["message"].as_str().filter(|_| kind == "slot");
+                let detail = detail.map_or_else(String::new, |message| format!(": {message}"));
+                format!("{kind} {} {}{detail}\n", field(row, "id"), field(row, "reason"))
+            })
+            .collect(),
+        "rounds.queue-refs/1" => rows("refs")
+            .map(|row| {
+                let record = &row["record"];
+                let native = row["native"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|job| job["status"].as_str().unwrap_or("-"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{} {} gate {} review {} native {} merge {}\n",
+                    field(record, "ref"),
+                    field(record, "state"),
+                    field(record, "gate_job"),
+                    row["latest_review"]["verdict"].as_str().unwrap_or("-"),
+                    if native.is_empty() { "-" } else { &native },
+                    row["merge_status"].as_str().unwrap_or("-")
+                )
+            })
+            .collect(),
+        "rounds.review-ack/1" => line("review_id"),
+        "rounds.review-list/1" => rows("reviews")
+            .map(|row| format!("{}\n", field(row, "review_id")))
+            .collect(),
+        "rounds.submit/1" => line("ref"),
+        "rounds.gc/1" if doc["board_error"].is_object() => {
+            let board = &doc["board_error"];
+            return Err(error(
+                4,
+                format!("board read for card {}: {}", board["card"], field(board, "detail")),
+            ));
+        }
+        "rounds.gc/1" => {
+            let mut output = String::new();
+            if let Some(bytes) = doc["bytes"].as_object() {
+                output.extend(bytes.iter().map(|(category, bytes)| format!("{category}\t{bytes}\n")));
+            }
+            if let Some(before) = doc["main_moved"]["before"].as_str() {
+                let after = doc["main_moved"]["after"].as_str().unwrap_or("absent");
+                output.push_str(&format!(
+                    "skip artifacts and build results: main-moved {before} {after}\n"
+                ));
+            }
+            output.extend(rows("removals").map(|row| {
+                let target = row["ref"]
+                    .as_str()
+                    .or_else(|| row["path"].as_str())
+                    .unwrap_or(field(row, "id"));
+                format!("{target}\t{}\n", field(row, "reason"))
+            }));
+            output
+        }
+        "rounds.toolchain-list/1" => format!("{} toolchains\n", rows("toolchains").count()),
+        "rounds.toolchain/1" if sub == "verify" && doc["exit_code"] == 0 => {
+            format!("Verified toolchain {}\n", text("digest"))
+        }
+        "rounds.toolchain/1" if sub == "verify" => {
+            let reason = doc["mismatches"][0].as_str().unwrap_or_default();
+            let code = if doc["exit_code"] == 2 { 2 } else { 4 };
+            return Err(error(code, reason.strip_prefix("refused: ").unwrap_or(reason)));
+        }
+        "rounds.custody-show/1" if doc["taken"] == true => format!(
+            "Custody taken by {} (Edi seq {})\n",
+            doc["custody"]["agent"].as_str().unwrap_or("unknown"),
+            doc["custody"]["edi_seq"]
+        ),
+        "rounds.custody-show/1" => "Custody not taken\n".into(),
+        _ if cmd == "queue" && doc.get("waiting").is_some() => super::serve::queue_summary(&doc),
+        _ if cmd == "toolchain" && sub == "mesa-prepare" => format!("Prepared Mesa: {}\n", text("preparation")),
+        _ if cmd == "self" && sub == "deploy-host" => format!("deployed {}\n", text("tool_id")),
+        _ if cmd == "custody" && sub == "take" => format!("custody taken (Edi seq {})\n", doc["edi_seq"]),
+        #[cfg(target_os = "linux")]
+        _ if matches!(cmd, "slot" | "child") && sub == "status" => {
+            if let Some(slots) = doc["slots"].as_array() {
+                slots.iter().map(super::run::managed::slot_summary).collect()
+            } else {
+                super::run::managed::slot_summary(&doc)
+            }
+        }
+        _ if cmd == "base" && sub == "publish" => line("message"),
+        _ => output,
+    };
+    Ok(rendered)
+}
+
+fn field<'a>(document: &'a serde_json::Value, key: &str) -> &'a str {
+    document[key].as_str().unwrap_or_default()
+}
+
+pub(super) fn version_output(json: bool) -> Result<String, Error> {
     let version = Version {
         schema: "rounds.version/1",
         binary: "rounds",
@@ -254,15 +427,11 @@ fn version_output(json: bool) -> Result<String, Error> {
         commit: option_env!("ROUNDS_TOOL_COMMIT"),
         rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
     };
+    let output = json_output(&version)?;
     if json {
-        json_output(&version)
+        Ok(output)
     } else {
-        Ok(format!(
-            "{} {} ({})\n",
-            version.binary,
-            version.crate_version,
-            version.tool_id.unwrap_or("dev")
-        ))
+        render_human(&["version".into()], output)
     }
 }
 

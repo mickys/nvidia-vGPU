@@ -141,6 +141,55 @@ fn cli_forwarded_output_matches_direct_bytes() {
     assert!(human.status.success(), "{human:?}");
     assert_eq!(human.stdout, b"Migration ledger passed\n");
     assert!(human.stderr.is_empty());
+
+    let missing = "b".repeat(64);
+    let args = ["toolchain", "verify", &missing];
+    let json = fixture.cli(&args);
+    let doc: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(doc["schema"], "rounds.toolchain/1");
+    let reason = doc["mismatches"][0].as_str().unwrap();
+    let human = fixture.command(false).args(args).output().unwrap();
+    assert_eq!(human.status, json.status);
+    assert!(human.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&human.stderr).contains(reason.trim_start_matches("refused: ")));
+}
+
+#[test]
+fn recover_retry_runs_without_a_daemon_and_audits_the_token_role() {
+    let fixture = Fixture::new("recover-direct");
+    let tokens = fixture.0.join("tmp/state/tokens");
+    fs::create_dir_all(&tokens).unwrap();
+    let token = tokens.join(format!("{}.json", rounds_core::sha256(TOKEN.as_bytes()).unwrap()));
+    for (role, expected) in [("worker", "role may not call"), ("owner", "is not a job kept")] {
+        fs::write(
+            &token,
+            json!({
+                "role": role, "subject": "local fixture",
+                "issued_utc": "2000-01-01T00:00:00Z", "expires_utc": "9999-01-01T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!fixture.0.join("tmp/state/rounds.sock").exists());
+        let reply = fixture.cli(&["recover", "--retry", JOB]);
+        assert_eq!(reply.status.code(), Some(2));
+        let reply: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert!(reply["reason"].as_str().unwrap().contains(expected), "{reply}");
+    }
+    let audit = fs::read_to_string(fixture.0.join("tmp/state/audit.jsonl")).unwrap();
+    let rows = audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    for (row, role) in rows.iter().zip(["worker", "owner"]) {
+        assert_eq!(row["job_id"], JOB);
+        assert_eq!(row["role"], role);
+        assert_eq!(row["agent"], "local fixture");
+        assert_eq!(row["exit_code"], 2);
+    }
 }
 
 #[test]

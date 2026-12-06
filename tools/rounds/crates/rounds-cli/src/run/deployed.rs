@@ -287,9 +287,9 @@ pub(super) fn execute(
             )
             .map_err(io::Error::other)?
         };
+        record_job_ids(std::slice::from_ref(&result), job_ids);
         results.push(result);
     }
-    record_job_ids(&results, job_ids);
     output(results, json)
 }
 
