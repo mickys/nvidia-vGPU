@@ -459,6 +459,8 @@ struct Capture {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     exit: Option<u32>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
 }
 
 impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
@@ -1107,9 +1109,18 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let deadline = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
         let env = outputs.prepare_reference(self.runner()?, deadline)?;
         let capture = self.exec(&measured, package, Some(&env), &prefix, evidence, Some(deadline))?;
+        self.reference_exit(&prefix, capture.exit, evidence)?;
+        let truncated = capture.stdout_truncated || capture.stderr_truncated;
+        if truncated {
+            let receipt = format!(
+                "stdout_truncated={}\nstderr_truncated={}\n",
+                capture.stdout_truncated, capture.stderr_truncated
+            );
+            evidence.push(self.evidence(format!("{prefix}/truncation.txt"), receipt.as_bytes(), "log")?);
+        }
         let exit = capture.exit.and_then(|code| i32::try_from(code).ok());
-        self.reference_exit(&prefix, exit, evidence)?;
-        let accepted = judge_without_reference(&measured, &capture.stdout, exit).status == verdict::Status::Pass;
+        let accepted =
+            !truncated && judge_without_reference(&measured, &capture.stdout, exit).status == verdict::Status::Pass;
         let files = state.path(self.job.scratch().join(format!("reference-{}", manifest.name)))?;
         fs::create_dir_all(files.parent().expect("reference scratch parent"))?;
         if capture.exit.is_some() {
@@ -1137,7 +1148,12 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         }
     }
 
-    fn reference_exit(&mut self, prefix: &str, exit: Option<i32>, evidence: &mut Vec<String>) -> io::Result<()> {
+    fn reference_exit(
+        &mut self,
+        prefix: &str,
+        exit: Option<impl std::fmt::Debug>,
+        evidence: &mut Vec<String>,
+    ) -> io::Result<()> {
         evidence.push(self.evidence(format!("{prefix}/exit.txt"), format!("{exit:?}\n").as_bytes(), "log")?);
         Ok(())
     }
@@ -1314,6 +1330,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             stdout: vec![],
             stderr: vec![],
             exit: None,
+            stdout_truncated: false,
+            stderr_truncated: false,
         };
         let args = json!({
             "path":path,"args":manifest.args,"env":env.map_or_else(|| json!({"ROUNDS_OUT_DIR":cwd}), |env| json!(env)),
@@ -1340,7 +1358,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                         .as_u64()
                         .and_then(|code| code.try_into().ok())
                         .ok_or_else(|| invalid("runner exec missing exit code"))?,
-                )
+                );
+                capture.stdout_truncated = reply["stdout_truncated"] == true;
+                capture.stderr_truncated = reply["stderr_truncated"] == true;
             }
             Ok(Err(refusal)) if refusal.code == ErrorCode::Timeout => {
                 self.event("timeout", &manifest.name, refusal.message);

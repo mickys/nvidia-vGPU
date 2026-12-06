@@ -2450,6 +2450,8 @@ EXIT 0
         .to_vec(),
         stderr: vec![],
         exit: Some(0),
+        stdout_truncated: false,
+        stderr_truncated: false,
     };
     assert_eq!(judge_prerequisite(reference, &capture).status, verdict::Status::Pass);
 }

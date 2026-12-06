@@ -16,6 +16,9 @@ pub(super) enum ReferenceCase {
     ChangedBuild,
     Nonzero,
     MissingLine,
+    WindowsAccessViolation,
+    TruncatedStdout,
+    TruncatedStderr,
     NoIdentity,
 }
 
@@ -38,7 +41,14 @@ impl ReferenceCase {
     }
 
     fn failure(self) -> bool {
-        matches!(self, Self::Nonzero | Self::MissingLine)
+        matches!(
+            self,
+            Self::Nonzero
+                | Self::MissingLine
+                | Self::WindowsAccessViolation
+                | Self::TruncatedStdout
+                | Self::TruncatedStderr
+        )
     }
 
     fn stdout(self) -> &'static [u8] {
@@ -46,7 +56,11 @@ impl ReferenceCase {
     }
 
     fn exit(self) -> u32 {
-        if self == Self::Nonzero { 9 } else { 0 }
+        match self {
+            Self::Nonzero => 9,
+            Self::WindowsAccessViolation => 0xC0000005,
+            _ => 0,
+        }
     }
 
     fn expected_key(self) -> String {
@@ -61,7 +75,14 @@ impl ReferenceCase {
 
     pub(super) fn replies(self, wire: &mut Vec<u8>, mut id: u64) -> io::Result<u64> {
         let identity = format!("{ADAPTER}\r\n1414:008c\r\n");
-        exec_reply(wire, id, identity.as_bytes(), b"", u32::from(self == Self::NoIdentity))?;
+        exec_reply(
+            wire,
+            id,
+            identity.as_bytes(),
+            b"",
+            u32::from(self == Self::NoIdentity),
+            (false, false),
+        )?;
         id += 1;
         if self != Self::NoIdentity {
             reply(
@@ -78,19 +99,26 @@ impl ReferenceCase {
         }
         let digest = crate::sha256(FILE)?;
         if self != Self::Hit {
-            exec_reply(wire, id, b"", b"", 0)?;
-            exec_reply(wire, id + 1, self.stdout(), STDERR, self.exit())?;
+            exec_reply(wire, id, b"", b"", 0, (false, false))?;
+            exec_reply(
+                wire,
+                id + 1,
+                self.stdout(),
+                STDERR,
+                self.exit(),
+                (self == Self::TruncatedStdout, self == Self::TruncatedStderr),
+            )?;
             let listing = serde_json::to_vec(&json!([{"components":["images","frame.bin"],"bytes":FILE.len()}]))?;
-            exec_reply(wire, id + 2, &listing, b"", 0)?;
+            exec_reply(wire, id + 2, &listing, b"", 0, (false, false))?;
             send_stream(wire, id + 3, 0, FILE)?;
             reply(wire, id + 3, json!({"bytes":FILE.len(),"sha256":digest}));
             id += 4;
         }
         if !self.failure() {
-            exec_reply(wire, id, b"", b"", 0)?;
-            exec_reply(wire, id + 1, b"", b"", 0)?;
+            exec_reply(wire, id, b"", b"", 0, (false, false))?;
+            exec_reply(wire, id + 1, b"", b"", 0, (false, false))?;
             reply(wire, id + 2, json!({"bytes":FILE.len(),"sha256":digest}));
-            exec_reply(wire, id + 3, PASS, b"", 0)?;
+            exec_reply(wire, id + 3, PASS, b"", 0, (false, false))?;
             id += 4;
         }
         Ok(id)
@@ -163,14 +191,21 @@ impl ReferenceCase {
     }
 }
 
-fn exec_reply(wire: &mut Vec<u8>, id: u64, stdout: &[u8], stderr: &[u8], exit: u32) -> io::Result<()> {
+fn exec_reply(
+    wire: &mut Vec<u8>,
+    id: u64,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit: u32,
+    truncated: (bool, bool),
+) -> io::Result<()> {
     let output = send_stream(&mut *wire, id, 1, stdout)?;
     let error = send_stream(&mut *wire, id, 2, stderr)?;
     reply(
         wire,
         id,
         json!({
-            "exit_code":exit, "stdout_truncated":false, "stderr_truncated":false,
+            "exit_code":exit, "stdout_truncated":truncated.0, "stderr_truncated":truncated.1,
             "stdout_bytes":output.bytes(),"stdout_sha256":output.digest(),
             "stderr_bytes":error.bytes(),"stderr_sha256":error.digest()
         }),
@@ -272,7 +307,11 @@ fn reference_run_miss_hit_and_invalidation() {
 #[test]
 fn reference_run_failure_retains_evidence_without_publishing() {
     with_run_state(|state| {
-        for case in [ReferenceCase::Nonzero, ReferenceCase::MissingLine] {
+        for case in [
+            ReferenceCase::Nonzero,
+            ReferenceCase::MissingLine,
+            ReferenceCase::WindowsAccessViolation,
+        ] {
             let result = replay(state, case);
             let run = result.run_block().unwrap();
             let test = &run.tests[0];
@@ -290,6 +329,43 @@ fn reference_run_failure_retains_evidence_without_publishing() {
             assert_eq!(read("stderr.txt"), STDERR);
             assert_eq!(read("exit.txt"), format!("Some({})\n", case.exit()).as_bytes());
             assert_eq!(read("files/images/frame.bin"), FILE);
+        }
+        assert!(!state.path("artifacts/references").unwrap().exists());
+    });
+}
+
+#[test]
+fn reference_run_truncation_retains_partial_streams_without_publishing() {
+    with_run_state(|state| {
+        for (case, receipt) in [
+            (
+                ReferenceCase::TruncatedStdout,
+                "stdout_truncated=true\nstderr_truncated=false\n",
+            ),
+            (
+                ReferenceCase::TruncatedStderr,
+                "stdout_truncated=false\nstderr_truncated=true\n",
+            ),
+        ] {
+            let result = replay(state, case);
+            let run = result.run_block().unwrap();
+            let test = &run.tests[0];
+            assert_eq!(test.reference.capture_key, None);
+            assert!(result.binding_block().unwrap().reference_capture_keys.is_empty());
+            let prefix = format!("evidence/tests/{TEST}/reference");
+            for (file, expected) in [
+                ("stdout.txt", PASS),
+                ("stderr.txt", STDERR),
+                ("exit.txt", b"Some(0)\n".as_slice()),
+                ("truncation.txt", receipt.as_bytes()),
+            ] {
+                let relative = format!("{prefix}/{file}");
+                assert!(test.evidence.contains(&relative));
+                assert_eq!(
+                    fs::read(state.path(format!("runs/{}/{relative}", result.job_id)).unwrap()).unwrap(),
+                    expected
+                );
+            }
         }
         assert!(!state.path("artifacts/references").unwrap().exists());
     });
