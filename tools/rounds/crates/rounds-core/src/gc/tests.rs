@@ -1313,6 +1313,7 @@ fn live_job_inventory_holds_artifact_key_and_toolchain() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn live_result_bindings_hold_artifacts_and_captures_until_done() {
     let fixture = Fixture::new();
     let state = fixture.state();
@@ -1344,13 +1345,19 @@ fn live_result_bindings_hold_artifacts_and_captures_until_done() {
             }),
         )
         .unwrap();
-    let capture = state.path(format!("artifacts/references/{key}")).unwrap();
-    state.write(capture.join("capture.json"), b"fixture capture").unwrap();
-    state
-        .ledger()
-        .unwrap()
-        .record(&mut Event::path("reference", &key, &capture), Op::Created)
-        .unwrap();
+    let capture = crate::reference_cache::publish(
+        &state,
+        &key,
+        id,
+        &crate::reference_cache::Capture {
+            stdout: b"reference output".to_vec(),
+            stderr: vec![],
+            exit_code: 0,
+        },
+        None,
+    )
+    .unwrap();
+    let capture = capture.files.parent().unwrap();
     let config = fixture.0.join("absent.toml");
     assert!(
         collect_live(&state, &board("in_progress"), &config, false)
