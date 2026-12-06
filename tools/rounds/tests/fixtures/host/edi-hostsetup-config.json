@@ -1,0 +1,56 @@
+{
+ "mdev_parent": "0000:0e:00.0",
+ "mdev_type": "nvidia-945",
+ "slots": {
+  "c01": {
+   "mdev": "8de4b9d9-50d8-413d-82e6-1562d3f03743",
+   "mac": "52:54:00:88:d4:01",
+   "vnc": 5961
+  },
+  "c02": {
+   "mdev": "d09191a1-9f2a-4b1e-aa85-1eb870637d73",
+   "mac": "52:54:00:88:d4:02",
+   "vnc": 5962
+  },
+  "c03": {
+   "mdev": "c8db2323-c8d4-41c7-9995-c81c73ac0b44",
+   "mac": "52:54:00:88:d4:03",
+   "vnc": 5963
+  },
+  "c04": {
+   "mdev": "6f73ca47-45cd-4d06-ba4c-318e9c42bacc",
+   "mac": "52:54:00:88:d4:04",
+   "vnc": 5964
+  }
+ },
+ "builder": {
+  "borrow": "c01",
+  "mac": "52:54:00:88:d4:00",
+  "vnc": 5960
+ },
+ "memory_mib": 8192,
+ "vcpus": 4,
+ "bridge": "br2",
+ "vnc_listen": "192.168.88.3",
+ "emulator": "/opt/qemu-11.1.2/bin/qemu-system-x86_64",
+ "loader": "/opt/qemu-11.1.2/share/qemu/edk2-x86_64-secure-code.fd",
+ "nvram_template": "/opt/qemu-11.1.2/share/qemu/edk2-i386-vars.fd",
+ "swtpm_root": "/mnt/ssd4tb1/machines/testing/Windows-11-grid/tpm-runtime",
+ "budget_gib": 200,
+ "min_free_gib": 100,
+ "base_reserve_gib": 40,
+ "overlay_reserve_gib": 8,
+ "evidence_cap_mib": 50,
+ "evidence_rounds": 10,
+ "keep_bases": 2,
+ "shutdown_timeout_s": 300,
+ "agent_timeout_s": 900,
+ "admission": {
+  "cpu_quota": 1600000,
+  "cpu_period": 100000,
+  "memory_high": 60740702208,
+  "memory_max": 67489673216,
+  "min_disk_gib": 30,
+  "min_gpu_mib": 6144
+ }
+}

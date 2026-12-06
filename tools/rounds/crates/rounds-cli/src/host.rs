@@ -66,6 +66,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
             || matches!(
                 args.as_slice(),
                 ["gc", "--apply"]
+                    | ["init" | "adopt", ..]
                     | ["ledger", "compact"]
                     | ["custody", "take", ..]
                     | ["base", "build", ..]
@@ -499,6 +500,27 @@ fn dispatch_inner(
     slot_locked: bool,
 ) -> io::Result<(u8, Value)> {
     match args {
+        ["init" | "adopt", options @ ..] => {
+            let usage = || {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected host init|adopt [--min-disk-gib N] [--min-gpu-mib N]",
+                )
+            };
+            let mut min_disk_gib = None;
+            let mut min_gpu_mib = None;
+            let mut options = options.iter();
+            while let Some(flag) = options.next() {
+                let target = match *flag {
+                    "--min-disk-gib" if min_disk_gib.is_none() => &mut min_disk_gib,
+                    "--min-gpu-mib" if min_gpu_mib.is_none() => &mut min_gpu_mib,
+                    _ => return Err(usage()),
+                };
+                *target = Some(options.next().ok_or_else(usage)?.parse().map_err(|_| usage())?);
+            }
+            host::admission::adopt(commands, root, [min_disk_gib, min_gpu_mib], cancelled)
+                .map(|admission| (0, json!({"admission":admission})))
+        }
         ["audit"] => lifecycle::audit(root, commands).map(|findings| {
             let message = if findings.is_empty() {
                 "audit: clean".into()
@@ -1284,6 +1306,26 @@ mod tests {
             assert_eq!(replay.replies.len(), 0, "{case}");
             assert!(!replay.used_unfiltered_pgrep, "{case}: expected pgrep -P 1");
         }
+    }
+
+    #[test]
+    fn host_init_and_adopt_require_existing_config() {
+        let root = std::env::temp_dir().join(format!("rounds-host-no-config-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for action in ["init", "adopt"] {
+            let (exit, reply) = response(dispatch(&root, &[action], &mut Domains, &|| false));
+            assert_eq!(exit, 2);
+            assert_eq!(reply["refused_reason"], "host config.json is absent");
+            let (exit, _) = response(dispatch(
+                &root,
+                &[action, "--min-gpu-mib", "invalid"],
+                &mut Domains,
+                &|| false,
+            ));
+            assert_eq!(exit, 64);
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir(&root).unwrap();
     }
 
     #[test]
