@@ -12,6 +12,12 @@ fn main() -> std::process::ExitCode {
         [mode, request] if mode == "--display-workload-worker" => {
             win32::display_workload::worker(&request.to_string_lossy())
         }
+        [mode, path] if mode == "--create-output-dir" => {
+            rounds_core::reference_files::create_output_dir(std::path::Path::new(path))
+        }
+        [mode, path] if mode == "--list-output-files" => {
+            rounds_core::reference_files::write_listing(std::path::Path::new(path), std::io::stdout().lock())
+        }
         [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
         [mode, duration] if mode == "--dwm-shell-worker" => win32::dwm::shell_worker(&duration.to_string_lossy()),
         [mode, method, settle, budget] if mode == "--title-drag-worker" => win32::dwm::shell::title_drag::worker(
