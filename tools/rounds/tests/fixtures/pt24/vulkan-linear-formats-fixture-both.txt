@@ -1,0 +1,20 @@
+profile=both
+mode=offline-fixture
+device=Open Source vGPU (RTX 6000 Ada, experimental compute) api=1.0
+queue flags=0x7
+R8 linear=0xcc01 expected=0xcc00 optimal=0x0 buffer=0x0
+RGBA8 linear=0xcc80 expected=0xcc80 optimal=0x0 buffer=0x0
+BGRA8 linear=0xcc00 expected=0xcc00 optimal=0x0 buffer=0x0
+ok [queries] format and image format properties report the three UNORM linear formats
+ok [layout] vkCreateImage vkGetImageSubresourceLayout vkGetImageMemoryRequirements for pitches that are not multiples of 128
+ok [buffer-image] vkCmdCopyBufferToImage vkCmdCopyImageToBuffer (+2KHR), byte-exact for R8, RGBA8, BGRA8
+ok [image-image] vkCmdCopyImage vkCmdCopyImage2KHR for equal texel sizes
+ok [host-copy] vkCopyMemoryToImageEXT vkCopyImageToMemoryEXT vkCopyImageToImageEXT vkTransitionImageLayoutEXT vkGetImageSubresourceLayout2EXT for the three formats
+ok [clear] vkCmdClearColorImage, byte-exact channel order for R8, RGBA8, BGRA8
+ok [blit] vkCmdBlitImage vkCmdBlitImage2KHR between all pairs of R8, RGBA8, BGRA8
+ok [attachment-source] vkCmdCopyImage vkCmdBlitImage vkCmdCopyImageToBuffer from an RGBA8 color attachment
+ok [robustness] invalid calls are refused (no conformance claim)
+fake KMT: renders=1135 rejected=0 other=2 live_allocations=0
+valid-usage checks=1405 failures=0
+robustness (invalid input) checks=10 failures=0
+RESULT pass
