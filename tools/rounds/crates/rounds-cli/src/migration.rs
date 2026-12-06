@@ -55,6 +55,51 @@ fn files(repo: &Path, tree: &str) -> Result<BTreeSet<String>, Error> {
         .collect())
 }
 
+pub fn list(repo: &Path, tree: &str, open: bool, json: bool) -> Result<String, Error> {
+    let bytes = blob(repo, tree, LEDGER)?;
+    let ledger = parse_ledger(&bytes).ok_or_else(|| error(2, "invalid ledger TOML"))?;
+    let mut rows = Vec::new();
+    for key in ["script", "untracked_helper"] {
+        let Some(entries) = ledger.get(key) else {
+            continue;
+        };
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| error(2, format!("{key} must be an array")))?;
+        for entry in entries {
+            let row = entry.as_table().ok_or_else(|| error(2, format!("invalid {key} row")))?;
+            if !open || row.get("status").and_then(Value::as_str) == Some("open") {
+                rows.push(row);
+            }
+        }
+    }
+    if json {
+        #[derive(Serialize)]
+        struct MigrationList<'a> {
+            schema: &'static str,
+            rows: Vec<&'a Table>,
+            exit_code: u8,
+        }
+        json_output(&MigrationList {
+            schema: "rounds.migration-list/1",
+            rows,
+            exit_code: 0,
+        })
+    } else {
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let text = |key| row.get(key).and_then(Value::as_str).unwrap_or_default();
+                format!("{} {}\n", text("status"), text("path"))
+            })
+            .collect())
+    }
+}
+
+fn parse_ledger(bytes: &[u8]) -> Option<Table> {
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
 pub fn execute(state: &State, repo: &Path, tree: &str, cutover: bool, json: bool) -> Result<(String, u8), Error> {
     let invalid = |detail| {
         finish(
@@ -71,10 +116,7 @@ pub fn execute(state: &State, repo: &Path, tree: &str, cutover: bool, json: bool
         return invalid("ledger missing".into());
     }
     let bytes = blob(repo, tree, LEDGER)?;
-    let ledger = match std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| text.parse::<Table>().ok())
-    {
+    let ledger = match parse_ledger(&bytes) {
         Some(table) => table,
         None => return invalid("invalid ledger TOML".into()),
     };

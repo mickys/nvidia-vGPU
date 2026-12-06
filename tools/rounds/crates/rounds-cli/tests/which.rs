@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::{state::State, versions};
 use serde_json::Value;
 use std::fs;
@@ -37,7 +40,7 @@ fn which_uses_local_cli_for_lookup_authorization_audit_and_errors() {
             .env("ROUNDS_ROLE", role)
             .env("ROUNDS_AGENT", "registry-test")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     };
     let args = ["build", "--which", &version];

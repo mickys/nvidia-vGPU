@@ -2,6 +2,9 @@
 
 mod fixture_executable;
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::sha256_file;
 use serde_json::{Value, json};
 use std::fs;
@@ -137,7 +140,7 @@ switches = {}
             .env("ROUNDS_AGENT", "fixture")
             .env_remove("ROUNDS_ROOT")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     }
 
@@ -200,7 +203,7 @@ fn git(cwd: &Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
-        .output()
+        .serve_output()
         .unwrap();
     assert!(
         output.status.success(),
@@ -239,6 +242,47 @@ fn passed_tree_reuses_evidence_without_running_again() {
         .join(cold["job_id"].as_str().unwrap())
         .join(log["path"].as_str().unwrap());
     assert_eq!(log["sha256"], rounds_core::sha256_file(path).unwrap());
+}
+
+#[test]
+fn authenticated_background_gate_matches_waited_gate() {
+    let fixture = Fixture::new("queued-cache", MANIFESTS);
+    let waited = fixture.result(&[], 0);
+    let mut command = Command::new(fixture.installed.join("rounds"));
+    command
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "fixture")
+        .env_remove("ROUNDS_ROOT")
+        .env_remove("ROUNDS_CARD")
+        .args(["--json", "gate", "main", "--no-wait"]);
+    let _daemon = command.serve_session().unwrap().unwrap();
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let pending: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pending["schema"], "rounds.pending/1");
+    let id = pending["job_id"].as_str().unwrap();
+    let mut command = Command::new(fixture.installed.join("rounds"));
+    command
+        .env("ROUNDS_ROLE", "worker")
+        .env("ROUNDS_AGENT", "fixture")
+        .env_remove("ROUNDS_ROOT")
+        .env_remove("ROUNDS_CARD")
+        .args(["--json", "result", "show", id]);
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let result = loop {
+        let output = command.serve_output().unwrap();
+        if output.status.code() != Some(7) {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            break serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        }
+        assert!(Instant::now() < deadline, "queued gate did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(result["job_id"], id);
+    assert_eq!(result["status"], "pass");
+    assert_eq!(result["inputs"], waited["inputs"]);
+    assert_eq!(result["gate"]["suites"], waited["gate"]["suites"]);
+    assert_eq!(result["gate"]["cache"]["hit"], true);
 }
 
 #[test]
@@ -473,7 +517,7 @@ fn deny_stub_rejects_win32_clang_and_alternate_windows_tools() {
             .args(args)
             .env("ROUNDS_DENY_BIN", &bin)
             .env("ROUNDS_DENY_LOG", &log)
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(out.status.code(), Some(127), "{name}");
     }
@@ -529,7 +573,7 @@ impl Fixture {
             .env("ROUNDS_AGENT", agent)
             .env_remove("ROUNDS_ROOT")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     }
 

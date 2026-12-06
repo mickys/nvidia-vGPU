@@ -125,7 +125,7 @@ fn job_state(state: &State, id: &str) -> Result<Option<&'static str>, Error> {
     }
 }
 
-fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String, u8), Error> {
+fn show(state: &State, id: &str, candidate: &str, json: bool, stderr: &mut String) -> Result<(String, u8), Error> {
     if let Some(status) = job_state(state, id)? {
         return pending(id, status, json);
     }
@@ -133,7 +133,7 @@ fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String,
     let mut doc = decode(id, &path, &bytes)?;
     if doc.binding.is_some() {
         let candidate = resolve_ancestry_candidate(state, candidate);
-        annotate_ancestor(&mut doc.binding, doc.inputs.commit.as_deref(), &candidate);
+        annotate_ancestor(&mut doc.binding, doc.inputs.commit.as_deref(), &candidate, stderr);
     }
     let output = if json {
         json_output(&doc)?
@@ -145,7 +145,12 @@ fn show(state: &State, id: &str, candidate: &str, json: bool) -> Result<(String,
 
 const ANCESTRY_FIELD: &str = "tree_is_ancestor_of_candidate";
 
-fn annotate_ancestor(binding: &mut Option<Value>, commit: Option<&str>, candidate: &Result<(PathBuf, String), String>) {
+fn annotate_ancestor(
+    binding: &mut Option<Value>,
+    commit: Option<&str>,
+    candidate: &Result<(PathBuf, String), String>,
+    stderr: &mut String,
+) {
     let Some(binding) = binding.as_mut().and_then(Value::as_object_mut) else {
         return;
     };
@@ -156,7 +161,7 @@ fn annotate_ancestor(binding: &mut Option<Value>, commit: Option<&str>, candidat
     let value = match value {
         Ok(ancestor) => Some(ancestor),
         Err(reason) => {
-            eprintln!("warning: ancestry unavailable: {reason}");
+            stderr.push_str(&format!("warning: ancestry unavailable: {reason}\n"));
             None
         }
     };
@@ -225,9 +230,16 @@ fn ancestry_git(mirror: &Path, argv: &[&str]) -> Result<rounds_core::exchange::E
     .map_err(|err| err.to_string())
 }
 
-pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json: bool) -> Result<(String, u8), Error> {
+pub fn execute(
+    state: &State,
+    root: &Path,
+    role: Role,
+    action: Action<'_>,
+    json: bool,
+    stderr: &mut String,
+) -> Result<(String, u8), Error> {
     match action {
-        Action::Show(id, candidate) => show(state, id, candidate, json),
+        Action::Show(id, candidate) => show(state, id, candidate, json, stderr),
         Action::Diff(a, b, candidate) => {
             let mut docs = Vec::new();
             for id in [a, b] {
@@ -245,8 +257,8 @@ pub fn execute(state: &State, root: &Path, role: Role, action: Action<'_>, json:
             let mut output = diff(&left, &right);
             if let Some(binding) = &mut output.binding {
                 let candidate = resolve_ancestry_candidate(state, candidate);
-                annotate_ancestor(&mut binding.a, left.inputs.commit.as_deref(), &candidate);
-                annotate_ancestor(&mut binding.b, right.inputs.commit.as_deref(), &candidate);
+                annotate_ancestor(&mut binding.a, left.inputs.commit.as_deref(), &candidate, stderr);
+                annotate_ancestor(&mut binding.b, right.inputs.commit.as_deref(), &candidate, stderr);
             }
             Ok((json_output(&output)?, 0))
         }

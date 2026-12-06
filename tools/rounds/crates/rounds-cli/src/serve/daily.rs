@@ -34,26 +34,45 @@ impl Entry {
 
 pub(super) struct Daily {
     entries: Vec<(Entry, u64)>,
-    pub(super) build: BuildSettings,
+    pub(super) build: Option<BuildSettings>,
+    pub(super) gate_jobs: u32,
 }
 
 impl Daily {
     pub(super) fn installed() -> Result<Option<Self>, Error> {
         let rounds = std::env::current_exe()?.canonicalize()?;
-        if crate::local::installed_root(&rounds).is_none() {
-            return Ok(None);
-        }
-        let config: toml::Value = toml::from_str(&fs::read_to_string(
-            rounds.with_file_name("config").join("rounds.toml"),
-        )?)
-        .map_err(|err: toml::de::Error| error(2, err.to_string()))?;
-        let entries = Self::build_entries(&config)?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
+        let source = match fs::read_to_string(rounds.with_file_name("config").join("rounds.toml")) {
+            Ok(source) => source,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let config: toml::Value = toml::from_str(&source).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
+        let entries = if crate::local::installed_root(&rounds).is_some() {
+            Self::build_entries(&config)?
+        } else {
+            Vec::new()
+        };
+        let gate_jobs = config
+            .get("budget")
+            .and_then(|budget| budget.get("build_jobs"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|jobs| u32::try_from(jobs).ok())
+            .filter(|jobs| (1..=4).contains(jobs))
+            .unwrap_or(1);
+        let build = if !entries.is_empty()
+            || config
+                .get("toolchain")
+                .and_then(|toolchain| toolchain.get("driver"))
+                .is_some()
+        {
+            Some(BuildSettings::load(rounds, &config)?)
+        } else {
+            None
+        };
         Ok(Some(Self {
             entries,
-            build: BuildSettings::load(rounds, &config)?,
+            build,
+            gate_jobs,
         }))
     }
 
@@ -84,7 +103,8 @@ impl Daily {
     }
 
     pub(super) fn tick(&self, state: &State, now: SystemTime) {
-        let config = self.build.config();
+        let Some(build) = &self.build else { return };
+        let config = build.config();
         let caller = Caller {
             role: Role::Coordinator,
             agent: "rounds".into(),

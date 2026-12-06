@@ -292,7 +292,7 @@ impl From<&Document> for Pending {
 
 #[cfg(unix)]
 impl Pending {
-    pub(crate) fn result(self, admission: Admission) -> Document {
+    pub fn result(self, admission: Admission) -> Document {
         let body = if self.kind == "build" {
             serde_json::json!({"artifact": null, "compare": null, "compare_unmatched": null, "repro": null})
         } else {

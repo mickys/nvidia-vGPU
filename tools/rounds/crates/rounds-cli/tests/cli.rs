@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod fixture_executable;
+#[cfg(unix)]
+mod serve_fixture;
 
 use std::process::Command;
 
@@ -49,6 +51,7 @@ fn reports_version() {
 #[cfg(unix)]
 mod work {
     use super::fixture_executable;
+    use super::serve_fixture::ServeFixture as _;
     use serde_json::Value;
     use std::fs;
     use std::io::Write;
@@ -78,7 +81,11 @@ mod work {
         let path = format!("runs/{id}/result.json");
         state.write(&path, b"{").unwrap();
 
-        let structured = fixture.command("test").args(["--json", "status"]).output().unwrap();
+        let structured = fixture
+            .command("test")
+            .args(["--json", "status"])
+            .serve_output()
+            .unwrap();
         assert!(structured.status.success(), "{structured:?}");
         let report: Value = serde_json::from_slice(&structured.stdout).unwrap();
         let error = rounds_core::result::Document::decode(b"{").unwrap_err();
@@ -94,7 +101,7 @@ mod work {
             }])
         );
 
-        let plain = fixture.command("test").arg("status").output().unwrap();
+        let plain = fixture.command("test").arg("status").serve_output().unwrap();
         assert!(plain.status.success(), "{plain:?}");
         assert_eq!(
             String::from_utf8(plain.stdout).unwrap(),
@@ -215,7 +222,7 @@ results = "exit"
                 .env("ROUNDS_ROLE", role)
                 .env("ROUNDS_AGENT", agent)
                 .env_remove("ROUNDS_CARD")
-                .output()
+                .serve_output()
                 .unwrap()
         };
         let success = |output: Output| {
@@ -371,6 +378,7 @@ results = "exit"
         use rounds_core::{build, profile::Profiles};
 
         let fixture = Fixture::new("build-cache");
+        fs::write(fixture.0.join("tmp/test-admission-cpu"), "5\n").unwrap();
         let src = fixture.0.join("src");
         let driver = src.join("windrivers2");
         fs::create_dir(&driver).unwrap();
@@ -412,16 +420,21 @@ switches = {}
         fs::write(artifact.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
 
         let run = |role: &str, args: &[&str]| {
-            let output = Command::new(installed.join("rounds"))
+            let mut command = Command::new(installed.join("rounds"));
+            command
                 .args(["--json", "--root"])
                 .arg(&fixture.0)
                 .args(["build", &tree])
                 .args(args)
                 .env("ROUNDS_ROLE", role)
                 .env("ROUNDS_AGENT", "tester")
-                .env_remove("ROUNDS_CARD")
-                .output()
-                .unwrap();
+                .env_remove("ROUNDS_CARD");
+            let output = if args.contains(&"--no-wait") {
+                command.output()
+            } else {
+                command.serve_output()
+            }
+            .unwrap();
             let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
             (output.status.code(), document)
         };
@@ -483,10 +496,8 @@ switches = {}
         let directory = fs::File::open(&state).unwrap();
         use std::os::fd::AsRawFd;
         let address = format!("/proc/self/fd/{}/rounds.sock", directory.as_raw_fd());
+        fs::remove_file(state.join("rounds.sock")).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(address).unwrap();
-        let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
-        assert_eq!(code, Some(2), "{result}");
-        assert_eq!(result["reason"], "rounds serve does not dispatch queued build jobs");
         drop(listener);
         let (code, result) = run("worker", &["--no-wait", "--profile", "default"]);
         assert_eq!(code, Some(2), "{result}");
@@ -515,6 +526,31 @@ switches = {}
         assert_eq!(code, Some(2), "{result}");
         assert_eq!(result["reason"], "role publisher may not call build");
 
+        let mut queued = Command::new(installed.join("rounds"));
+        queued
+            .args(["--json", "--root"])
+            .arg(&fixture.0)
+            .args(["build", &tree, "--no-wait", "--profile", "default"])
+            .env("ROUNDS_ROLE", "worker")
+            .env("ROUNDS_AGENT", "tester")
+            .env_remove("ROUNDS_CARD");
+        let daemon = queued.serve_session().unwrap().unwrap();
+        let reply = queued.output().unwrap();
+        assert_eq!(reply.status.code(), Some(7), "{reply:?}");
+        let pending: Value = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(pending["schema"], "rounds.pending/1");
+        let job = pending["job_id"].as_str().unwrap();
+        let path = fixture.0.join("tmp/runs").join(job).join("result.json");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "queued build did not finish");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let built: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(built["status"], "pass");
+        assert_eq!(built["build"]["artifact"]["reused"], true);
+        drop(daemon);
+
         let import = fixture.0.join("tmp/toolchain").join(&toolchain);
         fs::create_dir_all(&import).unwrap();
         fs::write(import.join("MANIFEST"), "modified").unwrap();
@@ -534,6 +570,9 @@ switches = {}
 
         let fixture = Fixture::new("queue-cancel");
         let state = State::open(&fixture.0).unwrap();
+        state
+            .json("state/host.json", &serde_json::json!({"admission":"stopped"}))
+            .unwrap();
         let document: Document =
             serde_json::from_slice(include_bytes!("../../../tests/fixtures/results/gate.json")).unwrap();
         state
@@ -546,7 +585,7 @@ switches = {}
             .command("fixture")
             .env("ROUNDS_ROLE", "coordinator")
             .args(["--json", "queue", "cancel", &document.job_id])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let audit = fs::read_to_string(state.path("state/audit.jsonl").unwrap()).unwrap();
@@ -580,11 +619,11 @@ switches = {}
                     .command(agent)
                     .env("ROUNDS_ROLE", "owner")
                     .args(*args)
-                    .output()
+                    .serve_output()
                     .unwrap();
                 assert_eq!(
                     (output.status.code(), String::from_utf8_lossy(&output.stderr).as_ref()),
-                    (Some(2), "refused: ROUNDS_AGENT is required\n"),
+                    (Some(2), "refused: invalid or missing role token\n"),
                     "args: {args:?}, agent: {agent:?}"
                 );
             }
@@ -600,7 +639,7 @@ switches = {}
                 .command("alice")
                 .env("ROUNDS_ROLE", role)
                 .args(["--json", "recover", "--retry", id])
-                .output()
+                .serve_output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2));
             let json: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -612,7 +651,7 @@ switches = {}
         assert_eq!(rows.len(), 2);
         for row in rows {
             assert_eq!(row["exit_code"], 2);
-            assert!(row["job_id"].is_null());
+            assert_eq!(row["job_id"], id);
         }
     }
 
@@ -630,7 +669,7 @@ switches = {}
                 .command("test-owner")
                 .env("ROUNDS_ROLE", role)
                 .args(["review", "override", &tree, "--reason", "examine a restart"])
-                .output()
+                .serve_output()
                 .unwrap();
             assert_eq!(
                 output.status.code(),
@@ -653,7 +692,7 @@ switches = {}
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
-            .output()
+            .serve_output()
             .unwrap();
         assert!(
             out.status.success(),
@@ -677,7 +716,7 @@ switches = {}
                 .arg("--json")
                 .arg("gen")
                 .args(args)
-                .output()
+                .serve_output()
                 .unwrap()
         };
         let list = document(run(&["list"]));
@@ -720,7 +759,7 @@ switches = {}
         use rounds_core::r#gen::{GENERATORS, VK_XML, digest};
 
         let test = Fixture::new("gen-real");
-        let clone = document(test.start("alice").output().unwrap());
+        let clone = document(test.start("alice").serve_output().unwrap());
         let clone = Path::new(clone["path"].as_str().unwrap());
         let target = clone.join(GENERATORS[0].output);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -745,7 +784,7 @@ switches = {}
             if check {
                 command.arg("--check");
             }
-            command.output().unwrap()
+            command.serve_output().unwrap()
         };
         let observed = |check, code| {
             let output = run(check);
@@ -877,7 +916,7 @@ preserved = "{}"
                 .env_remove("ROUNDS_CARD")
                 .args(["migration", "check"])
                 .args(args)
-                .output()
+                .serve_output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(code), "{output:?}");
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -899,11 +938,11 @@ preserved = "{}"
     #[test]
     fn concurrent_clones_keep_private_git_state_and_only_drop_submitted_work() {
         let test = Fixture::new("work");
-        let launch = |user| test.start(user).stdout(std::process::Stdio::piped()).spawn().unwrap();
-        let alice = launch("alice");
-        let bob = launch("bob");
-        let alice = document(alice.wait_with_output().unwrap());
-        let bob = document(bob.wait_with_output().unwrap());
+        let (alice, bob) = std::thread::scope(|scope| {
+            let alice = scope.spawn(|| document(test.start("alice").serve_output().unwrap()));
+            let bob = scope.spawn(|| document(test.start("bob").serve_output().unwrap()));
+            (alice.join().unwrap(), bob.join().unwrap())
+        });
         assert_eq!(alice["schema"], "rounds.work/1");
         assert_eq!(alice["exit_code"], 0);
         assert_eq!(alice["base_tree"], bob["base_tree"]);
@@ -946,7 +985,7 @@ preserved = "{}"
             if discard {
                 command.arg("--discard");
             }
-            command.output().unwrap().status.code()
+            command.serve_output().unwrap().status.code()
         };
         assert_eq!(drop("bob", a, true), Some(2));
         assert_eq!(drop("alice", &src, true), Some(2));
@@ -969,7 +1008,7 @@ preserved = "{}"
             if discard {
                 command.arg("--discard");
             }
-            command.output().unwrap()
+            command.serve_output().unwrap()
         };
         let conflict = json_drop("alice", a, false);
         assert_eq!(conflict.status.code(), Some(6));
@@ -1014,7 +1053,7 @@ preserved = "{}"
         let denied = test
             .command("alice")
             .args(["toolchain", "import", "staging", "--system-list", "inputs"])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(denied.status.code(), Some(2));
         assert_eq!(denied.stderr, b"refused: role worker may not call toolchain import\n");
@@ -1023,7 +1062,7 @@ preserved = "{}"
         let missing = test
             .command("alice")
             .args(["--json", "toolchain", "verify", &"b".repeat(64)])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(missing.status.code(), Some(2));
         assert!(missing.stdout.ends_with(b"  \"exit_code\": 2\n}\n"));
@@ -1048,12 +1087,9 @@ preserved = "{}"
         let test = Fixture::new("reservation");
         let state = State::open(&test.0).unwrap();
         let mirror = state.lock("mirror", Duration::ZERO).unwrap();
-        let mut start = test
-            .start("alice")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut command = test.start("alice");
+        let daemon = command.serve_session().unwrap().unwrap();
+        let mut start = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let reservation = state.tmp().join("state/locks/work-457-1.lock");
         let probe = || state.lock("scheduler", Duration::ZERO);
@@ -1098,7 +1134,8 @@ preserved = "{}"
             assert!(reservation.is_file());
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(result));
-        start.kill().unwrap();
+        drop(daemon);
+        let _ = start.kill();
         start.wait().unwrap();
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
@@ -1119,7 +1156,7 @@ preserved = "{}"
         assert_eq!(ops, [Op::Intent, Op::Failed]);
         assert!(!reservation.exists());
         drop(mirror);
-        let restarted = document(test.start("alice").output().unwrap());
+        let restarted = document(test.start("alice").serve_output().unwrap());
         assert_eq!(restarted["n"], 1);
     }
 
@@ -1132,7 +1169,7 @@ preserved = "{}"
             .command("alice")
             .env("ROUNDS_ROLE", "coordinator")
             .args(["--json", "toolchain", "import", "staging", "--system-list", "inputs"])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(denied.status.code(), Some(2));
         let result: Value = serde_json::from_slice(&denied.stdout).unwrap();
@@ -1142,7 +1179,7 @@ preserved = "{}"
             .command("alice")
             .env("ROUNDS_ROLE", "coordinator")
             .args(["toolchain", "import", "staging", "--system-list", "inputs"])
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(text.status.code(), Some(2));
         assert_eq!(text.stderr, b"refused: toolchain lock held (another import or gc)\n");
@@ -1160,16 +1197,16 @@ preserved = "{}"
         let inputs = test.0.join("inputs");
         fs::create_dir(&staging).unwrap();
         assert!(Command::new("/usr/bin/mkfifo").arg(&inputs).status().unwrap().success());
-        let mut supervisor = test
-            .command("alice")
+        let mut command = test.command("alice");
+        command
             .env("ROUNDS_ROLE", "coordinator")
             .args(["toolchain", "import"])
             .arg(staging)
             .arg("--system-list")
             .arg(inputs)
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        let daemon = command.serve_session().unwrap().unwrap();
+        let mut client = command.spawn().unwrap();
         let toolchains = test.0.join("tmp/toolchain");
         let start = Instant::now();
         let worker = loop {
@@ -1183,15 +1220,15 @@ preserved = "{}"
                 break worker;
             }
             if start.elapsed() >= Duration::from_secs(5) {
-                supervisor.kill().unwrap();
-                supervisor.wait().unwrap();
+                let _ = client.kill();
+                client.wait().unwrap();
                 panic!("worker did not create its import scratch directory");
             }
             std::thread::sleep(Duration::from_millis(25));
         };
         assert!(state.try_toolchain_lock().unwrap().is_none());
-        supervisor.kill().unwrap();
-        supervisor.wait().unwrap();
+        drop(daemon);
+        client.wait().unwrap();
 
         let start = Instant::now();
         let mut stopped = false;
@@ -1243,7 +1280,7 @@ preserved = "{}"
                     "2:10.0",
                 ])
                 .args(["D-signed.dll", "C-not-pe.bin", "B-empty", "A-text.inf"].map(|name| fixture.join(name)))
-                .output()
+                .serve_output()
                 .unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             let actual = fs::read(output_dir.join("osvgpu-wddm.cat.unsigned")).unwrap();
@@ -1267,12 +1304,12 @@ preserved = "{}"
         let mut event = Event::path("toolchain-partial", "import-1", &path);
         state.ledger().unwrap().record(&mut event, Op::Intent).unwrap();
 
-        let started = document(test.start("alice").output().unwrap());
+        let started = document(test.start("alice").serve_output().unwrap());
         assert_eq!(fs::read_to_string(path.join("payload")).unwrap(), "in-progress import");
         let dropped = test
             .command("alice")
             .args(["work", "drop", started["path"].as_str().unwrap(), "--discard"])
-            .output()
+            .serve_output()
             .unwrap();
         assert!(dropped.status.success(), "{dropped:?}");
         assert_eq!(fs::read_to_string(path.join("payload")).unwrap(), "in-progress import");
@@ -1309,7 +1346,7 @@ preserved = "{}"
                 .env("ROUNDS_BUILD_SCRATCH", &scratch)
                 .env("ROUNDS_DRIVER_TOOLCHAIN", &scratch)
                 .args(["wrong flag", "path with spaces"])
-                .output()
+                .serve_output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(127));
         }
@@ -1341,7 +1378,7 @@ preserved = "{}"
         let output = test
             .command("alice")
             .args(["--json", "toolchain", "list"])
-            .output()
+            .serve_output()
             .unwrap();
         assert!(output.status.success());
         assert!(output.stdout.ends_with(b"  \"exit_code\": 0\n}\n"));
@@ -1381,7 +1418,7 @@ preserved = "{}"
         let status = Command::new(env!("CARGO_BIN_EXE_rounds"))
             .args(["__rounds-local-step", "/usr/bin/true"])
             .stdin(std::process::Stdio::null())
-            .output()
+            .serve_output()
             .unwrap();
         assert_eq!(status.status.code(), Some(4));
     }
@@ -1516,6 +1553,7 @@ fn recover_retry_malformed_id_is_a_usage_error() {
 #[test]
 fn gc_report_reads_ledger_categories() {
     use rounds_core::state::{Event, Op, State};
+    use serve_fixture::ServeFixture as _;
     use std::fs;
 
     let root = std::env::temp_dir().join(format!("rounds-gc-report-{}", std::process::id()));
@@ -1534,7 +1572,7 @@ fn gc_report_reads_ledger_categories() {
             .env("ROUNDS_ROLE", role)
             .env("ROUNDS_AGENT", "report-test")
             .env_remove("ROUNDS_CARD")
-            .output()
+            .serve_output()
             .unwrap()
     };
     let assert_document = |output: std::process::Output, exit_code: u8| {

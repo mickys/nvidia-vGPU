@@ -119,6 +119,114 @@ fn record_multicall(program: &OsStr, args: &[OsString]) -> io::Result<()> {
     Ok(())
 }
 
+pub const IMPORT_WORKER: &str = "--rounds-import-worker";
+
+#[derive(serde::Deserialize, Serialize)]
+struct ImportReply {
+    output: String,
+    code: u8,
+    reason: Option<String>,
+}
+
+pub(super) fn supervised_import(
+    state: &State,
+    root: &Path,
+    caller: &Caller,
+    args: &[OsString],
+) -> Result<(String, u8), Error> {
+    use std::io::{Read, Seek};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::process::Command;
+
+    if !matches!(caller.role, Role::Coordinator | Role::Owner) {
+        return execute(state, root, caller, args, true);
+    }
+    let mut nonce = [0; 8];
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let path = state.path(format!("state/import-{:016x}.reply", u64::from_ne_bytes(nonce)))?;
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    // The descriptor is private to the supervisor and the worker.
+    state.remove(&path)?;
+    let args = args
+        .iter()
+        .map(|arg| arg.to_str().ok_or_else(|| error(64, "invalid import arguments")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut request = serde_json::to_vec(&(caller, args)).map_err(io::Error::other)?;
+    request.push(b'\n');
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker.arg(IMPORT_WORKER).arg(root).stdout(output.try_clone()?);
+    let code = toolchain::watch_import_with_request(&mut worker, toolchain::IMPORT_TIMEOUT, &request)
+        .map_err(|failure| error(4, failure.to_string()))?;
+    if code != 0 {
+        return Err(error(70, "import worker returned without an outcome"));
+    }
+    output.rewind()?;
+    let reply: ImportReply = serde_json::from_reader(output).map_err(io::Error::other)?;
+    match reply.reason {
+        Some(reason) => Err(error(reply.code, reason)),
+        None => Ok((reply.output, reply.code)),
+    }
+}
+
+pub(super) fn import_worker(root: &Path) -> u8 {
+    use std::io::BufRead as _;
+    let state = match State::open(root).and_then(|state| Ok(is_import_supervisor(&state)?.then_some(state))) {
+        Ok(Some(state)) => state,
+        _ => {
+            eprintln!("refused: expected the scheduler import supervisor");
+            return 2;
+        }
+    };
+    let result = (|| {
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line)?;
+        let (caller, args): (Caller, Vec<String>) = serde_json::from_str(&line).map_err(io::Error::other)?;
+        let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+        toolchain::monitor_import_supervisor();
+        execute(&state, root, &caller, &args, true)
+    })();
+    let reply = match result {
+        Ok((output, code)) => ImportReply {
+            output,
+            code,
+            reason: None,
+        },
+        Err(Error { code, reason, .. }) => ImportReply {
+            output: String::new(),
+            code,
+            reason: Some(reason),
+        },
+    };
+    if serde_json::to_writer(io::stdout().lock(), &reply).is_ok() {
+        0
+    } else {
+        70
+    }
+}
+
+fn is_import_supervisor(state: &State) -> io::Result<bool> {
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    let parent = stat
+        .rsplit_once(") ")
+        .and_then(|(_, tail)| tail.split_whitespace().nth(1))
+        .ok_or_else(|| io::Error::other("cannot determine import supervisor PID"))?;
+    let proc = Path::new("/proc").join(parent);
+    if !super::local::same_root(&proc.join("exe"), &std::env::current_exe()?)?
+        || !rounds_core::queue::serve_running(state)?
+    {
+        return Ok(false);
+    }
+    let lock = state.path("state/locks/serve.lock")?;
+    Ok(fs::read_dir(proc.join("fd"))?
+        .filter_map(Result::ok)
+        .any(|entry| super::local::same_root(&entry.path(), &lock).unwrap_or(false)))
+}
+
 pub fn execute(
     state: &State,
     root: &Path,

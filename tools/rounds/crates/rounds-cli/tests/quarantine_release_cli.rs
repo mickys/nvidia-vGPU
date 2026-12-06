@@ -1,8 +1,12 @@
 #[cfg(target_os = "linux")]
+mod serve_fixture;
+
+#[cfg(target_os = "linux")]
 mod fixture_executable;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::serve_fixture::ServeFixture as _;
     use serde_json::{Value, json};
     use std::{
         env, fs,
@@ -90,7 +94,7 @@ mod linux {
                 .arg(site)
                 .env("RELEASE_DEDICATED", if dedicated { "yes" } else { "no" })
                 .args(operands)
-                .output()
+                .serve_output()
                 .unwrap()
         };
 
@@ -99,7 +103,7 @@ mod linux {
         assert_eq!(refusal.status.code(), Some(2), "{refusal:?}");
         let report: Value = serde_json::from_slice(&refusal.stdout).unwrap();
         assert_eq!(report["reason"], "guest commands are refused in a rehearsal root");
-        assert!(!rehearsal.join(AUDIT).exists());
+        assert_eq!(last_audit(&rehearsal)["exit_code"], 2);
         assert!(!root.join("scope").exists());
         assert!(!root.join("permit").exists());
         assert_eq!(read(&rehearsal.join(SLOT_STATE))["state"], "quarantined");
@@ -116,7 +120,7 @@ mod linux {
                 "{refusal:?}"
             );
             assert!(!root.join("scope").exists());
-            assert!(!installed.join(AUDIT).exists());
+            assert_eq!(last_audit(&installed)["exit_code"], 2);
         }
 
         let configured = format!("{base_config}scheduler_identity='{IDENTITY}'\n");

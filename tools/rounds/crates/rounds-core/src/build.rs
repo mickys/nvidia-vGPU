@@ -129,7 +129,7 @@ use crate::result::{Admission, Bounds, Caller, Document, InfraEvent, Inputs, Pen
 use crate::toolchain::Verified;
 use crate::versions::{self, Allocation};
 use crate::work::{self, Error};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Read;
@@ -251,6 +251,16 @@ fn prepare(
     Ok((pending, source, profiles))
 }
 
+/// Resolve and persist a user's background build before returning its ID.
+pub fn enqueue(state: &State, caller: &Caller, config: &Config<'_>, request: &Request<'_>) -> Result<Value, Error> {
+    if caller.role == Role::Publisher {
+        return Err(refused("role publisher may not call build"));
+    }
+    artifact_lock(config.digest)?;
+    let (pending, _, _) = prepare(state, caller, config, request, job_id()?)?;
+    crate::queue::submit_background(state, pending, None).map_err(Error::from)
+}
+
 /// Prepare a scheduled build against the current mirror. Its resolved inputs
 /// stay pinned if admission is delayed or serve restarts.
 pub fn prepare_scheduled(
@@ -292,13 +302,13 @@ fn execute_scheduled_with(
     if result.tool.tool_id != config.tool.tool_id
         || result.tool.binary_sha256 != config.tool.binary_sha256
         || inputs.toolchain != config.digest
-        || result.request["verify_repro"] != true
-        || result.caller.role != Role::Coordinator
+        || result.caller.role == Role::Publisher
     {
-        return Err(invalid(
-            "queued build requires the submitting tool, toolchain and coordinator",
-        ));
+        return Err(invalid("queued build requires the submitting tool and toolchain"));
     }
+    let verify = result.request["verify_repro"]
+        .as_bool()
+        .ok_or_else(|| invalid("invalid build verification flag"))?;
     let repo = state.path(work::MIRROR)?;
     let profiles = {
         let _mirror = state.lock("mirror", Duration::from_secs(300))?;
@@ -321,7 +331,7 @@ fn execute_scheduled_with(
             profile,
             key: &key,
             key_text: &key_text,
-            verify: true,
+            verify,
         },
         run,
     ))

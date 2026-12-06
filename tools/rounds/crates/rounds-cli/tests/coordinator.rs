@@ -2,12 +2,14 @@
 
 mod fixture_executable;
 
+mod serve_fixture;
+use serve_fixture::ServeFixture as _;
+
 use rounds_core::state::State;
 use rounds_core::work::git;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,7 +128,7 @@ impl Fixture {
         let generated = Command::new("/usr/bin/ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(ssh_dir.join("rounds-edi"))
-            .output()
+            .serve_output()
             .unwrap();
         assert!(generated.status.success(), "{generated:?}");
         let mirror = state.path("mirror/vgpu-drivers.git").unwrap();
@@ -187,7 +189,7 @@ impl Fixture {
             .env("HOME", &self.root)
             .env("FAKE_HOST", &self.root)
             .env("FAKE_MODE", mode)
-            .output()
+            .serve_output()
             .unwrap()
     }
 
@@ -257,7 +259,7 @@ fn custody_refusal_reports_all_findings_and_never_writes_custody() {
 fn custody_rerun_completes_the_write_after_the_host_event_and_local_kill() {
     let fixture = Fixture::new();
     let interrupted = fixture.output("coordinator", "kill", true, TAKE);
-    assert_eq!(interrupted.status.signal(), Some(9));
+    assert_eq!(interrupted.status.code(), Some(70));
     let event = fixture.root.join("event");
     assert_eq!(fs::read_to_string(&event).unwrap(), "41\n");
     fs::set_permissions(&event, fs::Permissions::from_mode(0o444)).unwrap();

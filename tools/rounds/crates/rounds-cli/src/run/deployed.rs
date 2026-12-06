@@ -199,6 +199,7 @@ pub(super) fn execute(
     values: &BTreeMap<&str, &str>,
     flags: &BTreeSet<&str>,
     json: bool,
+    job_ids: &mut Vec<String>,
 ) -> Result<(String, u8), Error> {
     let deployment = Deployment::load(state)?;
     let (repo, tree, commit) = build::resolve_source(state, reference)?;
@@ -286,6 +287,7 @@ pub(super) fn execute(
             )
             .map_err(io::Error::other)?
         };
+        record_job_ids(std::slice::from_ref(&result), job_ids);
         results.push(result);
     }
     output(results, json)
@@ -338,6 +340,14 @@ impl RunRequest<'_> {
     }
 }
 
+fn record_job_ids(results: &[Value], job_ids: &mut Vec<String>) {
+    job_ids.extend(
+        results
+            .iter()
+            .filter_map(|result| result["job_id"].as_str().map(str::to_owned)),
+    );
+}
+
 fn output(mut results: Vec<Value>, json: bool) -> Result<(String, u8), Error> {
     let code = |result: &Value| result["exit_code"].as_u64().unwrap_or(0) as u8;
     let exit_code = results
@@ -373,6 +383,7 @@ fn output(mut results: Vec<Value>, json: bool) -> Result<(String, u8), Error> {
 pub(crate) struct DaemonBackend<'a> {
     pub state: &'a State,
     pub build: Option<&'a crate::local::BuildSettings>,
+    pub gate_jobs: u32,
 }
 
 impl SlotBackend for DaemonBackend<'_> {
@@ -396,17 +407,25 @@ impl SlotBackend for DaemonBackend<'_> {
     }
 
     fn supports(&self, kind: &str) -> bool {
-        matches!(kind, "run" | "base" | "child") || (kind == "build" && self.build.is_some())
+        matches!(kind, "run" | "base" | "child" | "gate") || (kind == "build" && self.build.is_some())
     }
 
     fn planned(&self, kind: &str) -> rounds_core::result::Bounds {
         match kind {
+            "gate" => rounds_core::result::Bounds {
+                cpus: self.gate_jobs,
+                mem_gib: 4,
+            },
             "build" => rounds_core::result::Bounds {
                 cpus: self.build.expect("configured build backend").jobs(),
                 mem_gib: 8,
             },
             _ => rounds_core::result::Bounds { cpus: 0, mem_gib: 0 },
         }
+    }
+
+    fn execute_gate(&self, job: Job<'_>) -> io::Result<Document> {
+        crate::gate::queued(self.state, job)
     }
 
     fn execute(&self, slots: &[queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {

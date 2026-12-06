@@ -45,7 +45,6 @@ enum Command<'a> {
     Run(&'a [OsString]),
     #[cfg(target_os = "linux")]
     Managed(super::run::managed::Action<'a>),
-    Serve,
     HostAdmissionResume(&'a str),
     QuarantineRelease(&'a str, &'a str),
     Which(&'a str),
@@ -54,6 +53,10 @@ enum Command<'a> {
     Migration {
         tree: &'a str,
         cutover: bool,
+    },
+    MigrationList {
+        tree: &'a str,
+        open: bool,
     },
     #[cfg(target_os = "linux")]
     Build(rounds_core::build::Request<'a>),
@@ -74,19 +77,6 @@ pub(super) fn error(code: u8, reason: impl Into<String>) -> Error {
 }
 
 pub fn run(args: &[OsString]) -> u8 {
-    run_inner(args, false)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) const IMPORT_WORKER: &str = "--rounds-import-worker";
-
-#[cfg(target_os = "linux")]
-pub fn import_worker(args: &[OsString]) -> u8 {
-    rounds_core::toolchain::monitor_import_supervisor();
-    run_inner(args, true)
-}
-
-fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     let mut args_left = args;
     let mut json = false;
     let mut root = None;
@@ -105,15 +95,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
     }
     let usage = command_usage(args_left.first().and_then(|command| command.to_str()));
     if json && args_left == ["--version"] {
-        return match emit(&Version {
-            schema: "rounds.version/1",
-            binary: "rounds",
-            crate_version: env!("CARGO_PKG_VERSION"),
-            tool_id: option_env!("ROUNDS_TOOL_ID"),
-            commit: option_env!("ROUNDS_TOOL_COMMIT"),
-            rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
-        }) {
-            Ok(()) => 0,
+        return match version_output(true) {
+            Ok(output) => {
+                print!("{output}");
+                0
+            }
             Err(error) => report(json, &error, &usage),
         };
     }
@@ -123,28 +109,36 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         return 0;
     }
     let result = (|| {
+        if args_left.is_empty() || args_left[0].as_encoded_bytes().starts_with(b"-") {
+            return Err(error(64, "expected a command"));
+        }
+        if args_left[0] == "host" {
+            return Err(error(2, "host requires the Edi forced command"));
+        }
         #[cfg(target_os = "linux")]
-        let toolchain = match args_left {
-            [command, rest @ ..] if matches!(command.to_str(), Some("toolchain" | "gen" | "nvos")) => {
-                Some((command, rest))
-            }
-            _ => None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let toolchain: Option<(&OsString, &[OsString])> = None;
-        #[cfg(target_os = "linux")]
-        let gate = match args_left {
-            [command, rest @ ..] if command == "gate" => Some(rest),
-            _ => None,
-        };
-        #[cfg(not(target_os = "linux"))]
-        let gate: Option<&[OsString]> = None;
-        let command = if toolchain.is_none() && gate.is_none() {
-            Some(parse(args_left)?)
-        } else {
+        if args_left[0] == "gate" {
+            super::gate::validate_args(&args_left[1..])?;
+        }
+        // Reuse the dispatcher grammar for commands parsed here. The other
+        // handlers validate their subcommands after authenticating the request.
+        let recover = if matches!(
+            args_left.first().and_then(|command| command.to_str()),
+            Some("gate" | "gen" | "nvos" | "toolchain" | "version" | "serve" | "mcp")
+        ) {
             None
+        } else {
+            match parse(args_left)? {
+                Command::Retry(id) => Some(id),
+                _ => None,
+            }
         };
         let root = resolve_root(root)?;
+        if args_left == ["mcp"] {
+            return super::mcp::run(&root).map(|code| (String::new(), code));
+        }
+        if args_left != ["serve"] && recover.is_none() {
+            return super::serve::client(&root, args_left, json);
+        }
         let registry = Registry::new(vec![
             Box::new(rounds_core::queue::SlotLeaseRecovery),
             #[cfg(target_os = "linux")]
@@ -153,109 +147,11 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
         #[cfg(target_os = "linux")]
         let registry = super::run::register_paint_recovery(registry, root.clone());
         let state = State::open_with_registry(&root, registry)?;
-        let caller = caller()?;
-        #[cfg(target_os = "linux")]
-        if toolchain.is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
-            && !_import_worker
-        {
-            use std::process::Command;
-            let mut worker = Command::new(std::env::current_exe()?);
-            worker.arg(IMPORT_WORKER).args(args);
-            match rounds_core::toolchain::watch_import(&mut worker, rounds_core::toolchain::IMPORT_TIMEOUT) {
-                Ok(code) => return Ok((String::new(), code)),
-                Err(error) => {
-                    let argv = args
-                        .iter()
-                        .map(|arg| arg.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>();
-                    state.audit(&caller, None, &argv, 4)?;
-                    return Err(self::error(4, error.to_string()));
-                }
-            }
+        if let Some(id) = recover {
+            super::serve::recover_locally(&state, args_left, id, json)
+        } else {
+            super::serve::serve(&state).map(|output| (output, 0))
         }
-        #[cfg(target_os = "linux")]
-        if _import_worker
-            && !toolchain
-                .is_some_and(|(name, args)| name == "toolchain" && args.first().is_some_and(|arg| arg == "import"))
-        {
-            return Err(error(64, "expected toolchain import"));
-        }
-        if let Some(Command::QuarantineRelease(slot, reason)) = command {
-            super::run::quarantine_release_child(&state, &caller, slot, reason)?;
-            return Ok((String::new(), 0));
-        }
-        let mut job_id = None;
-        let result = match command {
-            #[cfg(target_os = "linux")]
-            Some(Command::SelfTool(action)) => super::self_tool::execute(&state, &caller, action, json, &mut job_id),
-            Some(Command::Retry(id)) => rounds_core::job::recover_retry(&state, &caller, id).and_then(|result| {
-                let output = if json {
-                    json_output(&result)?
-                } else {
-                    format!("{} {id}\n", result.outcome)
-                };
-                Ok((output, result.exit_code))
-            }),
-            Some(Command::RunnerCheck(options)) => {
-                let result = super::runner_check::execute(&state, &caller, options);
-                result
-                    .map_err(|err| {
-                        error(
-                            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                                2
-                            } else {
-                                4
-                            },
-                            err.to_string(),
-                        )
-                    })
-                    .and_then(|result| {
-                        job_id = Some(result.job_id.clone());
-                        let output = if json {
-                            json_output(&result)?
-                        } else {
-                            format!("{} {}\n", result.job_id, result.summary)
-                        };
-                        Ok((output, result.exit_code))
-                    })
-            }
-            Some(Command::Result(action)) => super::result::execute(&state, &root, caller.role, action, json),
-            Some(Command::Migration { tree, cutover }) => {
-                let mirror = state.path("mirror/vgpu-drivers.git")?;
-                let tree = super::migration::resolve(&mirror, tree)?;
-                super::migration::execute(&state, &mirror, &tree, cutover, json)
-            }
-            #[cfg(target_os = "linux")]
-            Some(Command::Build(request)) => execute_build(&state, &caller, request, json, &mut job_id),
-            #[cfg(target_os = "linux")]
-            Some(Command::Merge(args)) => super::merge::execute(&state, &caller, args, json, &mut job_id),
-            #[cfg(target_os = "linux")]
-            Some(Command::Managed(action)) => super::run::managed::execute(&state, &caller, action, json, &mut job_id),
-            Some(Command::Run(args)) => super::run::execute(&state, &caller, args, json),
-            Some(Command::Gc(apply)) => execute_gc(&state, &root, &caller, apply, json),
-            Some(Command::Handoff(command)) => super::handoff::execute(&state, &caller, command, json),
-            Some(command) => execute(&state, &caller, command, json).map(|output| (output, 0)),
-            #[cfg(target_os = "linux")]
-            None => match gate {
-                Some(args) => super::gate::execute(&state, &caller, args, json),
-                None => match toolchain.unwrap() {
-                    (name, rest) if name == "gen" => super::r#gen::execute(&state, &caller, rest),
-                    (name, rest) if name == "nvos" => super::nvos::execute(&state, &caller, rest),
-                    (_, rest) => super::toolchain::execute(&state, &root, &caller, rest, json),
-                },
-            },
-            #[cfg(not(target_os = "linux"))]
-            None => unreachable!("toolchain commands are Linux-only"),
-        };
-        let argv = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        let code = result.as_ref().map_or_else(|error| error.code, |(_, code)| *code);
-        if code != 0 || !(super::serve::is_cancel(args_left) || is_host_admission_resume(args_left)) {
-            state.audit(&caller, job_id.as_deref(), &argv, code)?;
-        }
-        result
     })();
     match result {
         Ok((output, code)) => {
@@ -263,6 +159,297 @@ fn run_inner(args: &[OsString], _import_worker: bool) -> u8 {
             code
         }
         Err(error) => report(json, &error, &usage),
+    }
+}
+
+pub(super) fn dispatch(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    context: &mut super::serve::DispatchContext<'_>,
+) -> Result<(String, u8), Error> {
+    let (output, code) = dispatch_document(state, caller, args, context)?;
+    if context.json || output.is_empty() {
+        return Ok((output, code));
+    }
+    Ok((render_human(args, output)?, code))
+}
+
+fn dispatch_document(
+    state: &State,
+    caller: &Caller,
+    args: &[OsString],
+    context: &mut super::serve::DispatchContext<'_>,
+) -> Result<(String, u8), Error> {
+    let json = true;
+    let job_id = &mut context.job_id;
+    let root = state.tmp().parent().expect("state root");
+    match args {
+        [cmd, ..] if cmd == "host" => return Err(error(2, "host requires the Edi forced command")),
+        [cmd, ..] if cmd == "serve" || cmd == "mcp" => return Err(error(64, "unsupported socket command")),
+        [cmd] if cmd == "version" => return Ok((version_output(json)?, 0)),
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "gate" => {
+            return super::gate::execute_with_job(state, caller, rest, json, job_id);
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, sub, ..]
+            if cmd == "toolchain"
+                && sub == "mesa-prepare"
+                && !matches!(caller.role, Role::Coordinator | Role::Owner) =>
+        {
+            return Err(error(2, "role may not prepare a toolchain"));
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, sub, ..] if cmd == "toolchain" && sub == "import" => {
+            return super::toolchain::supervised_import(state, root, caller, &args[1..]);
+        }
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "toolchain" => return super::toolchain::execute(state, root, caller, rest, json),
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "gen" => return super::r#gen::execute(state, caller, rest),
+        #[cfg(target_os = "linux")]
+        [cmd, rest @ ..] if cmd == "nvos" => return super::nvos::execute(state, caller, rest),
+        _ => {}
+    }
+    let command = parse(args)?;
+    if let Command::QuarantineRelease(slot, reason) = command {
+        super::run::quarantine_release_child(state, caller, slot, reason)?;
+        return Ok((String::new(), 0));
+    }
+    match command {
+        #[cfg(target_os = "linux")]
+        Command::SelfTool(action) => super::self_tool::execute(state, caller, action, json, job_id),
+        Command::Retry(_) => Err(error(64, "recover --retry runs in the CLI process")),
+        Command::RunnerCheck(options) => {
+            let result = super::runner_check::execute(state, caller, options);
+            result
+                .map_err(|err| {
+                    error(
+                        if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            2
+                        } else {
+                            4
+                        },
+                        err.to_string(),
+                    )
+                })
+                .and_then(|result| {
+                    *job_id = Some(result.job_id.clone());
+                    let output = if json {
+                        json_output(&result)?
+                    } else {
+                        format!("{} {}\n", result.job_id, result.summary)
+                    };
+                    Ok((output, result.exit_code))
+                })
+        }
+        Command::Result(action) => super::result::execute(state, root, caller.role, action, json, &mut context.stderr),
+        Command::Migration { tree, cutover } => {
+            let mirror = state.path("mirror/vgpu-drivers.git")?;
+            let tree = super::migration::resolve(&mirror, tree)?;
+            super::migration::execute(state, &mirror, &tree, cutover, json)
+        }
+        Command::MigrationList { tree, open } => {
+            let mirror = state.path("mirror/vgpu-drivers.git")?;
+            let tree = super::migration::resolve(&mirror, tree)?;
+            super::migration::list(&mirror, &tree, open, json).map(|output| (output, 0))
+        }
+        #[cfg(target_os = "linux")]
+        Command::Build(request) => execute_build(state, caller, request, json, job_id),
+        #[cfg(target_os = "linux")]
+        Command::Merge(args) => super::merge::execute(state, caller, args, json, job_id),
+        #[cfg(target_os = "linux")]
+        Command::Managed(action) => super::run::managed::execute(state, caller, action, json, job_id),
+        Command::Run(args) => super::run::execute(state, caller, args, json, &mut context.job_ids),
+        Command::Gc(apply) => execute_gc(state, root, caller, apply, json),
+        Command::Handoff(command) => super::handoff::execute(state, caller, command, json, context.findings, job_id),
+        command => execute(state, caller, command, json).map(|output| (output, 0)),
+    }
+}
+
+pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, Error> {
+    let doc: serde_json::Value = serde_json::from_str(&output).map_err(std::io::Error::other)?;
+    let cmd = args.first().and_then(|arg| arg.to_str()).unwrap_or_default();
+    let sub = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
+    let id = args.get(2).and_then(|arg| arg.to_str()).unwrap_or_default();
+    let text = |key: &str| doc[key].as_str().unwrap_or_default();
+    let rows = |key: &str| doc[key].as_array().into_iter().flatten();
+    let line = |key: &str| format!("{}\n", text(key));
+    let job = text("job_id");
+    let summary = text("summary");
+    let rendered = match text("schema") {
+        "rounds.error/1" => String::new(),
+        "rounds.version/1" => format!(
+            "{} {} ({})\n",
+            text("binary"),
+            text("crate_version"),
+            doc["tool_id"].as_str().unwrap_or("dev")
+        ),
+        "rounds.migration-list/1" => rows("rows")
+            .map(|row| format!("{} {}\n", field(row, "status"), field(row, "path")))
+            .collect(),
+        "rounds.migration-check/1" if rows("failures").count() == 0 => "Migration ledger passed\n".into(),
+        "rounds.migration-check/1" => rows("failures")
+            .map(|row| {
+                format!(
+                    "{} {} — {}\n",
+                    field(row, "check"),
+                    field(row, "path"),
+                    field(row, "detail")
+                )
+            })
+            .collect(),
+        "rounds.result/1" => match cmd {
+            "result" => format!("{job}: {summary}\n"),
+            "gate" | "submit" => format!(
+                "{job} {} {summary} {}\n",
+                field(&doc["inputs"], "tree"),
+                doc["gate"]["cache"]["hit"]
+            ),
+            "build" | "run" => line("summary"),
+            _ => format!("{job} {summary}\n"),
+        },
+        "rounds.pending/1" if cmd == "result" => format!("{job}: {}\n", text("state")),
+        "rounds.pending/1" if cmd == "run" => format!("{job} queued\n"),
+        "rounds.result-verify/1" if doc["exit_code"] == 0 => format!("{id}: verified\n"),
+        "rounds.result-verify/1" => format!("{id}: {} invalid entries\n", rows("bad").count()),
+        "rounds.recover/1" => format!("{} {job}\n", text("outcome")),
+        "rounds.work/1" => line("path"),
+        "rounds.work-drop/1" => format!("dropped {}\n", text("path")),
+        "rounds.work-list/1" => rows("clones").map(|row| format!("{}\n", field(row, "path"))).collect(),
+        "rounds.work-status/1" => format!(
+            "{}: HEAD {}, {} staged, {} unstaged, {} untracked\n",
+            text("path"),
+            text("head"),
+            rows("staged").count(),
+            rows("unstaged").count(),
+            rows("untracked").count()
+        ),
+        "rounds.which/1" => {
+            let allocation: rounds_core::versions::Allocation =
+                serde_json::from_value(doc["registry"].clone()).map_err(std::io::Error::other)?;
+            format!(
+                "{}\n",
+                serde_json::to_string(&allocation).map_err(std::io::Error::other)?
+            )
+        }
+        "rounds.status/1" if rows("attention").count() == 0 => "No entries need attention\n".into(),
+        "rounds.status/1" => rows("attention")
+            .map(|row| {
+                let kind = field(row, "kind");
+                let detail = row["detail"]["message"].as_str().filter(|_| kind == "slot");
+                let detail = detail.map_or_else(String::new, |message| format!(": {message}"));
+                format!("{kind} {} {}{detail}\n", field(row, "id"), field(row, "reason"))
+            })
+            .collect(),
+        "rounds.queue-refs/1" => rows("refs")
+            .map(|row| {
+                let record = &row["record"];
+                let native = row["native"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|job| job["status"].as_str().unwrap_or("-"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{} {} gate {} review {} native {} merge {}\n",
+                    field(record, "ref"),
+                    field(record, "state"),
+                    field(record, "gate_job"),
+                    row["latest_review"]["verdict"].as_str().unwrap_or("-"),
+                    if native.is_empty() { "-" } else { &native },
+                    row["merge_status"].as_str().unwrap_or("-")
+                )
+            })
+            .collect(),
+        "rounds.review-ack/1" => line("review_id"),
+        "rounds.review-list/1" => rows("reviews")
+            .map(|row| format!("{}\n", field(row, "review_id")))
+            .collect(),
+        "rounds.submit/1" => line("ref"),
+        "rounds.gc/1" if doc["board_error"].is_object() => {
+            let board = &doc["board_error"];
+            return Err(error(
+                4,
+                format!("board read for card {}: {}", board["card"], field(board, "detail")),
+            ));
+        }
+        "rounds.gc/1" => {
+            let mut output = String::new();
+            if let Some(bytes) = doc["bytes"].as_object() {
+                output.extend(bytes.iter().map(|(category, bytes)| format!("{category}\t{bytes}\n")));
+            }
+            if let Some(before) = doc["main_moved"]["before"].as_str() {
+                let after = doc["main_moved"]["after"].as_str().unwrap_or("absent");
+                output.push_str(&format!(
+                    "skip artifacts and build results: main-moved {before} {after}\n"
+                ));
+            }
+            output.extend(rows("removals").map(|row| {
+                let target = row["ref"]
+                    .as_str()
+                    .or_else(|| row["path"].as_str())
+                    .unwrap_or(field(row, "id"));
+                format!("{target}\t{}\n", field(row, "reason"))
+            }));
+            output
+        }
+        "rounds.toolchain-list/1" => format!("{} toolchains\n", rows("toolchains").count()),
+        "rounds.toolchain/1" if sub == "verify" && doc["exit_code"] == 0 => {
+            let name = args
+                .get(2)
+                .map_or_else(|| text("digest").into(), |arg| arg.to_string_lossy());
+            format!("Verified toolchain {name}\n")
+        }
+        "rounds.toolchain/1" if sub == "verify" => {
+            let reason = doc["mismatches"][0].as_str().unwrap_or_default();
+            let code = if doc["exit_code"] == 2 { 2 } else { 4 };
+            return Err(error(code, reason.strip_prefix("refused: ").unwrap_or(reason)));
+        }
+        "rounds.custody-show/1" if doc["taken"] == true => format!(
+            "Custody taken by {} (Edi seq {})\n",
+            doc["custody"]["agent"].as_str().unwrap_or("unknown"),
+            doc["custody"]["edi_seq"]
+        ),
+        "rounds.custody-show/1" => "Custody not taken\n".into(),
+        _ if cmd == "queue" && doc.get("waiting").is_some() => super::serve::queue_summary(&doc),
+        _ if cmd == "toolchain" && sub == "mesa-prepare" => format!("Prepared Mesa: {}\n", text("preparation")),
+        _ if cmd == "self" && sub == "deploy-host" => format!("deployed {}\n", text("tool_id")),
+        _ if cmd == "custody" && sub == "take" => format!("custody taken (Edi seq {})\n", doc["edi_seq"]),
+        #[cfg(target_os = "linux")]
+        _ if matches!(cmd, "slot" | "child") && sub == "status" => {
+            if let Some(slots) = doc["slots"].as_array() {
+                slots.iter().map(super::run::managed::slot_summary).collect()
+            } else {
+                super::run::managed::slot_summary(&doc)
+            }
+        }
+        _ if cmd == "base" && sub == "publish" => line("message"),
+        _ => output,
+    };
+    Ok(rendered)
+}
+
+fn field<'a>(document: &'a serde_json::Value, key: &str) -> &'a str {
+    document[key].as_str().unwrap_or_default()
+}
+
+pub(super) fn version_output(json: bool) -> Result<String, Error> {
+    let version = Version {
+        schema: "rounds.version/1",
+        binary: "rounds",
+        crate_version: env!("CARGO_PKG_VERSION"),
+        tool_id: option_env!("ROUNDS_TOOL_ID"),
+        commit: option_env!("ROUNDS_TOOL_COMMIT"),
+        rust_toolchain: option_env!("ROUNDS_RUST_TOOLCHAIN_DIGEST"),
+    };
+    let output = json_output(&version)?;
+    if json {
+        Ok(output)
+    } else {
+        render_human(&["version".into()], output)
     }
 }
 
@@ -333,9 +520,9 @@ fn emit(value: &impl Serialize) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_host_admission_resume(args: &[OsString]) -> bool {
+pub(super) fn is_host_admission_resume(args: &[impl AsRef<OsStr>]) -> bool {
     matches!(args, [cmd, action, flag, _]
-        if cmd == "host-admission" && action == "resume" && flag == "--reason")
+        if cmd.as_ref() == "host-admission" && action.as_ref() == "resume" && flag.as_ref() == "--reason")
 }
 
 fn is_quarantine_release(args: &[OsString]) -> bool {
@@ -397,7 +584,6 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
         }
         [command, tail @ ..] if command == "queue" => return Ok(Command::Queue(tail)),
         [command, tail @ ..] if command == "run" => return Ok(Command::Run(tail)),
-        [command] if command == "serve" => return Ok(Command::Serve),
         _ => (),
     }
     let [command, sub, tail @ ..] = args else {
@@ -420,27 +606,32 @@ fn parse(args: &[OsString]) -> Result<Command<'_>, Error> {
     if command == "result" {
         return super::result::parse(&args[1..]).map(Command::Result);
     }
-    if command == "migration" && sub == "check" {
-        let mut cutover = false;
+    if command == "migration"
+        && let Some(sub @ ("check" | "list")) = sub.to_str()
+    {
+        let filter_flag = if sub == "check" { "--cutover" } else { "--open" };
+        let mut filter = false;
         let mut tree = None;
         let mut tail = tail;
         loop {
             match tail {
                 [] => {
-                    return Ok(Command::Migration {
-                        tree: tree.unwrap_or("main"),
-                        cutover,
+                    let tree = tree.unwrap_or("main");
+                    return Ok(if sub == "check" {
+                        Command::Migration { tree, cutover: filter }
+                    } else {
+                        Command::MigrationList { tree, open: filter }
                     });
                 }
-                [flag, rest @ ..] if flag == "--cutover" && !cutover => {
-                    cutover = true;
+                [flag, rest @ ..] if flag == filter_flag && !filter => {
+                    filter = true;
                     tail = rest;
                 }
                 [flag, value, rest @ ..] if flag == "--tree" && tree.is_none() && is_path(value) => {
                     tree = Some(value.to_str().ok_or_else(|| error(64, "invalid tree argument"))?);
                     tail = rest;
                 }
-                _ => return Err(error(64, "invalid migration check arguments")),
+                _ => return Err(error(64, format!("invalid migration {sub} arguments"))),
             }
         }
     }
@@ -579,38 +770,10 @@ fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     Ok(root)
 }
 
-fn caller() -> Result<Caller, Error> {
-    let role = match std::env::var("ROUNDS_ROLE").as_deref() {
-        Ok("worker") => Role::Worker,
-        Ok("fixer") => Role::Fixer,
-        Ok("reviewer") => Role::Reviewer,
-        Ok("coordinator") => Role::Coordinator,
-        Ok("publisher") => Role::Publisher,
-        Ok("owner") => Role::Owner,
-        _ => return Err(error(2, "valid ROUNDS_ROLE is required")),
-    };
-    let agent = std::env::var("ROUNDS_AGENT").map_err(|_| error(2, "ROUNDS_AGENT is required"))?;
-    let card = std::env::var_os("ROUNDS_CARD")
-        .map(|card| {
-            card.to_str()
-                .and_then(work::parse_card)
-                .ok_or_else(|| error(2, "invalid ROUNDS_CARD"))
-        })
-        .transpose()?;
-    if agent.trim().is_empty() {
-        return Err(error(2, "ROUNDS_AGENT is required"));
-    }
-    Ok(Caller { role, agent, card })
-}
-
 pub(super) fn json_output(value: &impl Serialize) -> Result<String, Error> {
     let mut output = serde_json::to_string_pretty(value).map_err(|e| error(70, e.to_string()))?;
     output.push('\n');
     Ok(output)
-}
-
-pub(super) fn socket_status(state: &State, caller: &Caller) -> Result<String, Error> {
-    execute(state, caller, Command::Overview, true)
 }
 
 fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> Result<String, Error> {
@@ -669,8 +832,7 @@ fn execute(state: &State, caller: &Caller, command: Command<'_>, json: bool) -> 
             Ok(String::new())
         }
         Command::QuarantineRelease(..) => unreachable!("quarantine release uses the guarded dispatch path"),
-        Command::Serve => super::serve::serve(state),
-        Command::Run(_) | Command::Migration { .. } | Command::Handoff(_) => {
+        Command::Run(_) | Command::Migration { .. } | Command::MigrationList { .. } | Command::Handoff(_) => {
             unreachable!("migration has its own verdict exit code")
         }
         #[cfg(target_os = "linux")]
@@ -747,12 +909,18 @@ fn execute_build(
     job_id: &mut Option<String>,
 ) -> Result<(String, u8), Error> {
     use rounds_core::build;
-    build::check_request(state, caller, &request)?;
+    if caller.role == Role::Publisher {
+        return Err(error(2, "role publisher may not call build"));
+    }
     let rounds = std::env::current_exe()?.canonicalize()?;
     let path = rounds.with_file_name("config").join("rounds.toml");
     let config: toml::Value =
         toml::from_str(&std::fs::read_to_string(path)?).map_err(|err: toml::de::Error| error(2, err.to_string()))?;
     let settings = BuildSettings::load(rounds, &config)?;
+    if request.no_wait {
+        let pending = build::enqueue(state, caller, &settings.config(), &request)?;
+        return Ok((json_output(&pending)?, 7));
+    }
     let document = build::execute(state, caller, &settings.config(), &request)?;
     *job_id = Some(document.job_id.clone());
     let output = if json {
