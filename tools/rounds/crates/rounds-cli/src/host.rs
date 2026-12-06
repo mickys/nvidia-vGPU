@@ -66,6 +66,7 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
             || matches!(
                 args.as_slice(),
                 ["gc", "--apply"]
+                    | ["init" | "adopt", ..]
                     | ["ledger", "compact"]
                     | ["custody", "take", ..]
                     | ["base", "build", ..]

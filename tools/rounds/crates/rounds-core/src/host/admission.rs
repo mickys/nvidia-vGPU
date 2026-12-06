@@ -92,6 +92,40 @@ fn validate_limits(limits: Limits, cpu_count: u64, total_bytes: u64) -> io::Resu
     Ok(())
 }
 
+// The full object has already been validated. Deserialize one member at a time
+// to locate its value without changing the original spelling or whitespace.
+fn admission_bytes(source: &str, admission: &Value) -> io::Result<Vec<u8>> {
+    let members = &source.trim_start()[1..];
+    let mut remaining = members.trim_start();
+    let mut value_range = None;
+    while !remaining.starts_with('}') {
+        let mut key = serde_json::Deserializer::from_str(remaining).into_iter::<String>();
+        let name = key.next().transpose()?.expect("validated config key");
+        let value = remaining[key.byte_offset()..].trim_start()[1..].trim_start();
+        let mut entry = serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+        entry.next().transpose()?.expect("validated config value");
+        if name == "admission" {
+            let start = source.len() - value.len();
+            value_range = Some(start..start + entry.byte_offset());
+        }
+        remaining = value[entry.byte_offset()..].trim_start();
+        if let Some(next) = remaining.strip_prefix(',') {
+            remaining = next.trim_start();
+        }
+    }
+
+    let encoded = serde_json::to_string(admission)?;
+    let bytes = match value_range {
+        Some(range) => format!("{}{encoded}{}", &source[..range.start], &source[range.end..]),
+        None => {
+            let start = source.len() - members.len();
+            let comma = if members.trim_start().starts_with('}') { "" } else { "," };
+            format!(r#"{}"admission":{encoded}{comma}{members}"#, &source[..start])
+        }
+    };
+    Ok(bytes.into_bytes())
+}
+
 /// Record the effective slice limits in the existing host configuration.
 pub fn adopt(
     commands: &mut impl Commands,
@@ -121,9 +155,10 @@ fn adopt_at(
         return Err(super::lifecycle::refuse("host config.json is absent"));
     }
     let _ledger = super::lifecycle::lock(&root.join("ledger.lock"), std::time::Duration::from_secs(30), cancelled)?;
-    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let source = fs::read_to_string(&path)?;
+    let config: Value = serde_json::from_str(&source)?;
     let config = config
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| io::Error::other("expected host config object"))?;
     let threshold = |value: Option<u64>, key: &str| {
         value.or_else(|| config.get("admission")?[key].as_u64()).ok_or_else(|| {
@@ -144,10 +179,8 @@ fn adopt_at(
     });
     let unchanged = config.get("admission") == Some(&admission);
     if !unchanged {
-        config.insert("admission".into(), admission.clone());
+        let bytes = admission_bytes(&source, &admission)?;
         super::lifecycle::check_cancel(cancelled)?;
-        let mut bytes = serde_json::to_vec_pretty(config)?;
-        bytes.push(b'\n');
         crate::state::write_atomic(&path, &bytes)?;
     }
     Ok(admission)
@@ -290,12 +323,11 @@ mod tests {
         fs::create_dir_all(&slice).unwrap();
         fs::write(root.join("ledger.lock"), "").unwrap();
         let config_path = root.join("config.json");
-        // NATIVE-1 hostsetup captured the configured value before the page-rounded kernel value.
-        let configured = json!({"budget_gib":200,"admission":{
-            "cpu_quota":1600000,"cpu_period":100000,"memory_high":60740705894_u64,
-            "memory_max":67489673216_u64,"min_disk_gib":30,"min_gpu_mib":6144
-        }});
-        fs::write(&config_path, configured.to_string()).unwrap();
+        // NATIVE-1 phase3x hostsetup/config.json.after, with the capture's
+        // directory listing removed. Restore the stale, pre-rounding value.
+        let captured = include_str!("../../../../tests/fixtures/host/edi-hostsetup-config.json");
+        let stale = captured.replace("60740702208", "60740705894");
+        fs::write(&config_path, &stale).unwrap();
         fs::write(slice.join("cpu.max"), "1600000 100000\n").unwrap();
         fs::write(slice.join("memory.high"), "60740702208\n").unwrap();
         fs::write(slice.join("memory.max"), "67489673216\n").unwrap();
@@ -310,11 +342,20 @@ mod tests {
             )
         };
 
-        let mut expected = configured;
+        let mut expected: Value = serde_json::from_str(&stale).unwrap();
         expected["admission"]["memory_high"] = json!(60740702208_u64);
         assert_eq!(replay(true, [None, None]).unwrap(), expected["admission"]);
         let saved: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
         assert_eq!(saved, expected);
+        let adopted = fs::read_to_string(&config_path).unwrap();
+        let (prefix, entry) = captured.split_once("\n \"admission\": ").unwrap();
+        let (_, suffix) = entry.rsplit_once("\n}").unwrap();
+        let (actual_prefix, actual_entry) = adopted.split_once("\n \"admission\": ").unwrap();
+        let (_, actual_suffix) = actual_entry.rsplit_once("\n}").unwrap();
+        assert_eq!(actual_prefix.as_bytes(), prefix.as_bytes());
+        assert_eq!(actual_suffix.as_bytes(), suffix.as_bytes());
+        assert_eq!(replay(true, [None, None]).unwrap(), expected["admission"]);
+        assert_eq!(fs::read(&config_path).unwrap(), adopted.as_bytes());
         expected["admission"]["min_disk_gib"] = json!(40);
         expected["admission"]["min_gpu_mib"] = json!(8192);
         assert_eq!(replay(true, [Some(40), Some(8192)]).unwrap(), expected["admission"]);

@@ -245,6 +245,25 @@ fn slot_display_stdin_eof_cancels_while_waiting_for_slot() {
 }
 
 #[test]
+fn init_and_adopt_stdin_eof_cancel_while_waiting_for_ledger() {
+    let host = HostFixture::new();
+    let _ledger = lifecycle::lock(&host.0.join("ledger.lock"), TIMEOUT, &|| false).unwrap();
+    let config = host.0.join("config.json");
+    let before = fs::read(&config).unwrap();
+    for verb in ["init", "adopt"] {
+        for args in [vec![verb], vec![verb, "--min-disk-gib", "30", "--min-gpu-mib", "6144"]] {
+            let mut input = Vec::new();
+            write_operands(&mut input, &args).unwrap();
+            let reply = rounds_core::exchange::process::run(host.command().unwrap(), vec![], &input, TIMEOUT).unwrap();
+            assert_eq!(reply.exit, Some(1), "{args:?}: {reply:?}");
+            let result: Value = serde_json::from_str(reply.stdout.as_deref().unwrap()).unwrap();
+            assert_eq!(result["error"], "host command cancelled", "{args:?}");
+            assert_eq!(fs::read(&config).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn documented_host_entry_completes_signed_reset() {
     let host = HostFixture::new();
     let missing = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
