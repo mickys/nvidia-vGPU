@@ -231,19 +231,17 @@ mod tests {
     #[test]
     fn production_recipe_requires_installed_runner_tool_id() {
         let source = include_str!("../../../../bases/b0009-runner.toml");
-        let placeholder = "<verified installed PT-19 tool ID>";
-        let error = Recipe::parse("b0009-runner", source).unwrap_err();
-        assert!(error.to_string().contains("runner.tool_id"));
-        let missing = source.replace(&format!("tool_id = \"{placeholder}\""), "");
-        assert!(
-            Recipe::parse("b0009-runner", &missing)
-                .unwrap_err()
-                .to_string()
-                .contains("runner.tool_id")
-        );
-        let id = "0123456789abcdef0123456789abcdef01234567";
-        let ready = Recipe::parse("b0009-runner", &source.replace(placeholder, id)).unwrap();
-        assert_eq!(ready.runner_tool_id(), id);
+        let ready = Recipe::parse("b0009-runner", source).unwrap();
+        assert_eq!(ready.runner_tool_id(), "1fff2ae8ab6fc3594fc91deb2df124a8b1cd13c9");
+
+        let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
+        let placeholder = r#"tool_id = "<verified installed PT-19 tool ID>""#;
+        for invalid in [placeholder, ""] {
+            let fixture = source.replace(&runner_pin, invalid);
+            let error = Recipe::parse("b0009-runner", &fixture).unwrap_err();
+            assert!(error.to_string().contains("runner.tool_id"));
+        }
+
         let wire = ready.canonical().unwrap();
         assert!(Recipe::parse_canonical("../b0009-runner", &wire).is_err());
         assert_eq!(
