@@ -1178,6 +1178,10 @@ $(BUILD)/test_vulkan_memory_fixture.exe: tests/test_vulkan_memory.cpp
 $(BUILD)/test_vulkan_copy_compat.exe: VULKAN_FAKE_TEST_SOURCE := tests/test_vulkan_copy_compat.cpp
 $(BUILD)/test_vulkan_copy_compat.exe: tests/test_vulkan_copy_compat.cpp
 
+.PHONY: vulkan-copy-compat-replay
+vulkan-copy-compat-replay: $(BUILD)/test_vulkan_copy_compat.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
 # Event commands, query pools, render area granularity and the synchronization
 # names that must not resolve, on a graphics-capable device: a loader program
 # for the target, and a fixture that links the ICD with controlled WDDM
