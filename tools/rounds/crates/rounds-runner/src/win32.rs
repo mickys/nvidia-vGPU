@@ -1518,6 +1518,16 @@ unsafe extern "system" {
     fn CreateEventW(attrs: *const c_void, manual_reset: i32, initial: i32, name: *const u16) -> RawHandle;
     fn ReadFile(handle: RawHandle, buffer: *mut u8, size: u32, bytes: *mut u32, overlapped: *mut Overlapped) -> i32;
     fn WriteFile(handle: RawHandle, buffer: *const u8, size: u32, bytes: *mut u32, overlapped: *mut Overlapped) -> i32;
+    fn DeviceIoControl(
+        handle: RawHandle,
+        code: u32,
+        input: *const c_void,
+        input_size: u32,
+        output: *mut u8,
+        output_size: u32,
+        bytes: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> i32;
     fn CancelIoEx(handle: RawHandle, overlapped: *mut Overlapped) -> i32;
     fn GetOverlappedResult(handle: RawHandle, overlapped: *mut Overlapped, bytes: *mut u32, wait: i32) -> i32;
     fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
@@ -1661,14 +1671,42 @@ fn probe_host<T>(
 }
 
 impl Port {
+    fn host_connected(&self) -> io::Result<bool> {
+        // vioserial/sys/public.h: IOCTL_GET_INFORMATION and VIRTIO_PORT_INFO.
+        // Include room for org.osvgpu.runner.0 in the trailing Name field.
+        const IOCTL_GET_INFORMATION: u32 = 0x222002;
+        const HOST_CONNECTED_OFFSET: usize = 5;
+        let mut info = [0; 256];
+        let bytes = self.transfer(info.len(), Some(Duration::from_millis(100)), |port, size, bytes, io| {
+            // SAFETY: the output buffer remains live until transfer reaps this IOCTL.
+            unsafe {
+                DeviceIoControl(
+                    port,
+                    IOCTL_GET_INFORMATION,
+                    null(),
+                    0,
+                    info.as_mut_ptr(),
+                    size,
+                    bytes,
+                    io,
+                )
+            }
+        })?;
+        if bytes <= HOST_CONNECTED_OFFSET {
+            return Err(io::Error::other("short virtio-serial port information"));
+        }
+        Ok(info[HOST_CONNECTED_OFFSET] != 0)
+    }
+
     fn transfer(
         &self,
         len: usize,
-        write: bool,
+        deadline: Option<Duration>,
         call: impl FnOnce(RawHandle, u32, *mut u32, *mut Overlapped) -> i32,
     ) -> io::Result<usize> {
+        let read = deadline.is_none();
         if stopped() && !self.closing {
-            return if write {
+            return if !read {
                 Err(io::Error::other("runner service stopped"))
             } else {
                 Ok(0)
@@ -1693,7 +1731,7 @@ impl Port {
         ));
         match initial {
             Ok(()) => return Ok(bytes as usize),
-            Err(error) if !write && matches!(error.raw_os_error(), Some(38 | 109 | 232)) => return Ok(0),
+            Err(error) if read && matches!(error.raw_os_error(), Some(38 | 109 | 232)) => return Ok(0),
             Err(error) if error.raw_os_error() != Some(997) => return Err(error),
             Err(_) => {}
         }
@@ -1705,22 +1743,29 @@ impl Port {
                 let result = checked(unsafe { GetOverlappedResult(port, &mut overlapped, &mut bytes, 0) });
                 return match result {
                     Ok(()) => Ok(bytes as usize),
-                    Err(error) if !write && matches!(error.raw_os_error(), Some(38 | 109 | 232)) => Ok(0),
+                    Err(error) if read && matches!(error.raw_os_error(), Some(38 | 109 | 232)) => Ok(0),
                     Err(error) => Err(error),
                 };
             }
-            if wait != 258
-                || (stopped() && !self.closing)
-                || (self.closing && started.elapsed() >= Duration::from_millis(100))
-                || (write && started.elapsed() >= Duration::from_secs(30))
-            {
+            let mut cancel_and_reap = || {
                 // SAFETY: cancel this operation, then wait for completion before any
                 // of the event, buffer, or OVERLAPPED storage can be dropped.
                 unsafe {
                     CancelIoEx(port, &mut overlapped);
                     GetOverlappedResult(port, &mut overlapped, &mut bytes, 1);
                 }
+            };
+            if wait != 258
+                || (stopped() && !self.closing)
+                || (self.closing && started.elapsed() >= Duration::from_millis(100))
+                || deadline.is_some_and(|limit| started.elapsed() >= limit)
+            {
+                cancel_and_reap();
                 return Err(io::Error::other("runner port operation cancelled"));
+            }
+            if read {
+                // vioserial can leave ReadFile pending when the host closes.
+                rounds_runner::portable::check_pending_read(self.host_connected(), cancel_and_reap)?;
             }
         }
     }
@@ -1728,7 +1773,7 @@ impl Port {
 
 impl Read for Port {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.transfer(data.len(), false, |handle, size, bytes, overlapped| {
+        self.transfer(data.len(), None, |handle, size, bytes, overlapped| {
             // SAFETY: data remains writable until transfer reaps the pending read.
             unsafe { ReadFile(handle, data.as_mut_ptr(), size, bytes, overlapped) }
         })
@@ -1737,10 +1782,14 @@ impl Read for Port {
 
 impl Write for Port {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.transfer(data.len(), true, |handle, size, bytes, overlapped| {
-            // SAFETY: data remains readable until transfer reaps the pending write.
-            unsafe { WriteFile(handle, data.as_ptr(), size, bytes, overlapped) }
-        })
+        self.transfer(
+            data.len(),
+            Some(Duration::from_secs(30)),
+            |handle, size, bytes, overlapped| {
+                // SAFETY: data remains readable until transfer reaps the pending write.
+                unsafe { WriteFile(handle, data.as_ptr(), size, bytes, overlapped) }
+            },
+        )
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1794,6 +1843,12 @@ fn run() -> io::Result<()> {
             handle: Arc::new(port),
             closing: false,
         };
+        while !stopped() && matches!(port.host_connected(), Ok(false)) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if stopped() {
+            break;
+        }
         counter += 1;
         let scratch = scratch.join(format!("{boot_id}-{counter}"));
         if fs::create_dir(&scratch).is_err() {
