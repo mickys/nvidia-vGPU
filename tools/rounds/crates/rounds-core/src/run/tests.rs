@@ -159,6 +159,7 @@ impl Q {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
     Firefox(&'static str),
+    Reference(ReferenceCase),
     Qualification(Q),
     Pass,
     Batch,
@@ -192,6 +193,7 @@ struct Replay<'a> {
     incident: Option<(&'a State, &'a str)>,
     transport_timeout: bool,
     explicit_paint: bool,
+    reference: Option<(ReferenceCase, &'a str)>,
     firefox: Option<qualification::Custody>,
     fault_on_drop: Option<Arc<AtomicBool>>,
     connected: &'a AtomicBool,
@@ -276,7 +278,9 @@ impl Write for Replay<'_> {
                 }
             }
             let args = &request["args"];
-            if let Some(custody) = &self.firefox {
+            if let Some((case, job)) = self.reference {
+                case.check_request(&request, job, self.calls);
+            } else if let Some(custody) = &self.firefox {
                 let marker = firefox::attempt_marker(custody);
                 let directory = format!(r"W:\rounds\media\{}\firefox-{marker}", custody.job);
                 let out = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, FIREFOX_TEST);
@@ -512,6 +516,9 @@ impl<'a> Backend for &'a Fake<'a> {
             guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, guest_path.into())].into(),
         };
+        if let Case::Reference(case) = self.case {
+            package.artifact.files.last_mut().unwrap().sha256 = case.binary_digest();
+        }
         if matches!(self.case, Case::Firefox(_)) {
             package.artifact.key = FIREFOX_ARTIFACT_KEY.into();
             let path = "package/osvgpu-wddm.cat";
@@ -810,7 +817,10 @@ impl<'a> Backend for &'a Fake<'a> {
                 "runner_sha256":if self.case == Case::Qualification(Q::FlipWrongRunner) && boot == 2 {
                     "0".repeat(64)
                 } else { DIGEST.into() },
-                "windows_build":"26100.1",
+                "windows_build":match self.case {
+                    Case::Reference(case) => format!("26100.{}", case.ubr()),
+                    _ => "26100.1".into(),
+                },
                 "boot_id":if firefox.is_some() { boot_id } else { format!("{hello_boot:032x}") },"session_ids":{"console":1},"work_volume":"W",
             }),
         );
@@ -887,10 +897,14 @@ impl<'a> Backend for &'a Fake<'a> {
                 } else {
                     DIGEST.into()
                 };
+                let probe_digest = match self.case {
+                    Case::Reference(case) => case.binary_digest(),
+                    _ => DIGEST.into(),
+                };
                 reply(
                     &mut wire,
                     2,
-                    json!({"files":[{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":DIGEST},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}]}),
+                    json!({"files":[{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":probe_digest},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}]}),
                 );
                 id = 3;
             }
@@ -1164,6 +1178,8 @@ impl<'a> Backend for &'a Fake<'a> {
                     json!({"boot_id":format!("{observed_boot:032x}"),"session_id":session_id,"observations":observations}),
                 );
                 id += 1;
+            } else if let Case::Reference(case) = self.case {
+                id = case.replies(&mut wire, id)?;
             } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
@@ -1221,6 +1237,10 @@ impl<'a> Backend for &'a Fake<'a> {
                 binding_elapsed: (self.case == Case::BindingTimeout).then_some(&self.binding_elapsed),
                 incident: (self.case == Case::XidAtRestart).then_some((self.state, &self.id)),
                 explicit_paint: self.case == Case::Qualification(Q::PaintExplicit),
+                reference: match self.case {
+                    Case::Reference(case) => Some((case, &self.id)),
+                    _ => None,
+                },
                 firefox,
                 transport_timeout: !reconnect && boot == 1 && self.case == Case::XidOnFinalDropWithTransportTimeout,
                 fault_on_drop: (!reconnect
@@ -1287,6 +1307,10 @@ fn check_run(
     expected: &[&str],
     (base, cold, snapshots): (&str, bool, Option<&Mutex<BTreeSet<String>>>),
 ) -> Document {
+    with_run_state(|state| check_run_in_state(state, case, status, test, events, expected, (base, cold, snapshots)))
+}
+
+fn with_run_state<T>(run: impl FnOnce(&State) -> T) -> T {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
         "rounds-run-{}-{}",
@@ -1305,6 +1329,18 @@ fn check_run(
     fs::create_dir(root.join("tmp")).unwrap();
     let state = State::open(&root).unwrap();
     state.json("state/custody.json", &json!({})).unwrap();
+    run(&state)
+}
+
+fn check_run_in_state(
+    state: &State,
+    case: Case,
+    status: Status,
+    test: TestStatus,
+    events: &[&str],
+    expected: &[&str],
+    (base, cold, snapshots): (&str, bool, Option<&Mutex<BTreeSet<String>>>),
+) -> Document {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
     let selected = match case {
         Case::Qualification(case) => case.checked_manifest().unwrap_or(TEST),
@@ -1317,7 +1353,7 @@ fn check_run(
         .unwrap();
     #[cfg(target_os = "linux")]
     if matches!(case, Case::Firefox(_)) {
-        plan = firefox_plan_from_tree(&state, &root.join("src"));
+        plan = firefox_plan_from_tree(state, &state.tmp().with_file_name("src"));
     }
     if let Case::Qualification(case) = case
         && selected == TEST
@@ -1414,9 +1450,20 @@ collectors = ["dwm_soak"]
             ),
         );
     }
-    let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    let mut fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    if let Case::Reference(case) = case {
+        fixture.job_id = format!("run-20261206T150000Z-{:08x}", case as u8);
+        let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
+        let text = include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
+            .replace("reference = \"none\"", "reference = \"warp\"")
+            .replace("\nargs = []", "\nargs = [\"--size\", \"4\"]")
+            .replace("compare = []", "compare = ['^PASS: pictures=6 of 6 failures=0$']");
+        let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
+        *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), &text, &profiles).unwrap();
+        *digest = crate::sha256(text.as_bytes()).unwrap();
+    }
     let fake = Fake {
-        state: &state,
+        state,
         case,
         caller: fixture.caller.clone(),
         id: fixture.job_id.clone(),
@@ -1435,7 +1482,7 @@ collectors = ["dwm_soak"]
     };
     let backend = &fake;
     let dispatcher = Dispatcher {
-        state: &state,
+        state,
         backend: &backend,
         plan: &plan,
     };
@@ -1455,7 +1502,7 @@ collectors = ["dwm_soak"]
     }
     let attribution = spec.request["batch"].clone();
     let result = queue::run_local_with(
-        &state,
+        state,
         &dispatcher,
         spec,
         None,
@@ -1723,6 +1770,9 @@ collectors = ["dwm_soak"]
     );
     written
 }
+
+mod reference_replay;
+use reference_replay::ReferenceCase;
 
 const FIREFOX_FIELDS: &str = r#"
 qualification = "firefox"
@@ -2400,6 +2450,8 @@ EXIT 0
         .to_vec(),
         stderr: vec![],
         exit: Some(0),
+        stdout_truncated: false,
+        stderr_truncated: false,
     };
     assert_eq!(judge_prerequisite(reference, &capture).status, verdict::Status::Pass);
 }
