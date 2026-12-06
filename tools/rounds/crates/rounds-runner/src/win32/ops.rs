@@ -548,25 +548,27 @@ impl Windows {
             started,
             timeout,
         )?;
-        let block = pnp_blocks(&text(&packages.stdout))
-            .into_iter()
-            .find(|block| field(block, "Published Name") == Some(bound))
-            .ok_or_else(|| Failure::new(ErrorCode::NotFound, "bound package absent from pnputil inventory"))?;
-        let mut files = block
-            .lines()
-            .filter_map(|line| {
-                let item = line.trim().strip_prefix("Driver Files:").unwrap_or(line).trim();
-                item.to_ascii_lowercase()
-                    .starts_with(r"c:\windows\system32\driverstore\filerepository\")
-                    .then_some(item)
-            })
-            .collect::<Vec<_>>();
-        files.sort_unstable();
-        let inf = files
-            .iter()
-            .find(|path| path.to_ascii_lowercase().ends_with(".inf"))
-            .ok_or_else(|| tool_failed(&packages))?;
-        let inf = text(&fs::read(self.allowed_path(inf, false)?)?);
+        let (inf, files) = portable::driver_package_files(&text(&packages.stdout), bound, &packages, |published| {
+            if !simple_name(published) || !published.to_ascii_lowercase().ends_with(".inf") {
+                return Err(tool_failed(&device));
+            }
+            let log = self.scratch.join("driver-files-dism.log");
+            let info = self.successful(
+                "dism.exe",
+                vec![
+                    "/English".into(),
+                    "/Online".into(),
+                    "/Get-DriverInfo".into(),
+                    format!("/Driver:{published}"),
+                    format!("/LogPath:{}", log.display()),
+                    format!("/ScratchDir:{}", self.scratch.display()),
+                ],
+                started,
+                timeout,
+            )?;
+            portable::driver_store_inf(&text(&info.stdout), published).ok_or_else(|| tool_failed(&info))
+        })?;
+        let inf = text(&fs::read(self.allowed_path(&inf, false)?)?);
         let service = inf
             .lines()
             .filter_map(|line| line.split_once('='))

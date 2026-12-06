@@ -13,6 +13,89 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// Retire the pending read before reporting a lost host to the session.
+pub fn check_pending_read(host_connected: io::Result<bool>, cancel_and_reap: impl FnOnce()) -> io::Result<()> {
+    let error = match host_connected {
+        Ok(true) => return Ok(()),
+        Ok(false) => io::ErrorKind::BrokenPipe.into(),
+        Err(error) => error,
+    };
+    cancel_and_reap();
+    Err(error)
+}
+
+const FILE_REPOSITORY: &str = r"c:\windows\system32\driverstore\filerepository\";
+
+fn in_file_repository(path: &str) -> bool {
+    path.to_ascii_lowercase().starts_with(FILE_REPOSITORY)
+}
+
+/// Read the package location for the published INF queried through DISM.
+pub fn driver_store_inf(report: &str, bound: &str) -> Option<String> {
+    use crate::adapters::field;
+
+    if !field(report, "Published Name")?.eq_ignore_ascii_case(bound) {
+        return None;
+    }
+    let path = field(report, "Driver Store Path")?;
+    let lower = path.to_ascii_lowercase();
+    let (directory, inf) = lower.strip_prefix(FILE_REPOSITORY)?.split_once('\\')?;
+    if !inf.ends_with(".inf") || inf.contains(['\\', '/', ':']) {
+        return None;
+    }
+    directory.strip_prefix(inf)?.starts_with('_').then(|| path.to_owned())
+}
+
+/// Use the bound published name to resolve a bare pnputil inventory.
+pub fn driver_package_files(
+    inventory: &str,
+    bound: &str,
+    packages: &Execution,
+    find_inf: impl FnOnce(&str) -> Result<String, Failure>,
+) -> Result<(String, Vec<String>), Failure> {
+    use crate::adapters::field;
+
+    let mut lines = inventory.lines();
+    lines
+        .find(|line| field(line, "Published Name").is_some_and(|name| name.eq_ignore_ascii_case(bound)))
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "bound package absent from pnputil inventory"))?;
+    let mut in_files = false;
+    let mut files = Vec::new();
+    let mut bare = Vec::new();
+    for line in lines.take_while(|line| field(line, "Published Name").is_none()) {
+        let item = line.trim();
+        let item = if let Some(value) = item.strip_prefix("Driver Files:") {
+            in_files = true;
+            value.trim()
+        } else {
+            item
+        };
+        if item.is_empty() && !line.trim().starts_with("Driver Files:") {
+            in_files = false;
+        }
+        if in_file_repository(item) {
+            files.push(item.to_owned());
+        } else if in_files
+            && !item.is_empty()
+            && !item.ends_with('.')
+            && !item.contains(['\\', '/', ':', '\0', '<', '>', '|', '*', '?', '"'])
+        {
+            bare.push(item);
+        }
+    }
+
+    let full_inf = files.iter().find(|path| path.to_ascii_lowercase().ends_with(".inf"));
+    let inf = match full_inf {
+        Some(path) => path.clone(),
+        None if !files.is_empty() || !bare.is_empty() => find_inf(bound)?,
+        None => return Err(tool_failed(packages)),
+    };
+    let (directory, _) = inf.rsplit_once('\\').ok_or_else(|| tool_failed(packages))?;
+    files.extend(bare.into_iter().map(|name| format!("{directory}\\{name}")));
+    files.sort_unstable();
+    Ok((inf, files))
+}
+
 pub struct ScratchFile {
     file: Option<File>,
     path: PathBuf,
@@ -334,6 +417,59 @@ pub fn verifier_query(raw: &str, raw_sha256: String) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pnp_output() -> Execution {
+        Execution {
+            exit_code: 0,
+            watchdog_expired: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    #[test]
+    fn driver_files_resolve_recorded_bare_names_for_bound_package() {
+        let listing = include_str!("../../../tests/fixtures/guest/pnputil-driver-files-c04.txt");
+        let output = pnp_output();
+        let folder = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a001";
+        let expected_inf = format!(r"{folder}\osvgpu-wddm.inf");
+        let (inf, files) = driver_package_files(listing, "oem5.inf", &output, |bound| {
+            assert_eq!(bound, "oem5.inf");
+            let reply = format!("Published Name : {bound}\r\nDriver Store Path : {expected_inf}\r\n");
+            assert!(driver_store_inf(&reply, "oem4.inf").is_none());
+            Ok(driver_store_inf(&reply, bound).unwrap())
+        })
+        .unwrap();
+        assert_eq!(inf, expected_inf);
+        assert_eq!(
+            files,
+            [
+                "osvgpu-shader-compiler.dll",
+                "osvgpu-vulkan-icd.dll",
+                "osvgpu-vulkan-x64.json",
+                "osvgpu-wddm-umd.dll",
+                "osvgpu-wddm.sys",
+            ]
+            .map(|name| format!(r"{folder}\{name}"))
+        );
+    }
+
+    #[test]
+    fn driver_files_keep_full_paths_without_dism() {
+        let root = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a001";
+        let inf = format!(r"{root}\osvgpu-wddm.inf");
+        let dll = format!(r"{root}\subdir\osvgpu-wddm-umd.dll");
+        let listing =
+            format!("Published Name: oem5.inf\r\nDriver Files: {inf}\r\n    {dll}\r\nPublished Name: oem4.inf\r\n");
+        let (found, files) = driver_package_files(&listing, "oem5.inf", &pnp_output(), |_| {
+            panic!("full-path package must not require DISM");
+        })
+        .unwrap();
+        assert_eq!(found, inf);
+        assert_eq!(files, [inf, dll]);
+    }
 
     const SINCE: &str = "2026-01-02T03:04:05.0000000Z";
     const PNP_CHANNEL: &str = "Microsoft-Windows-Kernel-PnP/Configuration";

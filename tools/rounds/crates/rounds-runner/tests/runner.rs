@@ -635,6 +635,89 @@ fn protocol_error_event_on_non_hello() {
     });
 }
 
+#[derive(Default)]
+struct PendingReadPort {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+    reaped: bool,
+}
+
+impl Read for PendingReadPort {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.input.read(data)?;
+        if bytes != 0 {
+            return Ok(bytes);
+        }
+        let mut cancel_and_reap = || self.reaped = true;
+        rounds_runner::portable::check_pending_read(Ok(true), &mut cancel_and_reap)
+            .expect("idle host is still connected");
+        assert!(!self.reaped, "an idle connected host keeps its pending read");
+        rounds_runner::portable::check_pending_read(Ok(false), || self.reaped = true)?;
+        panic!("a disconnected host cannot keep its pending read");
+    }
+}
+
+impl Write for PendingReadPort {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.output.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn pending_read_disconnect_cleans_up_and_allows_fresh_hello() {
+    let identity = hello();
+    for _ in 0..2 {
+        let mut port = PendingReadPort::default();
+        request(0, "hello", json!({"protocol":1,"host_tool_id":"host"}), 120000)
+            .write(port.input.get_mut())
+            .unwrap();
+        let mut fixture = Fixture {
+            browser: Some(1),
+            ..Fixture::default()
+        };
+        let error = serve(&mut port, &identity, &mut fixture).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(port.reaped);
+        assert!(*fixture.session_ended.lock().unwrap());
+        assert_eq!(fixture.browser, None);
+
+        let mut output = port.output.as_slice();
+        let Some(Frame::Response(reply)) = Frame::read(&mut output).unwrap() else {
+            panic!("missing hello reply");
+        };
+        assert_eq!(reply["id"], 0);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["result"]["boot_id"], identity.boot_id);
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn active_session_rejects_repeated_hello_with_next_id() {
+    let (mut host, mut guest) = pair();
+    let hello_args = json!({"protocol":1,"host_tool_id":"host"});
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()));
+        request(0, "hello", hello_args.clone(), 120000)
+            .write(&mut host)
+            .unwrap();
+        assert!(matches!(Frame::read(&mut host).unwrap(), Some(Frame::Response(reply)) if reply["ok"] == true));
+
+        request(1, "hello", hello_args, 120000).write(&mut host).unwrap();
+        let Some(Frame::Event(event)) = Frame::read(&mut host).unwrap() else {
+            panic!("missing protocol-error event");
+        };
+        assert_eq!(event["event"], "session-closing");
+        assert_eq!(event["reason"], "protocol-error");
+        assert_eq!(runner.join().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(Frame::read(&mut host).unwrap().is_none());
+    });
+}
+
 #[test]
 fn malformed_stdin_shapes_keep_session_in_sync() {
     let (host, mut guest) = pair();
