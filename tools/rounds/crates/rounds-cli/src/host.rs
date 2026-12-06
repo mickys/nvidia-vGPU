@@ -86,18 +86,8 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         }?;
         if exit == 0 && args == ["status"] {
             let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-            let active = commands.run_with_timeout(
-                &[
-                    "systemctl",
-                    "show",
-                    "nvidia-vgpu-mgr.service",
-                    "--property=ActiveState",
-                    "--value",
-                ],
-                Duration::from_secs(10),
-            )?;
             value["boot"] = json!(boot.trim());
-            value["manager_state"] = json!(active.stdout.as_deref().map(str::trim));
+            value["manager_state"] = json!(manager_state(commands)?);
         }
         Ok((exit, value))
     });
@@ -140,6 +130,46 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         println!("{data}");
     }
     exit
+}
+
+fn manager_state(commands: &mut impl Commands) -> io::Result<Option<String>> {
+    let timeout = Duration::from_secs(10);
+    let unit = commands.run_with_timeout(
+        &[
+            "systemctl",
+            "show",
+            "nvidia-vgpu-mgr.service",
+            "--property=ActiveState,LoadState",
+        ],
+        timeout,
+    )?;
+    if unit.exit != Some(0) {
+        return Ok(None);
+    }
+    let properties = unit.stdout.as_deref().unwrap_or_default();
+    let state = properties.lines().find_map(|line| line.strip_prefix("ActiveState="));
+    if state != Some("active") && properties.lines().any(|line| line == "LoadState=not-found") {
+        // Per-VM managers are children of the daemon. Match only children of PID 1.
+        let processes = commands.run_with_timeout(
+            &[
+                "pgrep",
+                "-P",
+                "1",
+                "-f",
+                r"^([^[:space:]]*/)?nvidia-vgpu-mgr([[:space:]]|$)",
+            ],
+            timeout,
+        )?;
+        if processes.exit == Some(0)
+            && processes
+                .stdout
+                .as_deref()
+                .is_some_and(|pids| pids.lines().count() == 1)
+        {
+            return Ok(Some("active".into()));
+        }
+    }
+    Ok(state.map(str::to_owned))
 }
 
 // The sampled cursor must also be visible in the follower's stream.
@@ -1187,6 +1217,74 @@ fn start_response(
 mod tests {
     use super::*;
     use rounds_core::exchange::Exchange;
+
+    #[test]
+    fn host_status_manager_state_replay() {
+        type Reply<'a> = (&'a [&'a str], i32, &'a str);
+        struct ManagerReplay<'a> {
+            replies: std::slice::Iter<'a, Reply<'a>>,
+            unfiltered_pids: Option<&'a str>,
+            used_unfiltered_pgrep: bool,
+        }
+
+        impl Commands for ManagerReplay<'_> {
+            fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+                let (expected, exit, stdout) = self.replies.next().expect("unexpected manager health command");
+                let stdout = if let Some(pids) = self.unfiltered_pids
+                    && argv == ["pgrep", "-f", expected.last().unwrap()]
+                {
+                    self.used_unfiltered_pgrep = true;
+                    pids
+                } else {
+                    assert_eq!(argv, *expected);
+                    stdout
+                };
+                Ok(Exchange {
+                    exit: Some(*exit),
+                    stdout: Some(stdout.into()),
+                    ..Exchange::default()
+                })
+            }
+        }
+
+        let show = &[
+            "systemctl",
+            "show",
+            "nvidia-vgpu-mgr.service",
+            "--property=ActiveState,LoadState",
+        ][..];
+        let pgrep = &[
+            "pgrep",
+            "-P",
+            "1",
+            "-f",
+            r"^([^[:space:]]*/)?nvidia-vgpu-mgr([[:space:]]|$)",
+        ][..];
+        let missing = (show, 0, "LoadState=not-found\nActiveState=inactive\n");
+        let active = [(show, 0, "ActiveState=active\nLoadState=loaded\n")];
+        let one = [missing, (pgrep, 0, "1234\n")];
+        let none = [missing, (pgrep, 1, "")];
+        for (case, exchanges, unfiltered_pids, expected) in [
+            (
+                "no unit, daemon and two per-VM children",
+                &one[..],
+                Some("1234\n1235\n1236\n"),
+                "active",
+            ),
+            ("unit active", &active[..], None, "active"),
+            ("no unit, one process", &one[..], None, "active"),
+            ("no unit, no process", &none[..], None, "inactive"),
+        ] {
+            let mut replay = ManagerReplay {
+                replies: exchanges.iter(),
+                unfiltered_pids,
+                used_unfiltered_pgrep: false,
+            };
+            assert_eq!(manager_state(&mut replay).unwrap().as_deref(), Some(expected), "{case}");
+            assert_eq!(replay.replies.len(), 0, "{case}");
+            assert!(!replay.used_unfiltered_pgrep, "{case}: expected pgrep -P 1");
+        }
+    }
 
     #[test]
     fn journal_tail_and_follower_argv() {
