@@ -82,6 +82,8 @@ struct Fake {
     balloon_install_exit: i32,
     balloon_installed: bool,
     balloon_registered: bool,
+    balloon_copied: bool,
+    balloon_copy_fails: bool,
     gate_calls: usize,
     converts: usize,
     definitions: usize,
@@ -122,6 +124,8 @@ impl Fake {
             balloon_install_exit: 3010,
             balloon_installed: false,
             balloon_registered: false,
+            balloon_copied: false,
+            balloon_copy_fails: false,
             gate_calls: 0,
             converts: 0,
             definitions: 0,
@@ -159,7 +163,28 @@ impl Fake {
                     .collect();
                 let program = args["path"].as_str().unwrap().rsplit('\\').next().unwrap();
                 let mut exit = 0;
+                let mut stderr = "";
                 let output = match (program, argv.as_slice()) {
+                    (
+                        "powershell.exe",
+                        [
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('C:\Program Files\VirtioBalloon'); [IO.File]::Copy('E:\Balloon\w11\amd64\blnsvr.exe', 'C:\Program Files\VirtioBalloon\blnsvr.exe', $true)",
+                        ],
+                    ) => {
+                        assert!(self.balloon_installed);
+                        assert!(!self.balloon_registered);
+                        if self.balloon_copy_fails {
+                            exit = 1;
+                            stderr = "Access denied";
+                            "Copy output".into()
+                        } else {
+                            self.balloon_copied = true;
+                            String::new()
+                        }
+                    }
                     ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) => {
                         assert!(script.contains("Get-CimInstance Win32_OperatingSystem"));
                         if script.ends_with("$boot") {
@@ -191,7 +216,13 @@ impl Fake {
                         exit = self.balloon_install_exit;
                         String::new()
                     }
+                    ("blnsvr.exe", ["-u"]) => {
+                        assert!(self.balloon_installed && self.balloon_registered && !self.balloon_copied);
+                        self.balloon_registered = false;
+                        String::new()
+                    }
                     ("blnsvr.exe", ["-i"]) => {
+                        assert!(self.balloon_copied);
                         self.balloon_registered = true;
                         String::new()
                     }
@@ -199,8 +230,12 @@ impl Fake {
                         assert!(self.balloon_registered);
                         String::new()
                     }
-                    ("sc.exe", ["query", "RoundsRunner" | "BalloonService"]) => {
+                    ("sc.exe", ["query", "RoundsRunner"]) => {
                         exit = 1060;
+                        String::new()
+                    }
+                    ("sc.exe", ["query", "BalloonService"]) => {
+                        exit = if self.balloon_registered { 0 } else { 1060 };
                         String::new()
                     }
                     ("sc.exe", ["query", "wuauserv" | "UsoSvc" | "WaaSMedicSvc"]) => "STATE : 1 STOPPED".into(),
@@ -239,7 +274,15 @@ impl Fake {
                     ("schtasks.exe", ["/query", "/tn", _, "/xml"]) => {
                         "<Task><Settings><Enabled>false</Enabled></Settings></Task>".into()
                     }
-                    ("robocopy.exe", _) => {
+                    (
+                        "robocopy.exe",
+                        [
+                            r"C:\Windows\Temp",
+                            r"C:\ProgramData\rounds\bin",
+                            "rounds-runner.exe",
+                            ..,
+                        ],
+                    ) => {
                         exit = 1;
                         String::new()
                     }
@@ -249,7 +292,8 @@ impl Fake {
                 // Recorded QGA guest-exec output is base64.
                 let out = base64(output.as_bytes());
                 assert!(self.pending.is_null());
-                self.pending = json!({"exited":true,"exitcode":exit,"out-data":out});
+                self.pending =
+                    json!({"exited":true,"exitcode":exit,"out-data":out,"err-data":base64(stderr.as_bytes())});
                 guest_reply(json!({"pid":17}))
             }
             other => panic!("unexpected QGA request {other}"),
@@ -634,6 +678,9 @@ fn balloon_media_259_reaches_gate_and_publishes_only_on_match() {
         let (mut fake, thread) = with_runner_balloon_version(&root.0, false, version);
         fake.balloon = true;
         fake.balloon_install_exit = 259;
+        // The parent already has the service and executable. Robocopy returned 0
+        // in this scenario on Edi. Require a new copy before re-registering.
+        fake.balloon_registered = true;
 
         let result = run_adapter(&root.0, &mut fake, true);
         let state = lifecycle::read_state(&root.0).unwrap();
@@ -674,6 +721,29 @@ fn balloon_media_unexpected_pnputil_exit_stops_before_gate() {
     assert_eq!(fake.converts, 0);
     assert!(!lifecycle::read_state(&root.0).unwrap().contains_key("base/b0004"));
     assert!(!root.0.join("bases/b0004").exists());
+}
+
+#[test]
+fn balloon_media_copy_failure_reports_output_and_stops_before_registration() {
+    let root = Temp::new();
+    fixture(&root.0);
+    fs::write(root.0.join("bases/b0003/base.json"), r#"{"id":"b0003"}"#).unwrap();
+    let mut fake = Fake::new("c00");
+    fake.balloon = true;
+    fake.balloon_registered = true;
+    fake.balloon_copy_fails = true;
+
+    let result = run_adapter(&root.0, &mut fake, true);
+    assert_eq!(result.status, rounds_core::result::Status::Infra);
+    let infra = result.infra.unwrap();
+    assert_eq!(infra.detail["step"], "guest-configuration");
+    assert_eq!(
+        infra.detail["detail"],
+        "balloon copy exited 1\nstdout: Copy output\nstderr: Access denied"
+    );
+    assert!(!fake.balloon_registered);
+    assert_eq!(fake.gate_calls, 0);
+    assert_eq!(fake.converts, 0);
 }
 
 fn image_info(path: &Path, backing: Option<&Path>) -> String {

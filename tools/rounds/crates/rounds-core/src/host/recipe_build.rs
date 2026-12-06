@@ -244,7 +244,7 @@ pub fn build_recipe(
 const BOOT_TIME: &str = "$ErrorActionPreference = 'Stop'; \
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks;";
 
-fn boot_command(commands: &mut impl Commands, script: &str, timeout: Duration) -> io::Result<(i64, Value)> {
+fn builder_powershell(commands: &mut impl Commands, script: &str, timeout: Duration) -> io::Result<(i64, Value)> {
     builder_exec(
         commands,
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
@@ -254,7 +254,7 @@ fn boot_command(commands: &mut impl Commands, script: &str, timeout: Duration) -
 }
 
 fn read_boot_time(commands: &mut impl Commands) -> io::Result<u64> {
-    let (exit, reply) = boot_command(commands, &format!("{BOOT_TIME} $boot"), Duration::from_secs(30))?;
+    let (exit, reply) = builder_powershell(commands, &format!("{BOOT_TIME} $boot"), Duration::from_secs(30))?;
     let bytes = decode_qga_output(reply["out-data"].as_str().unwrap_or_default())?;
     std::str::from_utf8(&bytes)
         .ok()
@@ -268,7 +268,7 @@ fn shutdown_verified_boot(commands: &mut impl Commands, verified: u64, remaining
     // shutdown request could reach a new boot after a successful check.
     let script =
         format!("{BOOT_TIME} if ($boot -ne {verified}) {{ exit 42 }}; shutdown.exe /s /t 0; exit $LASTEXITCODE");
-    let (exit, _) = boot_command(commands, &script, remaining.min(Duration::from_secs(30)))?;
+    let (exit, _) = builder_powershell(commands, &script, remaining.min(Duration::from_secs(30)))?;
     match exit {
         0 => Ok(()),
         42 => Err(io::Error::other(
@@ -395,39 +395,57 @@ fn builder_media_xml(xml: &str, dir: &Path, media: bool) -> io::Result<String> {
 fn install_balloon(commands: &mut impl Commands) -> io::Result<()> {
     let source = super::balloon_locate(&mut super::BuilderBalloonProbe(commands))?;
     let inf = format!(r"{}\balloon.inf", source.trim_end_matches('\\'));
-    let mut exec = |program, args: &[&str], seconds, accepted: &[i64]| {
+    fn exec(
+        commands: &mut impl Commands,
+        program: &str,
+        args: &[&str],
+        seconds: u64,
+        accepted: &[i64],
+    ) -> io::Result<i64> {
         let (exit, _) = builder_exec(commands, program, args, Duration::from_secs(seconds))?;
         if accepted.contains(&exit) {
             Ok(exit)
         } else {
             Err(io::Error::other(format!("{program} exited {exit}")))
         }
-    };
+    }
+
+    const DIR: &str = r"C:\Program Files\VirtioBalloon";
     const BIN: &str = r"C:\Program Files\VirtioBalloon\blnsvr.exe";
     // 259 (ERROR_NO_MORE_ITEMS) can mean the installed driver needed no update.
     // The runner gate still verifies the bound driver version and BalloonService.
-    exec("pnputil.exe", &["/add-driver", &inf, "/install"], 300, &[0, 259, 3010])?;
-    if exec("sc.exe", &["query", "BalloonService"], 60, &[0, 1060])? == 0 {
-        exec(BIN, &["-u"], 60, &[0])?;
-    }
     exec(
-        "robocopy.exe",
-        &[
-            &source,
-            r"C:\Program Files\VirtioBalloon",
-            "blnsvr.exe",
-            "/IS",
-            "/R:3",
-            "/W:2",
-            "/NP",
-            "/NJH",
-            "/NJS",
-        ],
-        120,
-        &[1, 3, 5, 7],
+        commands,
+        "pnputil.exe",
+        &["/add-driver", &inf, "/install"],
+        300,
+        &[0, 259, 3010],
     )?;
-    exec(BIN, &["-i"], 60, &[0])?;
-    exec("sc.exe", &["config", "BalloonService", "start=", "auto"], 60, &[0])?;
+    if exec(commands, "sc.exe", &["query", "BalloonService"], 60, &[0, 1060])? == 0 {
+        exec(commands, BIN, &["-u"], 60, &[0])?;
+    }
+    let source = source.trim_end_matches('\\');
+    let copy = format!(
+        r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('{DIR}'); [IO.File]::Copy('{source}\blnsvr.exe', '{BIN}', $true)"
+    );
+    let (exit, reply) = builder_powershell(commands, &copy, Duration::from_secs(120))?;
+    if exit != 0 {
+        let stdout = decode_qga_output(reply["out-data"].as_str().unwrap_or_default())?;
+        let stderr = decode_qga_output(reply["err-data"].as_str().unwrap_or_default())?;
+        return Err(io::Error::other(format!(
+            "balloon copy exited {exit}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+        )));
+    }
+    exec(commands, BIN, &["-i"], 60, &[0])?;
+    exec(
+        commands,
+        "sc.exe",
+        &["config", "BalloonService", "start=", "auto"],
+        60,
+        &[0],
+    )?;
     Ok(())
 }
 
