@@ -383,7 +383,10 @@ pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, 
         }
         "rounds.toolchain-list/1" => format!("{} toolchains\n", rows("toolchains").count()),
         "rounds.toolchain/1" if sub == "verify" && doc["exit_code"] == 0 => {
-            format!("Verified toolchain {}\n", text("digest"))
+            let name = args
+                .get(2)
+                .map_or_else(|| text("digest").into(), |arg| arg.to_string_lossy());
+            format!("Verified toolchain {name}\n")
         }
         "rounds.toolchain/1" if sub == "verify" => {
             let reason = doc["mismatches"][0].as_str().unwrap_or_default();

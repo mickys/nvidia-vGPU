@@ -155,6 +155,43 @@ fn cli_forwarded_output_matches_direct_bytes() {
 }
 
 #[test]
+fn cli_toolchain_verify_preserves_the_requested_rust_name() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("toolchain-verify");
+    let name = "rust-1.100.0";
+    let toolchain = fixture.0.join("tmp/toolchain").join(name);
+    fs::create_dir_all(&toolchain).unwrap();
+    let contents = b"Rust toolchain fixture";
+    let manifest = format!("{}  444  fixture\n", rounds_core::sha256(contents.as_slice()).unwrap());
+    let digest = rounds_core::sha256(manifest.as_bytes()).unwrap();
+    for (file, bytes) in [
+        ("fixture", contents.as_slice()),
+        ("MANIFEST", manifest.as_bytes()),
+        ("MANIFEST.sha256", digest.as_bytes()),
+    ] {
+        let path = toolchain.join(file);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let _daemon = fixture.daemon();
+    let args = ["toolchain", "verify", name];
+    let json = fixture.cli(&args);
+    assert!(json.status.success(), "{json:?}");
+    let doc: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(doc["digest"], digest);
+
+    let human = fixture.command(false).args(args).output().unwrap();
+    assert!(human.status.success(), "{human:?}");
+    assert_eq!(
+        String::from_utf8(human.stdout).unwrap(),
+        "Verified toolchain rust-1.100.0\n"
+    );
+    assert!(human.stderr.is_empty());
+}
+
+#[test]
 fn recover_retry_runs_without_a_daemon_and_audits_the_token_role() {
     let fixture = Fixture::new("recover-direct");
     let tokens = fixture.0.join("tmp/state/tokens");
