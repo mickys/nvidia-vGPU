@@ -55,6 +55,7 @@ test_d3d11_opened_surfaces.exe	unresolved; PT-24: display-owned surfaces require
 test_d3d11_rgba32f_staging.exe	unresolved; PT-24: retained #257 PASS predates the current creation/copy/update routes; requalify paired and standalone reference modes.
 test_d3d11_shared_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_short_update.exe	unresolved; PT-24: retained #276 trial failed 6 BC1 runs; requalify current D3D10/D3D11 vGPU and WARP results.
+test_d3d11_srgb_border.exe	unresolved; PT-21:  qualify a verdict for the in-process WARP comparison; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_srgb_precision.exe	unresolved; PT-21:  qualify the current float precision and roundtrip modes; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_upload_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_vertex_formats.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.

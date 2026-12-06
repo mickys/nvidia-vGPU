@@ -1,4 +1,4 @@
-use rounds_core::manifests::{TestManifest, load_plan_inputs};
+use rounds_core::manifests::load_plan_inputs;
 use rounds_core::verdict::{self, Capture, Status};
 use std::fs;
 use std::path::Path;
@@ -58,12 +58,6 @@ const RECORDINGS: &[Recording] = &[
         stdout: "format-upload-ours.txt",
         reference: Some("format-upload-warp.txt"),
         result: "format upload",
-    },
-    Recording {
-        manifest: "d3d11-srgb-border",
-        stdout: "srgb-border-native.txt",
-        reference: None,
-        result: "measurements",
     },
     Recording {
         manifest: "d3d11-texarray-read",
@@ -133,11 +127,6 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
             .iter()
             .find(|recording| recording.manifest == manifest.name)
             .unwrap_or_else(|| panic!("{}: missing native recording", manifest.name));
-        if manifest.name == "d3d11-srgb-border" {
-            replay_srgb_border(&manifest, &fixtures.join(recording.stdout));
-            continue;
-        }
-
         let stdout = replay_stdout(&fixtures, recording.stdout, recording.result);
         let reference_stdout = recording
             .reference
@@ -166,60 +155,17 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
     }
 }
 
-fn replay_srgb_border(manifest: &TestManifest, fixture: &Path) {
-    let capture = fs::read_to_string(fixture).unwrap();
-    let (stdout, exit) = capture.trim_end().rsplit_once("\nexit=").unwrap();
-    let exit = Some(exit.parse().unwrap());
+#[test]
+fn srgb_border_trial_6308_fixture_matches_recorded_capture() {
+    use sha2::{Digest, Sha256};
 
-    // Trial 6308 predates the harness envelope and region output. Keep its
-    // stdout verbatim. Reconstruct the primary comparison's region lines
-    // from the recorded counts and the port's fixed 64x64 footprint.
-    // The interior maximum was unrecorded. Use the recorded aggregate
-    // maximum as an upper bound for the synthetic interior value.
-    let mut replay = String::new();
-    let mut regions = Vec::new();
-    for line in stdout.lines() {
-        replay.push_str(line);
-        replay.push('\n');
-        if line.starts_with("compare vgpu border vs warp border:") {
-            let (_, metrics) = line.split_once(" unorm8_max=").unwrap();
-            let (max, metrics) = metrics.split_once(" unorm8_pixels_over_1=").unwrap();
-            let (total, metrics) = metrics.split_once(" (texels only ").unwrap();
-            let (interior, _) = metrics.split_once(')').unwrap();
-            let edge = total.parse::<u32>().unwrap() - interior.parse::<u32>().unwrap();
-            let region = format!(
-                "regions vgpu border vs warp border: edge pixels=3520 over_1={edge} max={max}; \
-                 interior pixels=576 over_1={interior} max={}",
-                max.parse::<u32>().unwrap().min(1)
-            );
-            replay.push_str(&region);
-            replay.push('\n');
-            regions.push(region);
-        }
-    }
-    assert_eq!(regions.len(), 4);
-    replay.push_str("RESULT measurements PASS\nEXIT 0\n");
-    let verdict = verdict::judge(manifest, replay.as_bytes(), exit, None);
-    assert_eq!(verdict.status, Status::Pass, "{verdict:?}");
+    // The checked-in capture normalizes the #154 receipt's line endings
+    // and exit-record trailing space. Trial 6308 has no region summaries
+    // or harness verdict. Leave registration to #500's interactive run.
+    let capture = include_bytes!("../../../tests/fixtures/pt24/srgb-border-native.txt");
     assert_eq!(
-        verdict
-            .judged
-            .iter()
-            .filter(|judged| judged.line.starts_with("regions "))
-            .map(|judged| &judged.line)
-            .collect::<Vec<_>>(),
-        regions.iter().collect::<Vec<_>>()
+        format!("{:x}", Sha256::digest(capture)),
+        "6fe031d99c2a8811956408e296763e98babc10bf13e11955f3a9044fca67e7df",
+        "trial 6308 capture changed"
     );
-    for (before, after) in [
-        ("DONE", "INCOMPLETE"),
-        ("RESULT measurements PASS", "RESULT measurements FAIL"),
-        ("interior pixels=576", "interior pixels=575"),
-        ("EXIT 0", "EXIT 2"),
-    ] {
-        let mutant = replay.replace(before, after);
-        assert_ne!(mutant, replay);
-        let verdict = verdict::judge(manifest, mutant.as_bytes(), exit, None);
-        assert_eq!(verdict.status, Status::Fail, "accepted mutant {after}");
-        println!("rejected mutant {after}");
-    }
 }
