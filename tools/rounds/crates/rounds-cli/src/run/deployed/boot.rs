@@ -89,7 +89,7 @@ fn classify(reply: &io::Result<HostReply>) -> Class {
     }
 }
 
-type Request<'a> = dyn FnMut(&[&str], Duration) -> io::Result<HostReply> + 'a;
+pub(crate) type Request<'a> = dyn FnMut(&[&str], Duration) -> io::Result<HostReply> + 'a;
 
 fn remember_refusal(
     request: &mut Request<'_>,
@@ -486,7 +486,7 @@ fn reset_child(state: &State, request: &mut Request<'_>, id: &str, slot: &str, j
     Ok(exit.unwrap_or(1))
 }
 
-fn start_leased(
+pub(crate) fn start_leased(
     state: &State,
     request: &mut Request<'_>,
     lease: &LeasedSlot,

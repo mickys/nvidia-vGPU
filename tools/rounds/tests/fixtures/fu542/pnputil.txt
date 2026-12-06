@@ -1,0 +1,8 @@
+Published Name:     oem5.inf
+Original Name:      osvgpu-wddm.inf
+Provider Name:      Open Source vGPU Project
+Class Name:         Display
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     12/06/2026 2026.12.6.20000
+Signer Name:        osvgpu test signing
+Attributes:         Legacy

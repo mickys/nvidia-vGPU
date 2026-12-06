@@ -15,6 +15,14 @@ impl fmt::Display for FileVersion {
     }
 }
 
+/// The version token reported by pnputil, without the INF DriverVer date.
+pub fn driver_version_token(driver_ver: &str) -> &str {
+    driver_ver
+        .split_once(',')
+        .map_or(driver_ver, |(_, version)| version)
+        .trim()
+}
+
 fn horizontal(c: char) -> bool {
     matches!(c, ' ' | '\t')
 }

@@ -503,11 +503,16 @@ impl<'a> Backend for &'a Fake<'a> {
             (PROGRAM, PROBE)
         };
         let test = format!("tests/{program}");
+        let driver_ver = if self.case == Case::InstallFailed {
+            "12/06/2026,1.0.0.0"
+        } else {
+            "1.0.0.0"
+        };
         let mut package = Package {
             artifact: serde_json::from_value(json!({
                 "schema":"rounds.artifact/1","tree":job.result_mut().inputs.tree,"key":DIGEST,"key_text":"",
                 "commit":null,"profile":{"name":"default"},"toolchain":DIGEST,"recipe":1,"source_date_epoch":0,
-                "versions":{"driver_ver":"1.0.0.0"},"build_log":null,"built_utc":utc_now(),"duration_ms":0,
+                "versions":{"driver_ver":driver_ver},"build_log":null,"built_utc":utc_now(),"duration_ms":0,
                 "files":[{"path":"package/osvgpu.sys","sha256":DIGEST,"bytes":1,"role":"sys"},
                          {"path":"package/osvgpu-wddm-umd.dll","sha256":DIGEST,"bytes":1,"role":"umd"},
                          {"path":test,"sha256":DIGEST,"bytes":1,"role":"test"}]

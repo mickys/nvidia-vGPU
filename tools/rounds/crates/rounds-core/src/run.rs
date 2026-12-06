@@ -863,7 +863,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             self.runner()?,
             "install",
             json!({
-                "package_guest_dir":package.guest_directory, "driver_ver":package.artifact.versions["driver_ver"],
+                "package_guest_dir":package.guest_directory, "driver_ver":package.artifact.versions["driver_ver"].as_str().map(crate::windows_version::driver_version_token),
             }),
             900_000,
             Transfers::default(),

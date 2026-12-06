@@ -73,7 +73,7 @@ impl Edi {
         Ok(relay)
     }
 
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         args: &[&str],
         contents: &[u8],
@@ -172,7 +172,7 @@ impl Edi {
         stop_fault(reply)
     }
 
-    pub(super) fn stop_request(
+    pub(crate) fn stop_request(
         &self,
         state: &State,
         slot: &str,

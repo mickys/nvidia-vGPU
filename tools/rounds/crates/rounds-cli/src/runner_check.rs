@@ -223,8 +223,14 @@ impl SlotBackend for Backend<'_> {
                 session.job.record_slot_reset(slot);
             }
             if reset || before == "shut off" {
-                attempts += 1;
-                session.start()?;
+                let (status, summary) = session.start()?;
+                let child = &session.job.result_mut().block["child"];
+                attempts = child["attempts"].as_u64().unwrap_or_default();
+                host_exit = child["host_exit"].as_u64().unwrap_or_default();
+                if status != Status::Pass {
+                    after = child["domain_state_after"].as_str().unwrap_or("unknown").into();
+                    return Ok((status, summary));
+                }
             }
             let status = session.child_call(&["child", "status", slot], 120)?;
             after = status["domain_state"]
@@ -270,7 +276,17 @@ impl SlotBackend for Backend<'_> {
                     queue::ForeignChange(detail),
                 ));
             }
-            Ok::<_, io::Error>(verdict)
+            if verdict == Status::Infra {
+                session.infra(
+                    "runner-lost",
+                    runner_check["cases"]
+                        .as_array()
+                        .and_then(|cases| cases.last())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+            Ok::<_, io::Error>((verdict, "runner-check completed".to_owned()))
         })();
         let caught_up = session.job.catch_up_host_journal();
         if session.job.host_interruption_requested()? {
@@ -278,20 +294,8 @@ impl SlotBackend for Backend<'_> {
         }
         session.index_log("evidence/guest/runner-events.jsonl")?;
         session.index_log("evidence/guest/runner.jsonl")?;
-        let (status, summary) = match result.and_then(|status| caught_up.map(|()| status)) {
-            Ok(status) => {
-                if status == Status::Infra {
-                    session.infra(
-                        "runner-lost",
-                        runner_check["cases"]
-                            .as_array()
-                            .and_then(|cases| cases.last())
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                }
-                (status, "runner-check completed".to_owned())
-            }
+        let (status, summary) = match result.and_then(|outcome| caught_up.map(|()| outcome)) {
+            Ok(outcome) => outcome,
             Err(error) if queue::foreign_change(&error).is_some() => {
                 host_exit = 2;
                 session.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
@@ -299,8 +303,7 @@ impl SlotBackend for Backend<'_> {
             }
             Err(error) => {
                 host_exit = 1;
-                session.infra("host-command-failed", json!({"message":error.to_string()}));
-                (Status::Infra, error.to_string())
+                (Status::Infra, session.host_failure(&error))
             }
         };
         session.job.result_mut().block.insert(
@@ -520,13 +523,34 @@ impl<T: Read + Write> Session<'_, '_, T> {
         Ok(reply.data)
     }
 
-    fn start(&mut self) -> io::Result<()> {
-        self.check_interruption()?;
-        self.child_call(
-            &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
-            1080,
-        )?;
-        Ok(())
+    fn start(&mut self) -> io::Result<(Status, String)> {
+        use crate::run::deployed::host::Edi;
+        let edi = Edi::runner_check();
+        let (state, slot) = (self.state, self.slot);
+        let since = self.job.slot_journal_since(slot).to_owned();
+        let request = &mut |args: &[&str], timeout| match args {
+            ["child", "stop", slot, modes @ ..] => {
+                edi.stop_request(state, slot, &since, modes.first().copied(), timeout)
+            }
+            ["child", ..] => edi.child_request(state, slot, args, timeout),
+            _ => edi.request(args, &[], timeout),
+        };
+        self.start_with(request)
+    }
+
+    fn start_with(&mut self, request: &mut crate::run::deployed::boot::Request<'_>) -> io::Result<(Status, String)> {
+        // Any required reset was already done by the runner-check job.
+        let lease = queue::LeasedSlot {
+            slot: self.slot.into(),
+            reset: false,
+        };
+        crate::run::deployed::boot::start_leased(self.state, request, &lease, self.job)
+    }
+
+    fn host_failure(&mut self, error: &io::Error) -> String {
+        let message = error.to_string();
+        self.infra("host-command-failed", json!({"message":message}));
+        message.replace(['\r', '\n'], " ").chars().take(200).collect()
     }
 
     fn run_dir(&self) -> PathBuf {
@@ -647,7 +671,11 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
             }
             thread::sleep(Duration::from_secs(1));
         }
-        self.start()?;
+        self.check_interruption()?;
+        self.child_call(
+            &["child", "start", self.slot, "--job", &self.id, "--attempt", "1"],
+            1080,
+        )?;
         self.deadline.set(self.deadline.get() + started.elapsed());
         Ok(())
     }
@@ -786,7 +814,8 @@ impl<T: Read + Write> Session<'_, '_, T> {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
             if relative == "DRIVER-VER" {
-                driver_ver = Some(String::from_utf8(bytes).map_err(io::Error::other)?.trim().to_owned());
+                let value = String::from_utf8(bytes).map_err(io::Error::other)?;
+                driver_ver = Some(rounds_core::windows_version::driver_version_token(&value).to_owned());
             }
             has_ringlog |= name.eq_ignore_ascii_case("osvgpu-ringlog.exe");
             if matches!(file["role"].as_str(), Some("sys" | "umd")) {

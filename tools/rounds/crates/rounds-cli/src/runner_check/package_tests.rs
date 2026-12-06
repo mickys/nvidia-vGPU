@@ -10,6 +10,9 @@ const BUILD: &str = "26100.123";
 const SYS: &str = r"C:\Windows\System32\drivers\fixture.sys";
 const UMD: &str = r"C:\Windows\System32\fixture.dll";
 
+const NATIVE_DRIVER_VER: &str = "12/06/2026,2026.12.6.20000";
+const NATIVE_PNPUTIL: &str = include_str!("../../../../tests/fixtures/fu542/pnputil.txt");
+
 thread_local! {
     // Every request op the fake runner receives on this test thread.
     static WIRE_OPS: std::cell::RefCell<Vec<String>> = Default::default();
@@ -152,7 +155,26 @@ impl<const EOF: bool> Fixture<EOF> {
                 self.files.insert(path.into(), bytes);
                 json!({"dumps":[{"guest_path":path,"bytes":size,"mtime_utc":"9999-12-31T23:59:59Z"}]})
             }
-            "install" => json!({"installer_exit":0,"published_name":"oem1.inf"}),
+            "install" => {
+                let native = self
+                    .files
+                    .iter()
+                    .any(|(path, bytes)| path.ends_with("DRIVER-VER") && bytes == NATIVE_DRIVER_VER.as_bytes());
+                let published = if native {
+                    // Match the version token the same way as the runner baked into b0015.
+                    let field = |name| {
+                        NATIVE_PNPUTIL.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            (key.trim() == name).then_some(value.trim())
+                        })
+                    };
+                    (field("Driver Version").unwrap().split_whitespace().last() == args["driver_ver"].as_str())
+                        .then(|| field("Published Name").unwrap())
+                } else {
+                    Some("oem1.inf")
+                };
+                json!({"installer_exit":0,"published_name":published})
+            }
             "driver_files" => json!({"sys_path":SYS,"umd_paths":[UMD]}),
             "device" => json!({"problem_code":0}),
             "verifier" => json!({}),
@@ -661,7 +683,7 @@ fn test_trial_receipt_uses_selected_package() {
     );
     assert!(error.is_empty(), "{error}");
     let install = calls.iter().find(|call| call["op"] == "install").unwrap();
-    assert_eq!(install["args"]["driver_ver"], version.trim());
+    assert_eq!(install["args"]["driver_ver"], version.split_once(',').unwrap().1.trim());
     for (name, data) in [("DRIVER-VER", version), ("VULKAN-ICD-ARGV", argv)] {
         let path = format!(r"W:\rounds\media\{JOB}\{name}");
         let put = calls.iter().find(|call| call["args"]["guest_path"] == path).unwrap();
@@ -871,4 +893,68 @@ fn documented_host_stop_veto_reaches_scheduler_guest_capture() {
     ] {
         assert!(result.evidence.iter().any(|entry| entry.path == path), "{path}");
     }
+}
+
+#[test]
+fn native_driver_ver_matches_pnputil_published_inf() {
+    let (error, calls) = check_delivery(
+        "flat",
+        |root, files| {
+            let path = "package/DRIVER-VER";
+            fs::write(root.join(path), NATIVE_DRIVER_VER).unwrap();
+            let entry = files.iter_mut().find(|file| file["path"] == path).unwrap();
+            entry["bytes"] = json!(NATIVE_DRIVER_VER.len());
+            entry["sha256"] = json!(rounds_core::sha256(NATIVE_DRIVER_VER.as_bytes()).unwrap());
+        },
+        false,
+    );
+    assert!(error.is_empty(), "{error}");
+    let install = calls.iter().find(|call| call["op"] == "install").unwrap();
+    assert_eq!(install["args"]["driver_ver"], "2026.12.6.20000");
+}
+
+#[test]
+fn runner_check_retries_a_firmware_shutdown() {
+    use rounds_core::base::build::HostReply;
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            let (status, _) = session.start_with(&mut |args, _| {
+            let (exit, data) = match args {
+                ["child", "start", "c04", "--job", JOB, "--attempt", "1"] => (3, json!({
+                    "start":{"cleanup":"tpm-stopped","reason":"shut off (shutdown)","settled_state":"shut off"}
+                })),
+                ["get", path] if path.contains("/start-1/") => (0, json!({
+                    "contents":"firmware shutdown","sha256":rounds_core::sha256(b"firmware shutdown".as_slice()).unwrap()
+                })),
+                ["child", "start", "c04", "--job", JOB, "--attempt", "2"] => (0, Value::Null),
+                _ => panic!("unexpected host call {args:?}"),
+            };
+            Ok(HostReply { exit, data, error: None, refused_reason: None })
+        }).unwrap();
+            assert_eq!(status, Status::Pass);
+            let document = session.job.result_mut();
+            assert_eq!(document.block["child"]["attempts"], 2);
+            assert!(document.infra_events.iter().any(|event| event.kind == "boot-retry"));
+        },
+    );
+}
+
+#[test]
+fn runner_check_error_summary_preserves_full_event() {
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            let message = format!("host failed\r\n{{\n  \"detail\": \"{}\"\n}}", "é".repeat(220));
+            let summary = session.host_failure(&io::Error::other(message.clone()));
+            assert!(summary.starts_with("host failed  {   \"detail\": \""));
+            assert!(!summary.contains(['\r', '\n']));
+            assert_eq!(summary.chars().count(), 200);
+            let event = session.job.result_mut().infra_events.last().unwrap();
+            assert_eq!(event.kind, "host-command-failed");
+            assert_eq!(event.detail["message"], message);
+        },
+    );
 }
