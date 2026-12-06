@@ -2895,10 +2895,25 @@ fn remove_job(state: &State, event: &mut Event, paths: &JobPaths) -> io::Result<
     state.ledger()?.record_removed(event)
 }
 
+#[cfg(test)]
+type CheckpointHook = (String, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHECKPOINT_HOOK: std::cell::RefCell<Option<CheckpointHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[inline]
 pub(crate) fn checkpoint(_stage: &str) {
     #[cfg(test)]
     {
+        let matches_hook = CHECKPOINT_HOOK.with_borrow(|hook| hook.as_ref().is_some_and(|(stage, _)| stage == _stage));
+        if matches_hook {
+            let (_, hook) = CHECKPOINT_HOOK.take().unwrap();
+            hook();
+            return;
+        }
         let first = std::env::var("ROUNDS_TEST_CHECKPOINT").as_deref() == Ok(_stage);
         let second = std::env::var("ROUNDS_TEST_SECOND_CHECKPOINT").as_deref() == Ok(_stage);
         if first || second {

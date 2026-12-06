@@ -1650,8 +1650,31 @@ fn wine_stop_empty_prefix_records_real_exit_one() {
     let digest = real_wine_toolchain(&state, false);
     let job = wine_job(&state, &fixture.1, digest);
     let paths = JobPaths::new(&state, &fixture.1).unwrap();
-    let _client = prefix_client(&paths, "1");
-    assert_eq!(job.finish(Status::Pass, "passed").unwrap().status, Status::Pass);
+    let mut client = ChildCleanup(
+        Command::new("/usr/bin/bash")
+            .args(["-c", "printf R; IFS= read -r release"])
+            .env_clear()
+            .env("WINEPREFIX", paths.scratch.join("wine"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut ready = [0];
+    client.0.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(ready, [b'R']);
+    // Keep the client visible to the initial scan, then reap it before the
+    // post-stop scan. The real wineserver still has no server to stop.
+    CHECKPOINT_HOOK.replace(Some((
+        "wine-spawned".into(),
+        Box::new(move || {
+            client.0.stdin.take().unwrap().write_all(b"release\n").unwrap();
+            assert!(client.0.wait().unwrap().success());
+        }),
+    )));
+    let result = job.finish(Status::Pass, "passed");
+    assert!(CHECKPOINT_HOOK.take().is_none(), "wineserver was not spawned");
+    assert_eq!(result.unwrap().status, Status::Pass);
     wine_end(&paths.log.join("steps.jsonl"), "wineserver -k", 1);
     assert!(!paths.job.exists());
     assert!(paths.run.join("result.json").is_file());

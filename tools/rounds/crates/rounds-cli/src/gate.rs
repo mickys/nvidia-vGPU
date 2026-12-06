@@ -793,9 +793,7 @@ fn execute_prepared(
                         declaration,
                         |trial, name| {
                             #[cfg(test)]
-                            if let Some(hook) = tests::BEFORE_TRIAL_ADMISSION.take() {
-                                hook();
-                            }
+                            let fixture = tests::BEFORE_TRIAL_ADMISSION.take().map(|hook| hook(state));
                             let mut events = Vec::new();
                             let step_name = format!("{}/{name}", suite.name);
                             let refusal = admit_suite(
@@ -804,12 +802,23 @@ fn execute_prepared(
                                 |deadline| {
                                     job.check_admission_until(&step_name, bounds, || {
                                         rounds_core::queue::check_shutdown(shutdown)?;
-                                        Ok(deadline.saturating_duration_since(Instant::now()))
+                                        #[cfg(test)]
+                                        tests::TRIAL_ADMISSION_POLLS.with_borrow(|polls| {
+                                            if let Some(polls) = polls {
+                                                polls.set(polls.get() + 1);
+                                            }
+                                        });
+                                        Ok(admission_remaining(deadline))
                                     })
                                 },
                                 std::thread::sleep,
-                            )
-                            .map_err(change::TrialError::from_admission)?;
+                            );
+                            #[cfg(test)]
+                            {
+                                tests::TRIAL_ADMISSION_POLLS.take();
+                                drop(fixture);
+                            }
+                            let refusal = refusal.map_err(change::TrialError::from_admission)?;
                             job.result_mut().infra_events.extend(events);
                             if let Some(reason) = refusal {
                                 return Err(infra(reason).into());
@@ -1095,7 +1104,7 @@ fn admit_suite(
     let deadline = Instant::now() + Duration::from_secs(suite.timeout_s);
     let refusal = loop {
         let decision = match measure(deadline) {
-            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline => {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && admission_remaining(deadline).is_zero() => {
                 events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
                 break Some("Timeout: step admission deadline exceeded");
             }
@@ -1114,7 +1123,7 @@ fn admit_suite(
             }
             Decision::Wait(reason) => AdmissionWait::record(&mut waits, reason),
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = admission_remaining(deadline);
         if remaining.is_zero() {
             events.push(suite_event("timeout", suite, json!("step admission deadline exceeded")));
             break Some("Timeout: step admission deadline exceeded");
@@ -1125,6 +1134,15 @@ fn admit_suite(
         events.push(summary.event(&suite.name)?);
     }
     Ok(refusal)
+}
+
+fn admission_remaining(deadline: Instant) -> Duration {
+    #[cfg(test)]
+    if let Some(count) = tests::TRIAL_ADMISSION_POLLS.with_borrow(|polls| polls.as_ref().map(|polls| polls.get())) {
+        // Sampling takes two polls, and the first lock attempt takes one.
+        return if count < 4 { Duration::MAX } else { Duration::ZERO };
+    }
+    deadline.saturating_duration_since(Instant::now())
 }
 
 fn suite_event(kind: &str, suite: &suite::Suite, detail: Value) -> InfraEvent {
@@ -1389,8 +1407,14 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    type TrialHook = Box<dyn FnOnce(&State) -> rounds_core::state::StateLock>;
+
+    type TrialPolls = std::rc::Rc<std::cell::Cell<u32>>;
+
     thread_local! {
-        pub(super) static BEFORE_TRIAL_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        pub(super) static BEFORE_TRIAL_ADMISSION: std::cell::RefCell<Option<TrialHook>> =
+            const { std::cell::RefCell::new(None) };
+        pub(super) static TRIAL_ADMISSION_POLLS: std::cell::RefCell<Option<TrialPolls>> =
             const { std::cell::RefCell::new(None) };
     }
 
