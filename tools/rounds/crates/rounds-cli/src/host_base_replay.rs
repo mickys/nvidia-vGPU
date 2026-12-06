@@ -84,6 +84,7 @@ struct Fake {
     balloon_registered: bool,
     balloon_copied: bool,
     balloon_copy_fails: bool,
+    balloon_destination_read_only: bool,
     gate_calls: usize,
     converts: usize,
     definitions: usize,
@@ -126,6 +127,7 @@ impl Fake {
             balloon_registered: false,
             balloon_copied: false,
             balloon_copy_fails: false,
+            balloon_destination_read_only: false,
             gate_calls: 0,
             converts: 0,
             definitions: 0,
@@ -165,18 +167,15 @@ impl Fake {
                 let mut exit = 0;
                 let mut stderr = "";
                 let output = match (program, argv.as_slice()) {
-                    (
-                        "powershell.exe",
-                        [
-                            "-NoProfile",
-                            "-NonInteractive",
-                            "-Command",
-                            r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('C:\Program Files\VirtioBalloon'); [IO.File]::Copy('E:\Balloon\w11\amd64\blnsvr.exe', 'C:\Program Files\VirtioBalloon\blnsvr.exe', $true)",
-                        ],
-                    ) => {
+                    ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+                        if script.strip_suffix(" -Force").unwrap_or(script)
+                            == r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('C:\Program Files\VirtioBalloon'); Copy-Item -LiteralPath 'E:\Balloon\w11\amd64\blnsvr.exe' -Destination 'C:\Program Files\VirtioBalloon\blnsvr.exe'" =>
+                    {
                         assert!(self.balloon_installed);
                         assert!(!self.balloon_registered);
-                        if self.balloon_copy_fails {
+                        if self.balloon_copy_fails
+                            || (self.balloon_destination_read_only && !script.ends_with(" -Force"))
+                        {
                             exit = 1;
                             stderr = "Access denied";
                             "Copy output".into()
@@ -678,9 +677,9 @@ fn balloon_media_259_reaches_gate_and_publishes_only_on_match() {
         let (mut fake, thread) = with_runner_balloon_version(&root.0, false, version);
         fake.balloon = true;
         fake.balloon_install_exit = 259;
-        // The parent already has the service and executable. Robocopy returned 0
-        // in this scenario on Edi. Require a new copy before re-registering.
+        // The parent already has the service and a read-only executable.
         fake.balloon_registered = true;
+        fake.balloon_destination_read_only = true;
 
         let result = run_adapter(&root.0, &mut fake, true);
         let state = lifecycle::read_state(&root.0).unwrap();

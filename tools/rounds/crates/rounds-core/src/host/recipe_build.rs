@@ -426,7 +426,7 @@ fn install_balloon(commands: &mut impl Commands) -> io::Result<()> {
     }
     let source = source.trim_end_matches('\\');
     let copy = format!(
-        r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('{DIR}'); [IO.File]::Copy('{source}\blnsvr.exe', '{BIN}', $true)"
+        r"$ErrorActionPreference = 'Stop'; [void][IO.Directory]::CreateDirectory('{DIR}'); Copy-Item -LiteralPath '{source}\blnsvr.exe' -Destination '{BIN}' -Force"
     );
     let (exit, reply) = builder_powershell(commands, &copy, Duration::from_secs(120))?;
     if exit != 0 {
