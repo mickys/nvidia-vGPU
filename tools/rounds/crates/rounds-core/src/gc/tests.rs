@@ -1,9 +1,8 @@
 use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::thread;
-use std::time::Instant;
 
 const OLD: &str = "test-20261204T033000Z-00000001";
 const BUILD_OLD: &str = "build-20261204T033000Z-00000001";
@@ -475,6 +474,19 @@ fn gc_crash_worker() {
     let Some(root) = std::env::var_os("ROUNDS_GC_TEST_ROOT") else {
         return;
     };
+    let step = std::env::var("ROUNDS_TEST_CHECKPOINT").unwrap();
+    let checkpoint = step.clone();
+    job::CHECKPOINT_HOOK.replace(Some((
+        step,
+        Box::new(move || {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "\ncheckpoint:{checkpoint}").unwrap();
+            stdout.flush().unwrap();
+            drop(stdout);
+            // The parent keeps the pipe open until it has killed the worker.
+            let _ = io::stdin().read(&mut [0]).unwrap();
+        }),
+    )));
     let state = State::open(Path::new(&root)).unwrap();
     let refs = References {
         toolchains: Some(BTreeSet::new()),
@@ -509,22 +521,28 @@ fn killed_apply_recovers_each_durable_local_step() {
         let path = run(&state, OLD, Some(457), "test");
         let toolchain_path = toolchain(&state);
         wip_ref(&state);
-        let marker = fixture.0.join("checkpoint");
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "gc::tests::gc_crash_worker"])
+            .args(["--exact", "gc::tests::gc_crash_worker", "--nocapture"])
             .env("ROUNDS_GC_TEST_ROOT", &fixture.0)
             .env("ROUNDS_TEST_CHECKPOINT", step)
-            .env("ROUNDS_TEST_MARKER", &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while !marker.exists() && Instant::now() < deadline {
-            assert!(child.try_wait().unwrap().is_none(), "worker exited before {step}");
-            thread::sleep(Duration::from_millis(10));
-        }
+        let checkpoint = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| match line {
+                Ok(line) if !line.starts_with("checkpoint:") => None,
+                result => Some(result),
+            });
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(fs::read_to_string(marker).unwrap(), step);
+        assert_eq!(
+            checkpoint
+                .unwrap_or_else(|| panic!("worker exited before {step}"))
+                .unwrap(),
+            format!("checkpoint:{step}")
+        );
         if !step.starts_with("gc-toolchain-") && !step.starts_with("gc-ref-") {
             drop(state.scheduler().unwrap());
         }

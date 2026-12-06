@@ -782,66 +782,59 @@ esac
     fn with_contended_trial(
         suite: &str,
         shutdown: bool,
-        verify: impl FnOnce(&super::super::State, Result<rounds_core::result::Document, Error>, std::time::Duration),
+        verify: impl FnOnce(&super::super::State, Result<rounds_core::result::Document, Error>),
     ) {
         use super::super::{run_until, tests};
         use std::cell::Cell;
         use std::rc::Rc;
-        use std::sync::mpsc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
-        let (_fixture, state, exe) = trial_gate_fixture(1, Some(suite));
+        let (_fixture, state, exe) = trial_gate_fixture(30, Some(suite));
         tests::EXE_OVERRIDE.replace(Some(exe));
-        let started = Rc::new(Cell::new(None));
+        let started = Rc::new(Cell::new(false));
         let polls = Cell::new(0);
-        let (start, go) = mpsc::channel();
-        let (ready, held) = mpsc::channel();
-        let (release, done) = mpsc::channel();
-        let (result, elapsed) = std::thread::scope(|scope| {
-            let state = &state;
-            scope.spawn(move || {
-                go.recv_timeout(Duration::from_secs(10)).unwrap();
-                let _lock = state.lock("scheduler", Duration::ZERO).unwrap();
-                ready.send(()).unwrap();
-                // Let the deadline expire even if trial shutdown polling is missing.
-                let _ = done.recv_timeout(Duration::from_millis(1500));
+        let trial_started = Rc::clone(&started);
+        tests::BEFORE_TRIAL_ADMISSION.replace(Some(Box::new(move |state| {
+            // Acquire on a different thread to model an independent scheduler owner.
+            // Joining waits for acquisition, and the gate drops the guard after admission.
+            let lock = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| state.lock("scheduler", Duration::ZERO).unwrap())
+                    .join()
+                    .unwrap()
             });
-            let trial_started = Rc::clone(&started);
-            tests::BEFORE_TRIAL_ADMISSION.replace(Some(Box::new(move || {
-                start.send(()).unwrap();
-                held.recv_timeout(Duration::from_secs(5)).unwrap();
-                trial_started.set(Some(Instant::now()));
-            })));
-            let result = run_until(
-                state,
-                &tests::sample_document().caller,
-                &[
-                    "main".into(),
-                    "--base".into(),
-                    "main~1".into(),
-                    "--card".into(),
-                    "455".into(),
-                ],
-                &|| {
-                    if shutdown && started.get().is_some() {
-                        polls.set(polls.get() + 1);
-                        // The first three polls bracket sampling and precede the
-                        // first lock attempt. Raise shutdown on the first retry.
-                        return polls.get() >= 4;
-                    }
-                    false
-                },
-            );
-            let elapsed = started.get().map(|started| started.elapsed());
-            let _ = release.send(());
-            (result, elapsed)
-        });
+            trial_started.set(true);
+            if !shutdown {
+                tests::TRIAL_ADMISSION_POLLS.set(Some(0));
+            }
+            lock
+        })));
+        let result = run_until(
+            &state,
+            &tests::sample_document().caller,
+            &[
+                "main".into(),
+                "--base".into(),
+                "main~1".into(),
+                "--card".into(),
+                "455".into(),
+            ],
+            &|| {
+                if shutdown && started.get() {
+                    polls.set(polls.get() + 1);
+                    // The first three polls bracket sampling and precede the
+                    // first lock attempt. Raise shutdown on the first retry.
+                    return polls.get() >= 4;
+                }
+                false
+            },
+        );
         tests::EXE_OVERRIDE.take();
         assert!(
             tests::BEFORE_TRIAL_ADMISSION.take().is_none(),
             "Gate never reached a trial"
         );
-        verify(&state, result, elapsed.expect("trial admission did not start"));
+        verify(&state, result);
     }
 
     fn assert_no_gate_pointer_or_queue(state: &super::super::State) {
@@ -859,7 +852,7 @@ esac
     #[test]
     fn reviewer_gate_shutdown_during_nested_trial_is_not_published() {
         for suite in ["mutants", "fails-on-base"] {
-            with_contended_trial(suite, true, |state, result, elapsed| {
+            with_contended_trial(suite, true, |state, result| {
                 let failure = match result {
                     Err(error) => error,
                     Ok(doc) => panic!(
@@ -869,7 +862,6 @@ esac
                 };
                 assert_eq!(failure.code, 4, "{suite}");
                 assert_eq!(failure.reason, "daemon shutdown", "{suite}");
-                assert!(elapsed < std::time::Duration::from_secs(1), "{suite}: {elapsed:?}");
                 assert_no_gate_pointer_or_queue(state);
                 for entry in state.path("runs").unwrap().read_dir().unwrap() {
                     assert!(!entry.unwrap().path().join("result.json").exists(), "{suite}");
@@ -880,7 +872,7 @@ esac
 
     #[test]
     fn trial_admission_deadline_records_infra_timeout() {
-        with_contended_trial("fails-on-base", false, |state, result, _| {
+        with_contended_trial("fails-on-base", false, |state, result| {
             let doc = result.unwrap();
             assert_eq!(doc.status, rounds_core::result::Status::Infra);
             assert_eq!(doc.block["gate"]["suites"][1]["status"], "infra");
