@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 const SLICE: &str = "/machine.slice/machine-vgpuwork.slice";
-const PARTITION: &str = "/machine/vgpuwork";
+pub(super) const PARTITION: &str = "/machine/vgpuwork";
 
 /// The caller holds ledger.lock through the subsequent virsh start.
 pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &str) -> io::Result<(bool, Value)> {

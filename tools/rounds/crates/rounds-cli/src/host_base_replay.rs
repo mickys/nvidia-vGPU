@@ -946,9 +946,14 @@ fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
     );
     assert_eq!(
         result["xml_sha256_after"],
-        "98fb8a5ad326cb6a5e66eeeeff3f8623d19a15349beb0b0e2dc6634f62d88579"
+        "94d114172c17df80926863ab01b13b956ef8a92fca5fe0bd5bd55b349441e01c"
     );
-    assert_eq!(fake.xml, host::runner_domain_xml(&before).unwrap());
+    let partition = "<resource><partition>/machine/vgpuwork</partition></resource>";
+    assert_eq!(fake.xml.matches(partition).count(), 1);
+    assert_eq!(
+        fake.xml.replace(&format!("  {partition}\n"), ""),
+        host::runner_domain_xml(&before).unwrap()
+    );
     for (side, expected) in [("before", before), ("after", fake.xml.clone())] {
         let path = format!("/mnt/vgpu/evidence/jobs/{JOB}/c04/define/{side}.xml");
         let (exit, evidence) = dispatch(&root.0, &["get", &path], &mut fake, &|| false).unwrap();
@@ -956,6 +961,24 @@ fn slot_define_c04_replays_recorded_xml_and_preserves_uuid() {
         assert_eq!(evidence["contents"], expected);
         assert_eq!(evidence["sha256"], result[format!("xml_sha256_{side}")]);
     }
+    let first_definition = fake.xml.clone();
+    let (exit, result) = dispatch(
+        &root.0,
+        &[
+            "slot",
+            "define",
+            "--slot",
+            "c04",
+            "--job",
+            "child-20261204T161500Z-12345679",
+        ],
+        &mut fake,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(fake.xml, first_definition);
+    assert_eq!(result["xml_sha256_before"], result["xml_sha256_after"]);
     #[cfg(target_os = "linux")]
     assert!(matches!(
         crate::run::managed::parse(&["slot", "define", "c04"].map(OsString::from)).unwrap(),
@@ -1032,8 +1055,13 @@ fn slot_define_records_and_hashes_normalized_readback() {
     let root = Temp::new();
     fixture(&root.0);
     let mut fake = Fake::new("c04");
-    fake.redefine_xml = Some(|xml| xml.replace("<source mode='bind'/>", "<source mode='bind' />"));
-    let submitted = host::runner_domain_xml(&fake.xml).unwrap();
+    fake.redefine_xml = Some(|xml| {
+        let partition = "<resource><partition>/machine/vgpuwork</partition></resource>";
+        assert!(xml.contains(partition));
+        xml.replace(&format!("  {partition}\n"), "")
+            .replace("  <os>", &format!("  {partition}\n  <os>"))
+            .replace("<source mode='bind'/>", "<source mode='bind' />")
+    });
     let (exit, result) = dispatch(
         &root.0,
         &["slot", "define", "--slot", "c04", "--job", JOB],
@@ -1042,7 +1070,7 @@ fn slot_define_records_and_hashes_normalized_readback() {
     )
     .unwrap();
     assert_eq!(exit, 0);
-    assert_ne!(fake.xml, submitted);
+    assert!(fake.xml.contains("<source mode='bind' />"));
     let after = root.0.join(format!("evidence/jobs/{JOB}/c04/define/after.xml"));
     assert_eq!(fs::read_to_string(after).unwrap(), fake.xml);
     assert_eq!(
@@ -1794,4 +1822,30 @@ fn slot_define_preserves_approved_top_level_partition() {
         reply["error"],
         "inactive slot definition differs from the submitted definition"
     );
+}
+
+#[test]
+fn slot_define_refuses_conflicting_partition_before_writing() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    let mut fake = Fake::new("c04");
+    fake.xml = fake.xml.replace(
+        "  <os>",
+        "  <resource><partition>/machine/foreign</partition></resource>\n  <os>",
+    );
+    let before = fake.xml.clone();
+    let (exit, reply) = response(dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{reply}");
+    assert_eq!(
+        reply["refused_reason"],
+        "slot resource must specify only partition /machine/vgpuwork"
+    );
+    assert_eq!(fake.definitions, 0);
+    assert_eq!(fake.xml, before);
+    assert!(!root.0.join(format!("evidence/jobs/{JOB}")).exists());
 }

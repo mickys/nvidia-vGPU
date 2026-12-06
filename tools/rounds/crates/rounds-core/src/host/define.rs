@@ -1,3 +1,4 @@
+use super::admission::PARTITION;
 use super::lifecycle::{Journal, check_cancel, refuse, slot_dir};
 use super::{Commands, Ledger, custody_taken, output, runner_domain_xml, slot_define_argv, status};
 use roxmltree::{Document, Node};
@@ -49,7 +50,7 @@ pub fn define_slot(
     let uuid = output(commands, &["virsh", "domuuid", &domain])?;
     let uuid = uuid.trim();
     let before = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
-    let intended = runner_domain_xml(&before)?;
+    let intended = slot_partition(runner_domain_xml(&before)?)?;
     check_identity(
         Document::parse(&before).map_err(io::Error::other)?.root_element(),
         &domain,
@@ -127,6 +128,44 @@ pub fn define_slot(
         "xml_sha256_before":crate::sha256(before.as_bytes())?,
         "xml_sha256_after":crate::sha256(after.as_bytes())?
     }))
+}
+
+fn slot_partition(mut xml: String) -> io::Result<String> {
+    let document = Document::parse(&xml).map_err(io::Error::other)?;
+    let domain = document.root_element();
+    let mut resources = domain.children().filter(|node| node.has_tag_name("resource"));
+    let (offset, markup) = if let Some(resource) = resources.next() {
+        let mut partitions = resource.children().filter(|node| node.has_tag_name("partition"));
+        let partition = partitions.next();
+        if resources.next().is_some()
+            || partitions.next().is_some()
+            || partition.is_some_and(|node| node.text() != Some(PARTITION))
+        {
+            return Err(refuse(format!("slot resource must specify only partition {PARTITION}")));
+        }
+        if partition.is_some() {
+            return Ok(xml);
+        }
+        let markup = format!("<partition>{PARTITION}</partition>");
+        // Replace a self-closing resource with a resource containing the partition.
+        let range = resource.range();
+        if xml[range.clone()].ends_with("/>") {
+            xml.replace_range(range.end - 2..range.end, &format!(">{markup}</resource>"));
+            return Ok(xml);
+        }
+        (range.end - "</resource>".len(), markup)
+    } else {
+        let devices = domain
+            .children()
+            .find(|node| node.has_tag_name("devices"))
+            .ok_or_else(|| io::Error::other("inactive domain XML lacks devices"))?;
+        (
+            devices.range().start,
+            format!("<resource><partition>{PARTITION}</partition></resource>\n  "),
+        )
+    };
+    xml.insert_str(offset, &markup);
+    Ok(xml)
 }
 
 fn available_xml(root: &Path, state: &Ledger, slot: &str) -> io::Result<PathBuf> {
@@ -353,8 +392,23 @@ fn same_definition(expected: Node<'_, '_>, actual: Node<'_, '_>) -> bool {
             let significant = |node: &Node<'_, '_>| {
                 node.is_element() || (node.is_text() && node.text().is_some_and(|text| !text.trim().is_empty()))
             };
-            let mut expected = expected.children().filter(significant);
-            let mut actual = actual.children().filter(significant);
+            // Libvirt may emit the top-level resource at a different position.
+            let resource = |node: &Node<'_, '_>| node.has_tag_name("resource");
+            let is_domain = expected.parent().is_some_and(|node| node.is_root()) && expected.has_tag_name("domain");
+            if is_domain {
+                let mut expected = expected.children().filter(resource);
+                let mut actual = actual.children().filter(resource);
+                loop {
+                    match (expected.next(), actual.next()) {
+                        (Some(a), Some(b)) if same_definition(a, b) => {}
+                        (None, None) => break,
+                        _ => return false,
+                    }
+                }
+            }
+            let ordered = |node: &Node<'_, '_>| significant(node) && !(is_domain && resource(node));
+            let mut expected = expected.children().filter(ordered);
+            let mut actual = actual.children().filter(ordered);
             loop {
                 match (expected.next(), actual.next()) {
                     (Some(a), Some(b)) if same_definition(a, b) => {}
