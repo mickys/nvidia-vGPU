@@ -202,6 +202,7 @@ impl SlotBackend for Backend<'_> {
             client: None,
             connect: Relay::client,
             package: self.options.package,
+            console_wait: None,
             deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
             foreign_change: Default::default(),
         };
@@ -231,6 +232,7 @@ impl SlotBackend for Backend<'_> {
                     after = child["domain_state_after"].as_str().unwrap_or("unknown").into();
                     return Ok((status, summary));
                 }
+                session.console_wait = Some(Duration::from_secs(120));
             }
             let status = session.child_call(&["child", "status", slot], 120)?;
             after = status["domain_state"]
@@ -269,6 +271,7 @@ impl SlotBackend for Backend<'_> {
                 self.options.cycle,
                 self.options.package.is_some(),
             );
+            let infra_kind = report.infra_kind.unwrap_or("runner-lost");
             runner_check = serde_json::to_value(report)?;
             if let Some(detail) = session.foreign_change.take() {
                 return Err(io::Error::new(
@@ -278,7 +281,7 @@ impl SlotBackend for Backend<'_> {
             }
             if verdict == Status::Infra {
                 session.infra(
-                    "runner-lost",
+                    infra_kind,
                     runner_check["cases"]
                         .as_array()
                         .and_then(|cases| cases.last())
@@ -416,6 +419,7 @@ fn capture_stop_veto_with<T: Read + Write>(
         client: None,
         connect,
         package: None,
+        console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
         foreign_change: Default::default(),
     };
@@ -433,6 +437,7 @@ struct Session<'a, 'job, T> {
     client: Option<Client<T>>,
     connect: Connect<T>,
     package: Option<&'a str>,
+    console_wait: Option<Duration>,
     deadline: Rc<Cell<Instant>>,
     foreign_change: std::cell::RefCell<Option<Value>>,
 }
@@ -648,6 +653,49 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
 
     fn close(&mut self) {
         self.client = None;
+    }
+
+    fn prepare_console(&mut self, hello: &mut Hello) -> io::Result<()> {
+        let Some(budget) = self.console_wait else {
+            return Ok(());
+        };
+        let original = self.deadline.get();
+        let limit = original.min(Instant::now() + budget);
+        self.deadline.set(limit);
+        let expired = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "autologon console desktop did not become ready",
+            )
+        };
+        let result = (|| {
+            loop {
+                self.check_interruption()?;
+                let remaining = limit.saturating_duration_since(Instant::now());
+                let timeout_ms = remaining.as_millis().min(5_000) as u64;
+                if timeout_ms == 0 {
+                    return Err(expired());
+                }
+                let desktop = self.call_ok("desktop", json!({"umd_name":"osvgpu-wddm-umd.dll"}), timeout_ms, None);
+                if Instant::now() >= limit {
+                    return Err(expired());
+                }
+                let desktop = desktop?.result;
+                if desktop["ready"] == true {
+                    let session = desktop["console_session"].as_u64().and_then(|id| id.try_into().ok());
+                    hello.session_ids.console =
+                        Some(session.ok_or_else(|| invalid("ready desktop has no console session ID"))?);
+                    return Ok(());
+                }
+                thread::sleep(
+                    limit
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(1)),
+                );
+            }
+        })();
+        self.deadline.set(original);
+        result
     }
 
     fn call(&mut self, call: Call, upload: Option<&[u8]>) -> Response {

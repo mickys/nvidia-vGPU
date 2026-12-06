@@ -25,6 +25,7 @@ struct Fixture<const EOF: bool> {
     reply: Cursor<Vec<u8>>,
     files: BTreeMap<String, Vec<u8>>,
     bad_put_receipt: bool,
+    desktop_polls: Option<usize>,
 }
 
 impl<const EOF: bool> Fixture<EOF> {
@@ -51,13 +52,22 @@ impl<const EOF: bool> Fixture<EOF> {
 
     fn exec(&mut self) -> Result<Value, ErrorCode> {
         let args = &self.request["args"];
-        if args["session"] == "interactive" {
-            return Err(ErrorCode::NoInteractiveSession);
-        }
+        let interactive = args["session"] == "interactive";
         let path = args["path"].as_str().unwrap();
         let argv = args["args"].as_array().unwrap();
-        let (exit, stdout, stderr): (u32, &[u8], &[u8]) = if path.ends_with("whoami.exe") {
+        if interactive
+            && !self
+                .desktop_polls
+                .is_some_and(|polls| polls >= 2 && path.ends_with("whoami.exe"))
+        {
+            return Err(ErrorCode::NoInteractiveSession);
+        }
+        let (exit, stdout, stderr): (u32, &[u8], &[u8]) = if interactive {
+            (0, b"vm\\micky\r\n", b"")
+        } else if path.ends_with("whoami.exe") {
             (0, b"nt authority\\system\r\n", b"")
+        } else if path.ends_with("schtasks.exe") {
+            return Err(ErrorCode::Io);
         } else if path.ends_with("findstr.exe") {
             if args["stdin"]["sha256"] != rounds_core::sha256(self.upload.as_slice()).unwrap() {
                 return Err(ErrorCode::DigestMismatch);
@@ -146,7 +156,17 @@ impl<const EOF: bool> Fixture<EOF> {
                 result["format"] = json!("evtx");
                 result
             }
-            "desktop" => json!({"ready":false}),
+            "desktop" => match &mut self.desktop_polls {
+                Some(polls) => {
+                    *polls += 1;
+                    if *polls >= 2 {
+                        json!({"ready":true, "console_session":1, "user":"micky"})
+                    } else {
+                        json!({"ready":false, "console_session":1, "user":null})
+                    }
+                }
+                None => json!({"ready":false}),
+            },
             "screenshot" => return Err(ErrorCode::NoInteractiveSession),
             "dumps" => {
                 let path = r"W:\rounds\fixture.dmp";
@@ -307,6 +327,7 @@ fn with_package<const EOF: bool, R>(
         client: None,
         connect: Fixture::<EOF>::connect,
         package: Some(&key),
+        console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
         foreign_change: Default::default(),
     };
@@ -759,6 +780,7 @@ fn cold_cycle_checks_pending_xid_before_power() {
                 client: None,
                 connect: Fixture::<false>::connect,
                 package: None,
+                console_wait: None,
                 deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
                 foreign_change: Default::default(),
             };
@@ -955,6 +977,54 @@ fn runner_check_error_summary_preserves_full_event() {
             let event = session.job.result_mut().infra_events.last().unwrap();
             assert_eq!(event.kind, "host-command-failed");
             assert_eq!(event.detail["message"], message);
+        },
+    );
+}
+
+#[test]
+fn cold_runner_check_waits_for_autologon_before_interactive_exec() {
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            session.console_wait = Some(Duration::from_secs(5));
+            session.connect = |_, tool, _, _| {
+                Client::connect(
+                    Fixture {
+                        desktop_polls: Some(0),
+                        ..Fixture::default()
+                    },
+                    tool,
+                    |_| Ok(()),
+                )
+            };
+            let (_, report) = suite::run(session, JOB, &"a".repeat(64), BUILD, false, false);
+            let report = serde_json::to_value(report).unwrap();
+            let interactive = &report["cases"][4];
+            assert_eq!(interactive["name"], "exec-interactive");
+            assert_eq!(interactive["status"], "pass", "{interactive}");
+        },
+    );
+}
+
+#[test]
+fn cold_runner_check_times_out_before_interactive_exec() {
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            session.console_wait = Some(Duration::from_millis(100));
+            WIRE_OPS.with(|ops| ops.borrow_mut().clear());
+            let (status, report) = suite::run(session, JOB, &"a".repeat(64), BUILD, false, false);
+            assert_eq!(status, Status::Infra);
+            assert_eq!(report.infra_kind, Some("timeout"));
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["cases"].as_array().unwrap().len(), 5);
+            assert_eq!(
+                report["cases"][4]["detail"],
+                "autologon console desktop did not become ready"
+            );
+            WIRE_OPS.with(|ops| assert_eq!(*ops.borrow(), ["hello", "adapters", "registry_get", "exec", "desktop"]));
         },
     );
 }
