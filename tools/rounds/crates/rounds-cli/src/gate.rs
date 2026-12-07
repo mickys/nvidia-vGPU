@@ -1505,7 +1505,7 @@ results = "exit"
 
     #[test]
     fn production_gate_shutdown_interrupts_suite_admission() {
-        let (_cleanup, state, exe) = gate_fixture("scheduler-shutdown", 1);
+        let (_cleanup, state, exe) = gate_fixture("suite-admission-shutdown", 1);
         fs::write(state.tmp().join("test-admission-cpu"), "5").unwrap();
         EXE_OVERRIDE.replace(Some(exe));
         EXECUTE_FIXTURE.replace(Some(ExecuteFixture {
