@@ -546,7 +546,8 @@ dest_kind = "tool-command"
 # Reviewed parity: PT-39-12.handoff.md and PT-39-12.review.md.
 dest_detail = "test_trial_receipt_uses_selected_package, test_nested_paths_and_received_hashes, test_flat_media_without_manifest, test_received_hash_failure_prevents_install, test_install_checks_hashes_first, test_matched_markers_require_inf_before_transfer, test_nested_requires_manifest, test_nested_hash_mismatch, test_flattened_nested_file, test_unlisted_top_level_file, test_disk_case_collision, test_manifest_case_collision, test_path_aliases_and_traversal, test_symlink_payload"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P02 (removed): rounds gen package (tools/rounds/crates/rounds-cli/src/gen/package*.rs) with C tests test_wddm_delivery.c/test_wddm_release.c; signed packages byte-identical to base"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_fence_notification.py"
@@ -577,12 +578,13 @@ path = "windrivers2/tests/test_wddm_release.py"
 kind = "py"
 lines = 159
 purpose = "Verify release packager compiler argument forwarding and staging refusals without signing."
-callers = ["make:test"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-39-13.handoff.md and PT-39-13.review.md.
 dest_detail = "recipe_one_golden, program_resolves_recorded_parent_components_physically, test_bad_staging_input, test_make_preserves_staging_words, test_named_stamps_and_normalized_interface, test_round_trip_repeated_whitespace_and_utf8_path, test_actual_make_producer_round_trip, test_release_stamp_includes_actual_tokens"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P02 (removed): rounds gen package (tools/rounds/crates/rounds-cli/src/gen/package*.rs) with C tests test_wddm_delivery.c/test_wddm_release.c; signed packages byte-identical to base"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_resource_handles.py"
@@ -902,22 +904,24 @@ path = "windrivers2/tools/check_wddm_media.py"
 kind = "py"
 lines = 150
 purpose = "Validate amd64 package contents and integrity before creating install media."
-callers = ["import:windrivers2/tests/test_wddm_delivery.py", "import:windrivers2/tools/package_wddm_wow64.py", "import:windrivers2/tools/w11_guest.py", "make:wddm-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WDDM media validation"
 owner_card = "PT-09"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): `tools/rounds/crates/rounds-cli/src/gen/package/media.rs` validates the INF, catalog, and optional manifest. `rounds child runner-check` retains guest delivery verification under P01."
 
 [[script]]
 path = "windrivers2/tools/check_wddm_version.py"
 kind = "py"
 lines = 48
 purpose = "Compare the packaged miniport's embedded file version with its INF."
-callers = ["import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WDDM package version validation"
 owner_card = "PT-06"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): `verify_version` in `tools/rounds/crates/rounds-cli/src/gen/package.rs`, with the existing paired INF/PE resource parser in `rounds_core::windows_version`."
 
 [[script]]
 path = "windrivers2/tools/check_window_drag.ps1"
@@ -1146,11 +1150,12 @@ path = "windrivers2/tools/gen_windows_version.py"
 kind = "py"
 lines = 99
 purpose = "Derive versioned INF and matching Windows VERSIONINFO resources from the authored INF."
-callers = ["import:windrivers2/tools/check_wddm_version.py", "make:$(BUILD)/%-version.rc", "make:$(BUILD)/wddm-version.inf", "make:$(BUILD)/wgl-version.rc"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Derive INF DriverVer and VERSIONINFO from the release version inputs."
 owner_card = "PT-06"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): Make calls the `windows-version` operation in `tools/rounds/crates/rounds-cli/src/gen/package.rs`, which uses the existing `rounds_core::windows_version` INF and RC transforms."
 
 [[script]]
 path = "windrivers2/tools/gen_wsi_profile_table.py"
@@ -1194,11 +1199,12 @@ path = "windrivers2/tools/package_wddm_release.py"
 kind = "py"
 lines = 237
 purpose = "Build, sign and authenticate the final WDDM release bytes."
-callers = ["import:windrivers2/tests/test_wddm_release.py", "import:windrivers2/tools/package_wddm_wow64.py", "import:windrivers2/tools/verify_vulkan_argv_record.py", "make:wddm-release"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Assemble and verify signed WDDM release media in the artifact pipeline."
 owner_card = "PT-09"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): `tools/rounds/crates/rounds-cli/src/gen/package/release.rs` keeps `make wddm-release`, clean Git export, named flags and Vulkan argv receipts, CMS authentication, and atomic publication."
 
 [[script]]
 path = "windrivers2/tools/package_wddm_wow64.py"
@@ -1209,7 +1215,8 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "WoW64 WDDM package staging"
 owner_card = "PT-09"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): `tools/rounds/crates/rounds-cli/src/gen/package/wow64.rs` stages the dual-bitness unsigned draft. It allows Windows DXGI/GDI32/USER32 imports specifically for the native Vulkan ICD, which the stock package now includes."
 
 [[script]]
 path = "windrivers2/tools/publish_nvos.sh"
@@ -1368,11 +1375,12 @@ path = "windrivers2/tools/stage_shader_compiler.py"
 kind = "py"
 lines = 134
 purpose = "Stage the Windows shader compiler while requiring a complete import closure."
-callers = ["import:windrivers2/tools/package_wddm_release.py", "import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WDDM package shader compiler staging"
 owner_card = "PT-09"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P02 (ported): `tools/rounds/crates/rounds-cli/src/gen/package/compiler.rs` stages DLLs, validates import closure and exports, and writes notices and the input manifest."
 
 [[script]]
 path = "windrivers2/tools/stage_wddm_offline.cmd"
@@ -1526,11 +1534,12 @@ path = "windrivers2/tools/verify_vulkan_argv_record.py"
 kind = "py"
 lines = 5
 purpose = "Validate the build's Vulkan argument receipt with the release packager parser."
-callers = ["make:wddm-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Vulkan ICD build argument receipt validation. Offline port in PT-39/PT-39-8.handoff.md; pending PT-09 package integration."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P02 (removed): rounds gen package (tools/rounds/crates/rounds-cli/src/gen/package*.rs) with C tests test_wddm_delivery.c/test_wddm_release.c; signed packages byte-identical to base"
 
 [[script]]
 path = "windrivers2/tools/verify_wow64_run.py"
