@@ -51,7 +51,9 @@ pub(super) fn retire(root: &Path, commands: &mut impl Commands, journal: &mut Jo
             .filter(|name| crate::base::base_id(name))
             .ok_or_else(|| io::Error::other("invalid retirement base ID"))?;
         let row = &journal.state[&id];
-        if pinned.contains(name) || row["external"] == true {
+        // A pin protects bases whose removal has not started. A started removal always completes:
+        // its directory may already be partial, so it can no longer serve as a parent (#574 review).
+        if (!removing && pinned.contains(name)) || row["external"] == true {
             continue;
         }
         let ledger_path = root.join("bases").join(name);

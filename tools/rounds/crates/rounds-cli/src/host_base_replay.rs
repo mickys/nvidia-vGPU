@@ -871,7 +871,7 @@ fn retention_keeps_pinned_recipe_parent_outside_newest_two() {
 }
 
 #[test]
-fn retention_rechecks_recipe_pins_on_resume() {
+fn retention_completes_a_started_removal_despite_a_later_pin() {
     let root = Temp::new();
     let root = root.0.as_path();
     let mut fake = retention_fixture(root, 1);
@@ -883,8 +883,8 @@ fn retention_rechecks_recipe_pins_on_resume() {
 
     let (exit, result) = publish_for_retention(root, &mut fake);
     assert_eq!(exit, 0, "{result}");
-    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removing");
-    assert!(root.join("bases/b0003/disk.qcow2").is_file());
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removed");
+    assert!(!root.join("bases/b0003").exists());
 }
 
 #[test]

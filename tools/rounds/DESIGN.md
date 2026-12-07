@@ -6303,7 +6303,7 @@ type = "REG_DWORD"                   # REG_DWORD | REG_SZ
   pending `build` entry whenever c00 is shut off (`:1503–1509`), as it is during step 11's copy. Test (PT-22/PT-29): a
   run job queued during a base build is not admitted until the base job ends. Mutant: only c01 leased (caught: the
   queued job is admitted).
-- **Recipe parent retention.** The coordinator configures Edi publish retention to preserve all deployed recipe parents through `pinned_bases` in `config.json` (base IDs, additional to `keep_bases`, checked also on resume; owner 2026-12-07 / #574).
+- **Recipe parent retention.** The coordinator configures Edi publish retention to preserve all deployed recipe parents through `pinned_bases` in `config.json` (base IDs, additional to `keep_bases`; owner 2026-12-07 / #574). A pin protects only bases whose removal has not started; a base already recorded `removing` is always removed, so pin every recipe parent before any publish.
 - **Windows build granularity.** `windows.build` pins `CurrentBuild` (26300 from archived #121 evidence; the
   `10.0.26100.9818` value in `d3d9-hal-caps.md` is a DLL file version and is not used). `CurrentBuild` is `REG_SZ`;
   the gate parses it as a decimal integer (anything else is a mismatch with `actual` the raw string) and compares it
