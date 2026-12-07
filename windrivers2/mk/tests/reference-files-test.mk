@@ -1,0 +1,6 @@
+.PHONY: reference-files-test
+reference-files-test: $(BUILD)/test_reference_files.exe
+
+$(BUILD)/test_reference_files.exe: tests/test_reference_files.c tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a Makefile mk/tests/reference-files-test.mk
+	@mkdir -p "$(@D)"
+	$(WINCC) -std=c17 -Wall -Wextra -Werror -O2 -static -Wl,--no-insert-timestamp -o "$@" "$<" "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
