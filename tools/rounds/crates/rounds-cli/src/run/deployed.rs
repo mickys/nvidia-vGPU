@@ -25,6 +25,7 @@ pub(crate) use host::Edi;
 #[cfg(test)]
 pub(crate) use host::{mutate_child_with, request_input, stop_fault};
 pub(crate) mod managed;
+mod prepare;
 
 #[derive(Deserialize)]
 struct Settings {
@@ -619,10 +620,58 @@ impl Backend for Deployment<'_> {
         })
     }
 
-    fn prepare(&self, _: &str, _: Option<&str>, _: Duration) -> io::Result<Child> {
-        // PT-18's public host CLI does not yet expose a reset and the binding
-        // metadata required to start a managed child safely.
-        Err(host::unsupported("PT-18 host child preparation is unavailable"))
+    fn prepare(&self, slot: &str, job: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
+        let edi = &self.settings.edi;
+        prepare::child(slot, artifact, timeout, |args, timeout| match args {
+            ["child", "reset", slot] => {
+                job.catch_up_host_journal()?;
+                let release = job.audit_slot_reset(slot)?;
+                let reply = edi.mutate_child(self.state, slot, "reset", release.as_deref(), timeout)?;
+                if reply.exit == 0 {
+                    job.record_slot_reset(slot);
+                }
+                Ok(reply)
+            }
+            ["base", "list"] => edi.request(args, &[], timeout),
+            _ => {
+                job.catch_up_host_journal()?;
+                if job.cancellation_requested()? || job.host_interruption_requested()? {
+                    return Err(io::Error::other("child preparation interrupted"));
+                }
+                edi.child_request(self.state, slot, args, timeout)
+            }
+        })
+    }
+
+    fn start_prepared(&self, slot: &str, job: &mut Job<'_>, _: Duration) -> io::Result<(Status, String)> {
+        let edi = &self.settings.edi;
+        let since = job.slot_journal_since(slot).to_owned();
+        let lease = queue::LeasedSlot {
+            slot: slot.into(),
+            reset: false,
+        };
+        let outcome = boot::start_leased(
+            self.state,
+            &mut |args, timeout| match args {
+                ["child", "stop", slot, modes @ ..] => {
+                    edi.stop_request(self.state, slot, &since, modes.first().copied(), timeout)
+                }
+                ["child", ..] => edi.child_request(self.state, slot, args, timeout),
+                _ => edi.request(args, &[], timeout),
+            },
+            &lease,
+            job,
+        )?;
+        job.result_mut().block.remove("child");
+        Ok(outcome)
+    }
+
+    fn observe_prepared(&self, child: &mut Child, runner: &mut Client<Self::Transport>) -> io::Result<()> {
+        let adapters = runner
+            .call("adapters", json!({}), 30_000, Default::default(), |_| Ok(()))?
+            .map_err(|refusal| io::Error::other(refusal.message))?;
+        child.instance_id = crate::runner_check::nvidia_instance(&adapters)?.to_owned();
+        Ok(())
     }
 
     fn verified_browsers(&self, child: &Child, timeout: Duration) -> io::Result<rounds_core::base::Browsers> {
@@ -638,12 +687,7 @@ impl Backend for Deployment<'_> {
         if reply.exit != 0 {
             return Err(io::Error::other("cannot read recorded base browser pins"));
         }
-        let base = reply.data["bases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|row| row["base_id"] == child.base_id && row["recorded"] == true)
-            .ok_or_else(|| invalid("leased base missing from recorded bases"))?;
+        let base = crate::runner_check::recorded_base(&reply.data, &child.base_id)?;
         match base.pointer("/components/browsers") {
             Some(browsers) => Ok(serde_json::from_value(browsers.clone())?),
             None => Ok(rounds_core::base::Browsers::default()),
@@ -654,7 +698,7 @@ impl Backend for Deployment<'_> {
         let reply = self
             .settings
             .edi
-            .request(&["snapshot", "create", slot, key], &[], timeout)?;
+            .child_request(self.state, slot, &["snapshot", "create", slot, key], timeout)?;
         if reply.exit != 0 || reply.data["found"] != true {
             return Err(io::Error::other(
                 reply
@@ -683,8 +727,25 @@ impl Backend for Deployment<'_> {
         host::connect(&self.settings.edi, slot, tool_id, timeout)
     }
 
-    fn pull_evidence(&self, _: &str, _: Duration) -> io::Result<Vec<PulledEvidence>> {
-        Err(io::Error::other("PT-18 host evidence pull is unavailable"))
+    fn pull_guest_evidence(
+        &self,
+        runner: &mut Client<Self::Transport>,
+        timeout: Duration,
+    ) -> io::Result<Vec<PulledEvidence>> {
+        prepare::pull_evidence(&runner.hello.clone(), timeout, |call, deadline, payload| {
+            runner
+                .call_bounded(
+                    call.op,
+                    call.args,
+                    call.timeout_ms,
+                    deadline,
+                    rounds_core::runner_client::Transfers {
+                        payload: Some(payload),
+                        ..Default::default()
+                    },
+                )?
+                .map_err(|refusal| io::Error::other(refusal.message))
+        })
     }
 }
 

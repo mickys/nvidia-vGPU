@@ -509,6 +509,46 @@ pub fn status(commands: &mut impl Commands, state: &Ledger, slot: &str) -> io::R
     })
 }
 
+/// Read the host fields attached to a leased child's binding.
+pub fn binding_host(commands: &mut impl Commands, root: &Path, slot: &str) -> io::Result<crate::result::BoundHost> {
+    let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let uuid = config["slots"][slot]["mdev"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("missing slot mdev"))?;
+    let argv = ["mdevctl", "list", "-d"];
+    let devices = checked_output(commands.run_with_timeout(&argv, Duration::from_secs(10))?, &argv)?;
+    let mdev_type = devices
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != uuid {
+                return None;
+            }
+            fields.nth(1).filter(|kind| kind.starts_with("nvidia-"))
+        })
+        .ok_or_else(|| io::Error::other("missing NVIDIA mdev type"))?;
+    let argv = [
+        "nvidia-smi",
+        "--query-gpu=driver_version",
+        "--format=csv,noheader,nounits",
+    ];
+    let versions = checked_output(commands.run_with_timeout(&argv, Duration::from_secs(10))?, &argv)?;
+    let mut lines = versions.lines().map(str::trim);
+    let version = lines
+        .next()
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| io::Error::other("missing NVIDIA driver version"))?;
+    if lines.any(|line| line != version) {
+        return Err(io::Error::other("NVIDIA driver versions differ"));
+    }
+    // The vGPU Manager release for the Linux host is identified by its NVIDIA driver version.
+    Ok(crate::result::BoundHost {
+        nvidia_driver_version: version.into(),
+        vgpu_manager_version: version.into(),
+        mdev_type: mdev_type.into(),
+    })
+}
+
 /// Sample while the caller holds the host slot lock. Missing disks are part
 /// of the identity too, including on a slot that has never been reset.
 pub fn child_fingerprint(

@@ -247,13 +247,7 @@ impl SlotBackend for Backend<'_> {
                 .and_then(|base| base.strip_prefix("base/"))
                 .ok_or_else(|| invalid("child base missing"))?;
             let bases = host_call(&["base", "list"], 120)?;
-            let components = bases["bases"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|base| base["base_id"] == base_id)
-                .map(|base| &base["components"])
-                .ok_or_else(|| invalid("recorded child base missing"))?;
+            let components = &recorded_base(&bases, base_id)?["components"];
             let sha = components["runner_sha256"]
                 .as_str()
                 .ok_or_else(|| invalid("base lacks a runner digest"))?;
@@ -760,6 +754,29 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
     }
 }
 
+pub(crate) fn recorded_base<'a>(bases: &'a Value, id: &str) -> io::Result<&'a Value> {
+    bases["bases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["base_id"] == id && row["recorded"] == true)
+        .ok_or_else(|| invalid("recorded child base missing"))
+}
+
+pub(crate) fn nvidia_instance(adapters: &Value) -> io::Result<&str> {
+    adapters["adapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|adapter| {
+            adapter["vendor_id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case("10de"))
+        })
+        .and_then(|adapter| adapter["instance_id"].as_str())
+        .ok_or_else(|| invalid("NVIDIA instance missing"))
+}
+
 fn verify_installed_hashes(files: &[Value], paths: &[&str], actual: &[Value]) -> io::Result<()> {
     if actual.len() != paths.len()
         || !actual.iter().zip(paths).all(|(entry, path)| {
@@ -907,17 +924,7 @@ impl<T: Read + Write> Session<'_, '_, T> {
             return Err(io::Error::other("published INF missing"));
         }
         let adapters = self.call_ok("adapters", json!({}), 30_000, None)?;
-        let instance = adapters.result["adapters"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|adapter| {
-                adapter["vendor_id"]
-                    .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case("10de"))
-            })
-            .and_then(|adapter| adapter["instance_id"].as_str())
-            .ok_or_else(|| invalid("NVIDIA instance missing"))?;
+        let instance = nvidia_instance(&adapters.result)?;
         let driver = self.call_ok("driver_files", json!({"instance_id":instance}), 120_000, None)?;
         let sys = driver.result["sys_path"]
             .as_str()

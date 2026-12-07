@@ -424,13 +424,16 @@ fn guarded_dispatch(
     expected: Option<&str>,
 ) -> io::Result<(u8, Value)> {
     let (slot, timeout, read_only) = match args {
-        ["child", "status" | "permit-scope", slot] => (*slot, Duration::from_secs(30), true),
+        ["child", "status", slot, "--binding"] | ["child", "status" | "permit-scope", slot] => {
+            (*slot, Duration::from_secs(30), true)
+        }
         [
             "child",
             action @ ("reset" | "start" | "stop" | "release"),
             slot,
             options @ ..,
         ] => (*slot, child_timeout(action, options), false),
+        ["snapshot", "create" | "restore", slot, _] => (*slot, Duration::from_secs(900), false),
         ["slot", "define", "--slot", slot, "--job", _] => (*slot, Duration::from_secs(120), false),
         _ => {
             return Err(io::Error::new(
@@ -665,7 +668,9 @@ fn dispatch_inner(
             };
             let timeout = Duration::from_secs(timeout);
             let dir = lifecycle::slot_dir(root, slot)?;
-            let _slot = lifecycle::lock(&dir.join("slot.json"), timeout, cancelled)?;
+            let _slot = (!slot_locked)
+                .then(|| lifecycle::lock(&dir.join("slot.json"), timeout, cancelled))
+                .transpose()?;
             let _ledger = lifecycle::lock(&root.join("ledger.lock"), timeout, cancelled)?;
             let mut journal = lifecycle::Journal::open(root)?;
             let mut commands = Cancellable {
@@ -689,13 +694,17 @@ fn dispatch_inner(
             let state = lifecycle::read_state(root)?;
             Ok((0, json!(permit::Scope::read(&state, slot))))
         }
-        ["child", "status", slot] if host::SLOTS.contains(slot) => {
+        ["child", "status", slot, rest @ ..] if host::SLOTS.contains(slot) && matches!(rest, [] | ["--binding"]) => {
             let lock_slot = if *slot == "c00" { "c01" } else { slot };
             let dir = lifecycle::slot_dir(root, lock_slot)?;
             let _slot = (!slot_locked)
                 .then(|| lifecycle::lock(&dir.join("slot.json"), Duration::from_secs(30), cancelled))
                 .transpose()?;
-            host::status(commands, &lifecycle::read_state(root)?, slot).map(|status| (0, json!(status)))
+            let mut status = json!(host::status(commands, &lifecycle::read_state(root)?, slot)?);
+            if rest == ["--binding"] {
+                status["host"] = json!(host::binding_host(commands, root, slot)?);
+            }
+            Ok((0, status))
         }
         ["child", "status", _] => Err(io::Error::other("unsupported host command")),
         ["base", "list"] => fs::read_to_string(root.join("ledger.jsonl"))

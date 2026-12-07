@@ -556,7 +556,7 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(package)
     }
 
-    fn prepare(&self, slot: &str, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
+    fn prepare(&self, slot: &str, _: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         assert_eq!(slot, "c01");
         assert_eq!(timeout, Duration::from_secs(if artifact.is_some() { 900 } else { 300 }));
         let key = artifact.map(|artifact| snapshot_key(artifact, self.base)).transpose()?;
