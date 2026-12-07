@@ -94,8 +94,23 @@ fn objdump(tool: &OsStr, path: &Path) -> io::Result<String> {
 }
 
 fn umd(path: &Path, kind: DriverExports) -> io::Result<()> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let tool = [
+        "llvm-readobj",
+        "llvm-readobj-22",
+        "llvm-readobj-21",
+        "llvm-readobj-20",
+        "llvm-readobj-19",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        std::env::split_paths(&search)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
+    .ok_or_else(|| invalid("llvm-readobj is required to verify driver exports"))?;
     let report = inspect(
-        OsStr::new("llvm-readobj"),
+        tool.as_os_str(),
         &[
             OsStr::new("--coff-exports"),
             OsStr::new("--file-headers"),
@@ -103,6 +118,17 @@ fn umd(path: &Path, kind: DriverExports) -> io::Result<()> {
         ],
     )?;
     check_driver_exports(path, kind, &report)
+}
+
+fn check_native_imports(report: &str, name: &str, package_dlls: &[&str]) -> io::Result<()> {
+    let mut allowed = package_dlls.to_vec();
+    if name == "osvgpu-vulkan-icd.dll" {
+        // This ICD uses Windows' DXGI and window-system DLLs. Keep that
+        // exception local to the ICD so missing compiler dependencies fail.
+        allowed.extend(["dxgi.dll", "gdi32.dll", "user32.dll"]);
+    }
+    compiler::validate_report(report, "pei-x86-64", name, &allowed, true)?;
+    Ok(())
 }
 
 pub(super) fn prepare(
@@ -134,7 +160,7 @@ pub(super) fn prepare(
         .collect::<Vec<_>>();
     for name in &native_dlls {
         let report = objdump(objdump_tool, &native.join(name))?;
-        compiler::validate_report(&report, "pei-x86-64", name, &native_dlls, true)?;
+        check_native_imports(&report, name, &native_dlls)?;
     }
     umd(&native.join(UMD), DriverExports::Umd)?;
     umd(&x86.join(UMD), DriverExports::Wow64Umd)?;
@@ -240,6 +266,13 @@ mod tests {
             include_str!("../../../../../tests/fixtures/wddm-package/wow64.inf")
         );
         assert!(draft_inf(&STOCK_INF.replace("DelReg=", "Unexpected=")).is_err());
+    }
+
+    #[test]
+    fn native_icd_can_import_windows_graphics_libraries() {
+        let report = "file format pei-x86-64\nDLL Name: dxgi.dll\nDLL Name: GDI32.dll\nDLL Name: USER32.dll\n";
+        assert!(check_native_imports(report, "osvgpu-vulkan-icd.dll", &[]).is_ok());
+        assert!(check_native_imports(report, "osvgpu-wddm-umd.dll", &[]).is_err());
     }
 
     #[test]
