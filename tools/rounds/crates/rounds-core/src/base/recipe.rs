@@ -232,20 +232,21 @@ mod tests {
 
     #[test]
     fn production_recipe_requires_installed_runner_tool_id() {
-        let source = include_str!("../../../../bases/b0009-runner.toml");
-        let ready = Recipe::parse("b0009-runner", source).unwrap();
+        let source = include_str!("../../../../bases/b0020-runner.toml");
+        let ready = Recipe::parse("b0020-runner", source).unwrap();
+        assert_eq!(ready.parent(), "b0020");
         assert_eq!(ready.runner_tool_id(), "b410052a1e8797c75d23820f31852e983b021f73");
 
         let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
         let placeholder = r#"tool_id = "<verified installed PT-19 tool ID>""#;
         for invalid in [placeholder, ""] {
             let fixture = source.replace(&runner_pin, invalid);
-            let error = Recipe::parse("b0009-runner", &fixture).unwrap_err();
+            let error = Recipe::parse("b0020-runner", &fixture).unwrap_err();
             assert!(error.to_string().contains("runner.tool_id"));
         }
 
         let wire = ready.canonical().unwrap();
-        assert!(Recipe::parse_canonical("../b0009-runner", &wire).is_err());
+        assert!(Recipe::parse_canonical("../b0020-runner", &wire).is_err());
         assert_eq!(
             Recipe::parse_canonical("another-name", &wire)
                 .unwrap()

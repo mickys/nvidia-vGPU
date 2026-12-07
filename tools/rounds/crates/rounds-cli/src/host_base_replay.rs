@@ -508,9 +508,13 @@ impl Host for ReplayHost<'_> {
 }
 
 fn run_adapter(root: &Path, fake: &mut Fake, publish: bool) -> rounds_core::base::build::Completion {
+    run_recipe(root, fake, publish, BASE_FIXTURE)
+}
+
+fn run_recipe(root: &Path, fake: &mut Fake, publish: bool, source: &str) -> rounds_core::base::build::Completion {
     let iso = root.join("support.iso");
     fs::write(&iso, b"fake support").unwrap();
-    let toml = BASE_FIXTURE
+    let toml = source
         .replace("/mnt/support/virtio-win-0.1.302.iso", iso.to_str().unwrap())
         .replace(
             "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d",
@@ -812,6 +816,75 @@ fn retention_keeps_current_with_zero_count() {
     assert_eq!(state["base/b0004"]["op"], "published");
     assert!(root.join("bases/b0004/disk.qcow2").is_file());
     assert_eq!(state["base/b0003"]["op"], "removed");
+}
+
+fn pin_retention_parent(root: &Path, parent: &str) {
+    let path = root.join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["pinned_bases"] = json!([parent]);
+    fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn retention_keeps_pinned_recipe_parent_outside_newest_two() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    fixture(root);
+    fs::rename(root.join("bases/b0003"), root.join("bases/b0009")).unwrap();
+    let record = root.join("bases/b0009/base.json");
+    fs::write(&record, fs::read_to_string(&record).unwrap().replace("b0003", "b0009")).unwrap();
+    let ledger = root.join("ledger.jsonl");
+    fs::write(&ledger, fs::read_to_string(&ledger).unwrap().replace("b0003", "b0009")).unwrap();
+    pin_retention_parent(root, "b0009");
+
+    let mut journal = lifecycle::Journal::open(root).unwrap();
+    for base in ["b0009", "b0015", "b0016", "b0019"] {
+        let path = root.join("bases").join(base);
+        if matches!(base, "b0016" | "b0019") {
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("disk.qcow2"), "flattened").unwrap();
+        }
+        let mut fields = json!({"path": path});
+        if base == "b0019" {
+            fields["parent"] = json!("base/b0009");
+        }
+        journal
+            .append("base", &format!("base/{base}"), "published", fields)
+            .unwrap();
+    }
+    drop(journal);
+
+    let (mut fake, thread) = with_runner(root, false);
+    let result = run_recipe(root, &mut fake, true, &BASE_FIXTURE.replace("b0003", "b0009"));
+    thread.join().unwrap().unwrap();
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    let state = lifecycle::read_state(root).unwrap();
+    assert_eq!(state["base/b0020"]["parent"], "base/b0009");
+    for base in ["b0009", "b0019", "b0020"] {
+        assert_eq!(state[&format!("base/{base}")]["op"], "published", "{base}");
+        assert!(root.join("bases").join(base).join("disk.qcow2").is_file(), "{base}");
+    }
+    for base in ["b0015", "b0016"] {
+        assert_eq!(state[&format!("base/{base}")]["op"], "removed", "{base}");
+        assert!(!root.join("bases").join(base).exists(), "{base}");
+    }
+}
+
+#[test]
+fn retention_rechecks_recipe_pins_on_resume() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    lifecycle::Journal::open(root)
+        .unwrap()
+        .append("base", "base/b0003", "removing", json!({}))
+        .unwrap();
+    pin_retention_parent(root, "b0003");
+
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removing");
+    assert!(root.join("bases/b0003/disk.qcow2").is_file());
 }
 
 #[test]

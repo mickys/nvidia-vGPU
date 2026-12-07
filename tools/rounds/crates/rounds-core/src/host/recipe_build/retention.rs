@@ -13,6 +13,13 @@ pub(super) fn retire(root: &Path, commands: &mut impl Commands, journal: &mut Jo
         Some(value) => serde_json::from_value::<usize>(value.clone())?,
     }
     .max(1);
+    let pinned = match config.get("pinned_bases") {
+        None => BTreeSet::new(),
+        Some(value) => serde_json::from_value::<BTreeSet<String>>(value.clone())?,
+    };
+    if pinned.iter().any(|id| !crate::base::base_id(id)) {
+        return Err(io::Error::other("invalid base ID in pinned_bases"));
+    }
     let mut published: Vec<_> = journal
         .state
         .iter()
@@ -44,7 +51,7 @@ pub(super) fn retire(root: &Path, commands: &mut impl Commands, journal: &mut Jo
             .filter(|name| crate::base::base_id(name))
             .ok_or_else(|| io::Error::other("invalid retirement base ID"))?;
         let row = &journal.state[&id];
-        if row["external"] == true {
+        if pinned.contains(name) || row["external"] == true {
             continue;
         }
         let ledger_path = root.join("bases").join(name);

@@ -1,5 +1,5 @@
 schema = "rounds.base-recipe/1"
-parent = "b0009"
+parent = "b0020"
 registry = []
 disable_notifications = true
 
