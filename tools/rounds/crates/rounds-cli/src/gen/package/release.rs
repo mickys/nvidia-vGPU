@@ -126,10 +126,13 @@ pub(super) fn package(options: &[OsString]) -> io::Result<()> {
     {
         return Err(invalid("a release requires a clean tracked Git checkout"));
     }
+    let root = inspect(OsStr::new("git"), &["rev-parse", "--show-toplevel"].map(OsStr::new))?;
+    let root = Path::new(root.trim_end_matches('\n'));
     let subtree = format!("{revision}:windrivers2");
-    let tracked = inspect(
+    let tracked = run_command(
         OsStr::new("git"),
         &[OsStr::new("ls-tree"), OsStr::new("-r"), OsStr::new(&subtree)],
+        Some(root),
     )?;
     if tracked
         .lines()
@@ -147,7 +150,7 @@ pub(super) fn package(options: &[OsString]) -> io::Result<()> {
     let source = scratch.0.join("source");
     let source_tar = scratch.0.join("source.tar");
     fs::create_dir(&source)?;
-    inspect(
+    run_command(
         OsStr::new("git"),
         &[
             OsStr::new("archive"),
@@ -156,6 +159,7 @@ pub(super) fn package(options: &[OsString]) -> io::Result<()> {
             source_tar.as_os_str(),
             OsStr::new(&subtree),
         ],
+        Some(root),
     )?;
     run_command(
         OsStr::new("tar"),
