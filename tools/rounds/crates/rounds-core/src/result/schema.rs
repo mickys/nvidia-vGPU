@@ -772,6 +772,7 @@ fn check_inventory(job_dir: &Path, known: &BTreeSet<&str>) -> io::Result<Vec<Bad
         .collect())
 }
 
+#[cfg(unix)]
 pub(crate) fn recover_evidence(job_dir: &Path, evidence: &mut Vec<Evidence>) -> io::Result<()> {
     let known: BTreeSet<_> = evidence.iter().map(|entry| entry.path.as_str()).collect();
     let mut files = evidence_files(job_dir)?;
