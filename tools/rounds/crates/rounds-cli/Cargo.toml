@@ -30,3 +30,7 @@ harness = false
 [[test]]
 name = "quarantine_release_cli"
 harness = false
+
+[[example]]
+name = "pnp_qualification"
+test = true
