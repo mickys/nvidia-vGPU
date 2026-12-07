@@ -158,7 +158,10 @@ impl Commands for Fake {
             .into(),
             ["qemu-img", "info", "-U", "--output=json", path] => {
                 let name = Path::new(path).file_name().unwrap();
-                json!({"full-backing-filename":self.0.join("bases/b0003").join(name)}).to_string()
+                let backing = fs::read_to_string(Path::new(path).with_extension("backing"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| self.0.join("bases/b0003").join(name));
+                json!({"full-backing-filename":backing}).to_string()
             }
             ["virsh", "dumpxml", "vgpu-round-c04"] => concat!(
                 "<domain><devices><channel type='unix'><source mode='bind' path='/proc/self/cwd/r'/>",
@@ -170,8 +173,24 @@ impl Commands for Fake {
                 fs::remove_file(self.0.join("running"))?;
                 String::new()
             }
-            ["qemu-img", "create", .., target] => {
+            ["qemu-img", "create", .., "-b", backing, target] => {
                 fs::write(target, b"reset")?;
+                fs::write(Path::new(target).with_extension("backing"), backing)?;
+                String::new()
+            }
+            [
+                "qemu-img",
+                "rebase",
+                "-f",
+                "qcow2",
+                "-F",
+                "qcow2",
+                "-b",
+                backing,
+                target,
+            ] => {
+                assert!(Path::new(target).is_file());
+                fs::write(Path::new(target).with_extension("backing"), backing)?;
                 String::new()
             }
             ["chown" | "systemctl", ..] => String::new(),
@@ -282,6 +301,56 @@ fn documented_host_entry_completes_signed_reset() {
     let reset = host.mutate(SLOT, "reset", None, Some(&expected), TIMEOUT).unwrap();
     assert_eq!(reset.exit, 0, "{reset:?}");
     assert_eq!(fs::read(host.0.join("slots/c04/disk.qcow2")).unwrap(), b"reset");
+}
+
+#[test]
+fn signed_reset_adopts_current_base_and_keeps_work_disk_contents() {
+    for published in [None, Some("b0004")] {
+        let host = HostFixture::new();
+        host.configure_signer();
+        let slot = host.0.join("slots/c04");
+        fs::write(slot.join("disk.qcow2"), b"pre-reset").unwrap();
+        fs::write(slot.join("work.qcow2"), b"retained").unwrap();
+        let expected = baseline(&host).unwrap();
+        let base = published.unwrap_or("b0003");
+        let template = host.0.join("bases").join(base);
+        if published.is_some() {
+            fs::create_dir(&template).unwrap();
+            fs::write(template.join("nvram.fd"), b"new nvram").unwrap();
+            fs::write(template.join("tpm-state"), b"new tpm").unwrap();
+            lifecycle::Journal::open(&host.0)
+                .unwrap()
+                .append("base", "base/b0004", "published", json!({}))
+                .unwrap();
+        }
+
+        let scope = host.request(&["child", "permit-scope", SLOT], TIMEOUT).unwrap();
+        assert_eq!(scope.data["reset_base"], format!("base/{base}"));
+        let reset = host.mutate(SLOT, "reset", None, Some(&expected), TIMEOUT).unwrap();
+        assert_eq!(reset.exit, 0, "{reset:?}");
+        let state = lifecycle::read_state(&host.0).unwrap();
+        assert_eq!(state["child/rounds/c04"]["base"], format!("base/{base}"));
+        assert_eq!(fs::read(slot.join("disk.qcow2")).unwrap(), b"reset");
+        assert_eq!(fs::read(slot.join("work.qcow2")).unwrap(), b"retained");
+        assert_eq!(slot.join("work.backing").exists(), published.is_some());
+        assert_eq!(
+            fs::read(slot.join("nvram.fd")).unwrap(),
+            fs::read(template.join("nvram.fd")).unwrap()
+        );
+        assert_eq!(
+            fs::read(slot.join("tpm-state")).unwrap(),
+            fs::read(template.join("tpm-state")).unwrap()
+        );
+        let fingerprint: Value = serde_json::from_str(reset.data["edi_fingerprint"].as_str().unwrap()).unwrap();
+        for (disk, name) in ["disk.qcow2", "work.qcow2"].into_iter().enumerate() {
+            assert_eq!(
+                fingerprint["disks"][disk]["identity"]["backing"],
+                json!(template.join(name))
+            );
+        }
+        let status = host.request(&["child", "status", SLOT], TIMEOUT).unwrap();
+        assert_eq!(status.data["child"]["base"], format!("base/{base}"));
+    }
 }
 
 #[test]
