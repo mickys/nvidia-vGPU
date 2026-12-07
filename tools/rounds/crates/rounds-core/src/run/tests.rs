@@ -170,6 +170,7 @@ enum Case {
     InstallFailed,
     EventlogQueryFailed,
     EventlogBadDigest,
+    ScreenshotFailed,
     Binding,
     InfBinding,
     EmptyInf,
@@ -556,7 +557,7 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(package)
     }
 
-    fn prepare(&self, slot: &str, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
+    fn prepare(&self, slot: &str, _: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         assert_eq!(slot, "c01");
         assert_eq!(timeout, Duration::from_secs(if artifact.is_some() { 900 } else { 300 }));
         let key = artifact.map(|artifact| snapshot_key(artifact, self.base)).transpose()?;
@@ -763,6 +764,15 @@ impl<'a> Backend for &'a Fake<'a> {
         }
         self.lifecycle(slot, Lifecycle::Stop, timeout)?;
         Ok(None)
+    }
+
+    fn pull_guest_evidence(&self, _: &mut Client<Self::Transport>, _: Duration) -> io::Result<Vec<PulledEvidence>> {
+        if self.case == Case::ScreenshotFailed {
+            assert!(self.running.load(Ordering::Relaxed));
+            self.calls.lock().unwrap().push("screenshot".into());
+            return Err(io::Error::other("screenshot refused"));
+        }
+        Ok(Vec::new())
     }
 
     fn pull_evidence(&self, _: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
@@ -1647,6 +1657,11 @@ collectors = ["dwm_soak"]
         let event_log = "evidence/guest/eventlog/System.evtx";
         assert!(written.evidence.iter().all(|entry| entry.path != event_log));
         assert!(!path.join(event_log).exists());
+        if case == Case::EventlogBadDigest {
+            let runner_log = "evidence/guest/runner.jsonl";
+            assert!(written.evidence.iter().any(|entry| entry.path == runner_log));
+            assert!(path.join(runner_log).is_file());
+        }
     }
     let calls = fake.calls.lock().unwrap();
     if let Case::Firefox(case) = case {
@@ -2084,6 +2099,40 @@ const NORMAL: &[&str] = &[
     "Stop",
     "PullEvidence",
 ];
+
+#[test]
+fn runner_hello_survives_screenshot_failure_and_final_stop() {
+    with_run_state(|state| {
+        let mut calls = NORMAL.to_vec();
+        calls.insert(calls.len() - 2, "screenshot");
+        let result = check_run_in_state(
+            state,
+            Case::ScreenshotFailed,
+            Status::Infra,
+            TestStatus::Pass,
+            &["runner-lost"],
+            &calls,
+            ("b0003", true, None),
+        );
+        let relative = "evidence/guest/runner.jsonl";
+        assert!(
+            result
+                .evidence
+                .iter()
+                .any(|entry| entry.path == relative && entry.kind == "log")
+        );
+        let path = state.path(format!("runs/{}/{relative}", result.job_id)).unwrap();
+        let log: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(log["hello"]["boot_id"], format!("{:032x}", 1));
+        assert_eq!(log["hello"]["runner_sha256"], DIGEST);
+        assert!(
+            result
+                .infra_events
+                .iter()
+                .any(|event| event.step == "guest-evidence" && event.detail["message"] == "screenshot refused")
+        );
+    });
+}
 
 #[test]
 fn snapshot_reuse_skips_install_and_preserves_verdict() {

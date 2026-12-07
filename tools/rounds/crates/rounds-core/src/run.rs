@@ -294,7 +294,20 @@ pub trait Backend: Sync {
     }
     fn gate_passed(&self, spec: &Pending) -> io::Result<bool>;
     fn artifact(&self, job: &mut Job<'_>, plan: &Plan, timeout: Duration) -> io::Result<Package>;
-    fn prepare(&self, slot: &str, snapshot_artifact: Option<&str>, timeout: Duration) -> io::Result<Child>;
+    fn prepare(
+        &self,
+        slot: &str,
+        job: &mut Job<'_>,
+        snapshot_artifact: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<Child>;
+    fn start_prepared(&self, slot: &str, _job: &mut Job<'_>, timeout: Duration) -> io::Result<(Status, String)> {
+        self.lifecycle(slot, Lifecycle::Start, timeout)?;
+        Ok((Status::Pass, String::new()))
+    }
+    fn observe_prepared(&self, _child: &mut Child, _runner: &mut Client<Self::Transport>) -> io::Result<()> {
+        Ok(())
+    }
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn stop(&self, slot: &str, _since: &str, timeout: Duration) -> io::Result<Option<crate::host::xid::StopFault>> {
@@ -328,7 +341,16 @@ pub trait Backend: Sync {
             "qualification collector unavailable",
         ))
     }
-    fn pull_evidence(&self, slot: &str, timeout: Duration) -> io::Result<Vec<PulledEvidence>>;
+    fn pull_evidence(&self, _slot: &str, _timeout: Duration) -> io::Result<Vec<PulledEvidence>> {
+        Ok(Vec::new())
+    }
+    fn pull_guest_evidence(
+        &self,
+        _runner: &mut Client<Self::Transport>,
+        _timeout: Duration,
+    ) -> io::Result<Vec<PulledEvidence>> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct Dispatcher<'a, B> {
@@ -545,6 +567,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 self.reconnect_for_incident();
             }
             self.collect_available_logs();
+            let guest = self.pull_guest_evidence();
             let stop = self.final_stop(interrupted);
             self.runner = None;
             let pull = if self.block.quarantine.is_none() {
@@ -552,7 +575,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             } else {
                 Ok(())
             };
-            if let Err(error) = stop.and(pull) {
+            if let Err(error) = stop.and(guest).and(pull) {
                 outcome = Err(error);
             }
         }
@@ -666,13 +689,14 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let snapshot_artifact = (!reset && !self.block.cold).then_some(package.artifact.key.as_str());
         let child = self.dispatch.backend.prepare(
             self.slot,
+            self.job,
             snapshot_artifact,
             Duration::from_secs(if snapshot_artifact.is_some() { 900 } else { 300 }),
         );
         self.child_touched = !child
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported);
-        let child = self.io_step("child-prepare", start, child, "host-command-failed")?;
+        let mut child = self.io_step("child-prepare", start, child, "host-command-failed")?;
         let key = snapshot_key(&package.artifact.key, &child.base_id)?;
         let restored = child.snapshot.as_ref().is_some_and(|snapshot| snapshot.used);
         if restored && (reset || self.block.cold || child.snapshot.as_ref().unwrap().key != key) {
@@ -683,7 +707,35 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if !restored {
             self.job.record_slot_reset(self.slot);
         }
-        self.lifecycle("child-start", Lifecycle::Start, true, None)?;
+        self.boundary("child-start")?;
+        let start = Instant::now();
+        let boot = self
+            .dispatch
+            .backend
+            .start_prepared(self.slot, self.job, Lifecycle::Start.timeout());
+        let (status, summary) = match boot {
+            Ok(outcome) => {
+                self.timing("child-start", start, outcome.0);
+                outcome
+            }
+            Err(error) => self.io_step("child-start", start, Err(error), "host-command-failed")?,
+        };
+        if status != Status::Pass {
+            if status == Status::Quarantined {
+                self.block.quarantine = Some(result::Quarantine {
+                    reason: if summary == "foreign-change" {
+                        result::QuarantineReason::ForeignChange
+                    } else {
+                        result::QuarantineReason::UncertainGuest
+                    },
+                    xid: None,
+                    pid: None,
+                    mdev: None,
+                    journal: None,
+                });
+            }
+            return Err(StepError { status, summary });
+        }
         if restored {
             self.connect("runner-hello", None)?;
         } else {
@@ -697,6 +749,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 return Err(StepError::infra("cold restart retained the old boot ID"));
             }
         }
+        let started = Instant::now();
+        let observed = self.dispatch.backend.observe_prepared(&mut child, self.runner()?);
+        self.io_step("child-observe", started, observed, "runner-lost")?;
         self.boundary("binding")?;
         let start = Instant::now();
         let deadline = self.dispatch.backend.binding_now() + Duration::from_secs(120);
@@ -1387,6 +1442,32 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             )?);
         }
         Ok(capture)
+    }
+
+    fn pull_guest_evidence(&mut self) -> StepResult<()> {
+        let Some(runner) = &self.runner else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let hello = serde_json::to_vec(&json!({"hello": runner.hello}));
+        let result = (|| {
+            let mut hello = hello?;
+            hello.push(b'\n');
+            self.evidence("evidence/guest/runner.jsonl".into(), &hello, "log")?;
+            let runner = self.runner.as_mut().expect("runner still present");
+            if runner.is_closed() {
+                return Ok(());
+            }
+            for file in self
+                .dispatch
+                .backend
+                .pull_guest_evidence(runner, Duration::from_secs(600))?
+            {
+                self.evidence(file.path, &file.data, &file.kind)?;
+            }
+            Ok(())
+        })();
+        self.io_step("guest-evidence", start, result, "runner-lost")
     }
 
     fn pull_evidence(&mut self) -> StepResult<()> {

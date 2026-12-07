@@ -15,6 +15,14 @@ pub struct Reply {
     pub payload: Vec<u8>,
 }
 
+pub fn screenshot_request() -> Call {
+    request("screenshot", json!({}), 60_000)
+}
+
+pub fn valid_screenshot(result: &Value, payload: &[u8]) -> bool {
+    crate::png::dimensions(payload).is_ok_and(|(w, h)| result["width"] == w && result["height"] == h)
+}
+
 pub type Response = io::Result<Result<Reply, Refusal>>;
 
 pub trait Runner {
@@ -444,7 +452,7 @@ fn check(runner: &mut impl Runner, name: &str, job: &str, hello: &Hello, desktop
             require(!console || desktop["ready"] == true, "console desktop is not ready")?;
         }
         "screenshot" => {
-            let call = request("screenshot", json!({}), 60_000);
+            let call = screenshot_request();
             if !console {
                 refusal(runner.call(call, None), ErrorCode::NoInteractiveSession)?;
                 return Ok(Some("no console session"));
@@ -455,8 +463,7 @@ fn check(runner: &mut impl Runner, name: &str, job: &str, hello: &Hello, desktop
             let reply = success(runner.call(call, None))?;
             runner.evidence("screenshot.png", &reply.payload)?;
             require(
-                crate::png::dimensions(&reply.payload)
-                    .is_ok_and(|(w, h)| reply.result["width"] == w && reply.result["height"] == h),
+                valid_screenshot(&reply.result, &reply.payload),
                 "screenshot dimensions or PNG length differ",
             )?;
         }

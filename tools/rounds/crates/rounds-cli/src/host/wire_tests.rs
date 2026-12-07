@@ -118,12 +118,12 @@ impl HostFixture {
                 }
                 Ok(reply)
             },
-            |slot, action, scope, released| {
+            |slot, action, scope, released, timeout| {
                 // Keep the production signer and give only its fixture process a host PATH.
                 let input = serde_json::to_vec(&(slot, action, scope, released))?;
                 let mut command = self.command()?;
                 command.env("PT506_SIGN_PERMIT", "1");
-                let reply = rounds_core::exchange::process::run(command, vec![], &input, TIMEOUT)?;
+                let reply = rounds_core::exchange::process::run(command, vec![], &input, timeout.min(TIMEOUT))?;
                 if reply.exit != Some(0) {
                     return Err(io::Error::other(format!("fixture signer failed: {:?}", reply.stderr)));
                 }
@@ -240,8 +240,15 @@ fn host_entry_child() {
     if std::env::var_os("PT506_SIGN_PERMIT").is_some() {
         let (slot, action, scope, released): (String, String, permit::Scope, Option<String>) =
             serde_json::from_reader(io::stdin().lock()).unwrap();
-        let reply =
-            permit::issue_with_key(&slot, &action, scope, released.as_deref(), &root.join("scheduler")).unwrap();
+        let reply = permit::issue_with_key(
+            &slot,
+            &action,
+            scope,
+            released.as_deref(),
+            &root.join("scheduler"),
+            TIMEOUT,
+        )
+        .unwrap();
         println!("{}", serde_json::to_string(&reply).unwrap());
         std::process::exit(0);
     }

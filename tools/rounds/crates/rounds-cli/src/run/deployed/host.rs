@@ -100,6 +100,23 @@ impl Edi {
         )
     }
 
+    pub(super) fn reset_child_until(
+        &self,
+        state: &State,
+        slot: &str,
+        released_utc: Option<&str>,
+        deadline: Instant,
+    ) -> io::Result<HostReply> {
+        mutate_child_with_budget(
+            slot,
+            "reset",
+            released_utc,
+            CallBudget::Until(deadline),
+            |args, timeout| self.child_request(state, slot, args, timeout),
+            crate::host::permit::issue,
+        )
+    }
+
     pub(super) fn release_child(
         &self,
         slot: &str,
@@ -224,21 +241,139 @@ pub(crate) fn request_input(
     Ok(serde_json::from_value(value)?)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CallBudget {
+    Fixed(Duration),
+    Until(Instant),
+}
+
+impl CallBudget {
+    pub(super) fn duration(self) -> io::Result<Duration> {
+        match self {
+            Self::Fixed(timeout) => Ok(timeout),
+            Self::Until(deadline) => super::prepare::remaining(deadline),
+        }
+    }
+
+    fn permit_step(self, cap: Duration) -> io::Result<Duration> {
+        match self {
+            Self::Fixed(_) => Ok(cap),
+            Self::Until(_) => Ok(self.duration()?.min(cap)),
+        }
+    }
+}
+
 pub(crate) fn mutate_child_with(
     slot: &str,
     action: &str,
     released_utc: Option<&str>,
     timeout: Duration,
-    mut request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
-    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>) -> io::Result<(String, String)>,
+    request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
+    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>, Duration) -> io::Result<(String, String)>,
 ) -> io::Result<HostReply> {
-    let reply = request(&["child", "permit-scope", slot], Duration::from_secs(30))?;
+    mutate_child_with_budget(slot, action, released_utc, CallBudget::Fixed(timeout), request, issue)
+}
+
+fn mutate_child_with_budget(
+    slot: &str,
+    action: &str,
+    released_utc: Option<&str>,
+    budget: CallBudget,
+    mut request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
+    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>, Duration) -> io::Result<(String, String)>,
+) -> io::Result<HostReply> {
+    let reply = request(
+        &["child", "permit-scope", slot],
+        budget.permit_step(Duration::from_secs(30))?,
+    )?;
     if reply.exit != 0 {
         return Ok(reply);
     }
     let scope = serde_json::from_value(reply.data)?;
-    let (body, signature) = issue(slot, action, scope, released_utc)?;
-    request(&["child", action, slot, "--permit", &body, &signature], timeout)
+    let (body, signature) = issue(
+        slot,
+        action,
+        scope,
+        released_utc,
+        budget.permit_step(crate::host::permit::CRYPTO_TIMEOUT)?,
+    )?;
+    request(
+        &["child", action, slot, "--permit", &body, &signature],
+        budget.duration()?,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn expired_preparation_deadline_prevents_reset() {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut signed = false;
+    let error = mutate_child_with_budget(
+        "c04",
+        "reset",
+        None,
+        CallBudget::Until(deadline),
+        |args, budget| {
+            assert_eq!(args, ["child", "permit-scope", "c04"], "reset after deadline");
+            assert!(budget <= Duration::from_millis(250));
+            Ok(HostReply {
+                exit: 0,
+                data: serde_json::json!({"child":"child/rounds/c04","seq":1,"hold_seq":null}),
+                refused_reason: None,
+                error: None,
+            })
+        },
+        |_, _, _, _, _| {
+            signed = true;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(("permit".into(), "signature".into()))
+        },
+    )
+    .unwrap_err();
+    assert!(signed, "fixture did not reach signing before the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[cfg(test)]
+#[test]
+fn quarantine_release_keeps_its_full_mutation_budget() {
+    let timeout = Duration::from_secs(120);
+    let released = "2026-12-07T00:00:00Z";
+    let mut calls = 0;
+    mutate_child_with(
+        "c04",
+        "release",
+        Some(released),
+        timeout,
+        |args, budget| {
+            calls += 1;
+            let data = match args {
+                ["child", "permit-scope", "c04"] => {
+                    assert_eq!(budget, Duration::from_secs(30));
+                    serde_json::json!({"child":"child/rounds/c04","seq":1,"hold_seq":1})
+                }
+                ["child", "release", "c04", "--permit", "permit", "signature"] => {
+                    assert_eq!(budget, timeout, "signing consumed the mutation budget");
+                    serde_json::Value::Null
+                }
+                _ => panic!("unexpected child request: {args:?}"),
+            };
+            Ok(HostReply {
+                exit: 0,
+                data,
+                refused_reason: None,
+                error: None,
+            })
+        },
+        |_, _, _, release, budget| {
+            assert_eq!(release, Some(released));
+            assert_eq!(budget, crate::host::permit::CRYPTO_TIMEOUT);
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(("permit".into(), "signature".into()))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
 }
 
 pub(crate) fn stop_fault(reply: HostReply) -> io::Result<Option<rounds_core::host::xid::StopFault>> {
