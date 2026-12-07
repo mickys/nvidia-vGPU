@@ -85,32 +85,36 @@ impl ManagedWorker {
         received: Instant,
         timeout: Duration,
     ) -> Result<(Self, BrowserLauncher), Failure> {
-        let token = token(Session::Interactive)?.expect("interactive token");
-        profile_container(&token, &profile)?;
-        let (name, pipe) = new_pipe()?;
-        let (worker, pid) = spawn(&token, &name, true)?;
-        connect(&pipe, &worker.0, pid, received, timeout)?;
-        let mut managed = Self {
-            worker,
-            pipe: File::from(pipe),
-        };
-        let launcher = managed.exchange(
-            received,
-            timeout,
-            || Ok(()),
-            |pipe| {
-                send_json(
-                    pipe,
-                    &Start {
-                        start_id,
-                        request,
-                        profile,
-                    },
-                )?;
-                recv_json::<Result<BrowserLauncher, WireError>>(pipe)?.map_err(Failure::from)
-            },
-        )?;
-        Ok((managed, launcher))
+        with_ready_console(received, timeout, |_, token| {
+            profile_container(&token, &profile)?;
+            let (name, pipe) = new_pipe()?;
+            if stopped() || received.elapsed() >= timeout {
+                return Err(Failure::new(ErrorCode::Timeout, "managed worker request expired"));
+            }
+            let (worker, pid) = spawn(&token, &name, "--managed-worker")?;
+            connect(&pipe, &worker.0, pid, received, timeout)?;
+            let mut managed = Self {
+                worker,
+                pipe: File::from(pipe),
+            };
+            let launcher = managed.exchange(
+                received,
+                timeout,
+                || Ok(()),
+                |pipe| {
+                    send_json(
+                        pipe,
+                        &Start {
+                            start_id,
+                            request,
+                            profile,
+                        },
+                    )?;
+                    recv_json::<Result<BrowserLauncher, WireError>>(pipe)?.map_err(Failure::from)
+                },
+            )?;
+            Ok((managed, launcher))
+        })
     }
 
     fn exchange<T: Send>(

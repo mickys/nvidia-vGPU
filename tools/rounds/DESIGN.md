@@ -4940,7 +4940,7 @@ the response.
   closes. The response follows both end frames and the process exit. `exit_code` is the exact process exit value; an
   NTSTATUS such as `0xC0000005` (3221225477) is preserved.
 - **Sessions.** `interactive` uses `WTSGetActiveConsoleSessionId`, `WTSQueryUserToken` and `CreateProcessAsUserW` on
-  `winsta0\default`; with no console user it responds `no-interactive-session`. `system` uses `CreateProcessW` under
+  `winsta0\default`; before starting an interactive or managed worker, it waits within the request deadline for a logged-on console user and a console-session probe reporting the `Default` input desktop, or returns a refusal naming the last observed state (`no-interactive-session` when no console is active, otherwise `timeout`) (owner 2026-12-07 / #570). `system` uses `CreateProcessW` under
   LocalSystem. Every child runs in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ("closing the last job
   object handle terminates all associated processes" [MS-JOBOBJECTS]); a timeout or session end kills the tree. For
   `system` it is the op's job object, created by the service.
