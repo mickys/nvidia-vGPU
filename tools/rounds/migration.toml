@@ -34,11 +34,12 @@ path = "windrivers2/tests/browser/run-firefox-qualification.ps1"
 kind = "ps1"
 lines = 600
 purpose = "Run stock-policy Firefox interactively and retain launch, module, frame and exit observations."
-callers = ["doc:windrivers2/tests/browser/README.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "Managed Firefox qualification with bound runner evidence (run::tests::firefox_ordinary_manifest_dispatch)"
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P10 (removed): : existing managed Firefox port, `tools/rounds/crates/rounds-core/src/run/firefox.rs:538`."
 
 [[script]]
 path = "windrivers2/tests/decode_preempt_telemetry.py"
@@ -255,18 +256,20 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust desktop-paint recovery and guest transport. Evidence: paint_pt39_18_receipt_matrix (0971b0673) and paint_wire_replays_pt39_18 (ac65f779d) cover the port and transport. The raw-frame cases in desktop_paint_recovery_cases.rs compare the report, legacy exit code and bytes consumed against legacy recordings: test_complete_and_empty, test_every_torn_second_frame, test_malformed_order_stops_at_first_error, test_oversized_line_read_is_bounded and test_exit_status_is_independent_of_recovered_pairs."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P10 (removed): : replaced by the existing Rust coverage at `tools/rounds/crates/rounds-core/src/job/tests/paint_recovery.rs:199` and retained-frame parity cases in `tools/rounds/crates/rounds-core/src/collectors/desktop_paint_recovery_cases.rs:33`."
 
 [[script]]
 path = "windrivers2/tests/test_dwm_soak.py"
 kind = "py"
 lines = 134
 purpose = "Check DWM soak parsing and verdicts under clean use, process restart and PID reuse."
-callers = ["doc:windrivers2/notes/dwm-soak-20261129.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Managed DWM soak dispatch and desktop observations. Evidence: dwm_soak_ordinary_manifest_dispatch (14ff0a11b) and dwm_gpu_series_sum_by_pid_and_full_luid_without_inventing_zero (a521c3f20) exercise the managed test and sample semantics. persistent_birth_session_shell_and_installed_driver_are_judged checks process birth and session changes, taskbar response, shell steps and installed driver identity and health. bracket_and_boot_are_required checks receipt boundaries, and missing_and_zero_are_distinct_and_foreign_counters_cannot_pass checks adapter counter attribution. fault_window_is_inclusive_and_unrelated_crashes_are_retained checks DWM crashes, Display 4101, live kernel reports and preservation of other crashes. Managed typed receipts supersede legacy PowerShell input forms with process lists, structured step observations and timestamped faults. Legacy singleton objects and BOM-prefixed JSON lines belonged to the old ingestion path."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P10 (removed): : obsolete legacy soak test caller."
 
 [[script]]
 path = "windrivers2/tests/test_fb_profile_pair.py"
@@ -500,11 +503,12 @@ path = "windrivers2/tests/test_wddm_allocation_formats.py"
 kind = "py"
 lines = 977
 purpose = "Test production pre-MDL allocation-format guards and verified shader program staging."
-callers = ["doc:windrivers2/notes/d3d11-bc1-bc3-unorm-20261130.md", "make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_allocation_formats"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P06 (verified): `windrivers2/tests/host/test_wddm_allocation_formats.c:57`, 6 cases in `make test-c`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_ddi_table.py"
@@ -547,11 +551,12 @@ path = "windrivers2/tests/test_wddm_fence_notification.py"
 kind = "py"
 lines = 1066
 purpose = "Replay fence queries, timer races, preemption and publication failures."
-callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md", "make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_fence_notification"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P06 (verified): `windrivers2/tests/host/test_wddm_fence_notification.c:908`, 32 cases in `make test-c`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_lifecycle.py"
@@ -660,22 +665,24 @@ path = "windrivers2/tools/capture-browser-etw.ps1"
 kind = "ps1"
 lines = 164
 purpose = "Capture browser process, image-load and Code Integrity events with trace loss evidence."
-callers = ["doc:windrivers2/tests/browser/README.md", "doc:windrivers2/tests/browser/prelaunch-trace.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "browser ETW capture"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-core/src/collectors/strict_firefox_adapter.rs:597` starts the trace, and line 907 seals and renders ETL and CI evidence in managed Firefox qualification. `windrivers2/README.md` still documents the standalone nat"
 
 [[script]]
 path = "windrivers2/tools/capture-firefox-module-receipt.ps1"
 kind = "ps1"
 lines = 92
 purpose = "Record an independent live Firefox process and module identity receipt."
-callers = ["script:windrivers2/tests/browser/run-firefox-qualification.ps1"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "live process module receipt"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-core/src/collectors/strict_firefox_adapter.rs:724` seals the module receipt using native process observations from `tools/rounds/crates/rounds-runner/src/win32.rs:3039`."
 
 [[script]]
 path = "windrivers2/tools/capture-wddm-pnp.ps1"
@@ -750,26 +757,26 @@ path = "windrivers2/tools/check_desktop_updates.ps1"
 kind = "ps1"
 lines = 102
 purpose = "Check that incremental compositor updates persist in screen captures."
-callers = ["doc:windrivers2/notes/dwm-flip-copy-20261130.md", "script:windrivers2/tools/check_display_changes.ps1"]
+callers = []
 dest_kind = "guest-runner"
 # A fake Win32 boundary is needed to exercise selected-output lookup and capture.
 dest_detail = "desktop incremental update qualification plan"
 owner_card = "PT-36"
-status = "open"
-
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-core/src/desktop_qualification.rs:61`, via `windrivers2/tests/desktop-updates.test.toml`."
 
 [[script]]
 path = "windrivers2/tools/check_display_changes.ps1"
 kind = "ps1"
 lines = 148
 purpose = "Switch Windows display topologies and check composed output after each change."
-callers = ["doc:windrivers2/notes/g03-display-modes-20261130.md", "doc:windrivers2/notes/g03-flip-soak-20261129.md"]
+callers = []
 dest_kind = "guest-runner"
 # A fake Win32 boundary is needed to exercise mode and topology changes and restoration.
 dest_detail = "desktop display topology qualification plan"
 owner_card = "PT-36"
-status = "open"
-
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-core/src/desktop_qualification.rs:243`, via `windrivers2/tests/display-changes.test.toml`."
 
 [[script]]
 path = "windrivers2/tools/check_firefox_gpu_activity.py"
@@ -912,13 +919,14 @@ path = "windrivers2/tools/check_window_drag.ps1"
 kind = "ps1"
 lines = 161
 purpose = "Exercise title-bar dragging and attribute failures to hit testing, input or move-loop state."
-callers = ["doc:windrivers2/notes/g03-flip-soak-20261129.md", "doc:windrivers2/notes/g03-only-display-drag-20261130.md"]
+callers = []
 dest_kind = "guest-runner"
 # window_drag_checked_manifest_dispatch checks retained drag observations.
 # The Windows runner post-worker console identity guard still needs coverage.
 dest_detail = "desktop window drag qualification"
 owner_card = "PT-36"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-runner/src/win32/dwm/shell/title_drag.rs:292`, via `windrivers2/tests/window-drag.test.toml`."
 
 [[script]]
 path = "windrivers2/tools/compare_tutorial07_paired_frames.py"
@@ -1026,33 +1034,36 @@ path = "windrivers2/tools/dwm_soak.py"
 kind = "py"
 lines = 263
 purpose = "Repeat cold boots and interactive shell work, checking that hardware DWM remains stable."
-callers = ["doc:windrivers2/notes/dwm-soak-20261129.md", "doc:windrivers2/notes/g03-flip-soak-20261129.md", "import:windrivers2/tests/test_dwm_soak.py", "import:windrivers2/tools/flip_logon_loop.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "rounds run DWM cold-boot soak qualification plan"
 owner_card = "PT-36"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): Legacy soak retired by order."
 
 [[script]]
 path = "windrivers2/tools/dwm_soak_collect.ps1"
 kind = "ps1"
 lines = 68
 purpose = "Collect same-boot DWM processes, loaded modules and display adapter state."
-callers = ["script:windrivers2/tools/dwm_soak.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "DWM state receipt"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): Legacy soak collector retired by order."
 
 [[script]]
 path = "windrivers2/tools/dwm_soak_shell.ps1"
 kind = "ps1"
 lines = 210
 purpose = "Drive Start, Search, Settings and window drag interactions and log their visible outcomes."
-callers = ["script:windrivers2/tools/dwm_soak.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "DWM soak interactive workload. dwm_soak_ordinary_manifest_dispatch and shell_requires_full_cycles cover the shell bracket and ordered cycles. shell_checks_start_foreground, shell_checks_search_foreground, shell_checks_settings_foreground and shell_checks_settings_process cover visible-effect policy. shell_distinguishes_absent_taskbar, shell_distinguishes_unresponsive_taskbar, shell_requires_horizontal_drag_displacement and shell_requires_vertical_drag_displacement cover response and displacement policy. shell_retains_failed_drag_with_step_observations and persistent_birth_session_shell_and_installed_driver_are_judged cover failure receipts, taskbar response and per-step DWM identity. parses_legacy_fault_shapes, event_filters_system_time_window and event_filters_application_time_window cover fault parsing and boot-window filtering. The row stays open pending native proof of keyboard delivery and visible shell effects, taskbar measurement, and CharMap readiness, hit testing, per-display motion and cleanup."
 owner_card = "PT-36"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): Legacy soak workload retired by order."
 
 [[script]]
 path = "windrivers2/tools/edge_gpu_info.ps1"
@@ -1092,11 +1103,12 @@ path = "windrivers2/tools/flip_logon_loop.py"
 kind = "py"
 lines = 150
 purpose = "Compare interactive logon success across cold boots with desktop flipping on and off."
-callers = ["doc:windrivers2/notes/dwm-flip-logon-20261130.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "desktop flip logon qualification plan"
 owner_card = "PT-36"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-core/src/run/qualification/drag_flip.rs:258`, via `windrivers2/tests/flip-logon.test.toml`."
 
 [[script]]
 path = "windrivers2/tools/gen_vulkan_catalog_sweep.py"
@@ -1297,11 +1309,12 @@ path = "windrivers2/tools/run-desktop-paint-probe.ps1"
 kind = "ps1"
 lines = 60
 purpose = "Verify and execute the staged paint probe with an interactive-session watchdog."
-callers = ["script:windrivers2/tools/run_desktop_paint_guest.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "interactive desktop paint probe execution"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): `tools/rounds/crates/rounds-runner/src/win32/ops.rs:905` checks the image, and `tools/rounds/crates/rounds-runner/src/win32.rs:2284` executes the watched interactive process for `windrivers2/tests/desktop-paint.test.toml`."
 
 [[script]]
 path = "windrivers2/tools/run_desktop_paint.py"
@@ -1321,11 +1334,12 @@ path = "windrivers2/tools/run_desktop_paint_guest.py"
 kind = "py"
 lines = 604
 purpose = "Stage and run the desktop paint probe interactively, then recover and verify guest evidence."
-callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "desktop paint guest evidence orchestration"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P10 (removed): : overlaps the P09 row. Existing managed paint execution and recovery in `tools/rounds/crates/rounds-runner/src/win32.rs:2284` and `tools/rounds/crates/rounds-core/src/job.rs:1501`. Reconcile this identical deletion and ledger row with P09."
 
 [[script]]
 path = "windrivers2/tools/select_wddm_offline.cmd"
