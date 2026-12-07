@@ -6367,6 +6367,7 @@ stay inside every base disk, and its digest in `base.json`.
 6. **Balloon (QGA)**, when step 2 says so, followed by `_clean_install_shutdown` and `_cold_start` (as deployed after
    `BALLOON_PS`, `:891–897`).
 7. **Fast startup off (QGA).**
+   **Notifications (owner 2026-12-07).** When the recipe sets `disable_notifications = true`, QGA writes machine policies for widgets, feeds, application toasts, consumer experiences, tips and Notification Center, plus toast and Notification Center policies in the loaded autologon user hive. After the final cold boot the build reads each DWORD back from its target hive, fails on missing or mismatched values, and records the verified values in `base.json.components.registry`.
 8. **Tidy subset (QGA).** From `TIDY_PS` (`:548`) only what needs no script: `wevtutil.exe cl <log>` for `System`,
    `Application`, `Setup`, `Security` and `Microsoft-Windows-Kernel-PnP/Configuration`, then `defrag.exe C: /L`
    (retrim, the `Optimize-Volume -ReTrim` step). Their failures are recorded in `data.build.tidy` and do not fail

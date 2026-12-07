@@ -16,6 +16,8 @@ pub struct Recipe {
     pub(crate) autologon: Autologon,
     pub(crate) power: Power,
     pub(crate) registry: Vec<Registry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) disable_notifications: bool,
     #[serde(default, skip_serializing_if = "super::Browsers::is_empty")]
     pub(crate) browsers: super::Browsers,
 }

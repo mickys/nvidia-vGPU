@@ -1,4 +1,5 @@
 use super::{Commands, builder_exec, builder_qga_call, verify_update_registry, write_update_registry};
+use crate::base::{RegistryObservation, recipe::Recipe};
 use crate::exchange::{decode_qga_output, encode_qga_output};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -347,15 +348,147 @@ pub fn bootstrap_runner(commands: &mut impl Commands, runner: &[u8]) -> io::Resu
     Ok(())
 }
 
+const NOTIFICATION_CENTER: &str = r"SOFTWARE\Policies\Microsoft\Windows\Explorer";
+const PUSH_NOTIFICATIONS: &str = r"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications";
+const CLOUD_CONTENT: &str = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent";
+const MACHINE_NOTIFICATION_POLICIES: &[(&str, &str, u32)] = &[
+    (NOTIFICATION_CENTER, "DisableNotificationCenter", 1),
+    (PUSH_NOTIFICATIONS, "NoToastApplicationNotification", 1),
+    (r"SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0),
+    (r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 0),
+    (CLOUD_CONTENT, "DisableWindowsConsumerFeatures", 1),
+    (CLOUD_CONTENT, "DisableSoftLanding", 1),
+];
+const USER_NOTIFICATION_POLICIES: &[(&str, &str, u32)] = &[
+    (NOTIFICATION_CENTER, "DisableNotificationCenter", 1),
+    (PUSH_NOTIFICATIONS, "NoToastApplicationNotification", 1),
+];
+
+fn registry_field<'a>(output: &'a str, name: &str, kind: &str) -> Option<&'a str> {
+    output.lines().find_map(|line| {
+        let (field, rest) = line.trim().split_once(char::is_whitespace)?;
+        let (observed_kind, data) = rest.trim_start().split_once(char::is_whitespace)?;
+        (field.eq_ignore_ascii_case(name) && observed_kind == kind).then_some(data.trim())
+    })
+}
+
+fn autologon_hive(
+    reg: &mut impl FnMut(&[&str]) -> io::Result<(i64, String)>,
+    user: &str,
+) -> io::Result<Option<String>> {
+    let (exit, listing) = reg(&["query", "HKU"])?;
+    if exit != 0 {
+        return Err(io::Error::other(format!("reg query HKU: exit {exit}")));
+    }
+    let mut matched = None;
+    for sid in listing
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(r"HKEY_USERS\"))
+    {
+        // Ignore system accounts and the separate *_Classes keys.
+        if !sid.starts_with("S-1-5-21-") || !sid[2..].bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+            continue;
+        }
+        let hive = format!(r"HKU\{sid}");
+        let (exit, output) = reg(&["query", &format!(r"{hive}\Volatile Environment"), "/v", "USERNAME"])?;
+        if exit == 0
+            && registry_field(&output, "USERNAME", "REG_SZ").is_some_and(|name| name.eq_ignore_ascii_case(user))
+        {
+            if matched.is_some() {
+                return Err(io::Error::other(format!(
+                    "multiple loaded hives for autologon user {user}"
+                )));
+            }
+            matched = Some(hive);
+        }
+    }
+    Ok(matched)
+}
+
+fn notification_policies(
+    reg: &mut impl FnMut(&[&str]) -> io::Result<(i64, String)>,
+    user_hive: &str,
+    write: bool,
+) -> io::Result<Vec<RegistryObservation>> {
+    let mut observations = Vec::new();
+    for (hive, policies) in [
+        ("HKLM", MACHINE_NOTIFICATION_POLICIES),
+        (user_hive, USER_NOTIFICATION_POLICIES),
+    ] {
+        for &(key, name, expected) in policies {
+            let path = format!(r"{hive}\{key}");
+            if write {
+                let (exit, _) = reg(&[
+                    "add",
+                    &path,
+                    "/v",
+                    name,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    &expected.to_string(),
+                    "/f",
+                ])?;
+                if exit != 0 {
+                    return Err(io::Error::other(format!("reg add {path} {name}: exit {exit}")));
+                }
+            } else {
+                let (exit, output) = reg(&["query", &path, "/v", name])?;
+                let actual = registry_field(&output, name, "REG_DWORD")
+                    .and_then(|value| u32::from_str_radix(value.strip_prefix("0x")?, 16).ok());
+                if exit != 0 || actual != Some(expected) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{path} {name}: expected REG_DWORD {expected}, read back {actual:?} (reg query exit {exit})"
+                        ),
+                    ));
+                }
+                let (hive, key) = path.split_once('\\').expect("registry path has a hive");
+                observations.push(RegistryObservation {
+                    hive: hive.into(),
+                    key: key.into(),
+                    name: name.into(),
+                    kind: Some("REG_DWORD".into()),
+                    value: json!(actual),
+                });
+            }
+        }
+    }
+    Ok(observations)
+}
+
+fn apply_or_verify_notifications(
+    commands: &mut impl Commands,
+    user: &str,
+    write: bool,
+) -> io::Result<Vec<RegistryObservation>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut reg = |args: &[&str]| guest(commands, "reg.exe", args, 10, |code| matches!(code, 0 | 1));
+    loop {
+        if let Some(hive) = autologon_hive(&mut reg, user)? {
+            return notification_policies(&mut reg, &hive, write);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no loaded hive for autologon user {user}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 /// Guest-side build sequence. Restart callbacks must return as soon as QGA is
 /// available. Use a clean shutdown for each restart and for the final copy.
 pub fn configure_base_guest<C: Commands>(
     commands: &mut C,
     runner: &[u8],
+    recipe: &Recipe,
     record_sddl: impl FnOnce(&str) -> io::Result<()>,
     install_balloon_and_restart: Option<impl FnOnce(&mut C) -> io::Result<()>>,
     final_restart: impl FnOnce(&mut C) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Vec<RegistryObservation>> {
     apply_update_policy(commands, record_sddl)?;
     bootstrap_runner(commands, runner)?;
     if let Some(install) = install_balloon_and_restart {
@@ -379,13 +512,109 @@ pub fn configure_base_guest<C: Commands>(
         60,
         |code| code == 0,
     )?;
+    if recipe.disable_notifications {
+        apply_or_verify_notifications(commands, &recipe.autologon.user, true)?;
+    }
     final_restart(commands)?;
-    verify_update_policy(commands)
+    verify_update_policy(commands)?;
+    if recipe.disable_notifications {
+        apply_or_verify_notifications(commands, &recipe.autologon.user, false)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_policies_target_the_autologon_hive_and_record_each_value() {
+        let sid = r"HKU\S-1-5-21-1-2-3-1001";
+        let mut values = std::collections::BTreeMap::new();
+        let mut reg = |args: &[&str]| {
+            let response = match args {
+                ["query", "HKU"] => (
+                    0,
+                    concat!(
+                        "HKEY_USERS\\.DEFAULT\r\n",
+                        "HKEY_USERS\\S-1-5-21-1-2-3-1000\r\n",
+                        "HKEY_USERS\\S-1-5-21-1-2-3-1001\r\n",
+                        "HKEY_USERS\\S-1-5-21-1-2-3-1001_Classes\r\n",
+                    )
+                    .into(),
+                ),
+                [
+                    "query",
+                    r"HKU\S-1-5-21-1-2-3-1000\Volatile Environment",
+                    "/v",
+                    "USERNAME",
+                ] => (0, "    USERNAME    REG_SZ    other\r\n".into()),
+                [
+                    "query",
+                    r"HKU\S-1-5-21-1-2-3-1001\Volatile Environment",
+                    "/v",
+                    "USERNAME",
+                ] => (0, "    USERNAME    REG_SZ    Micky\r\n".into()),
+                ["add", path, "/v", name, "/t", "REG_DWORD", "/d", data, "/f"] => {
+                    values.insert((path.to_string(), name.to_string()), data.parse::<u32>().unwrap());
+                    (0, String::new())
+                }
+                ["query", path, "/v", name] => {
+                    let value = values[&(path.to_string(), name.to_string())];
+                    (0, format!("    {name}    REG_DWORD    0x{value:x}\r\n"))
+                }
+                _ => panic!("unexpected registry command {args:?}"),
+            };
+            Ok(response)
+        };
+        let hive = autologon_hive(&mut reg, "micky").unwrap().unwrap();
+        assert_eq!(hive, sid);
+        notification_policies(&mut reg, &hive, true).unwrap();
+        let observed = notification_policies(&mut reg, &hive, false).unwrap();
+        let actual: Vec<_> = observed
+            .iter()
+            .map(|row| (row.hive.as_str(), row.name.as_str(), row.value.as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("HKLM", "DisableNotificationCenter", 1),
+                ("HKLM", "NoToastApplicationNotification", 1),
+                ("HKLM", "AllowNewsAndInterests", 0),
+                ("HKLM", "EnableFeeds", 0),
+                ("HKLM", "DisableWindowsConsumerFeatures", 1),
+                ("HKLM", "DisableSoftLanding", 1),
+                ("HKU", "DisableNotificationCenter", 1),
+                ("HKU", "NoToastApplicationNotification", 1),
+            ]
+        );
+        assert_eq!(observed[7].key, format!(r"S-1-5-21-1-2-3-1001\{PUSH_NOTIFICATIONS}"));
+        assert_eq!(values.len(), 8);
+        assert!(values.contains_key(&(
+            format!(r"{sid}\{PUSH_NOTIFICATIONS}"),
+            "NoToastApplicationNotification".into()
+        )));
+    }
+
+    #[test]
+    fn notification_verification_fails_closed_on_missing_wrong_type_or_drift() {
+        for (exit, field) in [(1, ""), (0, "REG_SZ 0x1"), (0, "REG_DWORD 0x0")] {
+            let error = notification_policies(
+                &mut |_| Ok((exit, format!("    DisableNotificationCenter    {field}\r\n"))),
+                r"HKU\S-1-5-21-1-2-3-1001",
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("DisableNotificationCenter: expected REG_DWORD 1"),
+                "{error}"
+            );
+        }
+    }
 
     const ORIGINAL: &str = "D:(A;;CCLCSWRPLORC;;;AU)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)S:(AU;FA;CCDCLCSWRPWPDTLOSDRCWDWO;;;WD)";
     const HARDENED: &str =
