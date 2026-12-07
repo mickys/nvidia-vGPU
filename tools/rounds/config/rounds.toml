@@ -14,6 +14,14 @@ rust = "rust-1.100.0"
 [budget]
 build_jobs = 4
 
+[board]
+t3kb = "/usr/local/bin/t3-kb"
+board = "thread"
+board_id = "2be1385d-e88c-4b31-a894-b20561201f3b"
+thread_id = "e2857922-27e2-4c38-9b68-5e682ab9f7be"
+cwd = "/root/.t3/projects/vgpu-drivers"
+agent = "rounds"
+
 [[schedule]]
 name = "repro-main-default"
 at_utc = "03:00"
