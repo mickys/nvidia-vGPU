@@ -259,6 +259,7 @@ impl TestManifest {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(crate) fn support_paths(&self) -> impl Iterator<Item = (&str, String)> {
         let directory = self.program.as_deref().and_then(|program| program.rsplit_once('/'));
         self.support_files.iter().map(move |name| {
