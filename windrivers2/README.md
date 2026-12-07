@@ -75,9 +75,11 @@ for the limits of these records.
 Run the regression checks on Windows with
 `powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tests\test_capture_wddm_pnp.ps1`.
 
-## Opt-in native browser ETW collector
+## Native browser ETW collection
 
-The PowerShell `tools/capture-browser-etw.ps1` remains the default capture path.
+Use `rounds run <tree> --tests firefox-qualification` for managed Firefox
+launch, ETW capture and module evidence.
+
 To build the standalone native collector on the host, use a fresh run directory
 under workspace `tmp/runs/` and keep all temporary files there:
 

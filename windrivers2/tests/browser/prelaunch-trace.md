@@ -12,11 +12,11 @@ The optional `--records trace.etl` mode emits one JSON line per Kernel-Process
 process or image event (IDs 1, 2, 5, 6), followed by a typed loss summary.
 The tool exits nonzero on write failure or when the trace contains more than
 100,000 selected records. Discard partial output from a failed invocation.
-For TDH evidence, pass `-NativePayload` to `capture-browser-etw.ps1`. It retains
-`native-payload.jsonl` from the same finalized ETL and records its SHA-256 in
-`capture.json`. Pass that file to ingestion with `--native-records`,
-`--native-sha256` (the manifest digest), and `--native-payload`. A missing or
-failed replay leaves the optional evidence inconclusive.
+Historical captures can contain `native-payload.jsonl` from the same
+finalized ETL, with its SHA-256 recorded in `capture.json`. Pass that file to
+legacy ingestion with `--native-records`, `--native-sha256` (the manifest
+digest), and `--native-payload`. A missing or failed replay leaves the optional
+evidence inconclusive.
 Each line reports the provider GUID, descriptor ID/version/opcode, converted
 FILETIME event timestamp, event-header PID/TID, raw payload length, and an
 FNV-1a 64-bit digest of the exact user payload bytes. The header PID may differ
@@ -25,22 +25,9 @@ but it does not decode the payload, verify TDH layouts, establish process
 lifetimes, or prove CI continuity. Default invocation preserves the original
 summary JSON shape.
 
-In an authorized interactive Windows run, start the collector from a separate
-elevated PowerShell terminal. It uses the existing logman private-session
-pattern with the Kernel-Process process and image keywords (0x10 and 0x40).
-
-```powershell
-.\tools\capture-browser-etw.ps1 -OutputDirectory $newOutput -LossReader $lossReader
-```
-
-After the start prompt, launch stock Brave or Firefox from the ordinary
-user session with its sandbox and application-control policy enabled.
-Use a fresh browser instance, record its root PID and console session,
-run the workload and close the browser before ending capture. The elevated
-collector never starts the browser. Keep the exact NT device path to its
-executable, or resolve a DOS path using the same-boot drive mapping.
-A launcher PID that does not parent the observed browser children is
-insufficient as the root. No second browser should reuse that instance.
+For a new managed Firefox capture, run
+`rounds run <tree> --tests firefox-qualification`. The output description below
+applies to retained captures from the standalone workflow.
 
 The output includes the original ETL, logman status, unmodified per-event
 Windows XML, and CI Operational XML bounded by the recorded UTC interval.
