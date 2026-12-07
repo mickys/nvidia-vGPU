@@ -450,6 +450,8 @@ fn judge(
         return Err(invalid("unconfirmed paint action"));
     }
     let frames = frames(state, journal, entry, runner, recovering)?;
+    // Check custody before leaving a published judgment that offline recovery can trust.
+    guard(runner, &entry.attempt)?;
     let judgment = replay_judgment(journal, entry, frames.as_deref())?;
     let bytes = serde_json::to_vec(&judgment)?;
     state.write(evidence_path(journal, &entry.attempt.test, "judgment.json"), &bytes)?;
@@ -458,7 +460,6 @@ fn judge(
         record(journal, "retry", entry)?;
         remove(journal, entry, runner, false)?;
     } else if let Some(digest) = verified_failed_digest(journal, entry)? {
-        guard(runner, &entry.attempt)?;
         retain(journal, entry, digest)?;
     }
     Ok(judgment.qualification_exit_code)

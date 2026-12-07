@@ -54,6 +54,7 @@ struct Guest {
     interrupt_pull: bool,
     substitute: bool,
     wrong_custody: bool,
+    lose_custody_on_pull: bool,
     now_ms: u64,
 }
 
@@ -69,6 +70,7 @@ impl Default for Guest {
             interrupt_pull: false,
             substitute: false,
             wrong_custody: false,
+            lose_custody_on_pull: false,
             now_ms: 10,
         }
     }
@@ -146,6 +148,9 @@ impl Runner for Fake {
         let mut data = self.row.input.as_ref().unwrap().as_bytes().to_vec();
         if guest.substitute {
             data[0] ^= 1;
+        }
+        if guest.lose_custody_on_pull {
+            guest.wrong_custody = true;
         }
         Ok(data)
     }
@@ -767,6 +772,38 @@ mod wire {
             crate::paint::Disposition::Removed
         );
     }
+}
+
+#[test]
+fn paint_custody_loss_during_pull_cannot_leave_a_recoverable_judgment() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let journal = state.path(format!("jobs/{}/steps.jsonl", fixture.1)).unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let guest = Arc::new(Mutex::new(Guest {
+        lose_custody_on_pull: true,
+        ..Guest::default()
+    }));
+    let row = recordings()
+        .find(|row| {
+            row.task_result == 0
+                && row.expected["cleanup_allowed"] == false
+                && row.expected["retention_reason"].is_null()
+        })
+        .unwrap();
+    let mut runner = Fake {
+        guest: Arc::clone(&guest),
+        row,
+        journal: journal.clone(),
+    };
+    let attempt = attempt();
+    assert!(crate::paint::dispatch(&state, &journal, attempt.clone(), &mut runner).is_err());
+    assert!(!crate::paint::evidence_path(&journal, &attempt.test, "judgment.json").exists());
+    assert_eq!(
+        crate::paint::disposition(&journal).unwrap(),
+        crate::paint::Disposition::Unresolved
+    );
+    assert_eq!(guest.lock().unwrap().removals, 0);
 }
 
 #[test]
