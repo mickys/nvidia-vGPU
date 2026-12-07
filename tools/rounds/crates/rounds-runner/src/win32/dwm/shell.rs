@@ -145,11 +145,15 @@ fn search() -> io::Result<ShellStep> {
 }
 
 fn settings() -> io::Result<ShellStep> {
-    let dll = trust::SystemLibrary::load("shell32.dll")?;
+    let dll =
+        trust::SystemLibrary::load("shell32.dll").map_err(|error| win32_call("LoadLibraryExW(shell32.dll)", error))?;
     // SAFETY: the symbol is ShellExecuteW with its SDK signature; only the fixed settings URI is passed.
-    let launched = unsafe {
+    let result = unsafe {
         let open: unsafe extern "system" fn(RawHandle, *const u16, *const u16, *const u16, *const u16, i32) -> isize =
-            std::mem::transmute(dll.symbol(c"ShellExecuteW")?);
+            std::mem::transmute(
+                dll.symbol(c"ShellExecuteW")
+                    .map_err(|error| win32_call("GetProcAddress(ShellExecuteW)", error))?,
+            );
         open(
             null_mut(),
             null(),
@@ -158,9 +162,13 @@ fn settings() -> io::Result<ShellStep> {
             null(),
             1,
         )
-    } > 32;
-    if !launched {
-        return step("settings", false, "could not open Display Settings".into());
+    };
+    if result <= 32 {
+        return step(
+            "settings",
+            false,
+            format!("ShellExecuteW(ms-settings:display) returned {result}"),
+        );
     }
     let (_, seen) = wait_foreground(policy::settings_foreground, 40);
     sleep(Duration::from_secs(4));
@@ -204,7 +212,7 @@ unsafe extern "system" fn owned_window(window: RawHandle, data: isize) -> i32 {
 fn bounds(window: RawHandle) -> io::Result<Rect> {
     let mut rect = Rect::default();
     // SAFETY: rect is writable RECT storage.
-    checked(unsafe { GetWindowRect(window, &mut rect) })?;
+    checked(unsafe { GetWindowRect(window, &mut rect) }).map_err(|error| win32_call("GetWindowRect", error))?;
     Ok(rect)
 }
 
@@ -259,7 +267,7 @@ fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
     let app = match Command::new(r"C:\Windows\System32\charmap.exe").spawn() {
         Ok(child) => Charmap(child),
         Err(error) => {
-            steps.push(step("drag", false, error.to_string())?);
+            steps.push(step("drag", false, format!("CreateProcessW(charmap.exe): {error}"))?);
             return Ok(());
         }
     };

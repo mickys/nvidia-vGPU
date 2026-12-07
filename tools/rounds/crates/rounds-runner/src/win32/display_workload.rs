@@ -49,24 +49,30 @@ impl Windows {
         } else {
             None
         };
-        // Leave time for the worker to restore the saved mode and topology
-        // before the process timeout can terminate it.
-        let budget = timeout
-            .saturating_sub(received.elapsed())
-            .saturating_sub(Duration::from_secs(15));
-        if budget.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "no display workload budget").into());
-        }
-        let request = WorkerRequest {
-            workload,
-            adapter,
-            session_id,
-            budget_ms: budget.as_millis() as u64,
-            recovery: self.root.join("display-recovery.json"),
-            boot: self.boot_id.clone(),
-        };
-        let output = process::execute(
-            Exec {
+        let (_, output) = process::execute_interactive(received, timeout, |ready_session| {
+            if ready_session != session_id {
+                return Err(Failure::new(
+                    ErrorCode::AccessDenied,
+                    "bound console session is unavailable",
+                ));
+            }
+            // Leave time for the worker to restore the saved mode and topology
+            // before the process timeout can terminate it.
+            let budget = timeout
+                .saturating_sub(received.elapsed())
+                .saturating_sub(Duration::from_secs(15));
+            if budget.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no display workload budget").into());
+            }
+            let request = WorkerRequest {
+                workload,
+                adapter,
+                session_id,
+                budget_ms: budget.as_millis() as u64,
+                recovery: self.root.join("display-recovery.json"),
+                boot: self.boot_id.clone(),
+            };
+            Ok(Exec {
                 path: std::env::current_exe()?.to_string_lossy().into_owned(),
                 args: vec![
                     "--display-workload-worker".into(),
@@ -77,12 +83,8 @@ impl Windows {
                 session: rounds_runner::Session::Interactive,
                 stdin: None,
                 paint: None,
-            },
-            None,
-            received,
-            timeout,
-            None,
-        )?;
+            })
+        })?;
         if !worker_output_usable(output.exit_code, output.stdout_truncated, session_matches()) {
             return Err(io::Error::other(format!(
                 "display worker failed or lost its console: {}",

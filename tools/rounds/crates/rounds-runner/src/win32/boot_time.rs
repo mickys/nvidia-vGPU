@@ -1,6 +1,6 @@
 //! WMI query in a short-lived runner helper bounded by the ordinary exec job.
 use super::trust::SystemLibrary;
-use super::{io, null, null_mut, registry, wide};
+use super::{io, null, null_mut, registry, wide, win32_call};
 use rounds_core::collectors::dwm_soak::managed::{Stamp, boot_filetime};
 use std::ffi::c_void;
 
@@ -65,25 +65,30 @@ impl Drop for Apartment {
 }
 
 pub(super) fn query(path: &str, property: &str) -> io::Result<u64> {
-    let com = SystemLibrary::load("ole32.dll")?;
-    let automation = SystemLibrary::load("oleaut32.dll")?;
+    let com = SystemLibrary::load("ole32.dll").map_err(|error| win32_call("LoadLibraryExW(ole32.dll)", error))?;
+    let automation =
+        SystemLibrary::load("oleaut32.dll").map_err(|error| win32_call("LoadLibraryExW(oleaut32.dll)", error))?;
+    let symbol = |dll: &SystemLibrary, name: &std::ffi::CStr| {
+        dll.symbol(name)
+            .map_err(|error| win32_call(&format!("GetProcAddress({})", name.to_string_lossy()), error))
+    };
     // SAFETY: every dynamically loaded symbol is called with its Windows SDK signature.
     let text = unsafe {
         let initialize: unsafe extern "system" fn(Ptr, u32) -> HResult =
-            std::mem::transmute(com.symbol(c"CoInitializeEx")?);
+            std::mem::transmute(symbol(&com, c"CoInitializeEx")?);
         let create: unsafe extern "system" fn(*const Guid, Ptr, u32, *const Guid, *mut Ptr) -> HResult =
-            std::mem::transmute(com.symbol(c"CoCreateInstance")?);
+            std::mem::transmute(symbol(&com, c"CoCreateInstance")?);
         let proxy: unsafe extern "system" fn(Ptr, u32, u32, *const u16, u32, u32, Ptr, u32) -> HResult =
-            std::mem::transmute(com.symbol(c"CoSetProxyBlanket")?);
+            std::mem::transmute(symbol(&com, c"CoSetProxyBlanket")?);
         let allocate: unsafe extern "system" fn(*const u16) -> *const u16 =
-            std::mem::transmute(automation.symbol(c"SysAllocString")?);
-        let free: unsafe extern "system" fn(*const u16) = std::mem::transmute(automation.symbol(c"SysFreeString")?);
+            std::mem::transmute(symbol(&automation, c"SysAllocString")?);
+        let free: unsafe extern "system" fn(*const u16) = std::mem::transmute(symbol(&automation, c"SysFreeString")?);
         let length: unsafe extern "system" fn(*const u16) -> u32 =
-            std::mem::transmute(automation.symbol(c"SysStringLen")?);
-        let clear: unsafe extern "system" fn(*mut Variant) -> HResult =
-            std::mem::transmute(automation.symbol(c"VariantClear")?);
+            std::mem::transmute(symbol(&automation, c"SysStringLen")?);
+        let clear: unsafe extern "system" fn(*mut Variant) -> i32 =
+            std::mem::transmute(symbol(&automation, c"VariantClear")?);
 
-        let uninitialize: unsafe extern "system" fn() = std::mem::transmute(com.symbol(c"CoUninitialize")?);
+        let uninitialize: unsafe extern "system" fn() = std::mem::transmute(symbol(&com, c"CoUninitialize")?);
         check(initialize(null_mut(), 0), "CoInitializeEx")?;
         let _apartment = Apartment(uninitialize);
         let mut raw = null_mut();
@@ -105,7 +110,7 @@ pub(super) fn query(path: &str, property: &str) -> io::Result<u64> {
         ) -> HResult = std::mem::transmute(locator.slot(3));
         let root = allocate(wide(r"ROOT\CIMV2").as_ptr());
         if root.is_null() {
-            return Err(io::Error::other("could not allocate WMI namespace"));
+            return Err(io::Error::other("SysAllocString failed for WMI namespace"));
         }
         let hr = connect(
             locator.0,
@@ -130,7 +135,7 @@ pub(super) fn query(path: &str, property: &str) -> io::Result<u64> {
             std::mem::transmute(services.slot(6));
         let path = allocate(wide(path).as_ptr());
         if path.is_null() {
-            return Err(io::Error::other("could not allocate WMI object path"));
+            return Err(io::Error::other("SysAllocString failed for WMI object path"));
         }
         let hr = get_object(services.0, path, 0, null_mut(), &mut raw, null_mut());
         free(path);
@@ -151,7 +156,7 @@ pub(super) fn query(path: &str, property: &str) -> io::Result<u64> {
             None
         };
         clear(&mut value);
-        check(hr, property)?;
+        check(hr, &format!("IWbemClassObject::Get({property})"))?;
         text
     };
     text.as_deref()

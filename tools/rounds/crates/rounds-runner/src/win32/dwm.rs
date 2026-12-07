@@ -13,8 +13,7 @@ pub(crate) fn shell_worker(duration: &str) -> io::Result<()> {
     let duration: u64 = duration
         .parse()
         .map_err(|error| io::Error::other(format!("invalid duration in milliseconds: {error}")))?;
-    let session_id = desktop::process_session(std::process::id())
-        .map_err(|error| io::Error::other(format!("query worker session: {error}")))?;
+    let session_id = desktop::process_session(std::process::id())?;
     if process::console() != Some(session_id) {
         return Err(io::Error::other(format!(
             "worker session {session_id} is not the active console"
@@ -35,26 +34,21 @@ impl Windows {
         received: Instant,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let session = policy::shell_session(
-            duration_ms,
-            timeout.saturating_sub(received.elapsed()),
-            process::console(),
-        )?;
-        let output = process::execute(
-            Exec {
-                path: std::env::current_exe()?.to_string_lossy().into_owned(),
-                args: vec!["--dwm-shell-worker".into(), duration_ms.to_string()],
-                env: Default::default(),
-                cwd: self.scratch.to_string_lossy().into_owned(),
-                session: Session::Interactive,
-                stdin: None,
-                paint: None,
-            },
-            None,
-            received,
-            timeout,
-            None,
-        )?;
+        let (session, output) =
+            policy::shell_exercise(duration_ms, timeout.saturating_sub(received.elapsed()), |duration| {
+                process::execute_interactive(received, timeout, |_| {
+                    policy::shell_launch_budget(duration, timeout.saturating_sub(received.elapsed()))?;
+                    Ok(Exec {
+                        path: std::env::current_exe()?.to_string_lossy().into_owned(),
+                        args: vec!["--dwm-shell-worker".into(), duration_ms.to_string()],
+                        env: Default::default(),
+                        cwd: self.scratch.to_string_lossy().into_owned(),
+                        session: Session::Interactive,
+                        stdin: None,
+                        paint: None,
+                    })
+                })
+            })?;
         let receipt = policy::shell_receipt(&output, duration_ms, session, process::console(), &self.boot_id)?;
         Ok(json!(receipt))
     }

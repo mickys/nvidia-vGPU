@@ -30,6 +30,8 @@ mod process {
     use rounds_runner::Session;
     use std::collections::BTreeMap;
 
+    use crate::console_ready::{Observation, launch_when_ready};
+
     mod managed;
     pub(super) use managed::ManagedWorker;
 
@@ -138,17 +140,13 @@ mod process {
             Ok((name, pipe?))
         }
 
-        pub(super) fn spawn(token: &OwnedHandle, pipe_name: &[u16], managed: bool) -> io::Result<(ConsoleWorker, u32)> {
+        pub(super) fn spawn(token: &OwnedHandle, pipe_name: &[u16], mode: &str) -> io::Result<(ConsoleWorker, u32)> {
             let executable = std::env::current_exe()?.to_string_lossy().into_owned();
             let pipe = String::from_utf16_lossy(&pipe_name[..pipe_name.len() - 1]);
             let command = format!(
                 "{} {} {} {}",
                 quote(&executable),
-                if managed {
-                    "--managed-worker"
-                } else {
-                    "--interactive-worker"
-                },
+                mode,
                 quote(&pipe),
                 std::process::id()
             );
@@ -160,7 +158,8 @@ mod process {
             startup.desktop = desktop.as_mut_ptr();
             let mut env = null_mut();
             // SAFETY: token is a live console user token and env is writable storage.
-            checked(unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) })?;
+            checked(unsafe { CreateEnvironmentBlock(&mut env, token.as_raw_handle(), 0) })
+                .map_err(|error| win32_call("CreateEnvironmentBlock", error))?;
             let mut info = std::mem::MaybeUninit::uninit();
             // SAFETY: strings are terminated, the environment belongs to Windows and
             // info is writable. Handle inheritance is disabled across the boundary.
@@ -180,7 +179,7 @@ mod process {
                 );
                 let result = checked(result);
                 DestroyEnvironmentBlock(env);
-                result?;
+                result.map_err(|error| win32_call("CreateProcessAsUserW", error))?;
                 info.assume_init()
             };
             let worker = ConsoleWorker(handle(info.process)?);
@@ -217,6 +216,19 @@ mod process {
             started: Instant,
             timeout: Duration,
         ) -> Result<(), Failure> {
+            connect_nowait(pipe, process, pid, started, timeout)?;
+            // SAFETY: mode points to PIPE_WAIT (0), other settings are omitted.
+            checked(unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &0, null(), null()) })?;
+            Ok(())
+        }
+
+        fn connect_nowait(
+            pipe: &OwnedHandle,
+            process: &OwnedHandle,
+            pid: u32,
+            started: Instant,
+            timeout: Duration,
+        ) -> Result<(), Failure> {
             let pipe = pipe.as_raw_handle();
             loop {
                 if give_up(started, timeout) {
@@ -241,8 +253,6 @@ mod process {
                         // a client connects. Disconnect only an identified foreign peer.
                         if peer_result.is_ok() {
                             if peer == pid {
-                                // SAFETY: mode points to PIPE_WAIT (0), other settings are omitted.
-                                checked(unsafe { SetNamedPipeHandleState(pipe, &0, null(), null()) })?;
                                 return Ok(());
                             }
                             // SAFETY: disconnect the identified foreign peer before sending anything.
@@ -250,8 +260,9 @@ mod process {
                         }
                     }
                 }
-                // SAFETY: process is an owned worker handle.
-                if unsafe { WaitForSingleObject(process.as_raw_handle(), 20) } == 0 {
+                let delay = crate::console_ready::pipe_poll_delay(timeout.saturating_sub(started.elapsed()));
+                // SAFETY: process is an owned worker handle. Floor fractional milliseconds.
+                if unsafe { WaitForSingleObject(process.as_raw_handle(), delay.as_millis() as u32) } == 0 {
                     return Err(Failure::new(
                         ErrorCode::Io,
                         "interactive worker exited before connecting",
@@ -344,8 +355,11 @@ mod process {
             timeout: Duration,
             sink: Option<&dyn Output>,
         ) -> Result<Execution, Failure> {
+            if give_up(started, timeout) {
+                return Err(expired());
+            }
             let (name, pipe) = new_pipe()?;
-            let (worker, pid) = spawn(token, &name, false)?;
+            let (worker, pid) = spawn(token, &name, "--interactive-worker")?;
             connect(&pipe, &worker.0, pid, started, timeout)?;
             args.session = Session::System;
             let request = WorkerRequest {
@@ -373,6 +387,98 @@ mod process {
                 drop(worker);
                 result
             })
+        }
+
+        pub(super) fn probe(token: &OwnedHandle, started: Instant, timeout: Duration) -> Result<String, String> {
+            // Bound each probe as well as the overall request, so a failed helper can be retried.
+            let limit = timeout.min(started.elapsed() + Duration::from_secs(2));
+            let check_budget = || {
+                if give_up(started, limit) {
+                    Err("input desktop probe deadline expired or service stopped".to_owned())
+                } else {
+                    Ok(())
+                }
+            };
+            check_budget()?;
+            let (name, pipe) = new_pipe().map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            check_budget()?;
+            let (worker, pid) = spawn(token, &name, "--input-desktop-probe").map_err(|error| error.to_string())?;
+            connect_nowait(&pipe, &worker.0, pid, started, limit)
+                .map_err(|error| format!("input desktop probe connect: {}", error.message))?;
+            check_budget()?;
+            // Keep the server in PIPE_NOWAIT for this small exchange. Closing the pipe
+            // and terminating the worker on timeout leaves no pending server I/O or thread.
+            let mut pipe = File::from(pipe);
+            send_json(&mut pipe, &()).map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            let reply = recv_json::<Result<String, String>>(&mut ProbeReader { pipe, started, limit })
+                .map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            check_budget()?;
+            reply
+        }
+
+        struct ProbeReader {
+            pipe: File,
+            started: Instant,
+            limit: Duration,
+        }
+
+        impl Read for ProbeReader {
+            fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+                while !give_up(self.started, self.limit) {
+                    match self.pipe.read(data) {
+                        // PIPE_NOWAIT reports ERROR_NO_DATA while the pipe is empty.
+                        Err(error) if error.raw_os_error() == Some(232) => {}
+                        result => return result,
+                    }
+                    std::thread::sleep(crate::console_ready::pipe_poll_delay(
+                        self.limit.saturating_sub(self.started.elapsed()),
+                    ));
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "desktop probe expired or service stopped",
+                ))
+            }
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> RawHandle;
+            fn GetUserObjectInformationW(
+                object: RawHandle,
+                index: i32,
+                buffer: *mut c_void,
+                size: u32,
+                needed: *mut u32,
+            ) -> i32;
+            fn CloseDesktop(desktop: RawHandle) -> i32;
+        }
+
+        fn input_desktop() -> io::Result<String> {
+            const DESKTOP_READOBJECTS: u32 = 1;
+            const UOI_NAME: i32 = 2;
+            // SAFETY: this process runs on the console window station. No handles are inherited.
+            let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+            if desktop.is_null() {
+                return Err(win32_call("OpenInputDesktop", io::Error::last_os_error()));
+            }
+            let mut name = [0u16; 256];
+            let mut needed = 0;
+            // SAFETY: desktop is live, name is writable for the supplied byte count, and needed is writable.
+            let result = checked(unsafe {
+                GetUserObjectInformationW(
+                    desktop,
+                    UOI_NAME,
+                    name.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&name) as u32,
+                    &mut needed,
+                )
+            });
+            // SAFETY: this handle was opened above and is not the thread's assigned desktop.
+            let closed = checked(unsafe { CloseDesktop(desktop) });
+            result.map_err(|error| win32_call("GetUserObjectInformationW(UOI_NAME)", error))?;
+            closed.map_err(|error| win32_call("CloseDesktop", error))?;
+            Ok(String::from_utf16_lossy(&name).trim_end_matches('\0').into())
         }
 
         fn own_console_tree() -> io::Result<OwnedHandle> {
@@ -496,14 +602,18 @@ mod process {
         }
 
         pub(crate) fn worker(name: &str, parent: &str) -> io::Result<()> {
-            worker_kind(name, parent, false)
+            worker_kind(name, parent, "--interactive-worker")
         }
 
         pub(crate) fn managed_worker(name: &str, parent: &str) -> io::Result<()> {
-            worker_kind(name, parent, true)
+            worker_kind(name, parent, "--managed-worker")
         }
 
-        fn worker_kind(name: &str, parent: &str, managed: bool) -> io::Result<()> {
+        pub(crate) fn desktop_probe(name: &str, parent: &str) -> io::Result<()> {
+            worker_kind(name, parent, "--input-desktop-probe")
+        }
+
+        fn worker_kind(name: &str, parent: &str, mode: &str) -> io::Result<()> {
             let expected = parent.parse::<u32>().map_err(io::Error::other)?;
             let nonce = name
                 .strip_prefix(PIPE_PREFIX)
@@ -529,9 +639,14 @@ mod process {
             if server != expected {
                 return Err(io::Error::other("interactive pipe server PID mismatch"));
             }
-            let _session_job = own_console_tree()?;
             let mut pipe = File::from(pipe);
-            if managed {
+            if mode == "--input-desktop-probe" {
+                recv_json::<()>(&mut pipe)?;
+                let result = input_desktop().map_err(|error| error.to_string());
+                return send_json(&mut pipe, &result);
+            }
+            let _session_job = own_console_tree()?;
+            if mode == "--managed-worker" {
                 return super::managed::run(&mut pipe);
             }
             let WorkerRequest {
@@ -572,7 +687,7 @@ mod process {
             response(1, json!({"reply":reply})).write(frames.into_writer()?)
         }
     }
-    pub(crate) use interactive::{managed_worker, worker};
+    pub(crate) use interactive::{desktop_probe, managed_worker, worker};
 
     #[repr(C)]
     struct Security {
@@ -734,23 +849,48 @@ mod process {
         Ok(())
     }
 
-    fn token(session: Session) -> Result<Option<OwnedHandle>, Failure> {
-        if session == Session::System {
-            return Ok(None);
-        }
-        let Some(id) = console() else {
-            let mut failure = Failure::new(ErrorCode::NoInteractiveSession, "no active console session");
-            failure.detail = json!({"reason":"no-console-session"});
-            return Err(failure);
-        };
-        let mut raw = null_mut();
-        // SAFETY: raw points to writable handle storage.
-        checked(unsafe { WTSQueryUserToken(id, &mut raw) }).map_err(|error| {
-            let mut failure = Failure::new(ErrorCode::NoInteractiveSession, "no active console user token");
-            failure.detail = json!({"reason":"no-user-token","win32_error":error.raw_os_error()});
-            failure
-        })?;
-        Ok(Some(handle(raw)?))
+    pub(super) fn with_ready_console<T>(
+        started: Instant,
+        timeout: Duration,
+        launch: impl FnOnce(u32, OwnedHandle) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        launch_when_ready(
+            || {
+                if stopped() {
+                    Duration::ZERO
+                } else {
+                    timeout.saturating_sub(started.elapsed())
+                }
+            },
+            || {
+                let Some(id) = console() else {
+                    return Observation::NoConsole;
+                };
+                match desktop::user(id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Observation::NoUser,
+                    Err(error) => {
+                        return Observation::Error(win32_call("WTSQuerySessionInformationW", error).to_string());
+                    }
+                }
+                let mut raw = null_mut();
+                // SAFETY: raw points to writable token handle storage.
+                if let Err(error) = checked(unsafe { WTSQueryUserToken(id, &mut raw) }) {
+                    return Observation::Error(win32_call("WTSQueryUserToken", error).to_string());
+                }
+                let token = match handle(raw) {
+                    Ok(token) => token,
+                    Err(error) => return Observation::Error(win32_call("WTSQueryUserToken", error).to_string()),
+                };
+                match interactive::probe(&token, started, timeout) {
+                    Ok(name) if console() == Some(id) => Observation::Desktop((id, token), name),
+                    Ok(_) => Observation::Error("active console session changed during desktop probe".into()),
+                    Err(error) => Observation::Error(error),
+                }
+            },
+            std::thread::sleep,
+            |(id, token)| launch(id, token),
+        )
     }
 
     const INHERIT: Security = Security {
@@ -859,6 +999,18 @@ mod process {
             .map_err(|_| io::Error::other("process pipe worker failed"))?
     }
 
+    pub(super) fn execute_interactive(
+        started: Instant,
+        timeout: Duration,
+        prepare: impl FnOnce(u32) -> Result<Exec, Failure>,
+    ) -> Result<(u32, Execution), Failure> {
+        with_ready_console(started, timeout, |id, token| {
+            let args = prepare(id)?;
+            let output = interactive::execute(&token, args, None, started, timeout, None)?;
+            Ok((id, output))
+        })
+    }
+
     pub(super) fn execute(
         args: Exec,
         input: Option<Vec<u8>>,
@@ -872,8 +1024,10 @@ mod process {
         if args.args.iter().any(|arg| arg.contains('\0')) {
             return Err(Failure::new(ErrorCode::BadRequest, "argument contains NUL"));
         }
-        if let Some(token) = token(args.session)? {
-            return interactive::execute(&token, args, input, started, timeout, sink);
+        if args.session == Session::Interactive {
+            return with_ready_console(started, timeout, |_, token| {
+                interactive::execute(&token, args, input, started, timeout, sink)
+            });
         }
         execute_local(
             args,
@@ -1439,10 +1593,14 @@ pub(crate) fn displays(geometry: bool) -> io::Result<()> {
 
 pub(crate) use capture::helper as capture_screen;
 
-pub(super) use process::{managed_worker, worker};
+pub(super) use process::{desktop_probe, managed_worker, worker};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+fn win32_call(call: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{call}: {error}"))
 }
 
 fn checked(result: i32) -> io::Result<()> {
@@ -2277,7 +2435,7 @@ mod capture {
     pub(super) fn monitor_work_areas() -> io::Result<Vec<(String, Rect)>> {
         unsafe extern "system" fn collect(monitor: RawHandle, _: RawHandle, _: *mut Rect, data: isize) -> i32 {
             // SAFETY: EnumDisplayMonitors invokes the callback synchronously with this vector.
-            let areas = unsafe { &mut *(data as *mut Vec<(String, Rect)>) };
+            let (areas, failure) = unsafe { &mut *(data as *mut (Vec<(String, Rect)>, Option<io::Error>)) };
             let mut info = MonitorInfo {
                 size: std::mem::size_of::<MonitorInfo>() as u32,
                 bounds: Rect::default(),
@@ -2286,7 +2444,8 @@ mod capture {
                 device: [0; 32],
             };
             // SAFETY: monitor is live in the callback and info has MONITORINFOEXW layout.
-            if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            if let Err(error) = checked(unsafe { GetMonitorInfoW(monitor, &mut info) }) {
+                *failure = Some(win32_call("GetMonitorInfoW", error));
                 return 0;
             }
             areas.push((
@@ -2295,9 +2454,14 @@ mod capture {
             ));
             1
         }
-        let mut areas = Vec::new();
-        // SAFETY: the vector is writable for the synchronous enumeration.
-        checked(unsafe { EnumDisplayMonitors(null_mut(), null(), collect, (&raw mut areas) as isize) })?;
+        let mut state = (Vec::<(String, Rect)>::new(), None::<io::Error>);
+        // SAFETY: state is writable for the synchronous enumeration.
+        let result = checked(unsafe { EnumDisplayMonitors(null_mut(), null(), collect, (&raw mut state) as isize) });
+        let (areas, failure) = state;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        result.map_err(|error| win32_call("EnumDisplayMonitors", error))?;
         Ok(areas)
     }
 
@@ -2522,14 +2686,17 @@ mod capture {
         started: Instant,
         timeout: Duration,
     ) -> Result<Reply, Failure> {
+        if request.display.as_ref().is_some_and(|display| display.contains('\0')) {
+            return Err(Failure::new(ErrorCode::BadRequest, "argument contains NUL"));
+        }
         let executable = std::env::current_exe()?.to_string_lossy().into_owned();
         let mut args = vec!["--capture-screen".into()];
         let selected = request.display.is_some();
-        let session = process::console();
         args.extend(request.display);
-        let capture_start_utc = utc_now();
-        let output = process::execute(
-            Exec {
+        let mut capture_start_utc = None;
+        let (session, output) = process::execute_interactive(started, timeout, |_| {
+            capture_start_utc = Some(utc_now());
+            Ok(Exec {
                 path: executable,
                 args,
                 env: Default::default(),
@@ -2537,12 +2704,8 @@ mod capture {
                 session: Session::Interactive,
                 stdin: None,
                 paint: None,
-            },
-            None,
-            started,
-            timeout,
-            None,
-        )?;
+            })
+        })?;
         let capture_end_utc = utc_now();
         let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]);
         let failure = match output.exit_code {
@@ -2561,7 +2724,7 @@ mod capture {
                 if selected {
                     result["capture_start_utc"] = json!(capture_start_utc);
                     result["capture_end_utc"] = json!(capture_end_utc);
-                    if session.is_none() || session != process::console() {
+                    if Some(session) != process::console() {
                         return Err(Failure::new(
                             ErrorCode::NoInteractiveSession,
                             "console changed during capture",
@@ -2793,12 +2956,14 @@ mod desktop {
 
     pub(super) fn processes(mut visit: impl FnMut(&str, u32) -> io::Result<()>) -> io::Result<()> {
         // SAFETY: TH32CS_SNAPPROCESS ignores pid and returns a fresh snapshot handle.
-        let snapshot = handle(unsafe { CreateToolhelp32Snapshot(2, 0) })?;
+        let snapshot = handle(unsafe { CreateToolhelp32Snapshot(2, 0) })
+            .map_err(|error| win32_call("CreateToolhelp32Snapshot", error))?;
         // SAFETY: the C structure contains only integer fields; set dwSize before use.
         let mut entry: ProcessEntry = unsafe { std::mem::zeroed() };
         entry.size = std::mem::size_of::<ProcessEntry>() as u32;
         // SAFETY: snapshot is valid and entry has the required size.
-        checked(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
+        checked(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })
+            .map_err(|error| win32_call("Process32FirstW", error))?;
         loop {
             let filename = String::from_utf16_lossy(&entry.executable);
             visit(filename.trim_end_matches('\0'), entry.pid)?;
@@ -2808,7 +2973,7 @@ mod desktop {
                 return if error.raw_os_error() == Some(18) {
                     Ok(())
                 } else {
-                    Err(error)
+                    Err(win32_call("Process32NextW", error))
                 };
             }
         }
@@ -2817,7 +2982,8 @@ mod desktop {
     pub(super) fn process_session(pid: u32) -> io::Result<u32> {
         let mut session = 0;
         // SAFETY: session points to writable memory for the PID lookup.
-        checked(unsafe { ProcessIdToSessionId(pid, &mut session) })?;
+        checked(unsafe { ProcessIdToSessionId(pid, &mut session) })
+            .map_err(|error| win32_call("ProcessIdToSessionId", error))?;
         Ok(session)
     }
 
