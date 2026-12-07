@@ -22,6 +22,10 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d12-device-harness-warp",
     "d3d9-surface-ops",
     "reference-files",
+    // New same-boot diagnostics awaiting native captures on card #547.
+    "wddm-same-boot-disable-enable",
+    "wddm-same-boot-restart",
+    "wddm-same-boot-restart-adopt",
 ];
 
 const RECORDINGS: &[Recording] = &[
