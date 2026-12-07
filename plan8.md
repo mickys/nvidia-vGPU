@@ -68,15 +68,13 @@ The orchestrator owns triage and dispatch. Run up to four lane workers, two revi
 
 - For each merged card, update `windrivers2/nvos/Changelog.md` and the changelog list in `windrivers2/nvos/index.html`. Include the card number, merge commit, outcome, and whether the evidence is offline or native. Commit both files.
 - Include the referenced commit’s timestamp in each new changelog entry title in both `Changelog.md` and the NVOS changelog list. Read it with `git show -s --format=%cI <commit>` and preserve the ISO 8601 timezone offset. In HTML, use the same value in the entry’s `<time datetime>` attribute and visible timestamp. During the dry run, check that the titles and timestamp match the referenced commit.
-- From the repository root, set `$run` to a new private directory under `~/.t3/worktrees/vgpu-drivers/tmp/runs/publisher/`. Run:
-
-  `systemd-run --scope --quiet --slice=vgpuwork.slice windrivers2/tools/publish_nvos.sh --work "$run" --dry-run --keep-old`
-
-- If the dry run passes, publish to `s.www:/var/www/html/nvos/` using the same directory:
-
-  `systemd-run --scope --quiet --slice=vgpuwork.slice windrivers2/tools/publish_nvos.sh --work "$run" --keep-old`
-
-- Once `$run/PUBLICATION.json` confirms all six files match over HTTPS at `https://nowlive.ro/nvos/`, comment `published` on every card included in that verified run and replace its `merged` label with `published`.
+- Prepare the release and inspect the generated entry, preview and file digests
+  using the [NVOS release rehearsal](tools/nvos/RELEASE.md). Apply the approved
+  preview to the isolated site copy. Production deployment and HTTPS
+  verification are pending a production transport for the Rust publisher.
+- After verifying the deployed files over HTTPS at `https://nowlive.ro/nvos/`,
+  comment `published` on each included card and replace its `merged` label
+  with `published`.
 - If any step fails, record the failure and the run directory on the affected cards. Keep their `merged` labels so publication remains pending.
 
 ## Completion

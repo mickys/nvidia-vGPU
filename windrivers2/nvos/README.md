@@ -4,65 +4,20 @@ The sources of <https://nowlive.ro/nvos/>: `index.html`, `evidence.html`,
 `catalog.json` and the scripts and style beside them. `Changelog.md` is
 published as it is.
 
-## Publish
+## Release
 
-From a checkout whose `nvos/` is committed, with the work directory under the
-workspace's `tmp/` and outside the checkout:
+Use the Rust `nvos` commands to prepare and inspect a release preview, apply
+an approved preview to an isolated site copy, and report unreferenced assets.
+See the [NVOS release rehearsal](../../tools/nvos/RELEASE.md) for commands and
+prerequisites. Preview preparation rejects unresolved placeholders in pages
+and their referenced assets.
 
-```sh
-cd ~/.t3/worktrees/vgpu-drivers/src
-run=~/.t3/worktrees/vgpu-drivers/tmp/runs/publisher/$(date +%Y%m%d-%H%M%S)
+The release rehearsal works on a prebuilt site copy. Deployment to
+nowlive.ro, HTTPS verification and remote asset removal require a production
+transport. Keep publication pending until the deployed files are verified.
 
-# 1. Build and check everything. Changes nothing on the server.
-systemd-run --scope --quiet --slice=vgpuwork.slice \
-    windrivers2/tools/publish_nvos.sh --work "$run" --dry-run
-
-# 2. Publish.
-systemd-run --scope --quiet --slice=vgpuwork.slice \
-    windrivers2/tools/publish_nvos.sh --work "$run"
-```
-
-It needs `git`, `node`, `npm`, `ssh` and `scp`, network access to the npm
-registry (it installs the pinned Vite into the work directory), and an ssh host
-named `s.www` with its key and known-host entry already set up. The script holds
-no credentials. `--host`, `--root` and `--url` publish somewhere else; `--help`
-lists every option.
-
-## What it does
-
-1. Stops if `nvos/` or the ledger note it reads differs from `HEAD`.
-2. Takes `tmp/.project-flock`, checks free space and builds the site.
-3. Runs `tools/check_nvos_placeholders.sh` on the six files to be uploaded. Any
-   `@UPPER_CASE@` text stops the publish before anything is uploaded. This
-   includes text that only talks about a placeholder, in the changelog too:
-   write it another way.
-4. Uploads the files (assets first, `index.html` last), sets mode 644, compares
-   SHA-256 sums on the server, then downloads each file over HTTPS and compares
-   again. Success is recorded in `PUBLICATION.json` in the work directory.
-5. Only after that, removes old assets.
-
-## Old assets
-
-Every build gives `assets/catalog-*.json`, `matrix-*.js` and `matrix-*.css`
-new hashed names. After a verified publish the script removes the files in
-`assets/` that have such a name and that **no published file mentions**. The
-pages name the script and style sheet, and only the script names the catalog, so
-it searches all six files. Files with any other name, and everything outside
-`assets/`, are never touched. The dry run writes the list it would remove to
-`logs/prune-list.txt`; `--keep-old` skips the removal.
-
-A browser that still holds the previous `index.html` asks for assets that are
-now gone and shows a page without its data until it is reloaded.
-
-## Check a page by hand
-
-```sh
-windrivers2/tools/check_nvos_placeholders.sh <directory of generated files>
-```
-
-`make -C windrivers2 test` runs `tests/test_publish_nvos.py`, which publishes a
-throwaway site to a local directory and checks the guard, the dry run, the
-removal rules and the refusals. It uses no network.
+Run the offline catalogue and release tests from the repository’s `tools/`
+directory with `cargo test --offline --locked -p nvos`.
 
 ## Carried catalogue rows
 

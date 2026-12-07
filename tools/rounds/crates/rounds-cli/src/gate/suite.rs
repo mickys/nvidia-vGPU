@@ -227,7 +227,6 @@ const PYTHON_SCRIPTS: &[&str] = &[
     "test_decode_preempt_telemetry",
     "test_flip_contract",
     "test_preempt_recorder",
-    "test_publish_nvos",
     "test_sampler_lod",
     "test_scissor_receipt",
     "test_timeout_snapshot",
