@@ -111,37 +111,40 @@ pub fn apply(
             verify(&path, &manifest)?;
             discard_stage(&dir)?;
             let (stage, stage_handle) = create_stage(&dir)?;
-            let prepared = prepare_restore(commands, &dir, &path, &stage, &manifest)
-                .and_then(|()| super::stop::stop_tpm(commands, &domain));
-            if let Err(error) = prepared {
-                remove(&stage)?;
+            let exchanged = (|| {
+                prepare_restore(commands, &dir, &path, &stage, &manifest)?;
+                super::stop::stop_tpm(commands, &domain)?;
+                journal.append(
+                    "child",
+                    &child,
+                    "created",
+                    json!({"resetting":true,"restoring_snapshot":true}),
+                )?;
+                check_stage(&stage, &stage_handle)?;
+                let exchange = commands.run_with_timeout(
+                    &[
+                        "mv",
+                        "--exchange",
+                        "--no-copy",
+                        "-T",
+                        "--",
+                        stage.to_str().ok_or_else(|| refuse("invalid restore staging path"))?,
+                        dir.to_str().ok_or_else(|| refuse("invalid slot path"))?,
+                    ],
+                    Duration::from_secs(30),
+                )?;
+                if super::command_exit(&exchange, &["mv"])? != 0 {
+                    let detail = exchange.stderr.as_deref().unwrap_or_default();
+                    return Err(io::Error::other(format!(
+                        "snapshot directory exchange failed: {}",
+                        detail.trim()
+                    )));
+                }
+                Ok(())
+            })();
+            if let Err(error) = exchanged {
+                discard_restore_stage(&dir, &stage)?;
                 return Err(error);
-            }
-            journal.append(
-                "child",
-                &child,
-                "created",
-                json!({"resetting":true,"restoring_snapshot":true}),
-            )?;
-            check_stage(&stage, &stage_handle)?;
-            let exchange = commands.run_with_timeout(
-                &[
-                    "mv",
-                    "--exchange",
-                    "--no-copy",
-                    "-T",
-                    "--",
-                    stage.to_str().ok_or_else(|| refuse("invalid restore staging path"))?,
-                    dir.to_str().ok_or_else(|| refuse("invalid slot path"))?,
-                ],
-                Duration::from_secs(30),
-            )?;
-            if super::command_exit(&exchange, &["mv"])? != 0 {
-                let detail = exchange.stderr.as_deref().unwrap_or_default();
-                return Err(io::Error::other(format!(
-                    "snapshot directory exchange failed: {}",
-                    detail.trim()
-                )));
             }
             verify(&dir, &manifest)?;
             remove(&stage)?;
@@ -255,7 +258,7 @@ pub fn discard_stage(dir: &Path) -> io::Result<()> {
     let name = legacy.file_name().unwrap().to_string_lossy();
     let prefix = format!("{name}-");
     let parent = dir.parent().unwrap();
-    let mut removed = false;
+    let mut stages = Vec::new();
     for entry in parent.read_dir()? {
         let entry = entry?;
         let filename = entry.file_name();
@@ -265,14 +268,38 @@ pub fn discard_stage(dir: &Path) -> io::Result<()> {
                 nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
         {
-            remove(&entry.path())?;
-            removed = true;
+            stages.push(entry.path());
         }
     }
-    if removed {
-        File::open(parent)?.sync_all()?;
+    for stage in stages {
+        discard_restore_stage(dir, &stage)?;
     }
     Ok(())
+}
+
+fn discard_restore_stage(dir: &Path, stage: &Path) -> io::Result<()> {
+    if !stage.symlink_metadata()?.is_dir() {
+        return remove(stage);
+    }
+    // Fence any surviving exchange helper before rolling back. After a successful
+    // exchange the old slot has no carried directories, so there is nothing to move.
+    let (retired, _) = create_stage(dir)?;
+    fs::rename(stage, &retired)?;
+    for entry in retired.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() && !LEFTOVERS.iter().any(|member| name == *member) {
+            let target = dir.join(name);
+            match target.symlink_metadata() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(entry.path(), target)?,
+                Err(error) => return Err(error),
+                Ok(_) => return Err(refuse("slot entry already exists during restore rollback")),
+            }
+        }
+    }
+    File::open(dir)?.sync_all()?;
+    remove(&retired)?;
+    File::open(dir.parent().unwrap())?.sync_all()
 }
 
 fn prepare_restore(
@@ -288,8 +315,16 @@ fn prepare_restore(
     for entry in dir.read_dir()? {
         let entry = entry?;
         let name = entry.file_name();
-        if !LEFTOVERS.iter().any(|member| name == *member) {
-            fs::hard_link(entry.path(), stage.join(name))?;
+        if LEFTOVERS.iter().any(|member| name == *member) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            fs::hard_link(entry.path(), stage.join(&name))?;
+        } else if kind.is_dir() {
+            fs::rename(entry.path(), stage.join(&name))?;
+        } else {
+            return Err(refuse("unsupported slot entry type during snapshot restore"));
         }
     }
     fs::set_permissions(stage, dir.metadata()?.permissions())?;
@@ -356,6 +391,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         corrupt_copy: bool,
+        fail_tpm_stop: Option<PathBuf>,
     }
 
     impl Commands for Fake {
@@ -366,6 +402,13 @@ mod tests {
         fn run_with_timeout(&mut self, argv: &[&str], _: Duration) -> io::Result<Exchange> {
             let stdout = match argv {
                 ["virsh", "domstate", "vgpu-round-c01"] => "shut off",
+                ["systemctl", "stop", "vgpu-round-c01-tpm"] if self.fail_tpm_stop.is_some() => {
+                    assert!(
+                        !self.fail_tpm_stop.as_ref().unwrap().exists(),
+                        "media should already be staged"
+                    );
+                    return Err(io::Error::other("injected TPM stop failure"));
+                }
                 ["systemctl", "stop" | "reset-failed", "vgpu-round-c01-tpm"] => "",
                 ["cp", "-a", "--reflink=auto", "--sparse=always", "--", source, target] => {
                     let source = Path::new(source);
@@ -413,6 +456,9 @@ mod tests {
         let slot = root.join("slots/c01");
         fs::create_dir_all(slot.join("tpm-state")).unwrap();
         fs::write(slot.join("slot.json"), "{}").unwrap();
+        fs::create_dir(slot.join("media")).unwrap();
+        let media = slot.join("media/trial.iso");
+        fs::write(&media, "trial media").unwrap();
         fs::create_dir_all(root.join("bases/b0003")).unwrap();
         fs::write(root.join("ledger.jsonl"), "").unwrap();
         let mut journal = Journal::open(&root).unwrap();
@@ -452,7 +498,10 @@ mod tests {
             fs::write(member, "installed").unwrap();
         }
         let error = apply(
-            &mut Fake { corrupt_copy: true },
+            &mut Fake {
+                corrupt_copy: true,
+                ..Fake::default()
+            },
             &root,
             &mut journal,
             Action::Restore,
@@ -464,9 +513,34 @@ mod tests {
         assert_eq!(inventory(&slot).unwrap(), current);
         assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
         assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
+        let error = apply(
+            &mut Fake {
+                fail_tpm_stop: Some(media.clone()),
+                ..Fake::default()
+            },
+            &root,
+            &mut journal,
+            Action::Restore,
+            "c01",
+            &key,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected TPM stop failure");
+        assert_eq!(inventory(&slot).unwrap(), current);
+        assert_eq!(fs::read(&media).unwrap(), b"trial media");
+        assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
+        assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
+        let manifest = read_manifest(&snapshot, &journal.state[&format!("snapshot/{key}")]).unwrap();
+        let (stage, _) = create_stage(&slot).unwrap();
+        prepare_restore(&mut Fake::default(), &slot, &snapshot, &stage, &manifest).unwrap();
+        assert!(!media.exists());
+        discard_stage(&slot).unwrap();
+        assert_eq!(fs::read(&media).unwrap(), b"trial media");
+        assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
         let lock = lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).unwrap();
         assert!(act(&mut journal, Action::Restore).unwrap());
         assert_eq!(inventory(&slot).unwrap(), inventory(&snapshot).unwrap());
+        assert_eq!(fs::read(&media).unwrap(), b"trial media");
         assert!(lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).is_err());
         drop(lock);
         assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);

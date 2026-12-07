@@ -172,6 +172,7 @@ enum Case {
     BoardUnavailable,
     NoPost,
     Fail,
+    PrepareFailed,
     Boot,
     InstallFailed,
     MediaInsertReplyLost,
@@ -679,6 +680,9 @@ impl<'a> Backend for &'a Fake<'a> {
         self.restored.store(used, Ordering::Relaxed);
         let mut calls = self.calls.lock().unwrap();
         calls.push("prepare".into());
+        if self.case == Case::PrepareFailed {
+            return Err(io::Error::other("snapshot restore failed"));
+        }
         if self.snapshots.is_some() {
             calls.push(if used { "restore" } else { "reset" }.into());
         }
@@ -1135,7 +1139,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 )
             {
                 let precondition = if matches!(self.case, Case::Qualification(_) | Case::Firefox(_)) {
-                    json!({"ready":true})
+                    json!({"ready":true,"console_session":1,"dwm":[{"session_id":1,"umd_loaded":true}]})
                 } else {
                     let mut adapters = vec![json!({"instance_id":"other","luid":"00000000:00000006","problem_code":0})];
                     if self.case != Case::DriverMissing {
@@ -1196,7 +1200,11 @@ impl<'a> Backend for &'a Fake<'a> {
                     let attempts = if case == Q::PaintFail { 2 } else { 1 };
                     for attempt in 0..attempts {
                         if attempt > 0 {
-                            reply(&mut wire, id, json!({"ready":true}));
+                            reply(
+                                &mut wire,
+                                id,
+                                json!({"ready":true,"console_session":1,"dwm":[{"session_id":1,"umd_loaded":true}]}),
+                            );
                             reply(
                                 &mut wire,
                                 id + 1,
@@ -2743,6 +2751,17 @@ fn no_post_skips_board_and_releases_slot() {
 }
 
 #[test]
+fn failed_prepare_skips_final_stop() {
+    check(
+        Case::PrepareFailed,
+        Status::Infra,
+        TestStatus::NotRun,
+        &["host-command-failed"],
+        &["artifact", "prepare", "PullEvidence"],
+    );
+}
+
+#[test]
 fn boot_failure() {
     check(
         Case::Boot,
@@ -3237,7 +3256,7 @@ fn flip_logon_checked_manifest_dispatch() {
 }
 
 #[test]
-fn desktop_precondition_polls_until_ready() {
+fn desktop_precondition_waits_for_console_umd() {
     let start = Instant::now();
     let mut calls = 0;
     assert!(
@@ -3246,7 +3265,12 @@ fn desktop_precondition_polls_until_ready() {
             if calls == 2 {
                 assert!(start.elapsed() >= Duration::from_secs(2));
             }
-            Ok(calls == 2)
+            Ok(json!({
+                "ready":true,"console_session":1,"dwm":[
+                    {"session_id":1,"umd_loaded":calls == 2},
+                    {"session_id":2,"umd_loaded":true}
+                ]
+            }))
         })
         .unwrap()
     );
@@ -3261,7 +3285,7 @@ fn desktop_precondition_fails_at_deadline() {
         !wait_for_desktop(deadline, |budget| {
             assert!((1..=100).contains(&budget));
             calls += 1;
-            Ok(false)
+            Ok(json!({"ready":true,"console_session":1,"dwm":[{"session_id":1,"umd_loaded":false}]}))
         })
         .unwrap()
     );

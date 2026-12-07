@@ -454,6 +454,7 @@ struct Run<'a, 'job, 'state, B: Backend> {
     slot: &'a str,
     job: &'job mut Job<'state>,
     child_touched: bool,
+    child_prepare_failed: bool,
     media_maybe_attached: bool,
     retain_flip_boot: bool,
     runner: Option<Client<B::Transport>>,
@@ -563,6 +564,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             slot,
             job,
             child_touched: false,
+            child_prepare_failed: false,
             media_maybe_attached: false,
             retain_flip_boot: false,
             runner: None,
@@ -659,7 +661,11 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             if self.block.quarantine.is_some() {
                 return eject;
             }
-            self.lifecycle("child-stop", Lifecycle::Stop, false, None).and(eject)
+            if self.child_prepare_failed {
+                eject
+            } else {
+                self.lifecycle("child-stop", Lifecycle::Stop, false, None).and(eject)
+            }
         };
         if self.job.host_interruption_requested()? {
             if !interrupted {
@@ -674,7 +680,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             return Ok(());
         }
         stop?;
-        self.job.record_final_guest_stop();
+        if !self.child_prepare_failed {
+            self.job.record_final_guest_stop();
+        }
         Ok(())
     }
 
@@ -721,6 +729,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             snapshot_artifact,
             Duration::from_secs(if snapshot_artifact.is_some() { 900 } else { 300 }),
         );
+        self.child_prepare_failed = child.is_err();
         self.child_touched = !child
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Unsupported);
@@ -1456,7 +1465,6 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 let runner = self.runner()?;
                 wait_for_desktop(deadline, |budget| {
                     response(runner.call_until("desktop", json!({"umd_name":umd}), budget, deadline))
-                        .map(|reply| reply["ready"] == true)
                 })
             }
         };
@@ -1738,14 +1746,22 @@ fn publish_evidence(
     Ok(path)
 }
 
-fn wait_for_desktop(deadline: Instant, mut probe: impl FnMut(u64) -> io::Result<bool>) -> io::Result<bool> {
+fn wait_for_desktop(deadline: Instant, mut probe: impl FnMut(u64) -> io::Result<Value>) -> io::Result<bool> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(false);
         }
         let budget = (remaining.as_millis() as u64).max(1);
-        if probe(budget)? {
+        let reply = probe(budget)?;
+        if reply["ready"] == true
+            && let Some(console) = reply["console_session"].as_u64()
+            && reply["dwm"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["session_id"].as_u64() == Some(console) && entry["umd_loaded"] == true)
+            })
+        {
             return Ok(Instant::now() < deadline);
         }
         std::thread::sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())));

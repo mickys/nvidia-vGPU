@@ -138,10 +138,13 @@ pub(super) fn pull_evidence(
     }
     let reply = match request(suite::screenshot_request(), deadline, &mut payload)? {
         Ok(reply) => reply,
-        Err(refusal) if refusal.code == ErrorCode::NoInteractiveSession => {
-            return Ok(screenshot_skipped("no-interactive-session"));
+        Err(refusal) => {
+            let code = json!(refusal.code);
+            return Ok(screenshot_skipped(&format!(
+                "screenshot refused: {}",
+                code.as_str().expect("runner error codes serialize as strings")
+            )));
         }
-        Err(refusal) => return Err(io::Error::other(refusal.message)),
     };
     if !suite::valid_screenshot(&reply, &payload) {
         return Err(invalid("screenshot dimensions or PNG length differ"));
@@ -276,6 +279,46 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "evidence/guest/screenshot.png");
         assert_eq!(pull(2).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pull_evidence_skips_refused_screenshot() {
+        for wire_code in ["io", "no-interactive-session"] {
+            let mut calls = ["desktop", "screenshot"].into_iter();
+            let files = pull_evidence(Duration::from_secs(600), |call, _, _| {
+                assert_eq!(Some(call.op), calls.next());
+                if call.op == "desktop" {
+                    return Ok(Ok(json!({"ready":true})));
+                }
+                Ok(Err(Refusal {
+                    code: serde_json::from_value(json!(wire_code)).unwrap(),
+                    message: "console screenshot helper failed".into(),
+                    detail: Value::Null,
+                }))
+            })
+            .unwrap();
+            assert!(calls.next().is_none());
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "evidence/guest/screenshot.json");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&files[0].data).unwrap(),
+                json!({"status":"skipped","reason":format!("screenshot refused: {wire_code}")})
+            );
+        }
+    }
+
+    #[test]
+    fn pull_evidence_propagates_screenshot_transport_error() {
+        let error = pull_evidence(Duration::from_secs(600), |call, _, _| {
+            if call.op == "desktop" {
+                return Ok(Ok(json!({"ready":true})));
+            }
+            assert_eq!(call.op, "screenshot");
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "runner disconnected"))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]
