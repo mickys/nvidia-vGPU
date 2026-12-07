@@ -1,0 +1,6 @@
+[Version]
+CatalogFile=unused.cat
+CatalogFile.NTamd64=osvgpu-wddm.cat
+[SourceDisksFiles]
+osvgpu-wddm.sys=1
+umd32.dll=1,wow64

@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #include "package-test.h"
 
-#define MAKE_ARGS "make", "--no-print-directory", "-s", "-j4", "WINDOWS_TEST_RUNNER=/nonexistent"
+#define MAKE_ARGS "make", "--no-print-directory", "-s", "-j2", "WINDOWS_TEST_RUNNER=/nonexistent"
 #define RECORD_HEADER "[VULKAN-ICD-ARGV-UTF8-HEX-V1]\n"
 
 /* The gate supplies the Rust generator. Plain make test also runs the

@@ -234,6 +234,10 @@ and its x86 dependencies next to the WoW64 UMD. The pinned compiler
 bundle supplies amd64 DLLs. Adapter, clear, and copy fixtures can use
 mocked runtime callbacks independently of the shader compiler and GPU.
 
+Set `OSVGPU_GEN` to an absolute path to the `osvgpu-gen` link to the
+rounds executable, or install that link on PATH. The managed build supplies
+its own link.
+
 To build the WDDM miniport with Clang/LLD and an extracted Microsoft SDK/WDK:
 
 ```sh

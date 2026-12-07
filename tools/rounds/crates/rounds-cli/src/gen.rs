@@ -1,8 +1,13 @@
+mod package;
+
 use rounds_core::r#gen::{self as generators, GENERATORS, GenError, Generator, Inputs};
 use std::ffi::OsString;
 use std::path::Path;
 
 pub fn multicall(args: &[OsString]) -> u8 {
+    if let Some(code) = package::run(args) {
+        return code;
+    }
     let parsed = || {
         let (name, args) = args.split_first()?;
         let name = name.to_str()?;
