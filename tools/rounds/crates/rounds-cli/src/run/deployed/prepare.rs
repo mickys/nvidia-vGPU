@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::io;
 use std::time::{Duration, Instant};
 
-pub(super) fn child(
+pub(crate) fn child(
     slot: &str,
     artifact: Option<&str>,
     timeout: Duration,

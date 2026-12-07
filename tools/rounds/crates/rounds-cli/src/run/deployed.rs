@@ -27,6 +27,8 @@ pub(crate) use host::Edi;
 pub(crate) use host::{mutate_child_with, request_input, stop_fault};
 pub(crate) mod managed;
 mod prepare;
+#[cfg(test)]
+pub(crate) use prepare::child as prepare_child_replay;
 
 #[derive(Deserialize)]
 struct Settings {

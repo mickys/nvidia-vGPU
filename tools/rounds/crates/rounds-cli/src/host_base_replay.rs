@@ -346,7 +346,12 @@ impl Commands for Fake {
                     "shut off\n"
                 },
             ),
-            ["mdevctl", "list", "-d"] => reply(0, format!("{MDEV} parent type\n")),
+            ["mdevctl", "list", "-d"] => reply(0, format!("{MDEV} parent nvidia-945\n")),
+            [
+                "nvidia-smi",
+                "--query-gpu=driver_version",
+                "--format=csv,noheader,nounits",
+            ] => reply(0, "580\n"),
             ["virsh", "dumpxml", "--inactive", _] => reply(0, self.xml.clone()),
             ["virsh", "dumpxml", "vgpu-round-c00"] => {
                 if self.reboot_after_readback {
@@ -421,6 +426,17 @@ impl Commands for Fake {
                 let slot = root.join("slots/c00");
                 fs::rename(&slot, slot.with_extension("retained"))?;
                 fs::write(slot, b"not a directory")?;
+                reply(0, "")
+            }
+            ["cp", "-a", "--reflink=auto", "--sparse=always", "--", source, target] => {
+                let source = Path::new(source);
+                let target = Path::new(target);
+                if source.is_dir() {
+                    fs::create_dir(target)?;
+                    fs::copy(source.join("state"), target.join("state"))?;
+                } else {
+                    fs::copy(source, target)?;
+                }
                 reply(0, "")
             }
             ["chown", ..] => reply(0, ""),
@@ -1219,6 +1235,198 @@ fn slot_define_rewrites_vcpus_and_records_inactive_readback() {
         result["error"],
         "inactive slot definition differs from the submitted definition"
     );
+}
+
+const HELD_CHILD: &str = "child/rounds/c04";
+
+fn slot_with_child(root: &Path) -> Fake {
+    slot_fixture(root);
+    slot_define_config(root, Some(json!(2)));
+    let mut fake = Fake::new("c04");
+    fake.xml = include_str!("../../../tests/fixtures/host/c04-libvirt7-before.xml").to_owned();
+    let mut journal = lifecycle::Journal::open(root).unwrap();
+    journal
+        .append("child", HELD_CHILD, "created", json!({"base":"base/b0003"}))
+        .unwrap();
+    fs::create_dir(root.join("slots/c04/tpm-state")).unwrap();
+    for file in ["disk.qcow2", "work.qcow2", "nvram.fd", "tpm-state/state"] {
+        let path = root.join("slots/c04").join(file);
+        fs::write(&path, "old child").unwrap();
+        fake.image_info.insert(
+            path.clone(),
+            (0, image_info(&path, Some(&root.join("bases/b0003").join(file)))),
+        );
+    }
+    fake
+}
+
+#[test]
+fn slot_define_releases_held_child_before_redefining() {
+    struct CheckOrder<'a>(&'a Path, Fake);
+
+    impl Commands for CheckOrder<'_> {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            if let ["virsh", "define", _] = argv {
+                let ledger = lifecycle::read_state(self.0)?;
+                assert_eq!(ledger[HELD_CHILD]["op"], "removed");
+                assert_eq!(ledger[&format!("evidence/jobs/{JOB}")]["child_released"], HELD_CHILD);
+                for file in ["disk.qcow2", "work.qcow2", "nvram.fd", "tpm-state"] {
+                    assert!(!self.0.join("slots/c04").join(file).exists(), "{file}");
+                }
+            }
+            self.1.run(argv)
+        }
+    }
+
+    let root = Temp::new();
+    let fake = slot_with_child(&root.0);
+    let mut commands = CheckOrder(&root.0, fake);
+    let (exit, result) = guarded_dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut commands,
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(exit, 0, "{result}");
+    assert_eq!(result["child_released"], HELD_CHILD);
+    assert_eq!(commands.1.definitions, 1);
+    assert!(commands.1.xml.contains("<vcpu placement='static'>2</vcpu>"));
+    let ledger = lifecycle::read_state(&root.0).unwrap();
+    assert_eq!(ledger[&format!("evidence/jobs/{JOB}")]["child_released"], HELD_CHILD);
+}
+
+#[test]
+fn slot_define_refuses_to_release_running_quarantined_or_foreign_child() {
+    for case in ["running", "quarantined", "foreign-change"] {
+        let root = Temp::new();
+        let mut fake = slot_with_child(&root.0);
+        let fingerprint = sample_child(&root.0, &mut fake, &|| false, "c04").unwrap().0;
+        match case {
+            "running" => fake.running_slot = Some("vgpu-round-c04"),
+            "quarantined" => lifecycle::Journal::open(&root.0)
+                .unwrap()
+                .append("stop-hold", "stop-hold/c04", "held", json!({}))
+                .unwrap(),
+            _ => fake.xml.push('\n'),
+        }
+        let (exit, result) = guarded_dispatch(
+            &root.0,
+            &["slot", "define", "--slot", "c04", "--job", JOB],
+            &mut fake,
+            &|| false,
+            Some(&fingerprint),
+        )
+        .unwrap();
+        let expected = match case {
+            "running" => "slot must be shut off and child-free",
+            "quarantined" => "slot is quarantined",
+            _ => case,
+        };
+        assert_eq!(exit, 2, "{case}: {result}");
+        assert_eq!(result["refused_reason"], expected);
+        assert_eq!(fake.definitions, 0);
+        assert_eq!(fs::read(root.0.join("slots/c04/disk.qcow2")).unwrap(), b"old child");
+        assert!(!root.0.join(format!("evidence/jobs/{JOB}")).exists());
+    }
+}
+
+#[test]
+fn slot_define_next_prepare_resets_without_restoring_a_snapshot() {
+    let root = Temp::new();
+    let mut fake = slot_with_child(&root.0);
+    let mut fingerprint = sample_child(&root.0, &mut fake, &|| false, "c04").unwrap().0;
+    let artifact = "a".repeat(64);
+    let key = rounds_core::run::snapshot_key(&artifact, "b0003").unwrap();
+    let (exit, created) = guarded_dispatch(
+        &root.0,
+        &["snapshot", "create", "c04", &key],
+        &mut fake,
+        &|| false,
+        Some(&fingerprint),
+    )
+    .unwrap();
+    assert_eq!(exit, 0, "{created}");
+    assert_eq!(created["found"], true);
+    fingerprint = created["edi_fingerprint"].as_str().unwrap().into();
+    let (exit, defined) = guarded_dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+        Some(&fingerprint),
+    )
+    .unwrap();
+    assert_eq!(exit, 0, "{defined}");
+    fingerprint = defined["edi_fingerprint"].as_str().unwrap().into();
+    let mut calls = Vec::new();
+    let prepared =
+        crate::run::deployed::prepare_child_replay("c04", Some(&artifact), Duration::from_secs(30), |args, _| {
+            calls.push(args[1].to_owned());
+            let (exit, data) = match args {
+                ["base", "list"] => (
+                    0,
+                    json!({"bases":[{"base_id":"b0003","current":true,"recorded":true,
+                    "components":{"runner_sha256":"b".repeat(64)}}]}),
+                ),
+                ["child", "reset", "c04"] => guarded_child_step(
+                    &mut fake,
+                    Some(&fingerprint),
+                    false,
+                    |fake| sample_child(&root.0, fake, &|| false, "c04"),
+                    // The signed wire reset is covered separately. Exercise the same
+                    // fingerprint check and lifecycle mutation in this offline replay.
+                    |fake| {
+                        let mut journal = lifecycle::Journal::open(&root.0)?;
+                        lifecycle::reset(fake, &root.0, &mut journal, "c04")?;
+                        Ok((0, json!({})))
+                    },
+                )?,
+                ["child", "status", "c04"] | ["child", "status", "c04", "--binding"] => {
+                    guarded_dispatch(&root.0, args, &mut fake, &|| false, Some(&fingerprint))?
+                }
+                _ => panic!("unexpected prepare call: {args:?}"),
+            };
+            if let Some(after) = data["edi_fingerprint"].as_str() {
+                fingerprint = after.into();
+            }
+            Ok(HostReply {
+                exit,
+                data,
+                refused_reason: None,
+                error: None,
+            })
+        })
+        .unwrap();
+    assert_eq!(calls, ["list", "status", "reset", "status"]);
+    assert_eq!(prepared.id, HELD_CHILD);
+    assert!(prepared.snapshot.is_none());
+    assert_eq!(fs::read(root.0.join("slots/c04/disk.qcow2")).unwrap(), b"qcow fixture");
+    let (exit, restored) = guarded_dispatch(
+        &root.0,
+        &["snapshot", "restore", "c04", &key],
+        &mut fake,
+        &|| false,
+        Some(&fingerprint),
+    )
+    .unwrap();
+    assert_eq!(exit, 0, "{restored}");
+    assert_eq!(restored["found"], true);
+    assert_eq!(fs::read(root.0.join("slots/c04/disk.qcow2")).unwrap(), b"old child");
+    let after_restore = restored["edi_fingerprint"].as_str().unwrap();
+    let before: Value = serde_json::from_str(&fingerprint).unwrap();
+    let after: Value = serde_json::from_str(after_restore).unwrap();
+    assert_eq!(before["inactive_xml_sha256"], after["inactive_xml_sha256"]);
+    let (exit, status) = guarded_dispatch(
+        &root.0,
+        &["child", "status", "c04"],
+        &mut fake,
+        &|| false,
+        Some(after_restore),
+    )
+    .unwrap();
+    assert_eq!(exit, 0, "{status}");
 }
 
 #[test]

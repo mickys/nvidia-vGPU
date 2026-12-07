@@ -1,5 +1,5 @@
 use super::admission::PARTITION;
-use super::lifecycle::{Journal, check_cancel, refuse, slot_dir};
+use super::lifecycle::{Journal, check_cancel, refuse, release, slot_dir};
 use super::{Commands, Ledger, custody_taken, output, runner_domain_xml, slot_define_argv, status};
 use roxmltree::{Document, Node};
 use serde_json::{Value, json};
@@ -61,8 +61,15 @@ pub fn define_slot(
         return Err(refuse("slot has no live definition in the ledger"));
     }
     let checked = status(commands, &journal.state, slot)?;
-    if checked.domain_state != "shut off" || checked.child.is_some() {
+    if checked.domain_state != "shut off" {
         return Err(refuse("slot must be shut off and child-free"));
+    }
+    if journal
+        .state
+        .get(&format!("stop-hold/{slot}"))
+        .is_some_and(|hold| hold["op"] == "held")
+    {
+        return Err(refuse("slot is quarantined"));
     }
     let domain = format!("vgpu-round-{slot}");
     let uuid = output(commands, &["virsh", "domuuid", &domain])?;
@@ -88,9 +95,16 @@ pub fn define_slot(
             json!({"paths":[job_evidence], "define_xml":temp}),
         )?;
     }
+    let mut child_released = None;
     let mut record = || -> io::Result<String> {
         fs::create_dir_all(&evidence)?;
         write_new(&evidence.join("before.xml"), before.as_bytes())?;
+        if checked.child.is_some() {
+            child_released = Some(release(commands, root, journal, slot, &[], false)?);
+            if track {
+                journal.append("evidence", &id, "intent", json!({"child_released":child_released}))?;
+            }
+        }
         let after = redefine(commands, &domain, &temp, &intended)?;
         write_new(&evidence.join("after.xml"), after.as_bytes())?;
         Ok(after)
@@ -142,7 +156,7 @@ pub fn define_slot(
         ));
     }
     Ok(json!({
-        "slot":slot,"domain":domain,"uuid":uuid,"defined":"redefined",
+        "slot":slot,"domain":domain,"uuid":uuid,"defined":"redefined","child_released":child_released,
         "xml_sha256_before":crate::sha256(before.as_bytes())?,
         "xml_sha256_after":crate::sha256(after.as_bytes())?
     }))

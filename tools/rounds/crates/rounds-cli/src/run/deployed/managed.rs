@@ -415,7 +415,8 @@ impl Deployment<'_> {
             json!({
                 "slot":slot,"action":"define","domain_state_before":if host_exit == 0 {"shut off"} else {"unknown"},
                 "domain_state_after":if host_exit == 0 {"shut off"} else {"unknown"},
-                "attempts":1,"host_exit":host_exit,"runner_check":null
+                "attempts":1,"host_exit":host_exit,"runner_check":null,
+                "child_released":reply.as_ref().ok().and_then(|reply| reply.data["child_released"].as_str())
             }),
         );
         if let Some(detail) = reply.as_ref().err().and_then(queue::foreign_change) {

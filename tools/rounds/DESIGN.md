@@ -1957,9 +1957,10 @@ rounds host-admission resume --reason <text>                                    
   - At most `boot_retries = 2` retries in total. After that the command exits 4.
   - v7.4 r1 (PT-27-1): per-attempt classification, evidence names, `boot.json` and recovery are in 16.2.
 - **`slot define`** (PT-29) runs `rounds host slot define <N>` (aiswarm uses the `--slot <slot> --job <id>` form,
-  16.1; v7.4 r3, nit 6), which redefines the shut-off, child-free slot domain
+  16.1; v7.4 r3, nit 6), which redefines the shut-off slot domain
   with the current domain XML (3.4, including the runner channel) and keeps its UUID, as the deployed tool's
   redefine does. It is a job of kind `child` (`action: "define"`) and needs custody.
+  Owner 2026-12-07 / #571: under the existing define authorization and locks, discard any child before redefining and record its ID as `child_released` in the define evidence and result.
 - **Quarantine.** A slot in `quarantined` refuses leases until `quarantine-release`. That command records the reason,
   agent and time in the slot record and in `audit.jsonl`. Before release, under the slot lock,
   check any paint disposition for the quarantined job (§16.8); refuse (2) if kept, unresolved or unreadable.
