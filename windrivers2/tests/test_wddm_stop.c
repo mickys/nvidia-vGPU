@@ -263,8 +263,8 @@ static ULONG va_tags_save_reason;
     ((void)(adapter), ++va_tags_saves, va_tags_save_reason = (reason))
 #endif
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
-/* The adopt record and its guards are test_wddm_same_boot_adopt.py's
- * (card #393); here StopDevice only has to reach it. */
+/* tests/host/test_wddm_same_boot_adopt.c covers the adopt record and its
+ * guards (card #393). This fixture checks that StopDevice calls the recorder. */
 static unsigned adopt_state_records;
 #define osvgpu_wddm_record_adopt_state(adapter) ((void)(adapter), ++adopt_state_records)
 #endif

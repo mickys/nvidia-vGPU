@@ -237,10 +237,7 @@ const PYTHON_SCRIPTS: &[&str] = &[
     "test_wddm_ddi_table",
     "test_wddm_debug_snapshot",
     "test_wddm_fence_notification",
-    "test_wddm_lifecycle",
     "test_wddm_resource_handles",
-    "test_wddm_rpc_failure",
-    "test_wddm_same_boot_adopt",
 ];
 
 fn log_python_script(stdout: &File, module: &str, status: ExitStatus) -> io::Result<()> {

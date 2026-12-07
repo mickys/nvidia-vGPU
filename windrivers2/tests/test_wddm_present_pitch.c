@@ -317,7 +317,7 @@ static VOID APIENTRY notify_primary_vsync(HANDLE device, DXGKARGCB_NOTIFY_INTERR
 #undef ExReleaseFastMutex
 #define ExReleaseFastMutex(mutex) ((void)(mutex), --fast_mutex_depth)
 /* wddm.c's release, which also writes a waiting failure record
- * (tests/test_wddm_rpc_failure.py runs that). */
+ * (tests/host/test_wddm_rpc_failure.c runs that). */
 #define osvgpu_wddm_escape_unlock(adapter) \
     ExReleaseFastMutex(&(adapter)->escape_mutex)
 #define MmIsAddressValid(address) ((address) != NULL)
