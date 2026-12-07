@@ -124,13 +124,8 @@ adapter 0 and report `PASS` even when that was ours. Now, if
 `osvgpu-wddm-umd.dll` is loaded for it, the test prints `NO REFERENCE`, runs no
 case and exits 2. On c03 it did that.
 
-To repeat the reference run: as root, in a private mount and network namespace
-(`unshare -mn`), run the test through
-`tools/umd_sweep.sh --inside <work dir> <Wine tree>`, with an extra tmpfs on
-`/var/lib/xkb`, `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe` and
-`xvfb-run`. That script appends one `WINDOWS_TEST_RUNNER=` argument to the
-command, which has to be dropped before the test sees it. The script used here
-is with the card's evidence.
+The card evidence retains the command used for the historical software
+reference run, including the private Wine namespace and Xvfb setup.
 
 The WARP comparison that #178 asked for has still not been made, and these
 guests cannot make it.

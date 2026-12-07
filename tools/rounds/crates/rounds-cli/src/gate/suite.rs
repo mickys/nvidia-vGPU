@@ -220,7 +220,6 @@ const PYTHON_CAPTURE_VALIDATORS: &[&str] = &[
     "test_d3d11_centroid",
     "test_d3d11_interpolation",
     "test_d3d11_mixed_interpolation",
-    "test_tutorial07_paired_frames",
 ];
 const PYTHON_SCRIPTS: &[&str] = &[
     "test_check_flip_order",

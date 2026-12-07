@@ -6,7 +6,6 @@ Python 3 and local captures. Pass one or more capture directories.
 
 ```sh
 python3 windrivers2/tools/compare_tutorial07_paired_frames.py "$archive/capture-a" "$archive/capture-b"
-python3 -B windrivers2/tests/test_tutorial07_paired_frames.py "$archive"
 ```
 
 Each directory contains `app.exit`, `app.stdout`, `runtime.log`, and the four
@@ -39,10 +38,11 @@ BitBlt. Native Windows/NVIDIA behavior, compositor frame identity, scanout,
 and live occlusion remain unverified. Verify archive hashes separately
 when provenance matters. The comparator trusts the supplied files and logs.
 
-The replay checks both intact round47 captures together and all 15 round48
-negative controls on temporary copies of capture A. It also checks that a
-one-code difference can pass per-capture validation and still fail exact
-replicate comparison. A successful comparison exits 0, rejected capture
+The Rust collector tests in
+`tools/rounds/crates/rounds-core/src/collectors/tutorial07_paired_frames.rs`
+replay the recorded round47 and round48 verdicts using fixtures. They also
+check that a one-code difference can pass per-capture validation and still
+fail exact replicate comparison. A successful comparison exits 0, rejected capture
 data exits 1, and invalid CLI usage exits 2.
 
 ## Round51 collector build
