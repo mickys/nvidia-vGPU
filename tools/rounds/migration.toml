@@ -200,7 +200,8 @@ dest_kind = "tool-command"
 # Reviewed parity: PT-35/PT-35-8-fix1.review.md
 dest_detail = "collectors::present_phase::tests::{test_overlapping_handle_generations, packet_and_completion_replay, retained_card81_trace_replay}"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P09 (removed): test of a retired script; covered by the Rust collector tests named in the P09 handoff"
 
 [[script]]
 path = "windrivers2/tests/test_d3d11_centroid.py"
@@ -322,12 +323,13 @@ path = "windrivers2/tests/test_logon_ddi_trace.py"
 kind = "py"
 lines = 47
 purpose = "Check parsing of per-process logon DDI logs and adapter observations."
-callers = ["make:test"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-39-15.handoff.md and PT-39-15.review.md.
 dest_detail = "legacy_and_retained_entry_point_replay, legacy_fault_field_separators"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P09 (removed): test of a retired script; covered by the Rust collector tests named in the P09 handoff"
 
 [[script]]
 path = "windrivers2/tests/test_preempt_recorder.py"
@@ -563,11 +565,12 @@ path = "windrivers2/tests/test_wddm_lifecycle.py"
 kind = "py"
 lines = 800
 purpose = "Exercise miniport startup and teardown using offline kernel API substitutes."
-callers = ["make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_lifecycle"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P07 (verified): `windrivers2/tests/host/test_wddm_lifecycle.c:660` | 11/11"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_release.py"
@@ -598,22 +601,24 @@ path = "windrivers2/tests/test_wddm_rpc_failure.py"
 kind = "py"
 lines = 837
 purpose = "Exercise RPC exchange failure reporting, poison handling and lock-release ordering."
-callers = ["make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_rpc_failure"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P07 (verified): `windrivers2/tests/host/test_wddm_rpc_failure.c:652` | 10/10"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_same_boot_adopt.py"
 kind = "py"
 lines = 970
 purpose = "Exercise same-boot restart adoption of old RPC rings and re-creation of the host RM session."
-callers = ["make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_same_boot_adopt"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P07 (verified): `windrivers2/tests/host/test_wddm_same_boot_adopt.c:511` | 1/1"
 
 [[script]]
 path = "windrivers2/tools/attach_nak_probe.py"
@@ -955,11 +960,12 @@ path = "windrivers2/tools/correlate_present_phase.py"
 kind = "py"
 lines = 311
 purpose = "Correlate probe CPU phase windows with DxgKrnl scheduler records."
-callers = ["script:windrivers2/tests/test_correlate_present_phase.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "present_phase uses raw_etl for QPC records and correlates journal or DXGI phase windows (PT-35-8), pending merge."
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (verified): `collectors/present_phase.rs:609`, `analyse`, with raw ETL and overlapping handle generation tests"
 
 [[script]]
 path = "windrivers2/tools/decode_vgpu_plugin_dispatch.py"
@@ -979,22 +985,24 @@ path = "windrivers2/tools/desktop_baseline/boot_gap.py"
 kind = "py"
 lines = 167
 purpose = "Measure cold-boot milestones with optional driver install and disabled-adapter control."
-callers = ["doc:windrivers2/notes/boot-gap-20261129.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "desktop cold-boot timing"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/boot_gap.rs:96`, `summarise`"
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/boot_trace.py"
 kind = "py"
 lines = 177
 purpose = "Record and summarize a cold-boot ETW trace of driver load."
-callers = ["doc:windrivers2/notes/boot-gap-20261129.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "desktop boot ETW summary"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/boot_trace.rs:26`, `summary`"
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/desktop-probe.ps1"
@@ -1012,11 +1020,12 @@ path = "windrivers2/tools/desktop_baseline/measure.py"
 kind = "py"
 lines = 530
 purpose = "Measure guest desktop load and composition across adapter configurations."
-callers = ["doc:windrivers2/notes/desktop-baseline-20261129.md", "import:windrivers2/tools/desktop_baseline/boot_gap.py", "import:windrivers2/tools/desktop_baseline/boot_trace.py", "import:windrivers2/tools/logon_ddi_trace.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "desktop_baseline"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (verified): `collectors/desktop_baseline.rs:621`, `collect`"
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/system-sampler.ps1"
@@ -1173,11 +1182,12 @@ path = "windrivers2/tools/logon_ddi_trace.py"
 kind = "py"
 lines = 201
 purpose = "Collect and summarize user-mode driver refusals during Windows logon."
-callers = ["doc:windrivers2/notes/logon-ddi-trace.md", "import:windrivers2/tests/test_logon_ddi_trace.py", "make:test"]
+callers = []
 dest_kind = "collector"
 dest_detail = "logon_ddi_trace"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (verified): `collectors/logon_ddi_trace.rs:56` and `:177`, per-process summaries and adapter/fault observations"
 
 [[script]]
 path = "windrivers2/tools/package_wddm_release.py"
@@ -1240,11 +1250,12 @@ path = "windrivers2/tools/reason14_report.ps1"
 kind = "ps1"
 lines = 42
 purpose = "Attribute terminal Direct3D devices to adapters and tally scheduler errors by reason."
-callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "terminal DxgKrnl device and error summary"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/trace_reports.rs:103`, `reason14_report`"
 
 [[script]]
 path = "windrivers2/tools/reason14_trace_start.ps1"
@@ -1390,22 +1401,24 @@ path = "windrivers2/tools/trace_dwm_blits.ps1"
 kind = "ps1"
 lines = 64
 purpose = "Capture and summarize DWM blit rectangles and subrectangles from DxgKrnl ETW."
-callers = ["doc:windrivers2/notes/g03-dwm-blt-present-20261129.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "dwm_blits"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/trace_reports.rs:45`, `dwm_blits`"
 
 [[script]]
 path = "windrivers2/tools/trace_umd_presents.ps1"
 kind = "ps1"
 lines = 73
 purpose = "Capture and tally traced OSVGPU Present and DXGI Blt callbacks by process."
-callers = ["doc:windrivers2/notes/g03-flip-model-20261129.md", "doc:windrivers2/notes/g03-present-copy-path-20261129.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "umd_present_callbacks"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/trace_reports.rs:226`, `umd_present_csv`"
 
 [[script]]
 path = "windrivers2/tools/tutorial07_bmp.py"
@@ -1457,11 +1470,12 @@ path = "windrivers2/tools/upload_trace_report.ps1"
 kind = "ps1"
 lines = 52
 purpose = "Stop upload tracing and aggregate map and upload timing by process and operation."
-callers = ["doc:windrivers2/notes/d3d11-staging-upload-20261129.md", "doc:windrivers2/notes/dwm-present-wait-order-20261130.md", "script:windrivers2/tools/upload_trace_arm.ps1"]
+callers = []
 dest_kind = "collector"
 dest_detail = "upload_and_map_summary"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P09 (ported): `collectors/trace_reports.rs:395`, `upload_csv`"
 
 [[script]]
 path = "windrivers2/tools/va_history.py"
