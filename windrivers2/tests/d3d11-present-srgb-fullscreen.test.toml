@@ -13,7 +13,7 @@ expected_exit = 0
 timeout_s = 300
 risk = "user-mode"
 judged = ["^FramesPresentedUnchecked=3600$", "^FrameLoopMs=[0-9]+ NoWait=1$"]
-cards = [369, 554]
+cards = [369, 477, 500, 554]
 cold = true
 steps = []
 collectors = []

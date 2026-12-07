@@ -2,6 +2,7 @@
 
 mod fixture_executable;
 
+use rounds_core::manifests::{Reference, load_plan_inputs};
 use rounds_core::state::State;
 use rounds_core::work::git;
 use serde_json::{Value, json};
@@ -104,6 +105,12 @@ fn check_gate(wrong_digest: Option<&str>, card: &str) {
             .unwrap();
         }
         fs::remove_file(driver_src.join("tests/alternate.test.toml")).unwrap();
+        let surface = load_plan_inputs(&driver_src)
+            .unwrap()
+            .into_iter()
+            .find(|manifest| manifest.name == "d3d9-surface-ops")
+            .expect("missing D3D9 surface-ops manifest");
+        assert_eq!(surface.reference, Reference::BasicRender);
     }
     git(&mirror, ["add", "--", "windrivers2"]).unwrap();
     let tree = String::from_utf8(git(&mirror, ["write-tree"]).unwrap()).unwrap();
