@@ -261,11 +261,10 @@ rejects redundant slot assignments that leave the registered pointer unchanged.
 
 ### Lifecycle, release and delivery
 
-The lifecycle script maps to eleven C cases in `case-map.toml`. The four
-StopDevice private-backing cases are C-only because the Python fixture stubs
-backing teardown. The C fixture
-uses the miniport's actual Add/Start/Stop/Remove callbacks, fake WDK allocation
-and timer faults, and the fake RM host. At the doorbell it reads the ring PFNs
+The lifecycle suite has eleven C cases, including four for StopDevice
+private-backing teardown. The fixture uses the miniport's actual
+Add/Start/Stop/Remove callbacks, fake WDK allocation and timer faults, and the
+fake RM host. At the doorbell it reads the ring PFNs
 the guest published. Its host build substitutes the hardware-only object,
 channel and copy setup calls inside StartDevice, matching the legacy fixture.
 The refused POST callback checks that admission was open when POST started.

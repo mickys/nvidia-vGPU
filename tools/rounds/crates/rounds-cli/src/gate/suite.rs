@@ -230,9 +230,6 @@ const PYTHON_SCRIPTS: &[&str] = &[
     "test_scissor_receipt",
     "test_timeout_snapshot",
     "test_va_history",
-    "test_wddm_lifecycle",
-    "test_wddm_rpc_failure",
-    "test_wddm_same_boot_adopt",
 ];
 
 fn log_python_script(stdout: &File, module: &str, status: ExitStatus) -> io::Result<()> {

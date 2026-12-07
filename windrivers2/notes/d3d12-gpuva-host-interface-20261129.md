@@ -516,7 +516,7 @@ virtual context is destroyed, since the submission can run above
   gave it reaches the mapping of the pages VidMm named. It also fails a queued
   packet's space, or loses a reply, before the packet's turn. The record that
   outlives `DestroyProcess` is a case of `make test-wddm-gpuva-host`, and the
-  unmapped BAR one of `tests/test_wddm_rpc_failure.py`, which `make test` runs.
+  unmapped BAR one of `tests/host/test_wddm_rpc_failure.c`, which `make test` runs.
 - `make test-wddm-gpuva-host`, `make test-wddm-gpuva` and `test_wddm_gpummu`
   cover the per-process paths, the mapped-range check and the two caps.
 

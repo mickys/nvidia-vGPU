@@ -162,21 +162,6 @@ python = "python-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"
 c = ["c-tests::test_wddm_adapter_bits::test_wddm_adapter_bits"]
 
 [[map]]
-python = "python-tests::test_wddm_rpc_failure::test_wddm_rpc_failure"
-c = [
-    "c-tests::test_wddm_rpc_failure::test_escape_mutex_release",
-    "c-tests::test_wddm_rpc_failure::check_capture_reply",
-    "c-tests::test_wddm_rpc_failure::test_success_refusal_unmapped",
-    "c-tests::test_wddm_rpc_failure::test_poisoned_once",
-    "c-tests::test_wddm_rpc_failure::test_token_refusal",
-    "c-tests::test_wddm_rpc_failure::check_guest_info",
-    "c-tests::test_wddm_rpc_failure::check_dynamic_map",
-    "c-tests::test_wddm_rpc_failure::check_alias_free",
-    "c-tests::test_wddm_rpc_failure::check_copy",
-    "c-tests::test_wddm_rpc_failure::check_under_escape_mutex",
-]
-
-[[map]]
 python = "python-tests::test_wddm_debug_snapshot::test_wddm_debug_snapshot"
 c = ["c-tests::test_wddm_debug_snapshot::test_wddm_debug_snapshot"]
 
@@ -192,25 +177,3 @@ c = [
     "c-tests::run_umd_sweep::test_draw_modes",
 ]
 
-[[map]]
-python = "python-tests::test_wddm_lifecycle::test_wddm_lifecycle"
-c = [
-    "c-tests::test_wddm_lifecycle::test_restart_observation",
-    "c-tests::test_wddm_lifecycle::test_free_unpublished",
-    "c-tests::test_wddm_lifecycle::test_stop_graphics_completion",
-    "c-tests::test_wddm_lifecycle::check_stopped_queued_fault",
-    "c-tests::test_wddm_lifecycle::check_one_stale_descriptor",
-    # The four StopDevice backing cases are C-only; Python stubs backing teardown.
-    "c-tests::test_wddm_lifecycle::test_stop_retains_private_backing",
-    "c-tests::test_wddm_lifecycle::test_stop_releases_private_backing",
-    "c-tests::test_wddm_lifecycle::test_stop_refused_free_retains",
-    "c-tests::test_wddm_lifecycle::test_stop_timed_out_free_retains",
-    "c-tests::test_wddm_lifecycle::check_bootstrap",
-    "c-tests::test_wddm_lifecycle::check_failure_before_message_publication",
-]
-
-[[map]]
-python = "python-tests::test_wddm_same_boot_adopt::test_wddm_same_boot_adopt"
-c = [
-    "c-tests::test_wddm_same_boot_adopt::test_wddm_same_boot_adopt",
-]

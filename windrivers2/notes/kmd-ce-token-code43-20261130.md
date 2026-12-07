@@ -78,7 +78,7 @@ current if the clock moved back past its time, and a step backwards during a
 start could make that start's own record look older than the start. This is read
 from the code and untested (card #203's review).
 
-`tests/test_wddm_rpc_failure.py` (in `make test`) runs the real exchange against
+`tests/host/test_wddm_rpc_failure.c` (in `make test`) runs the real exchange against
 a mock host: success and a refused result write nothing, each of the seven steps
 writes one record after the mutex is released, and a poisoned channel writes no
 second one. Since card #203 it also runs StartDevice's token step on that
@@ -121,7 +121,7 @@ Read from the code, not shown on a guest:
 - Until that release the record is only in memory: a bugcheck or a hang while
   the mutex is still held leaves no registry value.
 
-`tests/test_wddm_rpc_failure.py` now models the IRQL: a held fast mutex gives
+`tests/host/test_wddm_rpc_failure.c` now models the IRQL: a held fast mutex gives
 `APC_LEVEL`, the miniport's own registry writer runs, and the mock registry takes
 a write only at `PASSIVE_LEVEL`. Under `escape_mutex` it runs each of the
 exchange's seven steps, a dynamic page map with an unusable address, a compute
