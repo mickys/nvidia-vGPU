@@ -60,9 +60,10 @@ now gone and shows a page without its data until it is reloaded.
 windrivers2/tools/check_nvos_placeholders.sh <directory of generated files>
 ```
 
-`make -C windrivers2 test` runs `tests/test_publish_nvos.py`, which publishes a
-throwaway site to a local directory and checks the guard, the dry run, the
-removal rules and the refusals. It uses no network.
+The Rust release rehearsal (`cargo test --offline --locked -p nvos` from
+`tools/`) covers the placeholder guard, the dry run and the removal rules
+offline. This script stays the production publisher until a Rust transport
+for upload, HTTPS verification and remote removal exists.
 
 ## Carried catalogue rows
 

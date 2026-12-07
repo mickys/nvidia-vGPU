@@ -88,7 +88,7 @@ plus GPU virtual addressing. Neither is needed for DWM, which uses D3D11.
 No row claimed that either works. Two rows are brought up to date:
 `Direct3D 9 / Native HAL creation` (stays Blocked; its old result and "awaits
 native deployment" were stale) and `Direct3D 12 / Device creation` (stays
-Missing; native result added). `nvos/catalog.py` holds the new descriptions;
+Missing; native result added). The catalogue generator held the new descriptions at the recorded commit;
 `nvos/catalog.json` takes the same two at publication.
 
 ## Repeat

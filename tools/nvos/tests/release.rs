@@ -397,6 +397,22 @@ fn refuses_tampered_preview_changed_artifact_and_stale_site() {
 }
 
 #[test]
+fn placeholder_stops_release_prepare() {
+    let fixture = Fixture::new();
+    for path in ["evidence.html", "assets/matrix-abcdefgh.js"] {
+        let path = format!("tmp/nvos-site/{path}");
+        let original = fixture.read(&path);
+        fixture.write(&path, [original.as_slice(), b" @BUILD_TIME@"].concat());
+        let output = fixture.prepare(&[]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved placeholder"));
+        failed(output, 2);
+        fixture.write(&path, original);
+    }
+    assert_eq!(fixture.read("tmp/nvos-site/Changelog.md"), OLD.as_bytes());
+    assert!(fixture.prepare(&[]).status.success());
+}
+
+#[test]
 fn asset_report_preserves_the_site_and_listing() {
     let fixture = Fixture::new();
     let listing = fixture.read("tmp/nvos-assets.txt");
