@@ -175,6 +175,8 @@ enum Case {
     EventlogQueryFailed,
     EventlogBadDigest,
     ScreenshotFailed,
+    DriverProblem,
+    DriverMissing,
     Binding,
     InfBinding,
     EmptyInf,
@@ -1119,7 +1121,12 @@ impl<'a> Backend for &'a Fake<'a> {
                 let precondition = if matches!(self.case, Case::Qualification(_) | Case::Firefox(_)) {
                     json!({"ready":true})
                 } else {
-                    json!({"problem_code":0})
+                    let mut adapters = vec![json!({"instance_id":"other","luid":"00000000:00000006","problem_code":0})];
+                    if self.case != Case::DriverMissing {
+                        let code = if self.case == Case::DriverProblem { 43 } else { 0 };
+                        adapters.push(json!({"instance_id":"pci","luid":"00000000:00000005","problem_code":code}));
+                    }
+                    json!({"adapters":adapters})
                 };
                 reply(&mut wire, id, precondition);
                 id += 1;
@@ -1387,7 +1394,13 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             } else if !matches!(
                 self.case,
-                Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf | Case::Qualification(_)
+                Case::Binding
+                    | Case::BindingTimeout
+                    | Case::InfBinding
+                    | Case::EmptyInf
+                    | Case::Qualification(_)
+                    | Case::DriverProblem
+                    | Case::DriverMissing
             ) {
                 let recording = include_str!("../../../../tests/fixtures/pt24/bgra-legacy.txt");
                 let (_, stdout) = recording.split_once("--stdout--\n").unwrap();
@@ -2287,13 +2300,81 @@ const NORMAL: &[&str] = &[
     "hello",
     "driver_files",
     "hash",
-    "device",
+    "adapters",
     "exec",
     "ringlog",
     "eventlog",
     "Stop",
     "PullEvidence",
 ];
+
+#[test]
+fn driver_code0_uses_bound_adapter_and_records_identity() {
+    with_run_state(|state| {
+        let result = check_run_in_state(
+            state,
+            Case::Pass,
+            Status::Pass,
+            TestStatus::Pass,
+            &[],
+            NORMAL,
+            ("b0003", true, None),
+        );
+        assert_driver_precondition_evidence(state, &result, 0);
+    });
+}
+
+#[test]
+fn driver_code0_reports_problem_on_bound_adapter() {
+    with_run_state(|state| {
+        let calls: Vec<_> = NORMAL.iter().copied().filter(|op| *op != "exec").collect();
+        let result = check_run_in_state(
+            state,
+            Case::DriverProblem,
+            Status::Infra,
+            TestStatus::Infra,
+            &["runner-lost"],
+            &calls,
+            ("b0003", true, None),
+        );
+        assert_driver_precondition_evidence(state, &result, 43);
+        assert!(result.infra_events.iter().any(|event| {
+            event.step == "precondition" && event.detail["message"].as_str().unwrap().contains("problem_code 43")
+        }));
+    });
+}
+
+#[test]
+fn driver_code0_rejects_inventory_without_bound_adapter() {
+    let calls: Vec<_> = NORMAL.iter().copied().filter(|op| *op != "exec").collect();
+    let result = check_run(
+        Case::DriverMissing,
+        Status::Infra,
+        TestStatus::Infra,
+        &["runner-lost"],
+        &calls,
+        ("b0003", true, None),
+    );
+    assert!(result.infra_events.iter().any(|event| {
+        event.step == "precondition"
+            && event.detail["message"]
+                .as_str()
+                .unwrap()
+                .contains("adapter PCI not found")
+    }));
+}
+
+fn assert_driver_precondition_evidence(state: &State, result: &Document, code: u32) {
+    let path = format!("evidence/tests/{TEST}/precondition.json");
+    assert!(result.evidence.iter().any(|item| item.path == path));
+    assert!(result.run_block().unwrap().tests[0].evidence.contains(&path));
+    let bytes = fs::read(state.path(format!("runs/{}/{path}", result.job_id)).unwrap()).unwrap();
+    let observed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        observed,
+        json!({"instance_id":"pci","luid":"00000000:00000005","problem_code":code})
+    );
+}
 
 #[test]
 fn runner_hello_survives_screenshot_failure_and_final_stop() {
@@ -2360,7 +2441,7 @@ fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
     warm_calls.extend([
         "driver_files",
         "hash",
-        "device",
+        "adapters",
         "exec",
         "ringlog",
         "eventlog",
@@ -2480,7 +2561,7 @@ fn snapshot_reuse_skips_install_and_preserves_verdict() {
             "hello",
             "driver_files",
             "hash",
-            "device",
+            "adapters",
             "exec",
             "ringlog",
             "eventlog",
@@ -2584,7 +2665,7 @@ fn invalid_binding() {
     let calls: Vec<_> = NORMAL
         .iter()
         .copied()
-        .filter(|op| !matches!(*op, "exec" | "device"))
+        .filter(|op| !matches!(*op, "exec" | "adapters"))
         .collect();
     check(Case::Binding, Status::Invalid, TestStatus::NotRun, &[], &calls);
 }
@@ -2594,7 +2675,7 @@ fn binding_requires_the_umd_registered_in_the_artifact_inf() {
     let calls: Vec<_> = NORMAL
         .iter()
         .copied()
-        .filter(|op| !matches!(*op, "exec" | "device"))
+        .filter(|op| !matches!(*op, "exec" | "adapters"))
         .collect();
     check(Case::InfBinding, Status::Invalid, TestStatus::NotRun, &[], &calls);
 }
@@ -2604,7 +2685,7 @@ fn binding_refuses_an_artifact_inf_with_no_registered_files() {
     let calls: Vec<_> = NORMAL
         .iter()
         .copied()
-        .filter(|op| !matches!(*op, "exec" | "device"))
+        .filter(|op| !matches!(*op, "exec" | "adapters"))
         .collect();
     check(Case::EmptyInf, Status::Infra, TestStatus::NotRun, &[], &calls);
 }
@@ -2614,7 +2695,7 @@ fn binding_uses_one_deadline_for_both_calls() {
     let calls: Vec<_> = NORMAL
         .iter()
         .copied()
-        .filter(|op| !matches!(*op, "exec" | "device"))
+        .filter(|op| !matches!(*op, "exec" | "adapters"))
         .collect();
     check(
         Case::BindingTimeout,

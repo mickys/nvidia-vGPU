@@ -1110,7 +1110,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if !self.plan_steps(manifest, package, evidence, None)? {
             return Ok(None);
         }
-        self.precondition(manifest, package, child, None)?;
+        self.precondition(manifest, package, child, None, evidence)?;
         let (reference, env, deadline) = if manifest.reference == manifests::Reference::None {
             self.boundary("test")?;
             (None, None, None)
@@ -1375,6 +1375,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         package: &Package,
         child: &Child,
         deadline: Option<Instant>,
+        evidence: &mut Vec<String>,
     ) -> StepResult<()> {
         self.boundary("precondition")?;
         let start = Instant::now();
@@ -1382,17 +1383,50 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             manifests::Precondition::None => return Ok(()),
             manifests::Precondition::DriverCode0 => {
                 let runner = self.runner()?;
-                let args = json!({"instance_id":child.instance_id});
-                match deadline {
+                let inventory = match deadline {
                     Some(deadline) => response(runner.call_until(
-                        "device",
-                        args,
+                        "adapters",
+                        json!({}),
                         binding_budget(Instant::now(), deadline)?.min(120_000),
                         deadline,
                     )),
-                    None => call(runner, "device", args, 120_000, Transfers::default()),
-                }
-                .map(|reply| reply["problem_code"] == 0)
+                    None => call(runner, "adapters", json!({}), 120_000, Transfers::default()),
+                };
+                inventory.and_then(|inventory| {
+                    let adapter = inventory["adapters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|adapter| {
+                            adapter["instance_id"]
+                                .as_str()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&child.instance_id))
+                        })
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "{} precondition failed: adapter {} not found",
+                                manifest.name, child.instance_id
+                            ))
+                        })?;
+                    let observed = json!({
+                        "instance_id": adapter["instance_id"],
+                        "luid": adapter["luid"],
+                        "problem_code": adapter["problem_code"],
+                    });
+                    evidence.push(self.evidence(
+                        format!("evidence/tests/{}/precondition.json", manifest.name),
+                        &serde_json::to_vec(&observed)?,
+                        "log",
+                    )?);
+                    if observed["problem_code"] == 0 {
+                        Ok(true)
+                    } else {
+                        Err(invalid(format!(
+                            "{} precondition failed: adapter {} problem_code {}",
+                            manifest.name, child.instance_id, observed["problem_code"]
+                        )))
+                    }
+                })
             }
             manifests::Precondition::Desktop => {
                 let umd = package
