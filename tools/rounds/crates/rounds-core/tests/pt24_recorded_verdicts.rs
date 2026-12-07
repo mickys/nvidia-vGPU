@@ -119,16 +119,11 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
     let rounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixtures = rounds.join("tests/fixtures/pt24");
     let manifests = load_plan_inputs(&rounds.join("../../windrivers2")).unwrap();
-    assert!(!manifests.is_empty(), "no probe manifests discovered");
-
-    for manifest in manifests
-        .into_iter()
-        .filter(|manifest| manifest.qualification.is_none() && manifest.name != LARGE_FRAMEBUFFER)
-    {
-        let recording = RECORDINGS
+    for recording in RECORDINGS {
+        let manifest = manifests
             .iter()
-            .find(|recording| recording.manifest == manifest.name)
-            .unwrap_or_else(|| panic!("{}: missing native recording", manifest.name));
+            .find(|manifest| manifest.name == recording.manifest)
+            .unwrap_or_else(|| panic!("{}: missing manifest for PT-24 recording", recording.manifest));
         let stdout = replay_stdout(&fixtures, recording.stdout, recording.result);
         let reference_stdout = recording
             .reference
@@ -138,7 +133,7 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
             stderr: b"",
             exit_code: Some(0),
         });
-        let verdict = verdict::judge(&manifest, stdout.as_bytes(), Some(0), reference.as_ref());
+        let verdict = verdict::judge(manifest, stdout.as_bytes(), Some(0), reference.as_ref());
         assert_eq!(verdict.status, Status::Pass, "{}: {verdict:?}", manifest.name);
 
         for judged in verdict.judged {

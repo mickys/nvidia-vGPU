@@ -99,6 +99,23 @@ fn repository_plan_inputs_are_valid_and_ordered() {
 }
 
 #[test]
+fn fullscreen_present_manifest_judges_recorded_windows() {
+    let root = windrivers();
+    let path = root.join("tests/d3d11-present-srgb-fullscreen.test.toml");
+    let profiles = Profiles::load(&root).unwrap();
+    let manifest = TestManifest::parse(&path, &fs::read_to_string(&path).unwrap(), &profiles).unwrap();
+    assert!(manifest.cold, "a second exclusive run in the same boot was refused");
+
+    let captures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/collectors/present_ratio");
+    for (window, expected) in [(1, Status::Pass), (2, Status::Fail)] {
+        let stdout = fs::read(captures.join(format!("out{window}.txt"))).unwrap();
+        let exit = fs::read_to_string(captures.join(format!("exit{window}.txt"))).unwrap();
+        let verdict = judge(&manifest, &stdout, Some(exit.trim().parse().unwrap()), None);
+        assert_eq!(verdict.status, expected, "window {window}: {verdict:?}");
+    }
+}
+
+#[test]
 fn validates_verifier_and_trace_steps() {
     let profiles = Profiles::load(&windrivers()).unwrap();
     let path = Path::new("d3d11-bgra-vertex.test.toml");

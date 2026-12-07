@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-present-srgb-fullscreen"
+program = "osvgpu-d3d11-present-srgb-test.exe"
+profile = "trace"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "desktop"
+args = ["hardware", "bgra8-unorm", "fullscreen", "unused", "--frames", "3600", "--no-wait", "--no-capture"]
+expected_exit = 0
+timeout_s = 300
+risk = "user-mode"
+judged = ["^FramesPresentedUnchecked=3600$", "^FrameLoopMs=[0-9]+ NoWait=1$"]
+cards = [369, 554]
+cold = true
+steps = []
+collectors = []
