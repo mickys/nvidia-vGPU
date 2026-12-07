@@ -62,7 +62,10 @@ pub(super) fn retire(root: &Path, commands: &mut impl Commands, journal: &mut Jo
             Ok(_) => {
                 lifecycle::fixed_dir(&real_root, &dir)?;
             }
-            Err(error) if removing && error.kind() == io::ErrorKind::NotFound => (),
+            // A missing directory is already retired: an interrupted pass removed it, or it was
+            // deleted outside the tool (b0015, 2026-12-07). Record the removal instead of failing
+            // every later publish.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
         if !removing {

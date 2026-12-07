@@ -877,6 +877,19 @@ fn retention_refuses_unusable_image_inspection() {
 }
 
 #[test]
+fn retention_records_a_published_base_whose_directory_is_gone() {
+    let root = Temp::new();
+    let root = root.0.as_path();
+    let mut fake = retention_fixture(root, 1);
+    fs::remove_dir_all(root.join("bases/b0003")).unwrap();
+
+    let (exit, result) = publish_for_retention(root, &mut fake);
+    assert_eq!(exit, 0, "{result}");
+    assert_eq!(lifecycle::read_state(root).unwrap()["base/b0003"]["op"], "removed");
+    assert!(root.join("bases/b0004/disk.qcow2").is_file());
+}
+
+#[test]
 fn retention_rechecks_backing_on_resume() {
     let root = Temp::new();
     let root = root.0.as_path();
