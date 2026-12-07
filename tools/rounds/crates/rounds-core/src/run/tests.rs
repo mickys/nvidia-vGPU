@@ -169,6 +169,9 @@ enum Case {
     Fail,
     Boot,
     InstallFailed,
+    MediaInsertReplyLost,
+    MediaEjectFailed,
+    MediaReuse,
     EventlogQueryFailed,
     EventlogBadDigest,
     ScreenshotFailed,
@@ -469,6 +472,8 @@ struct Fake<'a> {
     binding_clock: Instant,
     running: AtomicBool,
     connected: AtomicBool,
+    media_staged: AtomicBool,
+    media_attached: AtomicBool,
     published: Arc<AtomicBool>,
     binding_elapsed: AtomicUsize,
 }
@@ -653,6 +658,13 @@ impl<'a> Backend for &'a Fake<'a> {
 
     fn prepare(&self, slot: &str, _: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         assert_eq!(slot, "c01");
+        if self.case == Case::MediaReuse {
+            // A needs-reset lease cannot restore even a matching snapshot.
+            assert!(artifact.is_none());
+            if self.state.path("fake-live-tray")?.exists() {
+                fs::remove_file(self.state.path("fake-live-tray")?)?;
+            }
+        }
         assert_eq!(timeout, Duration::from_secs(if artifact.is_some() { 900 } else { 300 }));
         let key = artifact.map(|artifact| snapshot_key(artifact, self.base)).transpose()?;
         let snapshot = key.filter(|key| self.snapshots.is_some_and(|cache| cache.lock().unwrap().contains(key)));
@@ -695,8 +707,43 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(())
     }
 
-    fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
-        self.calls.lock().unwrap().push(format!("{action:?}"));
+    fn stage_media(&self, _: &str, _: &Package, timeout: Duration) -> io::Result<String> {
+        assert_eq!(timeout, Duration::from_secs(120));
+        assert!(self.running.load(Ordering::Relaxed));
+        self.media_staged.store(true, Ordering::Relaxed);
+        Ok(DIGEST.into())
+    }
+
+    fn lifecycle(&self, _: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()> {
+        let call = match action {
+            Lifecycle::InsertMedia(_) => "InsertMedia".into(),
+            _ => format!("{action:?}"),
+        };
+        self.calls.lock().unwrap().push(call);
+        if let Lifecycle::InsertMedia(digest) = action {
+            assert_eq!(digest, DIGEST);
+            assert_eq!(timeout, Duration::from_secs(120));
+            assert!(self.media_staged.load(Ordering::Relaxed));
+            assert!(!self.media_attached.swap(true, Ordering::Relaxed));
+            if matches!(self.case, Case::MediaInsertReplyLost | Case::MediaEjectFailed) {
+                self.state.write("fake-live-tray", b"candidate.iso")?;
+            }
+            if self.case == Case::MediaInsertReplyLost {
+                return Err(io::Error::other("lost insert reply"));
+            }
+        }
+        if action == Lifecycle::EjectMedia {
+            assert_eq!(timeout, Duration::from_secs(120));
+            assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
+            if self.case == Case::MediaEjectFailed {
+                assert!(self.media_attached.load(Ordering::Relaxed));
+                return Err(io::Error::other("virsh eject failed"));
+            }
+            assert!(self.media_attached.swap(false, Ordering::Relaxed));
+            if self.case == Case::MediaInsertReplyLost {
+                fs::remove_file(self.state.path("fake-live-tray")?)?;
+            }
+        }
         if action == Lifecycle::Stop {
             assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
             self.running.store(false, Ordering::Relaxed);
@@ -705,6 +752,9 @@ impl<'a> Backend for &'a Fake<'a> {
             }
         }
         if action == Lifecycle::Start {
+            if self.case == Case::MediaReuse {
+                assert!(!self.state.path("fake-live-tray")?.exists());
+            }
             self.running.store(true, Ordering::Relaxed);
             assert_eq!(timeout, Duration::from_secs(1080));
             let start = self.starts.fetch_add(1, Ordering::Relaxed);
@@ -974,6 +1024,10 @@ impl<'a> Backend for &'a Fake<'a> {
                 json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
             );
         } else if boot == 0 && !self.restored.load(Ordering::Relaxed) {
+            assert!(
+                self.media_attached.load(Ordering::Relaxed),
+                "install hello without media"
+            );
             reply(
                 &mut wire,
                 next,
@@ -1600,6 +1654,10 @@ collectors = ["dwm_soak"]
         );
     }
     let mut fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    if matches!(case, Case::MediaInsertReplyLost | Case::MediaEjectFailed) {
+        fixture.job_id = "run-20261206T150000Z-fa000552".into();
+    }
+
     if let Case::Reference(case) = case {
         fixture.job_id = format!("run-20261206T150000Z-{:08x}", case as u8);
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
@@ -1626,6 +1684,8 @@ collectors = ["dwm_soak"]
         binding_clock: Instant::now(),
         running: AtomicBool::new(false),
         connected: AtomicBool::new(false),
+        media_staged: AtomicBool::new(false),
+        media_attached: AtomicBool::new(false),
         published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
@@ -1970,11 +2030,11 @@ fn qualification_fake_dispatch() {
             _ => (Status::Invalid, TestStatus::Invalid),
         };
         let mut calls = NORMAL.to_vec();
-        calls.splice(11..13, ["desktop", "acquire"]);
+        calls.splice(12..14, ["desktop", "acquire"]);
         if test != TestStatus::Invalid {
-            calls.splice(13..13, ["visible_canvas", "firefox_launch_boundary"]);
+            calls.splice(14..14, ["visible_canvas", "firefox_launch_boundary"]);
             if !matches!(case, Q::Missing | Q::LaunchNegative) {
-                calls.insert(15, "firefox_gpu_activity");
+                calls.insert(16, "firefox_gpu_activity");
             }
         }
         let result = check_run(
@@ -2061,8 +2121,8 @@ fn display_workloads_use_ordinary_manifest_dispatch() {
         (Q::ChangesWrongKind, Status::Infra, TestStatus::Infra),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
-        calls.splice(12..13, ["desktop", "display-workload"]);
+        calls[12] = "desktop";
+        calls.splice(13..14, ["desktop", "display-workload"]);
         let doc = check_run(
             Case::Qualification(case),
             status,
@@ -2090,12 +2150,12 @@ fn dwm_soak_ordinary_manifest_dispatch() {
         (Q::DwmWrongSession, Status::Infra, TestStatus::Infra, None),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
+        calls[12] = "desktop";
         if case == Q::DwmWrongSession {
-            calls.splice(13..13, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
+            calls.splice(14..14, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
         } else if collector.is_some() {
             calls.splice(
-                13..13,
+                14..14,
                 [
                     "exec",
                     "dwm-logon",
@@ -2153,7 +2213,7 @@ fn registered_paint_uses_wire_preflight_before_exec() {
             _ => &["desktop"],
         };
         let mut calls = NORMAL.to_vec();
-        calls.splice(11..13, ops.iter().copied());
+        calls.splice(12..14, ops.iter().copied());
         let (status, test) = if matches!(case, Q::PaintPass | Q::PaintExplicit) {
             (Status::Pass, TestStatus::Pass)
         } else {
@@ -2174,7 +2234,7 @@ fn registered_paint_uses_wire_preflight_before_exec() {
 fn registered_paint_prelaunch_refusal_is_infra() {
     let mut calls = NORMAL.to_vec();
     calls.splice(
-        11..13,
+        12..14,
         ["desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "cleanup"],
     );
     check_run(
@@ -2191,7 +2251,7 @@ fn registered_paint_prelaunch_refusal_is_infra() {
 fn registered_paint_runs_manifest_soak_before_exec() {
     let mut calls = NORMAL.to_vec();
     calls.splice(
-        11..13,
+        12..14,
         [
             "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
         ],
@@ -2221,6 +2281,7 @@ const NORMAL: &[&str] = &[
     "InsertMedia",
     "hello",
     "install",
+    "EjectMedia",
     "Stop",
     "Start",
     "hello",
@@ -2318,11 +2379,85 @@ fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
 }
 
 #[test]
+fn cold_run_attaches_at_install_hello_and_ejects_before_restart() {
+    check_run(
+        Case::Pass,
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        NORMAL,
+        ("b0003", true, None),
+    );
+}
+
+#[test]
+fn media_failures_retry_eject_and_the_next_lease_resets_before_reuse() {
+    for (case, expected) in [
+        (
+            Case::MediaInsertReplyLost,
+            &[
+                "artifact",
+                "prepare",
+                "Start",
+                "InsertMedia",
+                "EjectMedia",
+                "Stop",
+                "PullEvidence",
+            ][..],
+        ),
+        (
+            Case::MediaEjectFailed,
+            &[
+                "artifact",
+                "prepare",
+                "Start",
+                "InsertMedia",
+                "hello",
+                "install",
+                "EjectMedia",
+                "EjectMedia",
+                "Stop",
+                "PullEvidence",
+            ][..],
+        ),
+    ] {
+        with_run_state(|state| {
+            check_run_in_state(
+                state,
+                case,
+                Status::Infra,
+                TestStatus::NotRun,
+                &["host-command-failed"],
+                expected,
+                ("b0003", true, None),
+            );
+            assert_eq!(
+                state.path("fake-live-tray").unwrap().exists(),
+                case == Case::MediaEjectFailed
+            );
+            let cache = Mutex::new(BTreeSet::from([snapshot_key(DIGEST, "b0003").unwrap()]));
+            let mut next = NORMAL.to_vec();
+            next.splice(2..2, ["reset"]);
+            next.splice(13..13, ["Stop", "snapshot-create", "Start", "hello"]);
+            check_run_in_state(
+                state,
+                Case::MediaReuse,
+                Status::Pass,
+                TestStatus::Pass,
+                &[],
+                &next,
+                ("b0003", false, Some(&cache)),
+            );
+        });
+    }
+}
+
+#[test]
 fn snapshot_reuse_skips_install_and_preserves_verdict() {
     let cache = Mutex::new(BTreeSet::new());
     let mut first_calls = NORMAL.to_vec();
     first_calls.splice(2..2, ["reset"]);
-    first_calls.splice(12..12, ["Stop", "snapshot-create", "Start", "hello"]);
+    first_calls.splice(13..13, ["Stop", "snapshot-create", "Start", "hello"]);
     let run = |base, cold, calls: &[&str]| {
         check_run(
             Case::Pass,
@@ -2427,6 +2562,7 @@ fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
             "install",
             "ringlog",
             "eventlog",
+            "EjectMedia",
             "Stop",
             "PullEvidence",
         ],
@@ -2503,6 +2639,7 @@ fn cancel() {
             "InsertMedia",
             "hello",
             "install",
+            "EjectMedia",
             "Stop",
             "Start",
             "Stop",
@@ -2769,6 +2906,8 @@ fn check_refusal(risky: bool) {
         binding_clock: Instant::now(),
         running: AtomicBool::new(false),
         connected: AtomicBool::new(false),
+        media_staged: AtomicBool::new(false),
+        media_attached: AtomicBool::new(false),
         published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
@@ -2819,8 +2958,8 @@ fn window_drag_checked_manifest_dispatch() {
         (Q::DragWrongSession, Status::Invalid, TestStatus::Invalid, 1),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
-        calls.splice(12..13, ["desktop", "window-drag"].repeat(attempts));
+        calls[12] = "desktop";
+        calls.splice(13..14, ["desktop", "window-drag"].repeat(attempts));
         check_run(
             Case::Qualification(case),
             status,
@@ -2846,7 +2985,7 @@ fn flip_logon_checked_manifest_dispatch() {
         (Q::FlipWrongDevice, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongDriver, Status::Fail, TestStatus::Fail),
     ] {
-        let mut calls = NORMAL[..11].to_vec();
+        let mut calls = NORMAL[..12].to_vec();
         calls.extend(["desktop", "desktop", "flip-arm-On"]);
         if case != Q::FlipWrongArm {
             calls.extend(["Stop", "Start", "hello"]);
@@ -2875,9 +3014,9 @@ fn flip_logon_checked_manifest_dispatch() {
             ]);
         }
         calls.extend_from_slice(if case == Q::FlipStuck {
-            &NORMAL[13..15]
+            &NORMAL[14..16]
         } else {
-            &NORMAL[13..]
+            &NORMAL[14..]
         });
         check_run(
             Case::Qualification(case),

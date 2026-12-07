@@ -1,3 +1,6 @@
+pub(crate) mod media;
+#[cfg(test)]
+mod media_tests;
 pub(crate) mod permit;
 mod stop_guard;
 #[cfg(all(test, target_os = "linux"))]
@@ -46,19 +49,33 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
             journal_follow(root, cursor)?;
             return Ok((0, Value::Null));
         }
-        if guard.is_none()
-            && let ["put", path, size, digest] = args.as_slice()
-        {
-            return transfer_put(root, path, size, digest, &mut input);
+        if let ["put", path, size, digest] = args.as_slice() {
+            return match guard {
+                Some(guard) => {
+                    // The worker locks the same buffered stdin after argv parsing.
+                    drop(input);
+                    media::put(
+                        root,
+                        [path, size, digest],
+                        || io::stdin().lock(),
+                        commands,
+                        guard.fingerprint.as_deref(),
+                        media::TIMEOUT,
+                    )
+                }
+                None => transfer_put(root, path, size, digest, &mut input),
+            };
         }
         drop(input);
         let child_mutation = matches!(
             args.as_slice(),
-            ["child", "start" | "stop" | "reset" | "release", ..] | ["slot", "define", ..]
+            ["child", "start" | "stop" | "reset" | "release", ..]
+                | ["slot", "define", ..]
+                | ["media", "insert" | "eject", ..]
         );
         if child_mutation && guard.is_none() {
             return Err(lifecycle::refuse(
-                "child mutation requires the scheduler's Edi fingerprint check",
+                "slot mutation requires the scheduler's Edi fingerprint check",
             ));
         }
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -423,6 +440,13 @@ fn guarded_dispatch(
     cancelled: &impl Fn() -> bool,
     expected: Option<&str>,
 ) -> io::Result<(u8, Value)> {
+    match args {
+        ["media", "insert", slot, iso, digest] => {
+            return media::change(root, slot, Some((iso, digest)), commands, cancelled, expected);
+        }
+        ["media", "eject", slot] => return media::change(root, slot, None, commands, cancelled, expected),
+        _ => (),
+    }
     let (slot, timeout, read_only) = match args {
         ["child", "status", slot, "--binding"] | ["child", "status" | "permit-scope", slot] => {
             (*slot, Duration::from_secs(30), true)

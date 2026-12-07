@@ -132,7 +132,7 @@ impl Edi {
             Some(released_utc),
             timeout,
             |args, timeout| {
-                let reply = self.request_child(expected.as_deref(), args, timeout)?;
+                let reply = self.request_child(expected.as_deref(), args, &[], timeout)?;
                 if let Some(after) = rounds_core::queue::child_step_fingerprint(expected.as_deref(), &reply)? {
                     expected = Some(after.to_owned());
                 }
@@ -142,12 +142,18 @@ impl Edi {
         )
     }
 
-    fn request_child(&self, fingerprint: Option<&str>, args: &[&str], timeout: Duration) -> io::Result<HostReply> {
+    fn request_child(
+        &self,
+        fingerprint: Option<&str>,
+        args: &[&str],
+        contents: &[u8],
+        timeout: Duration,
+    ) -> io::Result<HostReply> {
         let input = serde_json::to_vec(&crate::host::ChildInvocation {
             args: args.iter().map(|arg| (*arg).into()).collect(),
             fingerprint: fingerprint.map(str::to_owned),
         })?;
-        request_input(self.machine_command(), args, input, &[], timeout)
+        request_input(self.machine_command(), args, input, contents, timeout)
     }
 
     pub(crate) fn child_request(
@@ -158,22 +164,51 @@ impl Edi {
         timeout: Duration,
     ) -> io::Result<HostReply> {
         rounds_core::queue::child_host_step(state, slot, |fingerprint| {
-            self.request_child(fingerprint, args, timeout)
+            self.request_child(fingerprint, args, &[], timeout)
         })
     }
 
-    pub(super) fn lifecycle(&self, state: &State, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
+    pub(super) fn stage_media(
+        &self,
+        state: &State,
+        slot: &str,
+        package: &rounds_core::run::Package,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
+        let path = crate::host::media::wire_path(slot);
+        let (iso, contents) = candidate_iso(package)?;
+        let size = contents.len().to_string();
+        let reply = rounds_core::queue::child_host_step(state, slot, |fingerprint| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "media staging deadline"));
+            }
+            self.request_child(fingerprint, &["put", &path, &size, &iso.sha256], &contents, remaining)
+        })?;
+        if reply.exit != 0 || reply.data["sha256"] != iso.sha256 {
+            return Err(io::Error::other(format!("host media staging failed: {reply:?}")));
+        }
+        Ok(iso.sha256.clone())
+    }
+
+    pub(super) fn lifecycle(
+        &self,
+        state: &State,
+        slot: &str,
+        action: Lifecycle<'_>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let path = crate::host::media::wire_path(slot);
         let args: &[&str] = match action {
             Lifecycle::Start => &["child", "start", slot],
             Lifecycle::Stop => return Err(invalid("Stop requires a job journal boundary")),
-            Lifecycle::InsertMedia => return Err(unsupported("PT-18 host media staging is unavailable")),
+            Lifecycle::InsertMedia(digest) => &["media", "insert", slot, &path, digest],
+            Lifecycle::EjectMedia => &["media", "eject", slot],
         };
         let reply = self.child_request(state, slot, args, timeout)?;
         if reply.exit != 0 {
-            return Err(io::Error::other(format!(
-                "host child {action:?} failed: {}",
-                reply.data
-            )));
+            return Err(io::Error::other(format!("host lifecycle {action:?} failed: {reply:?}")));
         }
         Ok(())
     }
@@ -204,6 +239,30 @@ impl Edi {
         args.extend(mode);
         self.child_request(state, slot, &args, timeout)
     }
+}
+
+fn candidate_iso(package: &rounds_core::run::Package) -> io::Result<(&rounds_core::artifact::ArtifactFile, Vec<u8>)> {
+    let mut isos = package.artifact.files.iter().filter(|file| file.role == "iso");
+    let iso = isos.next().ok_or_else(|| invalid("artifact has no install ISO"))?;
+    let name = std::path::Path::new(&iso.path);
+    if isos.next().is_some()
+        || name.parent() != Some(std::path::Path::new("iso"))
+        || name.extension().is_none_or(|ext| ext != "iso")
+        || !(1..=crate::host::media::MAX_BYTES).contains(&iso.bytes)
+    {
+        return Err(invalid("invalid artifact install ISO entry"));
+    }
+    let path = package.directory.join(name);
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(invalid("artifact install ISO is not a regular file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut contents = Vec::new();
+    file.take(iso.bytes + 1).read_to_end(&mut contents)?;
+    if contents.len() as u64 != iso.bytes || rounds_core::sha256(contents.as_slice())? != iso.sha256 {
+        return Err(invalid("artifact install ISO does not match its manifest"));
+    }
+    Ok((iso, contents))
 }
 
 pub(crate) fn request_wire(
@@ -397,10 +456,6 @@ impl rounds_core::base::build::Host for &Edi {
     fn build(&mut self, args: &[&str]) -> io::Result<rounds_core::base::build::HostReply> {
         self.request(args, &[], Duration::from_secs(7200))
     }
-}
-
-pub(super) fn unsupported(reason: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, reason)
 }
 
 trait RelayTransport {
@@ -746,6 +801,31 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_iso_is_selected_and_verified_from_artifact_manifest() {
+        let directory = std::env::temp_dir().join(format!("fu552-candidate-{}", std::process::id()));
+        let path = "iso/OSVGPU_20261207_1.iso";
+        std::fs::create_dir_all(directory.join("iso")).unwrap();
+        std::fs::write(directory.join(path), b"iso").unwrap();
+        let package = rounds_core::run::Package {
+            artifact: serde_json::from_value(serde_json::json!({
+                "schema":"rounds.artifact/1","tree":"","key":"","key_text":"","commit":null,
+                "profile":{},"toolchain":"","recipe":1,"source_date_epoch":0,"versions":{},
+                "build_log":null,"built_utc":"","duration_ms":0,"files":[
+                    {"path":path,"role":"iso","bytes":3,"sha256":rounds_core::sha256(&b"iso"[..]).unwrap()}
+                ]
+            }))
+            .unwrap(),
+            directory: directory.clone(),
+            guest_directory: String::new(),
+            test_paths: BTreeMap::new(),
+        };
+        assert_eq!(candidate_iso(&package).unwrap().1, b"iso");
+        std::fs::write(directory.join(path), b"bad").unwrap();
+        assert!(candidate_iso(&package).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     fn journal_replay(start: Instant) -> Journal {
         Journal {

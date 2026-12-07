@@ -243,7 +243,7 @@ fn replay(state: &State, case: ReferenceCase) -> Document {
         ]);
     }
     let mut expected = NORMAL.to_vec();
-    expected.splice(12..13, calls);
+    expected.splice(13..14, calls);
     check_run_in_state(
         state,
         Case::Reference(case),
