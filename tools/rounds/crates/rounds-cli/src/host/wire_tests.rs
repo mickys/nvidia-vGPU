@@ -110,7 +110,7 @@ impl HostFixture {
             slot,
             action,
             released,
-            std::time::Instant::now() + timeout,
+            timeout,
             |args, timeout| {
                 let reply = self.guarded_request(args, fingerprint.as_deref(), timeout)?;
                 if let Some(after) = rounds_core::queue::child_step_fingerprint(fingerprint.as_deref(), &reply)? {

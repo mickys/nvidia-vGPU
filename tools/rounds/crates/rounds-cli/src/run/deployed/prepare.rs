@@ -1,3 +1,4 @@
+use super::host::CallBudget;
 use rounds_core::base::build::HostReply;
 use rounds_core::result::Snapshot;
 use rounds_core::run::{Child, PulledEvidence, snapshot_key};
@@ -12,13 +13,16 @@ pub(super) fn child(
     slot: &str,
     artifact: Option<&str>,
     timeout: Duration,
-    mut request: impl FnMut(&[&str], Instant) -> io::Result<HostReply>,
+    mut request: impl FnMut(&[&str], CallBudget) -> io::Result<HostReply>,
 ) -> io::Result<Child> {
     let deadline = Instant::now() + timeout;
     let mut call = |args: &[&str], seconds| {
-        let step_deadline = deadline.min(Instant::now() + Duration::from_secs(seconds));
-        remaining(step_deadline)?;
-        let reply = request(args, step_deadline)?;
+        let cap = Duration::from_secs(seconds);
+        let budget = match args {
+            ["child", "reset", _] => CallBudget::Until(deadline.min(Instant::now() + cap)),
+            _ => CallBudget::Fixed(remaining(deadline)?.min(cap)),
+        };
+        let reply = request(args, budget)?;
         if reply.exit != 0 {
             return Err(io::Error::other(format!("host {args:?} failed: {reply:?}")));
         }
@@ -175,8 +179,8 @@ mod tests {
             }
             calls.push("binding");
             let mut calls = calls.into_iter();
-            let result = child("c04", artifact, Duration::from_secs(900), |args, deadline| {
-                assert!(remaining(deadline).unwrap() <= Duration::from_secs(900));
+            let result = child("c04", artifact, Duration::from_secs(900), |args, budget| {
+                assert!(budget.duration().unwrap() <= Duration::from_secs(900));
                 let data = match (calls.next(), args) {
                     (Some("base"), ["base", "list"]) => bases(),
                     (Some("status"), ["child", "status", "c04"]) => status(prior_base),

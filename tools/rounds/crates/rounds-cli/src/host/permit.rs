@@ -69,7 +69,7 @@ pub(super) fn preflight(root: &Path, commands: &mut impl Commands) -> io::Result
 }
 
 const TTL_US: u64 = 60_000_000;
-pub(super) const CRYPTO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CRYPTO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Scope {

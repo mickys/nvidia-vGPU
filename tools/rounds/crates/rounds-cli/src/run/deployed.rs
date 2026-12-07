@@ -20,6 +20,7 @@ use std::time::Duration;
 pub(super) mod batch;
 pub(crate) mod boot;
 pub(crate) mod host;
+use host::CallBudget;
 #[cfg(target_os = "linux")]
 pub(crate) use host::Edi;
 #[cfg(test)]
@@ -622,23 +623,23 @@ impl Backend for Deployment<'_> {
 
     fn prepare(&self, slot: &str, job: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         let edi = &self.settings.edi;
-        prepare::child(slot, artifact, timeout, |args, deadline| match args {
-            ["child", "reset", slot] => {
+        prepare::child(slot, artifact, timeout, |args, budget| match budget {
+            CallBudget::Until(deadline) => {
                 job.catch_up_host_journal_until(Some(deadline))?;
                 let release = job.audit_slot_reset(slot)?;
-                let reply = edi.mutate_child_until(self.state, slot, "reset", release.as_deref(), deadline)?;
+                let reply = edi.reset_child_until(self.state, slot, release.as_deref(), deadline)?;
                 if reply.exit == 0 {
                     job.record_slot_reset(slot);
                 }
                 Ok(reply)
             }
-            ["base", "list"] => edi.request(args, &[], prepare::remaining(deadline)?),
-            _ => {
-                job.catch_up_host_journal_until(Some(deadline))?;
+            CallBudget::Fixed(timeout) if args == ["base", "list"] => edi.request(args, &[], timeout),
+            CallBudget::Fixed(timeout) => {
+                job.catch_up_host_journal()?;
                 if job.cancellation_requested()? || job.host_interruption_requested()? {
                     return Err(io::Error::other("child preparation interrupted"));
                 }
-                edi.child_request(self.state, slot, args, prepare::remaining(deadline)?)
+                edi.child_request(self.state, slot, args, timeout)
             }
         })
     }
