@@ -34,7 +34,6 @@ ssh edi virsh domblklist "$vm" --inactive --details
 ssh edi virsh dumpxml "$vm"
 ssh edi mdevctl list | grep -F "$slice"
 ssh edi virsh qemu-agent-command "$vm" "'{\"execute\":\"guest-get-host-name\"}'"
-python3 windrivers2/tools/w11_guest.py device-id "$vm"
 ```
 
 Record the host-side backing chain and verify a restorable disk checkpoint or a pre-change recovery image for this VM before installing. Export the current OEM INF package and record its ID, service name, signer and binary hashes before replacing it. Keep installer input, signing output and logs in paths dedicated to this checkout and guest. The WDDM build inputs and entry points are in the [driver README](../../README.md) and [Makefile](../../Makefile).

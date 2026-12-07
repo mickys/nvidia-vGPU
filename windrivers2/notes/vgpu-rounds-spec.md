@@ -1,5 +1,8 @@
 # vGPU rounds: host tool and ledger
 
+> Historical procedure for the retired Python tools. For managed lifecycle and
+> custody commands, see the [rounds design](../../tools/rounds/DESIGN.md).
+
 Status: draft for review, 2026-11-27. Nothing here is built or applied on `edi` yet.
 
 ## Purpose

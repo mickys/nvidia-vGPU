@@ -1,5 +1,8 @@
 # PLAN6 — Develop on base/overlay rounds
 
+> Historical procedure for the retired Python tools. For managed lifecycle and
+> custody commands, see the [rounds design](../tools/rounds/DESIGN.md).
+
 PLAN6 replaces the four long-lived Windows guests (W11-01..04, lanes G01–G04) with disposable children on a shared, gated base image. The work goals from PLAN5 (and `planV3.md`'s API table) are unchanged; only how guests are obtained, reset and retired changes. The host tool is `vgpu-rounds` on `edi`; its design and ledger are in `notes/vgpu-rounds-spec.md`.
 
 **ASAP:** implement the Vulkan graphics queue and the Vulkan compute queue (`TODO.md`).
