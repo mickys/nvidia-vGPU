@@ -234,7 +234,7 @@ mod tests {
     fn production_recipe_requires_installed_runner_tool_id() {
         let source = include_str!("../../../../bases/b0009-runner.toml");
         let ready = Recipe::parse("b0009-runner", source).unwrap();
-        assert_eq!(ready.runner_tool_id(), "87fc35d7cadde31d95cb37d74b2dcb450db57fcb");
+        assert_eq!(ready.runner_tool_id(), "b410052a1e8797c75d23820f31852e983b021f73");
 
         let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
         let placeholder = r#"tool_id = "<verified installed PT-19 tool ID>""#;
