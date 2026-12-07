@@ -1,0 +1,11 @@
+[
+  {"provider":"Microsoft-Windows-Kernel-Process","id":1,"opcode":1,"pid":4,"task":"Process","fields":[["ProcessID","42"],["ImageName","C:\\Program Files\\WindowsTerminal.exe"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":27,"opcode":1,"pid":42,"task":"Device","fields":[["hDevice","0xff"],["ClientType","4"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":467,"opcode":0,"pid":42,"task":"Error","fields":[["Device","0xff"],["Reason","14"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":3,"opcode":0,"pid":4,"task":"Adapter","fields":[["pDxgAdapter","0x99"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":3,"opcode":0,"pid":4,"task":"Adapter","fields":[["pDxgAdapter","0x99"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":166,"opcode":0,"pid":7,"task":"Blit","fields":[["bSubmit","1"],["bRedirectedPresent","0"],["Flags","0"],["Source.Left","0"],["Source.Top","0"],["Source.Right","800"],["Source.Bottom","600"],["Dest.Left","10"],["Dest.Top","20"],["Dest.Right","810"],["Dest.Bottom","620"],["SubRectCount","2"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":167,"opcode":0,"pid":7,"task":"Blit","fields":[["FinalEvent","1"],["RectCount","2"],["Left","0"],["Top","0"],["Right","60"],["Bottom","40"],["Left","100"],["Top","20"],["Right","140"],["Bottom","60"]]},
+  {"provider":"Microsoft-Windows-DxgKrnl","id":166,"opcode":0,"pid":42,"task":"Blit","fields":[]},
+  {"provider":"Other","id":467,"opcode":0,"pid":42,"task":"Error","fields":[["Reason","14"]]}
+]

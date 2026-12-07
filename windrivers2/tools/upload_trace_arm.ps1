@@ -1,5 +1,5 @@
 # Record the driver's upload and map events from the next boot on (SYSTEM, on a
-# disposable child). Read them with upload_trace_report.ps1.
+# disposable child). Replay the tracerpt export with the Rust upload collector.
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force C:\ProgramData\osvgpu | Out-Null
 Remove-Item C:\ProgramData\osvgpu\upload*.etl, C:\ProgramData\osvgpu\upload.csv -ErrorAction SilentlyContinue

@@ -57,8 +57,8 @@ observe modes report `Frames=120 Late=0`. Some of these modes set the variable t
 
 ### DWM's own presents
 
-`tools/trace_umd_presents.ps1` records the UMD present callbacks. The figures below come from an earlier form of
-that script with the same parser, `OSVGPU_PRESENT_TRACE=1` set machine-wide, cold boot, while an application
+The Rust `trace_reports::umd_present_csv` collector summarises UMD callbacks from a tracerpt export.
+The figures below used `OSVGPU_PRESENT_TRACE=1` machine-wide and a cold boot while an application
 presented 400 frames at 640x480 without depth. One run per configuration.
 
 | `OSVGPU_GPU_COLOR_COPY` | DWM presents | UMD Present callback median | p95 |

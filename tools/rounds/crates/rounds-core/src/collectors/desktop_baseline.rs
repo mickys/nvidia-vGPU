@@ -1,4 +1,4 @@
-//! Offline boot and desktop load summaries from desktop_baseline/measure.py.
+//! Offline summaries for desktop boot and load samples.
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;

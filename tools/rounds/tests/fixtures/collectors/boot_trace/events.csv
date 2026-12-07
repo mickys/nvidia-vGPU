@@ -1,0 +1,11 @@
+Provider,Event,Id,,,,,,,,,,,,,,,,,Payload,Name
+Microsoft-Windows-Kernel-PnP,,213,,,,,,,,11,,,,,,100260000,,,,osvgpu-wddm
+Microsoft-Windows-Kernel-PnP,,212,,,,,,,,11,,,,,,100090000,,,,osvgpu-wddm
+Microsoft-Windows-Kernel-Process,,5,,,,,,,,9,,,,,,100110000,,,,C:\Windows\osvgpu-wddm.sys
+Microsoft-Windows-CodeIntegrity,,3012,,,,,,,,11,,,,,,100150000,,,,"vendor, signed.cat"
+Microsoft-Windows-CodeIntegrity,,3011,,,,,,,,22,,,,,,100160000,,,,unrelated
+Microsoft-Windows-CodeIntegrity,,3011,,,,,,,,11,,,,,,100190000,,,,
+Microsoft-Windows-CodeIntegrity,,3091,,,,,,,,11,,,,,,100200000,,,,catalog missing
+Microsoft-Windows-CodeIntegrity,,3091,,,,,,,,11,,,,,,100210000,,,,catalog missing
+Microsoft-Windows-Kernel-PnP,,212,,,,,,,,10,,,,,,100010000,,,,other
+Microsoft-Windows-Kernel-PnP,,213,,,,,,,,10,,,,,,100240000,,,,other

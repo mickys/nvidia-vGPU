@@ -1,0 +1,13 @@
+{
+ "kernel_boot": 100080,
+ "driver_entry": 100100,
+ "start_device_begin": 100125,
+ "start_device_end": 100245,
+ "pnp_events": [
+  {
+   "id": 212,
+   "utc": 100140
+  }
+ ],
+ "adapter_error_code": 0
+}

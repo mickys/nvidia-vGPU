@@ -1,0 +1,71 @@
+{
+  "boots": [
+    {
+      "boot": "boot1",
+      "qemu_running": 0.05,
+      "agent": 0.4,
+      "kernel_boot": 0.1,
+      "driver_entry": 0.12,
+      "start_device_begin": 0.14,
+      "start_device_end": 0.27,
+      "pnp_events": [
+        [
+          212,
+          0.16
+        ]
+      ],
+      "adapter_error_code": 0,
+      "start_device_s": 0.13
+    },
+    {
+      "boot": "boot2",
+      "qemu_running": 0.06,
+      "agent": 0.44,
+      "kernel_boot": 0.11,
+      "start_device_begin": 0.15,
+      "start_device_end": 0.29,
+      "pnp_events": [],
+      "adapter_error_code": 0,
+      "start_device_s": 0.14
+    }
+  ],
+  "median": {
+    "qemu_running": 0.06,
+    "kernel_boot": 0.11,
+    "driver_entry": 0.12,
+    "start_device_begin": 0.15,
+    "start_device_end": 0.28,
+    "agent": 0.42,
+    "start_device_s": 0.14
+  },
+  "range": {
+    "qemu_running": [
+      0.05,
+      0.06
+    ],
+    "kernel_boot": [
+      0.1,
+      0.11
+    ],
+    "driver_entry": [
+      0.12,
+      0.12
+    ],
+    "start_device_begin": [
+      0.14,
+      0.15
+    ],
+    "start_device_end": [
+      0.27,
+      0.29
+    ],
+    "agent": [
+      0.4,
+      0.44
+    ],
+    "start_device_s": [
+      0.13,
+      0.14
+    ]
+  }
+}

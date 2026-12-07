@@ -85,6 +85,5 @@ making it the default. The experiment's diff is kept in the queue evidence
 
 ## Tool
 
-`tools/trace_dwm_blits.ps1` records the session and prints DWM's events 166 and 167. It joins into one script the
-two steps that were run separately for the figures above. **The joined script has not been run:** the host could not
-start a guest when it was written.
+The Rust `trace_reports::dwm_blits` collector reports DWM events 166 and 167
+from a decoded DxgKrnl capture and the DWM process IDs.
