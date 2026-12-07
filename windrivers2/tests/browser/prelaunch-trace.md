@@ -50,13 +50,9 @@ query returning no matches is an empty observation. Channel failure aborts
 capture. Keep the entire directory when the collector reports an error.
 
 Create an expected-module JSON object as described in
-[module identity](module-identity.md). Then run from windrivers2:
-
-```bash
-python3 tools/ingest-browser-etw.py "$capture" "$expected" \
-  --root-pid "$root" --session "$session" --image "$nt_browser_path" > "$bundle"
-python3 tools/check_browser_module_identity.py "$bundle" --ci "$capture/ci.xml.txt"
-```
+[module identity](module-identity.md). Pass the expected modules, capture exports, root PID, session, and NT browser
+path to `browser_etw::collect`. Pass the normalized bundle and CI export to the
+module identity judge.
 
 The importer uses EventData ProcessID on process and image events. It pairs
 start/stop with the provider's CreateTime field before applying the precise

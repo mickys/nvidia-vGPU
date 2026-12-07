@@ -1328,7 +1328,7 @@ static HRESULT osvgpu_dxgi_present_impl(DXGI_DDI_ARG_PRESENT *args, BOOL *runtim
     /* A flip of a primary needs no wait here: its writers are queued before it
      * on this context, and Windows programs a flip only after the earlier
      * packets of its context have completed (measured with DxgKrnl captures,
-     * card #72; tools/check_flip_order.py). A Present with a destination, and a
+     * card #72; the flip_order collector). A Present with a destination, and a
      * flip of any other surface, still waits. */
     const BOOL flip_of_primary = destination == NULL && source->scanout_primary;
     if (SUCCEEDED(status) && (device->flip_wait || !flip_of_primary))

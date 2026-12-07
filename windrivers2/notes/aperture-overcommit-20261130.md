@@ -122,7 +122,7 @@ still holds. The piece was handed in with offline checks only; card #209 later r
 - **Where to read it** (the driver's `Parameters` registry key):
   - `VaHistoryTrace`: the whole ring, written by the same worker as the terminal head-timeout record, so once per
     completion-timer lifetime and only on a head timeout (the first thing the miniport saw of the #81 fault, 5 s after
-    it). `tools/va_history.py <file> --address 0x103f14000` prints the kept records that covered an address. A fault
+    it). `va_history::History::report` prints the kept records that covered an address. A fault
     that never stalls the queue writes no history.
   - `VaFreeWhileQueuedCountTrace` and `VaLastFreeWhileQueuedTrace`: how many times the miniport has asked the host to
     free a recorded address while it had packets queued, and the last such record. **These are requests, not completed
@@ -143,7 +143,7 @@ still holds. The piece was handed in with offline checks only; card #209 later r
   #201's wait), a safe workload only, one run. About a minute after the boot `VaFreeWhileQueuedCountTrace` read 16:
   **16 free requests** made with packets queued as of the last export, not 16 completed frees.
   `VaLastFreeWhileQueuedTrace` decoded as one such request, for a section-backed allocation, 19.86 s into the boot with
-  1 packet queued (with `va_history.py`'s record layout and formatter; its command line reads only the whole history).
+  1 packet queued (with `va_history`'s record layout and formatter; its command line reads only the whole history).
   The record does not say whether that packet used the allocation. Both values were then deleted, and one D3D11 test
   run left no new value. **`VaHistoryTrace` was not produced** (no head timeout), so the ring, with its map records,
   has still not been read from a real kernel.

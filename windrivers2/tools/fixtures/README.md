@@ -33,8 +33,9 @@ holds the installed file handle with write and delete sharing denied,
 compares Windows volume and 128-bit file ID across the run, reopens the installed
 name, and brackets the mapped module's NT path and process birth.
 `IdentityControl=Generic` labels the separate control and never accepts hardware.
-Run `verify_wgl_identity.py` with the authenticated manifest SHA-256, native exit
-code, mode, and captured log; `--selftest` exercises rejected offline receipts.
+Pass the authenticated manifest SHA-256, native exit code, mode, and captured
+log to `wgl_identity::verify` in rounds-core. Its fixture tests replay accepted
+and rejected receipts.
 Matching installed and mapped paths and hashing installed bytes cannot prove
 the bytes of an image already mapped in memory. Retain independent loaded-image
 evidence for that claim; replacement before the first bracket is inconclusive.

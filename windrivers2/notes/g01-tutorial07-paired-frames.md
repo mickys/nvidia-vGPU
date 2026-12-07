@@ -1,13 +1,7 @@
 # Offline Tutorial07 paired-frame comparison
 
-`tools/compare_tutorial07_paired_frames.py` verifies the G01 round47
-paired-capture format using the comparison qualified in round48. It needs
-Python 3 and local captures. Pass one or more capture directories.
-
-```sh
-python3 windrivers2/tools/compare_tutorial07_paired_frames.py "$archive/capture-a" "$archive/capture-b"
-python3 -B windrivers2/tests/test_tutorial07_paired_frames.py "$archive"
-```
+`tutorial07_paired_frames::collect` verifies the G01 round47 paired-capture
+format using the comparison qualified in round48. Pass one or more captures.
 
 Each directory contains `app.exit`, `app.stdout`, `runtime.log`, and the four
 `{before,after}-{source,client}.bmp` files. The source buffer remains 734×501
@@ -17,12 +11,11 @@ resize. Each phase requires a successful staging write before Present and
 9/9 ownership checks on either side of the desktop capture marker.
 Foreground is optional at those checkpoints.
 
-The existing `verify_tutorial07_frames.py staging` command compares square
-staging readbacks and background masks. Its `desktop` command classifies
+The `tutorial07_frames::staging` collector compares square
+staging readbacks and background masks. Its `desktop` judge classifies
 eight-point observer bursts. The paired capture needs rectangular BMPs,
 full client pixels, a resize prediction, and the paired producer's event
-order. The tools share BMP format validation and retain independent CLI
-and comparison rules.
+order. The collectors share BMP format validation and retain independent comparison rules.
 
 The initial client must match its staged source within one 8-bit RGB code
 per channel. The resized client must meet the same bound against a

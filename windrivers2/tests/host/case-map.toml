@@ -137,14 +137,6 @@ python = "python-tests::test_flip_contract::test_flip_contract"
 c = ["c-tests::test_flip_contract::test_flip_contract"]
 
 [[map]]
-python = "python-tests::test_preempt_recorder::test_preempt_recorder"
-c = [
-    "c-tests::test_preempt_recorder::concurrent_publication",
-    "c-tests::test_preempt_recorder::overlap",
-    "c-tests::test_preempt_recorder::sustained_arrival",
-]
-
-[[map]]
 python = "python-tests::test_sampler_lod::test_sampler_lod"
 c = ["c-tests::test_sampler_lod::test_sampler_lod"]
 

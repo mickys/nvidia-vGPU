@@ -26,7 +26,7 @@ Windows holds a flip until those packets have completed. **It was observed**, on
 `main` with the wait still in place (signed trial 2026.11.29.5501, `main` at
 `6ca5baf7`, before #74's completion change; flipping on): one DxgKrnl capture in each of three cold boots,
 90 s of shell use each, no lost events.
-`tools/check_flip_order.py` reads them:
+`flip_order::analyse` reads them:
 
 | Boot | Flip packets | Flips with a render of the context still incomplete at `Present` | Programmed before that render completed |
 |---|---|---|---|

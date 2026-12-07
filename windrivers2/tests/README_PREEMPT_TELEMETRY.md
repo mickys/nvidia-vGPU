@@ -8,14 +8,10 @@ Stop and Remove are documented at PASSIVE_LEVEL by the WDK. Export checks IRQL a
 
 These records show request IDs, hardware-completed fence samples, and driver callback order. They do not prove scheduler settlement, DMA retirement beyond the sampled fence, or backing retirement.
 
-Focused checks: `python3 tests/test_preempt_recorder.py`, `python3 tests/test_wddm_fence_notification.py`, and the WDK `wddm-check` target. The native harness cannot validate DIRQL behavior; the WDK compile validates available declarations but not live guest behavior.
+Focused checks: `make test-c`, `python3 tests/test_wddm_fence_notification.py`, and the WDK `wddm-check` target. The native harness cannot validate DIRQL behavior; the WDK compile validates available declarations but not live guest behavior.
 
-Decode a raw REG_BINARY value saved as bytes (without `reg.exe` text or a registry value header):
-
-```sh
-python3 tests/decode_preempt_telemetry.py /path/to/StopDevicePreemptTelemetryV1.bin
-```
-
-The V1 exporter leaves the header call counter zero. The decoder checks it as a reserved field and reads call IDs from individual records.
-
-The decoder emits JSON driver observations. Exit 0 means a structurally valid complete snapshot; exit 2 means either malformed input or a valid but incomplete snapshot. `completeness` and `incomplete_reasons` distinguish the latter: `lost` records reservation contention, `overflow` means capacity stopped recording, and `inflight` means a reserved record was not published at export. A complete snapshot still cannot establish native scheduler settlement.
+Pass the raw REG_BINARY payload to the Rust collector
+`rounds_core::collectors::preempt_telemetry::decode`. It validates the reserved
+zero header call counter and reads call IDs from the individual records. A
+structurally valid snapshot reports incomplete evidence when reservation
+contention, capacity, or an unpublished slot prevents a complete observation.

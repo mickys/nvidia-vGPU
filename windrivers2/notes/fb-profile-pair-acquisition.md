@@ -47,11 +47,8 @@ Get-FileHash (Join-Path $out 'fn51.bin'), (Join-Path $out 'fn80.bin'), (Join-Pat
 Copy the original bytes, registry export, metadata and hashes to an isolated
 qualification directory. Verify hashes before decoding. The registry export
 must contain the same values; a later StartDevice can overwrite them, so a
-disagreement invalidates this receipt. On the offline machine, run:
-
-```sh
-python3 windrivers2/tools/validate_fb_profile_pair.py fn51.bin fn80.bin --scope scope.json
-```
+disagreement invalidates this receipt. Pass the two binary payloads and capture scope to the rounds-core
+`framebuffer_profile_pair::validate_capture` collector.
 
 Populate `scope.json` from the independently retained trial receipts. Require
 `boot_id_before` and `boot_id_after` observed on the capture boot bracketing the

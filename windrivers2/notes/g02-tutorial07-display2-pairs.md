@@ -112,15 +112,6 @@ stale client remains reportable. Compare the source images to the
 same-pose software reference before attributing a nonclear image to
 correct texture rendering.
 
-```sh
-python3 -B windrivers2/tools/compare_tutorial07_paired_frames.py --native-display2 CAPTURE_DIR
-python3 -B windrivers2/tools/compare_tutorial07_paired_frames.py \
-  /root/.t3/qualification-artifacts/G01-round47/capture-a \
-  /root/.t3/qualification-artifacts/G01-round47/capture-b
-TMPDIR=/var/tmp python3 -B windrivers2/tests/test_tutorial07_paired_frames.py \
-  /root/.t3/qualification-artifacts/G01-round47
-```
-
 The retained WineD3D/llvmpipe pairs agree exactly on all four RGB
 images. The initial source and desktop match exactly. The two source
 poses differ at 61,390 pixels. The resized desktop agrees with the
