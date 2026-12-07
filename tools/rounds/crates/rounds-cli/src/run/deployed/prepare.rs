@@ -3,9 +3,10 @@ use rounds_core::base::build::HostReply;
 use rounds_core::result::Snapshot;
 use rounds_core::run::{Child, PulledEvidence, snapshot_key};
 use rounds_core::runner_check::{Call, suite};
-use rounds_core::runner_session::Hello;
+use rounds_core::runner_client::Refusal;
+use rounds_core::runner_session::ErrorCode;
 use rounds_core::state::invalid;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -106,33 +107,60 @@ pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {
 }
 
 pub(super) fn pull_evidence(
-    hello: &Hello,
     timeout: Duration,
-    mut request: impl FnMut(Call, Instant, &mut Vec<u8>) -> io::Result<Value>,
+    mut request: impl FnMut(Call, Instant, &mut Vec<u8>) -> io::Result<Result<Value, Refusal>>,
 ) -> io::Result<Vec<PulledEvidence>> {
     let deadline = Instant::now() + timeout;
-    remaining(deadline)?;
-    let mut files = Vec::new();
-    if hello.session_ids.console.is_some() {
-        let mut payload = Vec::new();
-        let reply = request(suite::screenshot_request(), deadline, &mut payload)?;
-        if !suite::valid_screenshot(&reply, &payload) {
-            return Err(invalid("screenshot dimensions or PNG length differ"));
+    let check_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let check = Call {
+        op: "desktop",
+        args: json!({"umd_name":"osvgpu-wddm-umd.dll"}),
+        timeout_ms: 2_000,
+    };
+    let mut payload = Vec::new();
+    let desktop = match request(check, check_deadline, &mut payload)? {
+        Ok(desktop) => desktop,
+        Err(refusal) if refusal.code == ErrorCode::NoInteractiveSession => {
+            return Ok(screenshot_skipped("no-interactive-session"));
         }
-        files.push(PulledEvidence {
-            path: "evidence/guest/screenshot.png".into(),
-            data: payload,
-            kind: "screenshot".into(),
-        });
+        Err(refusal) => return Err(io::Error::other(refusal.message)),
+    };
+    if desktop["ready"] != true {
+        let reason = if desktop["user"].is_null() {
+            "no-interactive-session"
+        } else {
+            "desktop is not ready"
+        };
+        return Ok(screenshot_skipped(reason));
     }
-    Ok(files)
+    let reply = match request(suite::screenshot_request(), deadline, &mut payload)? {
+        Ok(reply) => reply,
+        Err(refusal) if refusal.code == ErrorCode::NoInteractiveSession => {
+            return Ok(screenshot_skipped("no-interactive-session"));
+        }
+        Err(refusal) => return Err(io::Error::other(refusal.message)),
+    };
+    if !suite::valid_screenshot(&reply, &payload) {
+        return Err(invalid("screenshot dimensions or PNG length differ"));
+    }
+    Ok(vec![PulledEvidence {
+        path: "evidence/guest/screenshot.png".into(),
+        data: payload,
+        kind: "screenshot".into(),
+    }])
+}
+
+fn screenshot_skipped(reason: &str) -> Vec<PulledEvidence> {
+    vec![PulledEvidence {
+        path: "evidence/guest/screenshot.json".into(),
+        data: json!({"status":"skipped","reason":reason}).to_string().into_bytes(),
+        kind: "log".into(),
+    }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rounds_core::runner_session::{SessionIds, WorkVolume};
-    use serde_json::json;
 
     const ARTIFACT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const RUNNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -227,35 +255,42 @@ mod tests {
 
     #[test]
     fn pull_evidence_checks_the_screenshot() {
-        let mut hello = Hello {
-            protocol: 1,
-            runner_tool_id: "tool".into(),
-            runner_sha256: RUNNER.into(),
-            windows_build: "26100".into(),
-            boot_id: "boot".into(),
-            session_ids: SessionIds { console: Some(1) },
-            work_volume: WorkVolume::W,
-        };
         let pull = |width| {
-            pull_evidence(&hello, Duration::from_secs(600), |call, deadline, payload| {
-                assert_eq!(call.op, "screenshot");
+            let mut calls = ["desktop", "screenshot"].into_iter();
+            let files = pull_evidence(Duration::from_secs(600), |call, deadline, payload| {
+                assert_eq!(Some(call.op), calls.next());
                 assert!(deadline > Instant::now());
+                if call.op == "desktop" {
+                    return Ok(Ok(json!({"ready":true,"user":"tester"})));
+                }
                 rounds_core::png::write_bgrx(payload, 1, 1, &[0; 4])?;
-                Ok(json!({"width":width,"height":1}))
-            })
+                Ok(Ok(json!({"width":width,"height":1})))
+            });
+            assert!(calls.next().is_none());
+            files
         };
         let files = pull(1).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "evidence/guest/screenshot.png");
         assert_eq!(pull(2).err().unwrap().kind(), io::ErrorKind::InvalidInput);
-        hello.session_ids.console = None;
+    }
+
+    #[test]
+    fn pull_evidence_skips_screenshot_without_console_user() {
+        let mut calls = 0;
+        let files = pull_evidence(Duration::from_secs(600), |call, deadline, _| {
+            calls += 1;
+            assert_eq!(call.op, "desktop");
+            assert!(deadline <= Instant::now() + Duration::from_secs(5));
+            Ok(Ok(json!({"ready":false,"console_session":1,"user":null})))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "evidence/guest/screenshot.json");
         assert_eq!(
-            pull_evidence(&hello, Duration::from_secs(600), |_, _, _| panic!(
-                "headless screenshot"
-            ))
-            .unwrap()
-            .len(),
-            0
+            serde_json::from_slice::<Value>(&files[0].data).unwrap(),
+            json!({"status":"skipped","reason":"no-interactive-session"})
         );
     }
 }

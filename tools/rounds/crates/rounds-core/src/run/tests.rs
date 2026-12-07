@@ -3028,3 +3028,36 @@ fn flip_logon_checked_manifest_dispatch() {
         );
     }
 }
+
+#[test]
+fn desktop_precondition_polls_until_ready() {
+    let start = Instant::now();
+    let mut calls = 0;
+    assert!(
+        wait_for_desktop(start + Duration::from_secs(10), |_| {
+            calls += 1;
+            if calls == 2 {
+                assert!(start.elapsed() >= Duration::from_secs(2));
+            }
+            Ok(calls == 2)
+        })
+        .unwrap()
+    );
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn desktop_precondition_fails_at_deadline() {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut calls = 0;
+    assert!(
+        !wait_for_desktop(deadline, |budget| {
+            assert!((1..=100).contains(&budget));
+            calls += 1;
+            Ok(false)
+        })
+        .unwrap()
+    );
+    assert!(Instant::now() >= deadline);
+    assert_eq!(calls, 1);
+}
