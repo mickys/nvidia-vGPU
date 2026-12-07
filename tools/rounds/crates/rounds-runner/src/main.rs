@@ -23,7 +23,9 @@ fn main() -> std::process::ExitCode {
             rounds_core::reference_files::write_listing(std::path::Path::new(path), std::io::stdout().lock())
         }
         [mode] if mode == "--dwm-boot-time" => win32::write_boot_time(),
-        [mode, duration] if mode == "--dwm-shell-worker" => win32::dwm::shell_worker(&duration.to_string_lossy()),
+        [mode, pipe, pid] if mode == "--dwm-shell-worker" => {
+            win32::dwm_shell_worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
+        }
         [mode, method, settle, budget] if mode == "--title-drag-worker" => win32::dwm::shell::title_drag::worker(
             &method.to_string_lossy(),
             &settle.to_string_lossy(),
@@ -44,9 +46,6 @@ fn main() -> std::process::ExitCode {
         [mode] if mode == "--paint-displays" => win32::paint_displays(),
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
-        }
-        [mode, ..] if mode == "--dwm-shell-worker" => {
-            Err(std::io::Error::other("expected exactly one duration in milliseconds"))
         }
         [mode, ..] if mode == "--dwm-boot-time" || mode == "--dwm-logon-sample" => {
             Err(std::io::Error::other("expected no arguments"))

@@ -3,23 +3,23 @@ use serde_json::json;
 
 const CYCLE: &[&str] = &["begin", "start", "search", "settings", "drag", "end"];
 
-fn output(names: &[&str], elapsed: u64, session: u32) -> Execution {
-    let steps = names.iter().enumerate().map(|(index, name)| {
-        json!({"at":{"boot_id":"","utc":index + 1},"name":name,"ok":true,"detail":"","taskbar_ms":0,"dwm":[]})
-    }).collect::<Vec<_>>();
-    Execution {
-        exit_code: 0,
-        watchdog_expired: false,
-        stdout: serde_json::to_vec(&json!({"elapsed_ms":elapsed, "observation":{"session_id":session,"steps":steps}}))
-            .unwrap(),
-        stderr: Vec::new(),
-        stdout_truncated: false,
-        stderr_truncated: false,
-    }
+fn output(names: &[&str], session_id: u32) -> ShellObservation {
+    let steps = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            serde_json::from_value(json!({
+                "at":{"boot_id":"","utc":index + 21},"name":name,
+                "ok":true,"detail":"","taskbar_ms":0,"dwm":[]
+            }))
+            .unwrap()
+        })
+        .collect();
+    ShellObservation { session_id, steps }
 }
 
-fn validate(output: &Execution, console: Option<u32>) -> Result<ShellObservation, Failure> {
-    shell_receipt(output, 100, 1, console, "boot")
+fn validate(observation: ShellObservation, elapsed_ms: u64, console: Option<u32>) -> Result<ShellObservation, Failure> {
+    shell_receipt(observation, elapsed_ms, 100, 1, console)
 }
 
 #[test]
@@ -59,42 +59,20 @@ fn shell_rechecks_budget_after_readiness() {
 }
 
 #[test]
-fn shell_rejects_truncated_receipt() {
-    let mut output = output(CYCLE, 100, 1);
-    output.stdout_truncated = true;
-    assert!(validate(&output, Some(1)).is_err());
-}
-
-#[test]
-fn shell_rejects_failed_worker() {
-    let mut output = output(CYCLE, 100, 1);
-    output.exit_code = 1;
-    assert!(validate(&output, Some(1)).is_err());
-}
-
-#[test]
-fn shell_rejects_malformed_receipt() {
-    let mut output = output(CYCLE, 100, 1);
-    output.stdout = b"{".to_vec();
-    let failure = validate(&output, Some(1)).unwrap_err();
-    assert!(failure.message.contains("EOF"), "{}", failure.message);
-}
-
-#[test]
 fn shell_rejects_foreign_worker_session() {
-    assert!(validate(&output(CYCLE, 100, 2), Some(1)).is_err());
+    assert!(validate(output(CYCLE, 2), 100, Some(1)).is_err());
 }
 
 #[test]
 fn shell_rejects_changed_active_console() {
     for active in [Some(2), None] {
-        assert!(validate(&output(CYCLE, 100, 1), active).is_err());
+        assert!(validate(output(CYCLE, 1), 100, active).is_err());
     }
 }
 
 #[test]
 fn shell_requires_minimum_elapsed() {
-    assert!(validate(&output(CYCLE, 99, 1), Some(1)).is_err());
+    assert!(validate(output(CYCLE, 1), 99, Some(1)).is_err());
 }
 
 #[test]
@@ -104,29 +82,30 @@ fn shell_requires_full_cycles() {
         &["begin", "start", "search", "settings", "end"],
         &["begin", "start", "search", "settings", "drag", "start", "end"],
     ] {
-        assert!(validate(&output(names, 100, 1), Some(1)).is_err());
+        assert!(validate(output(names, 1), 100, Some(1)).is_err());
     }
     let names = [
         "begin", "start", "search", "settings", "drag", "drag", "start", "search", "settings", "drag", "end",
     ];
-    let receipt = validate(&output(&names, 100, 1), Some(1)).unwrap();
+    let receipt = validate(output(&names, 1), 100, Some(1)).unwrap();
     assert_eq!(receipt.steps.len(), names.len());
-    assert!(receipt.steps.iter().all(|step| step.at.boot_id == "boot"));
 }
 
 #[test]
 fn shell_retains_failed_drag_with_step_observations() {
-    let mut output = output(CYCLE, 100, 1);
-    let mut worker: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let drag = &mut worker["observation"]["steps"][4];
-    drag["ok"] = json!(false);
-    drag["detail"] = json!("display 1: title bar covered");
-    drag["taskbar_ms"] = json!(-1);
-    drag["dwm"] = json!([{"pid": 42, "birth": 123, "session": 1}]);
-    output.stdout = serde_json::to_vec(&worker).unwrap();
-
-    let receipt = validate(&output, Some(1)).unwrap();
-    let drag = &receipt.steps[4];
+    let mut observation = output(CYCLE, 1);
+    let mut drag = observation.steps.remove(4);
+    drag.ok = false;
+    drag.detail = "display 1: title bar covered".into();
+    drag.taskbar_ms = Some(-1);
+    let drag = record_step(drag, "boot", || {
+        Ok(vec![Dwm {
+            pid: 42,
+            birth: 123,
+            session: 1,
+        }])
+    })
+    .unwrap();
     assert_eq!(drag.name, "drag");
     assert!(!drag.ok);
     assert_eq!(drag.detail, "display 1: title bar covered");
@@ -183,12 +162,122 @@ fn shell_requires_vertical_drag_displacement() {
 }
 
 #[test]
-fn silent_shell_exit_has_diagnostic_and_status() {
-    let mut output = output(CYCLE, 100, 1);
-    output.exit_code = 0xc0000005;
-    output.stdout.clear();
-    let failure = validate(&output, Some(1)).unwrap_err();
-    assert_eq!(failure.code, ErrorCode::ToolFailed);
-    assert_eq!(failure.detail["exit_code"], 0xc0000005_u32);
-    assert_eq!(failure.message, "DWM shell worker exited without diagnostic output");
+fn shell_stamps_exact_system_sample_when_user_cannot_query_dwm() {
+    // The old worker lookup fails under the console user token. The step
+    // message contains just shell measurements and needs no DWM process access.
+    let old_user_lookup = || -> io::Result<Vec<Dwm>> { Err(io::Error::from_raw_os_error(5)) };
+    assert_eq!(old_user_lookup().unwrap_err().raw_os_error(), Some(5));
+    let step = output(CYCLE, 1).steps.remove(0);
+    let message = serde_json::to_vec(&WorkerMessage::Step(step)).unwrap();
+    let WorkerMessage::Step(step) = serde_json::from_slice(&message).unwrap() else {
+        panic!("expected worker step")
+    };
+    let step = record_step(step, "boot", || {
+        Ok(vec![Dwm {
+            pid: 42,
+            birth: 11_000_007,
+            session: 1,
+        }])
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(step).unwrap(),
+        json!({
+            "at":{"boot_id":"boot","utc":21},"name":"begin",
+            "ok":true,"detail":"","taskbar_ms":0,
+            "dwm":[{"pid":42,"birth":11_000_007,"session":1}]
+        })
+    );
+}
+
+#[test]
+fn shell_propagates_system_sample_failure() {
+    let step = output(CYCLE, 1).steps.remove(0);
+    let error = record_step(step, "boot", || Err(io::Error::other("process query failed"))).unwrap_err();
+    assert_eq!(error.to_string(), "process query failed");
+}
+
+fn judged_sample(sample: Vec<Dwm>) -> Vec<String> {
+    use rounds_core::collectors::dwm_soak::managed::{Installation, Module, Receipt, judge_receipt};
+
+    let dwm = || Dwm {
+        pid: 42,
+        birth: 11,
+        session: 1,
+    };
+    let mut sample = Some(sample);
+    let steps = output(CYCLE, 1)
+        .steps
+        .into_iter()
+        .map(|step| {
+            let processes = if step.name == "start" {
+                sample.take().unwrap()
+            } else {
+                vec![dwm()]
+            };
+            record_step(step, "boot", || Ok(processes)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let umd = Module {
+        path: r"C:\DriverStore\osvgpu-wddm-umd.dll".into(),
+        sha256: "a".repeat(64),
+    };
+    let receipt: Receipt = serde_json::from_value(json!({
+        "boot_start": {"boot_id":"boot","utc":10},
+        "logon": {"at":{"boot_id":"boot","utc":20},"dwm":[dwm()]},
+        "steps": steps,
+        "end": {
+            "at":{"boot_id":"boot","utc":30},"device_instance":"PCI",
+            "driver_version":"version","problem_code":0,
+            "dwm":[{"dwm":dwm(),"modules":[umd],"adapters":{"5":{"committed":100,"engine_time":200}}}],
+            "application_faults":[],"system_faults":[],"live_kernel_reports":[]
+        }
+    }))
+    .unwrap();
+    judge_receipt(
+        &receipt,
+        &Installation {
+            boot_id: "boot",
+            device_instance: "PCI",
+            driver_version: "version",
+            adapter_luid: Some(5),
+            umd: &umd,
+        },
+    )
+    .unwrap()
+    .problems
+}
+
+#[test]
+fn shell_judge_detects_same_pid_with_new_birth_at_one_step() {
+    assert!(
+        judged_sample(vec![Dwm {
+            pid: 42,
+            birth: 11,
+            session: 1
+        }])
+        .is_empty()
+    );
+    let problems = judged_sample(vec![Dwm {
+        pid: 42,
+        birth: 22,
+        session: 1,
+    }]);
+    assert!(
+        problems
+            .iter()
+            .any(|message| message.starts_with("dwm did not stay one process")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn shell_judge_detects_missing_dwm_at_one_step() {
+    let problems = judged_sample(vec![]);
+    assert!(
+        problems
+            .iter()
+            .any(|message| message.starts_with("0 dwm processes at start")),
+        "{problems:?}"
+    );
 }

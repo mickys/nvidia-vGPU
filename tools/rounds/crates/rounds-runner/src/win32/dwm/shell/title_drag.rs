@@ -3,6 +3,7 @@ use rounds_core::managed_browser::DragSample;
 use rounds_core::qualification::Point as Position;
 use rounds_core::qualification::{CharmapDrag, DragAttempt, DragMethod, DragObservation, MoveLoop};
 use rounds_core::runner_session::ErrorCode;
+use rounds_runner::Session;
 
 #[repr(C)]
 struct Mouse {

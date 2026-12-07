@@ -35,7 +35,7 @@ mod process {
     mod managed;
     pub(super) use managed::ManagedWorker;
 
-    mod interactive {
+    pub(super) mod interactive {
         //! A console-token worker creates the real child in its own session. Windows
         //! cannot inherit handles across Terminal Services session boundaries.
         use super::*;
@@ -271,14 +271,14 @@ mod process {
             }
         }
 
-        pub(super) fn send_json(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
+        pub(in crate::win32) fn send_json(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
             let bytes = serde_json::to_vec(value)?;
             let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
             stream.write_all(&length.to_le_bytes())?;
             stream.write_all(&bytes)
         }
 
-        pub(super) fn recv_json<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+        pub(in crate::win32) fn recv_json<T: serde::de::DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
             let mut length = [0; 4];
             stream.read_exact(&mut length)?;
             let length = u32::from_le_bytes(length) as usize;
@@ -410,19 +410,79 @@ mod process {
             // and terminating the worker on timeout leaves no pending server I/O or thread.
             let mut pipe = File::from(pipe);
             send_json(&mut pipe, &()).map_err(|error| format!("input desktop probe pipe: {error}"))?;
-            let reply = recv_json::<Result<String, String>>(&mut ProbeReader { pipe, started, limit })
+            let reply = recv_json::<Result<String, String>>(&mut DeadlineReader { pipe, started, limit })
                 .map_err(|error| format!("input desktop probe pipe: {error}"))?;
             check_budget()?;
             reply
         }
 
-        struct ProbeReader {
+        pub(in crate::win32) fn exercise_dwm(
+            token: &OwnedHandle,
+            started: Instant,
+            limit: Duration,
+            duration_ms: u64,
+            session: u32,
+            boot_id: &str,
+        ) -> Result<rounds_core::collectors::dwm_soak::managed::ShellObservation, Failure> {
+            use rounds_core::collectors::dwm_soak::managed::ShellObservation;
+            use rounds_runner::dwm::shell::{WorkerMessage, record_step, shell_receipt};
+
+            let (name, pipe) = new_pipe()?;
+            let (worker, pid) = spawn(token, &name, "--dwm-shell-worker")?;
+            connect_nowait(&pipe, &worker.0, pid, started, limit)?;
+            let reader = DeadlineReader {
+                pipe: File::from(pipe),
+                started,
+                limit,
+            };
+            let mut reader = reader.take(MAX_OUTPUT as u64);
+            send_json(&mut reader.get_mut().pipe, &duration_ms)?;
+            let mut steps = Vec::new();
+            loop {
+                match recv_json(&mut reader).map_err(|error| {
+                    if give_up(started, limit) {
+                        expired()
+                    } else if reader.limit() == 0 {
+                        Failure::new(ErrorCode::Io, "DWM shell worker output exceeds cap")
+                    } else {
+                        win32_call("read --dwm-shell-worker pipe", error).into()
+                    }
+                })? {
+                    WorkerMessage::Step(step) => {
+                        steps.push(record_step(step, boot_id, desktop::dwm_processes)?);
+                        if give_up(started, limit) {
+                            return Err(expired());
+                        }
+                        send_json(&mut reader.get_mut().pipe, &())?;
+                    }
+                    WorkerMessage::Finished { elapsed_ms, session_id } => {
+                        if give_up(started, limit) {
+                            return Err(expired());
+                        }
+                        return shell_receipt(
+                            ShellObservation { session_id, steps },
+                            elapsed_ms,
+                            duration_ms,
+                            session,
+                            super::console(),
+                        );
+                    }
+                    WorkerMessage::Failed(message) => {
+                        let mut error = Failure::new(ErrorCode::ToolFailed, format!("--dwm-shell-worker: {message}"));
+                        error.detail = json!({"exit_code":1});
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        struct DeadlineReader {
             pipe: File,
             started: Instant,
             limit: Duration,
         }
 
-        impl Read for ProbeReader {
+        impl Read for DeadlineReader {
             fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
                 while !give_up(self.started, self.limit) {
                     match self.pipe.read(data) {
@@ -436,7 +496,7 @@ mod process {
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "desktop probe expired or service stopped",
+                    "interactive pipe deadline expired or service stopped",
                 ))
             }
         }
@@ -613,6 +673,10 @@ mod process {
             worker_kind(name, parent, "--input-desktop-probe")
         }
 
+        pub(crate) fn dwm_shell_worker(name: &str, parent: &str) -> io::Result<()> {
+            worker_kind(name, parent, "--dwm-shell-worker")
+        }
+
         fn worker_kind(name: &str, parent: &str, mode: &str) -> io::Result<()> {
             let expected = parent.parse::<u32>().map_err(io::Error::other)?;
             let nonce = name
@@ -646,6 +710,9 @@ mod process {
                 return send_json(&mut pipe, &result);
             }
             let _session_job = own_console_tree()?;
+            if mode == "--dwm-shell-worker" {
+                return crate::win32::dwm::shell_worker(&mut pipe);
+            }
             if mode == "--managed-worker" {
                 return super::managed::run(&mut pipe);
             }
@@ -687,7 +754,7 @@ mod process {
             response(1, json!({"reply":reply})).write(frames.into_writer()?)
         }
     }
-    pub(crate) use interactive::{desktop_probe, managed_worker, worker};
+    pub(crate) use interactive::{desktop_probe, dwm_shell_worker, managed_worker, worker};
 
     #[repr(C)]
     struct Security {
@@ -1593,7 +1660,7 @@ pub(crate) fn displays(geometry: bool) -> io::Result<()> {
 
 pub(crate) use capture::helper as capture_screen;
 
-pub(super) use process::{desktop_probe, managed_worker, worker};
+pub(super) use process::{desktop_probe, dwm_shell_worker, managed_worker, worker};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -2987,19 +3054,13 @@ mod desktop {
         Ok(session)
     }
 
-    pub(super) fn dwm_processes(interactive: bool) -> io::Result<Vec<Dwm>> {
+    pub(super) fn dwm_processes() -> io::Result<Vec<Dwm>> {
         let mut dwm = Vec::new();
         processes(|name, pid| {
             if !name.eq_ignore_ascii_case("dwm.exe") {
                 return Ok(());
             }
             let session = process_session(pid)?;
-            if interactive {
-                let birth = boot_time::query(&format!("Win32_Process.Handle=\"{pid}\""), "CreationDate")
-                    .map_err(|error| io::Error::other(format!("query DWM PID {pid} in session {session}: {error}")))?;
-                dwm.push(Dwm { pid, birth, session });
-                return Ok(());
-            }
             // SAFETY: pid came from the snapshot; successful open yields an owned handle.
             let process = handle(unsafe { OpenProcess(0x1000, 0, pid) })?;
             let mut path = vec![0; 32768];
@@ -3038,7 +3099,7 @@ mod desktop {
     pub(super) fn dwm_logon() -> io::Result<()> {
         use rounds_core::collectors::dwm_soak::managed::{Logon, Stamp};
         let boot_id = registry::boot_id()?;
-        let dwm = dwm_processes(false)?;
+        let dwm = dwm_processes()?;
         let sample = Logon {
             at: Stamp { boot_id, utc: now() },
             dwm,

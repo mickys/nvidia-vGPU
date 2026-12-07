@@ -99,11 +99,10 @@ fn wait_foreground(matches: fn(&str) -> bool, seconds: u64) -> (bool, String) {
     (ok, seen)
 }
 
-fn step(name: &str, ok: bool, detail: String) -> io::Result<ShellStep> {
-    let dwm = desktop::dwm_processes(true)?;
+fn step(pipe: &mut File, name: &str, ok: bool, detail: String) -> io::Result<()> {
     let taskbar_ms = Some(taskbar_ms());
-    Ok(ShellStep {
-        // The service stamps its bound boot after checking the worker session.
+    let step = ShellStep {
+        // The service supplies the boot and DWM identities at each step.
         at: Stamp {
             boot_id: String::new(),
             utc: desktop::now(),
@@ -112,21 +111,23 @@ fn step(name: &str, ok: bool, detail: String) -> io::Result<ShellStep> {
         ok,
         detail,
         taskbar_ms,
-        dwm,
-    })
+        dwm: Vec::new(),
+    };
+    process::interactive::send_json(pipe, &policy::WorkerMessage::Step(step))?;
+    process::interactive::recv_json(pipe)
 }
 
-fn start() -> io::Result<ShellStep> {
+fn start(pipe: &mut File) -> io::Result<()> {
     send_keys(&[0x5b]);
     let (ok, seen) = wait_foreground(policy::start_foreground, 15);
     sleep(Duration::from_secs(2));
     send_keys(&[0x1b]);
-    let record = step("start", ok, seen)?;
+    step(pipe, "start", ok, seen)?;
     sleep(Duration::from_secs(1));
-    Ok(record)
+    Ok(())
 }
 
-fn search() -> io::Result<ShellStep> {
+fn search(pipe: &mut File) -> io::Result<()> {
     send_keys(&[0x5b, b'S']);
     let (ok, seen) = wait_foreground(policy::search_foreground, 15);
     if ok {
@@ -139,12 +140,12 @@ fn search() -> io::Result<ShellStep> {
     }
     send_keys(&[0x1b]);
     send_keys(&[0x1b]);
-    let record = step("search", ok, seen)?;
+    step(pipe, "search", ok, seen)?;
     sleep(Duration::from_secs(1));
-    Ok(record)
+    Ok(())
 }
 
-fn settings() -> io::Result<ShellStep> {
+fn settings(pipe: &mut File) -> io::Result<()> {
     let dll =
         trust::SystemLibrary::load("shell32.dll").map_err(|error| win32_call("LoadLibraryExW(shell32.dll)", error))?;
     // SAFETY: the symbol is ShellExecuteW with its SDK signature; only the fixed settings URI is passed.
@@ -165,6 +166,7 @@ fn settings() -> io::Result<ShellStep> {
     };
     if result <= 32 {
         return step(
+            pipe,
             "settings",
             false,
             format!("ShellExecuteW(ms-settings:display) returned {result}"),
@@ -177,13 +179,13 @@ fn settings() -> io::Result<ShellStep> {
         running |= name.eq_ignore_ascii_case("SystemSettings.exe");
         Ok(())
     })?;
-    let record = step("settings", policy::settings_visible(&seen, running), seen);
+    step(pipe, "settings", policy::settings_visible(&seen, running), seen)?;
     if policy::settings_foreground(&foreground()) {
         send_keys(&[0x12, 0x73]);
         wait_for(20, || !policy::settings_foreground(&foreground()));
     }
     sleep(Duration::from_secs(2));
-    record
+    Ok(())
 }
 
 struct Charmap(Child);
@@ -216,7 +218,7 @@ fn bounds(window: RawHandle) -> io::Result<Rect> {
     Ok(rect)
 }
 
-fn drag_on_monitor(window: RawHandle, area: Rect, display: &str) -> io::Result<ShellStep> {
+fn drag_on_monitor(pipe: &mut File, window: RawHandle, area: Rect, display: &str) -> io::Result<()> {
     // SAFETY: window is the enumerated charmap HWND; HWND_TOPMOST is the documented pseudo handle.
     unsafe {
         SetWindowPos(window, -1_isize as RawHandle, area.left + 20, area.top + 20, 0, 0, 1);
@@ -231,7 +233,7 @@ fn drag_on_monitor(window: RawHandle, area: Rect, display: &str) -> io::Result<S
         unsafe { GetAncestor(WindowFromPoint(Point { x, y }), 2) }
     };
     if !wait_for(15, || hit() == window) {
-        return step("drag", false, format!("display {display}: title bar covered"));
+        return step(pipe, "drag", false, format!("display {display}: title bar covered"));
     }
     // SAFETY: coordinates are on the verified window and the button is released below.
     unsafe {
@@ -257,18 +259,18 @@ fn drag_on_monitor(window: RawHandle, area: Rect, display: &str) -> io::Result<S
     let dx = after.left - before.left;
     let dy = after.top - before.top;
     step(
+        pipe,
         "drag",
         policy::drag_moved(dx, dy),
         format!("display {display}: moved {dx},{dy}"),
     )
 }
 
-fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
+fn drag(pipe: &mut File) -> io::Result<()> {
     let app = match Command::new(r"C:\Windows\System32\charmap.exe").spawn() {
         Ok(child) => Charmap(child),
         Err(error) => {
-            steps.push(step("drag", false, format!("CreateProcessW(charmap.exe): {error}"))?);
-            return Ok(());
+            return step(pipe, "drag", false, format!("CreateProcessW(charmap.exe): {error}"));
         }
     };
     let mut owner: (u32, RawHandle) = (app.0.id(), null_mut());
@@ -277,8 +279,7 @@ fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
         unsafe { EnumWindows(owned_window, (&raw mut owner) as isize) };
         !owner.1.is_null()
     }) {
-        steps.push(step("drag", false, "no window".into())?);
-        return Ok(());
+        return step(pipe, "drag", false, "no window".into());
     }
     let window = owner.1;
     let ready = Instant::now();
@@ -295,31 +296,31 @@ fn drag(steps: &mut Vec<ShellStep>) -> io::Result<()> {
     }
     let monitors = capture::monitor_work_areas()?;
     if monitors.is_empty() {
-        steps.push(step("drag", false, "no attached display".into())?);
+        step(pipe, "drag", false, "no attached display".into())?;
     }
     for (name, area) in monitors {
-        steps.push(drag_on_monitor(window, area, &name)?);
+        drag_on_monitor(pipe, window, area, &name)?;
     }
     Ok(())
 }
 
-pub(super) fn exercise(duration: Duration) -> io::Result<(Duration, Vec<ShellStep>)> {
+pub(super) fn exercise(duration: Duration, pipe: &mut File) -> io::Result<Duration> {
     // SAFETY: this runs in a fresh console worker before querying physical window coordinates.
     unsafe { SetProcessDPIAware() };
-    let mut steps = vec![step("begin", true, String::new())?];
+    step(pipe, "begin", true, String::new())?;
     let start_time = Instant::now();
     let mut cycles = 0;
     loop {
-        steps.push(start()?);
-        steps.push(search()?);
-        steps.push(settings()?);
-        drag(&mut steps)?;
+        start(pipe)?;
+        search(pipe)?;
+        settings(pipe)?;
+        drag(pipe)?;
         cycles += 1;
         if start_time.elapsed() >= duration {
             break;
         }
     }
     let elapsed = start_time.elapsed();
-    steps.push(step("end", true, format!("cycles={cycles}"))?);
-    Ok((elapsed, steps))
+    step(pipe, "end", true, format!("cycles={cycles}"))?;
+    Ok(elapsed)
 }
