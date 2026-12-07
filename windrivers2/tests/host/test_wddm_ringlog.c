@@ -332,7 +332,7 @@ static void test_fault_before_worker(void)
 
 enum provider_reply { VALID, TRUNCATED, GARBLED, RESERVED, COUNT_MISMATCH };
 
-static int provider_query(void *context, osvgpu_ringlog_escape *packet, size_t capacity)
+static int32_t provider_query(void *context, osvgpu_ringlog_escape *packet, size_t capacity)
 {
     const enum provider_reply reply = *(enum provider_reply *)context;
     const DXGKARG_ESCAPE args = {
@@ -346,7 +346,7 @@ static int provider_query(void *context, osvgpu_ringlog_escape *packet, size_t c
         packet->header.last_sequence++;
     if (reply == RESERVED)
         packet->records[0].reserved = 1;
-    return status == STATUS_SUCCESS;
+    return status;
 }
 
 static void test_provider_privilege(void)
@@ -355,10 +355,13 @@ static void test_provider_privilege(void)
     osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, 42, 0);
     enum provider_reply reply = VALID;
     osvgpu_ringlog_escape packet;
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 64);
+    int32_t status;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 64);
+    CHECK(status == STATUS_SUCCESS);
     CHECK(packet.header.count == 1 && packet.records[0].a == 42);
     fake_set_privilege_granted(FALSE);
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 0);
+    CHECK(status == STATUS_ACCESS_DENIED);
 }
 
 static void test_provider_malformed(void)
@@ -367,13 +370,18 @@ static void test_provider_malformed(void)
     osvgpu_ringlog_append(OSVGPU_RINGLOG_SUBMIT, 42, 0);
     osvgpu_ringlog_escape packet;
     enum provider_reply reply = TRUNCATED;
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    int32_t status;
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 0);
+    CHECK(status == STATUS_INVALID_PARAMETER);
     reply = GARBLED;
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 0);
+    CHECK(status == STATUS_SUCCESS);
     reply = RESERVED;
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 0);
+    CHECK(status == STATUS_SUCCESS);
     reply = COUNT_MISMATCH;
-    CHECK(ringlog_snapshot(provider_query, &reply, &packet) == 0);
+    CHECK(ringlog_snapshot(provider_query, &reply, &packet, &status) == 0);
+    CHECK(status == STATUS_SUCCESS);
 }
 
 int main(int argc, char **argv)

@@ -7,18 +7,19 @@
 #include "osvgpu/escape.h"
 #include "osvgpu/ringlog.h"
 
-typedef int (*ringlog_query)(void *context, osvgpu_ringlog_escape *packet,
-                             size_t capacity);
+typedef int32_t (*ringlog_query)(void *context, osvgpu_ringlog_escape *packet,
+                                size_t capacity);
 
 static size_t ringlog_snapshot(ringlog_query query, void *context,
-                               osvgpu_ringlog_escape *packet)
+                              osvgpu_ringlog_escape *packet, int32_t *escape_status)
 {
     *packet = (osvgpu_ringlog_escape){
         .magic = OSVGPU_ESCAPE_MAGIC,
         .version = OSVGPU_ESCAPE_VERSION,
         .operation = OSVGPU_ESCAPE_RINGLOG,
     };
-    if (!query(context, packet, sizeof(*packet)))
+    *escape_status = query(context, packet, sizeof(*packet));
+    if (*escape_status < 0)
         return 0;
 
     const osvgpu_ringlog_header *header = &packet->header;
