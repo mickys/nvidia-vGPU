@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
-pub const DEFAULT_DISPLAY: &str = r"\\.\DISPLAY2";
 const WIDTH: usize = 640;
 const HEIGHT: usize = 480;
 const BACKGROUND: [u8; 3] = [24, 40, 56];
@@ -231,6 +230,7 @@ fn at_resolution(desktop: &Desktop, device: &str, resolution: Resolution) -> boo
 
 pub fn display_changes(
     console: &mut impl DisplayConsole,
+    device: &str,
     topologies: &[Topology],
     resolutions: &[Resolution],
 ) -> io::Result<DisplayChanges> {
@@ -238,13 +238,24 @@ pub fn display_changes(
     if initial.attached.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no attached display"));
     }
+    if !initial
+        .attached
+        .iter()
+        .any(|display| display.name.eq_ignore_ascii_case(device))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no attached display {device}"),
+        ));
+    }
     let saved = console.save_configuration()?;
-    let result = check_changes(console, initial, topologies, resolutions);
+    let result = check_changes(console, device, initial, topologies, resolutions);
     console.restore_configuration(saved).and(result)
 }
 
 fn check_changes(
     console: &mut impl DisplayConsole,
+    device: &str,
     initial: Desktop,
     topologies: &[Topology],
     resolutions: &[Resolution],
@@ -255,7 +266,7 @@ fn check_changes(
         console.settle(Duration::from_secs(8))?;
         let observed = console.observe()?;
         let updates = if result == 0 {
-            check_attached(console, &observed)?
+            check_attached(console, &observed, device)?
         } else {
             None
         };
@@ -268,7 +279,11 @@ fn check_changes(
     }
     let before_modes = console.observe()?;
     let mut modes = Vec::new();
-    for display in &before_modes.attached {
+    if let Some(display) = before_modes
+        .attached
+        .iter()
+        .find(|display| display.name.eq_ignore_ascii_case(device))
+    {
         for &size in resolutions {
             if display.current.resolution != size {
                 modes.push(check_mode(console, &display.name, size)?);
@@ -305,7 +320,7 @@ fn finish_mode(
     console.settle(Duration::from_secs(5))?;
     let observed = console.observe()?;
     let updates = if applied == 0 && at_resolution(&observed, device, requested) {
-        check_attached(console, &observed)?
+        check_attached(console, &observed, device)?
     } else {
         None
     };
@@ -319,11 +334,11 @@ fn finish_mode(
     })
 }
 
-fn check_attached(console: &mut impl PaintConsole, desktop: &Desktop) -> io::Result<Option<Updates>> {
+fn check_attached(console: &mut impl PaintConsole, desktop: &Desktop, device: &str) -> io::Result<Option<Updates>> {
     desktop
         .attached
         .iter()
-        .find(|display| display.is_vgpu)
+        .find(|display| display.name.eq_ignore_ascii_case(device))
         .map(|display| desktop_updates(console, &display.name))
         .transpose()
 }
@@ -337,12 +352,57 @@ mod tests;
 #[serde(tag = "plan", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Workload {
     DesktopUpdates {
-        display: String,
+        display: Option<String>,
     },
     DisplayChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
         topologies: Vec<Topology>,
         resolutions: Vec<Resolution>,
     },
+}
+
+impl Workload {
+    pub fn display(&self) -> Option<&str> {
+        match self {
+            Self::DesktopUpdates { display } | Self::DisplayChanges { display, .. } => display.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DisplayPrecondition {
+    pub attached: Vec<String>,
+}
+
+impl std::fmt::Display for DisplayPrecondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "expected exactly one attached display on the bound adapter; attached displays: {:?}",
+            self.attached
+        )
+    }
+}
+
+pub fn select_display<'a>(
+    explicit: Option<&'a str>,
+    attached: &'a [(String, bool)],
+    sources: &[String],
+) -> Result<&'a str, DisplayPrecondition> {
+    if let Some(explicit) = explicit {
+        return Ok(explicit);
+    }
+    let mut matches = attached
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| sources.iter().any(|source| source.eq_ignore_ascii_case(name)));
+    if let (Some(name), None) = (matches.next(), matches.next()) {
+        return Ok(name);
+    }
+    Err(DisplayPrecondition {
+        attached: attached.iter().map(|(name, _)| name.clone()).collect(),
+    })
 }
 
 #[derive(Debug, Deserialize, Serialize)]
