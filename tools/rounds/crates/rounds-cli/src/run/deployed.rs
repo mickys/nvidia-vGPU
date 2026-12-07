@@ -613,6 +613,9 @@ impl Backend for Deployment<'_> {
             }
         };
         let artifact: Artifact = serde_json::from_reader(File::open(directory.join("manifest.json"))?)?;
+        if artifact.key != pin.unwrap_or(&key) {
+            return Err(invalid("artifact manifest identity mismatch"));
+        }
         Ok(Package {
             artifact,
             directory,

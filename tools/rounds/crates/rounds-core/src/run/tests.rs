@@ -158,6 +158,7 @@ impl Q {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
+    Staging,
     Firefox(&'static str),
     Reference(ReferenceCase),
     Qualification(Q),
@@ -187,7 +188,31 @@ enum Case {
     Timeout,
 }
 
+const STAGED_FILES: &[&str] = &[
+    "package/osvgpu-wddm.inf",
+    "package/osvgpu-install-wddm.exe",
+    "package/osvgpu-wddm.sys",
+    "package/osvgpu-wddm-umd.dll",
+    "package/osvgpu-vulkan-x64.json",
+    "package/osvgpu-vulkan-icd.dll",
+];
+
+fn stage_path(job: &str, path: &str) -> String {
+    format!(r"W:\rounds\media\{job}\{}", path.replace('/', r"\"))
+}
+
+fn staged_bytes(path: &str) -> &[u8] {
+    match path {
+        "package/osvgpu-wddm.inf" => include_bytes!("../../../../../../windrivers2/src/kmd/osvgpu-wddm.inf"),
+        "package/osvgpu-vulkan-x64.json" => {
+            include_bytes!("../../../../../../windrivers2/src/um/osvgpu-vulkan-x64.json")
+        }
+        _ => path.as_bytes(),
+    }
+}
+
 struct Replay<'a> {
+    staging_job: Option<&'a str>,
     input: Cursor<Vec<u8>>,
     calls: &'a Mutex<Vec<String>>,
     binding_elapsed: Option<&'a AtomicUsize>,
@@ -269,10 +294,34 @@ impl Write for Replay<'_> {
                     _ => {}
                 }
             }
+            if let Some(job) = self.staging_job {
+                match request["op"].as_str().unwrap() {
+                    "put" => {
+                        let id = request["id"].as_u64().unwrap() as usize;
+                        let test = format!("tests/{PROGRAM}");
+                        let path = STAGED_FILES.iter().copied().chain([test.as_str()]).nth(id - 1).unwrap();
+                        let bytes = staged_bytes(path);
+                        assert_eq!(
+                            request["args"],
+                            json!({
+                                "guest_path":stage_path(job, path),"bytes":bytes.len(),"sha256":crate::sha256(bytes)?
+                            })
+                        );
+                    }
+                    "ringlog" => assert_eq!(request["args"]["package_guest_dir"], stage_path(job, "package")),
+                    "hash" => assert!(
+                        request["args"]["guest_paths"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(stage_path(job, &format!("tests/{PROGRAM}"))))
+                    ),
+                    _ => {}
+                }
+            }
             if request["op"] == "install" {
                 assert_eq!(
                     request["args"],
-                    json!({"package_guest_dir":GUEST_PACKAGE,"driver_ver":"1.0.0.0"})
+                    json!({"package_guest_dir":self.staging_job.map_or_else(|| GUEST_PACKAGE.into(), |job| stage_path(job, "package")),"driver_ver":"1.0.0.0"})
                 );
                 if let Some((state, id)) = self.incident {
                     crate::host::xid::preserve(state, id, "xid-unattributed", None, "test journal")?;
@@ -388,7 +437,11 @@ impl Write for Replay<'_> {
                 assert_eq!(request["args"]["args"][1], budget);
                 assert_eq!(request["args"]["paint"]["watchdog_ms"], watchdog);
             } else if request["op"] == "exec" {
-                assert_eq!(request["args"]["path"], PROBE);
+                assert_eq!(
+                    request["args"]["path"],
+                    self.staging_job
+                        .map_or_else(|| PROBE.into(), |job| stage_path(job, &format!("tests/{PROGRAM}")))
+                );
                 assert_eq!(request["args"]["session"], "system");
                 assert_eq!(request["timeout_ms"], 600_000);
             }
@@ -489,9 +542,9 @@ impl<'a> Backend for &'a Fake<'a> {
     fn artifact(&self, job: &mut Job<'_>, _: &Plan, timeout: Duration) -> io::Result<Package> {
         assert_eq!(timeout, Duration::from_secs(3600));
         self.calls.lock().unwrap().push("artifact".into());
-        let directory = job.scratch().join("package");
+        let directory = job.scratch().join("artifact");
         self.state.write(
-            directory.join("osvgpu-wddm.inf"),
+            directory.join("package/osvgpu-wddm.inf"),
             if self.case == Case::EmptyInf {
                 b"[Manufacturer]\nM=Models\n[Models]\nD=Install,PCI\n[Install]\n".as_slice()
             } else {
@@ -522,6 +575,33 @@ impl<'a> Backend for &'a Fake<'a> {
             guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, guest_path.into())].into(),
         };
+        if self.case == Case::Staging {
+            package.guest_directory.clear();
+            package.test_paths.clear();
+            let test = format!("tests/{PROGRAM}");
+            package.artifact.files = STAGED_FILES
+                .iter()
+                .copied()
+                .chain([test.as_str(), "tests/unselected.exe"])
+                .map(|path| {
+                    let bytes = staged_bytes(path);
+                    self.state.write(package.directory.join(path), bytes)?;
+                    Ok(crate::artifact::ArtifactFile {
+                        path: path.into(),
+                        sha256: crate::sha256(bytes)?,
+                        bytes: bytes.len() as u64,
+                        role: match path {
+                            "package/osvgpu-wddm.sys" => "sys",
+                            "package/osvgpu-wddm-umd.dll" => "umd",
+                            _ if path.starts_with("tests/") => "test",
+                            _ => "installer",
+                        }
+                        .into(),
+                        unsigned_sha256: None,
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+        }
         if let Case::Reference(case) = self.case {
             package.artifact.files.last_mut().unwrap().sha256 = case.binary_digest();
         }
@@ -555,6 +635,20 @@ impl<'a> Backend for &'a Fake<'a> {
             ]);
         }
         Ok(package)
+    }
+
+    fn stage(
+        &self,
+        state: &State,
+        job_id: &str,
+        plan: &Plan,
+        package: &mut Package,
+        runner: &mut Client<Self::Transport>,
+    ) -> io::Result<()> {
+        if self.case == Case::Staging {
+            staging::stage(state, job_id, plan, package, runner)?;
+        }
+        Ok(())
     }
 
     fn prepare(&self, slot: &str, _: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
@@ -839,6 +933,20 @@ impl<'a> Backend for &'a Fake<'a> {
                 "boot_id":if firefox.is_some() { boot_id } else { format!("{hello_boot:032x}") },"session_ids":{"console":1},"work_volume":"W",
             }),
         );
+        let staging = self.case == Case::Staging;
+        let mut next = 1;
+        if staging && boot == 0 {
+            let test = format!("tests/{PROGRAM}");
+            for path in STAGED_FILES.iter().copied().chain([test.as_str()]) {
+                let bytes = staged_bytes(path);
+                reply(
+                    &mut wire,
+                    next,
+                    json!({"bytes":bytes.len(),"sha256":crate::sha256(bytes)?}),
+                );
+                next += 1;
+            }
+        }
         if reconnect {
             let mut id = 1;
             refusal(id, ErrorCode::NoProvider, "no ring provider", Value::Null).write(&mut wire)?;
@@ -868,7 +976,7 @@ impl<'a> Backend for &'a Fake<'a> {
         } else if boot == 0 && !self.restored.load(Ordering::Relaxed) {
             reply(
                 &mut wire,
-                1,
+                next,
                 if self.case == Case::InstallFailed {
                     json!({"installer_exit":1})
                 } else {
@@ -887,7 +995,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 reply(&mut wire, 4, json!({"dumps":[]}));
             }
         } else {
-            let mut id = 1;
+            let mut id = next;
             let qualification = match self.case {
                 Case::Qualification(case) => Some(case),
                 _ => None,
@@ -902,11 +1010,22 @@ impl<'a> Backend for &'a Fake<'a> {
                 (SYS.to_owned(), UMD)
             };
             if boot != 2 && !flip_boot {
-                reply(
-                    &mut wire,
-                    1,
-                    json!({"sys_path":sys,"umd_paths": if self.case == Case::InfBinding { vec![] } else { vec![umd] }}),
-                );
+                let sys = if staging {
+                    sys.replace("osvgpu.sys", "osvgpu-wddm.sys")
+                } else {
+                    sys
+                };
+                let umd_paths = if staging {
+                    STAGED_FILES[3..]
+                        .iter()
+                        .map(|path| umd.replace("osvgpu-wddm-umd.dll", path.strip_prefix("package/").unwrap()))
+                        .collect()
+                } else if self.case == Case::InfBinding {
+                    vec![]
+                } else {
+                    vec![umd.to_owned()]
+                };
+                reply(&mut wire, id, json!({"sys_path":sys,"umd_paths":umd_paths}));
                 let sys_digest = if self.case == Case::Binding {
                     "b".repeat(64)
                 } else {
@@ -916,12 +1035,26 @@ impl<'a> Backend for &'a Fake<'a> {
                     Case::Reference(case) => case.binary_digest(),
                     _ => DIGEST.into(),
                 };
-                reply(
-                    &mut wire,
-                    2,
-                    json!({"files":[{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":probe_digest},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}]}),
-                );
-                id = 3;
+                let test = format!("tests/{PROGRAM}");
+                let hash_file = |path| -> io::Result<Value> {
+                    let bytes = staged_bytes(path);
+                    Ok(json!({"path":stage_path(&self.id, path),"bytes":bytes.len(),"sha256":crate::sha256(bytes)?}))
+                };
+                let files = if staging {
+                    let mut files = vec![hash_file(STAGED_FILES[2])?];
+                    files[0]["path"] = json!(sys);
+                    for (member, guest) in STAGED_FILES[3..].iter().zip(umd_paths) {
+                        let mut file = hash_file(member)?;
+                        file["path"] = json!(guest);
+                        files.push(file);
+                    }
+                    files.push(hash_file(&test)?);
+                    json!(files)
+                } else {
+                    json!([{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":probe_digest},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}])
+                };
+                reply(&mut wire, id + 1, json!({"files":files}));
+                id += 2;
             }
             if !flip_boot
                 && !matches!(
@@ -1246,6 +1379,7 @@ impl<'a> Backend for &'a Fake<'a> {
         );
         Client::connect(
             Replay {
+                staging_job: staging.then_some(&self.id),
                 input: Cursor::new(wire),
                 calls: &self.calls,
                 connected: &self.connected,
@@ -2132,6 +2266,55 @@ fn runner_hello_survives_screenshot_failure_and_final_stop() {
                 .any(|event| event.step == "guest-evidence" && event.detail["message"] == "screenshot refused")
         );
     });
+}
+
+#[test]
+fn transfer_rejects_artifact_member_with_wrong_digest() {
+    with_run_state(|state| {
+        let package = Path::new("artifacts/test/package");
+        let member = "osvgpu-wddm.inf";
+        state.write(package.join(member), b"tampered").unwrap();
+        let error = crate::artifact::transfer_bytes(state, package, member, Some(8), Some(DIGEST)).unwrap_err();
+        assert!(error.to_string().contains("artifact digest mismatch"));
+    });
+}
+
+#[test]
+fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
+    let cache = Mutex::new([snapshot_key(DIGEST, "b0003").unwrap()].into());
+    let mut cold_calls = NORMAL.to_vec();
+    cold_calls.insert(2, "reset");
+    let install = cold_calls.iter().position(|op| *op == "install").unwrap();
+    cold_calls.splice(install..install, ["put"; STAGED_FILES.len() + 1]);
+    check_run(
+        Case::Staging,
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        &cold_calls,
+        ("b0003", true, Some(&cache)),
+    );
+    let mut warm_calls = vec!["artifact", "prepare", "restore", "Start", "hello"];
+    warm_calls.extend(["put"; STAGED_FILES.len() + 1]);
+    warm_calls.extend([
+        "driver_files",
+        "hash",
+        "device",
+        "exec",
+        "ringlog",
+        "eventlog",
+        "Stop",
+        "PullEvidence",
+    ]);
+    let warm = check_run(
+        Case::Staging,
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        &warm_calls,
+        ("b0003", false, Some(&cache)),
+    );
+    assert!(warm.run_block().unwrap().snapshot.unwrap().used);
 }
 
 #[test]

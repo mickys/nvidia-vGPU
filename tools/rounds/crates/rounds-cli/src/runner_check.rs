@@ -875,20 +875,17 @@ impl<T: Read + Write> Session<'_, '_, T> {
         let mut driver_ver = None;
         let mut has_ringlog = false;
         for (relative, file) in package_files {
-            let source = self.state.path(root.join("package").join(relative))?;
-            let metadata = fs::symlink_metadata(&source)?;
-            if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 * 1024 || file["bytes"] != metadata.len() {
-                return Err(invalid("invalid artifact package file"));
-            }
-            let bytes = fs::read(&source)?;
-            let digest = rounds_core::sha256(bytes.as_slice())?;
-            if file["sha256"] != digest {
-                return Err(invalid(format!("artifact digest mismatch: {relative}")));
-            }
+            let bytes = rounds_core::artifact::transfer_bytes(
+                self.state,
+                &root.join("package"),
+                relative,
+                file["bytes"].as_u64(),
+                file["sha256"].as_str(),
+            )?;
             let guest_path = format!(r"{package}\{}", relative.replace('/', "\\"));
             self.call_ok(
                 "put",
-                json!({"guest_path":guest_path,"bytes":bytes.len(),"sha256":digest}),
+                json!({"guest_path":guest_path,"bytes":bytes.len(),"sha256":file["sha256"]}),
                 120_000,
                 Some(&bytes),
             )?;
