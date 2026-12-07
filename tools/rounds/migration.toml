@@ -427,7 +427,8 @@ dest_kind = "tool-command"
 # Reviewed parity: PT-39/PT-39-11-fix1.handoff.md and PT-39/PT-39-11-fix1.review.md
 dest_detail = "host::tests::custody_reports_all_blockers_and_accepts_clean_host covers custody refusals. pt18_recorded_lifecycle::pt39_capacity::test_capacity_checks_reviewed_gpu_and_disk_floors covers admission floors. Eight receipt-specific cases are obsolete under DESIGN 10.2."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P01 (removed): already ported (reviewed migration entry); deleted with the lifecycle suites by P01 f9414e63c"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_broker.py"
@@ -438,7 +439,8 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Host lifecycle and runner relay landed. Card #524 covers managed project placement with slot_define_preserves_approved_top_level_partition and admission_requires_approved_partition_for_running_and_starting_slots. Remaining broker cases require separate disposition."
 owner_card = "PT-39"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/tests/pt18_recorded_lifecycle.rs:986,1081,1332,1350` custody, TPM placement and headroom, `core/src/run/tests.rs:3089` Xid, `core/src/queue.rs:2226` foreign-change quarantine, `core/src/host.rs:2351` relay. Old lease/keeper/ACK/PID/QGA protocols are obsolete under the whole-host custody contract."
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_placement.py"
@@ -450,30 +452,33 @@ dest_kind = "tool-command"
 # Reviewed parity: PT-39-12.handoff.md and PT-39-12.review.md.
 dest_detail = "test_refuses_running_domain_round_tpm_and_autostart, slot_define_refuses_wrong_inactive_readback"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P01 (removed): already ported (reviewed migration entry); deleted with the lifecycle suites by P01 f9414e63c"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_transfer.py"
 kind = "py"
 lines = 259
 purpose = "Test exact c04 custody transfer, evidence retention and admission refusals."
-callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-39/PT-39-11-fix1.handoff.md and PT-39/PT-39-11.review.md
 dest_detail = "host::tests::custody_reports_all_blockers_and_accepts_clean_host covers running and busy/unresolved refusals. Thirteen legacy dual-approval, source-pin and transfer-publication cases are obsolete under DESIGN 10.2."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P01 (removed): already ported (reviewed migration entry); deleted with the lifecycle suites by P01 f9414e63c"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_rounds.py"
 kind = "py"
 lines = 1243
 purpose = "Exercise round lifecycle and recovery against a temporary root and simulated host."
-callers = ["make:test"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Host and child/base lifecycle landed. PT-39-10 adds clean-stop replay coverage. Host replay test_retention_keeps_two_and_respects_backing covers publication-time base retirement. Card #524 covers slot display and recovery with test_slot_display_redefines_only_that_slot, test_slot_display_refusals, test_interrupted_define_xml_is_ledgered_and_collectible and slot_define_cancellation_records_failed_job_evidence. Remaining base and child lifecycle cases are open."
 owner_card = "PT-39"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/tests/pt18_recorded_lifecycle.rs:291,316,642,680,763,816` stop/start/reset/round/GC/support replays, `cli/src/host_base_replay.rs:693,1010,1730,2025` balloon, retention, publish proof, display and `cli/src/host.rs:1542` compaction. These exercise the current contract. They do not establish case-by-case parity for every legacy shutdown or QGA branch."
 
 [[script]]
 path = "windrivers2/tests/test_wddm_adapter_bits.py"
@@ -946,12 +951,13 @@ path = "windrivers2/tools/decode_vgpu_plugin_dispatch.py"
 kind = "py"
 lines = 99
 purpose = "Identify guest RPC dispatch handlers in one specific archived NVIDIA plugin build."
-callers = ["doc:windrivers2/notes/d3d12-gpuva-host-interface-20261129.md"]
+callers = []
 dest_kind = "obsolete"
 dest_detail = "retain archived analysis notes"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
 reason = "One-off analysis pinned to the historical 535.309.01 plugin layout; the result is recorded in the investigation note."
+evidence = "#578 PORT P01 (obsolete): Historical analysis retained at `windrivers2/notes/d3d12-gpuva-host-interface-20261129.md:50`."
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/boot_gap.py"
@@ -1506,77 +1512,84 @@ path = "windrivers2/tools/vgpu_admission_lock.py"
 kind = "py"
 lines = 81
 purpose = "Serialize Edi mutations and enforce c04 admission and custody fences."
-callers = ["import:windrivers2/tests/test_vgpu_c04_admission.py", "import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_placement.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tools/vgpu_c04_broker.py", "import:windrivers2/tools/vgpu_c04_client.py", "import:windrivers2/tools/vgpu_c04_placement.py", "import:windrivers2/tools/vgpu_rounds.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "shared lifecycle mutation admission"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/src/host/lifecycle.rs:14` host lock and `core/src/host/admission.rs:190` Edi admission."
 
 [[script]]
 path = "windrivers2/tools/vgpu_c04_broker.py"
 kind = "py"
 lines = 1073
 purpose = "Broker constrained c04 custody and host lifecycle mutations."
-callers = ["import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tools/vgpu_c04_client.py", "import:windrivers2/tools/vgpu_c04_placement.py", "script:windrivers2/tools/vgpu_c04_forced.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds child lifecycle broker"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/src/host.rs:681` and `DESIGN.md` §10.2. The old per-c04 bridge and keeper leases were retired by whole-host custody."
 
 [[script]]
 path = "windrivers2/tools/vgpu_c04_client.py"
 kind = "py"
 lines = 246
 purpose = "Submit bounded c04 custody requests and verify broker receipts."
-callers = ["import:windrivers2/tests/test_vgpu_c04_broker.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds child custody transport"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/src/host.rs:2210` host runner relay socket, `cli/src/serve.rs:150` authenticated scheduler and `core/src/run.rs:1010` runner client."
 
 [[script]]
 path = "windrivers2/tools/vgpu_c04_forced.py"
 kind = "py"
 lines = 64
 purpose = "Dispatch an allowlisted SSH command to the installed c04 broker."
-callers = ["doc:windrivers2/notes/vgpu-rounds-spec.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "host lifecycle authorization entry point"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `cli/src/serve.rs:150` token identity and `cli/src/serve.rs:895` permission dispatch test. Legacy forced SSH launcher is obsolete."
 
 [[script]]
 path = "windrivers2/tools/vgpu_c04_placement.py"
 kind = "py"
 lines = 235
 purpose = "Apply and roll back approved c04 placement while preserving retained child state."
-callers = ["doc:windrivers2/notes/vgpu-c04-placement.md", "import:windrivers2/tests/test_vgpu_c04_placement.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "retained child placement transaction"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/src/host/define.rs:216` project partition, `cli/src/host_base_replay.rs:2368` XML preservation and `core/src/host/admission.rs:505` live partition gate. The approved legacy apply/rollback protocol is obsolete."
 
 [[script]]
 path = "windrivers2/tools/vgpu_rounds.py"
 kind = "py"
 lines = 1637
 purpose = "Manage base and disposable child resources on Edi with auditable lifecycle records."
-callers = ["doc:windrivers2/PLAN6.md", "doc:windrivers2/notes/vgpu-rounds-spec.md", "import:windrivers2/tests/test_vgpu_c04_broker.py", "import:windrivers2/tests/test_vgpu_c04_transfer.py", "import:windrivers2/tests/test_vgpu_rounds.py", "import:windrivers2/tools/vgpu_c04_broker.py", "import:windrivers2/tools/vgpu_c04_placement.py", "make:test", "script:windrivers2/tools/desktop_baseline/measure.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds host lifecycle operations and rounds child and rounds base commands. The host ledger compact operation is covered by test_ledger_compact_keeps_live_state."
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `cli/src/host.rs:22` dispatch, `core/src/host.rs:681` custody, `cli/src/host_base_replay.rs:514` base recipe replay, `core/tests/pt18_recorded_lifecycle.rs:642` reset and reset-start replay."
 
 [[script]]
 path = "windrivers2/tools/w11_guest.py"
 kind = "py"
 lines = 330
 purpose = "Verify guest identity and move, install or query WDDM artifacts through QGA."
-callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_wddm_delivery.py", "import:windrivers2/tools/run_desktop_paint_guest.py"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds run trial install using runner adapters, put, get, hash and install"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P01 (verified): `core/src/run.rs:1014` managed install, `core/src/run.rs:1046` binding, `runner/src/lib.rs:336` digest-bound put and `runner/src/file_policy.rs:33` hash."
 
 [[untracked_helper]]
 path = "/usr/local/libexec/vgpu-c04/run_broker.py"
@@ -1587,9 +1600,10 @@ callers = ["script:windrivers2/tools/vgpu_c04_forced.py"]
 dest_kind = "tool-command"
 dest_detail = "PT-18 replaces the broker launcher and records the deployed Edi bytes. This archived copy awaits deployed-byte comparison. PT-32 owns the access path."
 owner_card = "PT-18"
-status = "open"
+status = "verified"
 sha256 = "003cd4172377a8b948a2bd5622fe5828845316bebf44b61213df30057b651cf6"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/003cd4172377a8b948a2bd5622fe5828845316bebf44b61213df30057b651cf6/run_broker.py"
+evidence = "#578 PORT P01 (obsolete, PT-18): Retired forced-command broker."
 
 [[untracked_helper]]
 path = "/usr/local/libexec/vgpu-c04/trusted_install.py"
@@ -1600,9 +1614,10 @@ callers = ["import:/usr/local/libexec/vgpu-c04/run_broker.py"]
 dest_kind = "tool-command"
 dest_detail = "PT-18 replaces the installed payload integrity checks and records the deployed Edi bytes. This archived copy awaits deployed-byte comparison. PT-32 owns the access path."
 owner_card = "PT-18"
-status = "open"
+status = "verified"
 sha256 = "a5ce350b54b487cfb59dce4cc0fa2900799f9b6e0ed612b95f5ee68d39572c9d"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/a5ce350b54b487cfb59dce4cc0fa2900799f9b6e0ed612b95f5ee68d39572c9d/trusted_install.py"
+evidence = "#578 PORT P01 (obsolete, PT-18): Retired broker payload verifier."
 
 [[untracked_helper]]
 path = "tmp/runs/F02/plan8-326-integrated-observer/bundle/controller.py"
@@ -1613,9 +1628,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds run managed native orchestration"
 owner_card = "PT-21"
-status = "open"
+status = "verified"
 sha256 = "7bb77bfb73b0decc736d395887c2c84b0289c51d918f1af959a1fec92d486156"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/7bb77bfb73b0decc736d395887c2c84b0289c51d918f1af959a1fec92d486156/controller.py"
+evidence = "#578 PORT P01 (verified): Managed orchestration `core/src/run.rs:473`."
 
 [[untracked_helper]]
 path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/headroom.py"
@@ -1626,9 +1642,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Edi admission headroom snapshot (DESIGN 8.6)"
 owner_card = "PT-22"
-status = "open"
+status = "verified"
 sha256 = "8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/8510e5bd36c0f5387b5f433706d888acd478aa7b447b5384032fd845348e68fa/headroom.py"
+evidence = "#578 PORT P01 (verified): `core/src/host/admission.rs:190`."
 
 [[untracked_helper]]
 path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/observe-domain.py"
@@ -1639,9 +1656,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Host and domain observation for native-run safeguards."
 owner_card = "PT-30"
-status = "open"
+status = "verified"
 sha256 = "661569e2d9d39875d16295968f4af76e6f4abcbd707fad008ee4448b77dd6c86"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/661569e2d9d39875d16295968f4af76e6f4abcbd707fad008ee4448b77dd6c86/observe-domain.py"
+evidence = "#578 PORT P01 (verified): `core/src/host.rs:513` host binding, `core/src/host/xid.rs:34` Xid observation."
 
 [[untracked_helper]]
 path = "tmp/runs/F13/plan8-card340-lifecycle/keeper/resources.sh"
@@ -1652,9 +1670,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Host resource accounting for workload admission."
 owner_card = "PT-22"
-status = "open"
+status = "verified"
 sha256 = "cd3b4f52e4ce70287e1b51b8eb334d955d2ffd149743fcdc504918e2106154de"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/cd3b4f52e4ce70287e1b51b8eb334d955d2ffd149743fcdc504918e2106154de/resources.sh"
+evidence = "#578 PORT P01 (verified): `core/src/job.rs:436` measured admission."
 
 [[untracked_helper]]
 path = "tmp/runs/F264r3/20261203T053130Z/scripts/env.sh"
@@ -1665,9 +1684,10 @@ callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/checks.sh", "script:
 dest_kind = "tool-command"
 dest_detail = "rounds build environment and private scratch setup"
 owner_card = "PT-07"
-status = "open"
+status = "verified"
 sha256 = "6d7bbca3ad01080f60fdbe203bec23f3b3af053e21ac43d0b7f31dbf9331c0d9"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6d7bbca3ad01080f60fdbe203bec23f3b3af053e21ac43d0b7f31dbf9331c0d9/env.sh"
+evidence = "#578 PORT P01 (verified): `core/src/toolchain/recipe.rs:110,520`."
 
 [[untracked_helper]]
 path = "tmp/runs/F264r3/20261203T053130Z/scripts/extra.mk"
@@ -1678,9 +1698,10 @@ callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
 dest_kind = "tool-command"
 dest_detail = "obsolete input: switch registration now in windrivers2/mk/trial-switches.mk; no toolchain input (DESIGN 4.4)"
 owner_card = "PT-07"
-status = "open"
+status = "verified"
 sha256 = "6e8ba4b9ec7fc5fd825347f64b04ef16097aa369c7760ab6f683b5ece9fae7d8"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6e8ba4b9ec7fc5fd825347f64b04ef16097aa369c7760ab6f683b5ece9fae7d8/extra.mk"
+evidence = "#578 PORT P01 (obsolete): `windrivers2/mk/trial-switches.mk` owns switch registration."
 
 [[untracked_helper]]
 path = "tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"
@@ -1691,9 +1712,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds build profile and signed artifact pipeline"
 owner_card = "PT-09"
-status = "open"
+status = "verified"
 sha256 = "0ee9798a112029e53635b6f28cc558b4d6517098a5d2f2794531fa4aae9c8ff2"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/0ee9798a112029e53635b6f28cc558b4d6517098a5d2f2794531fa4aae9c8ff2/package.sh"
+evidence = "#578 PORT P01 (verified): `core/src/build.rs:174` and package/media pipeline."
 
 [[untracked_helper]]
 path = "tmp/runs/G01/369-20261203T083211Z/job1.cmd"
@@ -1704,9 +1726,10 @@ callers = []
 dest_kind = "collector"
 dest_detail = "present_ratio replays the first workload receipt and frame marks. PT-21 supplies its capture."
 owner_card = "PT-35"
-status = "open"
+status = "verified"
 sha256 = "8938e13ff02741ca8cbe71e747f119a11903c780f450b9fa683616ad6de27b18"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/8938e13ff02741ca8cbe71e747f119a11903c780f450b9fa683616ad6de27b18/job1.cmd"
+evidence = "#578 PORT P01 (obsolete): Retired one-off launch wrapper. `core/src/collectors/present_ratio.rs:104` measures its recorded frame marks and counters. P09 owns any additional judge disposition."
 
 [[untracked_helper]]
 path = "tmp/runs/G01/369-20261203T083211Z/job2.cmd"
@@ -1717,9 +1740,10 @@ callers = []
 dest_kind = "collector"
 dest_detail = "present_ratio replays the second workload receipt. PT-21 supplies its capture."
 owner_card = "PT-35"
-status = "open"
+status = "verified"
 sha256 = "ff75f2ccf6f4bc5eea08b8c8aed7bed8116a827bc90282e7b6d11092a0e3873c"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/ff75f2ccf6f4bc5eea08b8c8aed7bed8116a827bc90282e7b6d11092a0e3873c/job2.cmd"
+evidence = "#578 PORT P01 (obsolete): Retired one-off launch wrapper. `core/src/collectors/present_ratio.rs:104`. P09 owns any additional judge disposition."
 
 [[untracked_helper]]
 path = "tmp/runs/G01/369-20261203T083211Z/reader.ps1"
@@ -1730,9 +1754,10 @@ callers = []
 dest_kind = "collector"
 dest_detail = "present_ratio replays timestamped counter reads. PT-21 supplies the guest reader."
 owner_card = "PT-35"
-status = "open"
+status = "verified"
 sha256 = "971083f5e1283f2eb0c636c963b5e41ffa791b807cefec7fa0b04f97f7e9cb0f"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/971083f5e1283f2eb0c636c963b5e41ffa791b807cefec7fa0b04f97f7e9cb0f/reader.ps1"
+evidence = "#578 PORT P01 (obsolete): Retired one-off reader. `core/src/collectors/present_ratio.rs:66` reads recorded counters. P09 owns any additional judge disposition."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/29m-20261203T105300Z/scripts/session.py"
@@ -1743,9 +1768,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds run orchestration with runner exec, install, screenshot and file transfer"
 owner_card = "PT-21"
-status = "open"
+status = "verified"
 sha256 = "52ad0237864cd281f0cee29708e898159cc5bc30e7de9e1f8eb3df9fad050586"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/52ad0237864cd281f0cee29708e898159cc5bc30e7de9e1f8eb3df9fad050586/session.py"
+evidence = "#578 PORT P01 (verified): `core/src/run.rs:473,1014` managed execution and installation, typed runner and capture."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/362-20261203T084352Z/install.ps1"
@@ -1756,9 +1782,10 @@ callers = []
 dest_kind = "guest-runner"
 dest_detail = "Runner install with the PT-11 media binding verified before installation."
 owner_card = "PT-19"
-status = "open"
+status = "verified"
 sha256 = "3b8cfd0dd0c1c46d21dffb9a43d315c4f2e5a2f136c5f32ba7d8ad3e87fe610e"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/3b8cfd0dd0c1c46d21dffb9a43d315c4f2e5a2f136c5f32ba7d8ad3e87fe610e/install.ps1"
+evidence = "#578 PORT P01 (verified): `core/src/run.rs:1014,1046` install and binding, and `core/src/run/tests.rs:2791,2987` media/install tests."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/401-20261203T083110Z/session/session-armC.py"
@@ -1769,9 +1796,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds run lifecycle plan using runner device and exec"
 owner_card = "PT-21"
-status = "open"
+status = "verified"
 sha256 = "08425468f79d4fb6197cfb7c1cb584ec1fbfcf09dd304a9b677a9511b10bdb0c"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/08425468f79d4fb6197cfb7c1cb584ec1fbfcf09dd304a9b677a9511b10bdb0c/session-armC.py"
+evidence = "#578 PORT P01 (obsolete): Card-specific session wrapper. Managed restart and execution at `core/src/run.rs:285,473`."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/401-20261203T083110Z/soak.py"
@@ -1782,9 +1810,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds host journal follow and Xid stop and quarantine"
 owner_card = "PT-30"
-status = "open"
+status = "verified"
 sha256 = "b0ad3a3cdd7acb9744b2b89443172e9e080a1b3ec079939df6453a2fe6e85f35"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b0ad3a3cdd7acb9744b2b89443172e9e080a1b3ec079939df6453a2fe6e85f35/soak.py"
+evidence = "#578 PORT P01 (obsolete): Soak cutover rule. Xid safeguards in `core/src/run/tests.rs:3089`."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/goal7-card372-media/source/windres"
@@ -1795,9 +1824,10 @@ callers = ["script:tmp/runs/F264r3/20261203T053130Z/scripts/package.sh"]
 dest_kind = "tool-command"
 dest_detail = "WINRC make argument from the toolchain (DESIGN 8.5)"
 owner_card = "PT-07"
-status = "open"
+status = "verified"
 sha256 = "7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/7c83863841849f6e3c7556e2bc5708ef2b150c257704f5a4e5731d18d70ddc62/windres"
+evidence = "#578 PORT P01 (verified): `core/src/toolchain/recipe.rs:284` sets WINRC and preprocessing arguments."
 
 [[untracked_helper]]
 path = "tmp/runs/G02/takeover-374-20261203T064300Z/bin/health.ps1"
@@ -1808,9 +1838,10 @@ callers = []
 dest_kind = "guest-runner"
 dest_detail = "Runner health collection for PnP status, events and crash dumps."
 owner_card = "PT-19"
-status = "open"
+status = "verified"
 sha256 = "fc73a331bf14d4a85fc5f4d55331e60e943e84d7b6bb2f9a306a5b8534208354"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/fc73a331bf14d4a85fc5f4d55331e60e943e84d7b6bb2f9a306a5b8534208354/health.ps1"
+evidence = "#578 PORT P01 (verified): Typed runner capture via `runner/src/win32/ops.rs:531` and managed job evidence via `core/src/run.rs:473`."
 
 [[untracked_helper]]
 path = "tmp/runs/G04/399b-20261203T084022Z/run.py"
@@ -1821,9 +1852,10 @@ callers = []
 dest_kind = "collector"
 dest_detail = "dwm_memory_pools replays process and pool samples. PT-21 supplies sampling and lifecycle actions."
 owner_card = "PT-35"
-status = "open"
+status = "verified"
 sha256 = "faba5eb686f9c7a30c99ad69156c8069dbd915cf5c820d863ed794b48bbad554"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/faba5eb686f9c7a30c99ad69156c8069dbd915cf5c820d863ed794b48bbad554/run.py"
+evidence = "#578 PORT P01 (obsolete): Retired sampler. `core/src/collectors/dwm_memory_pools.rs:37,135` parses and judges recorded samples. P09 owns any additional judge disposition."
 
 [[untracked_helper]]
 path = "tmp/runs/R388/20261203T0844Z/replay.sh"
@@ -1834,9 +1866,10 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds gate offline qualification replay"
 owner_card = "PT-12"
-status = "open"
+status = "verified"
 sha256 = "b4e48ee8f4bd6d58ed63b086b041970c369b08ddf677cab85dbaafeac70ad203"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b4e48ee8f4bd6d58ed63b086b041970c369b08ddf677cab85dbaafeac70ad203/replay.sh"
+evidence = "#578 PORT P01 (verified): `cli/src/gate.rs` offline gate."
 
 [[untracked_helper]]
 path = "tmp/runs/X01/plan8-card390-fixer/qualify.sh"
@@ -1847,9 +1880,10 @@ callers = ["script:tmp/runs/X01/plan8-card390-fixer/run.sh"]
 dest_kind = "tool-command"
 dest_detail = "Merge train patch verification, replay and checks."
 owner_card = "PT-17"
-status = "open"
+status = "verified"
 sha256 = "6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/6f5d21b2089f5593af79a7f2b6d1698e08115f96f2815b9642a40d651031536a/qualify.sh"
+evidence = "#578 PORT P01 (verified): `core/src/handoff/merge.rs:130,312,463` reviewed-ref verification, combination and gate."
 
 [[untracked_helper]]
 path = "tmp/toolchains/windows-10.0.26100.0/generate-cat-file/gencat.sh"
@@ -1860,6 +1894,7 @@ callers = ["make:wddm-package"]
 dest_kind = "tool-command"
 dest_detail = "rounds-core::catgen, multicall osvgpu-catgen (DESIGN 4.4)"
 owner_card = "PT-07"
-status = "open"
+status = "verified"
 sha256 = "b922bd15f7be71ab07e9329ac593176cb37ee2dddefd0e0050e6eae2296882d1"
 preserved = "/root/.t3/worktrees/vgpu-drivers/tmp/migration-helpers/b922bd15f7be71ab07e9329ac593176cb37ee2dddefd0e0050e6eae2296882d1/gencat.sh"
+evidence = "#578 PORT P01 (verified): `core/src/catgen.rs`, `core/src/toolchain/recipe.rs:150,273` multicall mapping."

@@ -1,5 +1,8 @@
 # Edi c04 persistent placement and rollback
 
+> Historical procedure for the retired Python tools. For managed lifecycle and
+> custody commands, see the [rounds design](../../tools/rounds/DESIGN.md).
+
 This operator action changes one existing persistent definition, for
 `vgpu-round-c04` UUID `e404aad2-0efe-42e8-ad0b-60e78f5ed3b8`. The placement
 target is `/machine/vgpuwork`. It preserves the retained #366 child

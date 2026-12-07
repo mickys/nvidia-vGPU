@@ -49,9 +49,9 @@ handle allocator.
 From static analysis of the deployed `libnvidia-vgpu.so.535.309.01` (SHA-256
 `e5e09b3c…764a`; 14 bytes differ from NVIDIA's, none in this code), NVIDIA's open
 535.309.01 sources (`9756a4df`), and the earlier live records in
-`w11-04-inventory-20261112.md`. `tools/decode_vgpu_plugin_dispatch.py` prints
-the dispatcher's table; it agrees with the six handler addresses seen earlier on
-the running plugin (functions 4, 5, 14, 51, 52, 54).
+`w11-04-inventory-20261112.md`. The decoded dispatch table agreed with the six
+handler addresses previously observed on the running plugin
+(functions 4, 5, 14, 51, 52, 54).
 
 | Function | Handler | What it does with the request | Native |
 |---|---|---|---|
