@@ -234,6 +234,126 @@ impl Outcome {
     }
 }
 
+fn start_budget(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "child start deadline expired"));
+    }
+    Ok(remaining)
+}
+
+fn retry_start(
+    step: &str,
+    deadline: Instant,
+    events: &mut Vec<InfraEvent>,
+    mut proceed: impl FnMut(Duration) -> io::Result<bool>,
+    mut start: impl FnMut(Duration) -> io::Result<io::Result<HostReply>>,
+) -> io::Result<Option<io::Result<HostReply>>> {
+    let mut wait: Option<usize> = None;
+    loop {
+        if !proceed(Duration::ZERO)? {
+            return Ok(None);
+        }
+        let remaining = start_budget(deadline)?;
+        let reply = start(remaining)?;
+        if classify(&reply) != Class::Admission {
+            return Ok(Some(reply));
+        }
+
+        let last_detail = &reply.as_ref().unwrap().data["admission"];
+        let at = utc_now();
+        if let Some(index) = wait {
+            let detail = &mut events[index].detail;
+            detail["last_utc"] = json!(at);
+            detail["last_detail"] = last_detail.clone();
+            detail["count"] = json!(detail["count"].as_u64().unwrap() + 1);
+        } else {
+            wait = Some(events.len());
+            events.push(event(
+                "admission-wait",
+                step,
+                json!({"first_utc":at,"last_utc":at,"count":1,"last_reason":"edi","last_detail":last_detail}),
+                None,
+            ));
+        }
+        let delay = Duration::from_secs(30).min(deadline.saturating_duration_since(Instant::now()));
+        if !delay.is_zero() && !proceed(delay)? {
+            return Ok(None);
+        }
+    }
+}
+
+fn wait_for_start(
+    state: &State,
+    id: &str,
+    job: &Job<'_>,
+    retirement: &mut Option<JobRetirement>,
+    delay: Duration,
+) -> io::Result<bool> {
+    if delay.is_zero() {
+        // Subscribe before child start so a retirement during the refusal is visible.
+        drop(retirement.take());
+        *retirement = JobRetirement::watch(state, id).ok();
+    }
+    let until = Instant::now() + delay;
+    while Instant::now() < until {
+        if job.cancellation_requested()? || job.host_interruption_requested()? {
+            return Ok(false);
+        }
+        let interval = Duration::from_secs(1).min(until.saturating_duration_since(Instant::now()));
+        if interval.is_zero() {
+            break;
+        }
+        if let Some(watch) = retirement {
+            match watch.wait(interval) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(_) => *retirement = None,
+            }
+        } else {
+            std::thread::sleep(interval);
+        }
+    }
+    Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
+}
+
+pub(super) fn start_in_job(
+    state: &State,
+    request: &mut Request<'_>,
+    job: &mut Job<'_>,
+    step: &str,
+    slot: &str,
+    deadline: Instant,
+) -> io::Result<()> {
+    let id = job.result_mut().job_id.clone();
+    let mut events = Vec::new();
+    let mut retirement = None;
+    let result = start_lifecycle(request, step, slot, deadline, &mut events, |delay| {
+        wait_for_start(state, &id, job, &mut retirement, delay)
+    });
+    job.result_mut().infra_events.extend(events);
+    result
+}
+
+fn start_lifecycle(
+    request: &mut Request<'_>,
+    step: &str,
+    slot: &str,
+    deadline: Instant,
+    events: &mut Vec<InfraEvent>,
+    proceed: impl FnMut(Duration) -> io::Result<bool>,
+) -> io::Result<()> {
+    let reply = retry_start(step, deadline, events, proceed, |remaining| {
+        Ok(request(&["child", "start", slot], remaining))
+    })?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "child start interrupted"))?;
+    let reply = reply?;
+    if reply.exit != 0 {
+        return Err(io::Error::other(format!("host lifecycle Start failed: {reply:?}")));
+    }
+    Ok(())
+}
+
 fn start(
     state: &State,
     request: &mut Request<'_>,
@@ -251,65 +371,52 @@ fn start(
     };
     let mut outcome = Outcome::default();
     let journal = state.path(format!("jobs/{job}/steps.jsonl"))?;
-    let mut admission_wait: Option<usize> = None;
     loop {
         let n = boot.attempts.len() as u32 + 1;
         let step = format!("child-start#{n}");
-        if !proceed(Duration::ZERO)? {
-            return Ok((Class::Failed, outcome));
-        }
-        let started_utc = utc_now();
-        let started = Instant::now();
-        boot.attempts.push(Attempt {
-            attempt: n,
-            step: step.clone(),
-            started_utc: started_utc.clone(),
-            class: None,
-            finished_utc: None,
+        let mut started = Instant::now();
+        let reply = retry_start(&step, deadline, &mut outcome.events, &mut proceed, |_| {
+            started = Instant::now();
+            boot.attempts.push(Attempt {
+                attempt: n,
+                step: step.clone(),
+                started_utc: utc_now(),
+                class: None,
+                finished_utc: None,
+            });
+            state.json(&path, &boot)?;
+            let timeout = match start_budget(deadline) {
+                Ok(timeout) => timeout,
+                Err(error) => {
+                    boot.attempts.pop();
+                    return Err(error);
+                }
+            };
+            let reply = request(
+                &["child", "start", slot, "--job", job, "--attempt", &n.to_string()],
+                START_LIMIT.min(timeout),
+            );
+            outcome.host_exit = reply.as_ref().map_or(1, |reply| reply.exit);
+            if classify(&reply) == Class::Admission {
+                boot.attempts.pop();
+                state.json(&path, &boot)?;
+            }
+            Ok(reply)
         });
-        state.json(&path, &boot)?;
-        if Instant::now() >= deadline {
-            boot.attempts.pop();
-            state.json(&path, &boot)?;
-            outcome.events.push(event(
-                "timeout",
-                &step,
-                json!("job deadline exceeded before child start"),
-                None,
-            ));
-            return Ok((Class::Failed, outcome));
-        }
-        let reply = request(
-            &["child", "start", slot, "--job", job, "--attempt", &n.to_string()],
-            START_LIMIT,
-        );
+        let reply = match reply {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return Ok((Class::Failed, outcome)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                state.json(&path, &boot)?;
+                outcome
+                    .events
+                    .push(event("timeout", &step, json!(error.to_string()), None));
+                return Ok((Class::Failed, outcome));
+            }
+            Err(error) => return Err(error),
+        };
         let class = classify(&reply);
-        outcome.host_exit = reply.as_ref().map_or(1, |reply| reply.exit);
-        if class == Class::Admission {
-            boot.attempts.pop();
-            state.json(&path, &boot)?;
-            let last_detail = &reply.as_ref().unwrap().data["admission"];
-            let at = utc_now();
-            if let Some(index) = admission_wait {
-                let detail = &mut outcome.events[index].detail;
-                detail["last_utc"] = json!(at);
-                detail["last_detail"] = last_detail.clone();
-                detail["count"] = json!(detail["count"].as_u64().unwrap() + 1);
-            } else {
-                admission_wait = Some(outcome.events.len());
-                outcome.events.push(event(
-                    class.name(),
-                    &step,
-                    json!({"first_utc":at,"last_utc":at,"count":1,"last_reason":"edi","last_detail":last_detail}),
-                    None,
-                ));
-            }
-            if proceed(Duration::from_secs(30).min(deadline.saturating_duration_since(Instant::now())))? {
-                continue;
-            }
-            return Ok((Class::Failed, outcome));
-        }
-        admission_wait = None;
+        let started_utc = boot.attempts.last().unwrap().started_utc.clone();
         rounds_core::state::append(&journal, &json!({"step":step,"op":"start","ts":started_utc}))?;
         rounds_core::state::append(
             &journal,
@@ -509,33 +616,7 @@ pub(crate) fn start_leased(
                 id,
                 slot,
                 deadline,
-                |delay| {
-                    if delay.is_zero() {
-                        // Subscribe before child start so a retirement during the refusal is visible.
-                        drop(retirement.take());
-                        retirement = JobRetirement::watch(state, id).ok();
-                    }
-                    let until = Instant::now() + delay;
-                    while Instant::now() < until {
-                        if job.cancellation_requested()? || job.host_interruption_requested()? {
-                            return Ok(false);
-                        }
-                        let interval = Duration::from_secs(1).min(until.saturating_duration_since(Instant::now()));
-                        if interval.is_zero() {
-                            break;
-                        }
-                        if let Some(watch) = &retirement {
-                            match watch.wait(interval) {
-                                Ok(true) => break,
-                                Ok(false) => {}
-                                Err(_) => retirement = None,
-                            }
-                        } else {
-                            std::thread::sleep(interval);
-                        }
-                    }
-                    Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
-                },
+                |delay| wait_for_start(state, id, job, &mut retirement, delay),
                 || {
                     job.catch_up_host_journal()?;
                     Ok(!job.host_interruption_requested()?)
@@ -1515,6 +1596,98 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_and_restart_start_wait_for_edi_admission() {
+        for step in ["snapshot-start", "restart-start"] {
+            let mut starts = 0;
+            let mut waits = Vec::new();
+            let mut events = Vec::new();
+            let admission = json!({"failed_conditions":["cpu_quota"]});
+            start_lifecycle(
+                &mut |args, remaining| {
+                    assert_eq!(args, ["child", "start", "c01"]);
+                    assert!(remaining <= Duration::from_secs(60));
+                    starts += 1;
+                    Ok(if starts == 1 {
+                        reply(2, json!({"admission":admission}))
+                    } else {
+                        reply(0, json!({}))
+                    })
+                },
+                step,
+                "c01",
+                Instant::now() + Duration::from_secs(60),
+                &mut events,
+                |delay| {
+                    if !delay.is_zero() {
+                        waits.push(delay);
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert_eq!(starts, 2);
+            assert_eq!(waits, [Duration::from_secs(30)]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, "admission-wait");
+            assert_eq!(events[0].step, step);
+            assert_eq!(events[0].detail["last_detail"], admission);
+        }
+    }
+
+    #[test]
+    fn job_start_non_admission_refusal_does_not_wait() {
+        let mut starts = 0;
+        let mut events = Vec::new();
+        let error = start_lifecycle(
+            &mut |_, _| {
+                starts += 1;
+                Ok(reply(2, json!({"admission":null})))
+            },
+            "restart-start",
+            "c01",
+            Instant::now() + Duration::from_secs(60),
+            &mut events,
+            |delay| {
+                assert!(delay.is_zero(), "non-admission refusal must fail the step immediately");
+                Ok(true)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(starts, 1);
+        assert!(events.is_empty());
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("host lifecycle Start failed"));
+    }
+
+    #[test]
+    fn job_start_admission_wait_is_bounded_by_deadline() {
+        let budget = Duration::from_millis(100);
+        let mut starts = 0;
+        let mut events = Vec::new();
+        let error = start_lifecycle(
+            &mut |_, remaining| {
+                starts += 1;
+                assert!(!remaining.is_zero() && remaining <= budget);
+                Ok(reply(2, json!({"admission":{"failed_conditions":["cpu_quota"]}})))
+            },
+            "restart-start",
+            "c01",
+            Instant::now() + budget,
+            &mut events,
+            |delay| {
+                assert!(delay <= budget);
+                std::thread::sleep(delay);
+                Ok(true)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(starts, 1);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "admission-wait");
+    }
+
+    #[test]
     fn capacity_wait_expires_without_another_start() {
         let refusal = json!({"failed_conditions":["gpu_free"],"gpu_free_mib":512});
         for admitted in [false, true] {
@@ -1533,7 +1706,7 @@ mod tests {
             let (class, outcome) = start(
                 &fixture.1,
                 &mut |args, limit| {
-                    assert_eq!(limit, START_LIMIT);
+                    assert!(!limit.is_zero() && limit <= Duration::from_secs(1));
                     starts += 1;
                     assert!(admitted && starts == 1, "start at or after deadline: {args:?}");
                     Ok(reply(2, json!({"admission":refusal})))

@@ -201,7 +201,7 @@ impl Edi {
     ) -> io::Result<()> {
         let path = crate::host::media::wire_path(slot);
         let args: &[&str] = match action {
-            Lifecycle::Start => &["child", "start", slot],
+            Lifecycle::Start => return Err(invalid("Start requires job admission handling")),
             Lifecycle::Stop => return Err(invalid("Stop requires a job journal boundary")),
             Lifecycle::InsertMedia(digest) => &["media", "insert", slot, &path, digest],
             Lifecycle::EjectMedia => &["media", "eject", slot],

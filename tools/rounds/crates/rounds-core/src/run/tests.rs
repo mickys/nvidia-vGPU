@@ -163,6 +163,7 @@ enum Case {
     Reference(ReferenceCase),
     Qualification(Q),
     Pass,
+    StartRouting,
     Batch,
     BoardUnavailable,
     NoPost,
@@ -716,6 +717,17 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(DIGEST.into())
     }
 
+    fn start_in_job(&self, slot: &str, _: &mut Job<'_>, step: &str, deadline: Instant) -> io::Result<()> {
+        if self.case == Case::StartRouting {
+            self.calls.lock().unwrap().push(step.into());
+        }
+        self.lifecycle(
+            slot,
+            Lifecycle::Start,
+            step_budget(Lifecycle::Start.timeout(), Some(deadline))?,
+        )
+    }
+
     fn lifecycle(&self, _: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()> {
         let call = match action {
             Lifecycle::InsertMedia(_) => "InsertMedia".into(),
@@ -758,7 +770,7 @@ impl<'a> Backend for &'a Fake<'a> {
                 assert!(!self.state.path("fake-live-tray")?.exists());
             }
             self.running.store(true, Ordering::Relaxed);
-            assert_eq!(timeout, Duration::from_secs(1080));
+            assert!(!timeout.is_zero() && timeout <= Duration::from_secs(1080));
             let start = self.starts.fetch_add(1, Ordering::Relaxed);
             if start == 0 && self.case == Case::Boot {
                 return Err(io::Error::other("boot retries exhausted"));
@@ -2531,6 +2543,23 @@ fn media_failures_retry_eject_and_the_next_lease_resets_before_reuse() {
             );
         });
     }
+}
+
+#[test]
+fn snapshot_and_restart_dispatch_through_job_start() {
+    let cache = Mutex::new(BTreeSet::new());
+    let mut calls = NORMAL.to_vec();
+    calls.insert(8, "restart-start");
+    calls.splice(13..13, ["Stop", "snapshot-create", "snapshot-start", "Start", "hello"]);
+    calls.insert(2, "reset");
+    check_run(
+        Case::StartRouting,
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        &calls,
+        ("b0003", false, Some(&cache)),
+    );
 }
 
 #[test]
