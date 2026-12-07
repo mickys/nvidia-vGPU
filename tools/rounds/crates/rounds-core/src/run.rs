@@ -577,7 +577,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let id = self.job.result_mut().job_id.clone();
         let held = !matches!(
             crate::job::paint_disposition(self.dispatch.state, &id),
-            Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed)
+            Ok(crate::paint::Disposition::None
+                | crate::paint::Disposition::Removed
+                | crate::paint::Disposition::Retained)
         );
         if held {
             outcome = Err(StepError::infra("paint disposition is unresolved"));

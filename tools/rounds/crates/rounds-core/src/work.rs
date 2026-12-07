@@ -26,6 +26,9 @@ pub struct Error {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ErrorDetail {
+    KeptPaintJob {
+        job_id: String,
+    },
     Custody {
         findings: Vec<String>,
     },

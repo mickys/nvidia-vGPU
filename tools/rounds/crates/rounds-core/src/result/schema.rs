@@ -761,6 +761,40 @@ impl Document {
 }
 
 fn check_inventory(job_dir: &Path, known: &BTreeSet<&str>) -> io::Result<Vec<BadEvidence>> {
+    Ok(evidence_files(job_dir)?
+        .into_iter()
+        .filter(|path| !known.contains(path.as_str()))
+        .map(|path| BadEvidence {
+            path,
+            expected: "catalogued evidence file".into(),
+            actual: None,
+        })
+        .collect())
+}
+
+#[cfg(unix)]
+pub(crate) fn recover_evidence(job_dir: &Path, evidence: &mut Vec<Evidence>) -> io::Result<()> {
+    let known: BTreeSet<_> = evidence.iter().map(|entry| entry.path.as_str()).collect();
+    let mut files = evidence_files(job_dir)?;
+    files.sort_unstable();
+    let recovered = files
+        .into_iter()
+        .filter(|path| !known.contains(path.as_str()))
+        .map(|path| {
+            let (sha256, bytes) = verify_file(job_dir, &path)?;
+            Ok(Evidence {
+                path,
+                sha256,
+                bytes,
+                kind: "other".into(),
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    evidence.extend(recovered);
+    Ok(())
+}
+
+fn evidence_files(job_dir: &Path) -> io::Result<Vec<String>> {
     let root = job_dir.join("evidence");
     match root.symlink_metadata() {
         Ok(meta) if !meta.file_type().is_dir() => return Err(invalid("invalid evidence directory")),
@@ -768,7 +802,7 @@ fn check_inventory(job_dir: &Path, known: &BTreeSet<&str>) -> io::Result<Vec<Bad
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     }
-    let mut bad = Vec::new();
+    let mut files = Vec::new();
     let mut dirs = vec![(root, "evidence".to_owned())];
     while let Some((dir, relative)) = dirs.pop() {
         for entry in dir.read_dir()? {
@@ -776,19 +810,14 @@ fn check_inventory(job_dir: &Path, known: &BTreeSet<&str>) -> io::Result<Vec<Bad
             let name = entry.file_name();
             let name = name.to_str().ok_or_else(|| invalid("non-UTF-8 evidence path"))?;
             let path = format!("{relative}/{name}");
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
+            if entry.file_type()?.is_dir() {
                 dirs.push((entry.path(), path));
-            } else if !known.contains(path.as_str()) {
-                bad.push(BadEvidence {
-                    path,
-                    expected: "catalogued evidence file".into(),
-                    actual: None,
-                });
+            } else {
+                files.push(path);
             }
         }
     }
-    Ok(bad)
+    Ok(files)
 }
 
 fn is_digest(value: &str) -> bool {

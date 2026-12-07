@@ -1,0 +1,480 @@
+frame=0 elapsed_ms=0 stage=setup
+frame=0 elapsed_ms=0 context=setup api=SetProcessDPIAware phase=begin
+frame=0 elapsed_ms=0 context=setup api=SetProcessDPIAware phase=end duration_ms=0
+frame=0 elapsed_ms=0 context=setup api=EnumDisplayMonitors phase=begin
+frame=0 elapsed_ms=0 context=setup api=GetMonitorInfoW phase=begin
+frame=0 elapsed_ms=0 context=setup api=GetMonitorInfoW phase=end duration_ms=0
+frame=0 elapsed_ms=0 context=setup api=EnumDisplayMonitors phase=end duration_ms=0
+display=\\.\DISPLAY1 bounds=0,0,1280,800 budget_ms=5000
+frame=0 elapsed_ms=0 context=setup api=GetModuleHandleW phase=begin
+frame=0 elapsed_ms=0 context=setup api=GetModuleHandleW phase=end duration_ms=0
+frame=0 elapsed_ms=0 context=setup api=RegisterClassW phase=begin
+frame=0 elapsed_ms=0 context=setup api=RegisterClassW phase=end duration_ms=0
+frame=0 elapsed_ms=0 context=setup api=CreateWindowExW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=16 context=setup api=CreateWindowExW phase=end duration_ms=16
+frame=0 elapsed_ms=16 context=setup api=ShowWindow phase=begin
+frame=0 elapsed_ms=16 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=31 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=31 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=31 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=31 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=47 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=47 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=63 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=78 context=window_proc api=DefWindowProcW phase=begin
+frame=0 elapsed_ms=78 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=0 elapsed_ms=78 context=setup api=ShowWindow phase=end duration_ms=62
+frame=0 elapsed_ms=94 context=pre_paint api=PeekMessageW phase=begin
+frame=0 elapsed_ms=94 context=pre_paint api=PeekMessageW phase=end duration_ms=0
+frame=0 elapsed_ms=94 context=pre_paint api=DispatchMessageW phase=begin
+frame=0 elapsed_ms=94 context=wm_paint api=BeginPaint phase=begin
+frame=0 elapsed_ms=94 context=wm_paint api=BeginPaint phase=end duration_ms=0
+frame=0 elapsed_ms=94 context=wm_paint api=GetStockObject phase=begin
+frame=0 elapsed_ms=94 context=wm_paint api=GetStockObject phase=end duration_ms=0
+frame=0 elapsed_ms=94 context=paint_background api=SetDCBrushColor phase=begin
+frame=0 elapsed_ms=109 context=paint_background api=SetDCBrushColor phase=end duration_ms=0
+frame=0 elapsed_ms=109 context=paint_background api=FillRect phase=begin
+frame=0 elapsed_ms=109 context=paint_background api=FillRect phase=end duration_ms=0
+frame=0 elapsed_ms=109 context=paint_patch api=SetDCBrushColor phase=begin
+frame=0 elapsed_ms=125 context=paint_patch api=SetDCBrushColor phase=end duration_ms=0
+frame=0 elapsed_ms=141 context=paint_patch api=FillRect phase=begin
+frame=0 elapsed_ms=172 context=paint_patch api=FillRect phase=end duration_ms=0
+frame=0 elapsed_ms=172 context=wm_paint api=EndPaint phase=begin
+frame=0 elapsed_ms=219 context=wm_paint api=EndPaint phase=end duration_ms=0
+frame=0 elapsed_ms=219 context=wm_paint api=GdiFlush phase=begin
+frame=0 elapsed_ms=219 context=wm_paint api=GdiFlush phase=end duration_ms=0
+frame=0 elapsed_ms=219 context=paint_patch api=PtInRect phase=begin
+frame=0 elapsed_ms=219 context=paint_patch api=PtInRect phase=end duration_ms=0
+frame=0 elapsed_ms=219 context=paint_guard api=PtInRect phase=begin
+frame=0 elapsed_ms=219 context=paint_guard api=PtInRect phase=end duration_ms=0
+frame=0 elapsed_ms=219 context=pre_paint api=DispatchMessageW phase=end duration_ms=125
+frame=0 elapsed_ms=219 context=pre_paint api=PeekMessageW phase=begin
+frame=0 elapsed_ms=219 context=pre_paint api=PeekMessageW phase=end duration_ms=0
+frame=1 elapsed_ms=234 stage=paint
+frame=1 elapsed_ms=234 context=paint api=InvalidateRect phase=begin
+frame=1 elapsed_ms=234 context=paint api=InvalidateRect phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=paint api=UpdateWindow phase=begin
+frame=1 elapsed_ms=234 context=wm_paint api=BeginPaint phase=begin
+frame=1 elapsed_ms=234 context=wm_paint api=BeginPaint phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=wm_paint api=GetStockObject phase=begin
+frame=1 elapsed_ms=234 context=wm_paint api=GetStockObject phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=paint_background api=SetDCBrushColor phase=begin
+frame=1 elapsed_ms=234 context=paint_background api=SetDCBrushColor phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=paint_background api=FillRect phase=begin
+frame=1 elapsed_ms=234 context=paint_background api=FillRect phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=paint_patch api=SetDCBrushColor phase=begin
+frame=1 elapsed_ms=234 context=paint_patch api=SetDCBrushColor phase=end duration_ms=0
+frame=1 elapsed_ms=234 context=paint_patch api=FillRect phase=begin
+frame=1 elapsed_ms=234 context=paint_patch api=FillRect phase=end duration_ms=0
+frame=1 elapsed_ms=250 context=wm_paint api=EndPaint phase=begin
+frame=1 elapsed_ms=250 context=wm_paint api=EndPaint phase=end duration_ms=0
+frame=1 elapsed_ms=250 context=wm_paint api=GdiFlush phase=begin
+frame=1 elapsed_ms=250 context=wm_paint api=GdiFlush phase=end duration_ms=0
+frame=1 elapsed_ms=250 context=paint_patch api=PtInRect phase=begin
+frame=1 elapsed_ms=250 context=paint_patch api=PtInRect phase=end duration_ms=0
+frame=1 elapsed_ms=266 context=paint_guard api=PtInRect phase=begin
+frame=1 elapsed_ms=266 context=paint_guard api=PtInRect phase=end duration_ms=0
+frame=1 elapsed_ms=266 context=paint api=UpdateWindow phase=end duration_ms=32
+frame=1 elapsed_ms=266 context=paint api=GetUpdateRect phase=begin
+frame=1 elapsed_ms=266 context=paint api=GetUpdateRect phase=end duration_ms=0
+frame=1 elapsed_ms=266 stage=paint_complete
+frame=1 elapsed_ms=266 context=patch_coordinates api=ClientToScreen phase=begin
+frame=1 elapsed_ms=266 context=patch_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=1 elapsed_ms=266 context=guard_coordinates api=ClientToScreen phase=begin
+frame=1 elapsed_ms=266 context=guard_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=1 elapsed_ms=266 context=patch_coordinates api=ScreenToClient phase=begin
+frame=1 elapsed_ms=266 context=patch_coordinates api=ScreenToClient phase=end duration_ms=0
+frame=1 elapsed_ms=266 stage=client_read
+frame=1 elapsed_ms=266 context=client_read api=GetDC phase=begin
+frame=1 elapsed_ms=266 context=client_read api=GetDC phase=end duration_ms=0
+frame=1 elapsed_ms=266 context=client_patch api=GetPixel phase=begin
+frame=1 elapsed_ms=281 context=client_patch api=GetPixel phase=end duration_ms=0
+frame=1 elapsed_ms=281 context=client_guard api=GetPixel phase=begin
+frame=1 elapsed_ms=281 context=client_guard api=GetPixel phase=end duration_ms=0
+frame=1 elapsed_ms=281 context=client_read api=ReleaseDC phase=begin
+frame=1 elapsed_ms=281 context=client_read api=ReleaseDC phase=end duration_ms=0
+frame=1 client_colorref=004329CB client_guard=00532F1D
+frame=1 elapsed_ms=281 stage=desktop_settle
+frame=1 elapsed_ms=281 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=1 elapsed_ms=750 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=469
+frame=1 elapsed_ms=750 context=desktop_settle api=PeekMessageW phase=begin
+frame=1 elapsed_ms=797 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=1 elapsed_ms=797 stage=desktop_read
+frame=1 elapsed_ms=797 context=desktop_patch api=WindowFromPoint phase=begin
+frame=1 elapsed_ms=813 context=window_proc api=DefWindowProcW phase=begin
+frame=1 elapsed_ms=828 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=1 elapsed_ms=844 context=desktop_patch api=WindowFromPoint phase=end duration_ms=31
+frame=1 elapsed_ms=859 context=desktop_patch api=GetWindowThreadProcessId phase=begin
+frame=1 elapsed_ms=906 context=desktop_patch api=GetWindowThreadProcessId phase=end duration_ms=0
+frame=1 elapsed_ms=922 context=desktop_patch api=GetCurrentProcessId phase=begin
+frame=1 elapsed_ms=969 context=desktop_patch api=GetCurrentProcessId phase=end duration_ms=0
+frame=1 elapsed_ms=969 context=desktop_guard api=WindowFromPoint phase=begin
+frame=1 elapsed_ms=969 context=window_proc api=DefWindowProcW phase=begin
+frame=1 elapsed_ms=969 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=1 elapsed_ms=969 context=desktop_guard api=WindowFromPoint phase=end duration_ms=0
+frame=1 elapsed_ms=1000 context=desktop_patch api=MonitorFromPoint phase=begin
+frame=1 elapsed_ms=1047 context=desktop_patch api=MonitorFromPoint phase=end duration_ms=0
+frame=1 elapsed_ms=1094 context=desktop_guard api=MonitorFromPoint phase=begin
+frame=1 elapsed_ms=1125 context=desktop_guard api=MonitorFromPoint phase=end duration_ms=0
+frame=1 elapsed_ms=1141 context=desktop_read api=GetDC phase=begin
+frame=1 elapsed_ms=1156 context=desktop_read api=GetDC phase=end duration_ms=0
+frame=1 elapsed_ms=1156 context=desktop_patch api=GetPixel phase=begin
+frame=1 elapsed_ms=1156 context=desktop_patch api=GetPixel phase=end duration_ms=0
+frame=1 elapsed_ms=1156 context=desktop_guard api=GetPixel phase=begin
+frame=1 elapsed_ms=1188 context=desktop_guard api=GetPixel phase=end duration_ms=0
+frame=1 elapsed_ms=1188 context=desktop_read api=ReleaseDC phase=begin
+frame=1 elapsed_ms=1188 context=desktop_read api=ReleaseDC phase=end duration_ms=0
+frame=1 elapsed_ms=1234 context=desktop_summary api=GetCurrentProcessId phase=begin
+frame=1 elapsed_ms=1250 context=desktop_summary api=GetCurrentProcessId phase=end duration_ms=0
+frame=1 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FFCB2943 desktop_colorref=FFFFFFFF desktop_argb=FFFFFFFF desktop_guard=FFFFFFFF expected_guard=00532F1D match=0
+frame=1 elapsed_ms=1281 context=pre_paint api=PeekMessageW phase=begin
+frame=1 elapsed_ms=1281 context=pre_paint api=PeekMessageW phase=end duration_ms=0
+frame=2 elapsed_ms=1281 stage=paint
+frame=2 elapsed_ms=1281 context=paint api=InvalidateRect phase=begin
+frame=2 elapsed_ms=1281 context=paint api=InvalidateRect phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint api=UpdateWindow phase=begin
+frame=2 elapsed_ms=1281 context=wm_paint api=BeginPaint phase=begin
+frame=2 elapsed_ms=1281 context=wm_paint api=BeginPaint phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=wm_paint api=GetStockObject phase=begin
+frame=2 elapsed_ms=1281 context=wm_paint api=GetStockObject phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint_background api=SetDCBrushColor phase=begin
+frame=2 elapsed_ms=1281 context=paint_background api=SetDCBrushColor phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint_background api=FillRect phase=begin
+frame=2 elapsed_ms=1281 context=paint_background api=FillRect phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint_patch api=SetDCBrushColor phase=begin
+frame=2 elapsed_ms=1281 context=paint_patch api=SetDCBrushColor phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint_patch api=FillRect phase=begin
+frame=2 elapsed_ms=1281 context=paint_patch api=FillRect phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=wm_paint api=EndPaint phase=begin
+frame=2 elapsed_ms=1281 context=wm_paint api=EndPaint phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=wm_paint api=GdiFlush phase=begin
+frame=2 elapsed_ms=1281 context=wm_paint api=GdiFlush phase=end duration_ms=0
+frame=2 elapsed_ms=1281 context=paint_patch api=PtInRect phase=begin
+frame=2 elapsed_ms=1281 context=paint_patch api=PtInRect phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=paint_guard api=PtInRect phase=begin
+frame=2 elapsed_ms=1297 context=paint_guard api=PtInRect phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=paint api=UpdateWindow phase=end duration_ms=16
+frame=2 elapsed_ms=1297 context=paint api=GetUpdateRect phase=begin
+frame=2 elapsed_ms=1297 context=paint api=GetUpdateRect phase=end duration_ms=0
+frame=2 elapsed_ms=1297 stage=paint_complete
+frame=2 elapsed_ms=1297 context=patch_coordinates api=ClientToScreen phase=begin
+frame=2 elapsed_ms=1297 context=patch_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=guard_coordinates api=ClientToScreen phase=begin
+frame=2 elapsed_ms=1297 context=guard_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=patch_coordinates api=ScreenToClient phase=begin
+frame=2 elapsed_ms=1297 context=patch_coordinates api=ScreenToClient phase=end duration_ms=0
+frame=2 elapsed_ms=1297 stage=client_read
+frame=2 elapsed_ms=1297 context=client_read api=GetDC phase=begin
+frame=2 elapsed_ms=1297 context=client_read api=GetDC phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=client_patch api=GetPixel phase=begin
+frame=2 elapsed_ms=1297 context=client_patch api=GetPixel phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=client_guard api=GetPixel phase=begin
+frame=2 elapsed_ms=1297 context=client_guard api=GetPixel phase=end duration_ms=0
+frame=2 elapsed_ms=1297 context=client_read api=ReleaseDC phase=begin
+frame=2 elapsed_ms=1297 context=client_read api=ReleaseDC phase=end duration_ms=0
+frame=2 client_colorref=0049BF25 client_guard=00532F1D
+frame=2 elapsed_ms=1297 stage=desktop_settle
+frame=2 elapsed_ms=1297 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=2 elapsed_ms=1734 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=437
+frame=2 elapsed_ms=1734 context=desktop_settle api=PeekMessageW phase=begin
+frame=2 elapsed_ms=1734 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=2 elapsed_ms=1734 stage=desktop_read
+frame=2 elapsed_ms=1734 context=desktop_patch api=WindowFromPoint phase=begin
+frame=2 elapsed_ms=1734 context=window_proc api=DefWindowProcW phase=begin
+frame=2 elapsed_ms=1734 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=2 elapsed_ms=1766 context=desktop_patch api=WindowFromPoint phase=end duration_ms=32
+frame=2 elapsed_ms=1766 context=desktop_patch api=GetWindowThreadProcessId phase=begin
+frame=2 elapsed_ms=1766 context=desktop_patch api=GetWindowThreadProcessId phase=end duration_ms=0
+frame=2 elapsed_ms=1766 context=desktop_patch api=GetCurrentProcessId phase=begin
+frame=2 elapsed_ms=1813 context=desktop_patch api=GetCurrentProcessId phase=end duration_ms=0
+frame=2 elapsed_ms=1813 context=desktop_guard api=WindowFromPoint phase=begin
+frame=2 elapsed_ms=1813 context=window_proc api=DefWindowProcW phase=begin
+frame=2 elapsed_ms=1813 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=2 elapsed_ms=1813 context=desktop_guard api=WindowFromPoint phase=end duration_ms=0
+frame=2 elapsed_ms=1859 context=desktop_patch api=MonitorFromPoint phase=begin
+frame=2 elapsed_ms=1859 context=desktop_patch api=MonitorFromPoint phase=end duration_ms=0
+frame=2 elapsed_ms=1875 context=desktop_guard api=MonitorFromPoint phase=begin
+frame=2 elapsed_ms=1906 context=desktop_guard api=MonitorFromPoint phase=end duration_ms=0
+frame=2 elapsed_ms=1906 context=desktop_read api=GetDC phase=begin
+frame=2 elapsed_ms=2000 context=desktop_read api=GetDC phase=end duration_ms=0
+frame=2 elapsed_ms=2031 context=desktop_patch api=GetPixel phase=begin
+frame=2 elapsed_ms=2031 context=desktop_patch api=GetPixel phase=end duration_ms=0
+frame=2 elapsed_ms=2031 context=desktop_guard api=GetPixel phase=begin
+frame=2 elapsed_ms=2078 context=desktop_guard api=GetPixel phase=end duration_ms=0
+frame=2 elapsed_ms=2078 context=desktop_read api=ReleaseDC phase=begin
+frame=2 elapsed_ms=2078 context=desktop_read api=ReleaseDC phase=end duration_ms=0
+frame=2 elapsed_ms=2078 context=desktop_summary api=GetCurrentProcessId phase=begin
+frame=2 elapsed_ms=2094 context=desktop_summary api=GetCurrentProcessId phase=end duration_ms=0
+frame=2 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FF25BF49 desktop_colorref=FFFFFFFF desktop_argb=FFFFFFFF desktop_guard=FFFFFFFF expected_guard=00532F1D match=0
+frame=2 elapsed_ms=2109 context=pre_paint api=PeekMessageW phase=begin
+frame=2 elapsed_ms=2109 context=pre_paint api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2109 stage=paint
+frame=3 elapsed_ms=2109 context=paint api=InvalidateRect phase=begin
+frame=3 elapsed_ms=2109 context=paint api=InvalidateRect phase=end duration_ms=0
+frame=3 elapsed_ms=2109 context=paint api=UpdateWindow phase=begin
+frame=3 elapsed_ms=2109 context=wm_paint api=BeginPaint phase=begin
+frame=3 elapsed_ms=2109 context=wm_paint api=BeginPaint phase=end duration_ms=0
+frame=3 elapsed_ms=2109 context=wm_paint api=GetStockObject phase=begin
+frame=3 elapsed_ms=2109 context=wm_paint api=GetStockObject phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_background api=SetDCBrushColor phase=begin
+frame=3 elapsed_ms=2125 context=paint_background api=SetDCBrushColor phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_background api=FillRect phase=begin
+frame=3 elapsed_ms=2125 context=paint_background api=FillRect phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_patch api=SetDCBrushColor phase=begin
+frame=3 elapsed_ms=2125 context=paint_patch api=SetDCBrushColor phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_patch api=FillRect phase=begin
+frame=3 elapsed_ms=2125 context=paint_patch api=FillRect phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=wm_paint api=EndPaint phase=begin
+frame=3 elapsed_ms=2125 context=wm_paint api=EndPaint phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=wm_paint api=GdiFlush phase=begin
+frame=3 elapsed_ms=2125 context=wm_paint api=GdiFlush phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_patch api=PtInRect phase=begin
+frame=3 elapsed_ms=2125 context=paint_patch api=PtInRect phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint_guard api=PtInRect phase=begin
+frame=3 elapsed_ms=2125 context=paint_guard api=PtInRect phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=paint api=UpdateWindow phase=end duration_ms=16
+frame=3 elapsed_ms=2125 context=paint api=GetUpdateRect phase=begin
+frame=3 elapsed_ms=2125 context=paint api=GetUpdateRect phase=end duration_ms=0
+frame=3 elapsed_ms=2125 stage=paint_complete
+frame=3 elapsed_ms=2125 context=patch_coordinates api=ClientToScreen phase=begin
+frame=3 elapsed_ms=2125 context=patch_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=3 elapsed_ms=2125 context=guard_coordinates api=ClientToScreen phase=begin
+frame=3 elapsed_ms=2125 context=guard_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=3 elapsed_ms=2141 context=patch_coordinates api=ScreenToClient phase=begin
+frame=3 elapsed_ms=2141 context=patch_coordinates api=ScreenToClient phase=end duration_ms=0
+frame=3 elapsed_ms=2141 stage=client_read
+frame=3 elapsed_ms=2141 context=client_read api=GetDC phase=begin
+frame=3 elapsed_ms=2141 context=client_read api=GetDC phase=end duration_ms=0
+frame=3 elapsed_ms=2141 context=client_patch api=GetPixel phase=begin
+frame=3 elapsed_ms=2141 context=client_patch api=GetPixel phase=end duration_ms=0
+frame=3 elapsed_ms=2141 context=client_guard api=GetPixel phase=begin
+frame=3 elapsed_ms=2141 context=client_guard api=GetPixel phase=end duration_ms=0
+frame=3 elapsed_ms=2141 context=client_read api=ReleaseDC phase=begin
+frame=3 elapsed_ms=2141 context=client_read api=ReleaseDC phase=end duration_ms=0
+frame=3 client_colorref=00D35935 client_guard=00532F1D
+frame=3 elapsed_ms=2141 stage=desktop_settle
+frame=3 elapsed_ms=2141 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2266 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=125
+frame=3 elapsed_ms=2266 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2266 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2266 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2266 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2266 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2281 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=15
+frame=3 elapsed_ms=2281 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2281 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2281 context=desktop_settle api=DispatchMessageW phase=begin
+frame=3 elapsed_ms=2281 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2281 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2281 context=desktop_settle api=DispatchMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2281 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2281 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2281 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2297 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=16
+frame=3 elapsed_ms=2297 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2297 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2297 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2297 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2297 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2313 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=16
+frame=3 elapsed_ms=2313 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2313 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2313 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2313 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2313 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2359 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=46
+frame=3 elapsed_ms=2359 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2375 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2375 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2375 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2375 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2438 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=63
+frame=3 elapsed_ms=2438 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2438 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2469 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=end duration_ms=15
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=end duration_ms=46
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2484 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2484 context=desktop_settle api=PeekMessageW phase=end duration_ms=46
+frame=3 elapsed_ms=2484 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2484 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=0
+frame=3 elapsed_ms=2484 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2484 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2484 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=3 elapsed_ms=2547 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=63
+frame=3 elapsed_ms=2547 context=desktop_settle api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2547 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=3 elapsed_ms=2547 stage=desktop_read
+frame=3 elapsed_ms=2547 context=desktop_patch api=WindowFromPoint phase=begin
+frame=3 elapsed_ms=2547 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2547 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_patch api=WindowFromPoint phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_patch api=GetWindowThreadProcessId phase=begin
+frame=3 elapsed_ms=2547 context=desktop_patch api=GetWindowThreadProcessId phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_patch api=GetCurrentProcessId phase=begin
+frame=3 elapsed_ms=2547 context=desktop_patch api=GetCurrentProcessId phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_guard api=WindowFromPoint phase=begin
+frame=3 elapsed_ms=2547 context=window_proc api=DefWindowProcW phase=begin
+frame=3 elapsed_ms=2547 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_guard api=WindowFromPoint phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_patch api=MonitorFromPoint phase=begin
+frame=3 elapsed_ms=2547 context=desktop_patch api=MonitorFromPoint phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_guard api=MonitorFromPoint phase=begin
+frame=3 elapsed_ms=2547 context=desktop_guard api=MonitorFromPoint phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_read api=GetDC phase=begin
+frame=3 elapsed_ms=2547 context=desktop_read api=GetDC phase=end duration_ms=0
+frame=3 elapsed_ms=2547 context=desktop_patch api=GetPixel phase=begin
+frame=3 elapsed_ms=2594 context=desktop_patch api=GetPixel phase=end duration_ms=47
+frame=3 elapsed_ms=2594 context=desktop_guard api=GetPixel phase=begin
+frame=3 elapsed_ms=2609 context=desktop_guard api=GetPixel phase=end duration_ms=15
+frame=3 elapsed_ms=2609 context=desktop_read api=ReleaseDC phase=begin
+frame=3 elapsed_ms=2609 context=desktop_read api=ReleaseDC phase=end duration_ms=0
+frame=3 elapsed_ms=2609 context=desktop_summary api=GetCurrentProcessId phase=begin
+frame=3 elapsed_ms=2609 context=desktop_summary api=GetCurrentProcessId phase=end duration_ms=0
+frame=3 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FF3559D3 desktop_colorref=00C7532D desktop_argb=FF2D53C7 desktop_guard=0077381F expected_guard=00532F1D match=0
+frame=3 elapsed_ms=2625 context=pre_paint api=PeekMessageW phase=begin
+frame=3 elapsed_ms=2625 context=pre_paint api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2625 stage=paint
+frame=4 elapsed_ms=2625 context=paint api=InvalidateRect phase=begin
+frame=4 elapsed_ms=2625 context=paint api=InvalidateRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint api=UpdateWindow phase=begin
+frame=4 elapsed_ms=2625 context=wm_paint api=BeginPaint phase=begin
+frame=4 elapsed_ms=2625 context=wm_paint api=BeginPaint phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=wm_paint api=GetStockObject phase=begin
+frame=4 elapsed_ms=2625 context=wm_paint api=GetStockObject phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_background api=SetDCBrushColor phase=begin
+frame=4 elapsed_ms=2625 context=paint_background api=SetDCBrushColor phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_background api=FillRect phase=begin
+frame=4 elapsed_ms=2625 context=paint_background api=FillRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_patch api=SetDCBrushColor phase=begin
+frame=4 elapsed_ms=2625 context=paint_patch api=SetDCBrushColor phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_patch api=FillRect phase=begin
+frame=4 elapsed_ms=2625 context=paint_patch api=FillRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=wm_paint api=EndPaint phase=begin
+frame=4 elapsed_ms=2625 context=wm_paint api=EndPaint phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=wm_paint api=GdiFlush phase=begin
+frame=4 elapsed_ms=2625 context=wm_paint api=GdiFlush phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_patch api=PtInRect phase=begin
+frame=4 elapsed_ms=2625 context=paint_patch api=PtInRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint_guard api=PtInRect phase=begin
+frame=4 elapsed_ms=2625 context=paint_guard api=PtInRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint api=UpdateWindow phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=paint api=GetUpdateRect phase=begin
+frame=4 elapsed_ms=2625 context=paint api=GetUpdateRect phase=end duration_ms=0
+frame=4 elapsed_ms=2625 stage=paint_complete
+frame=4 elapsed_ms=2625 context=patch_coordinates api=ClientToScreen phase=begin
+frame=4 elapsed_ms=2625 context=patch_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=guard_coordinates api=ClientToScreen phase=begin
+frame=4 elapsed_ms=2625 context=guard_coordinates api=ClientToScreen phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=patch_coordinates api=ScreenToClient phase=begin
+frame=4 elapsed_ms=2625 context=patch_coordinates api=ScreenToClient phase=end duration_ms=0
+frame=4 elapsed_ms=2625 stage=client_read
+frame=4 elapsed_ms=2625 context=client_read api=GetDC phase=begin
+frame=4 elapsed_ms=2625 context=client_read api=GetDC phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=client_patch api=GetPixel phase=begin
+frame=4 elapsed_ms=2625 context=client_patch api=GetPixel phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=client_guard api=GetPixel phase=begin
+frame=4 elapsed_ms=2625 context=client_guard api=GetPixel phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=client_read api=ReleaseDC phase=begin
+frame=4 elapsed_ms=2625 context=client_read api=ReleaseDC phase=end duration_ms=0
+frame=4 client_colorref=004329CB client_guard=00532F1D
+frame=4 elapsed_ms=2625 stage=desktop_settle
+frame=4 elapsed_ms=2625 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=4 elapsed_ms=2625 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=desktop_settle api=PeekMessageW phase=begin
+frame=4 elapsed_ms=2625 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=desktop_settle api=DispatchMessageW phase=begin
+frame=4 elapsed_ms=2625 context=desktop_settle api=DispatchMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=desktop_settle api=PeekMessageW phase=begin
+frame=4 elapsed_ms=2625 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2625 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=4 elapsed_ms=2797 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=172
+frame=4 elapsed_ms=2797 context=desktop_settle api=PeekMessageW phase=begin
+frame=4 elapsed_ms=2797 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2797 context=desktop_settle api=DispatchMessageW phase=begin
+frame=4 elapsed_ms=2797 context=desktop_settle api=DispatchMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2797 context=desktop_settle api=PeekMessageW phase=begin
+frame=4 elapsed_ms=2797 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=2797 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=begin
+frame=4 elapsed_ms=3031 context=desktop_settle api=MsgWaitForMultipleObjectsEx phase=end duration_ms=234
+frame=4 elapsed_ms=3031 context=desktop_settle api=PeekMessageW phase=begin
+frame=4 elapsed_ms=3031 context=desktop_settle api=PeekMessageW phase=end duration_ms=0
+frame=4 elapsed_ms=3031 stage=desktop_read
+frame=4 elapsed_ms=3031 context=desktop_patch api=WindowFromPoint phase=begin
+frame=4 elapsed_ms=3031 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3031 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_patch api=WindowFromPoint phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_patch api=GetWindowThreadProcessId phase=begin
+frame=4 elapsed_ms=3031 context=desktop_patch api=GetWindowThreadProcessId phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_patch api=GetCurrentProcessId phase=begin
+frame=4 elapsed_ms=3031 context=desktop_patch api=GetCurrentProcessId phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_guard api=WindowFromPoint phase=begin
+frame=4 elapsed_ms=3031 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3031 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_guard api=WindowFromPoint phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_patch api=MonitorFromPoint phase=begin
+frame=4 elapsed_ms=3031 context=desktop_patch api=MonitorFromPoint phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_guard api=MonitorFromPoint phase=begin
+frame=4 elapsed_ms=3031 context=desktop_guard api=MonitorFromPoint phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_read api=GetDC phase=begin
+frame=4 elapsed_ms=3031 context=desktop_read api=GetDC phase=end duration_ms=0
+frame=4 elapsed_ms=3031 context=desktop_patch api=GetPixel phase=begin
+frame=4 elapsed_ms=3531 context=desktop_patch api=GetPixel phase=end duration_ms=500
+frame=4 elapsed_ms=3531 context=desktop_guard api=GetPixel phase=begin
+frame=4 elapsed_ms=3578 context=desktop_guard api=GetPixel phase=end duration_ms=47
+frame=4 elapsed_ms=3578 context=desktop_read api=ReleaseDC phase=begin
+frame=4 elapsed_ms=3578 context=desktop_read api=ReleaseDC phase=end duration_ms=0
+frame=4 elapsed_ms=3578 context=desktop_summary api=GetCurrentProcessId phase=begin
+frame=4 elapsed_ms=3578 context=desktop_summary api=GetCurrentProcessId phase=end duration_ms=0
+frame=4 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FFCB2943 desktop_colorref=004329CB desktop_argb=FFCB2943 desktop_guard=00532F1D expected_guard=00532F1D match=1
+frame=4 elapsed_ms=3578 stage=cleanup
+frame=4 elapsed_ms=3578 context=cleanup api=DestroyWindow phase=begin
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3578 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3594 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3641 context=window_proc api=DefWindowProcW phase=begin
+frame=4 elapsed_ms=3641 context=window_proc api=DefWindowProcW phase=end duration_ms=0
+frame=4 elapsed_ms=3641 context=cleanup api=DestroyWindow phase=end duration_ms=63
+result=1

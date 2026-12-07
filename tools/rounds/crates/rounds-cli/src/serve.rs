@@ -95,7 +95,11 @@ pub(super) fn queue_error(err: io::Error) -> Error {
         io::ErrorKind::InvalidInput => 64,
         _ => 70,
     };
-    error(code, err.to_string())
+    let mut failure = error(code, err.to_string());
+    if let Some(job_id) = queue::kept_paint_job(&err) {
+        failure.detail = Some(rounds_core::work::ErrorDetail::KeptPaintJob { job_id: job_id.into() });
+    }
+    failure
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
