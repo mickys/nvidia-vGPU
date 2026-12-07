@@ -1939,9 +1939,11 @@ fn run_leased(
         crate::job::paint_disposition(state, &job.result_mut().job_id),
         Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed | crate::paint::Disposition::Retained)
     ) {
-        for record in &mut records {
-            record.quarantine("paint-retained", Some(&job.result_mut().job_id));
-            record.save(state)?;
+        for record in &records {
+            // Host steps only update the on-disk lease while it is held.
+            let mut current = SlotRecord::read(state, &record.slot)?;
+            current.quarantine("paint-retained", Some(&job.result_mut().job_id));
+            current.save(state)?;
         }
         let id = job.result_mut().job_id.clone();
         job.retain_paint()?;
@@ -2285,6 +2287,64 @@ mod tests {
         assert_eq!(slot.quarantine.unwrap().reason, "foreign-change");
         assert_eq!(slot.edi_fingerprint.as_deref(), Some("baseline"));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn paint_retained_quarantine_preserves_post_start_fingerprint() {
+        struct Retained<'a>(&'a State);
+        impl SlotBackend for Retained<'_> {
+            fn slots(&self) -> &[&str] {
+                &["c03"]
+            }
+
+            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                for (before, after) in [("pre-reset", "post-reset"), ("post-reset", "post-start")] {
+                    child_host_step(self.0, slot, |expected| {
+                        assert_eq!(expected, Some(before));
+                        Ok(crate::base::build::HostReply {
+                            exit: 0,
+                            refused_reason: None,
+                            error: None,
+                            data: json!({"edi_fingerprint":after}),
+                        })
+                    })?;
+                }
+                let journal = crate::job::paint_journal(self.0, &job.result_mut().job_id)?;
+                self.0.write(
+                    journal,
+                    include_bytes!("../../../tests/fixtures/collectors/desktop_paint_recovery/fu557/steps.jsonl"),
+                )?;
+                Ok((Status::Infra, "paint disposition is unresolved".into()))
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("rounds-paint-fingerprint-{}", std::process::id()));
+        fs::create_dir_all(root.join("src/.git")).unwrap();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let state = State::open(&root).unwrap();
+        let mut slot = SlotRecord::read(&state, "c03").unwrap();
+        slot.edi_fingerprint = Some("pre-reset".into());
+        slot.save(&state).unwrap();
+        let mut draft = Document::decode(include_bytes!("../../../tests/fixtures/results/run.json")).unwrap();
+        draft.job_id = "run-20261207T072815Z-5aaade67".into();
+        draft.request["slot"] = json!("c03");
+        draft.admission.edi.as_mut().unwrap()["slot"] = json!("c03");
+        draft.binding = None;
+        draft.evidence.clear();
+        let backend = Retained(&state);
+        let scheduler = state.scheduler().unwrap();
+        let mut slots = select_slots(&state, backend.slots(), &Pending::from(&draft))
+            .unwrap()
+            .unwrap();
+        let job = admit(&scheduler, draft, &mut slots).unwrap();
+        drop(scheduler);
+        let error = run_leased(&state, &backend, job, slots, true).unwrap_err();
+        assert_eq!(kept_paint_job(&error), Some("run-20261207T072815Z-5aaade67"));
+        let slot = SlotRecord::read(&state, "c03").unwrap();
+        assert_eq!(slot.quarantine.unwrap().reason, "paint-retained");
+        let fingerprint = slot.edi_fingerprint;
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(fingerprint.as_deref(), Some("post-start"));
     }
 
     #[test]
