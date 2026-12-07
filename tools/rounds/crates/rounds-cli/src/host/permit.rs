@@ -135,11 +135,12 @@ pub(crate) fn issue(
     action: &str,
     scope: Scope,
     released_utc: Option<&str>,
+    timeout: Duration,
 ) -> io::Result<(String, String)> {
     let key = std::env::home_dir()
         .ok_or_else(|| io::Error::other("scheduler home missing"))?
         .join(".ssh/rounds-edi");
-    issue_with_key(slot, action, scope, released_utc, &key)
+    issue_with_key(slot, action, scope, released_utc, &key, timeout)
 }
 
 #[cfg(target_os = "linux")]
@@ -149,6 +150,7 @@ pub(crate) fn issue_with_key(
     scope: Scope,
     released_utc: Option<&str>,
     key: &Path,
+    timeout: Duration,
 ) -> io::Result<(String, String)> {
     let permit = serde_json::to_string(&Permit {
         slot: slot.into(),
@@ -161,7 +163,7 @@ pub(crate) fn issue_with_key(
     let signature = Live.run_with_input(
         &["ssh-keygen", "-Y", "sign", "-f", key, "-n", NAMESPACE],
         permit.as_bytes(),
-        CRYPTO_TIMEOUT,
+        timeout.min(CRYPTO_TIMEOUT),
     )?;
     if signature.exit != Some(0) {
         return Err(io::Error::other("scheduler could not sign child release permit"));

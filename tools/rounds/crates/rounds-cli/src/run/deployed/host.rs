@@ -90,11 +90,22 @@ impl Edi {
         released_utc: Option<&str>,
         timeout: Duration,
     ) -> io::Result<HostReply> {
+        self.mutate_child_until(state, slot, action, released_utc, Instant::now() + timeout)
+    }
+
+    pub(super) fn mutate_child_until(
+        &self,
+        state: &State,
+        slot: &str,
+        action: &str,
+        released_utc: Option<&str>,
+        deadline: Instant,
+    ) -> io::Result<HostReply> {
         mutate_child_with(
             slot,
             action,
             released_utc,
-            timeout,
+            deadline,
             |args, timeout| self.child_request(state, slot, args, timeout),
             crate::host::permit::issue,
         )
@@ -113,7 +124,7 @@ impl Edi {
             slot,
             action,
             Some(released_utc),
-            timeout,
+            Instant::now() + timeout,
             |args, timeout| {
                 let reply = self.request_child(expected.as_deref(), args, timeout)?;
                 if let Some(after) = rounds_core::queue::child_step_fingerprint(expected.as_deref(), &reply)? {
@@ -228,17 +239,52 @@ pub(crate) fn mutate_child_with(
     slot: &str,
     action: &str,
     released_utc: Option<&str>,
-    timeout: Duration,
+    deadline: Instant,
     mut request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
-    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>) -> io::Result<(String, String)>,
+    issue: impl FnOnce(&str, &str, crate::host::permit::Scope, Option<&str>, Duration) -> io::Result<(String, String)>,
 ) -> io::Result<HostReply> {
-    let reply = request(&["child", "permit-scope", slot], Duration::from_secs(30))?;
+    let remaining = || super::prepare::remaining(deadline);
+    let reply = request(
+        &["child", "permit-scope", slot],
+        remaining()?.min(Duration::from_secs(30)),
+    )?;
     if reply.exit != 0 {
         return Ok(reply);
     }
     let scope = serde_json::from_value(reply.data)?;
-    let (body, signature) = issue(slot, action, scope, released_utc)?;
-    request(&["child", action, slot, "--permit", &body, &signature], timeout)
+    let (body, signature) = issue(slot, action, scope, released_utc, remaining()?)?;
+    request(&["child", action, slot, "--permit", &body, &signature], remaining()?)
+}
+
+#[cfg(test)]
+#[test]
+fn expired_preparation_deadline_prevents_reset() {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut signed = false;
+    let error = mutate_child_with(
+        "c04",
+        "reset",
+        None,
+        deadline,
+        |args, budget| {
+            assert_eq!(args, ["child", "permit-scope", "c04"], "reset after deadline");
+            assert!(budget <= Duration::from_millis(250));
+            Ok(HostReply {
+                exit: 0,
+                data: serde_json::json!({"child":"child/rounds/c04","seq":1,"hold_seq":null}),
+                refused_reason: None,
+                error: None,
+            })
+        },
+        |_, _, _, _, _| {
+            signed = true;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(("permit".into(), "signature".into()))
+        },
+    )
+    .unwrap_err();
+    assert!(signed, "fixture did not reach signing before the deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 pub(crate) fn stop_fault(reply: HostReply) -> io::Result<Option<rounds_core::host::xid::StopFault>> {

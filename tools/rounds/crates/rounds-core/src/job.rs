@@ -1392,7 +1392,8 @@ impl<'a> Job<'a> {
         self.catch_up_host_journal_until(None)
     }
 
-    pub(crate) fn catch_up_host_journal_until(&self, deadline: Option<Instant>) -> io::Result<()> {
+    /// Catch up within the caller's deadline when one is supplied.
+    pub fn catch_up_host_journal_until(&self, deadline: Option<Instant>) -> io::Result<()> {
         if let Some(requests) = &self.journal_requests {
             let (reply, caught_up) = std::sync::mpsc::sync_channel(1);
             let watcher_failed = || io::Error::other("journal watcher failed during catch-up");

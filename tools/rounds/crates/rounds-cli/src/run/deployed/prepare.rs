@@ -4,7 +4,7 @@ use rounds_core::run::{Child, PulledEvidence, snapshot_key};
 use rounds_core::runner_check::{Call, suite};
 use rounds_core::runner_session::Hello;
 use rounds_core::state::invalid;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,13 @@ pub(super) fn child(
     slot: &str,
     artifact: Option<&str>,
     timeout: Duration,
-    mut request: impl FnMut(&[&str], Duration) -> io::Result<HostReply>,
+    mut request: impl FnMut(&[&str], Instant) -> io::Result<HostReply>,
 ) -> io::Result<Child> {
     let deadline = Instant::now() + timeout;
     let mut call = |args: &[&str], seconds| {
-        let budget = remaining(deadline)?.min(Duration::from_secs(seconds));
-        let reply = request(args, budget)?;
+        let step_deadline = deadline.min(Instant::now() + Duration::from_secs(seconds));
+        remaining(step_deadline)?;
+        let reply = request(args, step_deadline)?;
         if reply.exit != 0 {
             return Err(io::Error::other(format!("host {args:?} failed: {reply:?}")));
         }
@@ -89,7 +90,7 @@ fn field<'a>(row: &'a Value, name: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid(format!("missing {name}")))
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+pub(super) fn remaining(deadline: Instant) -> io::Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::Error::new(
@@ -107,13 +108,7 @@ pub(super) fn pull_evidence(
 ) -> io::Result<Vec<PulledEvidence>> {
     let deadline = Instant::now() + timeout;
     remaining(deadline)?;
-    let mut log = serde_json::to_vec(&json!({"hello":hello}))?;
-    log.push(b'\n');
-    let mut files = vec![PulledEvidence {
-        path: "evidence/guest/runner.jsonl".into(),
-        data: log,
-        kind: "log".into(),
-    }];
+    let mut files = Vec::new();
     if hello.session_ids.console.is_some() {
         let mut payload = Vec::new();
         let reply = request(suite::screenshot_request(), deadline, &mut payload)?;
@@ -133,6 +128,7 @@ pub(super) fn pull_evidence(
 mod tests {
     use super::*;
     use rounds_core::runner_session::{SessionIds, WorkVolume};
+    use serde_json::json;
 
     const ARTIFACT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const RUNNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -179,8 +175,8 @@ mod tests {
             }
             calls.push("binding");
             let mut calls = calls.into_iter();
-            let result = child("c04", artifact, Duration::from_secs(900), |args, timeout| {
-                assert!(!timeout.is_zero() && timeout <= Duration::from_secs(900));
+            let result = child("c04", artifact, Duration::from_secs(900), |args, deadline| {
+                assert!(remaining(deadline).unwrap() <= Duration::from_secs(900));
                 let data = match (calls.next(), args) {
                     (Some("base"), ["base", "list"]) => bases(),
                     (Some("status"), ["child", "status", "c04"]) => status(prior_base),
@@ -226,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_evidence_checks_the_screenshot_and_preserves_hello() {
+    fn pull_evidence_checks_the_screenshot() {
         let mut hello = Hello {
             protocol: 1,
             runner_tool_id: "tool".into(),
@@ -245,12 +241,8 @@ mod tests {
             })
         };
         let files = pull(1).unwrap();
-        assert_eq!(files[0].path, "evidence/guest/runner.jsonl");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&files[0].data).unwrap(),
-            json!({"hello":hello})
-        );
-        assert_eq!(files[1].path, "evidence/guest/screenshot.png");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "evidence/guest/screenshot.png");
         assert_eq!(pull(2).err().unwrap().kind(), io::ErrorKind::InvalidInput);
         hello.session_ids.console = None;
         assert_eq!(
@@ -259,7 +251,7 @@ mod tests {
             ))
             .unwrap()
             .len(),
-            1
+            0
         );
     }
 }

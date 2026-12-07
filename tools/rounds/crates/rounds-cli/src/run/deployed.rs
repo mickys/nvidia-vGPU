@@ -622,23 +622,23 @@ impl Backend for Deployment<'_> {
 
     fn prepare(&self, slot: &str, job: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         let edi = &self.settings.edi;
-        prepare::child(slot, artifact, timeout, |args, timeout| match args {
+        prepare::child(slot, artifact, timeout, |args, deadline| match args {
             ["child", "reset", slot] => {
-                job.catch_up_host_journal()?;
+                job.catch_up_host_journal_until(Some(deadline))?;
                 let release = job.audit_slot_reset(slot)?;
-                let reply = edi.mutate_child(self.state, slot, "reset", release.as_deref(), timeout)?;
+                let reply = edi.mutate_child_until(self.state, slot, "reset", release.as_deref(), deadline)?;
                 if reply.exit == 0 {
                     job.record_slot_reset(slot);
                 }
                 Ok(reply)
             }
-            ["base", "list"] => edi.request(args, &[], timeout),
+            ["base", "list"] => edi.request(args, &[], prepare::remaining(deadline)?),
             _ => {
-                job.catch_up_host_journal()?;
+                job.catch_up_host_journal_until(Some(deadline))?;
                 if job.cancellation_requested()? || job.host_interruption_requested()? {
                     return Err(io::Error::other("child preparation interrupted"));
                 }
-                edi.child_request(self.state, slot, args, timeout)
+                edi.child_request(self.state, slot, args, prepare::remaining(deadline)?)
             }
         })
     }

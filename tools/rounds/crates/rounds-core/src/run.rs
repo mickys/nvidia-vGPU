@@ -1445,20 +1445,28 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     }
 
     fn pull_guest_evidence(&mut self) -> StepResult<()> {
-        let Some(runner) = self.runner.as_mut().filter(|runner| !runner.is_closed()) else {
+        let Some(runner) = &self.runner else {
             return Ok(());
         };
         let start = Instant::now();
-        let pulled = self
-            .dispatch
-            .backend
-            .pull_guest_evidence(runner, Duration::from_secs(600));
-        let result = pulled.and_then(|files| {
-            for file in files {
+        let hello = serde_json::to_vec(&json!({"hello": runner.hello}));
+        let result = (|| {
+            let mut hello = hello?;
+            hello.push(b'\n');
+            self.evidence("evidence/guest/runner.jsonl".into(), &hello, "log")?;
+            let runner = self.runner.as_mut().expect("runner still present");
+            if runner.is_closed() {
+                return Ok(());
+            }
+            for file in self
+                .dispatch
+                .backend
+                .pull_guest_evidence(runner, Duration::from_secs(600))?
+            {
                 self.evidence(file.path, &file.data, &file.kind)?;
             }
             Ok(())
-        });
+        })();
         self.io_step("guest-evidence", start, result, "runner-lost")
     }
 
