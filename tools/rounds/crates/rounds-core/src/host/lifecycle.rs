@@ -215,7 +215,7 @@ pub fn child_id(state: &Ledger, slot: &str) -> io::Result<String> {
     Ok(id)
 }
 
-fn current_base(state: &Ledger) -> io::Result<String> {
+pub fn current_base(state: &Ledger) -> io::Result<String> {
     state
         .iter()
         .filter(|(id, event)| id.starts_with("base/") && event["op"] == "published")
@@ -349,28 +349,51 @@ pub fn reset(commands: &mut impl Commands, root: &Path, journal: &mut Journal, s
     }
     let id = held?;
     let record = &journal.state[&id];
-    let base = record["base"]
+    let recorded_base = record["base"]
         .as_str()
         .ok_or_else(|| io::Error::other("child lacks base"))?;
-    let template = base_dir(root, base)?;
+    let base = if super::custody_taken(&journal.state) {
+        current_base(&journal.state)?
+    } else {
+        recorded_base.to_owned()
+    };
+    let template = base_dir(root, &base)?;
     let count = record["resets"]
         .as_u64()
         .unwrap_or_default()
         .checked_add(1)
         .ok_or_else(|| io::Error::other("reset counter overflow"))?;
     let replace_work = record["restoring_snapshot"] == true;
+    let base_changed = base != recorded_base;
+    let rebase_work = !replace_work && base_changed;
+    let work = dir.join("work.qcow2");
     discard_boot(commands, slot)?;
     journal.append("child", &id, "created", json!({"resets":count,"resetting":true}))?;
     for name in &LEFTOVERS[..if replace_work { 4 } else { 3 }] {
         remove(&dir.join(name))?;
     }
+    if rebase_work && work.try_exists()? {
+        // Safe rebase preserves the guest-visible contents of the retained work disk.
+        let backing = template.join("work.qcow2");
+        let argv = [
+            "qemu-img",
+            "rebase",
+            "-f",
+            "qcow2",
+            "-F",
+            "qcow2",
+            "-b",
+            backing.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ];
+        super::checked_output(commands.run_with_timeout(&argv, Duration::from_secs(240))?, &argv)?;
+    }
     make_child(commands, &template, &dir, replace_work)?;
-    journal.append(
-        "child",
-        &id,
-        "created",
-        json!({"resetting":false,"restoring_snapshot":false}),
-    )?;
+    let mut completed = json!({"resetting":false,"restoring_snapshot":false});
+    if base_changed {
+        completed["base"] = json!(base);
+    }
+    journal.append("child", &id, "created", completed)?;
     Ok(id)
 }
 

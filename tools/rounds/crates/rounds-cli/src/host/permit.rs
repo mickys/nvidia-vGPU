@@ -76,6 +76,8 @@ pub(crate) struct Scope {
     child: String,
     seq: u64,
     hold_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset_base: Option<String>,
 }
 
 impl Scope {
@@ -86,7 +88,19 @@ impl Scope {
             .and_then(|row| row["seq"].as_u64())
             .unwrap_or_default();
         let hold_seq = active_hold(state, slot).and_then(|row| row["seq"].as_u64());
-        Self { child, seq, hold_seq }
+        Self {
+            child,
+            seq,
+            hold_seq,
+            reset_base: lifecycle::current_base(state).ok(),
+        }
+    }
+
+    fn for_action(mut self, action: &str) -> Self {
+        if action != "reset" {
+            self.reset_base = None;
+        }
+        self
     }
 }
 
@@ -138,7 +152,7 @@ pub(crate) fn issue_with_key(
 ) -> io::Result<(String, String)> {
     let permit = serde_json::to_string(&Permit {
         slot: slot.into(),
-        scope,
+        scope: scope.for_action(action),
         action: action.into(),
         issued_us: now_us()?,
         released_utc: released_utc.map(str::to_owned),
@@ -179,8 +193,10 @@ pub(super) fn consume(
         .get(&key)
         .and_then(|row| row["issued_us"].as_u64())
         .unwrap_or_default();
+    let scope = Scope::read(&journal.state, slot).for_action(action);
     if permit.slot != slot
-        || permit.scope != Scope::read(&journal.state, slot)
+        || (action == "reset" && scope.reset_base.is_none())
+        || permit.scope != scope
         || permit.action != action
         || permit.issued_us <= used
         || !fresh(permit.issued_us)?
@@ -297,7 +313,8 @@ mod tests {
             concat!(
                 "{\"id\":\"custody/rounds\",\"kind\":\"custody\",\"op\":\"created\",\"seq\":1}\n",
                 "{\"id\":\"child/rounds/c01\",\"kind\":\"child\",\"op\":\"created\",\"seq\":2}\n",
-                "{\"id\":\"stop-hold/c01\",\"kind\":\"stop-hold\",\"op\":\"held\",\"seq\":3,\"ts\":\"2026-12-05T00:00:00Z\"}\n"
+                "{\"id\":\"stop-hold/c01\",\"kind\":\"stop-hold\",\"op\":\"held\",\"seq\":3,\"ts\":\"2026-12-05T00:00:00Z\"}\n",
+                "{\"id\":\"base/b0003\",\"kind\":\"base\",\"op\":\"published\",\"seq\":4}\n",
             ),
         )
         .unwrap();
@@ -307,6 +324,7 @@ mod tests {
                 child: "child/rounds/c01".into(),
                 seq: 2,
                 hold_seq: Some(3),
+                reset_base: Some("base/b0003".into()),
             },
             action: "reset".into(),
             issued_us: now_us().unwrap(),
@@ -343,8 +361,14 @@ mod tests {
         for (field, value) in [
             ("issued_us", json!(now_us().unwrap().saturating_sub(TTL_US))),
             ("released_utc", Value::Null),
-            ("scope", json!({"child":"child/rounds/c01","seq":1,"hold_seq":3})),
-            ("scope", json!({"child":"child/rounds/c01","seq":2,"hold_seq":null})),
+            (
+                "scope",
+                json!({"child":"child/rounds/c01","seq":1,"hold_seq":3,"reset_base":"base/b0003"}),
+            ),
+            (
+                "scope",
+                json!({"child":"child/rounds/c01","seq":2,"hold_seq":null,"reset_base":"base/b0003"}),
+            ),
         ] {
             let mut altered: Value = serde_json::from_str(&body).unwrap();
             altered[field] = value;
@@ -364,6 +388,16 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+        let mut published = lifecycle::Journal::open(&root).unwrap();
+        published
+            .state
+            .insert("base/b0004".into(), json!({"op":"published","seq":5}));
+        assert_eq!(
+            consume(&mut fake, &root, &dir, &mut published, "c01", "reset", valid)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(fake.verified.get(), 1);
         consume(&mut fake, &root, &dir, &mut journal, "c01", "reset", valid).unwrap();
         assert_eq!(fake.verified.get(), 2);
