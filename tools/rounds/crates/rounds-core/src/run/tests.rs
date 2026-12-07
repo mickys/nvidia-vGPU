@@ -2238,6 +2238,10 @@ fn dwm_replies(wire: &mut Vec<u8>, mut id: u64, boot: usize, case: Q) -> io::Res
             "application_faults":[],"system_faults":[],"live_kernel_reports":[]
         }),
     );
+    if case == Q::DwmToolFailed(4) {
+        failure(id + 1).write(wire)?;
+        return Ok(id + 2);
+    }
     reply(
         wire,
         id + 1,
@@ -2306,15 +2310,29 @@ fn dwm_soak_ordinary_manifest_dispatch() {
 
 #[test]
 fn dwm_failed_step_publishes_partial_bracket_and_refusal() {
-    let calls_by_step = ["exec", "dwm-logon", "desktop", "dwm-shell", "desktop", "dwm-end"];
-    for (index, step) in ["boot-time sample", "logon sample", "DwmShell", "DwmEnd"]
-        .into_iter()
-        .enumerate()
+    let calls_by_step = [
+        "exec",
+        "dwm-logon",
+        "desktop",
+        "dwm-shell",
+        "desktop",
+        "dwm-end",
+        "adapters",
+    ];
+    for (index, step) in [
+        "boot-time sample",
+        "logon sample",
+        "DwmShell",
+        "DwmEnd",
+        "adapter inventory",
+    ]
+    .into_iter()
+    .enumerate()
     {
         with_run_state(|state| {
             let mut calls = NORMAL.to_vec();
             calls[12] = "desktop";
-            calls.splice(14..14, calls_by_step[..[0, 2, 4, 6][index]].iter().copied());
+            calls.splice(14..14, calls_by_step[..[0, 2, 4, 6, 7][index]].iter().copied());
             let doc = check_run_in_state(
                 state,
                 Case::Qualification(Q::DwmToolFailed(index)),

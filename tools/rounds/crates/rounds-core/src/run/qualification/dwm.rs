@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-use crate::run::{Child, Package, binding_budget, invalid, response};
+use crate::run::{Child, Package, binding_budget, invalid};
 
 use crate::managed_browser::DesktopObservation;
 
@@ -211,22 +211,34 @@ pub(super) fn acquire<T: Read + Write>(
         boot_start: 0,
     };
     let mut receipt = Bracket::default();
-    let workload = duration(&request.manifest.args)
+    let mut workload = duration(&request.manifest.args)
         .and_then(|duration| collect(&mut console, duration, request.deadline, &mut receipt))
         .err()
         .map(acquisition_failure);
     let adapter_reply = if workload.is_none() {
-        binding_budget(Instant::now(), request.deadline)
-            .and_then(|budget| response(runner.call_until("adapters", json!({}), budget, request.deadline)))
+        binding_budget(Instant::now(), request.deadline).and_then(|budget| {
+            step_response(
+                "adapter inventory",
+                runner.call_until("adapters", json!({}), budget, request.deadline),
+            )
+        })
     } else {
         Ok(Value::Null)
+    };
+    let (adapters, adapter_error) = match adapter_reply {
+        Ok(adapters) => (Some(adapters), None),
+        Err(error) => {
+            let text = error.to_string();
+            workload = Some(acquisition_failure(error));
+            (None, Some(text))
+        }
     };
     // Publish the verified observations even if acquisition could not complete.
     let bytes = serde_json::to_vec(&json!({
         "receipt": receipt,
         "acquisition_error": workload,
-        "adapters": adapter_reply.as_ref().ok(),
-        "adapter_error": adapter_reply.err().map(|error| error.to_string()),
+        "adapters": adapters,
+        "adapter_error": adapter_error,
     }))?;
     let inventory = Evidence {
         path: format!("evidence/tests/{}/qualification/dwm-soak.json", request.custody.test),
