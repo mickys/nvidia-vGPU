@@ -20,6 +20,13 @@ struct WorkerRequest {
     boot: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum WorkerOutcome {
+    Receipt(WorkerReceipt),
+    Precondition { precondition: plan::DisplayPrecondition },
+}
+
 impl Windows {
     pub(super) fn display_workload(
         &mut self,
@@ -36,12 +43,9 @@ impl Windows {
                 "bound console session is unavailable",
             ));
         }
-        let adapter = if matches!(workload, Workload::DisplayChanges { .. }) {
+        let adapter = if workload.display().is_none() || matches!(workload, Workload::DisplayChanges { .. }) {
             let adapters = luid::query(self, received, timeout, rounds_runner::adapters::ProblemCodePolicy::Dwm)?;
-            Some(
-                plan::adapter_luid(&adapters, instance_id)
-                    .ok_or_else(|| io::Error::other("bound vGPU adapter LUID unavailable"))?,
-            )
+            plan::adapter_luid(&adapters, instance_id)
         } else {
             None
         };
@@ -86,7 +90,14 @@ impl Windows {
             ))
             .into());
         }
-        let receipt: WorkerReceipt = serde_json::from_slice(&output.stdout).map_err(io::Error::from)?;
+        let receipt = match serde_json::from_slice(&output.stdout).map_err(io::Error::from)? {
+            WorkerOutcome::Receipt(receipt) => receipt,
+            WorkerOutcome::Precondition { precondition } => {
+                let mut failure = Failure::new(ErrorCode::NotFound, precondition.to_string());
+                failure.detail = json!({"display_precondition":precondition});
+                return Err(failure);
+            }
+        };
         if receipt.session_id != session_id {
             return Err(Failure::new(ErrorCode::AccessDenied, "display worker session mismatch"));
         }
@@ -117,22 +128,38 @@ fn run_worker(input: &str) -> io::Result<()> {
         record: None,
     };
     console.recover()?;
-    let observations = match request.workload {
-        Workload::DesktopUpdates { display } => {
-            Observations::DesktopUpdates(plan::desktop_updates(&mut console, &display)?)
-        }
-        Workload::DisplayChanges {
-            topologies,
-            resolutions,
-        } => Observations::DisplayChanges(plan::display_changes(&mut console, &topologies, &resolutions)?),
+    let attached = attached_displays();
+    let sources = if request.workload.display().is_none() && !attached.is_empty() {
+        console.sources()?
+    } else {
+        Vec::new()
     };
-    serde_json::to_writer(
-        io::stdout().lock(),
-        &WorkerReceipt {
-            session_id,
-            observations,
-        },
-    )?;
+    let outcome = match plan::select_display(request.workload.display(), &attached, &sources) {
+        Ok(device) => {
+            let observations = match request.workload {
+                Workload::DesktopUpdates { .. } => {
+                    Observations::DesktopUpdates(plan::desktop_updates(&mut console, device)?)
+                }
+                Workload::DisplayChanges {
+                    ref topologies,
+                    ref resolutions,
+                    ref display,
+                } => Observations::DisplayChanges(plan::display_changes(
+                    &mut console,
+                    device,
+                    display.is_some(),
+                    topologies,
+                    resolutions,
+                )?),
+            };
+            WorkerOutcome::Receipt(WorkerReceipt {
+                session_id,
+                observations,
+            })
+        }
+        Err(precondition) => WorkerOutcome::Precondition { precondition },
+    };
+    serde_json::to_writer(io::stdout().lock(), &outcome)?;
     Ok(())
 }
 
@@ -157,6 +184,13 @@ struct Console {
 }
 
 impl Console {
+    fn sources(&self) -> io::Result<Vec<String>> {
+        match self.adapter {
+            Some(adapter) => configuration::Configuration::read()?.sources(adapter),
+            None => Ok(Vec::new()),
+        }
+    }
+
     fn snapshot() -> io::Result<Snapshot> {
         let config = configuration::Configuration::read()?;
         let modes = config.active_modes()?;
@@ -234,10 +268,6 @@ impl PaintConsole for Console {
     }
 }
 
-fn display_name(name: &[u16]) -> String {
-    String::from_utf16_lossy(name.split(|unit| *unit == 0).next().unwrap_or_default())
-}
-
 impl DisplayConsole for Console {
     type Configuration = configuration::Configuration;
     type SavedMode = configuration::DevMode;
@@ -264,32 +294,15 @@ impl DisplayConsole for Console {
 
     fn observe(&mut self) -> io::Result<Desktop> {
         budget(self.deadline, Duration::ZERO)?;
-        let config = configuration::Configuration::read()?;
-        let sources = config.sources(self.adapter.ok_or_else(|| io::Error::other("missing adapter LUID"))?)?;
+        let sources = self.sources()?;
         let mut attached = Vec::new();
-        for index in 0.. {
-            let mut device = DisplayDevice {
-                size: std::mem::size_of::<DisplayDevice>() as u32,
-                name: [0; 32],
-                description: [0; 128],
-                flags: 0,
-                id: [0; 128],
-                key: [0; 128],
-            };
-            // SAFETY: null enumerates adapters and the buffer is sized for DISPLAY_DEVICEW.
-            if unsafe { EnumDisplayDevicesW(null(), index, &mut device, 0) } == 0 {
-                break;
-            }
-            if device.flags & 1 == 0 || device.flags & 8 != 0 {
-                continue;
-            }
-            let name = display_name(&device.name);
+        for (name, primary) in attached_displays() {
             let current = configuration::DevMode::current(&name)?.mode();
             let offered = configuration::DevMode::offered(&name);
             attached.push(Display {
                 is_vgpu: sources.iter().any(|source| source.eq_ignore_ascii_case(&name)),
                 name,
-                primary: device.flags & 4 != 0,
+                primary,
                 current,
                 offered,
             });

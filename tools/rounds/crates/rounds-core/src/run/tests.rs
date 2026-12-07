@@ -47,6 +47,7 @@ enum QualificationCase {
     UpdatesPass,
     UpdatesIdleFail,
     UpdatesWrongBoot,
+    UpdatesDisplayPrecondition,
     UpdatesWrongSession,
     ChangesWrongKind,
     ChangesFail,
@@ -132,6 +133,7 @@ impl Q {
             Self::UpdatesPass
                 | Self::UpdatesIdleFail
                 | Self::UpdatesWrongBoot
+                | Self::UpdatesDisplayPrecondition
                 | Self::UpdatesWrongSession
                 | Self::ChangesFail
                 | Self::ChangesWrongKind
@@ -418,7 +420,7 @@ impl Write for Replay<'_> {
                 assert_eq!(request["args"]["instance_id"], "PCI");
                 assert_eq!(request["args"]["session_id"], 1);
                 match request["args"]["workload"]["plan"].as_str() {
-                    Some("desktop-updates") => assert_eq!(request["args"]["workload"]["display"], r"\\.\DISPLAY2"),
+                    Some("desktop-updates") => assert!(request["args"]["workload"]["display"].is_null()),
                     Some("display-changes") => {
                         assert_eq!(
                             request["args"]["workload"]["topologies"],
@@ -1372,11 +1374,21 @@ impl<'a> Backend for &'a Fake<'a> {
                     }
                     json!({"plan":"desktop-updates","observations":{"differences":differences}})
                 };
-                reply(
-                    &mut wire,
-                    id,
-                    json!({"boot_id":format!("{observed_boot:032x}"),"session_id":session_id,"observations":observations}),
-                );
+                if case == Q::UpdatesDisplayPrecondition {
+                    refusal(
+                        id,
+                        ErrorCode::NotFound,
+                        "display precondition",
+                        json!({"display_precondition":{"attached":[r"\\.\DISPLAY1", r"\\.\DISPLAY2"]}}),
+                    )
+                    .write(&mut wire)?;
+                } else {
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"boot_id":format!("{observed_boot:032x}"),"session_id":session_id,"observations":observations}),
+                    );
+                }
                 id += 1;
             } else if let Case::Reference(case) = self.case {
                 id = case.replies(&mut wire, id)?;
@@ -1885,6 +1897,19 @@ collectors = ["dwm_soak"]
             assert!(path.join(runner_log).is_file());
         }
     }
+    if matches!(case, Case::Qualification(Q::UpdatesDisplayPrecondition)) {
+        let report_path = format!("evidence/tests/{TEST}/qualification.json");
+        let report: Value = serde_json::from_slice(&fs::read(path.join(report_path)).unwrap()).unwrap();
+        assert_eq!(
+            report["judgment"]["reason"],
+            r#"expected exactly one attached display on the bound adapter; attached displays: ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"]"#
+        );
+        assert_eq!(
+            report["judgment"]["detail"]["display_precondition"]["attached"],
+            json!([r"\\.\DISPLAY1", r"\\.\DISPLAY2"])
+        );
+    }
+
     let calls = fake.calls.lock().unwrap();
     if let Case::Firefox(case) = case {
         assert_eq!(
@@ -2144,6 +2169,7 @@ fn display_workloads_use_ordinary_manifest_dispatch() {
         (Q::UpdatesPass, Status::Pass, TestStatus::Pass),
         (Q::UpdatesIdleFail, Status::Fail, TestStatus::Fail),
         (Q::UpdatesWrongBoot, Status::Infra, TestStatus::Infra),
+        (Q::UpdatesDisplayPrecondition, Status::Infra, TestStatus::Infra),
         (Q::UpdatesWrongSession, Status::Infra, TestStatus::Infra),
         (Q::ChangesFail, Status::Fail, TestStatus::Fail),
         (Q::ChangesWrongKind, Status::Infra, TestStatus::Infra),

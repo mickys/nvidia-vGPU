@@ -1386,12 +1386,12 @@ pub(crate) fn paint_displays() -> io::Result<()> {
     displays(false)
 }
 
-pub(crate) fn displays(geometry: bool) -> io::Result<()> {
-    if geometry {
-        capture::per_monitor_dpi()?;
-    }
-    let mut displays = Vec::new();
-    let mut primary = None;
+fn display_name(name: &[u16]) -> String {
+    String::from_utf16_lossy(name.split(|unit| *unit == 0).next().unwrap_or_default())
+}
+
+fn attached_displays() -> Vec<(String, bool)> {
+    let mut attached = Vec::new();
     for index in 0.. {
         let mut device = DisplayDevice {
             size: std::mem::size_of::<DisplayDevice>() as u32,
@@ -1408,8 +1408,20 @@ pub(crate) fn displays(geometry: bool) -> io::Result<()> {
         if device.flags & 1 == 0 || device.flags & 8 != 0 {
             continue;
         }
-        let name = String::from_utf16_lossy(device.name.split(|unit| *unit == 0).next().unwrap_or_default());
-        if device.flags & 4 != 0 {
+        let name = display_name(&device.name);
+        attached.push((name, device.flags & 4 != 0));
+    }
+    attached
+}
+
+pub(crate) fn displays(geometry: bool) -> io::Result<()> {
+    if geometry {
+        capture::per_monitor_dpi()?;
+    }
+    let mut displays = Vec::new();
+    let mut primary = None;
+    for (name, is_primary) in attached_displays() {
+        if is_primary {
             primary = Some(name.clone());
         }
         displays.push(if geometry {
