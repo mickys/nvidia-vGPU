@@ -8,7 +8,7 @@ Stop and Remove are documented at PASSIVE_LEVEL by the WDK. Export checks IRQL a
 
 These records show request IDs, hardware-completed fence samples, and driver callback order. They do not prove scheduler settlement, DMA retirement beyond the sampled fence, or backing retirement.
 
-Focused checks: `python3 tests/test_preempt_recorder.py`, `python3 tests/test_wddm_fence_notification.py`, and the WDK `wddm-check` target. The native harness cannot validate DIRQL behavior; the WDK compile validates available declarations but not live guest behavior.
+Focused checks: `python3 tests/test_preempt_recorder.py`, `test_wddm_fence_notification` in `make test-c`, and the WDK `wddm-check` target. The native harness cannot validate DIRQL behavior; the WDK compile validates available declarations but not live guest behavior.
 
 Decode a raw REG_BINARY value saved as bytes (without `reg.exe` text or a registry value header):
 
