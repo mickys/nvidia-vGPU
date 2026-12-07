@@ -235,7 +235,7 @@ mod tests {
         let source = include_str!("../../../../bases/b0020-runner.toml");
         let ready = Recipe::parse("b0020-runner", source).unwrap();
         assert_eq!(ready.parent(), "b0020");
-        assert_eq!(ready.runner_tool_id(), "b410052a1e8797c75d23820f31852e983b021f73");
+        assert_eq!(ready.runner_tool_id(), "9ee7de55ca84a78ff40b71f8dcb2b4d4f244bf28");
 
         let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
         let placeholder = r#"tool_id = "<verified installed PT-19 tool ID>""#;
