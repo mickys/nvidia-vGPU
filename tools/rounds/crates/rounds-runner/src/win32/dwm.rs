@@ -1,30 +1,30 @@
 use super::*;
-use rounds_core::collectors::dwm_soak::managed::{End, EndProcess, ShellObservation, ShellStep, Stamp, Timed};
+use rounds_core::collectors::dwm_soak::managed::{End, EndProcess, ShellStep, Stamp, Timed};
 use rounds_core::runner_session::ErrorCode;
-use rounds_runner::{
-    Session,
-    dwm::{identity, shell as policy},
-};
+use rounds_runner::dwm::{identity, shell as policy};
 use std::os::windows::fs::MetadataExt;
 
 pub(crate) mod shell;
 
-pub(crate) fn shell_worker(duration: &str) -> io::Result<()> {
-    let duration: u64 = duration
-        .parse()
-        .map_err(|error| io::Error::other(format!("invalid duration in milliseconds: {error}")))?;
-    let session_id = desktop::process_session(std::process::id())?;
-    if process::console() != Some(session_id) {
-        return Err(io::Error::other(format!(
-            "worker session {session_id} is not the active console"
-        )));
-    };
-    let (elapsed, steps) = shell::exercise(Duration::from_millis(duration))?;
-    let reply = policy::WorkerReceipt {
-        elapsed_ms: elapsed.as_millis() as u64,
-        observation: ShellObservation { session_id, steps },
-    };
-    serde_json::to_writer(io::stdout().lock(), &reply).map_err(io::Error::from)
+pub(super) fn shell_worker(pipe: &mut File) -> io::Result<()> {
+    use policy::WorkerMessage;
+
+    let duration_ms = process::interactive::recv_json(pipe)?;
+    let result: io::Result<_> = (|| {
+        let session_id = desktop::process_session(std::process::id())?;
+        if process::console() != Some(session_id) {
+            return Err(io::Error::other(format!(
+                "worker session {session_id} is not the active console"
+            )));
+        }
+        let elapsed = shell::exercise(Duration::from_millis(duration_ms), pipe)?;
+        Ok(WorkerMessage::Finished {
+            elapsed_ms: elapsed.as_millis() as u64,
+            session_id,
+        })
+    })();
+    let message = result.unwrap_or_else(|error| WorkerMessage::Failed(error.to_string()));
+    process::interactive::send_json(pipe, &message)
 }
 
 impl Windows {
@@ -34,22 +34,12 @@ impl Windows {
         received: Instant,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let (session, output) =
-            policy::shell_exercise(duration_ms, timeout.saturating_sub(received.elapsed()), |duration| {
-                process::execute_interactive(received, timeout, |_| {
-                    policy::shell_launch_budget(duration, timeout.saturating_sub(received.elapsed()))?;
-                    Ok(Exec {
-                        path: std::env::current_exe()?.to_string_lossy().into_owned(),
-                        args: vec!["--dwm-shell-worker".into(), duration_ms.to_string()],
-                        env: Default::default(),
-                        cwd: self.scratch.to_string_lossy().into_owned(),
-                        session: Session::Interactive,
-                        stdin: None,
-                        paint: None,
-                    })
-                })
-            })?;
-        let receipt = policy::shell_receipt(&output, duration_ms, session, process::console(), &self.boot_id)?;
+        let receipt = policy::shell_exercise(duration_ms, timeout.saturating_sub(received.elapsed()), |duration| {
+            process::with_ready_console(received, timeout, |session, token| {
+                policy::shell_launch_budget(duration, timeout.saturating_sub(received.elapsed()))?;
+                process::interactive::exercise_dwm(&token, received, timeout, duration_ms, session, &self.boot_id)
+            })
+        })?;
         Ok(json!(receipt))
     }
 
@@ -65,7 +55,7 @@ impl Windows {
             .map_err(|error| Failure::new(ErrorCode::BadRequest, error.to_string()))?;
         let adapters = luid::query(self, received, timeout, rounds_runner::adapters::ProblemCodePolicy::Dwm)?;
         let (observed_id, driver_version, problem_code) = identity::installed_driver(&adapters, instance_id)?;
-        let dwm = desktop::dwm_processes(false)?;
+        let dwm = desktop::dwm_processes()?;
         let counters = self.successful(
             "typeperf.exe",
             [

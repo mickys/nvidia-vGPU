@@ -1,15 +1,27 @@
-use crate::{Execution, Failure};
-use rounds_core::collectors::dwm_soak::managed::ShellObservation;
+use crate::Failure;
+use rounds_core::collectors::dwm_soak::managed::{Dwm, ShellObservation, ShellStep};
 use rounds_core::runner_session::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
-/// Private reply from the interactive worker. Elapsed time is measured by its monotonic clock.
+/// Private messages from the authenticated console worker.
 #[derive(Debug, Deserialize, Serialize)]
-pub struct WorkerReceipt {
-    pub elapsed_ms: u64,
-    pub observation: ShellObservation,
+pub enum WorkerMessage {
+    Step(ShellStep),
+    Finished { elapsed_ms: u64, session_id: u32 },
+    Failed(String),
+}
+
+/// Take the privileged sample before acknowledging the step to the worker.
+pub fn record_step(
+    mut step: ShellStep,
+    boot_id: &str,
+    sample: impl FnOnce() -> io::Result<Vec<Dwm>>,
+) -> io::Result<ShellStep> {
+    step.dwm = sample()?;
+    boot_id.clone_into(&mut step.at.boot_id);
+    Ok(step)
 }
 
 pub fn shell_exercise<T>(
@@ -44,28 +56,12 @@ pub fn shell_launch_budget(duration: Duration, remaining: Duration) -> Result<()
 }
 
 pub fn shell_receipt(
-    output: &Execution,
+    observation: ShellObservation,
+    elapsed_ms: u64,
     duration_ms: u64,
     expected_session: u32,
     active_session: Option<u32>,
-    boot_id: &str,
 ) -> Result<ShellObservation, Failure> {
-    if output.exit_code != 0 || output.stdout_truncated {
-        let mut failure = crate::portable::tool_failed(output);
-        if failure.message.trim().is_empty() {
-            failure.message = if output.stdout_truncated {
-                "DWM shell worker stdout was truncated"
-            } else {
-                "DWM shell worker exited without diagnostic output"
-            }
-            .into();
-        }
-        return Err(failure);
-    }
-    let WorkerReceipt {
-        elapsed_ms,
-        mut observation,
-    } = serde_json::from_slice(&output.stdout).map_err(io::Error::other)?;
     if observation.session_id != expected_session {
         return Err(Failure::new(
             ErrorCode::NotFound,
@@ -83,9 +79,6 @@ pub fn shell_receipt(
     }
     if !complete_cycles(observation.steps.iter().map(|step| (step.name.as_str(), step.ok))) {
         return Err(invalid("DWM shell receipt lacks a complete cycle"));
-    }
-    for step in &mut observation.steps {
-        boot_id.clone_into(&mut step.at.boot_id);
     }
     Ok(observation)
 }

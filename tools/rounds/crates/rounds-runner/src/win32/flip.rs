@@ -79,7 +79,7 @@ impl Windows {
             })
             .collect();
 
-        let dwm = desktop::dwm_processes(false)?;
+        let dwm = desktop::dwm_processes()?;
         let dwm_umd = dwm
             .iter()
             .any(|dwm| desktop::module_loaded(dwm.pid, UMD).unwrap_or(false));
