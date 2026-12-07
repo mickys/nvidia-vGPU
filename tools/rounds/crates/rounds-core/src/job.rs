@@ -960,12 +960,16 @@ impl<'a> Scheduler<'a> {
                         ctx.quarantine = Some(reason);
                     }
                 }
-                if crate::paint::disposition(&step_journal(paths)?)?.is_terminal() {
+                let paint = crate::paint::disposition(&step_journal(paths)?)?;
+                if paint.is_terminal() {
                     for item in crate::paint::evidence(&step_journal(paths)?)? {
                         if !result.evidence.iter().any(|existing| existing.path == item.path) {
                             result.evidence.push(item);
                         }
                     }
+                }
+                if record.completed.is_none() && paint == crate::paint::Disposition::Retained {
+                    crate::result::recover_evidence(&paths.run, &mut result.evidence)?;
                 }
                 let status = if ctx.quarantine.is_some() {
                     Status::Quarantined

@@ -1,0 +1,12 @@
+qemu-system-x86_64: -mon chardev=charmonitor,id=monitor,mode=control: warning: '-mon' is deprecated, use '-object' with 'monitor-hmp' or 'monitor-qmp' types instead
+qemu-system-x86_64: -chardev socket,id=charchannel0,fd=53,server,nowait: warning: short-form boolean option 'server' deprecated
+Please use server=on instead
+qemu-system-x86_64: -chardev socket,id=charchannel0,fd=53,server,nowait: warning: short-form boolean option 'nowait' deprecated
+Please use wait=off instead
+qemu-system-x86_64: -chardev socket,id=charchannel1,fd=54,server,nowait: warning: short-form boolean option 'server' deprecated
+Please use server=on instead
+qemu-system-x86_64: -chardev socket,id=charchannel1,fd=54,server,nowait: warning: short-form boolean option 'nowait' deprecated
+Please use wait=off instead
+2026-12-07T07:28:57.334457Z qemu-system-x86_64: -device vfio-pci-nohotplug,id=hostdev0,sysfsdev=/sys/bus/mdev/devices/c8db2323-c8d4-41c7-9995-c81c73ac0b44,display=on,bus=pci.3,addr=0x0,ramfb=on: warning: vfio c8db2323-c8d4-41c7-9995-c81c73ac0b44: Could not enable error recovery for the device
+2026-12-07T07:28:57.344446Z qemu-system-x86_64: -device vfio-pci-nohotplug,id=hostdev0,sysfsdev=/sys/bus/mdev/devices/c8db2323-c8d4-41c7-9995-c81c73ac0b44,display=on,bus=pci.3,addr=0x0,ramfb=on: warning: VFIO dma-buf not supported in kernel, using mmap fallback, P2P DMA will not work
+2026-12-07 07:28:59.885+0000: shutting down, reason=shutdown

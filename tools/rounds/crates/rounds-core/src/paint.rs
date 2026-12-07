@@ -582,7 +582,7 @@ pub(crate) fn recover(
             // Pre-retained versions published the failed judgment without recording its digest.
             // Reverify the local evidence under the owning slot lease without contacting the guest.
             if entry.judgment_sha256.is_none() && judgment.try_exists()? {
-                if entry.attempt.custody.lease != job || entry.attempt.custody.child.is_empty() {
+                if entry.attempt.custody.lease != job || entry.attempt.custody.child != format!("child/rounds/{slot}") {
                     return Err(invalid("paint judgment has no bound custody"));
                 }
                 let digest = verified_failed_digest(journal, &entry)?

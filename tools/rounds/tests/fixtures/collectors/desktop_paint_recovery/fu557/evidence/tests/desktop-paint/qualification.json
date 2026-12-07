@@ -1,0 +1,17 @@
+{
+  "custody": {
+    "attempt": 1,
+    "boot": "f420d2dfe40301c7291c8618db42f9f7",
+    "child": "child/rounds/c03",
+    "console_session": 1,
+    "job": "run-20261207T072815Z-5aaade67",
+    "manifest_sha256": "c9becb2b32ea514ed5d2aa609b9449d2f7b45b8bd2b0a66cd0873d1195005684",
+    "test": "desktop-paint"
+  },
+  "judgment": {
+    "detail": null,
+    "outcome": "fail",
+    "reason": "desktop paint exited 1"
+  },
+  "plan": "desktop-paint"
+}

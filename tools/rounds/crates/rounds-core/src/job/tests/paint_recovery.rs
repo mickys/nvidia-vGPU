@@ -806,18 +806,18 @@ fn paint_custody_loss_during_pull_cannot_leave_a_recoverable_judgment() {
     assert_eq!(guest.lock().unwrap().removals, 0);
 }
 
-#[test]
-fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_release() {
-    const JOB: &str = "run-20261207T072815Z-5aaade67";
-    const JOURNAL: &[u8] =
-        include_bytes!("../../../../../tests/fixtures/collectors/desktop_paint_recovery/fu557/steps.jsonl");
+const NATIVE_JOB: &str = "run-20261207T072815Z-5aaade67";
+const NATIVE_JOURNAL: &[u8] =
+    include_bytes!("../../../../../tests/fixtures/collectors/desktop_paint_recovery/fu557/steps.jsonl");
+
+fn kept_native_paint_job() -> (Fixture, State, JobPaths) {
     let fixture = Fixture::new();
     let registry = Registry::new(vec![Box::new(crate::queue::SlotLeaseRecovery)])
         .with_paint_reconnect(Box::new(|_| panic!("published failed paint needs no guest connection")));
     let state = State::open_with_registry(&fixture.0, registry).unwrap();
     let scheduler = state.scheduler().unwrap();
     let mut document = Document::decode(include_bytes!("../../../../../tests/fixtures/results/run.json")).unwrap();
-    document.job_id = JOB.into();
+    document.job_id = NATIVE_JOB.into();
     document.request["slot"] = json!("c03");
     let mut job = scheduler.create_admitted(document).unwrap();
     job.record_resource(Resource {
@@ -827,9 +827,9 @@ fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_relea
     })
     .unwrap();
     drop(scheduler);
-    let paths = JobPaths::new(&state, JOB).unwrap();
+    let paths = JobPaths::new(&state, NATIVE_JOB).unwrap();
     let journal = paths.job.join("steps.jsonl");
-    state.write(&journal, JOURNAL).unwrap();
+    state.write(&journal, NATIVE_JOURNAL).unwrap();
     let evidence = crate::paint::evidence_path(&journal, "desktop-paint", "judgment.json");
     let base = evidence.parent().unwrap();
     macro_rules! copy_recording {
@@ -855,7 +855,7 @@ fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_relea
             "state/slots/c03.json",
             &json!({
                 "schema":"rounds.slot/1", "slot":"c03", "state":"quarantined", "updated_utc":utc_now(),
-                "quarantine":{"reason":"paint-retained","at_utc":utc_now(),"job_id":JOB},
+                "quarantine":{"reason":"paint-retained","at_utc":utc_now(),"job_id":NATIVE_JOB},
             }),
         )
         .unwrap();
@@ -866,13 +866,25 @@ fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_relea
         crate::paint::Disposition::Unresolved
     );
 
+    (fixture, state, paths)
+}
+
+#[test]
+fn paint_unverified_native_job_stays_kept() {
+    let (_fixture, state, paths) = kept_native_paint_job();
+    let journal = paths.job.join("steps.jsonl");
+    let evidence = crate::paint::evidence_path(&journal, "desktop-paint", "judgment.json");
+    let base = evidence.parent().unwrap();
     // Mutate the recorded frames and then the published judgment independently.
     for name in ["result.frames", "judgment.json"] {
         let path = base.join(name);
         let original = fs::read(&path).unwrap();
         state.write(&path, b"tampered").unwrap();
-        assert_eq!(recover_retry(&state, &coordinator(), JOB).unwrap().outcome, "kept");
-        assert_eq!(fs::read(&journal).unwrap(), JOURNAL);
+        assert_eq!(
+            recover_retry(&state, &coordinator(), NATIVE_JOB).unwrap().outcome,
+            "kept"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), NATIVE_JOURNAL);
         state.write(path, &original).unwrap();
     }
     assert!(
@@ -882,18 +894,76 @@ fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_relea
         .is_err()
     );
 
-    for broken in [None, Some(&JOURNAL[..JOURNAL.len() - 1])] {
+    for broken in [None, Some(&NATIVE_JOURNAL[..NATIVE_JOURNAL.len() - 1])] {
         if let Some(torn) = broken {
             state.write(&journal, torn).unwrap();
         } else {
             fs::remove_file(&journal).unwrap();
         }
-        assert_eq!(recover_retry(&state, &coordinator(), JOB).unwrap().outcome, "kept");
+        assert_eq!(
+            recover_retry(&state, &coordinator(), NATIVE_JOB).unwrap().outcome,
+            "kept"
+        );
         assert_eq!(fs::read(&journal).ok().as_deref(), broken);
-        state.write(&journal, JOURNAL).unwrap();
+        state.write(&journal, NATIVE_JOURNAL).unwrap();
     }
-    let reply = recover_retry(&state, &coordinator(), JOB).unwrap();
+    let wrong_child = std::str::from_utf8(NATIVE_JOURNAL)
+        .unwrap()
+        .replace("child/rounds/c03", "child/rounds/c04");
+    state.write(&journal, wrong_child.as_bytes()).unwrap();
+    let reply = recover_retry(&state, &coordinator(), NATIVE_JOB).unwrap();
+    assert_eq!(reply.outcome, "kept", "contradictory managed child");
+    assert_eq!(fs::read(&journal).unwrap(), wrong_child.as_bytes());
+    assert_eq!(
+        read_json::<Value>(&state.path("state/slots/c03.json").unwrap())
+            .unwrap()
+            .unwrap()["state"],
+        "quarantined"
+    );
+}
+
+#[test]
+fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_release() {
+    let (_fixture, state, paths) = kept_native_paint_job();
+    // Replay the remaining recorded evidence from the same c03 run.
+    macro_rules! copy_run_evidence {
+        ($name:literal) => {
+            state
+                .write(
+                    paths.run.join($name),
+                    include_bytes!(concat!(
+                        "../../../../../tests/fixtures/collectors/desktop_paint_recovery/fu557/",
+                        $name
+                    )),
+                )
+                .unwrap()
+        };
+    }
+    copy_run_evidence!("evidence/host/start-1/domstate.txt");
+    copy_run_evidence!("evidence/host/start-1/qemu-tail.txt");
+    copy_run_evidence!("evidence/tests/desktop-paint/qualification.json");
+    let reply = recover_retry(&state, &coordinator(), NATIVE_JOB).unwrap();
     assert_eq!(reply.outcome, "released");
+    assert_eq!(reply.exit_code, 0);
+    let published = reply.result.unwrap();
+    assert_eq!(published.path, paths.run.join("result.json"));
+    assert_eq!(published.sha256, crate::sha256_file(&published.path).unwrap());
+    let result = Document::decode(&fs::read(published.path).unwrap()).unwrap();
+    assert_eq!(result.evidence.len(), 7);
+    assert!(result.verify_evidence(&paths.run).is_empty());
+    let ledger = state.ledger().unwrap();
+    let latest = |kind| {
+        ledger
+            .events()
+            .iter()
+            .rev()
+            .find(|event| event.kind == kind && event.id == NATIVE_JOB)
+            .unwrap()
+            .op
+    };
+    assert_eq!(latest("job"), Op::Removed);
+    assert_eq!(latest("run"), Op::Created);
+    drop(ledger);
     assert!(!paths.job.exists());
     let archived = paths.log.join("steps.jsonl");
     assert_eq!(
@@ -905,7 +975,7 @@ fn paint_verified_failed_native_job_retries_offline_and_accepts_quarantine_relea
     assert_eq!(terminal["op"], "retained");
     assert_eq!(
         terminal["paint"]["judgment_sha256"],
-        crate::sha256_file(evidence).unwrap()
+        crate::sha256_file(crate::paint::evidence_path(&archived, "desktop-paint", "judgment.json")).unwrap()
     );
     crate::queue::quarantine_release(&state, &coordinator(), "c03", "checked", |_, _, _| {
         Ok("fixture-fingerprint".into())
