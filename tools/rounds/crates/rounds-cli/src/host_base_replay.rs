@@ -447,7 +447,8 @@ fn fixture(root: &Path) {
     .unwrap();
     let config = json!({"slots":{"c01":{"mdev":MDEV},"c04":{"mdev":MDEV}},
         "swtpm_root":"/fake/swtpm","agent_timeout_s":10,"shutdown_timeout_s":10,
-        "base_reserve_gib":0,"overlay_reserve_gib":0,"budget_gib":50});
+        "base_reserve_gib":0,"overlay_reserve_gib":0,"budget_gib":50,
+        "vcpus":4,"admission":{"cpu_period":100000,"cpu_quota":2000000}});
     fs::write(root.join("config.json"), config.to_string()).unwrap();
     let base = root.join("bases/b0003");
     fs::create_dir_all(base.join("tpm-state")).unwrap();
@@ -1159,6 +1160,98 @@ fn slot_define_c04_replays_libvirt7_inactive_readback() {
         }
     }
     assert_eq!(fake.definitions, 2);
+}
+
+fn slot_define_config(root: &Path, vcpus: Option<Value>) {
+    let path = root.join("config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["admission"]["cpu_quota"] = json!(1600000);
+    if let Some(vcpus) = vcpus {
+        config["vcpus"] = vcpus;
+    } else {
+        config.as_object_mut().unwrap().remove("vcpus");
+    }
+    fs::write(path, config.to_string()).unwrap();
+}
+
+#[test]
+fn slot_define_rewrites_vcpus_and_records_inactive_readback() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    slot_define_config(&root.0, Some(json!(2)));
+    let mut fake = Fake::new("c04");
+    fake.xml = include_str!("../../../tests/fixtures/host/c04-libvirt7-before.xml").to_owned();
+    let before = fake.xml.clone();
+    let first = "child-20261204T161500Z-12345679";
+    let second = "child-20261204T161500Z-12345680";
+    for job in [first, second] {
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "define", "--slot", "c04", "--job", job],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, 0, "{result}");
+        let after = fs::read_to_string(root.0.join(format!("evidence/jobs/{job}/c04/define/after.xml"))).unwrap();
+        let recorded_before =
+            fs::read_to_string(root.0.join(format!("evidence/jobs/{job}/c04/define/before.xml"))).unwrap();
+        assert_eq!(after, fake.xml);
+        assert!(after.contains("<vcpu placement='static'>2</vcpu>"));
+        if job == first {
+            assert_eq!(recorded_before, before);
+            assert!(recorded_before.contains("<vcpu placement='static'>4</vcpu>"));
+        } else {
+            assert_eq!(recorded_before, after);
+        }
+    }
+
+    fake.redefine_xml = Some(|xml| xml.replace(">2</vcpu>", ">4</vcpu>"));
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 1, "{result}");
+    assert_eq!(
+        result["error"],
+        "inactive slot definition differs from the submitted definition"
+    );
+}
+
+#[test]
+fn slot_define_refuses_invalid_or_over_quota_vcpus_without_redefining() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    for vcpus in [
+        None,
+        Some(json!(0)),
+        Some(json!(-1)),
+        Some(json!(2.5)),
+        Some(json!("2")),
+        Some(json!(4)),
+        Some(json!(u64::MAX)),
+    ] {
+        slot_define_config(&root.0, vcpus.clone());
+        let mut fake = Fake::new("c04");
+        let (exit, result) = response(dispatch(
+            &root.0,
+            &["slot", "define", "--slot", "c04", "--job", JOB],
+            &mut fake,
+            &|| false,
+        ));
+        assert_eq!(exit, 2, "{vcpus:?}: {result}");
+        assert_eq!(
+            result["refused_reason"],
+            if vcpus.as_ref().and_then(Value::as_u64).is_some_and(|count| count > 0) {
+                "configured vcpus exceed the admission CPU quota for four slots"
+            } else {
+                "config vcpus must be a positive integer"
+            }
+        );
+        assert!(!fake.virsh_calls.iter().any(|args| args[1] == "define"));
+        assert!(!root.0.join(format!("evidence/jobs/{JOB}")).exists());
+    }
 }
 
 #[test]

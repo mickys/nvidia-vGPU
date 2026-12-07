@@ -26,6 +26,24 @@ pub fn define_slot(
         return Err(refuse("custody not taken (10.2)"));
     }
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
+    let vcpus = config["vcpus"]
+        .as_u64()
+        .filter(|&count| count > 0)
+        .ok_or_else(|| refuse("config vcpus must be a positive integer"))?;
+    let admission = &config["admission"];
+    let (Some(period), Some(quota)) = (admission["cpu_period"].as_u64(), admission["cpu_quota"].as_u64()) else {
+        return Err(refuse("missing or invalid admission CPU period or quota"));
+    };
+    if period == 0 || quota == 0 {
+        return Err(refuse("missing or invalid admission CPU period or quota"));
+    }
+    let required = vcpus
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(4))
+        .and_then(|count| count.checked_mul(period));
+    if required.is_none_or(|required| required > quota) {
+        return Err(refuse("configured vcpus exceed the admission CPU quota for four slots"));
+    }
     let mdev = config["slots"][slot]["mdev"]
         .as_str()
         .ok_or_else(|| refuse("slot is not configured"))?;
@@ -50,7 +68,7 @@ pub fn define_slot(
     let uuid = output(commands, &["virsh", "domuuid", &domain])?;
     let uuid = uuid.trim();
     let before = output(commands, &["virsh", "dumpxml", "--inactive", &domain])?;
-    let intended = slot_partition(runner_domain_xml(&before)?)?;
+    let intended = slot_partition(slot_vcpus(runner_domain_xml(&before)?, vcpus)?)?;
     check_identity(
         Document::parse(&before).map_err(io::Error::other)?.root_element(),
         &domain,
@@ -128,6 +146,27 @@ pub fn define_slot(
         "xml_sha256_before":crate::sha256(before.as_bytes())?,
         "xml_sha256_after":crate::sha256(after.as_bytes())?
     }))
+}
+
+fn slot_vcpus(mut xml: String, count: u64) -> io::Result<String> {
+    let document = Document::parse(&xml).map_err(io::Error::other)?;
+    let mut elements = document
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("vcpu"));
+    let text = elements.next().and_then(|element| {
+        let mut children = element.children();
+        children
+            .next()
+            .filter(|node| node.is_text() && children.next().is_none())
+    });
+    let text = text
+        .filter(|_| elements.next().is_none())
+        .ok_or_else(|| refuse("inactive XML must contain one top-level vcpu count"))?;
+    if text.text().and_then(|value| value.trim().parse::<u64>().ok()) != Some(count) {
+        xml.replace_range(text.range(), &count.to_string());
+    }
+    Ok(xml)
 }
 
 fn slot_partition(mut xml: String) -> io::Result<String> {
