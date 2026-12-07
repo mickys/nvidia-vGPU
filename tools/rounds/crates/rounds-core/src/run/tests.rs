@@ -1146,7 +1146,9 @@ impl<'a> Backend for &'a Fake<'a> {
                     Case::Binding | Case::BindingTimeout | Case::InfBinding | Case::EmptyInf
                 )
             {
-                let precondition = if matches!(self.case, Case::Qualification(_) | Case::Firefox(_)) {
+                let precondition = if matches!(self.case, Case::Qualification(_) | Case::Firefox(_))
+                    || matches!(self.case, Case::Reference(case) if case.interactive())
+                {
                     json!({"ready":true,"console_session":1,"dwm":[{"session_id":1,"umd_loaded":true}]})
                 } else {
                     let mut adapters = vec![json!({"instance_id":"other","luid":"00000000:00000006","problem_code":0})];
@@ -1683,10 +1685,14 @@ collectors = ["dwm_soak"]
     if let Case::Reference(case) = case {
         fixture.job_id = format!("run-20261206T150000Z-{:08x}", case as u8);
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
-        let text = include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
-            .replace("reference = \"none\"", "reference = \"warp\"")
-            .replace("\nargs = []", "\nargs = [\"--size\", \"4\"]")
-            .replace("compare = []", "compare = ['^PASS: pictures=6 of 6 failures=0$']");
+        let text = if case.interactive() {
+            case.interactive_manifest()
+        } else {
+            include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml")
+                .replace("reference = \"none\"", "reference = \"warp\"")
+                .replace("\nargs = []", "\nargs = [\"--size\", \"4\"]")
+                .replace("compare = []", "compare = ['^PASS: pictures=6 of 6 failures=0$']")
+        };
         let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
         *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), &text, &profiles).unwrap();
         *digest = crate::sha256(text.as_bytes()).unwrap();

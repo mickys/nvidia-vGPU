@@ -5,6 +5,8 @@ const ADAPTER: &str = "Microsoft Basic Render Driver";
 const PASS_LINE: &str = "PASS: pictures=6 of 6 failures=0";
 const PASS: &[u8] = b"PASS: pictures=6 of 6 failures=0\r\nRESULT bgra pictures PASS\r\nEXIT 0\r\n";
 const MISSING: &[u8] = b"RESULT bgra pictures PASS\r\nEXIT 0\r\n";
+const FILES_PASS: &[u8] = b"RESULT reference files PASS\r\nEXIT 0\r\n";
+const REFERENCE_FILES: &str = include_str!("../../../../../../../windrivers2/tests/reference-files.test.toml");
 const STDERR: &[u8] = b"reference diagnostics\r\n";
 const FILE: &[u8] = b"\x00\xff\x01";
 
@@ -20,9 +22,51 @@ pub(super) enum ReferenceCase {
     TruncatedStdout,
     TruncatedStderr,
     NoIdentity,
+    InteractiveMiss,
+    InteractiveHit,
 }
 
 impl ReferenceCase {
+    pub(super) fn interactive(self) -> bool {
+        matches!(self, Self::InteractiveMiss | Self::InteractiveHit)
+    }
+
+    pub(super) fn interactive_manifest(self) -> String {
+        REFERENCE_FILES
+            .replace("name = \"reference-files\"", &format!("name = {TEST:?}"))
+            .replace("test_reference_files.exe", PROGRAM)
+    }
+
+    fn hit(self) -> bool {
+        matches!(self, Self::Hit | Self::InteractiveHit)
+    }
+
+    fn session(self) -> &'static str {
+        if self.interactive() { "interactive" } else { "system" }
+    }
+
+    fn primary_args(self) -> Vec<&'static str> {
+        if self.interactive() {
+            vec![]
+        } else {
+            vec!["--size", "4"]
+        }
+    }
+
+    fn reference_args(self) -> Vec<&'static str> {
+        let mut args = self.primary_args();
+        args.extend(["--reference", "warp"]);
+        args
+    }
+
+    fn file_path(self) -> &'static str {
+        if self.interactive() {
+            "reference.bin"
+        } else {
+            "images/frame.bin"
+        }
+    }
+
     pub(super) fn binary_digest(self) -> String {
         if self == Self::ChangedExe {
             crate::sha256(b"changed probe binary".as_slice()).unwrap()
@@ -52,7 +96,13 @@ impl ReferenceCase {
     }
 
     fn stdout(self) -> &'static [u8] {
-        if self == Self::MissingLine { MISSING } else { PASS }
+        if self.interactive() {
+            FILES_PASS
+        } else if self == Self::MissingLine {
+            MISSING
+        } else {
+            PASS
+        }
     }
 
     fn exit(self) -> u32 {
@@ -65,10 +115,12 @@ impl ReferenceCase {
 
     fn expected_key(self) -> String {
         let text = format!(
-            "rounds-reference-key v1\ntest-binary {}\nargs [\"--size\",\"4\",\"--reference\",\"warp\"]\n\
-             windows-build 10.0.26100.{}\nreference warp\ndevice {ADAPTER}|1414|008c\nsession system\n",
+            "rounds-reference-key v1\ntest-binary {}\nargs {}\n\
+             windows-build 10.0.26100.{}\nreference warp\ndevice {ADAPTER}|1414|008c\nsession {}\n",
             self.binary_digest(),
-            self.ubr()
+            json!(self.reference_args()),
+            self.ubr(),
+            self.session()
         );
         crate::sha256(text.as_bytes()).unwrap()
     }
@@ -98,7 +150,7 @@ impl ReferenceCase {
             id += 1;
         }
         let digest = crate::sha256(FILE)?;
-        if self != Self::Hit {
+        if !self.hit() {
             exec_reply(wire, id, b"", b"", 0, (false, false))?;
             exec_reply(
                 wire,
@@ -108,7 +160,9 @@ impl ReferenceCase {
                 self.exit(),
                 (self == Self::TruncatedStdout, self == Self::TruncatedStderr),
             )?;
-            let listing = serde_json::to_vec(&json!([{"components":["images","frame.bin"],"bytes":FILE.len()}]))?;
+            let listing = serde_json::to_vec(
+                &json!([{"components":self.file_path().split('/').collect::<Vec<_>>(),"bytes":FILE.len()}]),
+            )?;
             exec_reply(wire, id + 2, &listing, b"", 0, (false, false))?;
             send_stream(wire, id + 3, 0, FILE)?;
             reply(wire, id + 3, json!({"bytes":FILE.len(),"sha256":digest}));
@@ -118,7 +172,7 @@ impl ReferenceCase {
             exec_reply(wire, id, b"", b"", 0, (false, false))?;
             exec_reply(wire, id + 1, b"", b"", 0, (false, false))?;
             reply(wire, id + 2, json!({"bytes":FILE.len(),"sha256":digest}));
-            exec_reply(wire, id + 3, PASS, b"", 0, (false, false))?;
+            exec_reply(wire, id + 3, self.stdout(), b"", 0, (false, false))?;
             id += 4;
         }
         Ok(id)
@@ -131,11 +185,11 @@ impl ReferenceCase {
         let test_out = format!(r"{base}\out\test");
         let reference_input = format!(r"{base}\reference");
         let op = match request["op"].as_str().unwrap() {
-            "exec" => match args["args"][0].as_str().unwrap() {
+            "exec" => match args["args"][0].as_str().unwrap_or("") {
                 "--reference-identity" => {
                     assert_eq!(args["path"], PROBE);
                     assert_eq!(args["args"], json!(["--reference-identity", "warp"]));
-                    assert_eq!(args["session"], "system");
+                    assert_eq!(args["session"], self.session());
                     "identity"
                 }
                 "--create-output-dir" | "--list-output-files" => {
@@ -153,15 +207,15 @@ impl ReferenceCase {
                         "create-restore"
                     }
                 }
-                "--size" => {
+                "--size" | "--reference" | "" => {
                     assert_eq!(args["path"], PROBE);
-                    assert_eq!(args["session"], "system");
-                    if args["args"] == json!(["--size", "4", "--reference", "warp"]) {
-                        assert!(self != Self::Hit, "cache hit executed the measured reference");
+                    assert_eq!(args["session"], self.session());
+                    if args["args"] == json!(self.reference_args()) {
+                        assert!(!self.hit(), "cache hit executed the measured reference");
                         assert_eq!(args["env"], json!({"ROUNDS_OUT_DIR":reference_out}));
                         "measure-reference"
                     } else {
-                        assert_eq!(args["args"], json!(["--size", "4"]));
+                        assert_eq!(args["args"], json!(self.primary_args()));
                         assert_eq!(
                             args["env"],
                             json!({"ROUNDS_OUT_DIR":test_out,"ROUNDS_REFERENCE_DIR":reference_input})
@@ -174,14 +228,14 @@ impl ReferenceCase {
             "get" => {
                 assert_eq!(
                     *args,
-                    json!({"guest_path":format!(r"{reference_out}\images\frame.bin"),"max_bytes":FILE.len()})
+                    json!({"guest_path":format!(r"{reference_out}\{}", self.file_path().replace('/', "\\")),"max_bytes":FILE.len()})
                 );
                 "download"
             }
             "put" => {
                 assert_eq!(
                     *args,
-                    json!({"guest_path":format!(r"{reference_input}\images\frame.bin"),"bytes":FILE.len(),"sha256":crate::sha256(FILE).unwrap()})
+                    json!({"guest_path":format!(r"{reference_input}\{}", self.file_path().replace('/', "\\")),"bytes":FILE.len(),"sha256":crate::sha256(FILE).unwrap()})
                 );
                 "restore"
             }
@@ -218,7 +272,7 @@ fn replay(state: &State, case: ReferenceCase) -> Document {
     if case != ReferenceCase::NoIdentity {
         calls.push("registry_get");
     }
-    if case != ReferenceCase::Hit {
+    if !case.hit() {
         calls.extend([
             "exec",
             "create-reference",
@@ -244,6 +298,9 @@ fn replay(state: &State, case: ReferenceCase) -> Document {
     }
     let mut expected = NORMAL.to_vec();
     expected.splice(13..14, calls);
+    if case.interactive() {
+        expected[12] = "desktop";
+    }
     check_run_in_state(
         state,
         Case::Reference(case),
@@ -368,5 +425,39 @@ fn reference_run_truncation_retains_partial_streams_without_publishing() {
             }
         }
         assert!(!state.path("artifacts/references").unwrap().exists());
+    });
+}
+
+#[test]
+fn interactive_reference_files_miss_then_hit_restore_exact_digest() {
+    with_run_state(|state| {
+        let miss = replay(state, ReferenceCase::InteractiveMiss);
+        let hit = replay(state, ReferenceCase::InteractiveHit);
+        let key = ReferenceCase::InteractiveMiss.expected_key();
+        for (result, reused) in [(miss, false), (hit, true)] {
+            let test = &result.run_block().unwrap().tests[0];
+            assert_eq!(test.reference.capture_key.as_deref(), Some(key.as_str()));
+            assert_eq!(test.reference.reused, reused);
+            assert_eq!(
+                result.binding_block().unwrap().reference_capture_keys,
+                std::slice::from_ref(&key)
+            );
+            assert_eq!(
+                test.judged_lines[0].reference_line.as_deref(),
+                Some("RESULT reference files PASS")
+            );
+        }
+        let entry = reference_cache::lookup(state, &key).unwrap().unwrap();
+        assert_eq!(entry.capture.stdout, FILES_PASS);
+        assert_eq!(
+            crate::sha256_file(entry.files.join("reference.bin")).unwrap(),
+            crate::sha256(FILE).unwrap()
+        );
+        assert_eq!(
+            fs::read_dir(state.path("artifacts/references").unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
     });
 }
