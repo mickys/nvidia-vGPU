@@ -13,6 +13,17 @@ pub enum WorkerMessage {
     Failed(String),
 }
 
+impl WorkerMessage {
+    pub fn failed(context: &str, error: impl std::fmt::Display) -> Self {
+        Self::Failed(format!("{context}: {error}"))
+    }
+}
+
+pub fn with_worker_exit(mut error: Failure, exit_code: Option<u32>) -> Failure {
+    error.detail = serde_json::json!({ "exit_code": exit_code });
+    error
+}
+
 /// Take the privileged sample before acknowledging the step to the worker.
 pub fn record_step(
     mut step: ShellStep,

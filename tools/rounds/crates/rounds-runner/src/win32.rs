@@ -424,28 +424,92 @@ mod process {
             session: u32,
             boot_id: &str,
         ) -> Result<rounds_core::collectors::dwm_soak::managed::ShellObservation, Failure> {
-            use rounds_core::collectors::dwm_soak::managed::ShellObservation;
-            use rounds_runner::dwm::shell::{WorkerMessage, record_step, shell_receipt};
-
             let (name, pipe) = new_pipe()?;
             let (worker, pid) = spawn(token, &name, "--dwm-shell-worker")?;
-            connect_nowait(&pipe, &worker.0, pid, started, limit)?;
-            let reader = DeadlineReader {
-                pipe: File::from(pipe),
-                started,
-                limit,
+            connect(&pipe, &worker.0, pid, started, limit).map_err(|error| {
+                if error.code == ErrorCode::Io {
+                    rounds_runner::dwm::shell::with_worker_exit(error, worker_exit_code(&worker.0, started, limit))
+                } else {
+                    error
+                }
+            })?;
+            std::thread::scope(|scope| {
+                let (done, result) = std::sync::mpsc::sync_channel(1);
+                let process = &worker.0;
+                scope.spawn(move || {
+                    let _ = done.send(exchange_dwm(
+                        File::from(pipe),
+                        process,
+                        started,
+                        limit,
+                        duration_ms,
+                        session,
+                        boot_id,
+                    ));
+                });
+                let reply = rounds_runner::portable::wait_managed(
+                    &result,
+                    || {
+                        if stopped() {
+                            Duration::ZERO
+                        } else {
+                            limit.saturating_sub(started.elapsed())
+                        }
+                    },
+                    || Ok(()),
+                );
+                // Closing the peer on timeout unblocks the synchronous exchange before join.
+                if reply.is_err() {
+                    // SAFETY: this is the owned console worker process.
+                    unsafe { TerminateProcess(worker.0.as_raw_handle(), 1) };
+                }
+                match reply {
+                    Err(error) if error.code == ErrorCode::Timeout => Err(expired()),
+                    result => result?,
+                }
+            })
+        }
+
+        fn worker_exit_code(process: &OwnedHandle, started: Instant, limit: Duration) -> Option<u32> {
+            let wait = limit.saturating_sub(started.elapsed()).min(Duration::from_millis(100));
+            let handle = process.as_raw_handle();
+            let mut code = 0;
+            // SAFETY: the worker handle is live and code is writable. Query only after exit.
+            unsafe {
+                (WaitForSingleObject(handle, wait.as_millis() as u32) == 0
+                    && GetExitCodeProcess(handle, &mut code) != 0)
+                    .then_some(code)
+            }
+        }
+
+        fn exchange_dwm(
+            pipe: File,
+            process: &OwnedHandle,
+            started: Instant,
+            limit: Duration,
+            duration_ms: u64,
+            session: u32,
+            boot_id: &str,
+        ) -> Result<rounds_core::collectors::dwm_soak::managed::ShellObservation, Failure> {
+            use rounds_core::collectors::dwm_soak::managed::ShellObservation;
+            use rounds_runner::dwm::shell::{WorkerMessage, record_step, shell_receipt, with_worker_exit};
+
+            let pipe_failure = |call, error| {
+                with_worker_exit(
+                    win32_call(call, error).into(),
+                    worker_exit_code(process, started, limit),
+                )
             };
-            let mut reader = reader.take(MAX_OUTPUT as u64);
-            send_json(&mut reader.get_mut().pipe, &duration_ms)?;
+            let mut reader = pipe.take(MAX_OUTPUT as u64);
+            send_json(reader.get_mut(), &duration_ms)
+                .map_err(|error| pipe_failure("write --dwm-shell-worker duration", error))?;
             let mut steps = Vec::new();
             loop {
                 match recv_json(&mut reader).map_err(|error| {
-                    if give_up(started, limit) {
-                        expired()
-                    } else if reader.limit() == 0 {
+                    if reader.limit() == 0 {
                         Failure::new(ErrorCode::Io, "DWM shell worker output exceeds cap")
                     } else {
-                        win32_call("read --dwm-shell-worker pipe", error).into()
+                        pipe_failure("read --dwm-shell-worker pipe", error)
                     }
                 })? {
                     WorkerMessage::Step(step) => {
@@ -453,7 +517,8 @@ mod process {
                         if give_up(started, limit) {
                             return Err(expired());
                         }
-                        send_json(&mut reader.get_mut().pipe, &())?;
+                        send_json(reader.get_mut(), &())
+                            .map_err(|error| pipe_failure("write --dwm-shell-worker acknowledgement", error))?;
                     }
                     WorkerMessage::Finished { elapsed_ms, session_id } => {
                         if give_up(started, limit) {
@@ -468,9 +533,10 @@ mod process {
                         );
                     }
                     WorkerMessage::Failed(message) => {
-                        let mut error = Failure::new(ErrorCode::ToolFailed, format!("--dwm-shell-worker: {message}"));
-                        error.detail = json!({"exit_code":1});
-                        return Err(error);
+                        return Err(with_worker_exit(
+                            Failure::new(ErrorCode::ToolFailed, format!("--dwm-shell-worker: {message}")),
+                            worker_exit_code(process, started, limit),
+                        ));
                     }
                 }
             }
@@ -677,6 +743,34 @@ mod process {
             worker_kind(name, parent, "--dwm-shell-worker")
         }
 
+        fn run_dwm_worker(pipe: &mut File) -> io::Result<()> {
+            use rounds_runner::dwm::shell::WorkerMessage;
+
+            let result = (|| {
+                let panic_pipe = pipe
+                    .try_clone()
+                    .map_err(|error| win32_call("clone worker pipe", error))?;
+                std::panic::set_hook(Box::new(move |info| {
+                    let _ = send_json(&mut &panic_pipe, &WorkerMessage::failed("panic", info));
+                }));
+                let job = own_console_tree().map_err(|error| win32_call("own_console_tree", error))?;
+                // Keep the job open until the reply has been written. Closing it also
+                // terminates this process, which is itself a member.
+                Ok::<_, io::Error>((job, crate::win32::dwm::shell_worker(pipe)))
+            })();
+            let (_job, reply) = match result {
+                Ok((job, reply)) => (Some(job), reply),
+                Err(error) => (None, Err(error)),
+            };
+            match reply {
+                Ok(message) => send_json(pipe, &message),
+                Err(error) => {
+                    send_json(pipe, &WorkerMessage::Failed(error.to_string()))?;
+                    Err(error)
+                }
+            }
+        }
+
         fn worker_kind(name: &str, parent: &str, mode: &str) -> io::Result<()> {
             let expected = parent.parse::<u32>().map_err(io::Error::other)?;
             let nonce = name
@@ -699,7 +793,8 @@ mod process {
             })?;
             let mut server = 0;
             // SAFETY: the named pipe is live and server is a writable process ID.
-            checked(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) })?;
+            checked(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) })
+                .map_err(|error| win32_call("GetNamedPipeServerProcessId", error))?;
             if server != expected {
                 return Err(io::Error::other("interactive pipe server PID mismatch"));
             }
@@ -709,10 +804,10 @@ mod process {
                 let result = input_desktop().map_err(|error| error.to_string());
                 return send_json(&mut pipe, &result);
             }
-            let _session_job = own_console_tree()?;
             if mode == "--dwm-shell-worker" {
-                return crate::win32::dwm::shell_worker(&mut pipe);
+                return run_dwm_worker(&mut pipe);
             }
+            let _session_job = own_console_tree()?;
             if mode == "--managed-worker" {
                 return super::managed::run(&mut pipe);
             }
