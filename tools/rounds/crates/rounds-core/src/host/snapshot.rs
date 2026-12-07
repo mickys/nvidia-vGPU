@@ -23,6 +23,36 @@ pub fn apply(
     slot: &str,
     key: &str,
 ) -> io::Result<bool> {
+    apply_with_exchange(commands, root, journal, action, slot, key, exchange_dirs)
+}
+
+fn exchange_dirs(stage: &Path, dir: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return crate::sys_unix::rename_exchange(stage, dir).map_err(|error| {
+        if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            refuse(format!(
+                "snapshot restore requires atomic directory exchange (renameat2 RENAME_EXCHANGE): {error}"
+            ))
+        } else {
+            io::Error::other(format!("snapshot directory exchange failed: {error}"))
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (stage, dir);
+        Err(refuse("snapshot restore requires Linux atomic directory exchange"))
+    }
+}
+
+fn apply_with_exchange(
+    commands: &mut impl Commands,
+    root: &Path,
+    journal: &mut Journal,
+    action: Action,
+    slot: &str,
+    key: &str,
+    exchange: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid snapshot key"));
     }
@@ -121,26 +151,7 @@ pub fn apply(
                     json!({"resetting":true,"restoring_snapshot":true}),
                 )?;
                 check_stage(&stage, &stage_handle)?;
-                let exchange = commands.run_with_timeout(
-                    &[
-                        "mv",
-                        "--exchange",
-                        "--no-copy",
-                        "-T",
-                        "--",
-                        stage.to_str().ok_or_else(|| refuse("invalid restore staging path"))?,
-                        dir.to_str().ok_or_else(|| refuse("invalid slot path"))?,
-                    ],
-                    Duration::from_secs(30),
-                )?;
-                if super::command_exit(&exchange, &["mv"])? != 0 {
-                    let detail = exchange.stderr.as_deref().unwrap_or_default();
-                    return Err(io::Error::other(format!(
-                        "snapshot directory exchange failed: {}",
-                        detail.trim()
-                    )));
-                }
-                Ok(())
+                exchange(&stage, &dir)
             })();
             if let Err(error) = exchanged {
                 discard_restore_stage(&dir, &stage)?;
@@ -281,7 +292,7 @@ fn discard_restore_stage(dir: &Path, stage: &Path) -> io::Result<()> {
     if !stage.symlink_metadata()?.is_dir() {
         return remove(stage);
     }
-    // Fence any surviving exchange helper before rolling back. After a successful
+    // Fence any exchange helper left by an older binary before rolling back. After a successful
     // exchange the old slot has no carried directories, so there is nothing to move.
     let (retired, _) = create_stage(dir)?;
     fs::rename(stage, &retired)?;
@@ -423,15 +434,6 @@ mod tests {
                     }
                     ""
                 }
-                ["mv", "--exchange", "--no-copy", "-T", "--", stage, slot] => {
-                    let status = std::process::Command::new("mv")
-                        .args(["--exchange", "--no-copy", "-T", "--", stage, slot])
-                        .status()?;
-                    if !status.success() {
-                        return Err(io::Error::other("test directory exchange failed"));
-                    }
-                    ""
-                }
                 _ => panic!("unexpected command {argv:?}"),
             };
             Ok(Exchange {
@@ -530,6 +532,45 @@ mod tests {
         assert_eq!(fs::read(&media).unwrap(), b"trial media");
         assert_eq!(fs::read(root.join("ledger.jsonl")).unwrap(), ledger);
         assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
+        let error = apply_with_exchange(
+            &mut Fake::default(),
+            &root,
+            &mut journal,
+            Action::Restore,
+            "c01",
+            &key,
+            |stage, _| {
+                assert!(!media.exists());
+                // The kernel refuses an exchange of a directory with its own subdirectory.
+                exchange_dirs(stage, &stage.join("media"))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("requires atomic directory exchange"),
+            "{error}"
+        );
+        assert_eq!(inventory(&slot).unwrap(), current);
+        assert_eq!(fs::read(&media).unwrap(), b"trial media");
+        assert_eq!(journal.state["child/rounds/c01"]["restoring_snapshot"], true);
+        assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
+        let error = apply_with_exchange(
+            &mut Fake::default(),
+            &root,
+            &mut journal,
+            Action::Restore,
+            "c01",
+            &key,
+            |stage, dir| {
+                exchange_dirs(stage, dir)?;
+                exchange_dirs(stage, dir)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("checksum"), "{error}");
+        assert_eq!(journal.state["child/rounds/c01"]["restoring_snapshot"], true);
+        discard_stage(&slot).unwrap();
+        assert_eq!(fs::read(&media).unwrap(), b"trial media");
         let manifest = read_manifest(&snapshot, &journal.state[&format!("snapshot/{key}")]).unwrap();
         let (stage, _) = create_stage(&slot).unwrap();
         prepare_restore(&mut Fake::default(), &slot, &snapshot, &stage, &manifest).unwrap();
@@ -537,8 +578,11 @@ mod tests {
         discard_stage(&slot).unwrap();
         assert_eq!(fs::read(&media).unwrap(), b"trial media");
         assert_eq!(slot.parent().unwrap().read_dir().unwrap().count(), 1);
+        use std::os::unix::fs::MetadataExt;
+        let old_slot = slot.metadata().unwrap().ino();
         let lock = lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).unwrap();
         assert!(act(&mut journal, Action::Restore).unwrap());
+        assert_ne!(slot.metadata().unwrap().ino(), old_slot);
         assert_eq!(inventory(&slot).unwrap(), inventory(&snapshot).unwrap());
         assert_eq!(fs::read(&media).unwrap(), b"trial media");
         assert!(lifecycle::lock(&slot.join("slot.json"), Duration::ZERO, &|| false).is_err());
