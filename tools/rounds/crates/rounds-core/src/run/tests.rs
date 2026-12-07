@@ -171,6 +171,8 @@ impl Q {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Case {
     Staging,
+    SupportMismatch,
+    MissingSupport,
     Firefox(&'static str),
     Reference(ReferenceCase),
     Qualification(Q),
@@ -215,6 +217,14 @@ const STAGED_FILES: &[&str] = &[
     "package/osvgpu-vulkan-x64.json",
     "package/osvgpu-vulkan-icd.dll",
 ];
+
+const SUPPORT: &str = "tests/vertex.spv";
+
+impl Case {
+    fn stages_test_files(self) -> bool {
+        matches!(self, Self::Staging | Self::SupportMismatch | Self::MissingSupport)
+    }
+}
 
 fn stage_path(job: &str, path: &str) -> String {
     format!(r"W:\rounds\media\{job}\{}", path.replace('/', r"\"))
@@ -318,7 +328,12 @@ impl Write for Replay<'_> {
                     "put" => {
                         let id = request["id"].as_u64().unwrap() as usize;
                         let test = format!("tests/{PROGRAM}");
-                        let path = STAGED_FILES.iter().copied().chain([test.as_str()]).nth(id - 1).unwrap();
+                        let path = STAGED_FILES
+                            .iter()
+                            .copied()
+                            .chain([test.as_str(), SUPPORT])
+                            .nth(id - 1)
+                            .unwrap();
                         let bytes = staged_bytes(path);
                         assert_eq!(
                             request["args"],
@@ -328,12 +343,11 @@ impl Write for Replay<'_> {
                         );
                     }
                     "ringlog" => assert_eq!(request["args"]["package_guest_dir"], stage_path(job, "package")),
-                    "hash" => assert!(
-                        request["args"]["guest_paths"]
-                            .as_array()
-                            .unwrap()
-                            .contains(&json!(stage_path(job, &format!("tests/{PROGRAM}"))))
-                    ),
+                    "hash" => {
+                        let paths = request["args"]["guest_paths"].as_array().unwrap();
+                        assert!(paths.contains(&json!(stage_path(job, &format!("tests/{PROGRAM}")))));
+                        assert!(paths.contains(&json!(stage_path(job, SUPPORT))));
+                    }
                     _ => {}
                 }
             }
@@ -461,6 +475,9 @@ impl Write for Replay<'_> {
                     self.staging_job
                         .map_or_else(|| PROBE.into(), |job| stage_path(job, &format!("tests/{PROGRAM}")))
                 );
+                if let Some(job) = self.staging_job {
+                    assert_eq!(request["args"]["cwd"], stage_path(job, "tests"));
+                }
                 assert_eq!(request["args"]["session"], "system");
                 assert_eq!(request["timeout_ms"], 600_000);
             }
@@ -596,14 +613,15 @@ impl<'a> Backend for &'a Fake<'a> {
             guest_directory: GUEST_PACKAGE.into(),
             test_paths: [(test, guest_path.into())].into(),
         };
-        if self.case == Case::Staging {
+        if self.case.stages_test_files() {
             package.guest_directory.clear();
             package.test_paths.clear();
             let test = format!("tests/{PROGRAM}");
             package.artifact.files = STAGED_FILES
                 .iter()
                 .copied()
-                .chain([test.as_str(), "tests/unselected.exe"])
+                .chain([test.as_str(), "tests/unselected.exe", SUPPORT])
+                .filter(|&path| self.case != Case::MissingSupport || path != SUPPORT)
                 .map(|path| {
                     let bytes = staged_bytes(path);
                     self.state.write(package.directory.join(path), bytes)?;
@@ -666,7 +684,7 @@ impl<'a> Backend for &'a Fake<'a> {
         package: &mut Package,
         runner: &mut Client<Self::Transport>,
     ) -> io::Result<()> {
-        if self.case == Case::Staging {
+        if self.case.stages_test_files() {
             staging::stage(state, job_id, plan, package, runner)?;
         }
         Ok(())
@@ -1013,11 +1031,11 @@ impl<'a> Backend for &'a Fake<'a> {
                 "boot_id":if firefox.is_some() { boot_id } else { format!("{hello_boot:032x}") },"session_ids":{"console":1},"work_volume":"W",
             }),
         );
-        let staging = self.case == Case::Staging;
+        let staging = self.case.stages_test_files();
         let mut next = 1;
         if staging && boot == 0 {
             let test = format!("tests/{PROGRAM}");
-            for path in STAGED_FILES.iter().copied().chain([test.as_str()]) {
+            for path in STAGED_FILES.iter().copied().chain([test.as_str(), SUPPORT]) {
                 let bytes = staged_bytes(path);
                 reply(
                     &mut wire,
@@ -1133,6 +1151,11 @@ impl<'a> Backend for &'a Fake<'a> {
                         files.push(file);
                     }
                     files.push(hash_file(&test)?);
+                    let mut support = hash_file(SUPPORT)?;
+                    if self.case == Case::SupportMismatch {
+                        support["sha256"] = json!("f".repeat(64));
+                    }
+                    files.push(support);
                     json!(files)
                 } else {
                     json!([{"path":sys,"bytes":1,"sha256":sys_digest},{"path":PROBE,"bytes":1,"sha256":probe_digest},{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST},{"path":umd,"bytes":1,"sha256":DIGEST}])
@@ -1570,6 +1593,16 @@ fn check_run_in_state(
         .unwrap()
         .remove("default")
         .unwrap();
+    if case.stages_test_files() {
+        let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
+        let text = concat!(
+            include_str!("../../../../../../windrivers2/tests/d3d11-bgra-vertex.test.toml"),
+            "\nsupport_files = [\"vertex.spv\"]\n"
+        );
+        let profiles = crate::profile::Profiles::load(&source.join("windrivers2")).unwrap();
+        *manifest = TestManifest::parse(&PathBuf::from(format!("{TEST}.test.toml")), text, &profiles).unwrap();
+        *digest = crate::sha256(text.as_bytes()).unwrap();
+    }
     #[cfg(target_os = "linux")]
     if matches!(case, Case::Firefox(_)) {
         plan = firefox_plan_from_tree(state, &state.tmp().with_file_name("src"));
@@ -1859,7 +1892,7 @@ collectors = ["dwm_soak"]
         }
     }
 
-    if case != Case::Qualification(Q::FlipStuck) {
+    if !matches!(case, Case::Qualification(Q::FlipStuck) | Case::MissingSupport) {
         assert_eq!(fs::read(path.join("evidence/host/qemu.log")).unwrap(), b"fake host log");
     }
     if case == Case::Qualification(Q::PaintPrelaunch) {
@@ -2659,7 +2692,7 @@ fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
     let mut cold_calls = NORMAL.to_vec();
     cold_calls.insert(2, "reset");
     let install = cold_calls.iter().position(|op| *op == "install").unwrap();
-    cold_calls.splice(install..install, ["put"; STAGED_FILES.len() + 1]);
+    cold_calls.splice(install..install, ["put"; STAGED_FILES.len() + 2]);
     check_run(
         Case::Staging,
         Status::Pass,
@@ -2669,7 +2702,7 @@ fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
         ("b0003", true, Some(&cache)),
     );
     let mut warm_calls = vec!["artifact", "prepare", "restore", "Start", "hello"];
-    warm_calls.extend(["put"; STAGED_FILES.len() + 1]);
+    warm_calls.extend(["put"; STAGED_FILES.len() + 2]);
     warm_calls.extend([
         "driver_files",
         "hash",
@@ -2689,6 +2722,62 @@ fn stages_published_package_and_selected_test_on_cold_and_restored_paths() {
         ("b0003", false, Some(&cache)),
     );
     assert!(warm.run_block().unwrap().snapshot.unwrap().used);
+    let binding = warm.binding_block().unwrap();
+    let support = binding
+        .binaries
+        .iter()
+        .find(|row| row.role == result::BinaryRole::SupportFile)
+        .unwrap();
+    assert_eq!(
+        support.guest_path.as_deref(),
+        Some(stage_path(&warm.job_id, SUPPORT).as_str())
+    );
+    assert_eq!(support.expected_sha256, crate::sha256(staged_bytes(SUPPORT)).unwrap());
+    assert!(support.r#match);
+}
+
+#[test]
+fn rejects_missing_support_file_before_guest_preparation() {
+    let result = check_run(
+        Case::MissingSupport,
+        Status::Infra,
+        TestStatus::NotRun,
+        &[],
+        &["artifact"],
+        ("b0003", false, None),
+    );
+    assert!(result.summary.contains(SUPPORT), "{}", result.summary);
+}
+
+#[test]
+fn rejects_support_hash_mismatch_before_exec() {
+    let cache = Mutex::new([snapshot_key(DIGEST, "b0003").unwrap()].into());
+    let mut calls = vec!["artifact", "prepare", "restore", "Start", "hello"];
+    calls.extend(["put"; STAGED_FILES.len() + 2]);
+    calls.extend(["driver_files", "hash", "ringlog", "Stop", "PullEvidence"]);
+    let result = check_run(
+        Case::SupportMismatch,
+        Status::Invalid,
+        TestStatus::NotRun,
+        &[],
+        &calls,
+        ("b0003", false, Some(&cache)),
+    );
+    let binding = result.binding_block().unwrap();
+    let support = binding
+        .binaries
+        .iter()
+        .find(|row| row.role == result::BinaryRole::SupportFile)
+        .unwrap();
+    assert_eq!(support.sha256.as_deref(), Some("f".repeat(64).as_str()));
+    assert!(!support.r#match);
+    assert!(
+        binding
+            .binaries
+            .iter()
+            .filter(|row| row.role != result::BinaryRole::SupportFile)
+            .all(|row| row.r#match)
+    );
 }
 
 #[test]
@@ -3174,6 +3263,43 @@ EXIT 0
 #[test]
 fn preflight_refuses_unreviewed_risky_tree() {
     check_refusal(true);
+}
+
+#[test]
+fn pinned_artifact_without_support_file_refuses_during_preflight() {
+    with_run_state(|state| {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4).unwrap();
+        let profile = "vulkan-large-framebuffer";
+        let plan = plans(
+            source,
+            Selection::Tests("vulkan-large-framebuffer-installed"),
+            None,
+            false,
+        )
+        .unwrap()
+        .remove(profile)
+        .unwrap();
+        let fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+        let mut spec = Pending::from(&fixture);
+        spec.inputs.profile = Some(profile.into());
+        state
+            .json(
+                format!("artifacts/{DIGEST}/manifest.json"),
+                &json!({
+                    "schema":"rounds.artifact/1", "key":DIGEST, "key_text":"", "tree":spec.inputs.tree, "commit":null,
+                    "profile":{"name":profile}, "toolchain":spec.inputs.toolchain, "recipe":1, "source_date_epoch":0,
+                    "versions":{}, "files":[], "build_log":{}, "built_utc":utc_now(), "duration_ms":0
+                }),
+            )
+            .unwrap();
+        let refusal = check_pinned_artifact(state, &spec, &plan, DIGEST).unwrap_err();
+        assert_eq!(refusal.code, 2);
+        assert!(
+            refusal.reason.contains("tests/uniform-range-fragment.spv"),
+            "{}",
+            refusal.reason
+        );
+    });
 }
 
 #[test]

@@ -77,6 +77,31 @@ fn rejects_invalid_fields() {
 }
 
 #[test]
+fn support_files_default_to_empty_and_require_plain_distinct_names() {
+    let profiles = Profiles::load(&windrivers()).unwrap();
+    let path = Path::new("d3d11-bgra-vertex.test.toml");
+    assert!(
+        TestManifest::parse(path, REAL_MANIFEST, &profiles)
+            .unwrap()
+            .support_files
+            .is_empty()
+    );
+    for entries in [
+        r#"["../shader.spv"]"#,
+        r#"["dir/shader.spv"]"#,
+        r#"['dir\shader.spv']"#,
+        r#"["C:shader.spv"]"#,
+        r#"["."]"#,
+        r#"["shader.spv", "SHADER.spv"]"#,
+        r#"["test_d3d11_bgra_vertex.exe"]"#,
+    ] {
+        let text = format!("{REAL_MANIFEST}\nsupport_files = {entries}");
+        let error = TestManifest::parse(path, &text, &profiles).unwrap_err();
+        assert!(error.to_string().contains("support_files"), "{error}");
+    }
+}
+
+#[test]
 fn repository_plan_inputs_are_valid_and_ordered() {
     let root = windrivers();
     let inputs = load_plan_inputs(&root).unwrap();
@@ -88,12 +113,26 @@ fn repository_plan_inputs_are_valid_and_ordered() {
     let build = Path::new("gate-build");
     let mut goals = Vec::new();
     check_manifests(&root, build, |test, goal| {
-        assert_eq!(goal, build.join(test.program.as_deref().unwrap()));
+        assert!(test.make_targets(build).any(|target| target == goal));
         goals.push(goal.to_path_buf());
         Ok::<(), &str>(())
     })
     .unwrap();
-    assert_eq!(goals.len(), inputs.iter().filter(|test| test.program.is_some()).count());
+    assert_eq!(
+        goals.len(),
+        inputs
+            .iter()
+            .map(|test| usize::from(test.program.is_some()) + test.support_files.len())
+            .sum::<usize>()
+    );
+    for name in [
+        "vertex.spv",
+        "uniform.spv",
+        "uniform-range-fragment.spv",
+        "uniform-tail-fragment.spv",
+    ] {
+        assert!(goals.contains(&build.join("vulkan-raster-replay").join(name)));
+    }
     let failure = check_manifests(&root, build, |_, _| Err("no rule to make target")).unwrap_err();
     assert!(failure.to_string().contains("no rule to make target"));
 }

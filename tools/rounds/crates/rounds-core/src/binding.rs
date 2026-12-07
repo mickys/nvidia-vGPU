@@ -44,6 +44,7 @@ impl HashFile {
 pub struct TestBinary<'a> {
     pub artifact_path: &'a str,
     pub guest_path: &'a str,
+    pub support: bool,
 }
 
 pub struct Inputs<'a> {
@@ -155,9 +156,14 @@ pub fn check(input: Inputs<'_>) -> io::Result<Check> {
             file.path == test.artifact_path
                 && file.role == "test"
                 && file.path.starts_with("tests/")
-                && file.path.ends_with(".exe")
+                && (test.support || file.path.ends_with(".exe"))
         })?;
-        add(BinaryRole::Exe, Some(test.guest_path), file);
+        let role = if test.support {
+            BinaryRole::SupportFile
+        } else {
+            BinaryRole::Exe
+        };
+        add(role, Some(test.guest_path), file);
     }
 
     let runner_sha256 = &input.hello.runner_sha256;

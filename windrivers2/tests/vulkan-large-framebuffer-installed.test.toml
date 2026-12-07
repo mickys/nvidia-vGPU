@@ -1,6 +1,7 @@
 schema = 1
 name = "vulkan-large-framebuffer-installed"
 program = "test_vulkan_large_framebuffer.exe"
+support_files = ["vertex.spv", "uniform.spv", "uniform-range-fragment.spv", "uniform-tail-fragment.spv"]
 profile = "vulkan-large-framebuffer"
 session = "system"
 reference = "none"

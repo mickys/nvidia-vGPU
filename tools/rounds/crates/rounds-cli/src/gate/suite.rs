@@ -365,7 +365,17 @@ fn run_checked_out(
                 &src.join("windrivers2"),
                 &work.suite_dir.join("build"),
                 |_, target| {
-                    let args = ["-n".into(), target.as_os_str().to_owned()];
+                    let mut args = vec!["-n".into(), target.as_os_str().to_owned()];
+                    if target.parent()
+                        == Some(
+                            work.suite_dir
+                                .join("build")
+                                .join(rounds_core::manifests::SPIRV_MAKE_DIR)
+                                .as_path(),
+                        )
+                    {
+                        args.push(rounds_core::manifests::SPIRV_MAKE_OVERRIDE.into());
+                    }
                     let driver = open_driver(work)?;
                     let mut make = driver_make(work, &driver, &args, &exe, false)?;
                     match deadline_status(

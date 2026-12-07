@@ -55,6 +55,13 @@ impl Plan {
             .filter_map(|(test, _)| test.program.as_deref())
             .collect()
     }
+
+    fn support_files(&self) -> BTreeSet<String> {
+        self.manifests
+            .values()
+            .flat_map(|(test, _)| test.support_paths().map(|(_, path)| path))
+            .collect()
+    }
 }
 
 /// Resolve all selections before submitting any job. Prerequisites remain in
@@ -397,7 +404,7 @@ impl<B: Backend> Dispatcher<'_, B> {
         crate::risk::check_run_allowed(self.state, &spec.inputs.tree, base, self.plan.profile.risk())?;
         if let Some(key) = spec.request.get("artifact_key") {
             let key = key.as_str().ok_or_else(|| refuse("invalid pinned artifact key"))?;
-            check_pinned_artifact(self.state, spec, key)?;
+            check_pinned_artifact(self.state, spec, self.plan, key)?;
         }
         if !self.backend.gate_passed(spec)? {
             return Err(refuse("tree has no current gate pass"));
@@ -409,14 +416,15 @@ impl<B: Backend> Dispatcher<'_, B> {
     }
 }
 
-fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(), crate::work::Error> {
+fn check_pinned_artifact(state: &State, spec: &Pending, plan: &Plan, key: &str) -> Result<(), crate::work::Error> {
     let refuse = |reason: String| crate::work::Error::new(2, reason);
     if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(refuse("invalid pinned artifact key".into()));
     }
-    let path = state.path(format!("artifacts/{key}/manifest.json"))?;
+    let directory = state.path(format!("artifacts/{key}"))?;
     let artifact: Artifact = serde_json::from_slice(
-        &fs::read(path).map_err(|error| refuse(format!("cannot read pinned artifact {key}: {error}")))?,
+        &fs::read(directory.join("manifest.json"))
+            .map_err(|error| refuse(format!("cannot read pinned artifact {key}: {error}")))?,
     )
     .map_err(|error| refuse(format!("invalid pinned artifact {key}: {error}")))?;
     binding::require_requested_tree(&artifact, &spec.inputs.tree).map_err(|error| refuse(error.to_string()))?;
@@ -427,6 +435,17 @@ fn check_pinned_artifact(state: &State, spec: &Pending, key: &str) -> Result<(),
         return Err(refuse(
             "pinned artifact does not match the requested key, profile or toolchain".into(),
         ));
+    }
+    require_support_files(plan, &artifact, &directory).map_err(|error| refuse(error.to_string()))?;
+    Ok(())
+}
+
+fn require_support_files(plan: &Plan, artifact: &Artifact, directory: &Path) -> io::Result<()> {
+    for name in plan.support_files() {
+        let file = staging::test_file(artifact, &format!("tests/{name}"))?;
+        if !fs::symlink_metadata(directory.join(&file.path)).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(invalid(format!("artifact is missing {}", file.path)));
+        }
     }
     Ok(())
 }
@@ -718,6 +737,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if package.artifact.profile["name"].as_str() != inputs.profile.as_deref() {
             return Err(StepError::infra("artifact profile differs from requested profile"));
         }
+
+        require_support_files(self.dispatch.plan, &package.artifact, &package.directory)?;
 
         self.job.catch_up_host_journal()?;
         self.boundary("child-prepare")?;
@@ -1032,14 +1053,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .plan
             .programs()
             .into_iter()
-            .map(|program| {
+            .map(|program| (program.to_owned(), false))
+            .chain(self.dispatch.plan.support_files().into_iter().map(|file| (file, true)))
+            .map(|(name, support)| {
                 let (artifact_path, guest_path) = package
                     .test_paths
-                    .get_key_value(&format!("tests/{program}"))
-                    .ok_or_else(|| invalid(format!("missing staged test {program}")))?;
+                    .get_key_value(&format!("tests/{name}"))
+                    .ok_or_else(|| invalid(format!("missing staged test {name}")))?;
                 Ok(TestBinary {
                     artifact_path,
                     guest_path,
+                    support,
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -1196,7 +1220,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         measured.legacy_exit_line = Some(true);
         let identity = reference_identity::resolve(self.runner()?, path, manifest.reference, manifest.session)?;
         let state = self.dispatch.state;
-        let key = if let Some(identity) = identity {
+        let key = if let Some(identity) = identity.filter(|_| manifest.support_files.is_empty()) {
             let binary = package
                 .artifact
                 .files

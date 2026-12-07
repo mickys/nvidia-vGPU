@@ -3813,6 +3813,12 @@ test = "c-tests::test_fence::test_fence_wrap"          # must fail with the muta
 
 ### 6.9 Test manifest, `windrivers2/tests/<name>.test.toml` (PT-20)
 
+**Support files (owner 2026-12-07).** Optional `support_files` defaults to an empty list of plain filenames.
+The build makes each file and includes it with its SHA-256 in the artifact beside the executable (4.3).
+Runs require the files before guest preparation and stage them through the same transfer as the executable (4.9).
+The binding records them with role `support-file` and treats a hash mismatch like an executable mismatch.
+The executable runs from its directory. Tests with support files measure references without reusing executable-only cache keys.
+
 The first example is a real manifest (PT-20-1, `windrivers2/tests/d3d11-bgra-vertex.test.toml`), checked against
 `windrivers2/tests/test_d3d11_bgra_vertex.cpp`, which opens WARP itself and compares six pictures in the process:
 
