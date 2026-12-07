@@ -288,17 +288,19 @@ fn start(
         if class == Class::Admission {
             boot.attempts.pop();
             state.json(&path, &boot)?;
+            let last_detail = &reply.as_ref().unwrap().data["admission"];
             let at = utc_now();
             if let Some(index) = admission_wait {
                 let detail = &mut outcome.events[index].detail;
                 detail["last_utc"] = json!(at);
+                detail["last_detail"] = last_detail.clone();
                 detail["count"] = json!(detail["count"].as_u64().unwrap() + 1);
             } else {
                 admission_wait = Some(outcome.events.len());
                 outcome.events.push(event(
                     class.name(),
                     &step,
-                    json!({"first_utc":at,"last_utc":at,"count":1,"last_reason":"edi"}),
+                    json!({"first_utc":at,"last_utc":at,"count":1,"last_reason":"edi","last_detail":last_detail}),
                     None,
                 ));
             }
@@ -1480,15 +1482,17 @@ mod tests {
     fn admission_refusal_reuses_attempt_one() {
         let fixture = Fixture::new("admission");
         let mut starts = 0;
+        let first = json!({"failed_conditions":["mem_available"],"mem_available_kib":7 << 20});
+        let latest = json!({"failed_conditions":["gpu_free"],"gpu_free_mib":512});
         let (class, outcome) = start(
             &fixture.1,
             &mut |args, _| {
                 assert_eq!(args, ["child", "start", "c04", "--job", JOB, "--attempt", "1"]);
                 starts += 1;
-                Ok(if starts <= 2 {
-                    reply(2, json!({"admission":{}}))
-                } else {
-                    reply(0, Value::Null)
+                Ok(match starts {
+                    1 => reply(2, json!({"admission":first})),
+                    2 => reply(2, json!({"admission":latest})),
+                    _ => reply(0, json!({"admission":{"gpu_free_mib":2048}})),
                 })
             },
             JOB,
@@ -1505,12 +1509,14 @@ mod tests {
         assert_eq!(event.kind, "admission-wait");
         assert_eq!(event.step, "child-start#1");
         assert_eq!(event.detail["last_reason"], "edi");
+        assert_eq!(event.detail["last_detail"], latest);
         assert_eq!(event.detail["count"], 2);
         assert!(event.detail["first_utc"].as_str().unwrap() <= event.detail["last_utc"].as_str().unwrap());
     }
 
     #[test]
     fn capacity_wait_expires_without_another_start() {
+        let refusal = json!({"failed_conditions":["gpu_free"],"gpu_free_mib":512});
         for admitted in [false, true] {
             let fixture = Fixture::new(if admitted {
                 "capacity-deadline"
@@ -1530,7 +1536,7 @@ mod tests {
                     assert_eq!(limit, START_LIMIT);
                     starts += 1;
                     assert!(admitted && starts == 1, "start at or after deadline: {args:?}");
-                    Ok(reply(2, json!({"admission":{}})))
+                    Ok(reply(2, json!({"admission":refusal})))
                 },
                 JOB,
                 "c04",
@@ -1549,6 +1555,9 @@ mod tests {
             assert_eq!(outcome.events.last().unwrap().kind, "timeout");
             assert_eq!(outcome.events.last().unwrap().step, "child-start#1");
             assert_eq!(outcome.events.len(), 1 + usize::from(admitted));
+            if admitted {
+                assert_eq!(outcome.events[0].detail["last_detail"], refusal);
+            }
         }
     }
 

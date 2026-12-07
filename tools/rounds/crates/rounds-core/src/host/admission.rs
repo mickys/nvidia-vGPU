@@ -188,9 +188,27 @@ fn adopt_at(
 
 /// The caller holds ledger.lock through the subsequent virsh start.
 pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &str) -> io::Result<(bool, Value)> {
+    check_at(commands, root, config, slot, Path::new(CGROUP_ROOT), || {
+        let mem = fs::read_to_string("/proc/meminfo")?;
+        Ok((
+            std::thread::available_parallelism()?.get() as u64,
+            mem_kib(&mem, "MemTotal:")?.saturating_mul(1024),
+            mem_kib(&mem, "MemAvailable:")?,
+        ))
+    })
+}
+
+fn check_at(
+    commands: &mut impl Commands,
+    root: &Path,
+    config: &Value,
+    slot: &str,
+    cgroup: &Path,
+    machine: impl FnOnce() -> io::Result<(u64, u64, u64)>,
+) -> io::Result<(bool, Value)> {
     let bad_config = || io::Error::other("invalid Edi admission configuration");
     let threshold = |field: &str| config[field].as_u64().ok_or_else(bad_config);
-    let limits = effective_limits(commands, Path::new(CGROUP_ROOT))?;
+    let limits = effective_limits(commands, cgroup)?;
     let Limits {
         quota,
         period,
@@ -207,10 +225,7 @@ pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &s
     {
         return Err(super::lifecycle::refuse("effective kernel caps differ from approval"));
     }
-    let mem = fs::read_to_string("/proc/meminfo")?;
-    let total_bytes = mem_kib(&mem, "MemTotal:")?.saturating_mul(1024);
-    let available_kib = mem_kib(&mem, "MemAvailable:")?;
-    let cpu_count = std::thread::available_parallelism()?.get() as u64;
+    let (cpu_count, total_bytes, available_kib) = machine()?;
     validate_limits(limits, cpu_count, total_bytes)?;
     let (cpus, kib, active) = domain_allocations(commands, slot)?;
     let (disk, _) = crate::sys_unix::statvfs(&root.join("slots").join(slot))?;
@@ -219,16 +234,22 @@ pub fn check(commands: &mut impl Commands, root: &Path, config: &Value, slot: &s
         &["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
     )?;
     let gpu = gpu.trim().parse::<u64>().map_err(io::Error::other)?;
-    let admitted = cpus.saturating_mul(period) <= quota
-        && kib <= max / 1024
-        && available_kib >= 8 * (1 << 20)
-        && disk >= threshold("min_disk_gib")?.saturating_mul(1 << 30)
-        && gpu >= threshold("min_gpu_mib")?;
-    Ok((
-        admitted,
-        json!({"slot":slot,"active":active,"quota":quota,"period":period,"memory_high":high,
-        "memory_max":max,"mem_available_kib":available_kib,"disk_free":disk,"gpu_free_mib":gpu}),
-    ))
+    let failed: Vec<_> = [
+        ("cpu_quota", cpus.saturating_mul(period), quota),
+        ("memory_max", kib, max / 1024),
+        ("mem_available", 8 * (1 << 20), available_kib),
+        ("disk", threshold("min_disk_gib")?.saturating_mul(1 << 30), disk),
+        ("gpu_free", threshold("min_gpu_mib")?, gpu),
+    ]
+    .into_iter()
+    .filter_map(|(name, required, available)| (required > available).then_some(name))
+    .collect();
+    let mut detail = json!({"slot":slot,"active":active,"quota":quota,"period":period,"memory_high":high,
+        "memory_max":max,"mem_available_kib":available_kib,"disk_free":disk,"gpu_free_mib":gpu});
+    if !failed.is_empty() {
+        detail["failed_conditions"] = json!(failed);
+    }
+    Ok((failed.is_empty(), detail))
 }
 
 type Allocations = (u64, u64, serde_json::Map<String, Value>);
@@ -284,6 +305,60 @@ pub(super) fn domain_allocations(commands: &mut impl Commands, slot: &str) -> io
 mod tests {
     use super::*;
     use crate::exchange::Exchange;
+
+    #[test]
+    fn capacity_refusal_reports_every_failed_condition() {
+        let root = std::env::temp_dir().join(format!("rounds-host-capacity-{}", std::process::id()));
+        let slice = root.join(SLICE.trim_start_matches('/'));
+        fs::create_dir_all(&slice).unwrap();
+        fs::create_dir_all(root.join("slots/c04")).unwrap();
+        fs::write(slice.join("cpu.max"), "100000 100000\n").unwrap();
+        fs::write(slice.join("memory.high"), "1024\n").unwrap();
+        fs::write(slice.join("memory.max"), "2048\n").unwrap();
+        let config = json!({
+            "cpu_quota": 100000, "cpu_period": 100000, "memory_high": 1024, "memory_max": 2048,
+            "min_disk_gib": u64::MAX, "min_gpu_mib": 1024,
+        });
+        let (admitted, detail) = check_at(&mut CapacityHost, &root, &config, "c04", &root, || {
+            Ok((2, 32 << 30, 7 << 20))
+        })
+        .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(!admitted);
+        assert_eq!(
+            detail["failed_conditions"],
+            json!(["cpu_quota", "memory_max", "mem_available", "disk", "gpu_free"])
+        );
+        assert_eq!(detail["gpu_free_mib"], 512);
+        assert_eq!(detail["mem_available_kib"], 7 << 20);
+    }
+
+    struct CapacityHost;
+
+    impl Commands for CapacityHost {
+        fn run(&mut self, argv: &[&str]) -> io::Result<Exchange> {
+            let stdout = match argv {
+                ["systemctl", "show", "machine-vgpuwork.slice", ..] => {
+                    format!("ControlGroup={SLICE}\nActiveState=active\n")
+                }
+                ["virsh", "list", "--name"] => String::new(),
+                ["virsh", "dumpxml", "vgpu-round-c04"] => concat!(
+                    "<domain><resource><partition>/machine/vgpuwork</partition></resource>",
+                    "<vcpu>1</vcpu><memory unit='KiB'>4096</memory>",
+                    "<currentMemory unit='KiB'>4096</currentMemory></domain>"
+                )
+                .into(),
+                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"] => "512".into(),
+                _ => panic!("unexpected command: {argv:?}"),
+            };
+            Ok(Exchange {
+                exit: Some(0),
+                stdout: Some(stdout),
+                ..Default::default()
+            })
+        }
+    }
 
     struct SliceReplay<'a> {
         root: &'a Path,
