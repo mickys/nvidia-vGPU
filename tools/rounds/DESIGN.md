@@ -694,7 +694,7 @@ PT-18 reproduces these byte for byte.
 PT-29 adds one channel to slot and builder domains (decision D5). The builder gets it in `base build`'s domain XML;
 each slot gets it by `rounds slot define <slot>` (4.11), which redefines the shut-off slot domain:
 `<channel type='unix'><source mode='bind'/><target type='virtio' name='org.osvgpu.runner.0'/><address type='virtio-serial' controller='0' bus='0' port='2'/></channel>`.
-Owner 2026-12-07: `slot define` sets the top-level `<vcpu>` count from positive integer `config.json` `vcpus`, preserves its attributes, verifies inactive readback, and refuses unless four slots at `vcpus + 1` each fit the configured admission CPU quota.
+Owner 2026-12-07: `slot define` sets the top-level `<vcpu>` count from positive integer `config.json` `vcpus` (and `cpu/topology` `cores` to match, refusing any topology that is not one socket, die, cluster and thread), preserves its attributes, verifies inactive readback, and refuses unless four slots at `vcpus + 1` each fit the configured admission CPU quota.
 
 - It has no `path`, so libvirt generates the socket path under its own directory, as it does for the guest agent.
   `/run/rounds/` is not needed. It is no longer part of D4.

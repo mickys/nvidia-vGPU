@@ -1197,9 +1197,11 @@ fn slot_define_rewrites_vcpus_and_records_inactive_readback() {
             fs::read_to_string(root.0.join(format!("evidence/jobs/{job}/c04/define/before.xml"))).unwrap();
         assert_eq!(after, fake.xml);
         assert!(after.contains("<vcpu placement='static'>2</vcpu>"));
+        assert!(after.contains("<topology sockets='1' dies='1' cores='2' threads='1'/>"));
         if job == first {
             assert_eq!(recorded_before, before);
             assert!(recorded_before.contains("<vcpu placement='static'>4</vcpu>"));
+            assert!(recorded_before.contains("cores='4'"));
         } else {
             assert_eq!(recorded_before, after);
         }
@@ -1217,6 +1219,28 @@ fn slot_define_rewrites_vcpus_and_records_inactive_readback() {
         result["error"],
         "inactive slot definition differs from the submitted definition"
     );
+}
+
+#[test]
+fn slot_define_refuses_a_multi_socket_topology_without_redefining() {
+    let root = Temp::new();
+    slot_fixture(&root.0);
+    slot_define_config(&root.0, Some(json!(2)));
+    let mut fake = Fake::new("c04");
+    fake.xml = include_str!("../../../tests/fixtures/host/c04-libvirt7-before.xml")
+        .replace("sockets='1' dies='1' cores='4'", "sockets='2' dies='1' cores='2'");
+    let (exit, result) = response(dispatch(
+        &root.0,
+        &["slot", "define", "--slot", "c04", "--job", JOB],
+        &mut fake,
+        &|| false,
+    ));
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(
+        result["refused_reason"],
+        "slot CPU topology must be one socket, die and thread with a cores count"
+    );
+    assert_eq!(fake.definitions, 0);
 }
 
 #[test]

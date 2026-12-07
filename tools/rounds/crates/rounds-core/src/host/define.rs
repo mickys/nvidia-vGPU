@@ -163,8 +163,38 @@ fn slot_vcpus(mut xml: String, count: u64) -> io::Result<String> {
     let text = text
         .filter(|_| elements.next().is_none())
         .ok_or_else(|| refuse("inactive XML must contain one top-level vcpu count"))?;
+    let mut edits = Vec::new();
     if text.text().and_then(|value| value.trim().parse::<u64>().ok()) != Some(count) {
-        xml.replace_range(text.range(), &count.to_string());
+        edits.push((text.range(), count.to_string()));
+    }
+    // libvirt rejects a topology whose product differs from the vcpu count, so a single
+    // socket/die/cluster/thread topology follows the count through `cores`.
+    let topologies: Vec<_> = document
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("cpu"))
+        .flat_map(|cpu| cpu.children())
+        .filter(|node| node.has_tag_name("topology"))
+        .collect();
+    match topologies.as_slice() {
+        [] => (),
+        [topology] => {
+            let single = ["sockets", "dies", "clusters", "threads"]
+                .iter()
+                .all(|name| topology.attribute(*name).is_none_or(|value| value == "1"));
+            let cores = topology
+                .attribute_node("cores")
+                .filter(|_| single)
+                .ok_or_else(|| refuse("slot CPU topology must be one socket, die and thread with a cores count"))?;
+            if cores.value().parse::<u64>().ok() != Some(count) {
+                edits.push((cores.range_value(), count.to_string()));
+            }
+        }
+        _ => return Err(refuse("inactive XML must contain at most one CPU topology")),
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, value) in edits {
+        xml.replace_range(range, &value);
     }
     Ok(xml)
 }
