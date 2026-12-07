@@ -117,8 +117,6 @@ python3 -B windrivers2/tools/compare_tutorial07_paired_frames.py --native-displa
 python3 -B windrivers2/tools/compare_tutorial07_paired_frames.py \
   /root/.t3/qualification-artifacts/G01-round47/capture-a \
   /root/.t3/qualification-artifacts/G01-round47/capture-b
-TMPDIR=/var/tmp python3 -B windrivers2/tests/test_tutorial07_paired_frames.py \
-  /root/.t3/qualification-artifacts/G01-round47
 ```
 
 The retained WineD3D/llvmpipe pairs agree exactly on all four RGB
