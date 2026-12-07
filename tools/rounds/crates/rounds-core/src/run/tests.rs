@@ -2469,7 +2469,7 @@ fn snapshot_and_restart_dispatch_through_job_start() {
     let cache = Mutex::new(BTreeSet::new());
     let mut calls = NORMAL.to_vec();
     calls.insert(8, "restart-start");
-    calls.splice(14..14, ["Stop", "snapshot-create", "snapshot-start", "Start", "hello"]);
+    calls.splice(13..13, ["Stop", "snapshot-create", "snapshot-start", "Start", "hello"]);
     calls.insert(2, "reset");
     check_run(
         Case::StartRouting,
