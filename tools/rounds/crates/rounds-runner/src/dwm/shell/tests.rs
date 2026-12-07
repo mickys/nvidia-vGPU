@@ -23,21 +23,39 @@ fn validate(output: &Execution, console: Option<u32>) -> Result<ShellObservation
 }
 
 #[test]
-fn shell_rejects_zero_duration() {
-    assert!(shell_session(0, Duration::from_secs(1), Some(1)).is_err());
-}
-
-#[test]
-fn shell_rejects_over_budget_duration() {
-    for ms in [100, 101] {
-        assert!(shell_session(ms, Duration::from_millis(100), Some(1)).is_err());
+fn shell_rejects_invalid_duration_before_readiness() {
+    for ms in [0, 100, 101] {
+        let failure = shell_exercise(ms, Duration::from_millis(100), |_| -> Result<(), Failure> {
+            panic!("invalid exercise reached readiness")
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, ErrorCode::BadRequest);
     }
-    assert_eq!(shell_session(99, Duration::from_millis(100), Some(1)).unwrap(), 1);
 }
 
 #[test]
-fn shell_requires_console() {
-    assert!(shell_session(99, Duration::from_millis(100), None).is_err());
+fn shell_preserves_headless_not_found() {
+    let failure = shell_exercise(99, Duration::from_millis(100), |_| -> Result<(), Failure> {
+        let mut failure = Failure::new(ErrorCode::NoInteractiveSession, "no active console session");
+        failure.detail = json!({"reason":"no-console-session"});
+        Err(failure)
+    })
+    .unwrap_err();
+    assert_eq!(failure.code, ErrorCode::NotFound);
+    assert_eq!(failure.message, "no console session");
+}
+
+#[test]
+fn shell_rechecks_budget_after_readiness() {
+    let error = shell_exercise(99, Duration::from_millis(100), |duration| {
+        shell_launch_budget(duration, Duration::from_millis(99))
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Timeout);
+    shell_exercise(99, Duration::from_millis(100), |duration| {
+        shell_launch_budget(duration, Duration::from_millis(100))
+    })
+    .unwrap();
 }
 
 #[test]

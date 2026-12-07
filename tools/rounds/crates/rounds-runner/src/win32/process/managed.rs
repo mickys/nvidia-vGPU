@@ -85,12 +85,13 @@ impl ManagedWorker {
         received: Instant,
         timeout: Duration,
     ) -> Result<(Self, BrowserLauncher), Failure> {
-        with_ready_console(received, timeout, |_, token| {
+        with_ready_console(received, timeout, |session, token| {
             profile_container(&token, &profile)?;
             let (name, pipe) = new_pipe()?;
             if stopped() || received.elapsed() >= timeout {
                 return Err(Failure::new(ErrorCode::Timeout, "managed worker request expired"));
             }
+            crate::console_ready::check_managed_session(session, console())?;
             let (worker, pid) = spawn(&token, &name, "--managed-worker")?;
             connect(&pipe, &worker.0, pid, received, timeout)?;
             let mut managed = Self {

@@ -216,6 +216,19 @@ mod process {
             started: Instant,
             timeout: Duration,
         ) -> Result<(), Failure> {
+            connect_nowait(pipe, process, pid, started, timeout)?;
+            // SAFETY: mode points to PIPE_WAIT (0), other settings are omitted.
+            checked(unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &0, null(), null()) })?;
+            Ok(())
+        }
+
+        fn connect_nowait(
+            pipe: &OwnedHandle,
+            process: &OwnedHandle,
+            pid: u32,
+            started: Instant,
+            timeout: Duration,
+        ) -> Result<(), Failure> {
             let pipe = pipe.as_raw_handle();
             loop {
                 if give_up(started, timeout) {
@@ -240,8 +253,6 @@ mod process {
                         // a client connects. Disconnect only an identified foreign peer.
                         if peer_result.is_ok() {
                             if peer == pid {
-                                // SAFETY: mode points to PIPE_WAIT (0), other settings are omitted.
-                                checked(unsafe { SetNamedPipeHandleState(pipe, &0, null(), null()) })?;
                                 return Ok(());
                             }
                             // SAFETY: disconnect the identified foreign peer before sending anything.
@@ -249,8 +260,9 @@ mod process {
                         }
                     }
                 }
-                // SAFETY: process is an owned worker handle.
-                if unsafe { WaitForSingleObject(process.as_raw_handle(), 20) } == 0 {
+                let delay = crate::console_ready::pipe_poll_delay(timeout.saturating_sub(started.elapsed()));
+                // SAFETY: process is an owned worker handle. Floor fractional milliseconds.
+                if unsafe { WaitForSingleObject(process.as_raw_handle(), delay.as_millis() as u32) } == 0 {
                     return Err(Failure::new(
                         ErrorCode::Io,
                         "interactive worker exited before connecting",
@@ -380,34 +392,53 @@ mod process {
         pub(super) fn probe(token: &OwnedHandle, started: Instant, timeout: Duration) -> Result<String, String> {
             // Bound each probe as well as the overall request, so a failed helper can be retried.
             let limit = timeout.min(started.elapsed() + Duration::from_secs(2));
+            let check_budget = || {
+                if give_up(started, limit) {
+                    Err("input desktop probe deadline expired or service stopped".to_owned())
+                } else {
+                    Ok(())
+                }
+            };
+            check_budget()?;
             let (name, pipe) = new_pipe().map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            check_budget()?;
             let (worker, pid) = spawn(token, &name, "--input-desktop-probe").map_err(|error| error.to_string())?;
-            connect(&pipe, &worker.0, pid, started, limit)
+            connect_nowait(&pipe, &worker.0, pid, started, limit)
                 .map_err(|error| format!("input desktop probe connect: {}", error.message))?;
-            std::thread::scope(|scope| {
-                let (send, receive) = std::sync::mpsc::sync_channel(1);
-                scope.spawn(move || {
-                    let mut pipe = File::from(pipe);
-                    let result =
-                        send_json(&mut pipe, &()).and_then(|()| recv_json::<Result<String, String>>(&mut pipe));
-                    let _ = send.send(result);
-                });
-                let result = rounds_runner::portable::wait_managed(
-                    &receive,
-                    || {
-                        if stopped() {
-                            Duration::ZERO
-                        } else {
-                            limit.saturating_sub(started.elapsed())
-                        }
-                    },
-                    || Ok(()),
-                );
-                drop(worker);
-                result
-                    .map_err(|error| format!("input desktop probe: {}", error.message))?
-                    .map_err(|error| format!("input desktop probe pipe: {error}"))?
-            })
+            check_budget()?;
+            // Keep the server in PIPE_NOWAIT for this small exchange. Closing the pipe
+            // and terminating the worker on timeout leaves no pending server I/O or thread.
+            let mut pipe = File::from(pipe);
+            send_json(&mut pipe, &()).map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            let reply = recv_json::<Result<String, String>>(&mut ProbeReader { pipe, started, limit })
+                .map_err(|error| format!("input desktop probe pipe: {error}"))?;
+            check_budget()?;
+            reply
+        }
+
+        struct ProbeReader {
+            pipe: File,
+            started: Instant,
+            limit: Duration,
+        }
+
+        impl Read for ProbeReader {
+            fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+                while !give_up(self.started, self.limit) {
+                    match self.pipe.read(data) {
+                        // PIPE_NOWAIT reports ERROR_NO_DATA while the pipe is empty.
+                        Err(error) if error.raw_os_error() == Some(232) => {}
+                        result => return result,
+                    }
+                    std::thread::sleep(crate::console_ready::pipe_poll_delay(
+                        self.limit.saturating_sub(self.started.elapsed()),
+                    ));
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "desktop probe expired or service stopped",
+                ))
+            }
         }
 
         #[link(name = "user32")]

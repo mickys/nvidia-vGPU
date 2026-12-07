@@ -16,12 +16,13 @@ pub(crate) fn launch_when_ready<T, R>(
     launch: impl FnOnce(T) -> Result<R, Failure>,
 ) -> Result<R, Failure> {
     let mut last = String::from("console state not yet observed");
-    let mut no_console = false;
     while !remaining().is_zero() {
-        let state = observe();
-        no_console = matches!(state, Observation::NoConsole);
-        last = match state {
-            Observation::NoConsole => "no active console session".into(),
+        last = match observe() {
+            Observation::NoConsole => {
+                let mut failure = Failure::new(ErrorCode::NoInteractiveSession, "no active console session");
+                failure.detail = serde_json::json!({"reason":"no-console-session"});
+                return Err(failure);
+            }
             Observation::NoUser => "no logged-on console user".into(),
             Observation::Desktop(token, name) if name.eq_ignore_ascii_case("Default") => {
                 if !remaining().is_zero() {
@@ -37,19 +38,24 @@ pub(crate) fn launch_when_ready<T, R>(
             pause(delay);
         }
     }
-    let code = if no_console {
-        ErrorCode::NoInteractiveSession
-    } else {
-        ErrorCode::Timeout
-    };
-    let mut failure = Failure::new(
-        code,
+    Err(Failure::new(
+        ErrorCode::Timeout,
         format!("interactive console readiness deadline expired or service stopped (last state: {last})"),
-    );
-    if no_console {
-        failure.detail = serde_json::json!({"reason":"no-console-session"});
+    ))
+}
+
+pub(crate) fn pipe_poll_delay(remaining: Duration) -> Duration {
+    remaining.min(Duration::from_millis(20))
+}
+
+pub(crate) fn check_managed_session(ready_session: u32, active_session: Option<u32>) -> Result<(), Failure> {
+    if active_session != Some(ready_session) {
+        return Err(Failure::new(
+            ErrorCode::NoInteractiveSession,
+            "active console session changed before managed worker launch",
+        ));
     }
-    Err(failure)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -110,18 +116,34 @@ mod tests {
     }
 
     #[test]
-    fn headless_timeout_preserves_no_interactive_session_refusal() {
-        let time = Cell::new(Duration::from_millis(1));
+    fn headless_returns_without_waiting() {
         let failure = launch_when_ready(
-            || time.get(),
+            || Duration::from_secs(30),
             || Observation::NoConsole,
-            |delay| time.set(time.get() - delay),
+            |_| panic!("headless request waited"),
             |(): ()| -> Result<(), Failure> { panic!("launched without a console") },
         )
         .unwrap_err();
         assert_eq!(failure.code, ErrorCode::NoInteractiveSession);
         assert_eq!(failure.detail["reason"], "no-console-session");
-        assert!(failure.message.contains("last state: no active console session"));
+        assert_eq!(failure.message, "no active console session");
+    }
+
+    #[test]
+    fn pipe_attempt_with_less_than_one_poll_remaining() {
+        let budget = Duration::from_millis(3);
+        assert_eq!(pipe_poll_delay(budget), budget);
+        assert_eq!(pipe_poll_delay(Duration::ZERO), Duration::ZERO);
+        assert_eq!(pipe_poll_delay(Duration::from_secs(2)), Duration::from_millis(20));
+    }
+
+    #[test]
+    fn managed_launch_requires_the_probed_session_after_preparation() {
+        assert!(check_managed_session(7, Some(7)).is_ok());
+        for active in [Some(8), None] {
+            let failure = check_managed_session(7, active).unwrap_err();
+            assert_eq!(failure.code, ErrorCode::NoInteractiveSession);
+        }
     }
 
     #[test]

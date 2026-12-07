@@ -34,18 +34,21 @@ impl Windows {
         received: Instant,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let (session, output) = process::execute_interactive(received, timeout, |id| {
-            policy::shell_session(duration_ms, timeout.saturating_sub(received.elapsed()), Some(id))?;
-            Ok(Exec {
-                path: std::env::current_exe()?.to_string_lossy().into_owned(),
-                args: vec!["--dwm-shell-worker".into(), duration_ms.to_string()],
-                env: Default::default(),
-                cwd: self.scratch.to_string_lossy().into_owned(),
-                session: Session::Interactive,
-                stdin: None,
-                paint: None,
-            })
-        })?;
+        let (session, output) =
+            policy::shell_exercise(duration_ms, timeout.saturating_sub(received.elapsed()), |duration| {
+                process::execute_interactive(received, timeout, |_| {
+                    policy::shell_launch_budget(duration, timeout.saturating_sub(received.elapsed()))?;
+                    Ok(Exec {
+                        path: std::env::current_exe()?.to_string_lossy().into_owned(),
+                        args: vec!["--dwm-shell-worker".into(), duration_ms.to_string()],
+                        env: Default::default(),
+                        cwd: self.scratch.to_string_lossy().into_owned(),
+                        session: Session::Interactive,
+                        stdin: None,
+                        paint: None,
+                    })
+                })
+            })?;
         let receipt = policy::shell_receipt(&output, duration_ms, session, process::console(), &self.boot_id)?;
         Ok(json!(receipt))
     }

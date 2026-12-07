@@ -12,14 +12,35 @@ pub struct WorkerReceipt {
     pub observation: ShellObservation,
 }
 
-pub fn shell_session(duration_ms: u64, remaining: Duration, console: Option<u32>) -> Result<u32, Failure> {
-    if duration_ms == 0 || Duration::from_millis(duration_ms) >= remaining {
+pub fn shell_exercise<T>(
+    duration_ms: u64,
+    remaining: Duration,
+    execute: impl FnOnce(Duration) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let duration = Duration::from_millis(duration_ms);
+    if duration.is_zero() || duration >= remaining {
         return Err(Failure::new(
             ErrorCode::BadRequest,
             "DWM exercise does not fit the request deadline",
         ));
     }
-    console.ok_or_else(|| Failure::new(ErrorCode::NotFound, "no console session"))
+    execute(duration).map_err(|error| {
+        if error.code == ErrorCode::NoInteractiveSession && error.detail["reason"] == "no-console-session" {
+            Failure::new(ErrorCode::NotFound, "no console session")
+        } else {
+            error
+        }
+    })
+}
+
+pub fn shell_launch_budget(duration: Duration, remaining: Duration) -> Result<(), Failure> {
+    if duration >= remaining {
+        return Err(Failure::new(
+            ErrorCode::Timeout,
+            "DWM exercise no longer fits the request deadline after console readiness",
+        ));
+    }
+    Ok(())
 }
 
 pub fn shell_receipt(
