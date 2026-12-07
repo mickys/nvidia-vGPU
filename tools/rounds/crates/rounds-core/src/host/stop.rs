@@ -51,7 +51,7 @@ pub(super) fn clean_shutdown(
     wait: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
 ) -> io::Result<String> {
-    clean_shutdown_with(commands, domain, budget, true, wait, elapsed, |commands, remaining| {
+    clean_shutdown_with(commands, domain, budget, wait, elapsed, |commands, remaining| {
         let argv = ["virsh", "shutdown", domain];
         checked_output(commands.run_with_timeout(&argv, remaining)?, &argv).map(|_| ())
     })
@@ -61,7 +61,6 @@ pub(super) fn clean_shutdown_with<C: Commands>(
     commands: &mut C,
     domain: &str,
     budget: Duration,
-    allow_stopped: bool,
     mut wait: impl FnMut(Duration),
     elapsed: impl Fn() -> Duration,
     shutdown: impl FnOnce(&mut C, Duration) -> io::Result<()>,
@@ -79,17 +78,16 @@ pub(super) fn clean_shutdown_with<C: Commands>(
     };
     let query = ["virsh", "domstate", domain];
     let initial = run(commands, &query)?;
-    if matches!(initial.trim(), "running" | "idle") {
-        shutdown(commands, remaining()?)?;
-        remaining()?;
-        while run(commands, &query)?.trim() != "shut off" {
-            wait(Duration::from_secs(5).min(remaining()?));
-        }
-    } else if !allow_stopped || initial.trim() != "shut off" {
+    if !matches!(initial.trim(), "running" | "idle") {
         return Err(io::Error::other(format!(
             "{domain}: expected running domain, got {}",
             initial.trim()
         )));
+    }
+    shutdown(commands, remaining()?)?;
+    remaining()?;
+    while run(commands, &query)?.trim() != "shut off" {
+        wait(Duration::from_secs(5).min(remaining()?));
     }
     tpm_commands(domain, |argv| {
         let reply = commands.run_with_timeout(argv, remaining()?)?;
@@ -189,19 +187,12 @@ mod tests {
             ..Exchange::default()
         };
         let query = ["virsh", "domstate", domain];
-        let mut off = Replay(
-            [
-                exchange(&query, "shut off"),
-                exchange(&["systemctl", "stop", "vgpu-round-c01-tpm"], ""),
-                exchange(&["systemctl", "reset-failed", "vgpu-round-c01-tpm"], ""),
-            ]
-            .into(),
-        );
-        let outcome = stop_child(&mut off, "c01", true, Duration::from_secs(30), |_| {
-            panic!("an already stopped domain must not wait for shutdown");
+        let mut off = Replay([exchange(&query, "shut off")].into());
+        let error = stop_child(&mut off, "c01", true, Duration::from_secs(30), |_| {
+            panic!("an already stopped domain must be refused");
         })
-        .unwrap();
-        assert_eq!(outcome.as_deref(), Some("vgpu-round-c01: clean shutdown confirmed"));
+        .unwrap_err();
+        assert!(error.to_string().contains("expected running domain, got shut off"));
         assert!(off.0.is_empty());
 
         let mut running = Replay(
