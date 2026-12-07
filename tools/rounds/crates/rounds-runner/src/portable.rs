@@ -457,6 +457,41 @@ mod tests {
     }
 
     #[test]
+    fn driver_files_replay_b0016_capture() {
+        let listing = include_str!("../../../tests/fixtures/guest/driver-files-b0016/pnputil-enum-drivers-files.txt");
+        let probe = include_str!("../../../tests/fixtures/guest/driver-files-b0016/probe-driverfiles.txt");
+        let bound = crate::adapters::field(probe, "Driver Name").unwrap();
+        assert_eq!(bound, "oem5.inf");
+        let output = Execution {
+            stdout: listing.as_bytes().to_vec(),
+            ..pnp_output()
+        };
+        let (inf, files) = driver_package_files(listing, bound, &output, |published| {
+            assert_eq!(published, bound);
+            Ok(driver_store_inf(probe, published).expect("DISM should resolve the bound package"))
+        })
+        .unwrap();
+
+        let directory = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_b5fee9233548fbc8";
+        assert_eq!(inf, format!(r"{directory}\osvgpu-wddm.inf"));
+        assert_eq!(
+            files,
+            [
+                "libgcc_s_seh-1.dll",
+                "libvkd3d-shader-1.dll",
+                "libwinpthread-1.dll",
+                "osvgpu-compiler-notices.txt",
+                "osvgpu-shader-compiler.dll",
+                "osvgpu-vulkan-icd.dll",
+                "osvgpu-vulkan-x64.json",
+                "osvgpu-wddm-umd.dll",
+                "osvgpu-wddm.sys",
+            ]
+            .map(|name| format!(r"{directory}\{name}"))
+        );
+    }
+
+    #[test]
     fn driver_files_keep_full_paths_without_dism() {
         let root = r"C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_a001";
         let inf = format!(r"{root}\osvgpu-wddm.inf");

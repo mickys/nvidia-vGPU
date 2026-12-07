@@ -1,0 +1,47 @@
+exit 0
+out-data:
+Microsoft PnP Utility
+
+Instance ID:                PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&REV_A1\4&28aa03cd&0&0012
+Device Description:         Open Source vGPU WDDM Miniport (experimental)
+Class Name:                 Display
+Class GUID:                 {4d36e968-e325-11ce-bfc1-08002be10318}
+Manufacturer Name:          Open Source vGPU Project
+Status:                     Problem
+Problem Code:               43 (0x2B) [CM_PROB_FAILED_POST_START]
+Driver Name:                oem5.inf
+
+BOUND=oem5.inf
+
+Deployment Image Servicing and Management tool
+Version: 10.0.26100.9549
+
+Image Version: 10.0.26300.9974
+
+Driver package information:
+
+Published Name : oem5.inf
+Driver Store Path : C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\osvgpu-wddm.inf
+Class Name : Display
+Class Description : Display adapters
+Class GUID : {4D36E968-E325-11CE-BFC1-08002BE10318}
+Date : 12/6/2026
+Version : 2026.12.6.20000
+Boot Critical : No
+
+Drivers for architecture : amd64
+
+    Manufacturer : Open Source vGPU Project
+    Description : Open Source vGPU WDDM Miniport (experimental)
+    Architecture : amd64
+    Hardware ID : PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE
+    Service Name : osvgpu-wddm
+    Compatible IDs : 
+C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\osvgpu-wddm.inf
+C:\Windows\System32\DriverStore\FileRepository\osvgpu-wddm.inf_amd64_cd32a67f736a39a1\osvgpu-wddm.inf
+
+DriverStore\FileRepository\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\osvgpu-wddm.inf:50:ServiceBinary=%13%\osvgpu-wddm.sys
+DriverStore\FileRepository\osvgpu-wddm.inf_amd64_cd32a67f736a39a1\osvgpu-wddm.inf:50:ServiceBinary=%13%\osvgpu-wddm.sys
+
+
+

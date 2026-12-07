@@ -1,0 +1,103 @@
+Microsoft PnP Utility
+
+Published Name:     oem2.inf
+Original Name:      balloon.inf
+Provider Name:      Red Hat, Inc.
+Class Name:         System
+Class GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Driver Version:     07/22/2026 100.103.104.30200
+Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+Attributes:         Universal
+                    Attested
+WHCP Version:       Unknown
+Catalog File:       Balloon.cat
+Driver Files:
+    balloon.sys
+
+Published Name:     oem3.inf
+Original Name:      vioser.inf
+Provider Name:      Red Hat, Inc.
+Class Name:         System
+Class GUID:         {4d36e97d-e325-11ce-bfc1-08002be10318}
+Driver Version:     07/22/2026 100.103.104.30200
+Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+Attributes:         Universal
+                    Attested
+WHCP Version:       Unknown
+Catalog File:       vioser.cat
+Driver Files:
+    vioser.sys
+
+Published Name:     oem5.inf
+Original Name:      osvgpu-wddm.inf
+Provider Name:      Open Source vGPU Project
+Class Name:         Display
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     12/06/2026 2026.12.6.20000
+Signer Name:        osvgpu test signing
+Attributes:         Legacy
+WHCP Version:       Unknown
+Catalog File:       osvgpu-wddm.cat
+Driver Files:
+    osvgpu-wddm.sys
+    osvgpu-wddm-umd.dll
+    osvgpu-vulkan-icd.dll
+    osvgpu-vulkan-x64.json
+    osvgpu-shader-compiler.dll
+    libvkd3d-shader-1.dll
+    libgcc_s_seh-1.dll
+    libwinpthread-1.dll
+    osvgpu-compiler-notices.txt
+
+Published Name:     oem4.inf
+Original Name:      osvgpu-wddm.inf
+Provider Name:      Open Source vGPU Project
+Class Name:         Display
+Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}
+Driver Version:     11/30/2026 2026.11.30.6000
+Signer Name:        osvgpu test signing
+Attributes:         Legacy
+WHCP Version:       Unknown
+Catalog File:       osvgpu-wddm.cat
+Driver Files:
+    osvgpu-wddm.sys
+    osvgpu-wddm-umd.dll
+    osvgpu-vulkan-icd.dll
+    osvgpu-vulkan-x64.json
+    osvgpu-shader-compiler.dll
+    libvkd3d-shader-1.dll
+    libgcc_s_seh-1.dll
+    libwinpthread-1.dll
+    osvgpu-compiler-notices.txt
+
+Published Name:     oem0.inf
+Original Name:      prnms009.inf
+Provider Name:      Microsoft
+Class Name:         Printer
+Class GUID:         {4d36e979-e325-11ce-bfc1-08002be10318}
+Class Version:      4.0
+Driver Version:     06/21/2006 10.0.26100.4484
+Signer Name:        Microsoft Windows
+Attributes:         Legacy
+WHCP Version:       Unknown
+Catalog File:       prnms009.cat
+Driver Files:
+    MPDW-PDC.xml
+    MPDW-pipelineconfig.xml
+    MPDW-manifest.ini
+    MPDW-constraints.js
+    MPDW_devmode_map.xml
+
+Published Name:     oem1.inf
+Original Name:      voiceclarityep_audio_component.inf
+Provider Name:      Microsoft Corporation
+Class Name:         AudioProcessingObject
+Class GUID:         {5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Driver Version:     06/16/2026 1.0.4.7057
+Signer Name:        Microsoft Windows Hardware Compatibility Publisher
+Attributes:         Universal
+WHCP Version:       Unknown
+Catalog File:       voiceclarityep_audio_component.cat
+Driver Files:
+    voiceclaritycpuapo.dll
+
