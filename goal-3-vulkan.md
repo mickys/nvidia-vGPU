@@ -1,5 +1,7 @@
 # Goal 3: Vulkan sprint on PLAN6 rounds
 
+Historical sprint record. For current work, follow [the rounds process](AGENTS.md).
+
 Set 2026-11-27.
 
 ## Goal
@@ -25,7 +27,7 @@ Set 2026-11-27.
 - The reviewer checks each exact patch independently. The merger replays accepted patches one at a time on current `src` HEAD, reruns the checks and commits.
 - After each accepted patch the merger updates the catalog row(s) and changelog, rebuilds the checklist, publishes it and verifies the published checksums.
 - Each function is tracked separately. A row moves to a passing status only with evidence of its class (offline fixture, or native on a round child); gaps stay open.
-- Native tests run on the lane's own slot only, always from a cold boot (`PLAN6.md`).
+- Native tests run on the lane's own slot only, always from a cold boot.
 
 ## Status (2026-11-27 20:50)
 

@@ -5531,7 +5531,7 @@ rounds host slot define <N> | --slot <slot> --job <job-id> | undefine <slot> | d
 rounds host base import <dir> --src <commit> [--note <t>] | publish <id> | list | build [--package <iso>] [--pins <f>] [--support <iso>] [--skip-tidy] [--publish] [--recipe-json <json> --runner-sha256 <hex>]   (list, --recipe-json: 16.1)
 rounds host round open | close
 rounds host child start <slot> [--job <job-id> --attempt <1..3>] | stop <slot> [--require-clean|--hard] | reset <slot> [--start] | release <slot> [--evidence <f>...] [--failed]   (--job/--attempt: v7.4 r2, 16.2)
-rounds host media insert <slot> <iso-path> | eject <slot>          (new: replaces hand `virsh change-media`, PLAN6 "Not yet done")
+rounds host media insert <slot> <iso-path> | eject <slot>
 rounds host runner <slot>                                          (frame relay, 9.1)
 rounds host journal follow --since <cursor>                        (Xid watcher feed, 8.8)
 rounds host custody check | take --reason <text> --agent <agent>            (10.2)
@@ -5707,7 +5707,7 @@ path = "windrivers2/tools/vgpu_rounds.py"   # repository path
 kind = "py"                                 # py | ps1 | sh | cmd; must equal the file extension
 lines = 1637                                # count of "\n" bytes in the file at generated_from
 purpose = "..."
-callers = ["doc:windrivers2/PLAN6.md", "import:windrivers2/tests/test_vgpu_rounds.py", "make:test"]
+callers = ["import:windrivers2/tests/test_vgpu_rounds.py", "make:test"]
 dest_kind = "tool-command"                  # tool-command | c-test | collector | guest-runner | nvos | obsolete
 dest_detail = "..."
 owner_card = "PT-18"                        # ^PT-[0-9]{2}$
