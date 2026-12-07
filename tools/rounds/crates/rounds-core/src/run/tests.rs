@@ -424,7 +424,8 @@ impl Write for Replay<'_> {
                     Some("display-changes") => {
                         assert_eq!(
                             request["args"]["workload"]["topologies"],
-                            json!(["extend", "clone", "extend", "external", "extend", "internal", "extend"])
+                            // The checked-in manifest limits single-output slots to `internal` (owner, 2026-12-07).
+                            json!(["internal"])
                         );
                         assert_eq!(
                             request["args"]["workload"]["resolutions"],
