@@ -12,6 +12,17 @@ struct Recording {
 
 const LARGE_FRAMEBUFFER: &str = "vulkan-large-framebuffer-installed";
 
+const OTHER_DISPOSITIONS: &[&str] = &[
+    // Judged by pt24_large_framebuffer_judges_trial_14026_summary below.
+    LARGE_FRAMEBUFFER,
+    // Judged by fullscreen_present_manifest_judges_recorded_windows.
+    "d3d11-present-srgb-fullscreen",
+    // Pending native qualification on card #500.
+    "d3d12-device",
+    "d3d12-device-harness-warp",
+    "d3d9-surface-ops",
+];
+
 const RECORDINGS: &[Recording] = &[
     Recording {
         manifest: "d3d10-default-sampler-empty-slot",
@@ -119,16 +130,20 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
     let rounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixtures = rounds.join("tests/fixtures/pt24");
     let manifests = load_plan_inputs(&rounds.join("../../windrivers2")).unwrap();
-    assert!(!manifests.is_empty(), "no probe manifests discovered");
+    for manifest in manifests.iter().filter(|manifest| manifest.qualification.is_none()) {
+        assert!(
+            OTHER_DISPOSITIONS.contains(&manifest.name.as_str())
+                || RECORDINGS.iter().any(|recording| recording.manifest == manifest.name),
+            "{}: missing PT-24 recording or explicit disposition",
+            manifest.name
+        );
+    }
 
-    for manifest in manifests
-        .into_iter()
-        .filter(|manifest| manifest.qualification.is_none() && manifest.name != LARGE_FRAMEBUFFER)
-    {
-        let recording = RECORDINGS
+    for recording in RECORDINGS {
+        let manifest = manifests
             .iter()
-            .find(|recording| recording.manifest == manifest.name)
-            .unwrap_or_else(|| panic!("{}: missing native recording", manifest.name));
+            .find(|manifest| manifest.name == recording.manifest)
+            .unwrap_or_else(|| panic!("{}: missing manifest for PT-24 recording", recording.manifest));
         let stdout = replay_stdout(&fixtures, recording.stdout, recording.result);
         let reference_stdout = recording
             .reference
@@ -138,7 +153,7 @@ fn pt24_manifests_judge_recorded_legacy_stdout() {
             stderr: b"",
             exit_code: Some(0),
         });
-        let verdict = verdict::judge(&manifest, stdout.as_bytes(), Some(0), reference.as_ref());
+        let verdict = verdict::judge(manifest, stdout.as_bytes(), Some(0), reference.as_ref());
         assert_eq!(verdict.status, Status::Pass, "{}: {verdict:?}", manifest.name);
 
         for judged in verdict.judged {

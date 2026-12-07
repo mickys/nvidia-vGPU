@@ -2,6 +2,7 @@
 
 mod fixture_executable;
 
+use rounds_core::manifests::{Reference, load_plan_inputs};
 use rounds_core::state::State;
 use rounds_core::work::git;
 use serde_json::{Value, json};
@@ -13,17 +14,29 @@ use std::time::Duration;
 
 #[test]
 fn cli_enqueues_resolved_profiles_with_the_current_gate() {
-    check_gate(None);
+    check_gate(None, "363");
 }
 
 #[test]
 fn cli_refuses_a_gate_for_a_different_rust_toolchain() {
-    check_gate(Some(&"d".repeat(64)));
-    check_gate(Some("rust-1.100.0"));
+    check_gate(Some(&"d".repeat(64)), "363");
+    check_gate(Some("rust-1.100.0"), "363");
 }
 
-fn check_gate(wrong_digest: Option<&str>) {
-    let name = if wrong_digest.is_some() { "stale" } else { "current" };
+#[test]
+fn cli_selects_fu554_manifests() {
+    check_gate(None, "554");
+}
+
+const FU554: [&str; 4] = [
+    "d3d11-present-srgb-fullscreen",
+    "d3d12-device",
+    "d3d12-device-harness-warp",
+    "d3d9-surface-ops",
+];
+
+fn check_gate(wrong_digest: Option<&str>, card: &str) {
+    let name = if wrong_digest.is_some() { "stale" } else { card };
     let root = std::env::temp_dir().join(format!("rounds-run-cli-{name}-{}", std::process::id()));
     struct Cleanup<'a>(&'a Path);
     impl Drop for Cleanup<'_> {
@@ -78,9 +91,41 @@ fn check_gate(wrong_digest: Option<&str>) {
             .replace("default", "alternate"),
     )
     .unwrap();
+    if card == "554" {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../windrivers2");
+        for name in ["profiles.toml", "mk/trial-switches.mk"] {
+            fs::copy(source.join(name), driver_src.join(name)).unwrap();
+        }
+        for name in FU554 {
+            let filename = format!("{name}.test.toml");
+            fs::copy(
+                source.join("tests").join(&filename),
+                driver_src.join("tests").join(filename),
+            )
+            .unwrap();
+        }
+        fs::remove_file(driver_src.join("tests/alternate.test.toml")).unwrap();
+        let surface = load_plan_inputs(&driver_src)
+            .unwrap()
+            .into_iter()
+            .find(|manifest| manifest.name == "d3d9-surface-ops")
+            .expect("missing D3D9 surface-ops manifest");
+        assert_eq!(surface.reference, Reference::BasicRender);
+    }
     git(&mirror, ["add", "--", "windrivers2"]).unwrap();
     let tree = String::from_utf8(git(&mirror, ["write-tree"]).unwrap()).unwrap();
     let tree = tree.trim();
+    if card == "554" {
+        state
+            .json(
+                format!("state/overrides/{tree}.json"),
+                &json!({
+                    "tree":tree, "owner":"fixture", "reason":"Offline kernel-submit selection",
+                    "created_utc":"2000-01-01T00:00:00Z",
+                }),
+            )
+            .unwrap();
+    }
     git(&mirror, ["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
     git(
         &mirror,
@@ -156,7 +201,7 @@ fn check_gate(wrong_digest: Option<&str>) {
     fs::set_permissions(state.path(&token_path).unwrap(), fs::Permissions::from_mode(0o600)).unwrap();
     let invoke = |background: bool| {
         Command::new(&binary)
-            .args(["--json", "run", tree, "--card", "363"])
+            .args(["--json", "run", tree, "--card", card])
             .args(background.then_some("--no-wait"))
             .env("ROUNDS_TOKEN", &token)
             .env_remove("ROUNDS_CARD")
@@ -205,15 +250,27 @@ fn check_gate(wrong_digest: Option<&str>) {
     assert_eq!(accepted.status.code(), Some(7), "{accepted:?}");
     let result: Value = serde_json::from_slice(&accepted.stdout).unwrap();
     assert_eq!(result["schema"], "rounds.result-list/1");
-    assert_eq!(result["results"].as_array().unwrap().len(), 2);
+    let expected_jobs = if card == "554" { FU554.len() } else { 2 };
+    assert_eq!(result["results"].as_array().unwrap().len(), expected_jobs);
     let queued: Vec<_> = fs::read_dir(state.path("state/queue").unwrap())
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(queued.len(), 2);
+    assert_eq!(queued.len(), expected_jobs);
+    let mut selected = Vec::new();
     for entry in queued {
         let envelope: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
         assert_eq!(envelope["tool"]["rust_toolchain"], digest);
+        for test in envelope["request"]["tests"].as_array().unwrap() {
+            selected.push(test.as_str().unwrap().to_owned());
+        }
     }
+    selected.sort_unstable();
+    let expected_tests = if card == "554" {
+        FU554.as_slice()
+    } else {
+        &["alternate", "d3d11-bgra-vertex"]
+    };
+    assert_eq!(selected, expected_tests);
     assert!(!state.path("jobs").unwrap().exists());
 }

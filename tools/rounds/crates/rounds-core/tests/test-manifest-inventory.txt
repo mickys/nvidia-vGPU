@@ -21,7 +21,6 @@ osvgpu-d3d11-d2d-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp
 osvgpu-d3d11-device-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-flags-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_device_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-fp16-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_fp16_test.cpp; record native invocation, profile, session, deadline and judged lines.
-osvgpu-d3d11-present-srgb-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_present_srgb_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-residency-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_residency_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-rgba8-4x-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_rgba8_4x_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d11-shared-test.exe	unresolved; PT-21: src/um/osvgpu_d3d11_shared_test.cpp; record native invocation, profile, session, deadline and judged lines.
@@ -59,13 +58,10 @@ test_d3d11_srgb_border.exe	unresolved; PT-21:  qualify a verdict for the in-proc
 test_d3d11_srgb_precision.exe	unresolved; PT-21:  qualify the current float precision and roundtrip modes; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_upload_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_vertex_formats.exe	unresolved; PT-21:  record the current native profile, invocation, session, deadline and judged lines.
-test_d3d12_device.exe	unresolved; PT-21:  qualify native queue and committed upload buffer creation assertions with the current profile, invocation, session and deadline.
-test_d3d12_device_harness.exe	unresolved; PT-21: the PT-23 harness port retains the pre-#29 queue and committed-buffer rejection assertions. Update them and requalify.
 test_d3d9_alpha_test.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_app_calls.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_max_mip_level.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_reference.exe	offline; test-d3d9-reference-format runs this program. CPU-only reference identity and file-format checks.
-test_d3d9_surface_ops.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_textured_draw.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_unbound_stage.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_untransformed.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
