@@ -317,7 +317,7 @@ fn wait_for_start(
     Ok(!job.cancellation_requested()? && !job.host_interruption_requested()?)
 }
 
-pub(super) fn start_in_job(
+pub(crate) fn start_in_job(
     state: &State,
     request: &mut Request<'_>,
     job: &mut Job<'_>,

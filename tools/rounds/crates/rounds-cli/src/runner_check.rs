@@ -1,7 +1,9 @@
+use rounds_core::base::build::HostReply;
 use rounds_core::exchange::{ReplayEnd, process};
 use rounds_core::job::Job;
 use rounds_core::queue::{self, SlotBackend};
 use rounds_core::result::{Caller, Document, Evidence, InfraEvent, Inputs, Pending, Role, Status, Tool};
+use rounds_core::run::{Lifecycle, cold_restart};
 use rounds_core::runner_check::Call;
 use rounds_core::runner_check::suite::{self, Reply, Response, Runner};
 use rounds_core::runner_client::{Client, Transfers};
@@ -201,10 +203,12 @@ impl SlotBackend for Backend<'_> {
             job,
             client: None,
             connect: Relay::client,
+            restart_request,
             package: self.options.package,
             console_wait: None,
             deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
             foreign_change: Default::default(),
+            restart_outcome: Default::default(),
         };
         let result = (|| {
             let status = session.child_call(&["child", "status", slot], 120)?;
@@ -267,23 +271,8 @@ impl SlotBackend for Backend<'_> {
             );
             let infra_kind = report.infra_kind.unwrap_or("runner-lost");
             runner_check = serde_json::to_value(report)?;
-            if let Some(detail) = session.foreign_change.take() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    queue::ForeignChange(detail),
-                ));
-            }
-            if verdict == Status::Infra {
-                session.infra(
-                    infra_kind,
-                    runner_check["cases"]
-                        .as_array()
-                        .and_then(|cases| cases.last())
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            }
-            Ok::<_, io::Error>((verdict, "runner-check completed".to_owned()))
+            session.restart_outcome.update_child(&mut after, &mut host_exit);
+            session.finish_suite(verdict, infra_kind, &runner_check)
         })();
         let caught_up = session.job.catch_up_host_journal();
         if session.job.host_interruption_requested()? {
@@ -291,18 +280,8 @@ impl SlotBackend for Backend<'_> {
         }
         session.index_log("evidence/guest/runner-events.jsonl")?;
         session.index_log("evidence/guest/runner.jsonl")?;
-        let (status, summary) = match result.and_then(|outcome| caught_up.map(|()| outcome)) {
-            Ok(outcome) => outcome,
-            Err(error) if queue::foreign_change(&error).is_some() => {
-                host_exit = 2;
-                session.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
-                (Status::Quarantined, "foreign-change".into())
-            }
-            Err(error) => {
-                host_exit = 1;
-                (Status::Infra, session.host_failure(&error))
-            }
-        };
+        let (status, summary) =
+            session.finish_host_result(result.and_then(|outcome| caught_up.map(|()| outcome)), &mut host_exit);
         session.job.result_mut().block.insert(
             "child".into(),
             json!({
@@ -412,14 +391,43 @@ fn capture_stop_veto_with<T: Read + Write>(
         job,
         client: None,
         connect,
+        restart_request,
         package: None,
         console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
         foreign_change: Default::default(),
+        restart_outcome: Default::default(),
     };
     session.capture_interruption();
     session.index_log("evidence/guest/runner-events.jsonl")?;
     session.index_log("evidence/guest/runner.jsonl")
+}
+
+type RestartRequest = fn(&State, &str, &str, &[&str], Duration) -> io::Result<HostReply>;
+
+fn restart_request(state: &State, slot: &str, since: &str, args: &[&str], timeout: Duration) -> io::Result<HostReply> {
+    let edi = crate::run::deployed::host::Edi::runner_check();
+    match args {
+        ["child", "stop", _, mode] => edi.stop_request(state, slot, since, Some(mode), timeout),
+        _ => edi.child_request(state, slot, args, timeout),
+    }
+}
+
+#[derive(Default)]
+struct RestartOutcome {
+    domain_state: Option<&'static str>,
+    failed: bool,
+}
+
+impl RestartOutcome {
+    fn update_child(&self, after: &mut String, host_exit: &mut u64) {
+        if let Some(state) = self.domain_state {
+            *after = state.into();
+        }
+        if self.failed {
+            *host_exit = 1;
+        }
+    }
 }
 
 struct Session<'a, 'job, T> {
@@ -430,10 +438,12 @@ struct Session<'a, 'job, T> {
     job: &'a mut Job<'job>,
     client: Option<Client<T>>,
     connect: Connect<T>,
+    restart_request: RestartRequest,
     package: Option<&'a str>,
     console_wait: Option<Duration>,
     deadline: Rc<Cell<Instant>>,
     foreign_change: std::cell::RefCell<Option<Value>>,
+    restart_outcome: RestartOutcome,
 }
 
 impl<T: Read + Write> Session<'_, '_, T> {
@@ -546,6 +556,43 @@ impl<T: Read + Write> Session<'_, '_, T> {
         crate::run::deployed::boot::start_leased(self.state, request, &lease, self.job)
     }
 
+    fn finish_suite(&mut self, verdict: Status, infra_kind: &str, report: &Value) -> io::Result<(Status, String)> {
+        if let Some(detail) = self.foreign_change.take() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                queue::ForeignChange(detail),
+            ));
+        }
+        if verdict == Status::Infra {
+            let detail = report["cases"]
+                .as_array()
+                .and_then(|cases| cases.last())
+                .cloned()
+                .unwrap_or_default();
+            if self.restart_outcome.failed {
+                self.infra_at("host-command-failed", "install", detail);
+            } else {
+                self.infra(infra_kind, detail);
+            }
+        }
+        Ok((verdict, "runner-check completed".into()))
+    }
+
+    fn finish_host_result(&mut self, result: io::Result<(Status, String)>, host_exit: &mut u64) -> (Status, String) {
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) if queue::foreign_change(&error).is_some() => {
+                *host_exit = 2;
+                self.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
+                (Status::Quarantined, "foreign-change".into())
+            }
+            Err(error) => {
+                *host_exit = 1;
+                (Status::Infra, self.host_failure(&error))
+            }
+        }
+    }
+
     fn host_failure(&mut self, error: &io::Error) -> String {
         let message = error.to_string();
         self.infra("host-command-failed", json!({"message":message}));
@@ -575,10 +622,14 @@ impl<T: Read + Write> Session<'_, '_, T> {
     }
 
     fn infra(&mut self, kind: &str, detail: Value) {
+        self.infra_at(kind, "runner-check", detail);
+    }
+
+    fn infra_at(&mut self, kind: &str, step: &str, detail: Value) {
         self.job.result_mut().infra_events.push(InfraEvent {
             kind: kind.into(),
             at_utc: utc_now(),
-            step: "runner-check".into(),
+            step: step.into(),
             detail,
             evidence: None,
         });
@@ -729,7 +780,9 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
         let result = self.install_package();
         self.deadline.set(previous + started.elapsed());
         match result {
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(Err(error.to_string())),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && !self.restart_outcome.failed => {
+                Ok(Err(error.to_string()))
+            }
             result => result.map(Ok),
         }
     }
@@ -764,6 +817,12 @@ pub(crate) fn recorded_base<'a>(bases: &'a Value, id: &str) -> io::Result<&'a Va
 }
 
 pub(crate) fn nvidia_instance(adapters: &Value) -> io::Result<&str> {
+    nvidia_adapter(adapters)?["instance_id"]
+        .as_str()
+        .ok_or_else(|| invalid("NVIDIA instance missing"))
+}
+
+fn nvidia_adapter(adapters: &Value) -> io::Result<&Value> {
     adapters["adapters"]
         .as_array()
         .into_iter()
@@ -773,7 +832,6 @@ pub(crate) fn nvidia_instance(adapters: &Value) -> io::Result<&str> {
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case("10de"))
         })
-        .and_then(|adapter| adapter["instance_id"].as_str())
         .ok_or_else(|| invalid("NVIDIA instance missing"))
 }
 
@@ -807,12 +865,10 @@ impl<T: Read + Write> Session<'_, '_, T> {
             .ok_or_else(|| io::Error::other("runner not connected"))?
             .hello
             .clone();
-        let shutdown = self.call_ok("power", json!({"action":"shutdown"}), 30_000, None)?;
-        if shutdown.result["accepted"] != true {
-            return Err(io::Error::other("shutdown was not accepted after install"));
+        if let Err(error) = self.restart_install_domain() {
+            self.restart_outcome.failed = true;
+            return Err(error);
         }
-        self.close();
-        self.cold_start()?;
         let fresh = self.open()?;
         if fresh.runner_sha256 != identity.runner_sha256
             || fresh.windows_build != identity.windows_build
@@ -820,6 +876,63 @@ impl<T: Read + Write> Session<'_, '_, T> {
         {
             return Err(io::Error::other("unexpected runner identity after install reboot"));
         }
+        self.evidence(
+            "install-boot.json",
+            &serde_json::to_vec(&json!({"boot_id":fresh.boot_id}))?,
+        )
+    }
+
+    fn restart_install_domain(&mut self) -> io::Result<()> {
+        self.restart_outcome.domain_state = Some("running");
+        self.job.catch_up_host_journal()?;
+        self.check_interruption()?;
+        let started = Instant::now();
+        self.close();
+        self.job.catch_up_host_journal()?;
+        self.check_interruption()?;
+        let (state, slot) = (self.state, self.slot);
+        let since = self.job.slot_journal_since(slot).to_owned();
+        let host = self.restart_request;
+        let foreign_change = &self.foreign_change;
+        let domain_state = &mut self.restart_outcome.domain_state;
+        let mut request = |args: &[&str], timeout| {
+            let reply = host(state, slot, &since, args, timeout).inspect_err(|error| {
+                if let Some(detail) = queue::foreign_change(error) {
+                    foreign_change.replace(Some(detail.clone()));
+                }
+            });
+            match &reply {
+                Ok(reply) if reply.exit == 0 => {
+                    *domain_state = Some(if args[1] == "start" { "running" } else { "shut off" });
+                }
+                // An admission refusal precedes the start and leaves the domain off.
+                Ok(reply) if args[1] == "start" && reply.exit == 2 && !reply.data["admission"].is_null() => {}
+                _ => *domain_state = Some("unknown"),
+            }
+            reply
+        };
+        cold_restart(|step, action, timeout| match action {
+            Lifecycle::Stop => {
+                let reply = request(&["child", "stop", slot, "--require-clean"], timeout)?;
+                if let Some(fault) = crate::run::deployed::host::stop_fault(reply)? {
+                    let message = fault.to_string();
+                    self.job.record_stop_fault(fault)?;
+                    return Err(io::Error::other(message));
+                }
+                Ok(())
+            }
+            Lifecycle::Start => crate::run::deployed::boot::start_in_job(
+                state,
+                &mut request,
+                self.job,
+                step,
+                slot,
+                Instant::now() + timeout,
+            ),
+            _ => unreachable!("cold restart only stops and starts"),
+        })?;
+        self.check_interruption()?;
+        self.deadline.set(self.deadline.get() + started.elapsed());
         Ok(())
     }
 
@@ -909,8 +1022,7 @@ impl<T: Read + Write> Session<'_, '_, T> {
             None,
         )?;
         match reply.result["installer_exit"].as_u64() {
-            Some(0) => (),
-            Some(3) => self.reboot_after_install()?,
+            Some(0 | 3) => (),
             Some(1) => return Err(invalid("installer failed")),
             other => return Err(io::Error::other(format!("unexpected installer exit: {other:?}"))),
         }
@@ -920,8 +1032,12 @@ impl<T: Read + Write> Session<'_, '_, T> {
         {
             return Err(io::Error::other("published INF missing"));
         }
+        self.reboot_after_install()?;
         let adapters = self.call_ok("adapters", json!({}), 30_000, None)?;
-        let instance = nvidia_instance(&adapters.result)?;
+        let adapter = nvidia_adapter(&adapters.result)?;
+        let instance = adapter["instance_id"]
+            .as_str()
+            .ok_or_else(|| invalid("NVIDIA instance missing"))?;
         let driver = self.call_ok("driver_files", json!({"instance_id":instance}), 120_000, None)?;
         let sys = driver.result["sys_path"]
             .as_str()
@@ -938,14 +1054,8 @@ impl<T: Read + Write> Session<'_, '_, T> {
             .as_array()
             .ok_or_else(|| invalid("driver hashes missing"))?;
         verify_installed_hashes(files, &paths, actual)?;
-        let device = self.call_ok(
-            "device",
-            json!({"instance_id":instance,"action":"restart"}),
-            120_000,
-            None,
-        )?;
-        if device.result["problem_code"] != 0 {
-            return Err(invalid("device restart left a problem code"));
+        if adapter["problem_code"] != 0 {
+            return Err(invalid("adapter has a problem code after cold restart"));
         }
         self.call_ok("verifier", json!({"action":"query"}), 30_000, None)?;
         self.call_ok(
