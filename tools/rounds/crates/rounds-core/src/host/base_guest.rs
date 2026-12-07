@@ -354,9 +354,9 @@ const CLOUD_CONTENT: &str = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent";
 const MACHINE_NOTIFICATION_POLICIES: &[(&str, &str, u32)] = &[
     (NOTIFICATION_CENTER, "DisableNotificationCenter", 1),
     (PUSH_NOTIFICATIONS, "NoToastApplicationNotification", 1),
-    // `Dsh\AllowNewsAndInterests` is omitted: Windows 26300 denies SYSTEM write access to that key
-    // (base build b0017, 2026-12-07). Toasts and Notification Center are the policies that matter.
-    (r"SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 0),
+    // `Dsh\AllowNewsAndInterests` and `Windows Feeds\EnableFeeds` are omitted: Windows 26300 denies
+    // SYSTEM write access to both keys (base builds b0017 and b0018, 2026-12-07). Toasts and
+    // Notification Center are the policies that matter.
     (CLOUD_CONTENT, "DisableWindowsConsumerFeatures", 1),
     (CLOUD_CONTENT, "DisableSoftLanding", 1),
 ];
@@ -582,15 +582,14 @@ mod tests {
             [
                 ("HKLM", "DisableNotificationCenter", 1),
                 ("HKLM", "NoToastApplicationNotification", 1),
-                ("HKLM", "EnableFeeds", 0),
                 ("HKLM", "DisableWindowsConsumerFeatures", 1),
                 ("HKLM", "DisableSoftLanding", 1),
                 ("HKU", "DisableNotificationCenter", 1),
                 ("HKU", "NoToastApplicationNotification", 1),
             ]
         );
-        assert_eq!(observed[6].key, format!(r"S-1-5-21-1-2-3-1001\{PUSH_NOTIFICATIONS}"));
-        assert_eq!(values.len(), 7);
+        assert_eq!(observed[5].key, format!(r"S-1-5-21-1-2-3-1001\{PUSH_NOTIFICATIONS}"));
+        assert_eq!(values.len(), 6);
         assert!(values.contains_key(&(
             format!(r"{sid}\{PUSH_NOTIFICATIONS}"),
             "NoToastApplicationNotification".into()
