@@ -21,6 +21,7 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d12-device",
     "d3d12-device-harness-warp",
     "d3d9-surface-ops",
+    "reference-files",
 ];
 
 const RECORDINGS: &[Recording] = &[

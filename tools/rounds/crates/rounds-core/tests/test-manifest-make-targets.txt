@@ -101,6 +101,7 @@ test_gl_texture1d.exe
 test_gl_texture1d_pixels.exe
 test_gl_texture_upload_types.exe
 test_nvenc_backend_wait.exe
+test_reference_files.exe
 test_sampler_lod_pixels.exe
 test_umd_adapter_record.exe
 test_umd_compiler_reload.exe
