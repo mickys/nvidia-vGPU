@@ -1,5 +1,7 @@
 # Goal 3.5 — Vulkan sprint on PLAN6: offline passes to native
 
+Historical sprint record. For current work, follow [the rounds process](AGENTS.md).
+
 Set 2026-11-28. Priority: turn every Vulkan checklist row that is an Offline pass into a Native pass, then continue
 with the remaining PLAN6 Vulkan functions.
 

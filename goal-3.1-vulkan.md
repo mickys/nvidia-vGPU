@@ -1,5 +1,7 @@
 # Goal 3.1: Vulkan sprint on PLAN6 rounds (revised roles)
 
+Historical sprint record. For current work, follow [the rounds process](AGENTS.md).
+
 Set 2026-11-27, replacing the role table of `goal-3-vulkan.md`. Everything else in that file still applies.
 
 ## Goal

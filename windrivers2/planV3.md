@@ -1,5 +1,7 @@
 # Plan V3 — boot the Windows vGPU driver on G03
 
+Historical record. For current work, follow [the rounds process](../AGENTS.md).
+
 Finish when G03 cold-boots the intended integrated driver, reaches the Windows desktop, and reports the NVIDIA vGPU started with Device Manager Code 0. Record the selected OEM INF, loaded SYS path and SHA-256, boot identity, and a successful desktop observation from that boot. Use the ordinary driver configuration. A diagnostic override that forces MMIO flip advertisement cannot qualify the candidate.
 
 ## One lane, two agent roles

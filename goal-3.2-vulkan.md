@@ -1,6 +1,8 @@
 # Goal 3.2 — Vulkan sprint on PLAN6 rounds
 
-Resume the sprint and implement and test every Vulkan function specified by `windrivers2/PLAN6.md`. Use `windrivers2/nvos/catalog.json` to track implementation, test evidence, and blockers.
+Historical sprint record. For current work, follow [the rounds process](AGENTS.md).
+
+Resume the sprint and implement and test every Vulkan function listed in the driver catalog. Use `windrivers2/nvos/catalog.json` to track implementation, test evidence, and blockers.
 
 Run all four lanes concurrently within the shared workspace limits. Continue through the backlog without routine approval pauses. Follow the workspace safeguards for operations that require review.
 

@@ -1,5 +1,7 @@
 # vGPU rounds: host tool and ledger
 
+Historical record. For current work, follow [the rounds process](../../AGENTS.md).
+
 Status: draft for review, 2026-11-27. Nothing here is built or applied on `edi` yet.
 
 ## Purpose

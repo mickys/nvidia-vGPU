@@ -1,5 +1,7 @@
 # PLAN5 — Qualify the existing Windows graphics paths
 
+Historical record. For current work, follow [the rounds process](../AGENTS.md).
+
 Start from OSVGPU 9189143278ede912360e8509a4cd2397a22196c7 on the RTX 6000 Ada-6Q. Ship small, independently replayable changes that establish application-visible behavior. Report three totals separately: newly implemented operations, existing operations newly verified on hardware, and existing native receipts newly indexed. Count each API, feature level, operation and configuration once. Mock callbacks, compiler output and WARP pixels have their own evidence classes.
 
 ## Four simultaneous lanes

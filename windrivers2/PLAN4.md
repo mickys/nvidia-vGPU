@@ -1,5 +1,7 @@
 # Plan 4 — Windows vGPU graphics, shaders, compute and video
 
+Historical record. For current work, follow [the rounds process](../AGENTS.md).
+
 **Current answer: partial support.** G03 boots the integrated WDDM driver and runs real GPU workloads. D3D10 and D3D11 at feature level 10_1 have native clear/readback receipts. Fixed-function OpenGL and H.264 hardware encoding also have native results. Those results establish specific operations on this adapter. Full API, shader-model and application compatibility remain open.
 
 The baseline for this plan is source revision `30c995468b9b6e6ff0805c0cd770c5973329c7d4`. The target is Windows applications on the deployed G03 Ada Q6 vGPU and its host stack. Track each API version, feature level, shader stage, extension and process architecture separately. Start with the mainstream Windows paths below. For optional features, determine what the guest profile exposes and record the evidence for any ceiling. Revisit that ceiling when the host or profile changes.

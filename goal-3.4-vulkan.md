@@ -1,5 +1,7 @@
 # Goal 3.4 — Vulkan sprint on PLAN6
 
+Historical sprint record. For current work, follow [the rounds process](AGENTS.md).
+
 Implement and test every Vulkan API function in the PLAN6 scope. Keep all four lanes working in parallel. Continue through verified patch handoff, independent review, merge qualification, and publication. Use automatic execution for routine sprint work.
 
 - G01–G04 use Claude Sonnet 5.5, high effort, auto mode.
