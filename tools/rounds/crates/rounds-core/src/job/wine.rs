@@ -180,6 +180,19 @@ fn poll(prefix: &Path, report: &mut WineStop) -> bool {
     }
 }
 
+/// Match the build view, where Wine 11 cannot see the host's runtime directory
+/// and uses the job's TMPDIR for its server socket.
+pub(super) fn private_server(program: &Path, scratch: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
+        .args(["--die-with-parent", "--ro-bind", "/", "/", "--bind"])
+        .arg(scratch)
+        .arg(scratch)
+        .args(["--tmpfs", "/run/user", "--"])
+        .arg(program);
+    command
+}
+
 /// Stop Wine for an existing job scratch directory. The caller owns the job
 /// lock and may remove scratch only after this report has no failure cause.
 pub(super) fn stop_wine(
@@ -248,7 +261,7 @@ pub(super) fn attempt(
         exit_code: None,
     };
     append(&journal, &entry)?;
-    let child = Command::new(server)
+    let child = private_server(&server, scratch)
         .arg("-k")
         .env_clear()
         .env("ROUNDS_STEP", &marker)

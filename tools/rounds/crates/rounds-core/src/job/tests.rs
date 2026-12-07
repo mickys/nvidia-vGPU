@@ -1600,7 +1600,7 @@ fn wine_job<'a>(state: &'a State, id: &str, digest: String) -> Job<'a> {
 }
 
 fn real_wine_command(paths: &JobPaths, temp: &Path) -> Command {
-    let mut cmd = Command::new("/usr/bin/wineserver");
+    let mut cmd = wine::private_server(Path::new("/usr/bin/wineserver"), &paths.scratch);
     cmd.env_clear()
         .env("HOME", paths.scratch.join("home"))
         .env("WINEPREFIX", paths.scratch.join("wine"))
