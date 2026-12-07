@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 
 const INF: &str = "osvgpu-wddm.inf";
 const CAT: &str = "osvgpu-wddm.cat";
-const STOCK_INF: &str = include_str!("../../../../../../../windrivers2/src/kmd/osvgpu-wddm.inf");
 const UMD: &str = "osvgpu-wddm-umd.dll";
 const NAMES: [(&str, &str); 6] = [
     (UMD, "osvgpu-wddm-umd32.dll"),
@@ -143,9 +142,8 @@ pub(super) fn prepare(
     let destination = std::path::absolute(destination)?;
     super::check_destination(&destination)?;
     let inf = native.join(INF);
-    if fs::read(&inf)? != STOCK_INF.as_bytes() {
-        return Err(invalid("expected the stock amd64 INF"));
-    }
+    // draft_inf rejects an INF without the stock sections it rewrites.
+    let stock_inf = fs::read_to_string(&inf)?;
     let notice = fs::read(notice)?;
     if notice.iter().all(u8::is_ascii_whitespace) {
         return Err(invalid("expected the matching x86 MinGW-w64 copyright notice"));
@@ -232,7 +230,7 @@ pub(super) fn prepare(
     }
     umd(&wow.join(NAMES[0].1), DriverExports::Wow64Umd)?;
     let inf = draft.join(INF);
-    fs::write(&inf, draft_inf(STOCK_INF)?)?;
+    fs::write(&inf, draft_inf(&stock_inf)?)?;
     verify_version(windres, &inf, &draft.join("osvgpu-wddm.sys"))?;
     let mut members = media::required(&inf)?;
     members.remove(CAT);
@@ -258,6 +256,8 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STOCK_INF: &str = include_str!("../../../../../../../windrivers2/src/kmd/osvgpu-wddm.inf");
 
     #[test]
     fn draft_inf_matches_legacy_and_requires_stock_sections() {

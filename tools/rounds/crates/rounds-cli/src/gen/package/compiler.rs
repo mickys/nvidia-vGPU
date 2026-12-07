@@ -107,8 +107,8 @@ fn ordinal_rows(table: &str) -> impl Iterator<Item = (u16, &str, &str)> {
 }
 
 fn verify_x86_exports(report: &str, names: &str) -> io::Result<()> {
-    const DEFINITION: &str = include_str!("../../../../../../../windrivers2/src/compiler/compiler.def");
-    let expected = DEFINITION
+    let definition = super::driver_source("src/compiler/compiler.def")?;
+    let expected = definition
         .lines()
         .filter_map(|line| {
             let (name, ordinal) = line.split_once('@')?;

@@ -107,6 +107,20 @@ fn timed_command(program: &OsStr, args: &[&OsStr], cwd: Option<&Path>, duration:
     String::from_utf8(output.stdout).map_err(invalid)
 }
 
+/// Reads a driver source file from the windrivers2 tree that runs this command.
+/// The tool is built from tools/ alone, so driver files cannot be embedded.
+fn driver_source(relative: &str) -> io::Result<String> {
+    let cwd = std::env::current_dir()?;
+    for dir in cwd.ancestors() {
+        for candidate in [dir.join(relative), dir.join("windrivers2").join(relative)] {
+            if candidate.is_file() {
+                return fs::read_to_string(candidate);
+            }
+        }
+    }
+    Err(invalid(format!("{relative} not found in a windrivers2 tree above {}", cwd.display())))
+}
+
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
