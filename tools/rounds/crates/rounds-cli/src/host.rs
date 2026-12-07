@@ -51,15 +51,18 @@ fn run_at(args: &[OsString], json_mode: bool, root: &Path, commands: &mut impl C
         }
         if let ["put", path, size, digest] = args.as_slice() {
             return match guard {
-                Some(guard) => media::put(
-                    root,
-                    path,
-                    size,
-                    digest,
-                    &mut input,
-                    commands,
-                    guard.fingerprint.as_deref(),
-                ),
+                Some(guard) => {
+                    // The worker locks the same buffered stdin after argv parsing.
+                    drop(input);
+                    media::put(
+                        root,
+                        [path, size, digest],
+                        || io::stdin().lock(),
+                        commands,
+                        guard.fingerprint.as_deref(),
+                        media::TIMEOUT,
+                    )
+                }
                 None => transfer_put(root, path, size, digest, &mut input),
             };
         }
@@ -438,7 +441,9 @@ fn guarded_dispatch(
     expected: Option<&str>,
 ) -> io::Result<(u8, Value)> {
     match args {
-        ["media", "insert", slot, iso] => return media::change(root, slot, Some(iso), commands, cancelled, expected),
+        ["media", "insert", slot, iso, digest] => {
+            return media::change(root, slot, Some((iso, digest)), commands, cancelled, expected);
+        }
         ["media", "eject", slot] => return media::change(root, slot, None, commands, cancelled, expected),
         _ => (),
     }

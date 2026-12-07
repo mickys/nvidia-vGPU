@@ -10,14 +10,13 @@ pub(crate) fn wire_path(slot: &str) -> String {
     format!("/mnt/vgpu/slots/{slot}/media/{NAME}")
 }
 
-pub(super) fn put<C: Commands>(
+pub(super) fn put<C: Commands, R: Read>(
     root: &Path,
-    path: &str,
-    size: &str,
-    digest: &str,
-    input: &mut impl Read,
+    [path, size, digest]: [&str; 3],
+    open_input: impl FnOnce() -> R + Send + 'static,
     commands: &mut C,
     expected: Option<&str>,
+    budget: Duration,
 ) -> io::Result<(u8, Value)> {
     let slot = path
         .strip_prefix("/mnt/vgpu/slots/")
@@ -25,20 +24,16 @@ pub(super) fn put<C: Commands>(
         .map(|(slot, _)| slot)
         .filter(|slot| path == wire_path(slot))
         .ok_or_else(|| lifecycle::refuse("invalid managed ISO path"))?;
-    guard(root, slot, commands, &|| false, expected, |dir, commands| {
+    let eof = Arc::new(AtomicBool::new(false));
+    let cancelled = || eof.load(Ordering::Acquire);
+    guard(root, slot, commands, &cancelled, expected, budget, |dir, commands| {
         let size = size
-            .parse::<u64>()
+            .parse::<usize>()
             .ok()
-            .filter(|size| (1..=MAX_BYTES).contains(size))
+            .filter(|size| (1..=MAX_BYTES as usize).contains(size))
             .ok_or_else(|| lifecycle::refuse("invalid managed ISO size"))?;
-        let mut contents = Vec::new();
-        (&mut *input).take(size).read_to_end(&mut contents)?;
-        if contents.len() as u64 != size {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "incomplete managed ISO transfer",
-            ));
-        }
+        let contents = receive(open_input, size, commands.remaining()?, Arc::clone(&eof))?;
+        commands.remaining()?;
         if rounds_core::sha256(contents.as_slice())? != digest {
             return Err(lifecycle::refuse("managed ISO digest differs"));
         }
@@ -72,25 +67,57 @@ pub(super) fn put<C: Commands>(
     })
 }
 
+// The host handles one invocation per process. The stdin worker can wait for
+// EOF without owning the slot lock. If the sender stalls, the caller times
+// out and exits the process, including the blocked reader.
+fn receive<R: Read>(
+    open_input: impl FnOnce() -> R + Send + 'static,
+    size: usize,
+    budget: Duration,
+    eof: Arc<AtomicBool>,
+) -> io::Result<Vec<u8>> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let mut input = open_input();
+        let mut body = vec![0; size];
+        let result = input.read_exact(&mut body).map(|()| body);
+        let complete = result.is_ok();
+        if send.send(result).is_ok() && complete {
+            let _ = io::copy(&mut input, &mut io::sink());
+            eof.store(true, Ordering::Release);
+        }
+    })?;
+    match receive.recv_timeout(budget) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "managed media deadline"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("managed ISO reader stopped")),
+    }
+}
+
 pub(super) fn change(
     root: &Path,
     slot: &str,
-    iso: Option<&str>,
+    iso: Option<(&str, &str)>,
     commands: &mut impl Commands,
     cancelled: &impl Fn() -> bool,
     expected: Option<&str>,
 ) -> io::Result<(u8, Value)> {
-    guard(root, slot, commands, cancelled, expected, |dir, commands| {
+    guard(root, slot, commands, cancelled, expected, TIMEOUT, |dir, commands| {
         let domain = format!("vgpu-round-{slot}");
         let mut args = vec!["virsh", "change-media", &domain, "sdb"];
         let source;
-        if let Some(iso) = iso {
+        if let Some((iso, digest)) = iso {
             if iso != wire_path(slot) {
                 return Err(lifecycle::refuse("ISO does not belong to the requested slot"));
             }
             source = checked_dir(root, &dir.join("media"))?.join(NAME);
             if !fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file()) {
                 return Err(lifecycle::refuse("managed ISO is missing or is not a regular file"));
+            }
+            if rounds_core::sha256_file(&source)? != digest {
+                return Err(lifecycle::refuse("managed ISO digest differs"));
             }
             args.push(
                 source
@@ -131,9 +158,10 @@ fn guard<C: Commands, F: Fn() -> bool>(
     commands: &mut C,
     cancelled: &F,
     expected: Option<&str>,
+    budget: Duration,
     operation: impl FnOnce(&Path, &mut Timed<'_, C, F>) -> io::Result<(u8, Value)>,
 ) -> io::Result<(u8, Value)> {
-    let timeout = Instant::now() + TIMEOUT;
+    let timeout = Instant::now() + budget;
     if !host::SLOTS[1..].contains(&slot) {
         return Err(lifecycle::refuse("invalid managed media slot"));
     }

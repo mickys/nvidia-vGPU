@@ -168,6 +168,9 @@ enum Case {
     Fail,
     Boot,
     InstallFailed,
+    MediaInsertReplyLost,
+    MediaEjectFailed,
+    MediaReuse,
     EventlogQueryFailed,
     EventlogBadDigest,
     Binding,
@@ -560,6 +563,13 @@ impl<'a> Backend for &'a Fake<'a> {
 
     fn prepare(&self, slot: &str, _: &mut Job<'_>, artifact: Option<&str>, timeout: Duration) -> io::Result<Child> {
         assert_eq!(slot, "c01");
+        if self.case == Case::MediaReuse {
+            // A needs-reset lease cannot restore even a matching snapshot.
+            assert!(artifact.is_none());
+            if self.state.path("fake-live-tray")?.exists() {
+                fs::remove_file(self.state.path("fake-live-tray")?)?;
+            }
+        }
         assert_eq!(timeout, Duration::from_secs(if artifact.is_some() { 900 } else { 300 }));
         let key = artifact.map(|artifact| snapshot_key(artifact, self.base)).transpose()?;
         let snapshot = key.filter(|key| self.snapshots.is_some_and(|cache| cache.lock().unwrap().contains(key)));
@@ -602,24 +612,42 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(())
     }
 
-    fn stage_media(&self, _: &str, _: &Package, timeout: Duration) -> io::Result<()> {
+    fn stage_media(&self, _: &str, _: &Package, timeout: Duration) -> io::Result<String> {
         assert_eq!(timeout, Duration::from_secs(120));
         assert!(self.running.load(Ordering::Relaxed));
         self.media_staged.store(true, Ordering::Relaxed);
-        Ok(())
+        Ok(DIGEST.into())
     }
 
-    fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
-        self.calls.lock().unwrap().push(format!("{action:?}"));
-        if action == Lifecycle::InsertMedia {
+    fn lifecycle(&self, _: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()> {
+        let call = match action {
+            Lifecycle::InsertMedia(_) => "InsertMedia".into(),
+            _ => format!("{action:?}"),
+        };
+        self.calls.lock().unwrap().push(call);
+        if let Lifecycle::InsertMedia(digest) = action {
+            assert_eq!(digest, DIGEST);
             assert_eq!(timeout, Duration::from_secs(120));
             assert!(self.media_staged.load(Ordering::Relaxed));
             assert!(!self.media_attached.swap(true, Ordering::Relaxed));
+            if matches!(self.case, Case::MediaInsertReplyLost | Case::MediaEjectFailed) {
+                self.state.write("fake-live-tray", b"candidate.iso")?;
+            }
+            if self.case == Case::MediaInsertReplyLost {
+                return Err(io::Error::other("lost insert reply"));
+            }
         }
         if action == Lifecycle::EjectMedia {
             assert_eq!(timeout, Duration::from_secs(120));
             assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
+            if self.case == Case::MediaEjectFailed {
+                assert!(self.media_attached.load(Ordering::Relaxed));
+                return Err(io::Error::other("virsh eject failed"));
+            }
             assert!(self.media_attached.swap(false, Ordering::Relaxed));
+            if self.case == Case::MediaInsertReplyLost {
+                fs::remove_file(self.state.path("fake-live-tray")?)?;
+            }
         }
         if action == Lifecycle::Stop {
             assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
@@ -629,6 +657,9 @@ impl<'a> Backend for &'a Fake<'a> {
             }
         }
         if action == Lifecycle::Start {
+            if self.case == Case::MediaReuse {
+                assert!(!self.state.path("fake-live-tray")?.exists());
+            }
             self.running.store(true, Ordering::Relaxed);
             assert_eq!(timeout, Duration::from_secs(1080));
             let start = self.starts.fetch_add(1, Ordering::Relaxed);
@@ -1479,6 +1510,10 @@ collectors = ["dwm_soak"]
         );
     }
     let mut fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
+    if matches!(case, Case::MediaInsertReplyLost | Case::MediaEjectFailed) {
+        fixture.job_id = "run-20261206T150000Z-fa000552".into();
+    }
+
     if let Case::Reference(case) = case {
         fixture.job_id = format!("run-20261206T150000Z-{:08x}", case as u8);
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
@@ -2121,6 +2156,68 @@ fn cold_run_attaches_at_install_hello_and_ejects_before_restart() {
         NORMAL,
         ("b0003", true, None),
     );
+}
+
+#[test]
+fn media_failures_retry_eject_and_the_next_lease_resets_before_reuse() {
+    for (case, expected) in [
+        (
+            Case::MediaInsertReplyLost,
+            &[
+                "artifact",
+                "prepare",
+                "Start",
+                "InsertMedia",
+                "EjectMedia",
+                "Stop",
+                "PullEvidence",
+            ][..],
+        ),
+        (
+            Case::MediaEjectFailed,
+            &[
+                "artifact",
+                "prepare",
+                "Start",
+                "InsertMedia",
+                "hello",
+                "install",
+                "EjectMedia",
+                "EjectMedia",
+                "Stop",
+                "PullEvidence",
+            ][..],
+        ),
+    ] {
+        with_run_state(|state| {
+            check_run_in_state(
+                state,
+                case,
+                Status::Infra,
+                TestStatus::NotRun,
+                &["host-command-failed"],
+                expected,
+                ("b0003", true, None),
+            );
+            assert_eq!(
+                state.path("fake-live-tray").unwrap().exists(),
+                case == Case::MediaEjectFailed
+            );
+            let cache = Mutex::new(BTreeSet::from([snapshot_key(DIGEST, "b0003").unwrap()]));
+            let mut next = NORMAL.to_vec();
+            next.splice(2..2, ["reset"]);
+            next.splice(13..13, ["Stop", "snapshot-create", "Start", "hello"]);
+            check_run_in_state(
+                state,
+                Case::MediaReuse,
+                Status::Pass,
+                TestStatus::Pass,
+                &[],
+                &next,
+                ("b0003", false, Some(&cache)),
+            );
+        });
+    }
 }
 
 #[test]

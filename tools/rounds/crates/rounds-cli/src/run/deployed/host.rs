@@ -157,7 +157,7 @@ impl Edi {
         slot: &str,
         package: &rounds_core::run::Package,
         timeout: Duration,
-    ) -> io::Result<()> {
+    ) -> io::Result<String> {
         let deadline = Instant::now() + timeout;
         let path = crate::host::media::wire_path(slot);
         let (iso, contents) = candidate_iso(package)?;
@@ -172,15 +172,21 @@ impl Edi {
         if reply.exit != 0 || reply.data["sha256"] != iso.sha256 {
             return Err(io::Error::other(format!("host media staging failed: {reply:?}")));
         }
-        Ok(())
+        Ok(iso.sha256.clone())
     }
 
-    pub(super) fn lifecycle(&self, state: &State, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
+    pub(super) fn lifecycle(
+        &self,
+        state: &State,
+        slot: &str,
+        action: Lifecycle<'_>,
+        timeout: Duration,
+    ) -> io::Result<()> {
         let path = crate::host::media::wire_path(slot);
         let args: &[&str] = match action {
             Lifecycle::Start => &["child", "start", slot],
             Lifecycle::Stop => return Err(invalid("Stop requires a job journal boundary")),
-            Lifecycle::InsertMedia => &["media", "insert", slot, &path],
+            Lifecycle::InsertMedia(digest) => &["media", "insert", slot, &path, digest],
             Lifecycle::EjectMedia => &["media", "eject", slot],
         };
         let reply = self.child_request(state, slot, args, timeout)?;

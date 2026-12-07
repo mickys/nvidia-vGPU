@@ -710,11 +710,11 @@ impl Backend for Deployment<'_> {
         Ok(())
     }
 
-    fn stage_media(&self, slot: &str, package: &Package, timeout: Duration) -> io::Result<()> {
+    fn stage_media(&self, slot: &str, package: &Package, timeout: Duration) -> io::Result<String> {
         self.settings.edi.stage_media(self.state, slot, package, timeout)
     }
 
-    fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
+    fn lifecycle(&self, slot: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()> {
         self.settings.edi.lifecycle(self.state, slot, action, timeout)
     }
 
