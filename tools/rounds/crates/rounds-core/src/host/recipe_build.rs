@@ -187,6 +187,7 @@ pub fn build_recipe(
             commands,
             DOMAIN,
             shutdown,
+            false,
             std::thread::sleep,
             || began.elapsed(),
             |commands, remaining| shutdown_verified_boot(commands, verified_boot, remaining),

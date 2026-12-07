@@ -324,6 +324,13 @@ pub trait Backend: Sync {
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
     fn stage_media(&self, slot: &str, package: &Package, timeout: Duration) -> io::Result<String>;
     fn lifecycle(&self, slot: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()>;
+    fn start_in_job(&self, slot: &str, _job: &mut Job<'_>, _step: &str, deadline: Instant) -> io::Result<()> {
+        self.lifecycle(
+            slot,
+            Lifecycle::Start,
+            step_budget(Lifecycle::Start.timeout(), Some(deadline))?,
+        )
+    }
     fn stop(&self, slot: &str, _since: &str, timeout: Duration) -> io::Result<Option<crate::host::xid::StopFault>> {
         self.lifecycle(slot, Lifecycle::Stop, timeout)?;
         Ok(None)
@@ -863,6 +870,12 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             }
+        } else if action == Lifecycle::Start {
+            let start_deadline = start + action.timeout();
+            let start_deadline = deadline.map_or(start_deadline, |deadline| start_deadline.min(deadline));
+            self.dispatch
+                .backend
+                .start_in_job(self.slot, self.job, step, start_deadline)
         } else {
             self.dispatch.backend.lifecycle(self.slot, action, timeout)
         };

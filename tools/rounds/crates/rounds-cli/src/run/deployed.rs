@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) mod batch;
 pub(crate) mod boot;
@@ -720,6 +720,17 @@ impl Backend for Deployment<'_> {
 
     fn lifecycle(&self, slot: &str, action: Lifecycle<'_>, timeout: Duration) -> io::Result<()> {
         self.settings.edi.lifecycle(self.state, slot, action, timeout)
+    }
+
+    fn start_in_job(&self, slot: &str, job: &mut Job<'_>, step: &str, deadline: Instant) -> io::Result<()> {
+        boot::start_in_job(
+            self.state,
+            &mut |args, remaining| self.settings.edi.child_request(self.state, slot, args, remaining),
+            job,
+            step,
+            slot,
+            deadline,
+        )
     }
 
     fn stop(
