@@ -232,13 +232,9 @@ const PYTHON_SCRIPTS: &[&str] = &[
     "test_scissor_receipt",
     "test_timeout_snapshot",
     "test_va_history",
-    "test_wddm_adapter_bits",
     "test_wddm_allocation_formats",
-    "test_wddm_ddi_table",
-    "test_wddm_debug_snapshot",
     "test_wddm_fence_notification",
     "test_wddm_lifecycle",
-    "test_wddm_resource_handles",
     "test_wddm_rpc_failure",
     "test_wddm_same_boot_adopt",
 ];

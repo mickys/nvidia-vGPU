@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* The miniport's resource handle allocator, run unmodified against the fake
  * kernel far past the 16-bit handle space (card PT-37; the C port of
- * tests/test_wddm_resource_handles.py, which stays beside it).
+ * tests/test_wddm_resource_handles.py).
  *
  * The driver is the real src/kmd/wddm.c, included whole so that its static
  * functions are reachable, built with the default build's feature defines.

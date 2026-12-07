@@ -35,7 +35,7 @@ semaphore had been a plain `0x20u`.
 
 ## Checks
 
-- `tests/test_wddm_resource_handles.py` (part of `make test`):
+- `tests/host/test_wddm_resource_handles.c` (part of `make test` and `make test-c`):
   - every define under `include/osvgpu/` with a value in either family has its
     line in that list;
   - `wddm.c` and the `src/kmd/osvgpu_wddm_*` files spell no handle of either

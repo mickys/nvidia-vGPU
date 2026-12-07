@@ -188,8 +188,8 @@ registry handle balance and lock ordering.
 
 ## test_wddm_resource_handles: case mapping
 
-`tests/test_wddm_resource_handles.py` is a script. It has no unittest cases,
-so it counts as one case named after its file. Each C case carries over one
+`tests/test_wddm_resource_handles.py` was a script without unittest cases,
+so it counted as one case named after its file. Each C case carries over one
 section of it, with the same assertions, against the real RPC path instead
 of a stubbed `rpc_exchange`. The C cases each start with a fresh adapter. Python
 reuses one adapter, so its live-allocation limit section starts with a
