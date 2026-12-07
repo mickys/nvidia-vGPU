@@ -1,5 +1,6 @@
 //! Offline-capable run dispatcher. The scheduler owns leases and result publication.
 pub mod qualification;
+mod staging;
 
 use crate::artifact::Artifact;
 use crate::binding::{self, DriverFiles, HashReply, TestBinary};
@@ -237,6 +238,7 @@ pub fn snapshot_key(artifact: &str, base: &str) -> io::Result<String> {
 /// Inputs resolved by the offline or native adapter after obtaining the lease.
 pub struct Package {
     pub artifact: Artifact,
+    /// Published artifact root, containing package/ and tests/.
     pub directory: PathBuf,
     pub guest_directory: String,
     pub test_paths: BTreeMap<String, String>,
@@ -294,6 +296,16 @@ pub trait Backend: Sync {
     }
     fn gate_passed(&self, spec: &Pending) -> io::Result<bool>;
     fn artifact(&self, job: &mut Job<'_>, plan: &Plan, timeout: Duration) -> io::Result<Package>;
+    fn stage(
+        &self,
+        state: &State,
+        job_id: &str,
+        plan: &Plan,
+        package: &mut Package,
+        runner: &mut Client<Self::Transport>,
+    ) -> io::Result<()> {
+        staging::stage(state, job_id, plan, package, runner)
+    }
     fn prepare(
         &self,
         slot: &str,
@@ -675,14 +687,13 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .dispatch
             .backend
             .artifact(self.job, self.dispatch.plan, Duration::from_secs(3600));
-        let package = self.io_step("artifact", start, artifact, "host-command-failed")?;
+        let mut package = self.io_step("artifact", start, artifact, "host-command-failed")?;
         let inputs = &self.job.result_mut().inputs;
         binding::require_requested_tree(&package.artifact, &inputs.tree)?;
         if package.artifact.profile["name"].as_str() != inputs.profile.as_deref() {
             return Err(StepError::infra("artifact profile differs from requested profile"));
         }
 
-        self.package_dir = Some(package.guest_directory.clone());
         self.job.catch_up_host_journal()?;
         self.boundary("child-prepare")?;
         let start = Instant::now();
@@ -741,6 +752,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         } else {
             self.lifecycle("media-insert", Lifecycle::InsertMedia, true, None)?;
             self.connect("install-hello", None)?;
+        }
+        self.boundary("stage")?;
+        let start = Instant::now();
+        let job_id = self.job.result_mut().job_id.clone();
+        let dispatch = self.dispatch;
+        let staged = dispatch
+            .backend
+            .stage(dispatch.state, &job_id, dispatch.plan, &mut package, self.runner()?);
+        self.io_step("stage", start, staged, "runner-lost")?;
+        self.package_dir = Some(package.guest_directory.clone());
+        if !restored {
             self.install(&package)?;
             let boot_id = self.runner()?.hello.boot_id.clone();
             self.restart(None)?;
@@ -983,9 +1005,10 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             deadline,
         ))?)?;
         binding_budget(backend.binding_now(), deadline)?;
-        let inf = fs::read_to_string(package.directory.join("osvgpu-wddm.inf"))?;
+        let directory = package.directory.join("package");
+        let inf = fs::read_to_string(directory.join("osvgpu-wddm.inf"))?;
         let package_paths =
-            binding::package::registered_paths(&inf, None, |path| fs::read_to_string(package.directory.join(path)))?;
+            binding::package::registered_paths(&inf, None, |path| fs::read_to_string(directory.join(path)))?;
         binding::check(binding::Inputs {
             requested_tree: &requested_tree,
             artifact: &package.artifact,
