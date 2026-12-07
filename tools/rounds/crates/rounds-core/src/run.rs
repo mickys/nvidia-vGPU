@@ -258,6 +258,7 @@ pub enum Lifecycle {
     Stop,
     Start,
     InsertMedia,
+    EjectMedia,
 }
 
 impl Lifecycle {
@@ -265,7 +266,7 @@ impl Lifecycle {
         Duration::from_secs(match self {
             Self::Stop => 300,
             Self::Start => 1080,
-            Self::InsertMedia => 120,
+            Self::InsertMedia | Self::EjectMedia => 120,
         })
     }
 }
@@ -309,6 +310,7 @@ pub trait Backend: Sync {
         Ok(())
     }
     fn create_snapshot(&self, slot: &str, key: &str, timeout: Duration) -> io::Result<()>;
+    fn stage_media(&self, slot: &str, package: &Package, timeout: Duration) -> io::Result<()>;
     fn lifecycle(&self, slot: &str, action: Lifecycle, timeout: Duration) -> io::Result<()>;
     fn stop(&self, slot: &str, _since: &str, timeout: Duration) -> io::Result<Option<crate::host::xid::StopFault>> {
         self.lifecycle(slot, Lifecycle::Stop, timeout)?;
@@ -433,6 +435,7 @@ struct Run<'a, 'job, 'state, B: Backend> {
     slot: &'a str,
     job: &'job mut Job<'state>,
     child_touched: bool,
+    media_attached: bool,
     retain_flip_boot: bool,
     runner: Option<Client<B::Transport>>,
     package_dir: Option<String>,
@@ -541,6 +544,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             slot,
             job,
             child_touched: false,
+            media_attached: false,
             retain_flip_boot: false,
             runner: None,
             package_dir: None,
@@ -630,7 +634,11 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             Ok(())
         } else {
             caught_up?;
-            self.lifecycle("child-stop", Lifecycle::Stop, false, None)
+            let eject = self.eject_media(None);
+            if self.block.quarantine.is_some() {
+                return eject;
+            }
+            self.lifecycle("child-stop", Lifecycle::Stop, false, None).and(eject)
         };
         if self.job.host_interruption_requested()? {
             if !interrupted {
@@ -739,7 +747,15 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if restored {
             self.connect("runner-hello", None)?;
         } else {
+            self.boundary("media-stage")?;
+            let start = Instant::now();
+            let staged = self
+                .dispatch
+                .backend
+                .stage_media(self.slot, &package, Duration::from_secs(120));
+            self.io_step("media-stage", start, staged, "host-command-failed")?;
             self.lifecycle("media-insert", Lifecycle::InsertMedia, true, None)?;
+            self.media_attached = true;
             self.connect("install-hello", None)?;
             self.install(&package)?;
             let boot_id = self.runner()?.hello.boot_id.clone();
@@ -841,10 +857,18 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         Ok(())
     }
 
+    fn eject_media(&mut self, deadline: Option<Instant>) -> StepResult<()> {
+        if std::mem::take(&mut self.media_attached) {
+            self.lifecycle("media-eject", Lifecycle::EjectMedia, false, deadline)?;
+        }
+        Ok(())
+    }
+
     fn restart(&mut self, deadline: Option<Instant>) -> StepResult<()> {
         self.boundary("restart-stop")?;
         self.stop_boundary(deadline)?;
         self.boundary("restart-stop")?;
+        self.eject_media(deadline)?;
         self.lifecycle("restart-stop", Lifecycle::Stop, false, deadline)?;
         self.lifecycle("restart-start", Lifecycle::Start, true, deadline)?;
         self.connect("runner-hello", deadline)

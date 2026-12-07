@@ -415,6 +415,8 @@ struct Fake<'a> {
     binding_clock: Instant,
     running: AtomicBool,
     connected: AtomicBool,
+    media_staged: AtomicBool,
+    media_attached: AtomicBool,
     published: Arc<AtomicBool>,
     binding_elapsed: AtomicUsize,
 }
@@ -600,8 +602,25 @@ impl<'a> Backend for &'a Fake<'a> {
         Ok(())
     }
 
+    fn stage_media(&self, _: &str, _: &Package, timeout: Duration) -> io::Result<()> {
+        assert_eq!(timeout, Duration::from_secs(120));
+        assert!(self.running.load(Ordering::Relaxed));
+        self.media_staged.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn lifecycle(&self, _: &str, action: Lifecycle, timeout: Duration) -> io::Result<()> {
         self.calls.lock().unwrap().push(format!("{action:?}"));
+        if action == Lifecycle::InsertMedia {
+            assert_eq!(timeout, Duration::from_secs(120));
+            assert!(self.media_staged.load(Ordering::Relaxed));
+            assert!(!self.media_attached.swap(true, Ordering::Relaxed));
+        }
+        if action == Lifecycle::EjectMedia {
+            assert_eq!(timeout, Duration::from_secs(120));
+            assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
+            assert!(self.media_attached.swap(false, Ordering::Relaxed));
+        }
         if action == Lifecycle::Stop {
             assert!(!self.connected.load(Ordering::Relaxed), "runner still holds the slot");
             self.running.store(false, Ordering::Relaxed);
@@ -856,6 +875,10 @@ impl<'a> Backend for &'a Fake<'a> {
                 json!({"bytes":capture.bytes(),"sha256":capture.digest()}),
             );
         } else if boot == 0 && !self.restored.load(Ordering::Relaxed) {
+            assert!(
+                self.media_attached.load(Ordering::Relaxed),
+                "install hello without media"
+            );
             reply(
                 &mut wire,
                 1,
@@ -1482,6 +1505,8 @@ collectors = ["dwm_soak"]
         binding_clock: Instant::now(),
         running: AtomicBool::new(false),
         connected: AtomicBool::new(false),
+        media_staged: AtomicBool::new(false),
+        media_attached: AtomicBool::new(false),
         published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
@@ -1821,11 +1846,11 @@ fn qualification_fake_dispatch() {
             _ => (Status::Invalid, TestStatus::Invalid),
         };
         let mut calls = NORMAL.to_vec();
-        calls.splice(11..13, ["desktop", "acquire"]);
+        calls.splice(12..14, ["desktop", "acquire"]);
         if test != TestStatus::Invalid {
-            calls.splice(13..13, ["visible_canvas", "firefox_launch_boundary"]);
+            calls.splice(14..14, ["visible_canvas", "firefox_launch_boundary"]);
             if !matches!(case, Q::Missing | Q::LaunchNegative) {
-                calls.insert(15, "firefox_gpu_activity");
+                calls.insert(16, "firefox_gpu_activity");
             }
         }
         let result = check_run(
@@ -1912,8 +1937,8 @@ fn display_workloads_use_ordinary_manifest_dispatch() {
         (Q::ChangesWrongKind, Status::Infra, TestStatus::Infra),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
-        calls.splice(12..13, ["desktop", "display-workload"]);
+        calls[12] = "desktop";
+        calls.splice(13..14, ["desktop", "display-workload"]);
         let doc = check_run(
             Case::Qualification(case),
             status,
@@ -1941,12 +1966,12 @@ fn dwm_soak_ordinary_manifest_dispatch() {
         (Q::DwmWrongSession, Status::Infra, TestStatus::Infra, None),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
+        calls[12] = "desktop";
         if case == Q::DwmWrongSession {
-            calls.splice(13..13, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
+            calls.splice(14..14, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
         } else if collector.is_some() {
             calls.splice(
-                13..13,
+                14..14,
                 [
                     "exec",
                     "dwm-logon",
@@ -2004,7 +2029,7 @@ fn registered_paint_uses_wire_preflight_before_exec() {
             _ => &["desktop"],
         };
         let mut calls = NORMAL.to_vec();
-        calls.splice(11..13, ops.iter().copied());
+        calls.splice(12..14, ops.iter().copied());
         let (status, test) = if matches!(case, Q::PaintPass | Q::PaintExplicit) {
             (Status::Pass, TestStatus::Pass)
         } else {
@@ -2025,7 +2050,7 @@ fn registered_paint_uses_wire_preflight_before_exec() {
 fn registered_paint_prelaunch_refusal_is_infra() {
     let mut calls = NORMAL.to_vec();
     calls.splice(
-        11..13,
+        12..14,
         ["desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "cleanup"],
     );
     check_run(
@@ -2042,7 +2067,7 @@ fn registered_paint_prelaunch_refusal_is_infra() {
 fn registered_paint_runs_manifest_soak_before_exec() {
     let mut calls = NORMAL.to_vec();
     calls.splice(
-        11..13,
+        12..14,
         [
             "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
         ],
@@ -2072,6 +2097,7 @@ const NORMAL: &[&str] = &[
     "InsertMedia",
     "hello",
     "install",
+    "EjectMedia",
     "Stop",
     "Start",
     "hello",
@@ -2086,11 +2112,23 @@ const NORMAL: &[&str] = &[
 ];
 
 #[test]
+fn cold_run_attaches_at_install_hello_and_ejects_before_restart() {
+    check_run(
+        Case::Pass,
+        Status::Pass,
+        TestStatus::Pass,
+        &[],
+        NORMAL,
+        ("b0003", true, None),
+    );
+}
+
+#[test]
 fn snapshot_reuse_skips_install_and_preserves_verdict() {
     let cache = Mutex::new(BTreeSet::new());
     let mut first_calls = NORMAL.to_vec();
     first_calls.splice(2..2, ["reset"]);
-    first_calls.splice(12..12, ["Stop", "snapshot-create", "Start", "hello"]);
+    first_calls.splice(13..13, ["Stop", "snapshot-create", "Start", "hello"]);
     let run = |base, cold, calls: &[&str]| {
         check_run(
             Case::Pass,
@@ -2195,6 +2233,7 @@ fn failed_install_keeps_evidence_without_rebooting_or_running_the_probe() {
             "install",
             "ringlog",
             "eventlog",
+            "EjectMedia",
             "Stop",
             "PullEvidence",
         ],
@@ -2271,6 +2310,7 @@ fn cancel() {
             "InsertMedia",
             "hello",
             "install",
+            "EjectMedia",
             "Stop",
             "Start",
             "Stop",
@@ -2537,6 +2577,8 @@ fn check_refusal(risky: bool) {
         binding_clock: Instant::now(),
         running: AtomicBool::new(false),
         connected: AtomicBool::new(false),
+        media_staged: AtomicBool::new(false),
+        media_attached: AtomicBool::new(false),
         published: Arc::default(),
         binding_elapsed: AtomicUsize::new(0),
     };
@@ -2587,8 +2629,8 @@ fn window_drag_checked_manifest_dispatch() {
         (Q::DragWrongSession, Status::Invalid, TestStatus::Invalid, 1),
     ] {
         let mut calls = NORMAL.to_vec();
-        calls[11] = "desktop";
-        calls.splice(12..13, ["desktop", "window-drag"].repeat(attempts));
+        calls[12] = "desktop";
+        calls.splice(13..14, ["desktop", "window-drag"].repeat(attempts));
         check_run(
             Case::Qualification(case),
             status,
@@ -2614,7 +2656,7 @@ fn flip_logon_checked_manifest_dispatch() {
         (Q::FlipWrongDevice, Status::Invalid, TestStatus::Invalid),
         (Q::FlipWrongDriver, Status::Fail, TestStatus::Fail),
     ] {
-        let mut calls = NORMAL[..11].to_vec();
+        let mut calls = NORMAL[..12].to_vec();
         calls.extend(["desktop", "desktop", "flip-arm-On"]);
         if case != Q::FlipWrongArm {
             calls.extend(["Stop", "Start", "hello"]);
@@ -2643,9 +2685,9 @@ fn flip_logon_checked_manifest_dispatch() {
             ]);
         }
         calls.extend_from_slice(if case == Q::FlipStuck {
-            &NORMAL[13..15]
+            &NORMAL[14..16]
         } else {
-            &NORMAL[13..]
+            &NORMAL[14..]
         });
         check_run(
             Case::Qualification(case),

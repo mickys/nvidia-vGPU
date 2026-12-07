@@ -1,0 +1,28 @@
+{
+  "argv": [
+    [
+      "virsh",
+      "change-media",
+      "legacy-c04-uuid",
+      "sdb",
+      "/mnt/vgpu/slots/c04/candidate.iso",
+      "--live"
+    ],
+    [
+      "virsh",
+      "change-media",
+      "legacy-c04-uuid",
+      "sdb",
+      "--eject",
+      "--live"
+    ]
+  ],
+  "replies": [
+    {
+      "operation": "attach"
+    },
+    {
+      "operation": "eject"
+    }
+  ]
+}
