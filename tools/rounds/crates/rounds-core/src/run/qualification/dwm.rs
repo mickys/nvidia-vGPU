@@ -305,6 +305,7 @@ pub(super) fn judge(
     }
     let version = package.artifact.versions["driver_ver"]
         .as_str()
+        .map(crate::windows_version::driver_version_token)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("missing installed DWM package version"))?;
     if let Some(error) = captured.adapter_error {

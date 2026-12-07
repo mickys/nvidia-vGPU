@@ -273,6 +273,7 @@ impl<B: Backend> Run<'_, '_, '_, B> {
         }
         let version = package.artifact.versions["driver_ver"]
             .as_str()
+            .map(crate::windows_version::driver_version_token)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("missing bound flip package version"))?;
         let mut inputs = Vec::new();
