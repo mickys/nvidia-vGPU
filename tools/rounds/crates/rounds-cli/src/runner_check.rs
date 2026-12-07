@@ -208,6 +208,7 @@ impl SlotBackend for Backend<'_> {
             console_wait: None,
             deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
             foreign_change: Default::default(),
+            restart_outcome: Default::default(),
         };
         let result = (|| {
             let status = session.child_call(&["child", "status", slot], 120)?;
@@ -270,23 +271,8 @@ impl SlotBackend for Backend<'_> {
             );
             let infra_kind = report.infra_kind.unwrap_or("runner-lost");
             runner_check = serde_json::to_value(report)?;
-            if let Some(detail) = session.foreign_change.take() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    queue::ForeignChange(detail),
-                ));
-            }
-            if verdict == Status::Infra {
-                session.infra(
-                    infra_kind,
-                    runner_check["cases"]
-                        .as_array()
-                        .and_then(|cases| cases.last())
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            }
-            Ok::<_, io::Error>((verdict, "runner-check completed".to_owned()))
+            session.restart_outcome.update_child(&mut after, &mut host_exit);
+            session.finish_suite(verdict, infra_kind, &runner_check)
         })();
         let caught_up = session.job.catch_up_host_journal();
         if session.job.host_interruption_requested()? {
@@ -294,18 +280,8 @@ impl SlotBackend for Backend<'_> {
         }
         session.index_log("evidence/guest/runner-events.jsonl")?;
         session.index_log("evidence/guest/runner.jsonl")?;
-        let (status, summary) = match result.and_then(|outcome| caught_up.map(|()| outcome)) {
-            Ok(outcome) => outcome,
-            Err(error) if queue::foreign_change(&error).is_some() => {
-                host_exit = 2;
-                session.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
-                (Status::Quarantined, "foreign-change".into())
-            }
-            Err(error) => {
-                host_exit = 1;
-                (Status::Infra, session.host_failure(&error))
-            }
-        };
+        let (status, summary) =
+            session.finish_host_result(result.and_then(|outcome| caught_up.map(|()| outcome)), &mut host_exit);
         session.job.result_mut().block.insert(
             "child".into(),
             json!({
@@ -420,6 +396,7 @@ fn capture_stop_veto_with<T: Read + Write>(
         console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(900))),
         foreign_change: Default::default(),
+        restart_outcome: Default::default(),
     };
     session.capture_interruption();
     session.index_log("evidence/guest/runner-events.jsonl")?;
@@ -436,6 +413,23 @@ fn restart_request(state: &State, slot: &str, since: &str, args: &[&str], timeou
     }
 }
 
+#[derive(Default)]
+struct RestartOutcome {
+    domain_state: Option<&'static str>,
+    failed: bool,
+}
+
+impl RestartOutcome {
+    fn update_child(&self, after: &mut String, host_exit: &mut u64) {
+        if let Some(state) = self.domain_state {
+            *after = state.into();
+        }
+        if self.failed {
+            *host_exit = 1;
+        }
+    }
+}
+
 struct Session<'a, 'job, T> {
     slot: &'a str,
     tool: String,
@@ -449,6 +443,7 @@ struct Session<'a, 'job, T> {
     console_wait: Option<Duration>,
     deadline: Rc<Cell<Instant>>,
     foreign_change: std::cell::RefCell<Option<Value>>,
+    restart_outcome: RestartOutcome,
 }
 
 impl<T: Read + Write> Session<'_, '_, T> {
@@ -561,6 +556,43 @@ impl<T: Read + Write> Session<'_, '_, T> {
         crate::run::deployed::boot::start_leased(self.state, request, &lease, self.job)
     }
 
+    fn finish_suite(&mut self, verdict: Status, infra_kind: &str, report: &Value) -> io::Result<(Status, String)> {
+        if let Some(detail) = self.foreign_change.take() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                queue::ForeignChange(detail),
+            ));
+        }
+        if verdict == Status::Infra {
+            let detail = report["cases"]
+                .as_array()
+                .and_then(|cases| cases.last())
+                .cloned()
+                .unwrap_or_default();
+            if self.restart_outcome.failed {
+                self.infra_at("host-command-failed", "install", detail);
+            } else {
+                self.infra(infra_kind, detail);
+            }
+        }
+        Ok((verdict, "runner-check completed".into()))
+    }
+
+    fn finish_host_result(&mut self, result: io::Result<(Status, String)>, host_exit: &mut u64) -> (Status, String) {
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) if queue::foreign_change(&error).is_some() => {
+                *host_exit = 2;
+                self.infra("foreign-change", queue::foreign_change(&error).unwrap().clone());
+                (Status::Quarantined, "foreign-change".into())
+            }
+            Err(error) => {
+                *host_exit = 1;
+                (Status::Infra, self.host_failure(&error))
+            }
+        }
+    }
+
     fn host_failure(&mut self, error: &io::Error) -> String {
         let message = error.to_string();
         self.infra("host-command-failed", json!({"message":message}));
@@ -590,10 +622,14 @@ impl<T: Read + Write> Session<'_, '_, T> {
     }
 
     fn infra(&mut self, kind: &str, detail: Value) {
+        self.infra_at(kind, "runner-check", detail);
+    }
+
+    fn infra_at(&mut self, kind: &str, step: &str, detail: Value) {
         self.job.result_mut().infra_events.push(InfraEvent {
             kind: kind.into(),
             at_utc: utc_now(),
-            step: "runner-check".into(),
+            step: step.into(),
             detail,
             evidence: None,
         });
@@ -744,7 +780,9 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
         let result = self.install_package();
         self.deadline.set(previous + started.elapsed());
         match result {
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(Err(error.to_string())),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && !self.restart_outcome.failed => {
+                Ok(Err(error.to_string()))
+            }
             result => result.map(Ok),
         }
     }
@@ -827,6 +865,25 @@ impl<T: Read + Write> Session<'_, '_, T> {
             .ok_or_else(|| io::Error::other("runner not connected"))?
             .hello
             .clone();
+        if let Err(error) = self.restart_install_domain() {
+            self.restart_outcome.failed = true;
+            return Err(error);
+        }
+        let fresh = self.open()?;
+        if fresh.runner_sha256 != identity.runner_sha256
+            || fresh.windows_build != identity.windows_build
+            || fresh.boot_id == identity.boot_id
+        {
+            return Err(io::Error::other("unexpected runner identity after install reboot"));
+        }
+        self.evidence(
+            "install-boot.json",
+            &serde_json::to_vec(&json!({"boot_id":fresh.boot_id}))?,
+        )
+    }
+
+    fn restart_install_domain(&mut self) -> io::Result<()> {
+        self.restart_outcome.domain_state = Some("running");
         self.job.catch_up_host_journal()?;
         self.check_interruption()?;
         let started = Instant::now();
@@ -837,12 +894,22 @@ impl<T: Read + Write> Session<'_, '_, T> {
         let since = self.job.slot_journal_since(slot).to_owned();
         let host = self.restart_request;
         let foreign_change = &self.foreign_change;
+        let domain_state = &mut self.restart_outcome.domain_state;
         let mut request = |args: &[&str], timeout| {
-            host(state, slot, &since, args, timeout).inspect_err(|error| {
+            let reply = host(state, slot, &since, args, timeout).inspect_err(|error| {
                 if let Some(detail) = queue::foreign_change(error) {
                     foreign_change.replace(Some(detail.clone()));
                 }
-            })
+            });
+            match &reply {
+                Ok(reply) if reply.exit == 0 => {
+                    *domain_state = Some(if args[1] == "start" { "running" } else { "shut off" });
+                }
+                // An admission refusal precedes the start and leaves the domain off.
+                Ok(reply) if args[1] == "start" && reply.exit == 2 && !reply.data["admission"].is_null() => {}
+                _ => *domain_state = Some("unknown"),
+            }
+            reply
         };
         cold_restart(|step, action, timeout| match action {
             Lifecycle::Stop => {
@@ -866,17 +933,7 @@ impl<T: Read + Write> Session<'_, '_, T> {
         })?;
         self.check_interruption()?;
         self.deadline.set(self.deadline.get() + started.elapsed());
-        let fresh = self.open()?;
-        if fresh.runner_sha256 != identity.runner_sha256
-            || fresh.windows_build != identity.windows_build
-            || fresh.boot_id == identity.boot_id
-        {
-            return Err(io::Error::other("unexpected runner identity after install reboot"));
-        }
-        self.evidence(
-            "install-boot.json",
-            &serde_json::to_vec(&json!({"boot_id":fresh.boot_id}))?,
-        )
+        Ok(())
     }
 
     fn install_package(&mut self) -> io::Result<()> {

@@ -40,6 +40,44 @@ fn fixture_restart(_: &State, _: &str, _: &str, args: &[&str], _: Duration) -> i
     })
 }
 
+#[derive(Clone, Copy)]
+enum RestartFailure {
+    Refused,
+    Cancelled,
+    MissingFingerprint,
+    ForeignChange,
+}
+
+thread_local! {
+    static RESTART_FAILURE: Cell<RestartFailure> = const { Cell::new(RestartFailure::Refused) };
+}
+
+fn failing_restart(state: &State, slot: &str, since: &str, args: &[&str], timeout: Duration) -> io::Result<HostReply> {
+    let mut reply = fixture_restart(state, slot, since, args, timeout)?;
+    if args[1] == "stop" {
+        if matches!(RESTART_FAILURE.get(), RestartFailure::Cancelled) {
+            state.write(format!("jobs/{JOB}/cancel"), b"")?;
+        }
+        return Ok(reply);
+    }
+
+    match RESTART_FAILURE.get() {
+        RestartFailure::Refused => {
+            reply.exit = 2;
+            reply.refused_reason = Some("start refused".into());
+        }
+        RestartFailure::Cancelled => panic!("a cancelled start must not reach the host"),
+        RestartFailure::MissingFingerprint => {}
+        RestartFailure::ForeignChange => {
+            reply.exit = 2;
+            reply.refused_reason = Some("foreign-change".into());
+            reply.data = json!({"foreign_change": {"expected": "stopped", "observed": "foreign"}});
+        }
+    }
+    queue::child_step_fingerprint(Some("stopped"), &reply)?;
+    Ok(reply)
+}
+
 #[derive(Default)]
 struct Fixture<const EOF: bool> {
     request: Value,
@@ -372,6 +410,7 @@ fn with_package<const EOF: bool, R>(
         console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
         foreign_change: Default::default(),
+        restart_outcome: Default::default(),
     };
     check(&mut session)
 }
@@ -727,6 +766,97 @@ fn package_install_checks_use_the_fresh_boot() {
     }
 }
 
+fn check_restart_failure(
+    failure: RestartFailure,
+    expected_state: &str,
+    expected_status: Status,
+    expected_kind: &str,
+    diagnostic: &str,
+) {
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            RESTART_FAILURE.set(failure);
+            session.restart_request = failing_restart;
+            let (verdict, report) = suite::run(session, JOB, &"a".repeat(64), BUILD, false, true);
+            let report = json!(report);
+            let last = report["cases"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["name"], "install", "{report}");
+            assert!(last["detail"].as_str().unwrap().contains(diagnostic), "{last}");
+            assert_eq!(verdict, Status::Infra);
+            let mut after = "running".into();
+            let mut host_exit = 0;
+            session.restart_outcome.update_child(&mut after, &mut host_exit);
+            let result = session.finish_suite(verdict, "runner-lost", &report);
+            let (status, _) = session.finish_host_result(result, &mut host_exit);
+            assert_eq!(status, expected_status);
+            assert_eq!(after, expected_state);
+            assert_ne!(host_exit, 0);
+            let events = &session.job.result_mut().infra_events;
+            let event = events.last().unwrap();
+            assert_eq!(event.kind, expected_kind, "{events:?}");
+            if expected_status == Status::Infra {
+                assert_eq!(event.step, "install");
+            }
+            WIRE_OPS.with(|ops| {
+                let ops = ops.borrow();
+                let install = ops.iter().position(|op| op == "install").unwrap();
+                let expected = if matches!(failure, RestartFailure::Cancelled) {
+                    &["install", "host-stop"][..]
+                } else {
+                    &["install", "host-stop", "host-start"][..]
+                };
+                assert_eq!(&ops[install..], expected);
+            });
+        },
+    );
+}
+
+#[test]
+fn refused_install_restart_reports_unknown_and_infra() {
+    check_restart_failure(
+        RestartFailure::Refused,
+        "unknown",
+        Status::Infra,
+        "host-command-failed",
+        "start refused",
+    );
+}
+
+#[test]
+fn cancelled_install_restart_reports_shut_off_and_infra() {
+    check_restart_failure(
+        RestartFailure::Cancelled,
+        "shut off",
+        Status::Infra,
+        "host-command-failed",
+        "child start interrupted",
+    );
+}
+
+#[test]
+fn install_restart_missing_fingerprint_stops_at_install() {
+    check_restart_failure(
+        RestartFailure::MissingFingerprint,
+        "unknown",
+        Status::Infra,
+        "host-command-failed",
+        "missing post-step Edi fingerprint",
+    );
+}
+
+#[test]
+fn install_restart_foreign_change_quarantines() {
+    check_restart_failure(
+        RestartFailure::ForeignChange,
+        "unknown",
+        Status::Quarantined,
+        "foreign-change",
+        "foreign-change",
+    );
+}
+
 #[test]
 fn runner_check_without_package_leaves_the_guest_boot_unchanged() {
     with_package::<false, _>(
@@ -895,6 +1025,7 @@ fn cold_cycle_checks_pending_xid_before_power() {
                 console_wait: None,
                 deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
                 foreign_change: Default::default(),
+                restart_outcome: Default::default(),
             };
             session.open()?;
             // This is the Runner::call path used by suite::cold_cycle.
