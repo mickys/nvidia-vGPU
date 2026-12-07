@@ -1,0 +1,64 @@
+{
+  "driver_files": {
+    "sys_path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-wddm.sys",
+    "umd_paths": [
+      "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-vulkan-icd.dll",
+      "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-vulkan-x64.json",
+      "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-wddm-umd.dll"
+    ]
+  },
+  "hash": {
+    "files": [
+      {
+        "bytes": 471872,
+        "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-wddm.sys",
+        "sha256": "e5238b43afc383ec8ea57ab76a845e388598f9f4158e829f2a7ea179596d876b"
+      },
+      {
+        "bytes": 1314672,
+        "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-vulkan-icd.dll",
+        "sha256": "d7df14fa99e0b643245cc7fb30f1089a6c8e0846ffc11287261bdc79d85dcfea"
+      },
+      {
+        "bytes": 142,
+        "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-vulkan-x64.json",
+        "sha256": "509568587a49b6a1a1bfd6cd89fe5f5ed5e413c45277cf8270495def5b0bdf21"
+      },
+      {
+        "bytes": 748280,
+        "path": "C:\\Windows\\System32\\DriverStore\\FileRepository\\osvgpu-wddm.inf_amd64_b5fee9233548fbc8\\osvgpu-wddm-umd.dll",
+        "sha256": "aabf1ad1647ce06172783aae38922bb37c65667ae83ebfe1d68082aca301fc22"
+      }
+    ]
+  },
+  "artifact_files": [
+    {
+      "path": "package/osvgpu-vulkan-icd.dll",
+      "sha256": "d7df14fa99e0b643245cc7fb30f1089a6c8e0846ffc11287261bdc79d85dcfea",
+      "bytes": 1314672,
+      "role": "umd",
+      "unsigned_sha256": "3006fa9d449ab361339d240eff512b43ae461a708920fc164be105a397865902"
+    },
+    {
+      "path": "package/osvgpu-vulkan-x64.json",
+      "sha256": "509568587a49b6a1a1bfd6cd89fe5f5ed5e413c45277cf8270495def5b0bdf21",
+      "bytes": 142,
+      "role": "other",
+      "unsigned_sha256": null
+    },
+    {
+      "path": "package/osvgpu-wddm-umd.dll",
+      "sha256": "aabf1ad1647ce06172783aae38922bb37c65667ae83ebfe1d68082aca301fc22",
+      "bytes": 748280,
+      "role": "umd",
+      "unsigned_sha256": "a2bf8abd3af9eeeb91b3e8b54028ce92aa936d969c7e7db8eaa4988aac13ff0a"
+    },
+    {
+      "path": "package/osvgpu-wddm.sys",
+      "sha256": "e5238b43afc383ec8ea57ab76a845e388598f9f4158e829f2a7ea179596d876b",
+      "bytes": 471872,
+      "role": "sys",
+      "unsigned_sha256": "47c9825fd11e15c77b09f2f1e57ed452386ac98f01f99787a9a61dd8dd0fe337"
+    }
+  ]
+}

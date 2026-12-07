@@ -1028,3 +1028,44 @@ fn cold_runner_check_times_out_before_interactive_exec() {
         },
     );
 }
+
+#[test]
+fn native_install_verifies_every_reported_file_including_the_icd_manifest() {
+    let capture: Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/fu546/installed-files.json")).unwrap();
+    let driver = &capture["driver_files"];
+    let paths = std::iter::once(&driver["sys_path"])
+        .chain(driver["umd_paths"].as_array().unwrap())
+        .map(|path| path.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let files = capture["artifact_files"].as_array().unwrap();
+    let actual = capture["hash"]["files"].as_array().unwrap();
+    verify_installed_hashes(files, &paths, actual).unwrap();
+
+    let icd_path = paths
+        .iter()
+        .position(|path| path.ends_with("osvgpu-vulkan-x64.json"))
+        .unwrap();
+    let icd_file = files
+        .iter()
+        .position(|file| file["path"] == "package/osvgpu-vulkan-x64.json")
+        .unwrap();
+    assert_eq!(files[icd_file]["role"], "other");
+
+    let mut wrong_hash = actual.clone();
+    wrong_hash[icd_path]["sha256"] = json!("0".repeat(64));
+    assert!(verify_installed_hashes(files, &paths, &wrong_hash).is_err());
+
+    let mut outside_package = files.clone();
+    outside_package[icd_file]["path"] = json!("tests/osvgpu-vulkan-x64.json");
+    assert!(verify_installed_hashes(&outside_package, &paths, actual).is_err());
+
+    let mut wrong_name = files.clone();
+    wrong_name[icd_file]["path"] = json!("package/unregistered.json");
+    assert!(verify_installed_hashes(&wrong_name, &paths, actual).is_err());
+
+    let mut wrong_path = actual.clone();
+    wrong_path[icd_path]["path"] = json!(r"C:\unrelated\osvgpu-vulkan-x64.json");
+    assert!(verify_installed_hashes(files, &paths, &wrong_path).is_err());
+    assert!(verify_installed_hashes(files, &paths, &actual[..actual.len() - 1]).is_err());
+}

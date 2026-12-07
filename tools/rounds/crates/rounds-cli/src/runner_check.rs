@@ -760,6 +760,28 @@ impl<T: Read + Write> Runner for Session<'_, '_, T> {
     }
 }
 
+fn verify_installed_hashes(files: &[Value], paths: &[&str], actual: &[Value]) -> io::Result<()> {
+    if actual.len() != paths.len()
+        || !actual.iter().zip(paths).all(|(entry, path)| {
+            let name = path.rsplit('\\').next().unwrap_or_default();
+            entry["path"] == *path
+                && entry["sha256"].as_str().is_some_and(|sha| {
+                    files.iter().any(|file| {
+                        file["path"]
+                            .as_str()
+                            .and_then(|path| path.strip_prefix("package/"))
+                            .and_then(|relative| relative.rsplit('/').next())
+                            .is_some_and(|basename| basename.eq_ignore_ascii_case(name))
+                            && file["sha256"] == sha
+                    })
+                })
+        })
+    {
+        return Err(invalid("installed driver hashes differ from artifact"));
+    }
+    Ok(())
+}
+
 impl<T: Read + Write> Session<'_, '_, T> {
     fn reboot_after_install(&mut self) -> io::Result<()> {
         let identity = self
@@ -785,9 +807,6 @@ impl<T: Read + Write> Session<'_, '_, T> {
     }
 
     fn install_package(&mut self) -> io::Result<()> {
-        use std::collections::BTreeMap;
-        use std::path::Path;
-
         let key = self.package.ok_or_else(|| invalid("package key missing"))?;
         let _lock = self
             .state
@@ -836,7 +855,6 @@ impl<T: Read + Write> Session<'_, '_, T> {
             }
         }
 
-        let mut expected = BTreeMap::new();
         let mut driver_ver = None;
         let mut has_ringlog = false;
         for (relative, file) in package_files {
@@ -866,12 +884,6 @@ impl<T: Read + Write> Session<'_, '_, T> {
                 driver_ver = Some(rounds_core::windows_version::driver_version_token(&value).to_owned());
             }
             has_ringlog |= name.eq_ignore_ascii_case("osvgpu-ringlog.exe");
-            if matches!(file["role"].as_str(), Some("sys" | "umd")) {
-                expected
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert_with(Vec::new)
-                    .push(digest);
-            }
         }
 
         let reply = self.call_ok(
@@ -921,19 +933,7 @@ impl<T: Read + Write> Session<'_, '_, T> {
         let actual = hashes.result["files"]
             .as_array()
             .ok_or_else(|| invalid("driver hashes missing"))?;
-        if actual.len() != paths.len()
-            || !actual.iter().zip(paths).all(|(entry, path)| {
-                entry["path"] == path
-                    && entry["sha256"].as_str().is_some_and(|sha| {
-                        let name = path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase();
-                        expected
-                            .get(&name)
-                            .is_some_and(|digests| digests.iter().any(|digest| digest == sha))
-                    })
-            })
-        {
-            return Err(invalid("installed driver hashes differ from artifact"));
-        }
+        verify_installed_hashes(files, &paths, actual)?;
         let device = self.call_ok(
             "device",
             json!({"instance_id":instance,"action":"restart"}),
