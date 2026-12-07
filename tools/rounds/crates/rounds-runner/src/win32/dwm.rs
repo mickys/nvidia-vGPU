@@ -6,25 +6,20 @@ use std::os::windows::fs::MetadataExt;
 
 pub(crate) mod shell;
 
-pub(super) fn shell_worker(pipe: &mut File) -> io::Result<()> {
-    use policy::WorkerMessage;
-
-    let duration_ms = process::interactive::recv_json(pipe)?;
-    let result: io::Result<_> = (|| {
-        let session_id = desktop::process_session(std::process::id())?;
-        if process::console() != Some(session_id) {
-            return Err(io::Error::other(format!(
-                "worker session {session_id} is not the active console"
-            )));
-        }
-        let elapsed = shell::exercise(Duration::from_millis(duration_ms), pipe)?;
-        Ok(WorkerMessage::Finished {
-            elapsed_ms: elapsed.as_millis() as u64,
-            session_id,
-        })
-    })();
-    let message = result.unwrap_or_else(|error| WorkerMessage::Failed(error.to_string()));
-    process::interactive::send_json(pipe, &message)
+pub(super) fn shell_worker(pipe: &mut File) -> io::Result<policy::WorkerMessage> {
+    let duration_ms =
+        process::interactive::recv_json(pipe).map_err(|error| win32_call("read --dwm-shell-worker duration", error))?;
+    let session_id = desktop::process_session(std::process::id())?;
+    if process::console() != Some(session_id) {
+        return Err(io::Error::other(format!(
+            "worker session {session_id} is not the active console"
+        )));
+    }
+    let elapsed = shell::exercise(Duration::from_millis(duration_ms), pipe)?;
+    Ok(policy::WorkerMessage::Finished {
+        elapsed_ms: elapsed.as_millis() as u64,
+        session_id,
+    })
 }
 
 impl Windows {

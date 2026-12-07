@@ -281,3 +281,26 @@ fn shell_judge_detects_missing_dwm_at_one_step() {
         "{problems:?}"
     );
 }
+
+#[test]
+fn worker_failure_frame_keeps_context_and_message() {
+    let message = WorkerMessage::failed("panic", "first shell step");
+    let bytes = serde_json::to_vec(&message).unwrap();
+    let WorkerMessage::Failed(detail) = serde_json::from_slice(&bytes).unwrap() else {
+        panic!("expected worker failure");
+    };
+    assert_eq!(detail, "panic: first shell step");
+}
+
+#[test]
+fn pipe_failure_keeps_observed_worker_exit_code() {
+    let failure = || Failure::new(ErrorCode::Io, "read --dwm-shell-worker pipe: unexpected EOF");
+    let exited = with_worker_exit(failure(), Some(0xc0000005));
+    assert_eq!(exited.detail["exit_code"], 0xc0000005u32);
+    assert_eq!(exited.code, ErrorCode::Io);
+    assert_eq!(exited.message, failure().message);
+    assert_eq!(
+        with_worker_exit(failure(), None).detail,
+        serde_json::json!({"exit_code": null})
+    );
+}
