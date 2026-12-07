@@ -1,0 +1,3 @@
+osvgpu-upload-v1 op=copy us=999 w=800 h=600 bytes=1920000 fmt=28 dst_usage=0 dst_bind=0x8 dst_gpu=1 src_usage=3 src_gpu=0 status=0x00000000 dst_flags=0x0 src_flags=0x0 dst_primary=0 src_primary=0 exe=dwm.exe
+osvgpu-upload-v1 op=copy us=1000 w=800 h=600 bytes=1920000 fmt=28 dst_usage=0 dst_bind=0x8 dst_gpu=1 src_usage=3 src_gpu=0 status=0x80004005 dst_flags=0x0 src_flags=0x0 dst_primary=0 src_primary=0 exe=dwm.exe
+osvgpu-upload-v1 op=copy us=2000 w=800 h=600 bytes=1920000 fmt=28 dst_usage=0 dst_bind=0x8 dst_gpu=1 src_usage=3 src_gpu=0 status=0x00000000 dst_flags=0x0 src_flags=0x0 dst_primary=0 src_primary=0 exe=dwm.exe

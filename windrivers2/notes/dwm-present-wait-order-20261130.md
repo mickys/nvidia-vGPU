@@ -110,7 +110,7 @@ Port of the `present-wait` record from card #72's unmerged patch. With a
 session listening on keyword `0x2`, the lock is recorded as
 `op=present-wait`, and all upload records now carry `dst_flags`, `src_flags`,
 `dst_primary` and `src_primary` (a miniport-described flip primary).
-`tools/upload_trace_report.ps1` adds waits by process and a table by layout.
+The Rust `trace_reports::upload_csv` collector reports waits by process and groups surface layouts.
 With no session, nothing is formatted or written. It has not run natively. It
 does not tell a 2D-engine copy from a CPU copy (#72's `copy-gpu` name belongs to
 its copy change and was not ported).

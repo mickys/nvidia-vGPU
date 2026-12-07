@@ -68,7 +68,7 @@ pub(super) fn csv_row_preserving_whitespace(input: &mut &str) -> Result<Vec<Stri
     parse_csv_row(input, false)
 }
 
-fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
+pub(super) fn csv_row(input: &mut &str) -> Result<Vec<String>, Error> {
     parse_csv_row(input, true)
 }
 

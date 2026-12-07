@@ -83,8 +83,8 @@ pages for flip primaries (a refused submission would remove DWM's device), and
 note that Present still locks a destination the GPU copy wrote
 (`osvgpu_wait_present_copy`), so part of the wait may move there.
 
-To record (SYSTEM, on a disposable child): run `tools/upload_trace_arm.ps1`,
-cold boot, use the shell, run `tools/upload_trace_report.ps1`. The driver writes
+The Rust `trace_reports::upload_csv` collector replays the tracerpt export from
+an upload ETW session. The driver writes
 one event per staging Map, CPU or GPU copy, `UpdateSubresource` and
 `GenerateMips` under keyword `0x2` of the presentation provider, and nothing
 when no session listens. `ClearUnorderedAccessView` and resolves also lock and
@@ -219,7 +219,7 @@ are pitch-linear. Medians in ms, with the load still running:
 | update-texture-sampled | 0.123, no wait | 81.2, waited |
 
 The ring does not wait for queued draws, so the opened atlas was locked. The
-driver's upload events (`tools/upload_trace_report.ps1`, session started live)
+driver's upload events (session started live)
 show it. A copy event is named `copy-gpu` when the call queued a GPU copy: the
 5 copies into the local atlas after the GPU had used it were `copy-gpu` (at most
 0.9 ms), the 5 into the opened atlas `copy` (82 to 97 ms), so no ring copy was

@@ -50,10 +50,8 @@ NVRM Xid.
 - This says nothing about other reason codes, or about the device errors of
   cards #54 and #69.
 
-## To repeat
+## Replay
 
-On a disposable child, as SYSTEM: `tools/reason14_trace_start.ps1`,
-`tools/reason14_launch.ps1` (uses the base image's signed-in user),
-`tools/reason14_report.ps1`. For arm B first disable the vGPU display device with
-`Disable-PnpDevice`, turn fast startup off and cold boot. The three scripts are
-the ones that ran.
+The Rust `trace_reports::reason14_report` collector takes decoded DxgKrnl and
+kernel process events plus the process names observed during capture. It
+counts scheduler errors by reason and process and reports terminal devices.

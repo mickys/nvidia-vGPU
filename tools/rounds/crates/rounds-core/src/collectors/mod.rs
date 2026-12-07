@@ -1,4 +1,6 @@
 pub mod bc_decode;
+pub mod boot_gap;
+pub mod boot_trace;
 pub mod browser_etw;
 pub mod browser_module_identity;
 pub mod ci_bookmark;
@@ -20,6 +22,7 @@ mod replay_json;
 pub mod strict_firefox;
 #[cfg(unix)]
 pub mod strict_firefox_adapter;
+pub mod trace_reports;
 pub mod tutorial07_paired_frames;
 pub mod va_history;
 pub mod visible_canvas;

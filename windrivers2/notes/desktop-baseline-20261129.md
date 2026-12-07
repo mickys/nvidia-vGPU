@@ -1,7 +1,7 @@
 # Desktop performance baseline (2026-11-29)
 
 One round child (`c01`, round r0006, base b0003, released driver 2026.11.27.357,
-4 vCPU, 8 GB), measured with `tools/desktop_baseline/measure.py`. Every figure is
+4 vCPU, 8 GB). Every figure is
 from a cold boot of a child that had been booted once and shut down cleanly.
 The other three slots were running other tests (host load 8-13 on 32 CPUs).
 
@@ -122,13 +122,7 @@ No card is closed. The GPU is not the cause of slow loading today, but only
 because the hardware path does not get far enough to load it; these figures
 cannot rule GPU throughput in or out once the shell runs on our adapter.
 
-## Repeat
+## Replay
 
-```sh
-# hold tmp/runs/COORD/goal3/slot-cNN.lock; reset the child afterwards
-python3 -I windrivers2/tools/desktop_baseline/measure.py c01 --out <run dir>/stock
-python3 -I windrivers2/tools/desktop_baseline/measure.py c01 --out <run dir>/no-vgpu --config no-vgpu
-python3 -I windrivers2/tools/desktop_baseline/measure.py c01 --out <run dir>/ours --config no-vga \
-    --package <trial.iso> --stage <the directory the ISO was built from>
-ssh edi vgpu-rounds child reset c01 --start
-```
+Use `rounds_core::collectors::desktop_baseline::collect` with the retained
+boot and load samples, host timing and clock offset for each adapter setup.

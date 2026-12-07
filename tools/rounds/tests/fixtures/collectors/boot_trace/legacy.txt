@@ -1,0 +1,4 @@
+10 events; PnP load of osvgpu-wddm: 9 -> 26 ms (17 ms); image mapped at 11 ms
+catalogs checked by the loading thread: 1 (1 distinct), 4 ms in those checks; first: vendor, signed.cat
+      20.0 x2 CodeIntegrity 3091:  | catalog missing
+longest driver loads (ms): other 23, osvgpu-wddm 17

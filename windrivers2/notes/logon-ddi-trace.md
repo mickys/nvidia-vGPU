@@ -1,15 +1,9 @@
 # Finding what fails in LogonUI at logon, without a debugger
 
-`tools/logon_ddi_trace.py` runs a trace build of the user-mode driver on a round
-child, cold boots it, and reports for every process what the driver refused and
-which calls failed, next to the LogonUI application faults of the same boot.
-
-    make ... OSVGPU_DDI_TRACE=1 <build>/osvgpu-wddm-umd.dll
-    python3 -I tools/logon_ddi_trace.py c04 --umd <that dll> \
-        --package <trial.iso> --stage <its directory> --boots 5 --out <run dir>
-
-The released base driver cannot create a D3D device, so pass a trial package.
-Hold the slot first; the script resets the child before and after.
+Use a trace build of the user-mode driver (`OSVGPU_DDI_TRACE=1`) to record
+failed calls and refusals per process. The Rust `logon_ddi_trace` collector
+summarises those logs alongside adapter observations and application faults
+from the same boot.
 
 In a trace build:
 - With the directory `C:\ProgramData\osvgpu\trace` present, each process writes
