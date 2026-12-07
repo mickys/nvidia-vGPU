@@ -1110,7 +1110,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         if !self.plan_steps(manifest, package, evidence, None)? {
             return Ok(None);
         }
-        self.precondition(manifest, package, child, None)?;
+        self.precondition(manifest, package, child, None, evidence)?;
         let (reference, env, deadline) = if manifest.reference == manifests::Reference::None {
             self.boundary("test")?;
             (None, None, None)
@@ -1375,16 +1375,59 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         package: &Package,
         child: &Child,
         deadline: Option<Instant>,
+        evidence: &mut Vec<String>,
     ) -> StepResult<()> {
         self.boundary("precondition")?;
-        let (op, args, field, expected) = match manifest.precondition {
+        let start = Instant::now();
+        let reply = match manifest.precondition {
             manifests::Precondition::None => return Ok(()),
-            manifests::Precondition::DriverCode0 => (
-                "device",
-                json!({"instance_id":child.instance_id}),
-                "problem_code",
-                json!(0),
-            ),
+            manifests::Precondition::DriverCode0 => {
+                let runner = self.runner()?;
+                let inventory = match deadline {
+                    Some(deadline) => response(runner.call_until(
+                        "adapters",
+                        json!({}),
+                        binding_budget(Instant::now(), deadline)?.min(120_000),
+                        deadline,
+                    )),
+                    None => call(runner, "adapters", json!({}), 120_000, Transfers::default()),
+                };
+                inventory.and_then(|inventory| {
+                    let adapter = inventory["adapters"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|adapter| {
+                            adapter["instance_id"]
+                                .as_str()
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&child.instance_id))
+                        })
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "{} precondition failed: adapter {} not found",
+                                manifest.name, child.instance_id
+                            ))
+                        })?;
+                    let observed = json!({
+                        "instance_id": adapter["instance_id"],
+                        "luid": adapter["luid"],
+                        "problem_code": adapter["problem_code"],
+                    });
+                    evidence.push(self.evidence(
+                        format!("evidence/tests/{}/precondition.json", manifest.name),
+                        &serde_json::to_vec(&observed)?,
+                        "log",
+                    )?);
+                    if observed["problem_code"] == 0 {
+                        Ok(true)
+                    } else {
+                        Err(invalid(format!(
+                            "{} precondition failed: adapter {} problem_code {}",
+                            manifest.name, child.instance_id, observed["problem_code"]
+                        )))
+                    }
+                })
+            }
             manifests::Precondition::Desktop => {
                 let umd = package
                     .artifact
@@ -1393,22 +1436,17 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                     .find(|file| file.role == "umd" && file.path.ends_with(".dll"))
                     .and_then(|file| file.path.rsplit('/').next())
                     .ok_or_else(|| invalid("artifact missing desktop UMD"))?;
-                ("desktop", json!({"umd_name":umd}), "ready", json!(true))
+                let cap = start + Duration::from_secs(120);
+                let deadline = deadline.map_or(cap, |deadline| deadline.min(cap));
+                let runner = self.runner()?;
+                wait_for_desktop(deadline, |budget| {
+                    response(runner.call_until("desktop", json!({"umd_name":umd}), budget, deadline))
+                        .map(|reply| reply["ready"] == true)
+                })
             }
         };
-        let start = Instant::now();
-        let runner = self.runner()?;
-        let reply = match deadline {
-            Some(deadline) => response(runner.call_until(
-                op,
-                args,
-                binding_budget(Instant::now(), deadline)?.min(120_000),
-                deadline,
-            )),
-            None => call(runner, op, args, 120_000, Transfers::default()),
-        }
-        .and_then(|reply| {
-            if reply[field] == expected {
+        let reply = reply.and_then(|ready| {
+            if ready {
                 Ok(())
             } else {
                 Err(invalid(format!("{} precondition failed", manifest.name)))
@@ -1683,6 +1721,20 @@ fn publish_evidence(
         kind: kind.into(),
     });
     Ok(path)
+}
+
+fn wait_for_desktop(deadline: Instant, mut probe: impl FnMut(u64) -> io::Result<bool>) -> io::Result<bool> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let budget = (remaining.as_millis() as u64).max(1);
+        if probe(budget)? {
+            return Ok(Instant::now() < deadline);
+        }
+        std::thread::sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())));
+    }
 }
 
 fn binding_budget(now: Instant, deadline: Instant) -> io::Result<u64> {

@@ -354,7 +354,7 @@ impl<B: super::Backend> super::Run<'_, '_, '_, B> {
             {
                 return Ok(Judgment::new(Outcome::Fail, "desktop paint prerequisite failed"));
             }
-            self.precondition(manifest, package, child, Some(deadline))?;
+            self.precondition(manifest, package, child, Some(deadline), &mut evidence)?;
             let document = self.job.result_mut();
             let binding = document.binding_block()?;
             let job = document.job_id.clone();

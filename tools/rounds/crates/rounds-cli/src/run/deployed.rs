@@ -740,19 +740,17 @@ impl Backend for Deployment<'_> {
         runner: &mut Client<Self::Transport>,
         timeout: Duration,
     ) -> io::Result<Vec<PulledEvidence>> {
-        prepare::pull_evidence(&runner.hello.clone(), timeout, |call, deadline, payload| {
-            runner
-                .call_bounded(
-                    call.op,
-                    call.args,
-                    call.timeout_ms,
-                    deadline,
-                    rounds_core::runner_client::Transfers {
-                        payload: Some(payload),
-                        ..Default::default()
-                    },
-                )?
-                .map_err(|refusal| io::Error::other(refusal.message))
+        prepare::pull_evidence(timeout, |call, deadline, payload| {
+            runner.call_bounded(
+                call.op,
+                call.args,
+                call.timeout_ms,
+                deadline,
+                rounds_core::runner_client::Transfers {
+                    payload: Some(payload),
+                    ..Default::default()
+                },
+            )
         })
     }
 }
