@@ -1,0 +1,8 @@
+frame=1 client_colorref=004329CB client_guard=00532F1D
+frame=1 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FFCB2943 desktop_colorref=FFFFFFFF desktop_argb=FFFFFFFF desktop_guard=FFFFFFFF expected_guard=00532F1D match=0
+frame=2 client_colorref=0049BF25 client_guard=00532F1D
+frame=2 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FF25BF49 desktop_colorref=FFFFFFFF desktop_argb=FFFFFFFF desktop_guard=FFFFFFFF expected_guard=00532F1D match=0
+frame=3 client_colorref=00D35935 client_guard=00532F1D
+frame=3 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FF3559D3 desktop_colorref=00C7532D desktop_argb=FF2D53C7 desktop_guard=0077381F expected_guard=00532F1D match=0
+frame=4 client_colorref=004329CB client_guard=00532F1D
+frame=4 client_xy=100,70 screen_xy=140,110 guard_xy=70,65 hwnd=0000000000010126 hit=0000000000010126 pid=3528 observer_pid=3528 owned=1 expected_argb=FFCB2943 desktop_colorref=004329CB desktop_argb=FFCB2943 desktop_guard=00532F1D expected_guard=00532F1D match=1

@@ -19,7 +19,7 @@ pub(super) struct ErrorDocument<'a> {
     name: &'static str,
     reason: &'a str,
     usage: Option<&'a str>,
-    job_id: Option<&'static str>,
+    job_id: Option<&'a str>,
     detail: Option<&'a work::ErrorDetail>,
 }
 
@@ -478,15 +478,30 @@ pub(super) fn error_document<'a>(error: &'a Error, usage: &'a str) -> ErrorDocum
         64 => "usage",
         _ => "internal",
     };
+    let (job_id, detail) = match &error.detail {
+        Some(work::ErrorDetail::KeptPaintJob { job_id }) => (Some(job_id.as_str()), None),
+        detail => (None, detail.as_ref()),
+    };
     ErrorDocument {
         schema: "rounds.error/1",
         exit_code: error.code,
         name,
         reason: &error.reason,
         usage: (error.code == 64).then_some(usage),
-        job_id: None,
-        detail: error.detail.as_ref(),
+        job_id,
+        detail,
     }
+}
+
+#[test]
+fn kept_paint_job_has_top_level_job_id() {
+    let job_id = "run-20261207T072815Z-5aaade67";
+    let mut failure = error(70, "paint disposition is unresolved");
+    failure.detail = Some(work::ErrorDetail::KeptPaintJob { job_id: job_id.into() });
+    let json = serde_json::to_value(error_document(&failure, USAGE)).unwrap();
+    assert_eq!(json["name"], "internal");
+    assert_eq!(json["job_id"], job_id);
+    assert!(json["detail"].is_null());
 }
 
 pub(super) fn human_error(error: &Error, usage: &str) -> String {

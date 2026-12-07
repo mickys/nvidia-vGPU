@@ -656,7 +656,7 @@ pub fn quarantine_release(
         let had_paint = kept || job_events.any(retained) || quarantine.reason == "paint-retained";
         if kept
             || match disposition {
-                Ok(crate::paint::Disposition::Removed) => false,
+                Ok(disposition) if disposition.is_terminal() => false,
                 Ok(crate::paint::Disposition::None) => had_paint,
                 _ => true,
             }
@@ -690,6 +690,24 @@ impl std::error::Error for ForeignChange {}
 
 pub fn foreign_change(error: &io::Error) -> Option<&serde_json::Value> {
     error.get_ref()?.downcast_ref::<ForeignChange>().map(|change| &change.0)
+}
+
+#[derive(Debug)]
+struct KeptPaintJob(String);
+
+impl std::fmt::Display for KeptPaintJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("paint disposition is unresolved")
+    }
+}
+
+impl std::error::Error for KeptPaintJob {}
+
+pub fn kept_paint_job(error: &io::Error) -> Option<&str> {
+    error
+        .get_ref()?
+        .downcast_ref::<KeptPaintJob>()
+        .map(|job| job.0.as_str())
 }
 
 /// Update the admission record under the scheduler's existing slot lease.
@@ -768,18 +786,21 @@ impl RecoveryHook for SlotLeaseRecovery {
             });
         };
         let owns_slot = slot.lease_job.as_deref() == Some(id)
-            || slot.quarantine.as_ref().and_then(|item| item.job_id.as_deref()) == Some(id);
+            || (slot.state == SlotState::Quarantined
+                && slot
+                    .quarantine
+                    .as_ref()
+                    .is_some_and(|item| item.job_id.as_deref() == Some(id) && item.released_utc.is_none()));
         if matches!(disposition, Ok(crate::paint::Disposition::Unresolved))
             && owns_slot
             && xid::incident(ctx.state, id)?.is_none()
-            && let Some(reconnect) = ctx.paint
             && let Ok(journal) = crate::job::paint_journal(ctx.state, id)
-            && crate::paint::recover(ctx.state, &journal, &res.slot, id, reconnect).is_ok()
+            && crate::paint::recover(ctx.state, &journal, &res.slot, id, ctx.paint).is_ok()
         {
             disposition = crate::job::paint_disposition(ctx.state, id);
         }
         let safe = match disposition {
-            Ok(crate::paint::Disposition::Removed) => true,
+            Ok(disposition) if disposition.is_terminal() => true,
             Ok(crate::paint::Disposition::None) => !ctx.paint_retry,
             _ => false,
         };
@@ -930,7 +951,9 @@ pub(crate) fn recover_released_slots(state: &State, errors: &mut BTreeMap<String
         };
         if !matches!(
             crate::job::paint_disposition(state, &id),
-            Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed)
+            Ok(crate::paint::Disposition::None
+                | crate::paint::Disposition::Removed
+                | crate::paint::Disposition::Retained)
         ) {
             record.quarantine("paint-retained", Some(&id));
             record.save(state)?;
@@ -1914,14 +1937,15 @@ fn run_leased(
         .collect();
     if !matches!(
         crate::job::paint_disposition(state, &job.result_mut().job_id),
-        Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed)
+        Ok(crate::paint::Disposition::None | crate::paint::Disposition::Removed | crate::paint::Disposition::Retained)
     ) {
         for record in &mut records {
             record.quarantine("paint-retained", Some(&job.result_mut().job_id));
             record.save(state)?;
         }
+        let id = job.result_mut().job_id.clone();
         job.retain_paint()?;
-        return Err(io::Error::other("paint disposition is unresolved"));
+        return Err(io::Error::other(KeptPaintJob(id)));
     }
     for record in &records {
         job.release_resource(SLOT_LEASE, &record.slot)?;

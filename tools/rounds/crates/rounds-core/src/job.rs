@@ -398,11 +398,12 @@ enum StepOp {
     End,
     Retry,
     Admission,
+    Retained,
 }
 
 impl StepOp {
     fn is_note(&self) -> bool {
-        matches!(self, Self::Retry | Self::Admission)
+        matches!(self, Self::Retry | Self::Admission | Self::Retained)
     }
 }
 
@@ -886,9 +887,7 @@ impl<'a> Scheduler<'a> {
     ) -> io::Result<()> {
         let evidence = classify_dead_job(paths, event)?;
         if let DeadJob::Published(result) = evidence {
-            if paths.scratch.try_exists()?
-                && crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed
-            {
+            if paths.scratch.try_exists()? && crate::paint::disposition(&step_journal(paths)?)?.is_terminal() {
                 self.state.remove(&paths.scratch)?;
             } else if paths.scratch.try_exists()? {
                 // The published run is immutable. Journal any Wine retry in
@@ -961,7 +960,7 @@ impl<'a> Scheduler<'a> {
                         ctx.quarantine = Some(reason);
                     }
                 }
-                if crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed {
+                if crate::paint::disposition(&step_journal(paths)?)?.is_terminal() {
                     for item in crate::paint::evidence(&step_journal(paths)?)? {
                         if !result.evidence.iter().any(|existing| existing.path == item.path) {
                             result.evidence.push(item);
@@ -2524,7 +2523,7 @@ fn stop_active_steps(
             StepOp::Spawning | StepOp::Start => {
                 active.insert(&step.step, step);
             }
-            StepOp::Retry | StepOp::Admission => {}
+            StepOp::Retry | StepOp::Admission | StepOp::Retained => {}
         }
     }
     for step in active.into_values() {
@@ -2733,7 +2732,7 @@ fn publish_finished(
     if result.job_id != event.id {
         return Err(io::Error::other("archived job ID mismatch"));
     }
-    if recovery && crate::paint::disposition(&step_journal(paths)?)? == crate::paint::Disposition::Removed {
+    if recovery && crate::paint::disposition(&step_journal(paths)?)?.is_terminal() {
         state.remove(&paths.scratch)?;
         checkpoint("scratch-removed");
     } else if recovery {

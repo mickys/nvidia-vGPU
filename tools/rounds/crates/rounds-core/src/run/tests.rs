@@ -61,6 +61,8 @@ enum QualificationCase {
     MissingWorkload,
     UnboundExec,
     PaintPass,
+    PaintFail,
+    PaintUnconfirmed,
     PaintPrelaunch,
     PaintSoak,
     PaintExplicit,
@@ -146,6 +148,8 @@ impl Q {
         matches!(
             self,
             Self::PaintPass
+                | Self::PaintFail
+                | Self::PaintUnconfirmed
                 | Self::PaintPrelaunch
                 | Self::PaintSoak
                 | Self::PaintExplicit
@@ -1166,41 +1170,63 @@ impl<'a> Backend for &'a Fake<'a> {
                     reply(&mut wire, id + 2, absent.clone());
                     reply(&mut wire, id + 3, absent);
                     id += 4;
-                } else if matches!(case, Q::PaintPass | Q::PaintExplicit | Q::PaintSoak) {
-                    let frames = include_str!(
-                        "../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl"
-                    )
-                    .lines()
-                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                    .find(|receipt| receipt["expected"]["qualification_exit_code"] == 0)
-                    .unwrap();
-                    let frames = frames["input"].as_str().unwrap().as_bytes();
-                    let file = json!({"name":"result.frames","bytes":frames.len(),"sha256":crate::sha256(frames)?});
-                    let inventory = json!({"present":true,"files":[file]});
-                    let absent = json!({"present":false,"files":[]});
-                    reply(&mut wire, id, absent.clone());
-                    let stdout = send_stream(&mut wire, id + 1, 1, b"".as_slice())?;
-                    let stderr = send_stream(&mut wire, id + 1, 2, b"".as_slice())?;
-                    reply(
-                        &mut wire,
-                        id + 1,
-                        json!({
-                            "exit_code":0, "stdout_truncated":false, "stderr_truncated":false,
-                            "stdout_bytes":0, "stderr_bytes":0, "stdout_sha256":stdout.digest(), "stderr_sha256":stderr.digest(),
-                            "paint":{"task_result":0,"launched":true,"exit_code":0,"watchdog_expired":false,"worker_error":false,"image_sha256":DIGEST}
-                        }),
-                    );
-                    reply(&mut wire, id + 2, inventory.clone());
-                    let frames = send_stream(&mut wire, id + 3, 0, frames)?;
-                    reply(
-                        &mut wire,
-                        id + 3,
-                        json!({"bytes":frames.bytes(),"sha256":frames.digest()}),
-                    );
-                    reply(&mut wire, id + 4, inventory);
-                    reply(&mut wire, id + 5, absent.clone());
-                    reply(&mut wire, id + 6, absent);
-                    id += 7;
+                } else if matches!(
+                    case,
+                    Q::PaintPass | Q::PaintExplicit | Q::PaintSoak | Q::PaintFail | Q::PaintUnconfirmed
+                ) {
+                    let attempts = if case == Q::PaintFail { 2 } else { 1 };
+                    for attempt in 0..attempts {
+                        if attempt > 0 {
+                            reply(&mut wire, id, json!({"ready":true}));
+                            reply(
+                                &mut wire,
+                                id + 1,
+                                json!({"files":[{"path":PAINT_PROBE,"bytes":1,"sha256":DIGEST}]}),
+                            );
+                            let display = r"\\.\DISPLAY2";
+                            reply(&mut wire, id + 2, json!({"primary":display,"displays":[display]}));
+                            id += 3;
+                        }
+                        let exit = i64::from(case == Q::PaintFail && attempt == 0);
+                        let terminal_exit = (case != Q::PaintUnconfirmed).then_some(exit);
+                        let frames = include_str!(
+                            "../../../../tests/fixtures/collectors/desktop_paint_recovery/probe_receipts.jsonl"
+                        )
+                        .lines()
+                        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                        .find(|receipt| receipt["expected"]["qualification_exit_code"] == 0)
+                        .unwrap();
+                        let frames = frames["input"].as_str().unwrap().as_bytes();
+                        let file = json!({"name":"result.frames","bytes":frames.len(),"sha256":crate::sha256(frames)?});
+                        let inventory = json!({"present":true,"files":[file]});
+                        let absent = json!({"present":false,"files":[]});
+                        reply(&mut wire, id, absent.clone());
+                        let stdout = send_stream(&mut wire, id + 1, 1, b"".as_slice())?;
+                        let stderr = send_stream(&mut wire, id + 1, 2, b"".as_slice())?;
+                        reply(
+                            &mut wire,
+                            id + 1,
+                            json!({
+                                "exit_code":exit, "stdout_truncated":false, "stderr_truncated":false,
+                                "stdout_bytes":0, "stderr_bytes":0, "stdout_sha256":stdout.digest(), "stderr_sha256":stderr.digest(),
+                                "paint":{"task_result":0,"launched":true,"exit_code":terminal_exit,"watchdog_expired":false,"worker_error":false,"image_sha256":DIGEST}
+                            }),
+                        );
+                        reply(&mut wire, id + 2, inventory.clone());
+                        let frames = send_stream(&mut wire, id + 3, 0, frames)?;
+                        reply(
+                            &mut wire,
+                            id + 3,
+                            json!({"bytes":frames.bytes(),"sha256":frames.digest()}),
+                        );
+                        id += 4;
+                        if exit == 0 && terminal_exit.is_some() {
+                            reply(&mut wire, id, inventory);
+                            reply(&mut wire, id + 1, absent.clone());
+                            reply(&mut wire, id + 2, absent);
+                            id += 3;
+                        }
+                    }
                 }
             }
             if let Some(case) = qualification.filter(|case| case.drag()) {
@@ -1653,6 +1679,12 @@ collectors = ["dwm_soak"]
             ),
         );
     }
+    if case == Case::Qualification(Q::PaintFail) {
+        let (mut second, digest) = plan.manifests[TEST].clone();
+        second.name = "paint-followup".into();
+        plan.tests.push(second.name.clone());
+        plan.manifests.insert(second.name.clone(), (second, digest));
+    }
     let mut fixture = Document::decode(include_bytes!("../../../../tests/fixtures/results/run.json")).unwrap();
     if matches!(case, Case::MediaInsertReplyLost | Case::MediaEjectFailed) {
         fixture.job_id = "run-20261206T150000Z-fa000552".into();
@@ -1728,8 +1760,26 @@ collectors = ["dwm_soak"]
             ))
         },
         || panic!("unexpected admission wait"),
-    )
-    .unwrap();
+    );
+    let result = if case == Case::Qualification(Q::PaintUnconfirmed) {
+        let error = result.unwrap_err();
+        assert_eq!(queue::kept_paint_job(&error), Some(fixture.job_id.as_str()));
+        let slot = crate::job::read_json::<Value>(&state.path("state/slots/c01.json").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(slot["state"], "quarantined");
+        assert_eq!(slot["quarantine"]["job_id"], fixture.job_id);
+        assert!(
+            state
+                .path(format!("jobs/{}/job.json", fixture.job_id))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(fake.posts.load(Ordering::Relaxed), 0);
+        return fixture;
+    } else {
+        result.unwrap()
+    };
     assert_eq!(fake.posts.load(Ordering::Relaxed), usize::from(case != Case::NoPost));
     assert_eq!(
         result.status,
@@ -2228,6 +2278,53 @@ fn registered_paint_uses_wire_preflight_before_exec() {
             ("b0003", true, None),
         );
     }
+}
+
+#[test]
+fn registered_paint_fail_is_retained_and_later_tests_run() {
+    with_run_state(|state| {
+        let mut calls = NORMAL.to_vec();
+        calls.splice(
+            12..14,
+            [
+                "desktop", "hash", "desktop", "cleanup", "exec", "cleanup", "get", "desktop", "hash", "desktop",
+                "cleanup", "exec", "cleanup", "get", "cleanup", "cleanup", "cleanup",
+            ],
+        );
+        let result = check_run_in_state(
+            state,
+            Case::Qualification(Q::PaintFail),
+            Status::Fail,
+            TestStatus::Fail,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+        let run = result.run_block().unwrap();
+        assert!(run.quarantine.is_none());
+        assert_eq!(run.tests[1].name, "paint-followup");
+        assert_eq!(run.tests[1].status, TestStatus::Pass);
+        assert_eq!(
+            crate::job::paint_disposition(state, &result.job_id).unwrap(),
+            crate::paint::Disposition::Retained
+        );
+        let slot = crate::job::read_json::<Value>(&state.path("state/slots/c01.json").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_ne!(slot["state"], "quarantined");
+    });
+}
+
+#[test]
+fn registered_paint_unconfirmed_is_kept_with_job_id() {
+    check_run(
+        Case::Qualification(Q::PaintUnconfirmed),
+        Status::Infra,
+        TestStatus::Infra,
+        &[],
+        &[],
+        ("b0003", true, None),
+    );
 }
 
 #[test]

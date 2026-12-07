@@ -1,5 +1,5 @@
 //! One-shot paint dispatch and recovery under the job's slot lease.
-use crate::collectors::desktop_paint_recovery::{ProbeOutput, ProbeStatus, judge_probe};
+use crate::collectors::desktop_paint_recovery::{ProbeJudgment, ProbeOutput, ProbeStatus, judge_probe};
 use crate::state::{State, append};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -101,6 +101,8 @@ struct Entry {
     remove_retries: u8,
     judgment_sha256: Option<String>,
     removed: bool,
+    #[serde(skip)]
+    retained: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +110,13 @@ pub(crate) enum Disposition {
     None,
     Unresolved,
     Removed,
+    Retained,
+}
+
+impl Disposition {
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, Self::Removed | Self::Retained)
+    }
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -130,7 +139,8 @@ fn entries(path: &Path) -> io::Result<BTreeMap<String, Entry>> {
     for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
         let line: Value = serde_json::from_slice(line)?;
         if line["step"] == "paint" {
-            let entry: Entry = serde_json::from_value(line["paint"].clone())?;
+            let mut entry: Entry = serde_json::from_value(line["paint"].clone())?;
+            entry.retained = line["op"] == "retained";
             let prior = entries.get(&entry.attempt.test);
             let valid = match (line["op"].as_str(), prior) {
                 (Some("start"), None) => {
@@ -143,8 +153,9 @@ fn entries(path: &Path) -> io::Result<BTreeMap<String, Entry>> {
                         && entry.remove_retries == 0
                         && !entry.removed
                 }
-                (Some("retry" | "end"), Some(prior)) => {
+                (Some("retry" | "end" | "retained"), Some(prior)) => {
                     !prior.removed
+                        && !prior.retained
                         && entry.attempt == prior.attempt
                         && prior
                             .inventory
@@ -162,6 +173,12 @@ fn entries(path: &Path) -> io::Result<BTreeMap<String, Entry>> {
                         && (prior.remove_retries..=1).contains(&entry.remove_retries)
                         && entry.removed == (line["op"] == "end")
                         && (!entry.removed || prior.judgment_sha256.is_some())
+                        && (!entry.retained
+                            || (prior.inventory.is_some()
+                                && prior.receipt.is_some()
+                                && entry.judgment_sha256.is_some()
+                                && entry.pull_retries == prior.pull_retries
+                                && entry.remove_retries == 0))
                 }
                 _ => false,
             };
@@ -246,12 +263,15 @@ pub(crate) fn disposition(path: &Path) -> io::Result<Disposition> {
     if entries.is_empty() {
         return Ok(Disposition::None);
     }
+    let mut disposition = Disposition::Removed;
     for entry in entries.values() {
-        if !entry.removed || !verified_judgment(path, entry)? {
+        if entry.retained && verified_failed_digest(path, entry)?.is_some() {
+            disposition = Disposition::Retained;
+        } else if !entry.removed || !verified_judgment(path, entry)? {
             return Ok(Disposition::Unresolved);
         }
     }
-    Ok(Disposition::Removed)
+    Ok(disposition)
 }
 
 fn record(path: &Path, op: &str, entry: &Entry) -> io::Result<()> {
@@ -286,7 +306,7 @@ pub(crate) fn dispatch(
     runner: &mut dyn Runner,
 ) -> io::Result<DispatchOutcome> {
     let old = entries(journal)?;
-    if old.contains_key(&attempt.test) || old.values().any(|entry| !entry.removed) {
+    if old.contains_key(&attempt.test) || disposition(journal)? == Disposition::Unresolved {
         return Err(invalid("paint already started or unresolved"));
     }
     if !valid_test(&attempt.test)
@@ -319,6 +339,7 @@ pub(crate) fn dispatch(
         remove_retries: 0,
         judgment_sha256: None,
         removed: false,
+        retained: false,
     };
     record(journal, "start", &entry)?;
     guard(runner, &entry.attempt)?;
@@ -428,40 +449,86 @@ fn judge(
     if !matches!(receipt.task_result, 0 | 1) {
         return Err(invalid("unconfirmed paint action"));
     }
-    let stdout = verified_file(
-        &evidence_path(journal, &entry.attempt.test, "stdout.log"),
-        receipt.stdout.as_ref(),
-    )?;
-    let stderr = verified_file(
-        &evidence_path(journal, &entry.attempt.test, "stderr.log"),
-        receipt.stderr.as_ref(),
-    )?;
-    let status = ProbeStatus {
-        launched: receipt.launched,
-        process_status: receipt.exit_code,
-        watchdog_expired: receipt.watchdog_expired,
-        probe_error: receipt.worker_error,
-        identity_matches: receipt.image_sha256.as_deref() == Some(&entry.attempt.image_sha256),
-    };
-    let task_result = receipt.task_result;
     let frames = frames(state, journal, entry, runner, recovering)?;
-    let judgment = judge_probe(
-        task_result,
-        status,
-        ProbeOutput {
-            frames: frames.as_deref(),
-            stdout_present: stdout,
-            stderr_present: stderr,
-        },
-    )?;
+    let judgment = replay_judgment(journal, entry, frames.as_deref())?;
     let bytes = serde_json::to_vec(&judgment)?;
     state.write(evidence_path(journal, &entry.attempt.test, "judgment.json"), &bytes)?;
     if judgment.cleanup_allowed {
         entry.judgment_sha256 = Some(crate::sha256(bytes.as_slice())?);
         record(journal, "retry", entry)?;
         remove(journal, entry, runner, false)?;
+    } else if let Some(digest) = verified_failed_digest(journal, entry)? {
+        guard(runner, &entry.attempt)?;
+        retain(journal, entry, digest)?;
     }
     Ok(judgment.qualification_exit_code)
+}
+
+fn replay_judgment(journal: &Path, entry: &Entry, frames: Option<&[u8]>) -> io::Result<ProbeJudgment> {
+    let receipt = entry
+        .receipt
+        .as_ref()
+        .ok_or_else(|| invalid("missing paint terminal receipt"))?;
+    let stream = |name, proof| verified_file(&evidence_path(journal, &entry.attempt.test, name), proof);
+    judge_probe(
+        receipt.task_result,
+        ProbeStatus {
+            launched: receipt.launched,
+            process_status: receipt.exit_code,
+            watchdog_expired: receipt.watchdog_expired,
+            probe_error: receipt.worker_error,
+            identity_matches: receipt.image_sha256.as_deref() == Some(&entry.attempt.image_sha256),
+        },
+        ProbeOutput {
+            frames,
+            stdout_present: stream("stdout.log", receipt.stdout.as_ref())?,
+            stderr_present: stream("stderr.log", receipt.stderr.as_ref())?,
+        },
+    )
+}
+
+fn verified_failed_digest(journal: &Path, entry: &Entry) -> io::Result<Option<String>> {
+    if entry.remove_retries != 0 {
+        return Ok(None);
+    }
+    let Some(Receipt {
+        task_result: 0,
+        launched: true,
+        ..
+    }) = &entry.receipt
+    else {
+        return Ok(None);
+    };
+    let Some(Inventory::Present(Some(proof))) = &entry.inventory else {
+        return Ok(None);
+    };
+    let frames = std::fs::read(evidence_path(journal, &entry.attempt.test, "result.frames"))?;
+    if !proof.verifies(&frames)? {
+        return Err(invalid("unverified paint frames"));
+    }
+    let judgment = replay_judgment(journal, entry, Some(&frames))?;
+    if judgment.cleanup_allowed || judgment.retention_reason.is_some() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(evidence_path(journal, &entry.attempt.test, "judgment.json"))?;
+    if bytes != serde_json::to_vec(&judgment)? {
+        return Err(invalid("published paint judgment differs from replay"));
+    }
+    let digest = crate::sha256(bytes.as_slice())?;
+    if entry
+        .judgment_sha256
+        .as_ref()
+        .is_some_and(|expected| expected != &digest)
+    {
+        return Err(invalid("unverified paint judgment digest"));
+    }
+    Ok(Some(digest))
+}
+
+fn retain(journal: &Path, entry: &mut Entry, digest: String) -> io::Result<()> {
+    entry.retained = true;
+    entry.judgment_sha256 = Some(digest);
+    record(journal, "retained", entry)
 }
 
 fn remove(journal: &Path, entry: &mut Entry, runner: &mut dyn Runner, recovering: bool) -> io::Result<()> {
@@ -492,8 +559,17 @@ fn remove(journal: &Path, entry: &mut Entry, runner: &mut dyn Runner, recovering
     record(journal, "end", entry)
 }
 
-pub(crate) fn recover(state: &State, journal: &Path, slot: &str, job: &str, reconnect: &Reconnect) -> io::Result<()> {
-    for mut entry in entries(journal)?.into_values().filter(|entry| !entry.removed) {
+pub(crate) fn recover(
+    state: &State,
+    journal: &Path,
+    slot: &str,
+    job: &str,
+    reconnect: Option<&Reconnect>,
+) -> io::Result<()> {
+    for mut entry in entries(journal)?
+        .into_values()
+        .filter(|entry| !entry.removed && !entry.retained)
+    {
         if entry.attempt.custody.slot != slot
             || entry.inventory.is_none()
             || (entry.attempt.wire.is_some() && entry.attempt.custody.lease != job)
@@ -501,13 +577,22 @@ pub(crate) fn recover(state: &State, journal: &Path, slot: &str, job: &str, reco
             return Err(invalid("paint recovery lacks bound inventory or slot"));
         }
         let result = (|| {
+            let judgment = evidence_path(journal, &entry.attempt.test, "judgment.json");
+            // Pre-retained versions published the failed judgment without recording its digest.
+            // Reverify the local evidence under the owning slot lease without contacting the guest.
+            if entry.judgment_sha256.is_none() && judgment.try_exists()? {
+                if entry.attempt.custody.lease != job || entry.attempt.custody.child.is_empty() {
+                    return Err(invalid("paint judgment has no bound custody"));
+                }
+                let digest = verified_failed_digest(journal, &entry)?
+                    .ok_or_else(|| invalid("paint judgment has no verified disposition"))?;
+                return retain(journal, &mut entry, digest);
+            }
+            let reconnect = reconnect.ok_or_else(|| invalid("paint recovery needs a guest connection"))?;
             let mut runner = reconnect(&entry.attempt)?;
             if entry.judgment_sha256.is_some() {
                 remove(journal, &mut entry, runner.as_mut(), true)?;
             } else {
-                if evidence_path(journal, &entry.attempt.test, "judgment.json").try_exists()? {
-                    return Err(invalid("paint judgment has no cleanup intent"));
-                }
                 guard(runner.as_mut(), &entry.attempt)?;
                 if Some(runner.inventory(&entry.attempt)?) != entry.inventory {
                     return Err(invalid("paint recovery inventory changed"));
