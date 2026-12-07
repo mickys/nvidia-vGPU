@@ -55,6 +55,7 @@ enum QualificationCase {
     DwmMissing,
     DwmWrongBoot,
     DwmWrongSession,
+    DwmToolFailed(usize),
     Pass,
     Negative,
     LaunchNegative,
@@ -140,7 +141,12 @@ impl Q {
     fn is_dwm(self) -> bool {
         matches!(
             self,
-            Self::DwmPass | Self::DwmZero | Self::DwmMissing | Self::DwmWrongBoot | Self::DwmWrongSession
+            Self::DwmPass
+                | Self::DwmZero
+                | Self::DwmMissing
+                | Self::DwmWrongBoot
+                | Self::DwmWrongSession
+                | Self::DwmToolFailed(_)
         )
     }
 
@@ -1340,68 +1346,7 @@ impl<'a> Backend for &'a Fake<'a> {
             if let Case::Qualification(case) = self.case
                 && case.is_dwm()
             {
-                let observed_boot = if case == Q::DwmWrongBoot { boot + 1 } else { boot };
-                let stamp = serde_json::to_vec(&json!({"boot_id":format!("{observed_boot:032x}"),"utc":10}))?;
-                let out = send_stream(&mut wire, id, 1, stamp.as_slice())?;
-                let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
-                reply(
-                    &mut wire,
-                    id,
-                    json!({"exit_code":0,"stdout_truncated":false,
-                    "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),
-                    "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
-                );
-                id += 1;
-                if case != Q::DwmWrongBoot {
-                    let logon = serde_json::to_vec(&json!({"at":{"boot_id":format!("{boot:032x}"),"utc":20},
-                        "dwm":[{"pid":42,"birth":11,"session":1}]}))?;
-                    let out = send_stream(&mut wire, id, 1, logon.as_slice())?;
-                    let err = send_stream(&mut wire, id, 2, b"".as_slice())?;
-                    reply(
-                        &mut wire,
-                        id,
-                        json!({"exit_code":0,"stdout_truncated":false,
-                        "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),
-                        "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
-                    );
-                    id += 1;
-                    let stamp = |utc| json!({"boot_id":format!("{boot:032x}"),"utc":utc});
-                    let dwm = json!({"pid":42,"birth":11,"session":1});
-                    let steps = ["begin","start","search","settings","drag","end"].into_iter()
-                        .zip(21..).map(|(name, time)| {
-                            json!({"at":stamp(time),"name":name,"ok":true,"detail":"","taskbar_ms":1,"dwm":[dwm]})
-                        }).collect::<Vec<_>>();
-                    let session_id = if case == Q::DwmWrongSession { 2 } else { 1 };
-                    reply(&mut wire, id, json!({"session_id":session_id,"steps":steps}));
-                    id += 1;
-                    if case != Q::DwmWrongSession {
-                        let engine = match case {
-                            Q::DwmZero => Some(0),
-                            Q::DwmMissing => None,
-                            _ => Some(20),
-                        };
-                        reply(
-                            &mut wire,
-                            id,
-                            json!({
-                                "at":stamp(30),"device_instance":"PCI","driver_version":"1.0.0.0","problem_code":0,
-                                "dwm":[{"dwm":dwm,"modules":[{"path":UMD,"sha256":DIGEST}],
-                                        "adapters":{"5":{"committed":10,"engine_time":engine},"6":{"committed":11,"engine_time":21}}}],
-                                "application_faults":[],"system_faults":[],"live_kernel_reports":[]
-                            }),
-                        );
-                        id += 1;
-                        reply(
-                            &mut wire,
-                            id,
-                            json!({"adapters":[
-                                {"instance_id":"pci","luid":"00000000:00000005","luid_error":null},
-                                {"instance_id":"other","luid":"00000000:00000006","luid_error":null}
-                            ]}),
-                        );
-                        id += 1;
-                    }
-                }
+                id = dwm_replies(&mut wire, id, boot, case)?;
             } else if let (Case::Firefox(case), Some(custody)) = (self.case, &firefox) {
                 id = firefox_fixture::append_managed(&mut wire, id, custody, FIREFOX_PAGE, case);
             } else if let Case::Qualification(case) = self.case
@@ -2223,20 +2168,101 @@ fn display_workloads_use_ordinary_manifest_dispatch() {
     }
 }
 
+fn dwm_replies(wire: &mut Vec<u8>, mut id: u64, boot: usize, case: Q) -> io::Result<u64> {
+    let stamp = |boot, utc| json!({"boot_id":format!("{boot:032x}"),"utc":utc});
+    let dwm = json!({"pid":42,"birth":11,"session":1});
+    let sample = |wire: &mut Vec<u8>, id, value: Value, exit_code| {
+        let bytes = if exit_code == 0 {
+            serde_json::to_vec(&value)?
+        } else {
+            Vec::new()
+        };
+        let out = send_stream(wire, id, 1, bytes.as_slice())?;
+        let err = send_stream(wire, id, 2, b"".as_slice())?;
+        reply(
+            wire,
+            id,
+            json!({"exit_code":exit_code,"stdout_truncated":false,
+            "stdout_bytes":out.bytes(),"stdout_sha256":out.digest(),
+            "stderr_bytes":err.bytes(),"stderr_sha256":err.digest()}),
+        );
+        Ok::<_, io::Error>(())
+    };
+    let observed_boot = if case == Q::DwmWrongBoot { boot + 1 } else { boot };
+    let boot_failed = case == Q::DwmToolFailed(0);
+    sample(wire, id, stamp(observed_boot, 10), if boot_failed { 17 } else { 0 })?;
+    id += 1;
+    if case == Q::DwmWrongBoot || boot_failed {
+        return Ok(id);
+    }
+    let failure = |id| refusal(id, ErrorCode::ToolFailed, "", json!({"exit_code":17}));
+    if case == Q::DwmToolFailed(1) {
+        failure(id).write(wire)?;
+        return Ok(id + 1);
+    }
+    sample(wire, id, json!({"at":stamp(boot, 20),"dwm":[dwm]}), 0)?;
+    id += 1;
+    if case == Q::DwmToolFailed(2) {
+        failure(id).write(wire)?;
+        return Ok(id + 1);
+    }
+    let steps = ["begin", "start", "search", "settings", "drag", "end"]
+        .into_iter()
+        .zip(21..)
+        .map(
+            |(name, time)| json!({"at":stamp(boot, time),"name":name,"ok":true,"detail":"","taskbar_ms":1,"dwm":[dwm]}),
+        )
+        .collect::<Vec<_>>();
+    let session_id = if case == Q::DwmWrongSession { 2 } else { 1 };
+    reply(wire, id, json!({"session_id":session_id,"steps":steps}));
+    id += 1;
+    if case == Q::DwmWrongSession {
+        return Ok(id);
+    }
+    if case == Q::DwmToolFailed(3) {
+        failure(id).write(wire)?;
+        return Ok(id + 1);
+    }
+    let engine = match case {
+        Q::DwmZero => Some(0),
+        Q::DwmMissing => None,
+        _ => Some(20),
+    };
+    reply(
+        wire,
+        id,
+        json!({
+            "at":stamp(boot, 30),"device_instance":"PCI","driver_version":"1.0.0.0","problem_code":0,
+            "dwm":[{"dwm":dwm,"modules":[{"path":UMD,"sha256":DIGEST}],
+                    "adapters":{"5":{"committed":10,"engine_time":engine},"6":{"committed":11,"engine_time":21}}}],
+            "application_faults":[],"system_faults":[],"live_kernel_reports":[]
+        }),
+    );
+    reply(
+        wire,
+        id + 1,
+        json!({"adapters":[
+            {"instance_id":"pci","luid":"00000000:00000005","luid_error":null},
+            {"instance_id":"other","luid":"00000000:00000006","luid_error":null}
+        ]}),
+    );
+    Ok(id + 2)
+}
+
 #[test]
 fn dwm_soak_ordinary_manifest_dispatch() {
     for (case, status, test, collector) in [
         (Q::DwmPass, Status::Pass, TestStatus::Pass, Some("pass")),
         (Q::DwmZero, Status::Fail, TestStatus::Fail, Some("fail")),
         (Q::DwmMissing, Status::Infra, TestStatus::Infra, Some("infra")),
-        (Q::DwmWrongBoot, Status::Infra, TestStatus::Infra, None),
-        (Q::DwmWrongSession, Status::Infra, TestStatus::Infra, None),
+        (Q::DwmWrongBoot, Status::Infra, TestStatus::Infra, Some("infra")),
+        (Q::DwmWrongSession, Status::Infra, TestStatus::Infra, Some("infra")),
     ] {
         let mut calls = NORMAL.to_vec();
         calls[12] = "desktop";
         if case == Q::DwmWrongSession {
             calls.splice(14..14, ["exec", "dwm-logon", "desktop", "dwm-shell"]);
-        } else if collector.is_some() {
+        } else if case != Q::DwmWrongBoot {
             calls.splice(
                 14..14,
                 [
@@ -2275,6 +2301,51 @@ fn dwm_soak_ordinary_manifest_dispatch() {
         } else {
             assert!(run.collectors.is_empty());
         }
+    }
+}
+
+#[test]
+fn dwm_failed_step_publishes_partial_bracket_and_refusal() {
+    let calls_by_step = ["exec", "dwm-logon", "desktop", "dwm-shell", "desktop", "dwm-end"];
+    for (index, step) in ["boot-time sample", "logon sample", "DwmShell", "DwmEnd"]
+        .into_iter()
+        .enumerate()
+    {
+        with_run_state(|state| {
+            let mut calls = NORMAL.to_vec();
+            calls[12] = "desktop";
+            calls.splice(14..14, calls_by_step[..[0, 2, 4, 6][index]].iter().copied());
+            let doc = check_run_in_state(
+                state,
+                Case::Qualification(Q::DwmToolFailed(index)),
+                Status::Infra,
+                TestStatus::Infra,
+                &[],
+                &calls,
+                ("b0003", true, None),
+            );
+            let read = |path: &str| {
+                crate::job::read_json::<Value>(&state.path(format!("runs/{}/evidence/{path}", doc.job_id)).unwrap())
+                    .unwrap()
+                    .unwrap()
+            };
+            let report = read(&format!("tests/{TEST}/qualification.json"));
+            let judgment = &report["judgment"];
+            assert_eq!(judgment["outcome"], "infra");
+            assert_eq!(
+                judgment["reason"],
+                format!("{step}: ToolFailed (exit code 17, 0x00000011): no diagnostic output")
+            );
+            assert_eq!(judgment["detail"]["step"], step);
+            assert_eq!(judgment["detail"]["exit_code"], 17);
+            let capture = read(&format!("tests/{TEST}/qualification/dwm-soak.json"));
+            assert_eq!(&capture["acquisition_error"], judgment);
+            for (position, key) in ["boot_start", "logon", "steps", "end"].into_iter().enumerate() {
+                assert_eq!(capture["receipt"][key].is_null(), position >= index, "{step}: {key}");
+            }
+            let collector = read(&format!("collectors/dwm_soak/{TEST}.json"));
+            assert_eq!(&collector["judgment"], judgment);
+        });
     }
 }
 

@@ -7,6 +7,7 @@ mod win32;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mode = args.first().and_then(|mode| mode.to_str()).unwrap_or("service");
     let result = match args.as_slice() {
         [] => win32::service(),
         [mode, request] if mode == "--display-workload-worker" => {
@@ -38,14 +39,53 @@ fn main() -> std::process::ExitCode {
         [mode, pipe, pid] if mode == "--interactive-worker" => {
             win32::worker(&pipe.to_string_lossy(), &pid.to_string_lossy())
         }
+        [mode, ..] if mode == "--dwm-shell-worker" => {
+            Err(std::io::Error::other("expected exactly one duration in milliseconds"))
+        }
+        [mode, ..] if mode == "--dwm-boot-time" || mode == "--dwm-logon-sample" => {
+            Err(std::io::Error::other("expected no arguments"))
+        }
         _ => Err(std::io::Error::other("invalid service arguments")),
     };
-    if result.is_ok() {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
+    report_exit(mode, result, std::io::stderr().lock())
+}
+
+#[cfg(any(windows, test))]
+fn report_exit(mode: &str, result: std::io::Result<()>, mut stderr: impl std::io::Write) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(stderr, "{mode}: {}", error.to_string().replace(['\r', '\n'], " "));
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
 #[cfg(not(windows))]
 fn main() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io, process::ExitCode};
+
+    #[test]
+    fn failed_helper_reports_one_line_to_stderr() {
+        let mut stderr = Vec::new();
+        assert_eq!(
+            report_exit(
+                "--dwm-logon-sample",
+                Err(io::Error::other("access denied\r\n")),
+                &mut stderr
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(stderr, b"--dwm-logon-sample: access denied  \n");
+        stderr.clear();
+        assert_eq!(
+            report_exit("--dwm-logon-sample", Ok(()), &mut stderr),
+            ExitCode::SUCCESS
+        );
+        assert!(stderr.is_empty());
+    }
+}

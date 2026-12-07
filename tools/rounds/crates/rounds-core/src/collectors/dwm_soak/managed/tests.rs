@@ -102,14 +102,16 @@ impl Console for FakeConsole {
 
 fn receipt() -> Receipt {
     let mut runner = FakeConsole::default();
-    let result = collect(
+    let mut bracket = Bracket::default();
+    collect(
         &mut runner,
         Duration::from_secs(180),
         Instant::now() + Duration::from_secs(200),
+        &mut bracket,
     )
     .unwrap();
     assert_eq!(runner.0, ["boot", "logon", "exercise", "end"]);
-    result
+    serde_json::from_value(serde_json::to_value(bracket).unwrap()).unwrap()
 }
 
 fn problems(receipt: &Receipt) -> Vec<String> {
@@ -120,8 +122,8 @@ fn problems(receipt: &Receipt) -> Vec<String> {
 fn shell_budget_must_fit_before_starting_any_runner_action() {
     let mut runner = FakeConsole::default();
     let deadline = Instant::now() + Duration::from_secs(60);
-    assert!(collect(&mut runner, Duration::ZERO, deadline).is_err());
-    assert!(collect(&mut runner, Duration::from_secs(180), deadline).is_err());
+    assert!(collect(&mut runner, Duration::ZERO, deadline, &mut Bracket::default()).is_err());
+    assert!(collect(&mut runner, Duration::from_secs(180), deadline, &mut Bracket::default()).is_err());
     assert!(runner.0.is_empty());
 }
 

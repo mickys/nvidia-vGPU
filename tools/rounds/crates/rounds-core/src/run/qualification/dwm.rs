@@ -2,7 +2,8 @@
 use super::{Capture, CollectorKind, Custody, Input, Judgment, Outcome, Request, SealedInput};
 use crate::collectors::dwm_soak::{UMD, managed::*};
 use crate::result::{BinaryRole, Evidence};
-use crate::runner_client::{Client, Transfers};
+use crate::runner_client::{Client, Refusal, Transfers};
+use crate::runner_session::ErrorCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -11,6 +12,55 @@ use std::time::{Duration, Instant};
 use crate::run::{Child, Package, binding_budget, invalid, response};
 
 use crate::managed_browser::DesktopObservation;
+
+#[derive(Debug)]
+struct StepFailure {
+    step: &'static str,
+    refusal: Refusal,
+}
+
+impl std::fmt::Display for StepFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {:?}", self.step, self.refusal.code)?;
+        if let Some(code) = self.refusal.detail["exit_code"].as_u64() {
+            write!(out, " (exit code {code}, {code:#010x})")?;
+        }
+        let message = self.refusal.message.trim();
+        if message.is_empty() {
+            write!(out, ": no diagnostic output")
+        } else {
+            write!(out, ": {message}")
+        }
+    }
+}
+
+impl std::error::Error for StepFailure {}
+
+fn step_response(step: &'static str, reply: io::Result<Result<Value, Refusal>>) -> io::Result<Value> {
+    reply?.map_err(|refusal| step_error(step, refusal))
+}
+
+fn step_error(step: &'static str, refusal: Refusal) -> io::Error {
+    let kind = if refusal.code == ErrorCode::Timeout {
+        io::ErrorKind::TimedOut
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, StepFailure { step, refusal })
+}
+
+fn acquisition_failure(error: io::Error) -> Judgment {
+    let mut judgment = Judgment::new(Outcome::Infra, error.to_string());
+    if let Some(failure) = error.get_ref().and_then(|source| source.downcast_ref::<StepFailure>()) {
+        judgment.detail = json!({
+            "step": failure.step,
+            "code": failure.refusal.code,
+            "exit_code": failure.refusal.detail["exit_code"],
+            "runner_detail": failure.refusal.detail,
+        });
+    }
+    judgment
+}
 
 struct RunnerConsole<'a, T> {
     runner: &'a mut Client<T>,
@@ -30,15 +80,19 @@ impl<T: Read + Write> RunnerConsole<'_, T> {
 
     fn observe<S: serde::de::DeserializeOwned>(
         &mut self,
+        step: &'static str,
         selector: DesktopObservation,
         deadline: Instant,
     ) -> io::Result<S> {
-        let reply = response(self.runner.call_until(
-            "desktop",
-            serde_json::to_value(selector)?,
-            binding_budget(Instant::now(), deadline)?,
-            deadline,
-        ))?;
+        let reply = step_response(
+            step,
+            self.runner.call_until(
+                "desktop",
+                serde_json::to_value(selector)?,
+                binding_budget(Instant::now(), deadline)?,
+                deadline,
+            ),
+        )?;
         serde_json::from_value(reply).map_err(io::Error::from)
     }
 }
@@ -59,6 +113,7 @@ impl<T: Read + Write> Console for RunnerConsole<'_, T> {
 
     fn exercise(&mut self, duration: Duration, deadline: Instant) -> io::Result<Vec<ShellStep>> {
         let observation: ShellObservation = self.observe(
+            "DwmShell",
             DesktopObservation::DwmShell {
                 duration_ms: duration.as_millis() as u64,
             },
@@ -72,6 +127,7 @@ impl<T: Read + Write> Console for RunnerConsole<'_, T> {
 
     fn end(&mut self, deadline: Instant) -> io::Result<End> {
         self.observe(
+            "DwmEnd",
             DesktopObservation::DwmEnd {
                 instance_id: self.instance_id.into(),
                 boot_start: self.boot_start,
@@ -91,21 +147,44 @@ pub(super) fn runner_sample<T: Read + Write, Sample: serde::de::DeserializeOwned
         .rsplit_once('\\')
         .ok_or_else(|| invalid("invalid bound runner path"))?
         .0;
+    let step = match helper {
+        "--dwm-boot-time" => "boot-time sample",
+        "--dwm-logon-sample" => "logon sample",
+        _ => return Err(invalid("unknown DWM helper")),
+    };
     let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let budget = binding_budget(Instant::now(), deadline)?.min(30_000);
-    let reply = response(runner.call_with_transfers_until(
-        "exec",
-        json!({"path": runner_path, "args": [helper], "cwd": cwd,
+    let reply = step_response(
+        step,
+        runner.call_with_transfers_until(
+            "exec",
+            json!({"path": runner_path, "args": [helper], "cwd": cwd,
                "session": "system", "env": {}, "stdin": null}),
-        budget,
-        deadline,
-        Transfers {
-            stdout: Some(&mut stdout),
-            ..Transfers::default()
-        },
-    ))?;
+            budget,
+            deadline,
+            Transfers {
+                stdout: Some(&mut stdout),
+                stderr: Some(&mut stderr),
+                ..Transfers::default()
+            },
+        ),
+    )?;
     if reply["exit_code"] != 0 || reply["stdout_truncated"] != false {
-        return Err(io::Error::other(format!("runner DWM helper {helper} failed")));
+        let message = if reply["stdout_truncated"] == true {
+            "runner helper stdout was truncated".into()
+        } else {
+            let bytes = if stderr.is_empty() { &stdout } else { &stderr };
+            String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned()
+        };
+        return Err(step_error(
+            step,
+            Refusal {
+                code: ErrorCode::ToolFailed,
+                message,
+                detail: json!({"exit_code":reply["exit_code"]}),
+            },
+        ));
     }
     serde_json::from_slice(&stdout).map_err(io::Error::from)
 }
@@ -131,16 +210,24 @@ pub(super) fn acquire<T: Read + Write>(
         instance_id: &child.instance_id,
         boot_start: 0,
     };
-    let receipt = collect(&mut console, duration(&request.manifest.args)?, request.deadline)?;
-    let adapter_reply = response(runner.call_until(
-        "adapters",
-        json!({}),
-        binding_budget(Instant::now(), request.deadline)?,
-        request.deadline,
-    ));
-    // A failed measurement still publishes the independently completed bracket.
-    let bytes = serde_json::to_vec(&json!({"receipt":receipt, "adapters":adapter_reply.as_ref().ok(),
-        "adapter_error":adapter_reply.err().map(|error| error.to_string())}))?;
+    let mut receipt = Bracket::default();
+    let workload = duration(&request.manifest.args)
+        .and_then(|duration| collect(&mut console, duration, request.deadline, &mut receipt))
+        .err()
+        .map(acquisition_failure);
+    let adapter_reply = if workload.is_none() {
+        binding_budget(Instant::now(), request.deadline)
+            .and_then(|budget| response(runner.call_until("adapters", json!({}), budget, request.deadline)))
+    } else {
+        Ok(Value::Null)
+    };
+    // Publish the verified observations even if acquisition could not complete.
+    let bytes = serde_json::to_vec(&json!({
+        "receipt": receipt,
+        "acquisition_error": workload,
+        "adapters": adapter_reply.as_ref().ok(),
+        "adapter_error": adapter_reply.err().map(|error| error.to_string()),
+    }))?;
     let inventory = Evidence {
         path: format!("evidence/tests/{}/qualification/dwm-soak.json", request.custody.test),
         bytes: bytes.len() as u64,
@@ -150,7 +237,7 @@ pub(super) fn acquire<T: Read + Write>(
     Ok(Capture {
         plan: request.plan,
         custody: request.custody.clone(),
-        workload: None,
+        workload,
         inputs: vec![Input {
             custody: request.custody.clone(),
             inventory,
@@ -163,9 +250,16 @@ pub(super) fn acquire<T: Read + Write>(
 
 #[derive(Deserialize)]
 struct Captured {
-    receipt: Receipt,
+    receipt: Value,
+    acquisition_error: Option<AcquisitionError>,
     adapters: Value,
     adapter_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AcquisitionError {
+    reason: String,
+    detail: Value,
 }
 
 pub(super) fn judge(
@@ -178,6 +272,14 @@ pub(super) fn judge(
         return Err(invalid("expected one DWM soak receipt"));
     };
     let captured: Captured = serde_json::from_slice(input.bytes)?;
+    if let Some(error) = captured.acquisition_error {
+        return Ok(Judgment {
+            outcome: Outcome::Infra,
+            reason: error.reason,
+            detail: error.detail,
+        });
+    }
+    let receipt: Receipt = serde_json::from_value(captured.receipt)?;
     let mut matches = request.binding.binaries.iter().filter_map(|binary| {
         let path = binary.guest_path.as_deref()?;
         let (_, file) = path.rsplit_once('\\')?;
@@ -206,7 +308,7 @@ pub(super) fn judge(
             sha256: binary.expected_sha256.clone(),
         },
     };
-    let verdict = judge_receipt(&captured.receipt, &install)?;
+    let verdict = judge_receipt(&receipt, &install)?;
     let (outcome, reason) = if verdict.problems.is_empty() {
         (Outcome::Pass, "DWM soak passed")
     } else {

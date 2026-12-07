@@ -2817,7 +2817,8 @@ mod desktop {
             }
             let session = process_session(pid)?;
             if interactive {
-                let birth = boot_time::query(&format!("Win32_Process.Handle=\"{pid}\""), "CreationDate")?;
+                let birth = boot_time::query(&format!("Win32_Process.Handle=\"{pid}\""), "CreationDate")
+                    .map_err(|error| io::Error::other(format!("query DWM PID {pid} in session {session}: {error}")))?;
                 dwm.push(Dwm { pid, birth, session });
                 return Ok(());
             }

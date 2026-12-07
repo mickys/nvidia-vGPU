@@ -10,8 +10,16 @@ use std::os::windows::fs::MetadataExt;
 pub(crate) mod shell;
 
 pub(crate) fn shell_worker(duration: &str) -> io::Result<()> {
-    let duration: u64 = duration.parse().map_err(io::Error::other)?;
-    let session_id = desktop::process_session(std::process::id())?;
+    let duration: u64 = duration
+        .parse()
+        .map_err(|error| io::Error::other(format!("invalid duration in milliseconds: {error}")))?;
+    let session_id = desktop::process_session(std::process::id())
+        .map_err(|error| io::Error::other(format!("query worker session: {error}")))?;
+    if process::console() != Some(session_id) {
+        return Err(io::Error::other(format!(
+            "worker session {session_id} is not the active console"
+        )));
+    };
     let (elapsed, steps) = shell::exercise(Duration::from_millis(duration))?;
     let reply = policy::WorkerReceipt {
         elapsed_ms: elapsed.as_millis() as u64,
