@@ -11,11 +11,12 @@ path = "windrivers2/nvos/catalog.py"
 kind = "py"
 lines = 427
 purpose = "Build the NVOS feature and evidence catalogue from SDK and registry snapshots."
-callers = ["doc:windrivers2/notes/d3d9-d3d12-device-creation-20261129.md"]
+callers = []
 dest_kind = "nvos"
 dest_detail = "nvos catalog generate"
 owner_card = "PT-40"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P04 (verified): `tools/nvos/src/catalog.rs:305`, catalogue generation; recorded parity at line 823"
 
 [[script]]
 path = "windrivers2/tests/browser/check_visible_canvas.py"
@@ -342,11 +343,12 @@ path = "windrivers2/tests/test_publish_nvos.py"
 kind = "py"
 lines = 213
 purpose = "Exercise NVOS publishing, refusals and pruning against local build and transport substitutes."
-callers = ["doc:windrivers2/nvos/README.md", "make:test"]
+callers = []
 dest_kind = "nvos"
 dest_detail = "Rust integration tests of nvos release and asset operations"
 owner_card = "PT-40"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P04 (removed): Rust release rehearsal tools/nvos/tests/release.rs:332, placeholder/dry-run coverage at :400 and :416"
 
 [[script]]
 path = "windrivers2/tests/test_sampler_lod.py"
@@ -388,11 +390,12 @@ path = "windrivers2/tests/test_tutorial07_paired_frames.py"
 kind = "py"
 lines = 211
 purpose = "Exercise archive-derived control and DISPLAY2 comparisons on retained Tutorial07 frames."
-callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust tests of tutorial07_paired_frames. Awaiting collector merge and PT-21 evidence binding."
 owner_card = "PT-39"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P03 (verified): Rust recorded-verdict tests in `tools/rounds/crates/rounds-core/src/collectors/tutorial07_paired_frames.rs:735` and `:892`, including the software and DISPLAY2 controls."
 
 [[script]]
 path = "windrivers2/tests/test_va_history.py"
@@ -485,11 +488,12 @@ path = "windrivers2/tests/test_wddm_adapter_bits.py"
 kind = "py"
 lines = 28
 purpose = "Reject duplicate, multi-bit or incorrectly assigned WDDM adapter capabilities."
-callers = ["make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_adapter_bits"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P05 (verified): `windrivers2/tests/host/test_wddm_adapter_bits.c:7`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_allocation_formats.py"
@@ -507,22 +511,24 @@ path = "windrivers2/tests/test_wddm_ddi_table.py"
 kind = "py"
 lines = 117
 purpose = "Check DriverEntry Render and Present callback chains with shared map tracing off and on."
-callers = ["make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_ddi_table"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P05 (verified): `windrivers2/tests/host/test_wddm_ddi_table.c:141`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_debug_snapshot.py"
 kind = "py"
 lines = 113
 purpose = "Exercise the production crash-dump callback and v1 through v3 snapshot reader."
-callers = ["doc:windrivers2/notes/d3d-draw-completion-20261129.md", "make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_debug_snapshot with collector replay of native fixtures"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P05 (verified): `windrivers2/tests/host/test_wddm_debug_snapshot.c:9` plus fixture replay in `tools/rounds/crates/rounds-core/src/collectors/wddm_debug_snapshot.rs:140`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_delivery.py"
@@ -575,11 +581,12 @@ path = "windrivers2/tests/test_wddm_resource_handles.py"
 kind = "py"
 lines = 327
 purpose = "Stress production resource allocation and free paths past the 16-bit handle space."
-callers = ["doc:windrivers2/notes/kmd-resource-handle-reservation-20261201.md", "make:test"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_resource_handles"
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P05 (verified): `windrivers2/tests/host/test_wddm_resource_handles.c:478`"
 
 [[script]]
 path = "windrivers2/tests/test_wddm_rpc_failure.py"
@@ -813,7 +820,7 @@ path = "windrivers2/tools/check_nvos_placeholders.sh"
 kind = "sh"
 lines = 20
 purpose = "Reject unresolved placeholders in generated NVOS site output."
-callers = ["doc:windrivers2/nvos/README.md", "script:windrivers2/tests/test_publish_nvos.py", "script:windrivers2/tools/publish_nvos.sh"]
+callers = ["doc:windrivers2/nvos/README.md", "script:windrivers2/tools/publish_nvos.sh"]
 dest_kind = "nvos"
 dest_detail = "nvos release preview placeholder validation"
 owner_card = "PT-40"
@@ -1187,7 +1194,7 @@ path = "windrivers2/tools/publish_nvos.sh"
 kind = "sh"
 lines = 235
 purpose = "Build and publish the NVOS site, verify deployed copies and retire unreferenced assets."
-callers = ["doc:plan8.md", "doc:windrivers2/nvos/README.md", "script:windrivers2/tests/test_publish_nvos.py"]
+callers = ["doc:windrivers2/nvos/README.md"]
 dest_kind = "nvos"
 dest_detail = "nvos release prepare, release preview, release publish and assets prune --dry-run"
 owner_card = "PT-40"
@@ -1413,11 +1420,12 @@ path = "windrivers2/tools/umd_sweep.sh"
 kind = "sh"
 lines = 143
 purpose = "Build and replay the UMD sweep over a read-only Wine base with private writes."
-callers = ["doc:windrivers2/notes/d3d9-combiners-20261130.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "rounds gate UMD sweep and isolated Wine setup"
 owner_card = "PT-12"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P03 (verified): `rounds gate <tree> --suite offline-goals` (`tools/rounds/crates/rounds-cli/src/gate/suite.rs:722`), private Wine prefix and pinned compiler with the existing C runner (`windrivers2/mk/tests/umd-sweep.mk:33`). Operator entry is documented in `windrivers2/mk/tests/README.md:29`."
 
 [[script]]
 path = "windrivers2/tools/upload_trace_arm.ps1"
