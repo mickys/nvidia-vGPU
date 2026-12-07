@@ -333,16 +333,19 @@ wddm: $(WDDM_OUTPUTS)
 WINRC ?= x86_64-w64-mingw32-windres
 WDDM_DRIVER_VER ?=
 
-$(BUILD)/wddm-version.inf: src/kmd/osvgpu-wddm.inf tools/gen_windows_version.py FORCE
-	@set -e; mkdir -p "$(BUILD)"; tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' 0; \
-	  python3 tools/gen_windows_version.py --inf "$<" --kind inf --output "$$tmp" $(if $(strip $(WDDM_DRIVER_VER)),--driver-ver $(call release_shell_quote,$(WDDM_DRIVER_VER))); \
-	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
+# Managed builds supply their own osvgpu-gen link; standalone builds can use
+# an installed link from PATH or set OSVGPU_GEN explicitly.
+WDDM_PACKAGE_TOOL = $(or $(OSVGPU_GEN),osvgpu-gen)
+release_shell_quote = '$(subst ','"'"',$(1))'
 
-$(BUILD)/%-version.rc: $(BUILD)/wddm-version.inf tools/gen_windows_version.py
-	python3 tools/gen_windows_version.py --inf $< --kind $* --output $@
+$(BUILD)/wddm-version.inf: src/kmd/osvgpu-wddm.inf FORCE
+	$(WDDM_PACKAGE_TOOL) windows-version inf "$<" "$@" $(if $(strip $(WDDM_DRIVER_VER)),$(call release_shell_quote,$(WDDM_DRIVER_VER)))
 
-$(BUILD)/wgl-version.rc: src/kmd/osvgpu-wgl.inf tools/gen_windows_version.py
-	python3 tools/gen_windows_version.py --inf $< --kind wgl --output $@
+$(BUILD)/%-version.rc: $(BUILD)/wddm-version.inf
+	$(WDDM_PACKAGE_TOOL) windows-version "$*" "$<" "$@"
+
+$(BUILD)/wgl-version.rc: src/kmd/osvgpu-wgl.inf
+	$(WDDM_PACKAGE_TOOL) windows-version wgl "$<" "$@"
 
 $(BUILD)/%-version.obj: $(BUILD)/%-version.rc
 	$(WINRC) -O coff -i $< -o $@
@@ -446,17 +449,15 @@ OSVGPU_RELEASE_DIR ?= out/osvgpu-wddm-release
 # Keep the caller's existing signing key. Leave default certificates and CA
 # key to the isolated build, while resolving caller-supplied paths here.
 release_override = $(if $(filter-out file undefined,$(origin $(1))),$(abspath $($(1))))
-# Forward the caller's shell-word list as one argument, including embedded quotes.
-release_shell_quote = '$(subst ','"'"',$(1))'
 wddm-release:
-	+python3 tools/package_wddm_release.py "$(OSVGPU_RELEASE_DIR)" "$(OPENSSL)" "$(MAKE)" \
+	+$(WDDM_PACKAGE_TOOL) package-wddm-release "$(OSVGPU_RELEASE_DIR)" "$(OPENSSL)" "$(MAKE)" \
 	  "$(abspath $(OSVGPU_KEY))" "$(call release_override,OSVGPU_CERT)" \
 	  "$(call release_override,OSVGPU_CA_CERT)" "$(call release_override,OSVGPU_CA_KEY)" \
 	  "$(call release_override,OSVGPU_CERT_DER)" "$(call release_override,OSVGPU_CA_DER)" \
 	  "OSVGPU_CATGEN=$(abspath $(OSVGPU_CATGEN))" "SDK_SHARED=$(abspath $(SDK_SHARED))" \
 	  "SDK_UM=$(abspath $(SDK_UM))" "WDK_SHARED=$(abspath $(WDK_SHARED))" \
 	  "WDK_KM=$(abspath $(WDK_KM))" "WDK_UM=$(abspath $(WDK_UM))" "WDK_KM_LIB=$(abspath $(WDK_KM_LIB))" \
-	  $(call release_shell_quote,OSVGPU_COMPILER_STAGE_ARGS=$(OSVGPU_COMPILER_STAGE_ARGS))
+	  -- $(OSVGPU_COMPILER_STAGE_ARGS)
 
 # Raw compiler flag overrides bypass the named SYS configuration.
 .PHONY: release-build-flags
@@ -482,9 +483,9 @@ $(BUILD)/select.exe: tools/select_wddm_deferred.c
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o "$@" "$<" -lsetupapi
 
-wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/stage_shader_compiler.py tools/check_umd_exports.py tools/check_miniport_sections.py
+wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/check_umd_exports.py tools/check_miniport_sections.py
 	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
-	python3 tools/verify_vulkan_argv_record.py $(BUILD)/vulkan-icd-argv.record
+	$(WDDM_PACKAGE_TOOL) verify-vulkan-argv $(BUILD)/vulkan-icd-argv.record
 	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
@@ -504,7 +505,7 @@ wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/o
 	cp "$(BUILD)/osvgpu-vulkan-x64.json" "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-x64.json"
 	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-icd.dll"
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu Vulkan ICD" -in "$(BUILD)/osvgpu-vulkan-icd.dll" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-vulkan-icd.dll"
-	python3 tools/stage_shader_compiler.py --destination "$(OSVGPU_PACKAGE_DIR)" $(OSVGPU_COMPILER_STAGE_ARGS)
+	$(WDDM_PACKAGE_TOOL) stage-shader-compiler "$(OSVGPU_PACKAGE_DIR)" $(OSVGPU_COMPILER_STAGE_ARGS)
 	cp "$(OSVGPU_CERT_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-publisher.cer"
 	cp "$(OSVGPU_CA_DER)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.cer"
 	cp "$(OSVGPU_CA_CERT)" "$(OSVGPU_PACKAGE_DIR)/osvgpu-test-root.pem"
@@ -517,11 +518,11 @@ wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/o
 	  $(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu shader compiler dependency" -in "$(OSVGPU_PACKAGE_DIR)/$$dll" -out "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" && \
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
-	python3 tools/check_wddm_version.py --windres "$(firstword $(WINRC))" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
+	$(WDDM_PACKAGE_TOOL) check-wddm-version "$(firstword $(WINRC))" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
 	cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS)
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
-	python3 tools/check_wddm_media.py "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
+	$(WDDM_PACKAGE_TOOL) check-wddm-media "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"

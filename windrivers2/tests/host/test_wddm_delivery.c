@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include <dirent.h>
-#include <stddef.h>
 
 #include "package-test.h"
 
@@ -104,9 +103,6 @@ static void test_trial_recipe_copies_and_checksums_record(void)
     free(makefile);
 }
 
-/* This binary also acts as the only SSH executable visible to the guest CLI.
- * Stub QGA at the process boundary so the tested CLI still builds its real
- * commands and payloads, with no network access from the stub. */
 int main(int argc, char **argv)
 {
     const ctest_case cases[] = {

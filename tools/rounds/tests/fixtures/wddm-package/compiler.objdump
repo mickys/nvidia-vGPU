@@ -1,0 +1,27 @@
+osvgpu-shader-compiler.dll: file format pei-x86-64
+	DLL Name: libvkd3d-shader-1.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: msvcrt.dll
+	DLL Name: ntdll.dll
+	DLL Name: libwinpthread-1.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: USERENV.dll
+	DLL Name: WS2_32.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: bcryptprimitives.dll
+[Ordinal/Name Pointer] Table -- Ordinal Base 1
+	          Ordinal   Hint Name
+	[  12] +base[  13]  0000 osvgpu_compile_tessellation_pair
+	[  13] +base[  14]  0001 osvgpu_compile_tessellation_tokens
+	[   0] +base[   1]  0002 osvgpu_compiler_compile
+	[  11] +base[  12]  0003 osvgpu_compiler_compile_1d
+	[   1] +base[   2]  0004 osvgpu_compiler_compile_array
+	[   2] +base[   3]  0005 osvgpu_compiler_compile_cube
+	[   4] +base[   5]  0006 osvgpu_compiler_compile_spirv
+	[   6] +base[   7]  0007 osvgpu_compiler_compile_spirv_compute
+	[  10] +base[  11]  0008 osvgpu_compiler_compile_spirv_compute_profile
+	[   5] +base[   6]  0009 osvgpu_compiler_compile_spirv_graphics
+	[   8] +base[   9]  000a osvgpu_compiler_compile_spirv_graphics_resources
+	[   9] +base[  10]  000b osvgpu_compiler_compile_spirv_graphics_sampled
+	[   7] +base[   8]  000c osvgpu_compiler_compile_spirv_physical_store
+	[   3] +base[   4]  000d osvgpu_compiler_free
