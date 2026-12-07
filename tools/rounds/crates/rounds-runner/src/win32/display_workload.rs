@@ -143,10 +143,14 @@ fn run_worker(input: &str) -> io::Result<()> {
                 Workload::DisplayChanges {
                     ref topologies,
                     ref resolutions,
-                    ..
-                } => {
-                    Observations::DisplayChanges(plan::display_changes(&mut console, device, topologies, resolutions)?)
-                }
+                    ref display,
+                } => Observations::DisplayChanges(plan::display_changes(
+                    &mut console,
+                    device,
+                    display.is_some(),
+                    topologies,
+                    resolutions,
+                )?),
             };
             WorkerOutcome::Receipt(WorkerReceipt {
                 session_id,

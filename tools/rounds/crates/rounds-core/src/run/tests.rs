@@ -1952,6 +1952,19 @@ collectors = ["dwm_soak"]
             assert!(path.join(runner_log).is_file());
         }
     }
+    if matches!(case, Case::Qualification(Q::UpdatesDisplayPrecondition)) {
+        let report_path = format!("evidence/tests/{TEST}/qualification.json");
+        let report: Value = serde_json::from_slice(&fs::read(path.join(report_path)).unwrap()).unwrap();
+        assert_eq!(
+            report["judgment"]["reason"],
+            r#"expected exactly one attached display on the bound adapter; attached displays: ["\\\\.\\DISPLAY1", "\\\\.\\DISPLAY2"]"#
+        );
+        assert_eq!(
+            report["judgment"]["detail"]["display_precondition"]["attached"],
+            json!([r"\\.\DISPLAY1", r"\\.\DISPLAY2"])
+        );
+    }
+
     let calls = fake.calls.lock().unwrap();
     if let Case::Firefox(case) = case {
         assert_eq!(

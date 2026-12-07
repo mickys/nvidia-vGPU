@@ -228,9 +228,22 @@ fn at_resolution(desktop: &Desktop, device: &str, resolution: Resolution) -> boo
         .any(|display| display.name.eq_ignore_ascii_case(device) && display.current.resolution == resolution)
 }
 
+#[derive(Clone, Copy)]
+struct CompositionDisplay<'a> {
+    name: &'a str,
+    explicit: bool,
+}
+
+impl CompositionDisplay<'_> {
+    fn matches(self, display: &Display) -> bool {
+        display.name.eq_ignore_ascii_case(self.name) && (self.explicit || display.is_vgpu)
+    }
+}
+
 pub fn display_changes(
     console: &mut impl DisplayConsole,
     device: &str,
+    explicit: bool,
     topologies: &[Topology],
     resolutions: &[Resolution],
 ) -> io::Result<DisplayChanges> {
@@ -238,24 +251,21 @@ pub fn display_changes(
     if initial.attached.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no attached display"));
     }
-    if !initial
-        .attached
-        .iter()
-        .any(|display| display.name.eq_ignore_ascii_case(device))
-    {
+    let composition = CompositionDisplay { name: device, explicit };
+    if !initial.attached.iter().any(|display| composition.matches(display)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no attached display {device}"),
         ));
     }
     let saved = console.save_configuration()?;
-    let result = check_changes(console, device, initial, topologies, resolutions);
+    let result = check_changes(console, composition, initial, topologies, resolutions);
     console.restore_configuration(saved).and(result)
 }
 
 fn check_changes(
     console: &mut impl DisplayConsole,
-    device: &str,
+    composition: CompositionDisplay<'_>,
     initial: Desktop,
     topologies: &[Topology],
     resolutions: &[Resolution],
@@ -266,7 +276,7 @@ fn check_changes(
         console.settle(Duration::from_secs(8))?;
         let observed = console.observe()?;
         let updates = if result == 0 {
-            check_attached(console, &observed, device)?
+            check_attached(console, &observed, composition)?
         } else {
             None
         };
@@ -279,14 +289,10 @@ fn check_changes(
     }
     let before_modes = console.observe()?;
     let mut modes = Vec::new();
-    if let Some(display) = before_modes
-        .attached
-        .iter()
-        .find(|display| display.name.eq_ignore_ascii_case(device))
-    {
+    for display in &before_modes.attached {
         for &size in resolutions {
             if display.current.resolution != size {
-                modes.push(check_mode(console, &display.name, size)?);
+                modes.push(check_mode(console, &display.name, size, composition)?);
             }
         }
     }
@@ -298,11 +304,16 @@ fn check_changes(
     })
 }
 
-fn check_mode(console: &mut impl DisplayConsole, device: &str, requested: Resolution) -> io::Result<ModeStep> {
+fn check_mode(
+    console: &mut impl DisplayConsole,
+    device: &str,
+    requested: Resolution,
+    composition: CompositionDisplay<'_>,
+) -> io::Result<ModeStep> {
     let saved = console.save_mode(device)?;
     let tested = console.change_mode(device, requested, true)?;
     let applied = console.change_mode(device, requested, false)?;
-    let result = finish_mode(console, device, requested, tested, applied);
+    let result = finish_mode(console, device, requested, tested, applied, composition);
     if applied == 0 {
         console.restore_mode(device, saved)?;
         console.settle(Duration::from_secs(5))?;
@@ -316,11 +327,12 @@ fn finish_mode(
     requested: Resolution,
     tested: i32,
     applied: i32,
+    composition: CompositionDisplay<'_>,
 ) -> io::Result<ModeStep> {
     console.settle(Duration::from_secs(5))?;
     let observed = console.observe()?;
     let updates = if applied == 0 && at_resolution(&observed, device, requested) {
-        check_attached(console, &observed, device)?
+        check_attached(console, &observed, composition)?
     } else {
         None
     };
@@ -334,11 +346,15 @@ fn finish_mode(
     })
 }
 
-fn check_attached(console: &mut impl PaintConsole, desktop: &Desktop, device: &str) -> io::Result<Option<Updates>> {
+fn check_attached(
+    console: &mut impl PaintConsole,
+    desktop: &Desktop,
+    composition: CompositionDisplay<'_>,
+) -> io::Result<Option<Updates>> {
     desktop
         .attached
         .iter()
-        .find(|display| display.name.eq_ignore_ascii_case(device))
+        .find(|display| composition.matches(display))
         .map(|display| desktop_updates(console, &display.name))
         .transpose()
 }

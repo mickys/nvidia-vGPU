@@ -10,6 +10,8 @@ struct Fake {
     missing_at: Option<usize>,
     short_frame: bool,
     detached: bool,
+    rebind_on_topology: bool,
+    rebound: bool,
     no_displays: bool,
     topology_error: bool,
     mode_result: i32,
@@ -103,6 +105,7 @@ impl DisplayConsole for Fake {
             return Err(io::Error::other("restore failed"));
         }
         self.detached = false;
+        self.rebound = false;
         self.resolution = None;
         Ok(())
     }
@@ -127,10 +130,10 @@ impl DisplayConsole for Fake {
         } else if !self.detached {
             attached.push(Display {
                 name: TEST_DISPLAY.into(),
-                is_vgpu: true,
+                is_vgpu: !self.rebound,
                 primary: false,
                 current: Mode {
-                    resolution: self.resolution.unwrap_or(Resolution(800, 600)),
+                    resolution: Resolution(1024, 768),
                     hz: 60,
                 },
                 offered: vec![],
@@ -145,6 +148,7 @@ impl DisplayConsole for Fake {
     fn set_topology(&mut self, topology: Topology) -> io::Result<i32> {
         self.events.push(format!("{topology:?}"));
         self.detached = topology == Topology::External;
+        self.rebound = self.rebind_on_topology;
         Ok(if self.topology_error { 31 } else { 0 })
     }
 
@@ -154,13 +158,13 @@ impl DisplayConsole for Fake {
     }
 
     fn save_mode(&mut self, device: &str) -> io::Result<Self::SavedMode> {
-        assert_eq!(device, TEST_DISPLAY);
+        assert_eq!(device, "primary");
         self.events.push("save mode".into());
         Ok(self.resolution)
     }
 
     fn change_mode(&mut self, device: &str, size: Resolution, test: bool) -> io::Result<i32> {
-        assert_eq!((device, size), (TEST_DISPLAY, Resolution(1024, 768)));
+        assert_eq!((device, size), ("primary", Resolution(1024, 768)));
         self.events.push(if test { "test mode" } else { "apply mode" }.into());
         if !test && self.mode_result == 0 && !self.mode_no_effect {
             self.resolution = Some(size);
@@ -169,7 +173,7 @@ impl DisplayConsole for Fake {
     }
 
     fn restore_mode(&mut self, device: &str, saved: Self::SavedMode) -> io::Result<()> {
-        assert_eq!(device, TEST_DISPLAY);
+        assert_eq!(device, "primary");
         self.events.push("restore mode".into());
         self.resolution = saved;
         Ok(())
@@ -219,6 +223,7 @@ fn topology_order_attachment_gating_and_mode_restore() {
     let result = display_changes(
         &mut fake,
         TEST_DISPLAY,
+        false,
         &[Topology::External, Topology::Extend],
         &DEFAULT_RESOLUTIONS[..1],
     )
@@ -227,7 +232,7 @@ fn topology_order_attachment_gating_and_mode_restore() {
     assert!(result.topologies[0].updates.is_none());
     assert_eq!(result.topologies[1].updates.as_ref().unwrap().status(), Status::Pass);
     assert_eq!(result.modes.len(), 1);
-    assert_eq!(result.modes[0].device, TEST_DISPLAY);
+    assert_eq!(result.modes[0].device, "primary");
     assert!(result.modes[0].updates.is_some());
     assert_eq!(
         fake.events,
@@ -258,6 +263,51 @@ fn topology_order_attachment_gating_and_mode_restore() {
 }
 
 #[test]
+fn exercises_remaining_display_after_external_detaches_selected_output() {
+    let mut fake = Fake::default();
+    let result = display_changes(
+        &mut fake,
+        TEST_DISPLAY,
+        false,
+        &[Topology::External],
+        &DEFAULT_RESOLUTIONS[..1],
+    )
+    .unwrap();
+    let [remaining] = result.before_modes.attached.as_slice() else {
+        panic!("expected one remaining display");
+    };
+    assert_eq!(remaining.name, "primary");
+    assert_ne!(remaining.current.resolution, DEFAULT_RESOLUTIONS[0]);
+    assert_eq!(result.modes.len(), 1);
+    let mode = &result.modes[0];
+    assert_eq!(mode.device, remaining.name);
+    assert_eq!(mode.requested, DEFAULT_RESOLUTIONS[0]);
+    assert_eq!((mode.tested, mode.applied), (0, 0));
+    assert!(mode.updates.is_none());
+    assert_eq!(result.status(), Status::Pass);
+}
+
+#[test]
+fn rechecks_adapter_binding_for_composition_unless_display_is_explicit() {
+    for explicit in [false, true] {
+        let mut fake = Fake {
+            rebind_on_topology: true,
+            ..Fake::default()
+        };
+        let result = display_changes(
+            &mut fake,
+            TEST_DISPLAY,
+            explicit,
+            &[Topology::Extend],
+            &DEFAULT_RESOLUTIONS[..1],
+        )
+        .unwrap();
+        assert_eq!(result.topologies[0].updates.is_some(), explicit);
+        assert_eq!(result.modes[0].updates.is_some(), explicit);
+    }
+}
+
+#[test]
 fn failed_topology_does_not_run_updates() {
     let note = include_str!("../../../../tests/fixtures/pt36-display-changes-legacy-note.txt");
     assert!(note.contains("clone topology step returns 31"));
@@ -265,7 +315,7 @@ fn failed_topology_does_not_run_updates() {
         topology_error: true,
         ..Fake::default()
     };
-    let result = display_changes(&mut fake, TEST_DISPLAY, &[Topology::Clone], &[]).unwrap();
+    let result = display_changes(&mut fake, TEST_DISPLAY, false, &[Topology::Clone], &[]).unwrap();
     assert_eq!(result.status(), Status::Fail);
     assert_eq!(result.topologies[0].result, 31);
     assert!(!fake.events.iter().any(|event| event == "open"));
@@ -280,7 +330,7 @@ fn failed_mode_switch_is_observed_but_not_painted() {
         mode_result: -2,
         ..Fake::default()
     };
-    let result = display_changes(&mut fake, TEST_DISPLAY, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
+    let result = display_changes(&mut fake, TEST_DISPLAY, false, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
     assert_eq!(result.status(), Status::Pass);
     let mode = &result.modes[0];
     assert_eq!((mode.tested, mode.applied), (-2, -2));
@@ -307,7 +357,7 @@ fn acknowledged_but_unobserved_mode_is_not_painted_and_is_restored() {
         mode_no_effect: true,
         ..Fake::default()
     };
-    let result = display_changes(&mut fake, TEST_DISPLAY, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
+    let result = display_changes(&mut fake, TEST_DISPLAY, false, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
     assert_eq!(result.status(), Status::Pass);
     assert!(result.modes[0].updates.is_none());
     assert!(
@@ -323,7 +373,7 @@ fn restores_mode_and_topology_on_lost_observation() {
         ..Fake::default()
     };
     assert_eq!(
-        display_changes(&mut fake, TEST_DISPLAY, &[], &DEFAULT_RESOLUTIONS[..1])
+        display_changes(&mut fake, TEST_DISPLAY, false, &[], &DEFAULT_RESOLUTIONS[..1])
             .unwrap_err()
             .to_string(),
         "observation lost"
@@ -342,7 +392,7 @@ fn restoration_error_prevents_pass() {
         ..Fake::default()
     };
     assert_eq!(
-        display_changes(&mut fake, TEST_DISPLAY, &[], &[])
+        display_changes(&mut fake, TEST_DISPLAY, false, &[], &[])
             .unwrap_err()
             .to_string(),
         "restore failed"
@@ -356,9 +406,15 @@ fn no_attached_display_refuses_before_changing_topology() {
         ..Fake::default()
     };
     assert_eq!(
-        display_changes(&mut fake, TEST_DISPLAY, &DEFAULT_TOPOLOGIES, &DEFAULT_RESOLUTIONS)
-            .unwrap_err()
-            .kind(),
+        display_changes(
+            &mut fake,
+            TEST_DISPLAY,
+            false,
+            &DEFAULT_TOPOLOGIES,
+            &DEFAULT_RESOLUTIONS
+        )
+        .unwrap_err()
+        .kind(),
         io::ErrorKind::NotFound
     );
     assert_eq!(fake.events, ["observe"]);
@@ -370,7 +426,7 @@ fn corruption_after_applied_mode_fails_the_plan_and_restores() {
         missing_at: Some(84),
         ..Fake::default()
     };
-    let result = display_changes(&mut fake, TEST_DISPLAY, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
+    let result = display_changes(&mut fake, TEST_DISPLAY, false, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap();
     assert_eq!(result.status(), Status::Fail);
     assert_eq!(result.modes[0].updates.as_ref().unwrap().differences[84], 3072);
     assert_eq!(fake.resolution, None);
@@ -382,7 +438,7 @@ fn restores_mode_and_topology_when_capture_is_incomplete() {
         short_frame: true,
         ..Fake::default()
     };
-    let error = display_changes(&mut fake, TEST_DISPLAY, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap_err();
+    let error = display_changes(&mut fake, TEST_DISPLAY, false, &[], &DEFAULT_RESOLUTIONS[..1]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(fake.events.ends_with(&[
         "close".into(),
@@ -437,7 +493,7 @@ fn retained_desktop_cli_verdicts_match_the_port() {
     for (&topology, (name, result)) in DEFAULT_TOPOLOGIES.iter().zip(&legacy_topologies) {
         assert_eq!(format!("{topology:?}").to_lowercase(), *name);
         fake.topology_error = *result != 0;
-        let observed = display_changes(&mut fake, TEST_DISPLAY, &[topology], &[]).unwrap();
+        let observed = display_changes(&mut fake, TEST_DISPLAY, false, &[topology], &[]).unwrap();
         topology_results.push(observed.topologies.into_iter().next().unwrap());
     }
     assert_eq!(legacy_topologies.len(), DEFAULT_TOPOLOGIES.len());
