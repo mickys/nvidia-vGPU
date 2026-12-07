@@ -10927,7 +10927,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * that is accepted on purpose: any process gets exactly this backing by
      * creating the resource as shared, so refusing it would protect nothing.
      * What has to hold either way is that the GPU never reaches a page the
-     * driver has let go of (tests/test_wddm_allocation_formats.py). */
+     * driver has let go of (tests/host/allocation-paging.c). */
     const BOOLEAN section_backed = !owns_backing_pages && args->Flags.Resource &&
         desc->user_address == 0 && desc->flags == 0 &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&

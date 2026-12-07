@@ -290,7 +290,7 @@ output paths.
 
 ## test_wddm_allocation_formats
 
-The script-level case maps to six runner cases. The port compiles the full
+The suite runs six cases. It compiles the full
 miniport against the fake WDK for allocation backing, descriptor admission
 and the legacy feature matrix. Admission checks stop just before MDL allocation.
 Section-backed and ordinary allocations run through the actual backing

@@ -93,7 +93,7 @@ description is refused as an ordinary allocation without an address.
 
 A private resource that carries a zero `user_address` is still accepted (follow-up card #36); D3D runtime resources
 set `Resource` whether shared or not. The UMD sends that description only for shared surfaces. Another caller gets
-no existing memory through it. `check_backing` in `test_wddm_allocation_formats.py` runs the miniport's own backing
+no existing memory through it. `check_backing` in the legacy allocation-formats harness runs the miniport's own backing
 code with stand-ins for the page routines: fresh pages arrive holding old data and are cleared, no caller page is
 probed or locked, and the allocation is reported neither `ExistingSysMem` nor `Cached`. An ordinary resource, the
 control, locks the caller's pages and leaves their contents. The check fails if the clearing line is removed. That
@@ -110,6 +110,6 @@ pass 60/60. Code 0, one `dwm.exe`, no `Dwminit` exit.
 
 `make test` and `test_umd_draw.exe` (Wine) pass. The shared-lifetime and shared-view-layout fixtures now require
 that a shared texture names no creator page, and check that initial data arrives through the lock.
-`test_wddm_allocation_formats.py` gains cases for the section-backed description: linear RGBA8 and BGRA8 with a
+The legacy allocation-formats harness gains cases for the section-backed description: linear RGBA8 and BGRA8 with a
 zero address are accepted; with a GPU address, other layout flags or another format they are refused, and so is the
 same description outside a resource (this case fails without the card #32 check).

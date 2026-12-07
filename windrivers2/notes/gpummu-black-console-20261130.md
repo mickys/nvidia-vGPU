@@ -236,7 +236,7 @@ use (15:25:54 to 15:36:32, 85 kernel lines): no `NVRM: Xid`; the same search ove
 16:25 to 16:26 on 2026-11-30 finds that day's Xid 31. Each boot also ran under a
 live watch. No memory pressure and no provoked fault.
 
-**Offline.** `test_wddm_allocation_formats.py` compiles the miniport's
+**Offline.** The legacy allocation-formats harness compiles the miniport's
 `FlagsWddm2` statements with GPU-MMU off and on: the flag is set only with it on
 (without the change the GPU-MMU form fails). `test-wddm-present-pitch` asserts the
 default build leaves it unset. `test-wddm-stop` gained the two cases #270 listed

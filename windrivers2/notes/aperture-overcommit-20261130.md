@@ -197,7 +197,7 @@ its backing).
 **Offline checks.** `test_wddm_present_pitch` runs the real numbering, Render wrapper, wait and DestroyAllocation:
 which packets are waited for, the 2 s limit, a terminal and a resetting queue, no spin lock or fast mutex held while
 sleeping, and, at every free its fake host sees, no queued packet that may list the allocation. A copy through the
-real Present wrapper tags the buffer and both surfaces. `test_wddm_allocation_formats.py` runs the real aperture
+real Present wrapper tags the buffer and both surfaces. The legacy allocation-formats harness runs the real aperture
 unmap and primary rebind and requires the wait for that allocation, without `escape_mutex`, before each free. The C6
 replay checks that `SubmitCommand` queues the buffer's number. Not run by any test: the two entries in the DDI
 table, the registry writes of the two counters from a real kernel, and the wait against a real completion timer
