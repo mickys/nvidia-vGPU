@@ -146,9 +146,10 @@ pub fn build_recipe(
         fs::create_dir_all(&evidence)?;
         write_new(&evidence.join("recipe.json"), &recipe.canonical()?)?;
         let mut guest = GuestEvidence::new(commands, &evidence, id)?;
-        super::configure_base_guest(
+        let notifications = super::configure_base_guest(
             &mut guest,
             &runner,
+            recipe,
             |sddl| write_new(&evidence.join("wuauserv-original.sddl"), sddl.as_bytes()),
             media.then_some(|guest: &mut GuestEvidence<'_, _>| {
                 install_balloon(guest)?;
@@ -164,7 +165,8 @@ pub fn build_recipe(
         proof.guest_configured(media, &tidy, guest.boot);
         journal.append("evidence", &evidence_id, "created", json!({}))?;
         step = "runner-lost";
-        let gate = gate::evaluate(commands, recipe, runner_digest, &parent)?;
+        let mut gate = gate::evaluate(commands, recipe, runner_digest, &parent)?;
+        gate.components.registry.extend(notifications);
         let checked = json!({"pins":gate.pins,"mismatches":gate.mismatches});
         write_new(
             &evidence.join("runner-gate.json"),
