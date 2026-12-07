@@ -49,21 +49,22 @@ impl BuildProvenance {
 #[cfg(unix)]
 pub fn transfer_bytes(
     state: &crate::state::State,
-    path: &std::path::Path,
+    directory: &std::path::Path,
+    member: &str,
     bytes: Option<u64>,
     sha256: Option<&str>,
 ) -> std::io::Result<Vec<u8>> {
     use crate::state::invalid;
     use std::fs;
 
-    let source = state.path(path)?;
+    let source = state.path(directory.join(member))?;
     let metadata = fs::symlink_metadata(&source)?;
     if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 * 1024 || bytes != Some(metadata.len()) {
-        return Err(invalid(format!("invalid artifact transfer file: {}", path.display())));
+        return Err(invalid("invalid artifact package file"));
     }
     let contents = fs::read(&source)?;
     if sha256 != Some(crate::sha256(contents.as_slice())?.as_str()) {
-        return Err(invalid(format!("artifact digest mismatch: {}", path.display())));
+        return Err(invalid(format!("artifact digest mismatch: {member}")));
     }
     Ok(contents)
 }

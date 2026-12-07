@@ -877,7 +877,8 @@ impl<T: Read + Write> Session<'_, '_, T> {
         for (relative, file) in package_files {
             let bytes = rounds_core::artifact::transfer_bytes(
                 self.state,
-                &root.join("package").join(relative),
+                &root.join("package"),
+                relative,
                 file["bytes"].as_u64(),
                 file["sha256"].as_str(),
             )?;

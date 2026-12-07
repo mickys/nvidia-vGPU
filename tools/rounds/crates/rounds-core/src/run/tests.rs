@@ -2222,9 +2222,10 @@ const NORMAL: &[&str] = &[
 #[test]
 fn transfer_rejects_artifact_member_with_wrong_digest() {
     with_run_state(|state| {
-        let path = Path::new("artifacts/test/package/osvgpu-wddm.inf");
-        state.write(path, b"tampered").unwrap();
-        let error = crate::artifact::transfer_bytes(state, path, Some(8), Some(DIGEST)).unwrap_err();
+        let package = Path::new("artifacts/test/package");
+        let member = "osvgpu-wddm.inf";
+        state.write(package.join(member), b"tampered").unwrap();
+        let error = crate::artifact::transfer_bytes(state, package, member, Some(8), Some(DIGEST)).unwrap_err();
         assert!(error.to_string().contains("artifact digest mismatch"));
     });
 }

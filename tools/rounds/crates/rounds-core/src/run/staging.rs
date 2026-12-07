@@ -54,7 +54,8 @@ pub(super) fn stage<T: Read + Write>(
         }
         let bytes = transfer_bytes(
             state,
-            &package.directory.join(&file.path),
+            &package.directory,
+            &file.path,
             Some(file.bytes),
             Some(&file.sha256),
         )?;
