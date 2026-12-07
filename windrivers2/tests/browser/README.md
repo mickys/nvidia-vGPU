@@ -99,73 +99,19 @@ Correlate the Edge `--type=gpu-process` PID, adapter LUID and active 3D engine w
 
 ## Launch stock Firefox
 
-On an authorized G01 run, use Windows PowerShell 5.1 in the interactive
-console. Copy `run-firefox-qualification.ps1` and `angle.html` to the same
-directory and use the read-only desktop collector built by
-`make desktop-adapter-identity`. Start each WebGL version in a new output
-directory. This entry point uses the normal Firefox sandbox and the existing
-Windows and browser policies.
+Run the managed Firefox qualification on an authorized guest.
 
-```powershell
-$fox = 'C:\Program Files\Mozilla Firefox\firefox.exe'
-$collector = 'C:\qualification\osvgpu-desktop-adapter-identity.exe'
-$out = 'C:\qualification\firefox-webgl2'
-.\run-firefox-qualification.ps1 -Firefox $fox -DesktopCollector $collector -OutputDirectory $out -WebGL 2
+```text
+rounds run <tree> --tests firefox-qualification
 ```
 
-Dismiss first-run prompts through the browser UI and leave the workload in
-the foreground on the OSVGPU primary display. The runner invokes **Start
-measured frames** once the first process snapshot and counter baseline are
-saved. Keep Firefox open and retain the full JSON from the workload and
-the Firefox `about:support` report from that profile after the run. Compare
-Firefox's active adapter with the joined PnP and DXGI identity. Check the
-renderer and both sets of six exact pixel readbacks, and use the captured
-canvas and console recording to verify visible delivery.
+The runner launches stock Firefox interactively, captures the visible canvas,
+and seals the launch, ETW, Code Integrity and live module receipts. The
+qualification uses the normal sandbox and records the renderer and pixel
+readbacks alongside adapter and process observations.
 
-For an opt-in exit observation, add `-ObserveExitSeconds 120` (maximum
-600). When the runner prompts after capturing the workload, save the page
-JSON and `about:support`, then close Firefox normally within that window.
-The runner never closes or relaunches the browser. Startup or interrupted
-workload failures take an immediate snapshot instead. The default still
-returns without waiting and leaves Firefox open.
-
-`browser-exits.json` keeps separate process-object observations for the
-actual launcher and the profile-matched HWND root. It records each retained
-handle's PID and available creation UTC and session, the selected HWND,
-whether the two identities match, the runner phase, and the actual
-unsigned OS exit code if readable. A timeout or unavailable handle leaves
-the code unknown. Launcher and root exits are independent evidence when their identities
-differ. Parentage comes from the separate process trace. A nonzero browser exit is separate from the
-workload verdict. The runner does not observe child exits. For child
-lifetimes and stronger image/exit attribution, retain the separate
-[pre-launch ETW capture](prelaunch-trace.md) through the operator's normal
-close. Join the runner's OS process times to the trace independently of the
-provider's CreateTime tokens and stop events.
-
-The new output directory contains both desktop logs and exit codes, both
-process inventories with creation times, the GPU Engine CSV, the page
-result extracted from the title, desktop screenshots and the arguments
-for the GPU-child join. Copy the evidence directory to the offline parser
-machine. Preserve the Windows executable and profile strings in
-`join.json` verbatim. With Python 3 installed, the following PowerShell
-example runs the offline join from `windrivers2`:
-
-```powershell
-$j = Get-Content "$out\join.json" -Raw | ConvertFrom-Json
-python tools/check_firefox_gpu_activity.py `
-    --desktop-before "$out\desktop-before.log" --desktop-after "$out\desktop-after.log" `
-    --process-before "$out\process-before.csv" --process-after "$out\process-after.csv" `
-    --engines "$out\engines.csv" --capture-run "$out\capture-run.json" `
-    --start $j.startUtc --end $j.endUtc `
-    --root $j.root --worker $j.worker --role $j.role --executable $j.executable --profile $j.profile
-```
-
-A blocked WebGL context retains its failure in `workload.json`. A passed
-page and a successful capture still require the strict join and the renderer,
-readback and visible-canvas checks before claiming hardware WebGL.
-
-For a strict offline module join, retain the complete `capture-browser-etw.ps1`
-directory (`kernel.etl`, `ci.evtx`, both XML exports, `capture.json`,
+For a strict offline module join on a historical capture, retain the complete
+trace directory (`kernel.etl`, `ci.evtx`, both XML exports, `capture.json`,
 `launch.json`, and `launch-receipt.json`). Generate `modules.json` with
 `ingest-browser-etw.py` from that directory. Supply `--trace-capture` with
 that directory, `--module-bundle` with `modules.json`, `--module-receipt`
@@ -394,21 +340,9 @@ The two checkpoint markers have 78,400 nominal position pairs. Different launche
 
 ### Firefox retained launch boundary
 
-Save a launch journal independently of `capture-browser-etw.ps1` output. The
-journal can now be produced during normal native collection: pass the same
-new trace directory to `capture-browser-etw.ps1 -LaunchReceiptDirectory` and
-`run-firefox-qualification.ps1 -LaunchReceiptDirectory`. The interactive
-runner writes `launch-receipt.json` from its pre-workload Win32_Process
-snapshot, including FILETIME process births. The trace collector copies that
-receipt and records Code Integrity event bookmarks before and after the
-launch. It writes `launch.json` only when a later CI event exists; otherwise
-retain the capture as incomplete. Keep both files with the four raw and
-exported capture artifacts. The checker verifies the receipt digest and
-contents against the journal.
-
-For optional independent TDH evidence, also pass `-NativePayload` to the
-collector. The Firefox module join verifies its manifest-bound JSONL against
-the exported XML one event at a time; retain the JSONL with the raw ETL.
+The managed Firefox qualification seals the launch journal and the independent
+live module receipt alongside the ETL and Code Integrity evidence. Keep these
+artifacts together when reviewing a retained run.
 
 For manual journals, the
 journal JSON needs `computer`, `boot`, `start`, `end`, `logger`, `session`,

@@ -34,6 +34,6 @@ long repeat runs came in. No further runs were made.
   gone before the move loop started.
 - Nothing with desktop flipping turned on, and no control with both screens.
 
-If a drag fails again, run `check_window_drag.ps1` together with a WinEvent log
+For a new drag check, use `rounds run <tree> --tests window-drag` and retain the WinEvent observations
 (`EVENT_SYSTEM_FOREGROUND` to `EVENT_SYSTEM_MOVESIZEEND`) to see which window
 takes the capture. The runner used here is with the card's evidence.
