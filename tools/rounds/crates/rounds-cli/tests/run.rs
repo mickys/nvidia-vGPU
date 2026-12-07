@@ -110,7 +110,7 @@ fn check_gate(wrong_digest: Option<&str>, card: &str) {
             .into_iter()
             .find(|manifest| manifest.name == "d3d9-surface-ops")
             .expect("missing D3D9 surface-ops manifest");
-        assert_eq!(surface.reference, Reference::BasicRender);
+        assert_eq!(surface.reference, Reference::None);
     }
     git(&mirror, ["add", "--", "windrivers2"]).unwrap();
     let tree = String::from_utf8(git(&mirror, ["write-tree"]).unwrap()).unwrap();

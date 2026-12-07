@@ -3,7 +3,7 @@ name = "d3d9-surface-ops"
 program = "test_d3d9_surface_ops.exe"
 profile = "d3d9-hal"
 session = "interactive"
-reference = "basic-render"
+reference = "none"
 reference_args = []
 compare = []
 legacy_exit_line = false
@@ -12,7 +12,14 @@ args = []
 expected_exit = 0
 timeout_s = 300
 risk = "kernel-submit"
-judged = ["^RESULT surface ops PASS$"]
+judged = [
+    "^=== A8R8G8B8$",
+    "^=== X8R8G8B8$",
+    "^check upload then two copies wrong=0 of 4096$",
+    "^check colour fill wrong=0 of 4096$",
+    "^check partial UpdateSurface wrong=0 of 4096$",
+    "^RESULT surface ops PASS$",
+]
 cards = [465, 500, 554]
 cold = false
 steps = []
