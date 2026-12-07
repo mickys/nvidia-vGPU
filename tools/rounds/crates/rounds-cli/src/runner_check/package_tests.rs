@@ -16,6 +16,28 @@ const NATIVE_PNPUTIL: &str = include_str!("../../../../tests/fixtures/fu542/pnpu
 thread_local! {
     // Every request op the fake runner receives on this test thread.
     static WIRE_OPS: std::cell::RefCell<Vec<String>> = Default::default();
+    static PACKAGE_BOOT: Cell<char> = const { Cell::new('b') };
+    static PACKAGE_PROVIDER: Cell<bool> = const { Cell::new(false) };
+    static RINGLOG_BOOT: Cell<Option<char>> = const { Cell::new(None) };
+    static INSTALLER_EXIT: Cell<u8> = const { Cell::new(0) };
+}
+
+fn fixture_restart(_: &State, _: &str, _: &str, args: &[&str], _: Duration) -> io::Result<HostReply> {
+    let step = match args {
+        ["child", "stop", "c04", "--require-clean"] => "host-stop",
+        ["child", "start", "c04"] => {
+            PACKAGE_BOOT.set('c');
+            "host-start"
+        }
+        _ => panic!("unexpected host command {args:?}"),
+    };
+    WIRE_OPS.with(|ops| ops.borrow_mut().push(step.into()));
+    Ok(HostReply {
+        exit: 0,
+        data: json!({}),
+        error: None,
+        refused_reason: None,
+    })
 }
 
 #[derive(Default)]
@@ -26,11 +48,19 @@ struct Fixture<const EOF: bool> {
     files: BTreeMap<String, Vec<u8>>,
     bad_put_receipt: bool,
     desktop_polls: Option<usize>,
+    boot: Option<char>,
 }
 
 impl<const EOF: bool> Fixture<EOF> {
     fn connect(_: &str, tool: &str, _: Rc<Cell<Instant>>, _: &Path) -> io::Result<Client<Self>> {
-        Client::connect(Self::default(), tool, |_| Ok(()))
+        Client::connect(
+            Self {
+                boot: Some(PACKAGE_BOOT.get()),
+                ..Self::default()
+            },
+            tool,
+            |_| Ok(()),
+        )
     }
 
     fn connect_bad_receipt(_: &str, tool: &str, _: Rc<Cell<Instant>>, _: &Path) -> io::Result<Client<Self>> {
@@ -104,11 +134,11 @@ impl<const EOF: bool> Fixture<EOF> {
         Ok(match self.request["op"].as_str().unwrap() {
             "hello" => json!({
                 "protocol":1, "runner_tool_id":"fixture", "runner_sha256":"a".repeat(64),
-                "windows_build":BUILD, "boot_id":"b".repeat(32), "session_ids":{"console":null},
+                "windows_build":BUILD, "boot_id":self.boot.unwrap_or('b').to_string().repeat(32), "session_ids":{"console":null},
                 "work_volume":"W"
             }),
             "adapters" => {
-                json!({"adapters":[{"vendor_id":"10DE","luid":"0:42","instance_id":"fixture"}],"unmatched_luids":[]})
+                json!({"adapters":[{"vendor_id":"10DE","luid":"0:42","instance_id":"fixture","problem_code":0}],"unmatched_luids":[]})
             }
             "registry_get" => json!({"values":[{"name":"CurrentBuild","value":"26100"},{"name":"UBR","value":123}]}),
             "exec" => self.exec()?,
@@ -193,7 +223,8 @@ impl<const EOF: bool> Fixture<EOF> {
                 } else {
                     Some("oem1.inf")
                 };
-                json!({"installer_exit":0,"published_name":published})
+                PACKAGE_PROVIDER.set(self.files.keys().any(|path| path.ends_with("osvgpu-ringlog.exe")));
+                json!({"installer_exit":INSTALLER_EXIT.get(),"published_name":published})
             }
             "driver_files" => json!({"sys_path":SYS,"umd_paths":[UMD]}),
             "device" => json!({"problem_code":0}),
@@ -204,7 +235,9 @@ impl<const EOF: bool> Fixture<EOF> {
                 result["format"] = json!("etl");
                 result
             }
-            "ringlog" if self.files.keys().any(|path| path.ends_with("osvgpu-ringlog.exe")) => {
+            "ringlog"
+                if PACKAGE_PROVIDER.get() || self.files.keys().any(|path| path.ends_with("osvgpu-ringlog.exe")) =>
+            {
                 return Err(ErrorCode::ToolFailed);
             }
             "ringlog" => return Err(ErrorCode::NoProvider),
@@ -238,8 +271,11 @@ impl<const EOF: bool> Write for Fixture<EOF> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.reply = Cursor::default();
-        if EOF && self.request["op"] == "ringlog" {
-            return Ok(());
+        if self.request["op"] == "ringlog" {
+            RINGLOG_BOOT.set(Some(self.boot.unwrap_or('b')));
+            if EOF {
+                return Ok(());
+            }
         }
         let id = self.request["id"].as_u64().unwrap();
         let frame = match self.reply() {
@@ -288,6 +324,11 @@ fn with_package<const EOF: bool, R>(
 ) -> R {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    WIRE_OPS.with(|ops| ops.borrow_mut().clear());
+    PACKAGE_BOOT.set('b');
+    PACKAGE_PROVIDER.set(false);
+    RINGLOG_BOOT.set(None);
+    INSTALLER_EXIT.set(0);
     let (state, _temp) = fixture_state(&format!("package-check-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     let key = "a".repeat(64);
     let artifact = PathBuf::from("artifacts").join(&key);
@@ -326,6 +367,7 @@ fn with_package<const EOF: bool, R>(
         job: &mut job,
         client: None,
         connect: Fixture::<EOF>::connect,
+        restart_request: fixture_restart,
         package: Some(&key),
         console_wait: None,
         deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),
@@ -645,6 +687,75 @@ fn test_symlink_payload() {
 }
 
 #[test]
+fn package_install_checks_use_the_fresh_boot() {
+    for installer_exit in [0, 3] {
+        with_package::<false, _>(
+            "flat",
+            |_, _| {},
+            |session| {
+                INSTALLER_EXIT.set(installer_exit);
+                session.open().unwrap();
+                session.install_package().unwrap();
+
+                WIRE_OPS.with(|ops| {
+                    let ops = ops.borrow();
+                    let install = ops.iter().position(|op| op == "install").unwrap();
+                    assert_eq!(
+                        &ops[install..],
+                        [
+                            "install",
+                            "host-stop",
+                            "host-start",
+                            "hello",
+                            "adapters",
+                            "driver_files",
+                            "hash",
+                            "verifier",
+                            "trace",
+                            "trace",
+                            "ringlog"
+                        ]
+                    );
+                });
+                assert_eq!(RINGLOG_BOOT.get(), Some('c'));
+                let evidence = session.run_dir().join("evidence/guest/install-boot.json");
+                let fresh: Value =
+                    serde_json::from_slice(&fs::read(session.state.path(evidence).unwrap()).unwrap()).unwrap();
+                assert_eq!(fresh["boot_id"], "c".repeat(32));
+            },
+        );
+    }
+}
+
+#[test]
+fn runner_check_without_package_leaves_the_guest_boot_unchanged() {
+    with_package::<false, _>(
+        "flat",
+        |_, _| {},
+        |session| {
+            let (status, report) = suite::run(session, JOB, &"a".repeat(64), BUILD, false, false);
+            assert_eq!(status, Status::Pass, "{}", json!(report));
+            let report = json!(report);
+            assert_eq!(report["hello"]["boot_id"], "b".repeat(32));
+            let cases = report["cases"].as_array().unwrap();
+            assert_eq!(cases.last().unwrap()["name"], "cleanup");
+            assert!(
+                !cases
+                    .iter()
+                    .any(|case| case["name"] == "install" || case["name"] == "cycle")
+            );
+            WIRE_OPS.with(|ops| {
+                assert!(
+                    !ops.borrow()
+                        .iter()
+                        .any(|op| matches!(op.as_str(), "power" | "host-stop" | "host-start" | "install"))
+                );
+            });
+        },
+    );
+}
+
+#[test]
 fn ringlog_eof_stops_runner_check_at_install() {
     let (status, report, events) = package_check::<true>(false);
     assert_eq!(status, Status::Infra, "{report}");
@@ -779,6 +890,7 @@ fn cold_cycle_checks_pending_xid_before_power() {
                 state: self.0,
                 client: None,
                 connect: Fixture::<false>::connect,
+                restart_request: fixture_restart,
                 package: None,
                 console_wait: None,
                 deadline: Rc::new(Cell::new(Instant::now() + Duration::from_secs(30))),

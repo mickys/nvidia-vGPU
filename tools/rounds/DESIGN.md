@@ -5343,7 +5343,7 @@ guest uncertain (8.8).
 | `screenshot` | after `desktop` is `ready`: a PNG whose `IHDR` size equals the primary display size and whose length equals the 9.4.8 formula; `skipped` without a console user, and then `no-interactive-session` is required instead |
 | `dumps` | the list is returned (may be empty) |
 | `cycle` (with `--cycle`) | `power shutdown`, domain shut off, `child start`, new `hello` with a different `boot_id` |
-| `install` (with `--package`) | `put` the artifact's package, `install`, `published_name` non-null, `driver_files` hashes match the artifact, `device restart`, `verifier query`, `trace start`/`stop`, `ringlog` (`no-provider` accepted only when the package has no `osvgpu-ringlog.exe`; otherwise success is required, v7.3 revision 3, 9.4.4) |
+| `install` (with `--package`) | **owner 2026-12-07** — `put` the artifact's package, `install`, and require a non-empty `published_name`. Cold restart using §4.9 step 6 (clean stop, then start), require a fresh runner `boot_id`, and record it in `evidence/guest/install-boot.json`. On that boot, verify the `driver_files` hashes against the artifact and require adapter problem code 0, then run `verifier query`, `trace start`/`stop`, and `ringlog` (`no-provider` accepted only when the package has no `osvgpu-ringlog.exe`; otherwise success is required, 9.4.4). |
 | `cleanup` | `cleanup {keep_job_id: null}` leaves `media\` and `tests\` empty |
 
 PT-11's live binding check is the `install` case's `driver_files`/`hash` comparison. Exit-code and session tests in

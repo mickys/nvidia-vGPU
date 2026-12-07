@@ -273,6 +273,13 @@ impl Lifecycle<'_> {
     }
 }
 
+/// Run the host lifecycle steps of a cold restart. The caller closes the
+/// relay first and reconnects only after the clean stop and start succeed.
+pub fn cold_restart<E>(mut lifecycle: impl FnMut(&str, Lifecycle<'_>, Duration) -> Result<(), E>) -> Result<(), E> {
+    lifecycle("restart-stop", Lifecycle::Stop, Lifecycle::Stop.timeout())?;
+    lifecycle("restart-start", Lifecycle::Start, Lifecycle::Start.timeout())
+}
+
 pub struct PulledEvidence {
     pub path: String,
     pub data: Vec<u8>,
@@ -918,8 +925,7 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         self.stop_boundary(deadline)?;
         self.boundary("restart-stop")?;
         self.eject_media(deadline)?;
-        self.lifecycle("restart-stop", Lifecycle::Stop, false, deadline)?;
-        self.lifecycle("restart-start", Lifecycle::Start, true, deadline)?;
+        cold_restart(|step, action, _| self.lifecycle(step, action, action == Lifecycle::Start, deadline))?;
         self.connect("runner-hello", deadline)
     }
 
