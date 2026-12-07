@@ -118,12 +118,15 @@ pub(super) fn pull_evidence(
         timeout_ms: 2_000,
     };
     let mut payload = Vec::new();
-    let desktop = match request(check, check_deadline, &mut payload)? {
-        Ok(desktop) => desktop,
-        Err(refusal) if refusal.code == ErrorCode::NoInteractiveSession => {
+    // The readiness probe only decides whether a screenshot is possible. When it cannot
+    // complete (timeout, transport error or refusal), skip the screenshot as the base did
+    // for a headless guest, so a probe error never changes the run verdict (FU-556 fix1).
+    let desktop = match request(check, check_deadline, &mut payload) {
+        Ok(Ok(desktop)) => desktop,
+        Ok(Err(refusal)) if refusal.code == ErrorCode::NoInteractiveSession => {
             return Ok(screenshot_skipped("no-interactive-session"));
         }
-        Err(refusal) => return Err(io::Error::other(refusal.message)),
+        Ok(Err(_)) | Err(_) => return Ok(screenshot_skipped("desktop check did not complete")),
     };
     if desktop["ready"] != true {
         let reason = if desktop["user"].is_null() {
@@ -273,6 +276,34 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "evidence/guest/screenshot.png");
         assert_eq!(pull(2).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn pull_evidence_skips_screenshot_when_desktop_probe_fails() {
+        for failure in [0, 1] {
+            let mut calls = 0;
+            let files = pull_evidence(Duration::from_secs(600), |call, _, _| {
+                calls += 1;
+                assert_eq!(call.op, "desktop");
+                if failure == 0 {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "desktop probe timed out"))
+                } else {
+                    Ok(Err(Refusal {
+                        code: ErrorCode::Internal,
+                        message: "desktop probe refused".into(),
+                        detail: Value::Null,
+                    }))
+                }
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "no screenshot after a failed probe");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, "evidence/guest/screenshot.json");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&files[0].data).unwrap(),
+                json!({"status":"skipped","reason":"desktop check did not complete"})
+            );
+        }
     }
 
     #[test]
