@@ -30,7 +30,16 @@ pub fn shell_receipt(
     boot_id: &str,
 ) -> Result<ShellObservation, Failure> {
     if output.exit_code != 0 || output.stdout_truncated {
-        return Err(crate::portable::tool_failed(output));
+        let mut failure = crate::portable::tool_failed(output);
+        if failure.message.trim().is_empty() {
+            failure.message = if output.stdout_truncated {
+                "DWM shell worker stdout was truncated"
+            } else {
+                "DWM shell worker exited without diagnostic output"
+            }
+            .into();
+        }
+        return Err(failure);
     }
     let WorkerReceipt {
         elapsed_ms,

@@ -125,7 +125,21 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub fn collect(console: &mut impl Console, duration: Duration, deadline: Instant) -> io::Result<Receipt> {
+/// Retain each verified observation even if a later acquisition fails.
+#[derive(Default, Debug, Serialize)]
+pub struct Bracket {
+    pub boot_start: Option<Stamp>,
+    pub logon: Option<Logon>,
+    pub steps: Option<Vec<ShellStep>>,
+    pub end: Option<End>,
+}
+
+pub fn collect(
+    console: &mut impl Console,
+    duration: Duration,
+    deadline: Instant,
+    bracket: &mut Bracket,
+) -> io::Result<()> {
     fn remaining(deadline: Instant) -> io::Result<Duration> {
         deadline
             .checked_duration_since(Instant::now())
@@ -135,22 +149,17 @@ pub fn collect(console: &mut impl Console, duration: Duration, deadline: Instant
     if duration.is_zero() || duration >= remaining(deadline)? {
         return Err(invalid("DWM shell duration must fit within the test deadline"));
     }
-    let boot_start = console.boot_start(deadline)?;
+    bracket.boot_start = Some(console.boot_start(deadline)?);
     remaining(deadline)?;
-    let logon = console.logon(deadline)?;
+    bracket.logon = Some(console.logon(deadline)?);
     if duration >= remaining(deadline)? {
         return Err(invalid("insufficient test time for DWM shell exercise"));
     }
-    let steps = console.exercise(duration, deadline)?;
+    bracket.steps = Some(console.exercise(duration, deadline)?);
     remaining(deadline)?;
-    let end = console.end(deadline)?;
+    bracket.end = Some(console.end(deadline)?);
     remaining(deadline)?;
-    Ok(Receipt {
-        boot_start,
-        logon,
-        steps,
-        end,
-    })
+    Ok(())
 }
 
 /// An error is infra (unusable evidence). A completed judge with problems is fail.

@@ -163,3 +163,14 @@ fn shell_requires_vertical_drag_displacement() {
     assert!(drag_moved(45, 25));
     assert!(!drag_moved(45, 24));
 }
+
+#[test]
+fn silent_shell_exit_has_diagnostic_and_status() {
+    let mut output = output(CYCLE, 100, 1);
+    output.exit_code = 0xc0000005;
+    output.stdout.clear();
+    let failure = validate(&output, Some(1)).unwrap_err();
+    assert_eq!(failure.code, ErrorCode::ToolFailed);
+    assert_eq!(failure.detail["exit_code"], 0xc0000005_u32);
+    assert_eq!(failure.message, "DWM shell worker exited without diagnostic output");
+}
