@@ -81,6 +81,7 @@ fn check_with_replies(
         tests: &[TestBinary {
             artifact_path: "tests/probe.exe",
             guest_path: TEST,
+            support: false,
         }],
         runner_path: RUNNER,
         hello: &hello,

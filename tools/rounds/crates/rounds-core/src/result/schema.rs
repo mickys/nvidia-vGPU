@@ -342,7 +342,13 @@ object!(BoundBinary {
     expected_sha256: String,
     r#match: bool
 });
-names!(BinaryRole { Sys, Umd, Exe, Runner });
+names!(BinaryRole {
+    Sys,
+    Umd,
+    Exe,
+    Runner,
+    SupportFile
+});
 object!(BoundRunner {
     tool_id: String,
     sha256: String

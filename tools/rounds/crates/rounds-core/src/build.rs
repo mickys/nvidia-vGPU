@@ -1044,7 +1044,27 @@ fn compile(
         .iter()
         .filter_map(|manifest| manifest.program.clone())
         .collect::<BTreeSet<_>>();
-    let programs: Vec<_> = programs.into_iter().collect();
+    let support = manifests
+        .iter()
+        .flat_map(|manifest| manifest.support_paths())
+        .collect::<BTreeSet<_>>();
+    let mut test_files = programs.clone();
+    for (_, path) in &support {
+        if !test_files.insert(path.clone()) {
+            return Err(candidate_failure(format!(
+                "support file collides with test program: {path}"
+            )));
+        }
+    }
+    let mut goals = programs.into_iter().collect::<Vec<_>>();
+    goals.extend(
+        support
+            .iter()
+            .map(|(name, _)| crate::manifests::support_make_path(name).display().to_string()),
+    );
+    goals.sort_unstable();
+    goals.dedup();
+    let programs = test_files.into_iter().collect::<Vec<_>>();
     let driver_ver = identity.driver_ver()?;
     let iso_label = identity.iso_label()?;
     let epoch = identity.source_date_epoch()?;
@@ -1068,8 +1088,11 @@ fn compile(
         _ => return Err(invalid("unknown build side")),
     };
     run_make(job, config.rounds, &build, &step, &package_args, &log)?;
-    if !programs.is_empty() {
-        let program_args = make_arguments(&switches, &programs);
+    if !goals.is_empty() {
+        let mut program_args = make_arguments(&switches, &goals);
+        if support.iter().any(|(name, _)| name.ends_with(".spv")) {
+            program_args.push(crate::manifests::SPIRV_MAKE_OVERRIDE.into());
+        }
         run_make(
             job,
             config.rounds,
@@ -1078,6 +1101,24 @@ fn compile(
             &program_args,
             &log,
         )?;
+    }
+    let build_files = scratch.join("build");
+    for (name, path) in support {
+        let source = build_files.join(crate::manifests::support_make_path(name));
+        let destination = build_files.join(&path);
+        if source == destination {
+            if !fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file()) {
+                return Err(candidate_failure(format!("missing test support file {path}")));
+            }
+        } else {
+            if destination.try_exists()? {
+                return Err(candidate_failure(format!(
+                    "support file collides with build output: {path}"
+                )));
+            }
+            copy_file(&source, &destination)
+                .map_err(|error| candidate_failure(format!("cannot stage test support file {path}: {error}")))?;
+        }
     }
     let program_refs = programs.iter().map(String::as_str).collect::<Vec<_>>();
     let side = ScratchBuild {
@@ -1116,7 +1157,14 @@ fn compile(
     for entry in fs::read_dir(windrivers.join("tests"))? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().ends_with(".test.toml") {
-            copy_file(&entry.path(), &tests.join(entry.file_name()))?;
+            let destination = tests.join(entry.file_name());
+            if destination.try_exists()? {
+                return Err(candidate_failure(format!(
+                    "test file collides with manifest: {}",
+                    destination.display()
+                )));
+            }
+            copy_file(&entry.path(), &destination)?;
         }
     }
     fs::copy(scratch.join("out.iso"), iso.join(format!("{iso_label}.iso")))?;

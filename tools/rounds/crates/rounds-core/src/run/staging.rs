@@ -1,5 +1,5 @@
 use super::{Package, Plan, response};
-use crate::artifact::{ArtifactFile, transfer_bytes};
+use crate::artifact::{Artifact, ArtifactFile, transfer_bytes};
 use crate::runner_client::{Client, Transfers};
 use crate::runner_session::WorkVolume;
 use crate::state::{State, invalid};
@@ -76,17 +76,23 @@ pub(super) fn stage<T: Read + Write>(
         put(file)?;
     }
     let mut test_paths = BTreeMap::new();
-    for program in plan.programs() {
-        let path = format!("tests/{program}");
-        let file = package
-            .artifact
-            .files
-            .iter()
-            .find(|file| file.path == path && file.role == "test")
-            .ok_or_else(|| invalid(format!("artifact is missing {path}")))?;
+    let support = plan.support_files();
+    for name in plan.programs().into_iter().chain(support.iter().map(String::as_str)) {
+        let path = format!("tests/{name}");
+        let file = test_file(&package.artifact, &path)?;
         test_paths.insert(path, put(file)?);
     }
     package.guest_directory = directory;
     package.test_paths = test_paths;
     Ok(())
+}
+
+pub(super) fn test_file<'a>(artifact: &'a Artifact, path: &str) -> io::Result<&'a ArtifactFile> {
+    crate::binding::only(
+        artifact
+            .files
+            .iter()
+            .filter(|file| file.path == path && file.role == "test"),
+    )
+    .ok_or_else(|| invalid(format!("artifact is missing {path} or has duplicate entries")))
 }

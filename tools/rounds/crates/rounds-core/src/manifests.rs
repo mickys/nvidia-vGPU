@@ -4,7 +4,7 @@ mod qualification;
 use crate::profile::{self, Profiles, RiskClass};
 pub use qualification::{CollectorKind, Qualification, VerdictOwner};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ pub struct TestManifest {
     schema: u32,
     pub name: String,
     pub program: Option<String>,
+    #[serde(default)]
+    pub support_files: Vec<String>,
     pub qualification: Option<Qualification>,
     pub profile: String,
     pub session: Session,
@@ -130,15 +132,27 @@ fn valid_name(name: &str) -> bool {
             .all(|byte| identifier_byte(byte) && !byte.is_ascii_uppercase())
 }
 
+fn valid_file_name(name: &str) -> bool {
+    name.len() <= 200
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && name
+            .bytes()
+            .all(|byte| identifier_byte(byte) || matches!(byte, b'.' | b'+'))
+}
+
 fn valid_program(program: &str) -> bool {
-    program.len() <= 200
-        && program.ends_with(".exe")
-        && program.split('/').all(|component| {
-            component.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                && component
-                    .bytes()
-                    .all(|byte| identifier_byte(byte) || matches!(byte, b'.' | b'+'))
-        })
+    program.len() <= 200 && program.ends_with(".exe") && program.split('/').all(valid_file_name)
+}
+
+pub const SPIRV_MAKE_DIR: &str = "vulkan-raster-replay";
+pub const SPIRV_MAKE_OVERRIDE: &str = "VULKAN_RASTER_REPLAY=../../build/vulkan-raster-replay";
+
+pub(crate) fn support_make_path(name: &str) -> PathBuf {
+    if name.ends_with(".spv") {
+        Path::new(SPIRV_MAKE_DIR).join(name)
+    } else {
+        PathBuf::from(name)
+    }
 }
 
 fn valid_step(step: &str) -> bool {
@@ -181,6 +195,20 @@ impl TestManifest {
         }
         if self.program.as_deref().is_some_and(|program| !valid_program(program)) {
             return Err(format!("bad program path: {}", self.name));
+        }
+        let mut names = BTreeSet::new();
+        for name in &self.support_files {
+            if self.program.is_none()
+                || !valid_file_name(name)
+                || name.ends_with('.')
+                || self
+                    .program
+                    .as_deref()
+                    .is_some_and(|program| program.rsplit('/').next().unwrap().eq_ignore_ascii_case(name))
+                || !names.insert(name.to_ascii_lowercase())
+            {
+                return Err(format!("invalid or duplicate support_files entry {name:?}"));
+            }
         }
         let profile = profiles
             .get(&self.profile)
@@ -231,9 +259,26 @@ impl TestManifest {
         Ok(())
     }
 
-    /// The goal the manifests gate must dry-run with the same BUILD directory.
+    #[cfg(unix)]
+    pub(crate) fn support_paths(&self) -> impl Iterator<Item = (&str, String)> {
+        let directory = self.program.as_deref().and_then(|program| program.rsplit_once('/'));
+        self.support_files.iter().map(move |name| {
+            let path = directory.map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}"));
+            (name.as_str(), path)
+        })
+    }
+
     pub fn make_target(&self, build: &Path) -> Option<PathBuf> {
         self.program.as_ref().map(|program| build.join(program))
+    }
+
+    /// The goals the manifests gate dry-runs with the same BUILD directory.
+    pub fn make_targets<'a>(&'a self, build: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.make_target(build).into_iter().chain(
+            self.support_files
+                .iter()
+                .map(|name| build.join(support_make_path(name))),
+        )
     }
 }
 
@@ -323,15 +368,14 @@ pub fn check_manifests<E: fmt::Display>(
     mut dry_run: impl FnMut(&TestManifest, &Path) -> Result<(), E>,
 ) -> Result<(), Error> {
     for manifest in load_plan_inputs(windrivers)? {
-        let Some(target) = manifest.make_target(build) else {
-            continue;
-        };
-        dry_run(&manifest, &target).map_err(|error| {
-            Error::new(
-                &windrivers.join("tests").join(format!("{}{SUFFIX}", manifest.name)),
-                format!("make target {}: {error}", target.display()),
-            )
-        })?;
+        for target in manifest.make_targets(build) {
+            dry_run(&manifest, &target).map_err(|error| {
+                Error::new(
+                    &windrivers.join("tests").join(format!("{}{SUFFIX}", manifest.name)),
+                    format!("make target {}: {error}", target.display()),
+                )
+            })?;
+        }
     }
     Ok(())
 }
