@@ -101,7 +101,7 @@ retirement by the DPC without a timer tick, the bounded wait and timer fallback,
 chaining to the next packet, each state the DPC must leave alone, and the burst
 limit. Removing the publication hook, the state check, the burst limit or the
 wait bound each makes them fail.
-`test_wddm_fence_notification.py` and `test_wddm_debug_snapshot.py` do not
+The Python fence-notification and debug-snapshot harnesses did not
 compile on unmodified `main` and were not used.
 
 ## Costs and what is left
