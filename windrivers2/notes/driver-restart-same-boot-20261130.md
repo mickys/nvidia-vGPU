@@ -128,7 +128,7 @@ the source:
   mappings, outlive the driver image (DriverEntry ran again between disable
   and enable in #197).
 
-The switch `OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1` (off by default) replaces
+The switch `OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1` (on by default since #547) replaces
 #197's publish step. StopDevice leaves a 72-byte volatile record (#197's key,
 value named by the instance ID): the three PFNs and kernel addresses, the
 positions and the sequence counter. The next start reads and deletes it. It
@@ -156,6 +156,11 @@ in the pages equal to the record and to BAR0) and both ended at Code 43.
   session is still alive.
 
 ### Arm C: free the old session, then start as usual
+On 2026-12-08, the arm C restart on c03 returned problem 0 with a new
+LUID, a healthy ringlog, StartTrace stage 12, RingAdoptTrace 1 and session
+resume status 0 (run-20261208T002424Z-faf54c66). The previous default
+returned Code 43 at stage 10 on c01, c02 and c04 because BAR0 retained valid
+descriptors. The `restart-adopt-off` profile preserves that control.
 
 Arms A and B are retired (records of version 2 are refused). With the switch
 on, StopDevice sends no function 47. It frees the root client 0xc1d00001

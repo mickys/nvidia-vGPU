@@ -305,6 +305,7 @@ int wmain(int argc, WCHAR **argv)
         (argc == 4 && (wcscmp(argv[2], L"--cycles") || !argv[3][0] ||
                        argv[3][0] < L'1' || argv[3][0] > L'3' || argv[3][1]))) {
         fputs("usage: test_wddm_same_boot_restart.exe (--restart|--disable-enable) [--cycles 1..3]\n", stderr);
+        puts("EXIT 2");
         return 2;
     }
     if (argc == 4)
@@ -352,5 +353,7 @@ int wmain(int argc, WCHAR **argv)
     printf("RESULT restart problem=%s luid=%s ringlog=%s stage=%llu status=0x%08lx\n",
            problem, result.has_luid ? "ok" : "none", result.ringlog,
            result.phase >> 32, (ULONG)result.status);
-    return action_ok && result.problem == 0 && result.has_luid ? 0 : 1;
+    int exit_code = action_ok && result.problem == 0 && result.has_luid ? 0 : 1;
+    printf("EXIT %d\n", exit_code);
+    return exit_code;
 }

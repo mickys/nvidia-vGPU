@@ -23,6 +23,8 @@ gpummu-off|OSVGPU_INTERNAL_GPUMMU=0
 gpummu-overlap|OSVGPU_INTERNAL_GPUMMU=1 OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE=1
 # restart-adopt: qualification-queue/card397-unload-leak/scripts/package-6398.sh:41
 restart-adopt|OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1
+# restart-adopt-off: explicit off control for the shipped default change in #547
+restart-adopt-off|OSVGPU_INTERNAL_SAME_BOOT_ADOPT=0
 # restart-adopt-trace: qualification-queue/card399-umd-restart-leak/HANDOFF.md:71
 restart-adopt-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1
 # trace: qualification-queue/F01-plan8-300-route-telemetry/HANDOFF.md:16

@@ -1,10 +1,14 @@
+## Same-boot driver restart enabled by default (card #547, 2026-12-08) · NATIVE
+
+The shipped driver frees the host RM session at stop and adopts its RPC rings on restart in the same Windows boot. The arm C trial on c03 returned problem 0 with a new LUID, a healthy ringlog, StartTrace stage 12, RingAdoptTrace 1 and session resume status 0. The `restart-adopt-off` profile retains the previous behavior for control runs.
+
 ## Driver unload leak and shutdown fault found with Driver Verifier (card #397, merge `65094528`, 2026-12-03T08:21:05+02:00) · NATIVE
 
 With Driver Verifier enabled, releases 2026.11.30.6000 and 2026.11.27.357 stop Windows with 0xC4/0x62 when the display adapter is disabled: private texture buffers were never freed at unload. Without Verifier the leak is silent. The same builds read a pageable handle list while holding a spinlock in DestroyAllocation; with Verifier on, default build 3400 stopped with 0xD1 on 3 of 7 shutdowns (two Verifier shutdowns on release 6000 were clean). The fix is merged. Trials 3970 (default) and 6398 passed 9 adapter disables and 8 shutdowns under Verifier on c01 with no stop; one of those shutdowns ran with the adapter at Code 43. Release 2026.11.27.357 was not tested; it contains the same code. The fix is not in a release yet.
 
 ## Same-boot driver restart and in-boot update (cards #393 and #396, merge `ac860efb`, 2026-12-03T07:42:51+02:00) · NATIVE, default-off
 
-With the internal switch on, the driver frees its host session at stop and adopts the old RPC rings at the next start. Trial 6396 returned to Code 0 on 60 of 60 disable/enable cycles on c04. Updates 6396→6397 and back completed without a reboot on c02 and c03, and the loaded image hash matched each package. A record written by an older layout is refused by design (Code 43 until reboot). Open: the desktop compositor's working set grew from 86 MiB to 1,647 MiB over the 60 cycles, and 2 of 1,920 short draws started during an update failed. Default builds do not contain this.
+With the internal switch on, the driver frees its host session at stop and adopts the old RPC rings at the next start. Trial 6396 returned to Code 0 on 60 of 60 disable/enable cycles on c04. Updates 6396→6397 and back completed without a reboot on c02 and c03, and the loaded image hash matched each package. A record written by an older layout is refused by design (Code 43 until reboot). Open: the desktop compositor's working set grew from 86 MiB to 1,647 MiB over the 60 cycles, and 2 of 1,920 short draws started during an update failed. This was disabled by default at the time of those trials.
 
 ## GPU virtual address overlap probe (card #175, merge `7e7cdbf0`, 2026-12-03T07:28:18+02:00) · NATIVE, default-off
 
