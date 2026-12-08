@@ -319,7 +319,7 @@ mod tests {
         let source = include_str!("../../../../bases/b0020-runner.toml");
         let ready = Recipe::parse("b0020-runner", source).unwrap();
         assert_eq!(ready.parent(), "b0023");
-        assert_eq!(ready.runner_tool_id(), "8406223dcce7d835faaf2a82858c4942daad8f12");
+        assert_eq!(ready.runner_tool_id(), "926869c6844d891fcc9ef402be1adce7c56d62a4");
         assert!(ready.browsers().edge.is_some());
         assert!(ready.firefox_installer().is_some());
 

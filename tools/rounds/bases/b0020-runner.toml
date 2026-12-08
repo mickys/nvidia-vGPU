@@ -12,7 +12,7 @@ sha256 = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
 balloon_driver_version = "100.103.104.30200"
 
 [runner]
-tool_id = "8406223dcce7d835faaf2a82858c4942daad8f12"
+tool_id = "926869c6844d891fcc9ef402be1adce7c56d62a4"
 
 [signing]
 testsigning = true
