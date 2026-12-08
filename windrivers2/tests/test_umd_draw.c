@@ -6157,6 +6157,12 @@ int main(int argc, char **argv)
             if (!strcmp(argv[1], "--rgba8-4x-on")) test_bgra8_4x_callbacks(open_adapter);
         }
         assert(FreeLibrary(umd));
+        if (!strcmp(argv[1], "--rgba8-4x-on")) {
+            /* The installed compiler's scratch import still points into this DLL. */
+            HMODULE retained = GetModuleHandleA(loaded);
+            assert(retained == umd);
+            puts("Compiler scratch wrapper's UMD survived FreeLibrary");
+        }
         return 0;
     }
     if (argc != 1) {

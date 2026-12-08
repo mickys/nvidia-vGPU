@@ -50,7 +50,8 @@ static UINT WINAPI osvgpu_compiler_temp_file_name(LPCSTR directory, LPCSTR prefi
 }
 
 /* Points the compiler module's import of GetTempFileNameA at the function
- * above. The module is pinned, so this is done once per process. */
+ * above. Pin the UMD as well as the compiler so the import target and its
+ * saved function pointer survive device destruction and UMD release. */
 static void osvgpu_redirect_compiler_scratch(HMODULE module)
 {
     static SRWLOCK lock = SRWLOCK_INIT;
@@ -74,9 +75,13 @@ static void osvgpu_redirect_compiler_scratch(HMODULE module)
         for (IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + entry->FirstThunk);
             thunk->u1.Function != 0; ++thunk) {
             DWORD protection;
+            HMODULE owner;
             if ((FARPROC)(ULONG_PTR)thunk->u1.Function != real)
                 continue;
-            if (VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    (LPCWSTR)(ULONG_PTR)&osvgpu_compiler_temp_file_name, &owner) &&
+                VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
                     PAGE_READWRITE, &protection)) {
                 memcpy(&osvgpu_real_temp_file_name, &real, sizeof(real));
                 thunk->u1.Function = (ULONG_PTR)osvgpu_compiler_temp_file_name;
