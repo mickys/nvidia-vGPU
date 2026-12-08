@@ -73,19 +73,25 @@ static void emit_displays(void)
     puts("]}");
 }
 
+static double elapsed_ms(LARGE_INTEGER start, LARGE_INTEGER frequency)
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+}
+
 static double ping(const wchar_t *window_class)
 {
     HWND window = FindWindowW(window_class, NULL);
     if (!window)
         return -1;
-    LARGE_INTEGER start, end, frequency;
+    LARGE_INTEGER start, frequency;
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
     DWORD_PTR result;
     if (!SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &result))
         return -2;
-    QueryPerformanceCounter(&end);
-    return (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+    return elapsed_ms(start, frequency);
 }
 
 static void watch_desktop(unsigned seconds)
@@ -119,7 +125,7 @@ static void phase(const char *name, const char *edge)
 
 static int gap_order(const void *left, const void *right)
 {
-    unsigned a = *(const unsigned *)left, b = *(const unsigned *)right;
+    double a = *(const double *)left, b = *(const double *)right;
     return (a > b) - (a < b);
 }
 
@@ -132,11 +138,14 @@ static bool drag(unsigned seconds)
         return false;
     Sleep(2000);
     phase("drag", "begin");
-    unsigned gaps[7501];
+    double gaps[1876];
     size_t count = 0;
-    ULONGLONG start = GetTickCount64(), last = start, now = start;
+    LARGE_INTEGER start, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    double last = 0, now = 0;
     do {
-        double angle = (now - start) * 0.0025;
+        double angle = now * 0.0025;
         if (!SetWindowPos(window, NULL, (int)(160 + 140 * cos(angle)), (int)(120 + 100 * sin(angle)),
                           0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)) {
             DestroyWindow(window);
@@ -145,17 +154,17 @@ static bool drag(unsigned seconds)
         MSG message;
         while (PeekMessageW(&message, window, 0, 0, PM_REMOVE))
             DispatchMessageW(&message);
-        now = GetTickCount64();
-        gaps[count++] = (unsigned)(now - last);
+        now = elapsed_ms(start, frequency);
+        gaps[count++] = now - last;
         last = now;
         Sleep(8);
-        now = GetTickCount64();
-    } while (now - start < seconds * 1000 && count < sizeof(gaps) / sizeof(*gaps));
+        now = elapsed_ms(start, frequency);
+    } while (now < seconds * 1000 && count < sizeof(gaps) / sizeof(*gaps));
     phase("drag", "end");
     qsort(gaps, count, sizeof(*gaps), gap_order);
     printf("{\"event\":\"drag\",\"utc\":%llu,\"moves\":%zu,\"seconds\":%.2f,"
-           "\"move_gap_ms_p50\":%u,\"move_gap_ms_p95\":%u,\"move_gap_ms_max\":%u}\n",
-           utc_ms(), count, (now - start) / 1000.0, gaps[count / 2], gaps[(count - 1) * 95 / 100], gaps[count - 1]);
+           "\"move_gap_ms_p50\":%.1f,\"move_gap_ms_p95\":%.1f,\"move_gap_ms_max\":%.1f}\n",
+           utc_ms(), count, now / 1000.0, gaps[count / 2], gaps[(count - 1) * 95 / 100], gaps[count - 1]);
     DestroyWindow(window);
     return true;
 }
@@ -170,22 +179,25 @@ static bool tap(WORD key)
 static bool start_cycles(unsigned cycles)
 {
     phase("start", "begin");
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
     for (unsigned cycle = 0; cycle < cycles; ++cycle) {
         wchar_t before[MAX_PATH], after[MAX_PATH];
         foreground_name(before);
         if (!tap(VK_LWIN))
             return false;
-        ULONGLONG start = GetTickCount64();
-        int latency = -1;
+        LARGE_INTEGER start;
+        QueryPerformanceCounter(&start);
+        double latency = -1;
         do {
             foreground_name(after);
             if (!_wcsicmp(after, L"StartMenuExperienceHost.exe") || !_wcsicmp(after, L"SearchHost.exe")) {
-                latency = (int)(GetTickCount64() - start);
+                latency = elapsed_ms(start, frequency);
                 break;
             }
             Sleep(5);
-        } while (GetTickCount64() - start < 5000);
-        printf("{\"event\":\"start_open\",\"utc\":%llu,\"cycle\":%u,\"latency_ms\":%d,\"before\":",
+        } while (elapsed_ms(start, frequency) < 5000);
+        printf("{\"event\":\"start_open\",\"utc\":%llu,\"cycle\":%u,\"latency_ms\":%.1f,\"before\":",
                utc_ms(), cycle, latency);
         json_string(before);
         printf(",\"after\":");
