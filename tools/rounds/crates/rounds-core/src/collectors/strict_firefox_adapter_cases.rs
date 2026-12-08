@@ -279,9 +279,13 @@ fn fake_replies(
     }
     for (name, path) in [(UMD, UMD_PATH.into()), (COMPILER, format!("{STORE}\\{COMPILER}"))] {
         replies.hash(&path, DIGEST, 42);
-        replies.plain(json!({"boot_id":BOOT,"member_path":path,"member_sha256":DIGEST,
+        let mut receipt = json!({"boot_id":BOOT,"member_path":path,"member_sha256":DIGEST,
             "catalog_sha256":if case == "catalog" {"other"} else {catalog_digest},
-            "nt_path":format!(r"\Device\HarddiskVolume3\Driver\{name}"),"trusted_member":true,"signer_sha256":if case=="signer" {"wrong signer"} else {DIGEST}}));
+            "nt_path":format!(r"\Device\HarddiskVolume3\Driver\{name}"),"trusted_member":true,"signer_sha256":if case=="signer" {"wrong signer"} else {DIGEST}});
+        if case == "plan-test-signer" {
+            test_signer_receipt(&mut receipt);
+        }
+        replies.plain(receipt);
         if matches!(case, "catalog" | "signer") {
             replies.stop();
             replies.payload(etl, json!({"capture_utc":journal["end"]}));
@@ -363,6 +367,37 @@ fn fake_replies(
 #[cfg(unix)]
 pub(crate) const CATALOG_BYTES: &[u8] = b"fixture catalog";
 
+fn test_signer_receipt(receipt: &mut Value) {
+    receipt["trusted_member"] = json!(false);
+    receipt["signer_sha256"] = json!(crate::collectors::strict_firefox::TEST_CATALOG_SIGNER);
+    receipt["trust_status"] = json!(0x800B_0109u32);
+}
+
+#[cfg(unix)]
+pub(crate) fn catalog_receipt(case: &str) -> Value {
+    let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
+        "catalog_sha256":digest(CATALOG_BYTES),"trusted_member":true,"signer_sha256":DIGEST});
+    match case {
+        "pass" => {}
+        "test-signer" => test_signer_receipt(&mut receipt),
+        "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
+        "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
+        "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
+        "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
+        "catalog-untrusted" => {
+            receipt["trusted_member"] = json!(false);
+            receipt["trust_status"] = json!(0x800B_010Du32);
+        }
+        "catalog-bad-signature" => {
+            test_signer_receipt(&mut receipt);
+            receipt["trust_status"] = json!(0x8009_6010u32); // TRUST_E_BAD_DIGEST
+        }
+        "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
+        _ => panic!("unexpected Firefox catalog case: {case}"),
+    }
+    receipt
+}
+
 #[cfg(unix)]
 pub(crate) fn append_managed(
     wire: &mut Vec<u8>,
@@ -372,33 +407,25 @@ pub(crate) fn append_managed(
     case: &str,
 ) -> u64 {
     let mut replies = Replies { bytes: Vec::new(), id };
-    if case == "pass" || case.starts_with("catalog-") {
+    let passes = matches!(case, "pass" | "test-signer");
+    if passes || case.starts_with("catalog-") {
         replies.uploaded(CATALOG_BYTES);
-        let catalog_digest = digest(CATALOG_BYTES);
-        let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
-            "catalog_sha256":catalog_digest,"trusted_member":true,"signer_sha256":DIGEST});
-        match case {
-            "pass" => {}
-            "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
-            "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
-            "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
-            "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
-            "catalog-untrusted" => receipt["trusted_member"] = json!(false),
-            "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
-            _ => panic!("unexpected Firefox catalog case: {case}"),
-        }
-        replies.plain(receipt);
-        if case == "pass" {
+        replies.plain(catalog_receipt(case));
+        if passes {
             replies.uploaded(page);
             let marker = crate::run::firefox::attempt_marker(custody);
             let output_dir = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, custody.test);
             replies = fake_replies(
                 &fixture(),
-                "plan-pass",
+                if case == "test-signer" {
+                    "plan-test-signer"
+                } else {
+                    "plan-pass"
+                },
                 Some((&marker, 2)),
                 replies,
                 &output_dir,
-                &catalog_digest,
+                &digest(CATALOG_BYTES),
             );
         }
     }

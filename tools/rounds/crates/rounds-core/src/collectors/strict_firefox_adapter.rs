@@ -797,7 +797,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             nt_path: field(&reply, "nt_path")?.into(),
             installed_sha256: sha,
             signer: field(&reply, "signer_sha256")?.into(),
-            catalog_member: reply["trusted_member"] == true,
+            catalog_member: acceptable_catalog_member(&reply),
         })
     }
 

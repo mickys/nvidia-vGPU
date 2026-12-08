@@ -124,7 +124,7 @@ pub(super) fn verify_catalog(
     catalog_file: &Path,
     member_path: &Path,
     member_file: &File,
-) -> Result<Option<String>, Failure> {
+) -> Result<(u32, Option<String>), Failure> {
     let name = wide("wintrust.dll");
     // SAFETY: fixed system DLL name and LOAD_LIBRARY_SEARCH_SYSTEM32; no ambient DLL search.
     let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
@@ -210,9 +210,11 @@ pub(super) fn verify_catalog(
     let policy = [0x00aac56b, 0x11d0cd44, 0xc000c28c, 0xee95c24f];
     let window = (-1isize) as RawHandle;
     // SAFETY: trust structures, paths and borrowed handles are live throughout this no-UI call.
-    let status = unsafe { verify(window, &policy, &mut data) };
+    let status = unsafe { verify(window, &policy, &mut data) } as u32;
     let fingerprint = (|| {
-        if status != 0 || data.state.is_null() {
+        // Preserve the leaf for a root-only policy error. Other errors may
+        // indicate invalid membership or a bad signature.
+        if !matches!(status, 0 | 0x800B_0109 | 0x800B_010D) || data.state.is_null() {
             return Ok(None);
         }
         // SAFETY: provider data and its signer chain belong to the still-open verification state.
@@ -220,7 +222,7 @@ pub(super) fn verify_catalog(
         if information.is_null() {
             return Ok(None);
         }
-        // SAFETY: index zero selects the primary signer of the verified catalog.
+        // SAFETY: index zero selects the primary signer in the live provider state.
         let Some(signer) = (unsafe { signer(information, 0, 0, 0).as_ref() }) else {
             return Ok(None);
         };
@@ -241,5 +243,5 @@ pub(super) fn verify_catalog(
         // SAFETY: close the verification state once, using the same parameters.
         unsafe { verify(window, &policy, &mut data) };
     }
-    Ok(fingerprint?)
+    Ok((status, fingerprint?))
 }

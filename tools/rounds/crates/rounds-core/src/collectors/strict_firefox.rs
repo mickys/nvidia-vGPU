@@ -88,6 +88,21 @@ pub(crate) fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// SHA-256 of the DER leaf selected by build/recipe-1.txt (windrivers2/keys/osvgpu-test-leaf.pem).
+#[cfg(unix)]
+pub(crate) const TEST_CATALOG_SIGNER: &str = "5f6cfb5501d4dbaa7cf92d78fa122d8204f1635e59f199c8139148423ab97aa6";
+
+#[cfg(unix)]
+pub(crate) fn acceptable_catalog_member(reply: &Value) -> bool {
+    // The test key is public. This exception is only for qualification of the
+    // exact package catalog and member bytes already bound to the managed run.
+    reply["trusted_member"] == true
+        || (reply["trusted_member"] == false
+            && reply["signer_sha256"] == TEST_CATALOG_SIGNER
+            // CERT_E_UNTRUSTEDROOT or CERT_E_UNTRUSTEDTESTROOT.
+            && matches!(reply["trust_status"].as_u64(), Some(0x800B_0109 | 0x800B_010D)))
+}
+
 fn invalid(reason: impl Into<String>) -> Failure {
     Failure::Invalid(reason.into())
 }
