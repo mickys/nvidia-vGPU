@@ -174,12 +174,13 @@ path = "windrivers2/tests/test_capture_wddm_pnp.ps1"
 kind = "ps1"
 lines = 78
 purpose = "Exercise the PnP collector's package and device matching with mocked Windows observations."
-callers = ["doc:windrivers2/README.md"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-39-14.handoff.md and PT-39-14.review.md.
 dest_detail = "eventlog_exports_requested_channel_since_inclusive_and_streams_receipt, reports_problem_code_and_bound_package_for_each_instance, eventlog_query_failure_preserves_diagnostic_and_discards_partial_file, eventlog_query_failure_preserves_run_verdict_without_publishing_evidence, eventlog_digest_mismatch_preserves_run_verdict_without_publishing_evidence, eventlog_success_without_export_returns_error"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q4 (ported): tools/rounds/crates/rounds-runner/src/portable/acquisition.rs, tests ok, metadata, query and parse"
 
 [[script]]
 path = "windrivers2/tests/test_check_flip_order.py"
@@ -713,11 +714,12 @@ path = "windrivers2/tools/capture-wddm-pnp.ps1"
 kind = "ps1"
 lines = 299
 purpose = "Capture WDDM PnP state and verify staged package and registered WGL identity."
-callers = ["doc:windrivers2/README.md", "doc:windrivers2/notes/wddm-startup-autologger.md", "script:windrivers2/tests/test_capture_wddm_pnp.ps1"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "WDDM device and driver-store receipt"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q4 (ported): tools/rounds/crates/rounds-runner/src/win32/ops/acquisition.rs:138, runner device action wddm-pnp, PnP and service inventory, boot-bounded event capture, media and Driver Store verification, same-handle NT paths and WGL registration"
 
 [[script]]
 path = "windrivers2/tools/capture-wddm-restart.ps1"
@@ -739,7 +741,8 @@ callers = []
 dest_kind = "guest-runner"
 dest_detail = "registry binary capture"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q4 (ported): tools/rounds/crates/rounds-runner/src/win32/ops/acquisition.rs:95, runner registry_get action binary-capture, raw reg export and independently read REG_BINARY value map"
 
 [[script]]
 path = "windrivers2/tools/check_browser_module_identity.py"
@@ -1439,11 +1442,12 @@ path = "windrivers2/tools/trace_d3d_device_support.ps1"
 kind = "ps1"
 lines = 61
 purpose = "Run the Direct3D API probe interactively while attributing image loads and adapter capabilities."
-callers = ["doc:windrivers2/notes/d3d9-d3d12-device-creation-20261129.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "Direct3D API probe manifest and image-load capture"
 owner_card = "PT-24"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q4 (ported): windrivers2/tests/d3d9-api-trace.test.toml, d3d11-api-trace.test.toml and d3d12-api-trace.test.toml, runner trace action d3d-probe and scheduler capture in rounds-core/src/run.rs:1595"
 
 [[script]]
 path = "windrivers2/tools/trace_dwm_blits.ps1"
@@ -1510,11 +1514,12 @@ path = "windrivers2/tools/upload_trace_arm.ps1"
 kind = "ps1"
 lines = 22
 purpose = "Arm driver upload and map tracing for the next Windows boot."
-callers = ["doc:windrivers2/notes/d3d11-staging-upload-20261129.md", "script:windrivers2/tools/upload_trace_report.ps1"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "boot-persistent upload ETW session"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q4 (ported): tools/rounds/crates/rounds-runner/src/win32/ops/acquisition.rs:432, runner trace actions upload-arm, upload-disarm and upload-export, plus rounds-core collectors/trace_reports.rs upload_csv"
 
 [[script]]
 path = "windrivers2/tools/upload_trace_report.ps1"
