@@ -483,10 +483,10 @@ $(BUILD)/select.exe: tools/select_wddm_deferred.c
 	mkdir -p "$(BUILD)"
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -municode -o "$@" "$<" -lsetupapi
 
-wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf tools/check_umd_exports.py tools/check_miniport_sections.py
-	python3 tools/check_miniport_sections.py $(BUILD)/osvgpu-wddm.sys
+wddm-package: vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-install-wddm.exe $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf
+	$(WDDM_PACKAGE_TOOL) check-miniport-sections "$(BUILD)/osvgpu-wddm.sys"
 	$(WDDM_PACKAGE_TOOL) verify-vulkan-argv $(BUILD)/vulkan-icd-argv.record
-	python3 tools/check_umd_exports.py $(BUILD)/osvgpu-wddm-umd.dll
+	$(WDDM_PACKAGE_TOOL) check-umd-exports "$(BUILD)/osvgpu-wddm-umd.dll"
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
 	cp "$(BUILD)/wddm-version.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf"
@@ -578,7 +578,7 @@ WOW64_UMD_FLAGS := -static-libgcc -DOSVGPU_WOW64_UMD -Wl,--kill-at
 WOW64_BUILD := $(BUILD)/wow64
 .PHONY: wddm-umd-wow64
 wddm-umd-wow64: $(WOW64_BUILD)/osvgpu-wddm-umd.dll
-	python3 tools/check_umd_exports.py --wow64 $<
+	$(WDDM_PACKAGE_TOOL) check-umd-exports --wow64 "$<"
 
 $(WOW64_BUILD)/umd-version.obj: $(BUILD)/umd-version.rc Makefile
 	mkdir -p $(@D)
@@ -935,7 +935,7 @@ $(BUILD)/osvgpu-wgl-boundary.exe: src/um/osvgpu_wgl_boundary.c src/um/osvgpu_wgl
 OSVGPU_WGL_PACKAGE_DIR ?= out/osvgpu-wgl
 
 wgl-extension-package: $(BUILD)/osvgpu-gl-icd.dll verify-package-certs src/kmd/osvgpu-wgl.inf
-	python3 tools/check_umd_exports.py --icd $(BUILD)/osvgpu-gl-icd.dll
+	$(WDDM_PACKAGE_TOOL) check-umd-exports --icd "$<"
 	test -x "$(OSVGPU_CATGEN)"
 	mkdir -p "$(OSVGPU_WGL_PACKAGE_DIR)"
 	cp src/kmd/osvgpu-wgl.inf "$(OSVGPU_WGL_PACKAGE_DIR)/osvgpu-wgl.inf"
@@ -1040,7 +1040,7 @@ vulkan_icd_compile_args = -std=c++17 -Wall -Wextra -Werror -O2 -fno-exceptions -
 
 $(BUILD)/vulkan-icd-argv.record: FORCE
 	@mkdir -p "$(BUILD)"
-	@$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-icd-argv,python3 tools/record_vulkan_argv.py) --output "$@.new" -- $(vulkan_icd_compile_args)
+	@$(WDDM_PACKAGE_TOOL) vulkan-icd-argv --output "$@.new" -- $(vulkan_icd_compile_args)
 	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
 
 $(BUILD)/vulkan-gdi-present.config: FORCE
@@ -1851,8 +1851,8 @@ opencl-unload-windows: opencl-discovery-windows
 	$(OPENCL_WINCC) $(OPENCL_FLAGS) -I "$(OPENCL_HEADERS)" -o "$(BUILD)/test_opencl_unload_compiler_win.exe" tests/test_opencl_unload_compiler_win.c
 
 # Compiler-only check of the actual ICD HLSL and constant-buffer layout.
-$(BUILD)/production_gl_fragment.h: tools/extract_gl_fragment.py src/um/osvgpu_gl_icd.cpp
-	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) gl-fragment,python3 -B tools/extract_gl_fragment.py) --source src/um/osvgpu_gl_icd.cpp --output $@
+$(BUILD)/production_gl_fragment.h: src/um/osvgpu_gl_icd.cpp
+	$(WDDM_PACKAGE_TOOL) gl-fragment --source "$<" --output "$@"
 
 $(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"

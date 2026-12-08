@@ -1,3 +1,4 @@
+use rounds_core::build::{DriverExports, check_driver_exports, check_miniport_sections};
 use rounds_core::r#gen::{read_vulkan_icd_argv, write};
 use rounds_core::windows_version::{ResourceKind, check_version, inf_file_version, resource_script, stage_inf};
 use std::ffi::{OsStr, OsString};
@@ -32,6 +33,12 @@ pub(super) fn run(args: &[OsString]) -> Option<u8> {
         ),
         #[cfg(target_os = "linux")]
         ("package-wddm-release", options) => release::package(options),
+        ("check-miniport-sections", [sys]) => fs::read(sys).and_then(|image| check_miniport_sections(&image)),
+        ("check-umd-exports", [dll]) => verify_exports(Path::new(dll), DriverExports::Umd),
+        ("check-umd-exports", [flag, dll]) if flag == "--wow64" => {
+            verify_exports(Path::new(dll), DriverExports::Wow64Umd)
+        }
+        ("check-umd-exports", [flag, dll]) if flag == "--icd" => verify_exports(Path::new(dll), DriverExports::Icd),
         ("check-wddm-media", [inf]) => media::check(Path::new(inf)),
         ("verify-vulkan-argv", [receipt]) => fs::read(receipt).and_then(|bytes| {
             read_vulkan_icd_argv(&bytes).map_err(io::Error::other)?;
@@ -72,6 +79,31 @@ fn version(kind: &OsStr, inf: &Path, output: &Path, driver_ver: &[OsString]) -> 
         return Ok(());
     }
     write(output, bytes.as_bytes(), true).map_err(io::Error::other)
+}
+
+fn verify_exports(path: &Path, kind: DriverExports) -> io::Result<()> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    let tool = [
+        "llvm-readobj",
+        "llvm-readobj-22",
+        "llvm-readobj-21",
+        "llvm-readobj-20",
+        "llvm-readobj-19",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        std::env::split_paths(&search)
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
+    .ok_or_else(|| invalid("llvm-readobj is required to verify driver exports"))?;
+    let mut args = vec![OsStr::new("--coff-exports")];
+    if kind == DriverExports::Wow64Umd {
+        args.push(OsStr::new("--file-headers"));
+    }
+    args.push(path.as_os_str());
+    let report = inspect(tool.as_os_str(), &args)?;
+    check_driver_exports(path, kind, &report)
 }
 
 fn verify_version(windres: &OsStr, inf: &Path, sys: &Path) -> io::Result<()> {

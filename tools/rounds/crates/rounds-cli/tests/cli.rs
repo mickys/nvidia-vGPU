@@ -1428,16 +1428,50 @@ preserved = "{}"
 mod generator_multicall {
     use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
 
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn miniport_check_propagates_the_pe_verdict() {
+        let scratch = Scratch(std::env::temp_dir().join(format!("rounds-miniport-{}", std::process::id())));
+        fs::create_dir(&scratch.0).unwrap();
+        let executable = scratch.0.join("osvgpu-gen");
+        symlink(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
+        let image = scratch.0.join("miniport.sys");
+        let run = || {
+            Command::new(&executable)
+                .arg("check-miniport-sections")
+                .arg(&image)
+                .output()
+                .unwrap()
+        };
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/build/miniport-sections.json")).unwrap();
+        for case in cases.as_array().unwrap() {
+            let hex = case["image_hex"].as_str().unwrap();
+            let bytes: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap())
+                .collect();
+            fs::write(&image, bytes).unwrap();
+            let output = run();
+            if let Some(error) = case["error"].as_str() {
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains(error), "{output:?}");
+            } else {
+                assert!(output.status.success(), "{output:?}");
+            }
+        }
+    }
+
     #[test]
     fn fixtures_are_byte_identical_from_two_working_directories() {
         let scratch = std::env::temp_dir().join(format!("rounds-gen-multicall-{}", std::process::id()));
         fs::create_dir(&scratch).unwrap();
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let scratch = Scratch(scratch);
         let executable = scratch.0.join("osvgpu-gen");
         symlink(env!("CARGO_BIN_EXE_rounds"), &executable).unwrap();
