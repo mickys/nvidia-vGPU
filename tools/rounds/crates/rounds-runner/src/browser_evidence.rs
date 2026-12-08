@@ -6,6 +6,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+// Gecko module names are case-sensitive. Flush short-lived child output as it is written.
+pub const FIREFOX_LOG_MODULES: &str =
+    "timestamp,sync,gfxPlatform:5,Compositor:5,Layers:5,WebRender:5,GLContext:5,WebGL:5,webgl:5";
+
 pub fn edge_profile_args(profile: &str) -> [String; 6] {
     [
         format!("--user-data-dir={profile}"),
@@ -22,24 +26,24 @@ struct Candidate {
     path: PathBuf,
     bytes: u64,
     modified: SystemTime,
-    log: bool,
+    priority: bool,
 }
 
 impl Candidate {
-    fn new(path: PathBuf, log: bool) -> Option<Self> {
+    fn new(path: PathBuf, priority: bool) -> Option<Self> {
         let metadata = fs::symlink_metadata(&path).ok()?;
         metadata.is_file().then_some(Self {
             path,
             bytes: metadata.len(),
             modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            log,
+            priority,
         })
     }
 }
 
 fn select(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates.sort_unstable_by(|a, b| {
-        (Reverse(a.log), Reverse(a.modified), &a.path).cmp(&(Reverse(b.log), Reverse(b.modified), &b.path))
+        (Reverse(a.priority), Reverse(a.modified), &a.path).cmp(&(Reverse(b.priority), Reverse(b.modified), &b.path))
     });
     let mut remaining = EVIDENCE_BYTES;
     candidates
@@ -79,7 +83,8 @@ pub fn collect(browser: Browser, profile: &Path, evidence: &Path) -> Vec<Browser
     };
     let files = select(
         logs.into_iter()
-            .filter_map(|path| Candidate::new(path, true))
+            .filter_map(|path| Candidate::new(path, browser == Browser::Edge))
+            .filter(|file| browser == Browser::Edge || file.bytes != 0)
             .chain(
                 directory(&reports)
                     .map(|entry| entry.path())
@@ -88,7 +93,7 @@ pub fn collect(browser: Browser, profile: &Path, evidence: &Path) -> Vec<Browser
                             ext.eq_ignore_ascii_case("dmp") || (browser == Browser::Firefox && ext == "extra")
                         })
                     })
-                    .filter_map(|path| Candidate::new(path, false)),
+                    .filter_map(|path| Candidate::new(path, browser == Browser::Firefox)),
             )
             .collect(),
     );
@@ -176,8 +181,12 @@ mod tests {
         fs::create_dir_all(&reports).unwrap();
         fs::write(reports.join("gpu.dmp"), b"dump").unwrap();
         fs::write(reports.join("gpu.extra"), b"annotations").unwrap();
+        fs::write(profile.join("firefox-gpu-child.123.child-3.moz_log"), b"").unwrap();
+        fs::write(profile.join("firefox-gpu-child.41.child-1.moz_log"), b"compositor").unwrap();
         let files = collect(Browser::Firefox, &profile, &evidence);
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
+        assert!(files.iter().take(2).all(|file| !file.name.ends_with(".moz_log")));
+        assert_eq!(files[2].name, "firefox-gpu-child.41.child-1.moz_log");
         assert_eq!(fs::read(evidence.join("gpu.dmp")).unwrap(), b"dump");
         assert_eq!(fs::read(evidence.join("gpu.extra")).unwrap(), b"annotations");
         fs::remove_dir_all(root).unwrap();
@@ -185,12 +194,12 @@ mod tests {
 
     #[test]
     fn selection_prioritizes_log_and_newest_dumps_with_both_caps() {
-        fn file(name: &str, bytes: u64, seconds: u64, log: bool) -> Candidate {
+        fn file(name: &str, bytes: u64, seconds: u64, priority: bool) -> Candidate {
             Candidate {
                 path: name.into(),
                 bytes,
                 modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
-                log,
+                priority,
             }
         }
         let mut files = vec![

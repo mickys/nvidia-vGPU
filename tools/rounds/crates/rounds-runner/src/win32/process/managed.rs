@@ -82,6 +82,10 @@ impl Drop for ManagedWorker {
 const OUTPUT_LIMIT: usize = rounds_runner::portable::MAX_OUTPUT;
 
 impl ManagedWorker {
+    pub(in crate::win32) fn is_firefox(&self) -> bool {
+        self.firefox_token.is_some()
+    }
+
     pub(in crate::win32) fn start(
         start_id: u64,
         request: BrowserStart,
@@ -286,7 +290,10 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
     match browser {
         Browser::Firefox => {
             rounds_runner::qualification::fresh_firefox_profile(&profile)?;
-            env.insert("MOZ_LOG".into(), "Gfx:5,sync".into());
+            env.insert(
+                "MOZ_LOG".into(),
+                rounds_runner::browser_evidence::FIREFOX_LOG_MODULES.into(),
+            );
             env.insert(
                 "MOZ_LOG_FILE".into(),
                 profile.join("firefox-gpu%PID.moz_log").to_string_lossy().into_owned(),

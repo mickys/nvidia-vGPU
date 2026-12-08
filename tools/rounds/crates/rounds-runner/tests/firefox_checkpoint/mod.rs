@@ -269,11 +269,35 @@ fn page_record_and_system_counters_require_valid_measurements() {
     assert!(page_record("Firefox without a result").is_none());
     let prefix = "\"PDH\",\"\\\\GUEST\\GPU Engine(pid_41_engtype_3D)\\Utilization Percentage\"\r\n";
     assert_eq!(
-        engine_sample(&format!("{prefix}\"stamp\",\"0\"")).unwrap(),
+        engine_sample(&format!("{prefix}\"stamp\",\"0\""), None).unwrap(),
         json!([{"instance":"pid_41_engtype_3D","value":0.0}])
     );
-    assert!(engine_sample(prefix).is_err());
-    assert!(engine_sample(&format!("{prefix}\"stamp\",\"NaN\"")).is_err());
+    assert!(engine_sample(prefix, None).is_err());
+    assert!(engine_sample(&format!("{prefix}\"stamp\",\"NaN\""), None).is_err());
+}
+
+#[test]
+fn firefox_gpu_sample_ignores_invalid_unrelated_counters_and_keeps_all_worker_luids() {
+    let vgpu = "pid_41_luid_0x00000000_0x00006D96_phys_0_eng_0_engtype_3D";
+    let basic = "pid_41_luid_0x00000000_0x00001234_phys_0_eng_0_engtype_3D";
+    let other = "pid_412_luid_0x00000000_0x00006D96_phys_0_eng_0_engtype_3D";
+    let csv = |worker_value: &str| {
+        format!(
+            r#""PDH","\\GUEST\GPU Engine({other})\Utilization Percentage","\\GUEST\GPU Engine({vgpu})\Utilization Percentage","\\GUEST\GPU Engine({basic})\Utilization Percentage"
+"stamp","-1","{worker_value}","0""#
+        )
+    };
+    assert_eq!(
+        engine_sample(&csv(" 1.25 "), Some(41)).unwrap(),
+        json!([{"instance":vgpu,"value":1.25},{"instance":basic,"value":0.0}]),
+    );
+    for raw in ["", "-1", "NaN", "unexpected"] {
+        let error = engine_sample(&csv(raw), Some(41)).unwrap_err();
+        assert_eq!(error.code, rounds_core::runner_session::ErrorCode::NotFound);
+        assert!(error.message.contains(vgpu) && error.message.contains(&format!("value={raw:?}")));
+    }
+    let absent = engine_sample(&csv("0"), Some(42)).unwrap_err();
+    assert!(absent.message.contains("pid 42") && absent.message.contains(other));
 }
 
 #[test]

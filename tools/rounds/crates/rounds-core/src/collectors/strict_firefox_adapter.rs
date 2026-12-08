@@ -94,7 +94,13 @@ pub fn sample_activity<T: Read + Write>(
             Transfers::default(),
         ) {
             Ok(reply) => return decode(reply),
-            Err(error) if error.code == ErrorCode::NotFound => ready_retry(deadline, &error.message)?,
+            Err(error) if error.code == ErrorCode::NotFound => {
+                // A new typeperf rate sample needs a one-second interval plus reply time.
+                if deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
+                    return Err(infra(error.message));
+                }
+                ready_retry(deadline, &error.message)?;
+            }
             Err(error) => return Err(refused(error)),
         }
     }
