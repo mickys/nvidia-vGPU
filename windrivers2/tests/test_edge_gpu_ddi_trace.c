@@ -16,7 +16,7 @@
 #define TRACE_DIR "C:\\ProgramData\\osvgpu\\trace"
 #define BEFORE 70
 #define AFTER 12
-#define TAIL 25
+#define TAIL 70
 #define MAX_REFUSALS 40
 
 static const char *const edge_paths[] = {
@@ -161,9 +161,14 @@ static unsigned report_edge_log(const char *profile, unsigned *crashes)
             ++removed;
         if (strstr(lines[i], "GPU process exited unexpectedly") != NULL)
             ++*crashes;
-        if (shown < 60 && contains_any(lines[i], wanted, ARRAYSIZE(wanted))) {
+        if (shown < 160 && (contains_any(lines[i], wanted, ARRAYSIZE(wanted)) ||
+                strstr(lines[i], ":ERROR:") != NULL || strstr(lines[i], ":WARNING:") != NULL)) {
+            const int fatal = strstr(lines[i], "FATAL") != NULL;
             printf("  EDGE %lu %.400s\n", (unsigned long)(i + 1), lines[i]);
             ++shown;
+            /* A fatal message continues on the lines below it. */
+            for (size_t j = i + 1; fatal && j < count && j < i + 16; ++j)
+                printf("  EDGE+ %lu %.300s\n", (unsigned long)(j + 1), lines[j]);
         }
     }
     free(lines);
@@ -176,7 +181,7 @@ int main(int argc, char **argv)
     char temp[MAX_PATH], profile[MAX_PATH], command[2048];
     const char *edge = NULL;
     const int sandbox = argc > 1 && strcmp(argv[1], "--sandbox") == 0;
-    const DWORD seconds = 14;
+    const DWORD seconds = 18;
     STARTUPINFOA startup = {.cb = sizeof(startup)};
     PROCESS_INFORMATION process = {0};
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
