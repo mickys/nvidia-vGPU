@@ -382,6 +382,14 @@ fn fake_replies(
             replies.payload(etl, json!({"capture_utc":journal["end"]}));
             return replies;
         }
+        if case == "plan-pass" {
+            refusal(
+                replies.id, ErrorCode::NotFound,
+                "invalid GPU Engine utilization: instance=pid_1234_luid_0x00000000_0x00006d96_phys_0_eng_0_engtype_3D value=\"-1\"",
+                Value::Null,
+            ).write(&mut replies.bytes).unwrap();
+            replies.id += 1;
+        }
         replies.plain(json!(activity("2026-11-19T19:44:15Z", "2026-11-19T19:44:15Z", 3.0)));
         replies.plain(
             json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"ownerPid":processes.root.pid,

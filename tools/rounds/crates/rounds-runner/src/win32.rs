@@ -2390,11 +2390,35 @@ impl Platform for Windows {
                 "unknown browser start",
             )
         })?;
+        let firefox = worker.is_firefox();
         let mut result = worker.observe(observation.clone(), received, timeout)?;
         if matches!(observation, Activity { .. }) {
+            use rounds_core::managed_browser::ObservedProcess;
+            use rounds_core::runner_session::ErrorCode;
+            let firefox_gpu_pid = if firefox {
+                let related: Vec<ObservedProcess> =
+                    serde_json::from_value(result["processes"]["related"].clone()).map_err(io::Error::other)?;
+                let mut gpu = related.iter().filter(|process| process.role == "gpu");
+                let Some(process) = gpu.next() else {
+                    return Err(Failure::new(
+                        ErrorCode::NotFound,
+                        "Firefox GPU process unavailable for GPU Engine sampling",
+                    ));
+                };
+                if gpu.next().is_some() {
+                    return Err(Failure::new(
+                        ErrorCode::Io,
+                        "Firefox GPU process is ambiguous for GPU Engine sampling",
+                    ));
+                }
+                Some(process.pid)
+            } else {
+                None
+            };
             let args = [r"\GPU Engine(*)\Utilization Percentage", "-sc", "1", "-si", "1"];
             let output = self.successful("typeperf.exe", args.map(str::to_owned).to_vec(), received, timeout)?;
-            result["gpu_engine"] = rounds_runner::qualification::engine_sample(&ops::text(&output.stdout))?;
+            result["gpu_engine"] =
+                rounds_runner::qualification::engine_sample(&ops::text(&output.stdout), firefox_gpu_pid)?;
             result["engine_utc"] = json!(utc_now());
         }
         result["boot_id"] = json!(self.boot_id);

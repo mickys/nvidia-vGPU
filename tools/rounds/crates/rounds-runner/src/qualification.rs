@@ -44,7 +44,7 @@ pub fn firefox_owner_created_utc(birth_filetime: u64) -> Result<String, Failure>
         .ok_or_else(|| mismatch("invalid Firefox owner FILETIME"))
 }
 
-pub fn engine_sample(text: &str) -> Result<Value, Failure> {
+pub fn engine_sample(text: &str, firefox_gpu_pid: Option<u32>) -> Result<Value, Failure> {
     let mut rows = text.lines().filter(|line| line.starts_with('"') && line.ends_with('"'));
     let fields = |line: &str| {
         line[1..line.len() - 1]
@@ -60,22 +60,62 @@ pub fn engine_sample(text: &str) -> Result<Value, Failure> {
         .next()
         .map(fields)
         .ok_or_else(|| mismatch("GPU Engine sample is absent"))?;
-    if headings.len() != values.len() || headings.len() < 2 || rows.next().is_some() {
-        return Err(mismatch("GPU Engine sample is malformed"));
+    let extra_row = rows.next().is_some();
+    if headings.len() != values.len() || headings.len() < 2 || extra_row {
+        return Err(mismatch(&format!(
+            "GPU Engine sample is malformed: heading fields={}, sample fields={}, extra row={extra_row}",
+            headings.len(),
+            values.len()
+        )));
     }
+    let timestamp = &values[0];
     let mut samples = Vec::new();
-    for (heading, value) in headings.into_iter().zip(values).skip(1) {
-        let start = heading
-            .find("GPU Engine(")
-            .ok_or_else(|| mismatch("unknown GPU Engine counter"))?;
-        let instance = heading[start + "GPU Engine(".len()..]
-            .strip_suffix(r")\Utilization Percentage")
-            .ok_or_else(|| mismatch("unknown GPU Engine counter"))?;
-        let value: f64 = value.parse().map_err(|_| mismatch("invalid GPU Engine utilization"))?;
-        if !value.is_finite() || value < 0.0 {
-            return Err(mismatch("invalid GPU Engine utilization"));
+    let mut other_instances = Vec::new();
+    for (heading, raw) in headings.iter().zip(&values).skip(1) {
+        let instance = heading
+            .split_once("GPU Engine(")
+            .and_then(|(_, suffix)| suffix.strip_suffix(r")\Utilization Percentage"))
+            .ok_or_else(|| mismatch(&format!("unknown GPU Engine counter heading {heading:?}")))?;
+        if let Some(pid) = firefox_gpu_pid {
+            let counter_pid = instance
+                .get(..4)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("pid_"))
+                .and_then(|_| instance.get(4..)?.split_once('_')?.0.parse::<u32>().ok());
+            if counter_pid != Some(pid) {
+                if other_instances.len() < 6 {
+                    other_instances.push(instance);
+                }
+                continue;
+            }
         }
+        let value = raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0);
+        let Some(value) = value else {
+            // A wildcard rate may be unavailable when its instance changes between collections.
+            let code = if firefox_gpu_pid.is_some() {
+                ErrorCode::NotFound
+            } else {
+                ErrorCode::Io
+            };
+            return Err(Failure::new(
+                code,
+                format!("invalid GPU Engine utilization: timestamp={timestamp:?} instance={instance:?} value={raw:?}"),
+            ));
+        };
         samples.push(json!({"instance":instance,"value":value}));
+    }
+    if let Some(pid) = firefox_gpu_pid
+        && samples.is_empty()
+    {
+        return Err(Failure::new(
+            ErrorCode::NotFound,
+            format!(
+                "no GPU Engine utilization instances for Firefox GPU pid {pid}: timestamp={timestamp:?} other instances={other_instances:?}"
+            ),
+        ));
     }
     Ok(json!(samples))
 }
