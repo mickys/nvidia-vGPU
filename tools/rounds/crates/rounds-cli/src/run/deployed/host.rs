@@ -909,7 +909,11 @@ mod tests {
     #[test]
     fn relay_uses_bidirectional_stdio_and_honors_deadline() {
         let mut relay = Relay::spawn(Command::new("/usr/bin/cat"), Duration::from_secs(5)).unwrap();
+        let spawn_deadline = relay.deadline;
         relay.arm(Duration::from_secs(150)).unwrap();
+        assert_eq!(relay.deadline, spawn_deadline);
+        relay.arm(Duration::from_secs(30)).unwrap();
+        assert!(relay.deadline > spawn_deadline);
         relay.write_all(b"\0\xffframe").unwrap();
         let mut echo = [0; 7];
         relay.read_exact(&mut echo).unwrap();

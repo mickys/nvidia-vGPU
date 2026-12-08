@@ -15,12 +15,17 @@ pub(crate) const DEVICE: &str = "PCI\\VGPU";
 
 struct Transcript {
     replies: io::Cursor<Vec<u8>>,
+    relay_timeout_at_eof: bool,
     outgoing: Rc<RefCell<Vec<u8>>>,
 }
 
 impl Read for Transcript {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.replies.read(data)
+        let n = self.replies.read(data)?;
+        if n == 0 && self.relay_timeout_at_eof {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "runner relay deadline"));
+        }
+        Ok(n)
     }
 }
 impl Write for Transcript {
@@ -69,10 +74,30 @@ impl Replies {
     }
 
     fn stop(&mut self) {
+        self.stop_with_logs(false);
+    }
+
+    fn failure_screen(&mut self) {
+        let mut png = Vec::new();
+        crate::png::write_bgrx(&mut png, 1, 1, &[0; 4]).unwrap();
+        self.payload(&png, json!({"format":"png","width":1,"height":1}));
+    }
+
+    fn stop_with_logs(&mut self, diagnostics: bool) {
         self.stream(1, b"");
         self.stream(2, b"");
-        self.plain(json!({"exit_code":0,"forced":false,"stdout_bytes":0,"stderr_bytes":0,
-            "stdout_sha256":digest(b""),"stderr_sha256":digest(b"")}));
+        let mut terminal = json!({"exit_code":0,"forced":false,"stdout_bytes":0,"stderr_bytes":0,
+            "stdout_sha256":digest(b""),"stderr_sha256":digest(b"")});
+        if diagnostics {
+            terminal["browser_evidence_dir"] = json!(JOB);
+            terminal["browser_evidence"] = json!([
+                {"name":"firefox-gpu-child.7964.moz_log","bytes":3,"sha256":digest(b"gpu")}
+            ]);
+        }
+        self.plain(terminal);
+        if diagnostics {
+            self.payload(b"gpu", json!({}));
+        }
     }
 
     fn hash(&mut self, path: &str, digest: &str, bytes: usize) {
@@ -98,7 +123,9 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
         json!({"protocol":1,"runner_tool_id":"fixture","runner_sha256":DIGEST,"windows_build":"26100.1",
         "boot_id":BOOT,"session_ids":{"console":1},"work_volume":"W"}),
     );
-    transcript(fake_replies(row, case, plan, replies, JOB, DIGEST))
+    let (mut transport, outgoing) = transcript(fake_replies(row, case, plan, replies, JOB, DIGEST));
+    transport.relay_timeout_at_eof = case == "plan-module-relay-timeout";
+    (transport, outgoing)
 }
 
 fn fake_replies(
@@ -248,6 +275,24 @@ fn fake_replies(
         replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
         return replies;
     }
+    if case == "plan-module-relay-timeout" {
+        return replies;
+    }
+    if case == "plan-module-timeout" {
+        refusal(
+            replies.id,
+            ErrorCode::Timeout,
+            "managed worker request expired",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
+        replies.failure_screen();
+        replies.stop_with_logs(true);
+        replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
+        return replies;
+    }
     let mut observed_worker = worker;
     if matches!(case, "birth" | "plan-stale-receipt") {
         observed_worker.birth_filetime += 1;
@@ -295,6 +340,21 @@ fn fake_replies(
     replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"utc":"2026-11-19T19:44:09Z"}));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
+    if case == "plan-frame1-timeout" {
+        refusal(
+            replies.id,
+            ErrorCode::Timeout,
+            "managed worker request expired",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
+        replies.failure_screen();
+        replies.stop_with_logs(true);
+        replies.payload(etl, json!({"capture_utc":journal["end"]}));
+        return replies;
+    }
     if let Some((marker, webgl)) = plan {
         let abort = matches!(case, "plan-stale" | "plan-owner");
         plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 0, case);
@@ -326,6 +386,10 @@ fn fake_replies(
         )
         .write(&mut replies.bytes)
         .unwrap();
+        if case == "plan-no-launch" {
+            replies.id += 1;
+            replies.failure_screen();
+        }
         return replies;
     }
     replies.plain(after);
@@ -438,6 +502,7 @@ fn transcript(replies: Replies) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     (
         Transcript {
             replies: io::Cursor::new(replies.bytes),
+            relay_timeout_at_eof: false,
             outgoing: Rc::clone(&outgoing),
         },
         outgoing,
@@ -904,6 +969,33 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
             assert!(judgment.reason.contains("worker"), "{}", judgment.reason);
         }
+        "plan-module-relay-timeout" => {
+            assert_eq!(judgment.outcome, Outcome::Infra);
+            assert!(
+                judgment
+                    .reason
+                    .starts_with("runner relay deadline: firefox desktop modules after ")
+            );
+            assert!(judgment.reason.contains("runner budget"));
+        }
+        "plan-module-timeout" | "plan-frame1-timeout" => {
+            assert_eq!(judgment.outcome, Outcome::Infra, "{}", judgment.reason);
+            let stage = if case == "plan-module-timeout" {
+                "firefox desktop modules"
+            } else {
+                "firefox checkpoint frame1"
+            };
+            assert!(judgment.reason.contains(stage), "{}", judgment.reason);
+            assert!(judgment.reason.contains("runner budget"), "{}", judgment.reason);
+            assert_eq!(canvas["judgment"]["reason"], judgment.reason);
+            let scope = output.join(format!("evidence/tests/{}/qualification/2", custody.test));
+            let png = std::fs::read(scope.join("infra-screen.png")).unwrap();
+            assert_eq!(crate::png::dimensions(&png).unwrap(), (1, 1));
+            assert_eq!(
+                std::fs::read(scope.join("firefox-gpu-child.7964.moz_log")).unwrap(),
+                b"gpu"
+            );
+        }
         "plan-no-launch" => {
             assert_eq!(judgment.outcome, Outcome::Infra);
             assert_eq!(launch["judgment"]["outcome"], "infra");
@@ -933,6 +1025,16 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             _ => None,
         })
         .collect();
+    if case.starts_with("plan-module-") {
+        let modules = requests
+            .iter()
+            .find(|request| request["args"]["observe"] == "modules")
+            .unwrap();
+        assert!((1..=13_000).contains(&modules["timeout_ms"].as_u64().unwrap()));
+        if case == "plan-module-relay-timeout" {
+            assert_eq!(requests.last(), Some(modules));
+        }
+    }
     let starts: Vec<_> = requests
         .iter()
         .filter(|request| request["args"]["action"] == "start" && request["op"] == "exec")
@@ -956,7 +1058,10 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             .iter()
             .filter(|request| request["args"]["observe"] == "invoke")
             .count(),
-        usize::from(case != "plan-stale-receipt")
+        usize::from(!matches!(
+            case,
+            "plan-stale-receipt" | "plan-module-timeout" | "plan-module-relay-timeout"
+        ))
     );
 }
 
@@ -974,5 +1079,8 @@ replay!(
     qualification_registry_stale_receipt: "plan-stale-receipt",
     qualification_registry_owner: "plan-owner",
     qualification_registry_launch_required: "plan-no-launch",
+    qualification_registry_module_timeout_evidence: "plan-module-timeout",
+    qualification_registry_module_relay_deadline: "plan-module-relay-timeout",
+    qualification_registry_checkpoint_timeout_evidence: "plan-frame1-timeout",
     qualification_registry_activity_required: "plan-no-activity",
 );

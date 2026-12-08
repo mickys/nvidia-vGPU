@@ -3050,6 +3050,7 @@ mod desktop {
         retained: &OwnedHandle,
         pid: u32,
         birth: u64,
+        include: impl Fn(&Path) -> bool,
     ) -> Result<Vec<rounds_core::managed_browser::MappedModule>, Failure> {
         // Request synchronization rights alongside query information and VM read.
         // SAFETY: successful OpenProcess owns the current process associated with pid.
@@ -3064,6 +3065,9 @@ mod desktop {
         use rounds_core::managed_browser::{MappedModule, ModuleSignature};
         use std::{io::Seek, os::windows::fs::OpenOptionsExt};
         for (base, path) in module_paths(&process)? {
+            if !include(&path) {
+                continue;
+            }
             let mut info = ModuleInfo {
                 base: null_mut(),
                 size: 0,

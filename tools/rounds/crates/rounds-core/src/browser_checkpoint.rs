@@ -116,17 +116,34 @@ fn call<T: Read + Write>(
     deadline: Instant,
     transfers: Transfers<'_>,
 ) -> Result<Value, Failure> {
-    let timeout = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-    if timeout == 0 {
-        return Err(Failure::new(ErrorCode::Timeout, "checkpoint deadline expired"));
+    crate::managed_browser::firefox_call(client, op, args, deadline, transfers).map_err(|error| Failure {
+        code: error.code,
+        message: error.message,
+        detail: error.detail,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn diagnostic_screenshot<T: Read + Write>(
+    client: &mut Client<T>,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
+    let mut png = Vec::new();
+    let shot = call(
+        client,
+        "screenshot",
+        json!({}),
+        deadline,
+        Transfers {
+            payload: Some(&mut PngSink(&mut png)),
+            ..Default::default()
+        },
+    )?;
+    let (width, height) = crate::png::dimensions(&png)?;
+    if shot["format"] != "png" || shot["width"] != width || shot["height"] != height {
+        return Err(mismatch("invalid diagnostic screenshot dimensions"));
     }
-    client
-        .call_bounded(op, args, timeout, deadline, transfers)?
-        .map_err(|error| Failure {
-            code: error.code,
-            message: error.message,
-            detail: error.detail,
-        })
+    Ok(png)
 }
 
 struct PngSink<'a>(&'a mut Vec<u8>);
