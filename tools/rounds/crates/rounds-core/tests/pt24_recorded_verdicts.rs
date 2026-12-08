@@ -38,6 +38,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "wddm-same-boot-restart-adopt",
     // Diagnostic probe for card #586: prints the Edge GPU process DDI trace, judges only that it finished.
     "edge-gpu-trace",
+    // Edge GPU-process start repro awaiting its first native capture on card #586.
+    "d3d11-dcomp-device",
 ];
 
 const RECORDINGS: &[Recording] = &[
