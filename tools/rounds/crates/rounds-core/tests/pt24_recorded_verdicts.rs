@@ -32,6 +32,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d9-api-trace",
     "d3d11-api-trace",
     "d3d12-api-trace",
+    // Diagnostic probe awaiting its first native capture on card #586.
+    "edge-gpu-ddi-trace",
     // New same-boot diagnostics awaiting native captures on card #547.
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",
