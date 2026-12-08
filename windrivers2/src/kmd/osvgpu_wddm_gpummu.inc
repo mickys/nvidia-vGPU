@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_GPUMMU_INC
+#define OSVGPU_WDDM_GPUMMU_INC
+
 /* What the miniport answers when it claims GPU-MMU (OSVGPU_INTERNAL_GPUMMU,
  * D3D12 step 1, card #26). VidMm keeps its page tables in system memory and no
  * hardware reads them: an update records the entries here, and
@@ -66,3 +69,5 @@ static NTSTATUS osvgpu_gpummu_update(
         table[i] = update->pPageTableEntries[update->Flags.Repeat ? 0 : i];
     return STATUS_SUCCESS;
 }
+
+#endif

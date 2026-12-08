@@ -38,8 +38,9 @@ def fixture(source):
     workers_start = source.index(
         "static VOID osvgpu_wddm_graphics_snapshot_worker(", binary_writer
     )
-    workers_end = source.index("static void osvgpu_wddm_record_qai", workers_start)
-    workers = source[workers_start:workers_end]
+    last_worker = source.index("static VOID osvgpu_wddm_wait_graphics_snapshot_workers(", workers_start)
+    workers_end = source.index("\n}", last_worker) + len("\n}")
+    workers = source[workers_start:workers_end] + "\n"
     # The VA history export and the ring log are covered by their own tests;
     # this fixture models only the timeout snapshot path.
     va_start = workers.index("static VOID osvgpu_wddm_export_va_history(")

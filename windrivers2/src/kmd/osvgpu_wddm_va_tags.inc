@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_VA_TAGS_INC
+#define OSVGPU_WDDM_VA_TAGS_INC
+
 /* What the wait before a GPU address is freed was asked with (card #255).
  * OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG builds only. The layout is the VaDrainTagTrace
  * value, written by a call of the wait a second or more after the last such
@@ -23,3 +26,5 @@ typedef struct osvgpu_va_drain_tags {
     ULONGLONG time_utc;  /* system time of this write */
 } osvgpu_va_drain_tags;
 C_ASSERT(sizeof(osvgpu_va_drain_tags) == 80);
+
+#endif

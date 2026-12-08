@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_VA_HISTORY_INC
+#define OSVGPU_WDDM_VA_HISTORY_INC
+
 /* GPU virtual address history (card #158). A host MMU fault names only an
  * address. The history tells which allocation held it, and what the miniport
  * still had queued when the address was given up. The ring is exported as
@@ -39,3 +42,5 @@ C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_record, operation) == 32);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_history, total) == 16);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_history, last_free_while_queued) == 32);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_history, records) == 88);
+
+#endif

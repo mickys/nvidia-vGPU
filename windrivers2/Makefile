@@ -239,32 +239,40 @@ $(BUILD)/test_wddm_gpuva_host.exe: tests/test_wddm_gpuva_host.c src/kmd/osvgpu_w
 	  $(BUILD)/test_wddm_gpuva_host.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+WDDM_REPLAY_SOURCES = src/kmd/wddm.c $(wildcard src/kmd/osvgpu_wddm_*.inc) \
+  src/osvgpu_rgba8_4x_resolve.h src/osvgpu_tessellation_draw.h
+
 # Exercise the stop DDIs with WDK declarations and mocked kernel services.
 .PHONY: test-wddm-stop
 test-wddm-stop: $(BUILD)/test_wddm_stop.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-$(BUILD)/stop_callbacks.inc: tests/extract_stop_callbacks.py src/kmd/wddm.c src/kmd/osvgpu_wddm_modes.inc
-	mkdir -p $(BUILD)
-	python3 tests/extract_stop_callbacks.py src/kmd/wddm.c > $@
-
-$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/osvgpu_rgba8_4x_resolve.h src/kmd/osvgpu_wddm_post.inc src/kmd/osvgpu_wddm_ramfb.inc $(BUILD)/stop_callbacks.inc include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_mpo.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h
+$(BUILD)/test_wddm_stop.exe: tests/test_wddm_stop.c \
+  src/kmd/osvgpu_wddm_stretch.c $(WDDM_REPLAY_SOURCES) tests/wddm_stop_services.inc \
+  $(BUILD)/wire-wddm.obj include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/wire.h \
+  include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h \
+  include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h \
+  include/osvgpu/spirv_compute.h include/osvgpu/wddm_compute_store_profile.h \
+  $(BUILD)/kmd-symbols.config
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -Isrc/kmd -O2 -Werror=incompatible-function-pointer-types -c -o $(BUILD)/test_wddm_stop.obj $<
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
-	  $(BUILD)/test_wddm_stop.obj $(WIN_KERNEL32_IMPORT) \
+	  $(BUILD)/test_wddm_stop.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
-
-$(BUILD)/present_callbacks.inc: tests/extract_present_callbacks.py src/kmd/wddm.c
-	mkdir -p $(BUILD)
-	python3 $^ > $@
 
 .PHONY: test-wddm-present-pitch
 test-wddm-present-pitch: $(BUILD)/test_wddm_present_pitch.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_stretch.c src/kmd/osvgpu_wddm_va_history.inc src/kmd/osvgpu_wddm_va_tags.inc src/kmd/osvgpu_wddm_post.inc $(BUILD)/present_callbacks.inc $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
+# The complete adapter embeds capture and submission state used by the replay.
+$(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c \
+  src/kmd/osvgpu_wddm_stretch.c $(WDDM_REPLAY_SOURCES) tests/wddm_present_services.inc \
+  $(BUILD)/wire-wddm.obj include/osvgpu/mip_layout.h include/osvgpu/umd_protocol.h \
+  include/osvgpu/texture.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config \
+  include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h \
+  include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/compute_qmd.h \
+  include/osvgpu/spirv_compute.h include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h
 	$(CLANG) $(WDDM_CFLAGS) -I$(BUILD) -O2 -mno-stack-arg-probe -c -o $(BUILD)/test_wddm_present_pitch.obj $<
-	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /stack:1048576,1048576 /out:$@ \
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /stack:16777216,16777216 /out:$@ \
 	  $(BUILD)/test_wddm_present_pitch.obj $(BUILD)/wire-wddm.obj $(WIN_KERNEL32_IMPORT) \
 	  /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
@@ -273,21 +281,16 @@ $(BUILD)/test_wddm_present_pitch.exe: tests/test_wddm_present_pitch.c src/kmd/os
 test-wddm-c6-callbacks: $(BUILD)/test_wddm_c6_callbacks.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-$(BUILD)/c6-types.inc: tests/extract_c6_types.py src/kmd/wddm.c
-	mkdir -p $(BUILD)
-	python3 $^ > $@
-
-$(BUILD)/c6-render.inc: tests/extract_c6_render.py src/kmd/wddm.c
-	mkdir -p $(BUILD)
-	python3 $^ > $@
-
-$(BUILD)/c6-queue.inc: tests/extract_c6_queue.py src/kmd/wddm.c
-	mkdir -p $(BUILD)
-	python3 $^ > $@
-
 # Force the opt-in branch even when the normal SYS configuration leaves it off.
 C6_WDDM_CFLAGS = $(WDDM_CFLAGS) -UOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=1 -DOSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
-$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c include/osvgpu/umd_protocol.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(BUILD)/c6-types.inc $(BUILD)/c6-render.inc $(BUILD)/c6-queue.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h include/osvgpu/texture.h include/osvgpu/escape.h src/kmd/osvgpu_wddm_primary.inc $(BUILD)/kmd-symbols.config include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
+$(BUILD)/test_wddm_c6_callbacks.exe: tests/test_wddm_c6_callbacks.c \
+  include/osvgpu/umd_protocol.h include/osvgpu/wddm_compute_launch.h \
+  include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h \
+  include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h $(WDDM_REPLAY_SOURCES) \
+  tests/wddm_c6_services.inc src/shader.c src/wire.c src/draw.c include/osvgpu/draw.h \
+  include/osvgpu/texture.h include/osvgpu/escape.h $(BUILD)/kmd-symbols.config \
+  include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h \
+  include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS) tests/c6_virtual_host.inc
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -c -o $(BUILD)/c6-callbacks.obj $<
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-shader.obj src/shader.c
 	$(CLANG) $(C6_WDDM_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-wire.obj src/wire.c
