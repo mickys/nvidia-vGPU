@@ -38,6 +38,15 @@
 //                 (eglInitialize on the default display), then a context and
 //                 a 16x16 pbuffer are made current and cleared, and then
 //                 DCompositionCreateDevice3 is called on ANGLE's device
+//   shader        (flags 0 only) a vertex and a pixel shader are created, then
+//                 DCompositionCreateDevice3
+//   shader-msonly (flags 0 only) the same after the process turns on the
+//                 mitigation Edge's GPU process sandbox uses,
+//                 SetProcessMitigationPolicy(ProcessSignaturePolicy,
+//                 MicrosoftSignedOnly). It is set after the device exists and
+//                 before the first shader, so a driver that loads a DLL which
+//                 Microsoft did not sign at its first shader is refused the
+//                 load (0x80070241). The device must still not be removed.
 // and, with flags 0 only:
 //   dcomp3-low    dcomp3 in a low integrity child (the GPU process sandbox
 //                 lowers its integrity level)
@@ -56,6 +65,7 @@
 #include <d3d10.h>
 #include <dxgi1_2.h>
 #include <sddl.h>
+#include <d3dcompiler.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -353,6 +363,44 @@ int angle_case()
     return failures ? 1 : 0;
 }
 
+// ProcessSignaturePolicy with MicrosoftSignedOnly, as the GPU process sandbox sets it.
+HRESULT signed_only()
+{
+    typedef BOOL (WINAPI *set_policy)(int, void *, SIZE_T);
+    const auto set = reinterpret_cast<set_policy>(reinterpret_cast<void *>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessMitigationPolicy")));
+    if (!set) return HRESULT_FROM_WIN32(GetLastError());
+    DWORD policy = 1; // MicrosoftSignedOnly
+    return set(8 /* ProcessSignaturePolicy */, &policy, sizeof(policy)) ? S_OK :
+        HRESULT_FROM_WIN32(GetLastError());
+}
+
+void shaders(bool restrict_images)
+{
+    static const char vertex[] =
+        "float4 main(float4 p : POSITION) : SV_Position { return p; }";
+    static const char pixel[] =
+        "float4 main() : SV_Target { return float4(0.25, 0.5, 0.75, 1.0); }";
+    // Compiled first: d3dcompiler_47.dll is loaded before the policy is on.
+    ID3DBlob *vertex_code = nullptr, *pixel_code = nullptr;
+    HRESULT hr = D3DCompile(vertex, sizeof(vertex) - 1, nullptr, nullptr, nullptr, "main",
+        "vs_4_0", 0, 0, &vertex_code, nullptr);
+    if (SUCCEEDED(hr))
+        hr = D3DCompile(pixel, sizeof(pixel) - 1, nullptr, nullptr, nullptr, "main",
+            "ps_4_0", 0, 0, &pixel_code, nullptr);
+    if (!step("D3DCompile", hr)) return;
+    if (restrict_images && !step("SetProcessMitigationPolicy.MicrosoftSignedOnly", signed_only()))
+        return;
+    ID3D11VertexShader *vertex_shader = nullptr;
+    ID3D11PixelShader *pixel_shader = nullptr;
+    step("CreateVertexShader", device->CreateVertexShader(vertex_code->GetBufferPointer(),
+        vertex_code->GetBufferSize(), nullptr, &vertex_shader));
+    step("CreatePixelShader", device->CreatePixelShader(pixel_code->GetBufferPointer(),
+        pixel_code->GetBufferSize(), nullptr, &pixel_shader));
+    context->Flush();
+    step("Flush.after_shaders", S_OK);
+}
+
 int run_case(const char *name, UINT flags)
 {
     case_name = name;
@@ -380,6 +428,10 @@ int run_case(const char *name, UINT flags)
         step("DCompositionCreateDevice3.d3d", dcomp("DCompositionCreateDevice3", device, iid_dcomp_device));
     else if (!strcmp(name, "pieces"))
         pieces();
+    else if (!strcmp(name, "shader") || !strcmp(name, "shader-msonly")) {
+        shaders(!strcmp(name, "shader-msonly"));
+        step("DCompositionCreateDevice3", dcomp("DCompositionCreateDevice3", dxgi, iid_dcomp_desktop_device));
+    }
     else if (strcmp(name, "device"))
         return 2;
 
@@ -517,6 +569,8 @@ int main(int argc, char **argv)
     for (const char *flags : {"0", "bgra"})
         for (const char *name : both) run(name, flags, true);
     run("angle", "0", true);
+    run("shader", "0", true);
+    run("shader-msonly", "0", true);
     run("dcomp3-low", "0", true);
     run("dcomp3-warp", "0", false);
 
