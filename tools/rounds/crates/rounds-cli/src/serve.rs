@@ -386,10 +386,14 @@ fn target_job(argv: &[String]) -> Option<&str> {
 }
 
 pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
-    let reply = client_request(root, args, json, None, &|text| {
+    // Only a foreground run reports before its response; every other request keeps its wire form.
+    let foreground_run =
+        args.first().is_some_and(|command| command == "run") && !args.iter().any(|arg| arg == "--no-wait");
+    let show = |text: &str| {
         eprint!("{text}");
         let _ = io::stderr().flush();
-    })?;
+    };
+    let reply = client_request(root, args, json, None, foreground_run.then_some(&show))?;
     let (mut output, is_error) = rendered_output(&reply);
     if !json && !output.is_empty() {
         output = crate::local::render_human(&root.join("tmp"), args, output)?;
@@ -416,7 +420,7 @@ fn rendered_output(reply: &Reply) -> (String, bool) {
 }
 
 pub(super) fn mcp_call(root: &Path, args: &[OsString], findings: Option<String>) -> Result<(String, bool), Error> {
-    let reply = client_request(root, args, true, findings, &|_| {})?;
+    let reply = client_request(root, args, true, findings, None)?;
     Ok(rendered_output(&reply))
 }
 
@@ -425,7 +429,7 @@ fn client_request(
     args: &[OsString],
     json: bool,
     findings: Option<String>,
-    progress: &dyn Fn(&str),
+    progress: Option<&dyn Fn(&str)>,
 ) -> Result<Reply, Error> {
     let argv = client_args(root, args)?;
     let (token, card) = client_identity()?;
@@ -438,9 +442,9 @@ fn client_request(
             argv,
             json,
             findings,
-            progress: true,
+            progress: progress.is_some(),
         },
-        progress,
+        progress.unwrap_or(&|_| {}),
     )
 }
 
