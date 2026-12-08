@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_RAMFB_INC
+#define OSVGPU_WDDM_RAMFB_INC
+
 /* QEMU's ramfb, set from the guest through fw_cfg (QEMU docs/specs/fw_cfg and
  * hw/display/ramfb.c).
  *
@@ -153,3 +156,5 @@ static BOOLEAN osvgpu_ramfb_write(USHORT item, PVOID scratch,
     }
     return FALSE;
 }
+
+#endif

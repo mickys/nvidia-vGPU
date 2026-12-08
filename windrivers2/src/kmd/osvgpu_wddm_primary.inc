@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_PRIMARY_INC
+#define OSVGPU_WDDM_PRIMARY_INC
+
 typedef struct DECLSPEC_ALIGN(16) osvgpu_wddm_primary_binding {
     volatile LONG64 words[2]; /* allocation pointer, then segment offset */
 } osvgpu_wddm_primary_binding;
@@ -121,3 +124,5 @@ static __forceinline void osvgpu_wddm_flip_retire(
 {
     osvgpu_wddm_primary_retire(&latch->pending, allocation);
 }
+
+#endif

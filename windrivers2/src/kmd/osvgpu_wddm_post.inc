@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_POST_INC
+#define OSVGPU_WDDM_POST_INC
+
 /* The boot framebuffer (POST display). osvgpu_wddm_ramfb.inc asks for a
  * larger one where the framebuffer turns out to be QEMU's ramfb.
  *
@@ -333,3 +336,5 @@ static VOID osvgpu_wddm_post_system_write(
                       source + (SIZE_T)row * stride, (SIZE_T)copy_width * 4u);
     KeMemoryBarrier();
 }
+
+#endif

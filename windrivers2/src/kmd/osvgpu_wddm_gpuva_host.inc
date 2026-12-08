@@ -485,6 +485,7 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
 /* The device is going: forget every record, also that of a process which has
  * had DestroyProcess and which a device still holds. The host channel's
  * teardown, not a call from here, ends what the host holds. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_gpuva_forget)
 static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
 {
     PLIST_ENTRY entry;
@@ -502,3 +503,4 @@ static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
     adapter->gpuva_handles = 0;
     osvgpu_wddm_escape_unlock(adapter);
 }
+#endif

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /* CPU-only fixture using WDK DDIs and mocked teardown services. */
-#include <ntddk.h>
+#include <ntifs.h>
 #include <dispmprt.h>
 static void (*before_primary_exchange)(void);
 static void (*after_primary_exchange)(void);
@@ -26,6 +26,19 @@ static BOOLEAN test_primary_exchange(volatile LONG64 *destination,
 #include "../src/kmd/osvgpu_wddm_va_history.inc"
 #undef InterlockedCompareExchange128
 #include <stdio.h>
+
+#define osvgpu_wddm_mode_result replay_mode_result
+#define osvgpu_wddm_preempt_export replay_preempt_export
+#define osvgpu_wddm_record_binary replay_record_binary
+#define osvgpu_wddm_record_descriptor replay_record_descriptor
+#define osvgpu_wddm_record_qword replay_record_qword
+#define osvgpu_wddm_record_value replay_record_value
+#define osvgpu_wddm_release_allocation_backing replay_release_allocation_backing
+#define osvgpu_wddm_record_adopt_state replay_record_adopt_state
+#define osvgpu_wddm_va_tags_save replay_va_tags_save
+#define osvgpu_wddm_escape_unlock replay_escape_unlock
+#define osvgpu_wddm_gpuva_forget replay_gpuva_forget
+
 /* The framebuffer copy's mutex; a copy must hold it. */
 static unsigned post_mutex_depth, post_mutex_acquires;
 static void post_lock(PFAST_MUTEX mutex);
@@ -63,7 +76,6 @@ static BOOLEAN capture_held, overlap_capture_close;
 static HANDLE capture_wait_entered, capture_release_event, capture_closer;
 #endif
 
-#define OSVGPU_WDDM_TAG '2gvO'
 
 static BOOLEAN delete_timer(PEX_TIMER, BOOLEAN, BOOLEAN, PVOID);
 static void flush_dpcs(void);
@@ -81,14 +93,6 @@ static VOID APIENTRY notify_interrupt(HANDLE, DXGKARGCB_NOTIFY_INTERRUPT_DATA *)
 static BOOLEAN APIENTRY queue_dpc(HANDLE);
 static unsigned lock_depth;
 static unsigned lock_acquires;
-static volatile LONG osvgpu_wddm_scanline_call_count;
-static volatile LONG osvgpu_wddm_control_interrupt_call_count;
-static volatile LONG osvgpu_wddm_source_address_count;
-static DECLSPEC_ALIGN(8) volatile LONG64 osvgpu_wddm_identity_start_sequence;
-static volatile LONG osvgpu_wddm_display_commit_count;
-static volatile LONG osvgpu_wddm_is_supported_vidpn_count;
-static volatile LONG osvgpu_wddm_enum_vidpn_cofunc_count;
-static volatile LONG osvgpu_wddm_recommend_monitor_modes_count;
 
 static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
 {
@@ -116,9 +120,9 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 static unsigned restart_records;
 static ULONG restart_status, restart_target;
 
-/* Intercept only the registry write; extract the real telemetry formatter. */
+/* Intercept only the registry write; exercise the real telemetry formatter. */
 static void osvgpu_wddm_record_value(PCWSTR name, ULONG type,
-    const void *data, ULONG bytes)
+    PVOID data, ULONG bytes)
 {
     struct {
         ULONGLONG time_100ns;
@@ -138,9 +142,6 @@ static void osvgpu_wddm_record_value(PCWSTR name, ULONG type,
     ++restart_records;
 }
 
-static volatile LONG osvgpu_wddm_source_visibility_count;
-static volatile LONG osvgpu_wddm_device_descriptor_sequence;
-static volatile LONG osvgpu_wddm_child_callback_count;
 
 static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR name,
                                          ULONGLONG value)
@@ -178,7 +179,6 @@ static void check_lock_acquire(void)
 #define IoFreeWorkItem free_item
 #define ExFreePoolWithTag free_context
 #define KeQuerySystemTimePrecise mock_system_time
-static volatile LONG osvgpu_wddm_informational_etw_enabled;
 
 /* 100 ns units; every reading advances the clock by the step. */
 static LONGLONG source_clock_step = 1;
@@ -249,37 +249,27 @@ static PHYSICAL_ADDRESS ramfb_physical(PVOID address);
     ramfb_allocate((bytes), (cache))
 #define MmGetPhysicalAddress ramfb_physical
 #include "../src/kmd/osvgpu_wddm_ramfb.inc"
-#if OSVGPU_INTERNAL_GPUMMU
-/* The stop paths drop the GPU-VA records; this test has none (the host maps
- * are test-wddm-gpuva-host's and the virtual replay's). */
-#define osvgpu_wddm_gpuva_forget(adapter) ((void)(adapter))
-#endif
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 /* The record itself is test-wddm-present-pitch's (card #255); here only that
  * StopDevice asks for its last copy. */
 static unsigned va_tags_saves;
 static ULONG va_tags_save_reason;
-#define osvgpu_wddm_va_tags_save(adapter, reason) \
-    ((void)(adapter), ++va_tags_saves, va_tags_save_reason = (reason))
 #endif
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 /* tests/host/test_wddm_same_boot_adopt.c covers the adopt record and its
  * guards (card #393). This fixture checks that StopDevice calls the recorder. */
 static unsigned adopt_state_records;
-#define osvgpu_wddm_record_adopt_state(adapter) ((void)(adapter), ++adopt_state_records)
 #endif
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
 static void capture_wait(PEX_RUNDOWN_REF rundown);
 #undef ExWaitForRundownProtectionRelease
 #define ExWaitForRundownProtectionRelease capture_wait
 #endif
-static NTSTATUS mock_free_gpu_backing(void *context, void *allocation);
-static void mock_release_backing(void *allocation);
+#define OSVGPU_WDDM_REPLAY
+#define OSVGPU_WDDM_REPLAY_SERVICES "../tests/wddm_stop_services.inc"
+#define OSVGPU_WDDM_REPLAY_STOP
 #define osvgpu_wddm_free_gpu_backing mock_free_gpu_backing
-#define osvgpu_wddm_release_allocation_backing mock_release_backing
-#define osvgpu_wddm_escape_unlock(adapter) ExReleaseFastMutex(&(adapter)->escape_mutex)
-#include "stop_callbacks.inc"
-#include "../src/kmd/osvgpu_wddm_mpo.inc"
+#include "../src/kmd/wddm.c"
 
 static osvgpu_wddm_stop_preempt_receipt stop_preempt_record;
 static osvgpu_wddm_post_mismatch_log post_diff_record;
@@ -588,7 +578,7 @@ static unsigned allocation_count, allocation_frees;
 static BOOLEAN private_backing_live, resident_handles_live;
 static BOOLEAN remote_backing_live;
 
-static NTSTATUS mock_free_gpu_backing(void *context, void *allocation)
+static NTSTATUS mock_free_gpu_backing(osvgpu_wddm_adapter *context, osvgpu_wddm_allocation *allocation)
 {
     CHECK(context == &adapter && allocation == &private_backing);
     CHECK(adapter.bar0 != NULL && !lock_depth && private_backing_live);
@@ -597,7 +587,7 @@ static NTSTATUS mock_free_gpu_backing(void *context, void *allocation)
     return STATUS_SUCCESS;
 }
 
-static void mock_release_backing(void *allocation)
+static void osvgpu_wddm_release_allocation_backing(osvgpu_wddm_allocation *allocation)
 {
     CHECK(allocation == &private_backing && private_backing_live);
     CHECK(!remote_backing_live && !lock_depth);

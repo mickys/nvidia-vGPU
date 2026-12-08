@@ -1098,6 +1098,12 @@ C_ASSERT(sizeof(osvgpu_wddm_dma_private) == 9256);
 #define OSVGPU_WDDM_ALLOCATION_MAGIC 0x4156474fu
 #define OSVGPU_WDDM_BUFFER_COPY_KIND 3u
 
+/* CPU replay fixtures supply fake services after the private types are defined.
+ * The alias macros suppress the corresponding hardware implementations. */
+#ifdef OSVGPU_WDDM_REPLAY_SERVICES
+#include OSVGPU_WDDM_REPLAY_SERVICES
+#endif
+
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
 #define OSVGPU_WDDM_CLEAR_REFERENCE_KIND 2u
 #define OSVGPU_WDDM_CLEAR_PATCH_ID 1u
@@ -1312,6 +1318,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_dsi_reset(
     return STATUS_NOT_SUPPORTED;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_alloc_page)
 static PVOID osvgpu_wddm_alloc_page(void)
 {
     PHYSICAL_ADDRESS lowest = {0};
@@ -1322,7 +1329,9 @@ static PVOID osvgpu_wddm_alloc_page(void)
     return MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, lowest, highest,
                                                    boundary, MmNonCached);
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_value)
 static void osvgpu_wddm_record_value(PCWSTR value, ULONG type,
                                      PVOID data, ULONG size)
 {
@@ -1350,12 +1359,15 @@ static void osvgpu_wddm_record_value(PCWSTR value, ULONG type,
     (void)ZwSetValueKey(key, &value_name, 0, type, data, size);
     ZwClose(key);
 }
+#endif
 
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_qword)
 static void osvgpu_wddm_record_qword(PCWSTR value, ULONGLONG data)
 {
     osvgpu_wddm_record_value(value, REG_QWORD, &data, sizeof(data));
 }
+#endif
 
 /* One registry value per slot keeps the callback arguments and UTC stamp
  * together. Adapter and child records cannot overwrite one another. */
@@ -1381,6 +1393,7 @@ static void osvgpu_wddm_record_restart_callback(PCWSTR name, NTSTATUS status,
 /* Passive display-DDI errors survive later successful rollback callbacks.
  * Tags: 1 allocation, 2 open, 3 standard data, 4 paging, 5 commit,
  * 6 HW caps, 7 source address, 8 visibility, 9 cofunc, 10 describe. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_mode_result)
 static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
 {
     if (!NT_SUCCESS(status) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -1402,7 +1415,9 @@ static NTSTATUS osvgpu_wddm_mode_result(ULONG tag, NTSTATUS status)
     }
     return status;
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_binary)
 static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
                                       ULONG data_bytes)
 {
@@ -1426,6 +1441,7 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
                         data_bytes);
     ZwClose(key);
 }
+#endif
 
 static BOOLEAN osvgpu_wddm_preempt_opt_in(void)
 {
@@ -1453,6 +1469,7 @@ static BOOLEAN osvgpu_wddm_preempt_opt_in(void)
         *(UNALIGNED ULONG *)value->Data == 1;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_preempt_export)
 static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *adapter,
     PCWSTR value_name)
 {
@@ -1501,6 +1518,7 @@ static NTSTATUS osvgpu_wddm_preempt_export(osvgpu_wddm_adapter *adapter,
     ExFreePoolWithTag(snapshot, OSVGPU_WDDM_TAG);
     return status;
 }
+#endif
 
 static VOID osvgpu_wddm_graphics_snapshot_worker(
     PDEVICE_OBJECT device_object, PVOID context)
@@ -1588,6 +1606,7 @@ static VOID osvgpu_wddm_graphics_snapshot_worker(
     }
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_queue_graphics_snapshot)
 static VOID osvgpu_wddm_queue_graphics_snapshot(
     osvgpu_wddm_adapter *adapter)
 {
@@ -1599,6 +1618,7 @@ static VOID osvgpu_wddm_queue_graphics_snapshot(
                         osvgpu_wddm_graphics_snapshot_worker,
                         DelayedWorkQueue, adapter);
 }
+#endif
 
 /* PASSIVE_LEVEL. A copy, so that the lock is not held over the write. */
 static VOID osvgpu_wddm_export_va_history(osvgpu_wddm_adapter *adapter)
@@ -1634,6 +1654,7 @@ static VOID osvgpu_wddm_graphics_timeout_worker(
 /* Called under graphics_submit_lock. There is one terminal poll per
  * timer lifetime: timeout leaves the head active and does not rearm.
  * Stop drains this write before the adapter can start again. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_queue_graphics_timeout_snapshot)
 static VOID osvgpu_wddm_queue_graphics_timeout_snapshot(
     osvgpu_wddm_adapter *adapter, ULONG polls, ULONG semaphore,
     ULONG gpget, ULONG expected_gpget, ULONG timeout_count)
@@ -1664,6 +1685,7 @@ static VOID osvgpu_wddm_queue_graphics_timeout_snapshot(
                     osvgpu_wddm_graphics_timeout_worker,
                     DelayedWorkQueue, adapter);
 }
+#endif
 
 static VOID osvgpu_wddm_wait_graphics_snapshot_workers(
     osvgpu_wddm_adapter *adapter)
@@ -1680,6 +1702,7 @@ static VOID osvgpu_wddm_wait_graphics_snapshot_workers(
         (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_qai)
 static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR field, ULONGLONG data)
 {
     WCHAR name[64] = L"QAI";
@@ -1700,7 +1723,9 @@ static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR field, ULONGLONG data)
     name[at] = L'\0';
     osvgpu_wddm_record_qword(name, data);
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_descriptor)
 static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR field,
                                           ULONGLONG data)
 {
@@ -1722,6 +1747,7 @@ static void osvgpu_wddm_record_descriptor(ULONG sequence, PCWSTR field,
     name[at] = L'\0';
     osvgpu_wddm_record_qword(name, data);
 }
+#endif
 
 static void osvgpu_wddm_record_qi(ULONG sequence, PCWSTR field, ULONGLONG data)
 {
@@ -2286,11 +2312,13 @@ static void osvgpu_wddm_write_rpc_failure(osvgpu_wddm_adapter *adapter)
                                   sizeof(failure));
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_escape_unlock)
 static void osvgpu_wddm_escape_unlock(osvgpu_wddm_adapter *adapter)
 {
     ExReleaseFastMutex(&adapter->escape_mutex);
     osvgpu_wddm_write_rpc_failure(adapter);
 }
+#endif
 
 /* What a record says of the channel as it is now. */
 static void osvgpu_wddm_fill_rpc_failure(const osvgpu_wddm_adapter *adapter,
@@ -2664,6 +2692,8 @@ static void osvgpu_wddm_capture_rpc_note(osvgpu_wddm_adapter *adapter,
 }
 #endif
 
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT || !defined(OSVGPU_WDDM_REPLAY) || \
+    !defined(osvgpu_wddm_rpc_exchange)
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 static BOOLEAN osvgpu_wddm_rpc_admitted(const osvgpu_wddm_adapter *adapter,
                                        BOOLEAN closing_free)
@@ -2805,9 +2835,12 @@ fail:
     return STATUS_DEVICE_PROTOCOL_ERROR;
 }
 
+#endif
+
 /* Poisons the channel for a failure found outside rpc_exchange, and records
  * it. Where the channel is poisoned already, the record of what did that
  * stays. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_poison_rpc)
 static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
     ULONG function, ULONG length, ULONG sequence)
 {
@@ -2825,14 +2858,17 @@ static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
     ExReleaseFastMutex(&adapter->rpc_mutex);
     osvgpu_wddm_write_rpc_failure(adapter);
 }
+#endif
 
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_rpc_exchange)
 static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
                                          ULONG function, ULONG length,
                                          ULONG sequence)
 {
     return osvgpu_wddm_rpc_exchange_internal(adapter, function, length, sequence, FALSE);
 }
+#endif
 
 /* RM's result for the exchange that just returned, from the reply left in the
  * message page; OSVGPU_RPC_RESULT_PENDING if the exchange got no valid reply. */
@@ -3430,6 +3466,7 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     return status;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_setup_graphics_channel)
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(
     osvgpu_wddm_adapter *adapter)
 {
@@ -3619,6 +3656,7 @@ graphics_done:
 #undef OSVGPU_GRAPHICS_RPC
     return status;
 }
+#endif
 
 /* Create a compute GPFIFO alongside the existing graphics channel. The
  * graphics TSG/context-share selects the GR runlist; this channel owns
@@ -6258,6 +6296,7 @@ static void osvgpu_wddm_record_teardown_status(PCWSTR status_name,
  * it leaves this context unable to send another RPC or to start again: a fresh
  * AddDevice adopts. The record lives in the volatile HARDWARE hive, so no
  * reboot, warm or after a crash, can see it. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_adopt_state)
 static void osvgpu_wddm_record_adopt_state(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_adopt_record record = {0};
@@ -6344,6 +6383,7 @@ done:
     osvgpu_wddm_record_qword(L"UnloadSendPositionsTrace", send_positions);
     osvgpu_wddm_record_qword(L"UnloadRecvPositionsTrace", recv_positions);
 }
+#endif
 #endif
 
 static VOID osvgpu_wddm_release_private_backings(osvgpu_wddm_adapter *adapter,
@@ -9786,11 +9826,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
 
 #define OSVGPU_WDDM_MAX_ALLOC_PAGES OSVGPU_RESOURCE_MAX_PAGES
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_next_rpc_sequence)
 static ULONG osvgpu_wddm_next_rpc_sequence(osvgpu_wddm_adapter *adapter)
 {
     return 0x1000u + (ULONG)InterlockedIncrement(&adapter->rpc_sequence);
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_release_pfn_tables)
 static VOID osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
 {
     ULONG i;
@@ -9801,6 +9844,7 @@ static VOID osvgpu_wddm_release_pfn_tables(osvgpu_wddm_allocation *allocation)
         }
     }
 }
+#endif
 
 /* Returns a free suffix, or zero when every one is held. The search starts
  * after the last suffix issued, so a freed one is reused as late as possible. */
@@ -9825,6 +9869,7 @@ static ULONG osvgpu_wddm_reserve_resource_handle(
     return 0;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_release_resource_handle)
 static VOID osvgpu_wddm_release_resource_handle(
     osvgpu_wddm_resource_handles *handles, ULONG suffix)
 {
@@ -9839,6 +9884,7 @@ static VOID osvgpu_wddm_release_resource_handle(
         current = observed;
     }
 }
+#endif
 
 /* Not called with graphics_submit_lock held. */
 static VOID osvgpu_wddm_va_event(osvgpu_wddm_adapter *adapter,
@@ -9968,16 +10014,19 @@ static VOID osvgpu_wddm_va_tags_write(osvgpu_wddm_adapter *adapter, PWSTR name,
     osvgpu_wddm_record_binary(name, &copy, sizeof(copy));
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_va_tags_save)
 static VOID osvgpu_wddm_va_tags_save(osvgpu_wddm_adapter *adapter, ULONG reason)
 {
     KIRQL irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
     osvgpu_wddm_va_tags_write(adapter, L"VaDrainTagStopTrace", reason, irql);
 }
+#endif
 
 /* One look per call of the wait, before it waits, under the lock the queue
  * changes under: so "a packet queued" and "a possible user" are of one moment.
  * The wait looks again for itself. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_va_tags_note)
 static VOID osvgpu_wddm_va_tags_note(osvgpu_wddm_adapter *adapter, ULONGLONG last_use)
 {
     ULONG64 qpc;
@@ -10004,6 +10053,7 @@ static VOID osvgpu_wddm_va_tags_note(osvgpu_wddm_adapter *adapter, ULONGLONG las
     adapter->va_tags_saved_100ns = now;
     osvgpu_wddm_va_tags_write(adapter, L"VaDrainTagTrace", OSVGPU_VA_TAGS_WAIT, irql);
 }
+#endif
 #endif
 
 /* Before a GPU address is freed: waits until no queued packet may have listed
@@ -10071,6 +10121,7 @@ static VOID osvgpu_wddm_export_va_free_queued(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_record_binary(L"VaLastFreeWhileQueuedTrace", &last, sizeof(last));
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_allocate_gpu_backing)
 static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation)
 {
@@ -10249,7 +10300,9 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     osvgpu_wddm_va_event(adapter, allocation, OSVGPU_VA_MAPPED);
     return STATUS_SUCCESS;
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_drop_compute_alias)
 static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_allocation *allocation)
 {
@@ -10263,6 +10316,7 @@ static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *adapter,
     }
     return status;
 }
+#endif
 
 static NTSTATUS osvgpu_wddm_get_compute_alias(osvgpu_wddm_process *process,
     osvgpu_wddm_allocation *allocation)
@@ -10283,6 +10337,7 @@ static NTSTATUS osvgpu_wddm_get_compute_alias(osvgpu_wddm_process *process,
     return status;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_detach_compute_owner)
 static void osvgpu_wddm_detach_compute_owner(osvgpu_wddm_allocation *allocation)
 {
     if (allocation->compute_owner) {
@@ -10290,6 +10345,7 @@ static void osvgpu_wddm_detach_compute_owner(osvgpu_wddm_allocation *allocation)
         allocation->compute_owner = NULL;
     }
 }
+#endif
 
 static NTSTATUS osvgpu_wddm_destroy_channel(osvgpu_wddm_process *process,
     osvgpu_wddm_compute_channel *state)
@@ -10402,6 +10458,11 @@ static NTSTATUS osvgpu_wddm_destroy_virtual_channel(osvgpu_wddm_process *process
 }
 #endif
 
+#ifdef OSVGPU_WDDM_REPLAY_PRESENT
+#undef osvgpu_wddm_free_gpu_backing
+#define osvgpu_wddm_free_gpu_backing test_isolated_free_gpu_backing
+#endif
+#ifndef OSVGPU_WDDM_REPLAY_STOP
 static NTSTATUS osvgpu_wddm_free_gpu_backing(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_allocation *allocation)
 {
@@ -10454,7 +10515,13 @@ static NTSTATUS osvgpu_wddm_free_gpu_backing(
     }
     return status;
 }
+#endif
+#ifdef OSVGPU_WDDM_REPLAY_PRESENT
+#undef osvgpu_wddm_free_gpu_backing
+#define osvgpu_wddm_free_gpu_backing replay_free_gpu_backing
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_release_allocation_backing)
 static VOID osvgpu_wddm_release_allocation_backing(
     osvgpu_wddm_allocation *allocation)
 {
@@ -10474,6 +10541,7 @@ static VOID osvgpu_wddm_release_allocation_backing(
     allocation->backing_mdl = NULL;
     allocation->backing_system_address = NULL;
 }
+#endif
 
 /* Stop has drained CPU consumers. Reclaim private backing after a root FREE
  * or an individually acknowledged unmap. An active/uncertain submission can
@@ -10528,6 +10596,7 @@ static VOID osvgpu_wddm_release_private_backings(osvgpu_wddm_adapter *adapter,
 
 /* Caller holds escape_mutex at PASSIVE_LEVEL. Failed published backing is
  * retained and never replayed: a timed-out host RPC may still own its PFNs. */
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_prepare_internal_backing)
 static NTSTATUS osvgpu_wddm_prepare_internal_backing(osvgpu_wddm_adapter *adapter,
     SIZE_T bytes, osvgpu_wddm_allocation **backing, NTSTATUS *backing_status)
 {
@@ -10567,7 +10636,9 @@ no_backing:
     ExFreePoolWithTag(a, OSVGPU_WDDM_ALLOCATION_TAG);
     return STATUS_INSUFFICIENT_RESOURCES;
 }
+#endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_prepare_texture_backing)
 NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter)
 {
     const SIZE_T bytes = (sizeof(struct osvgpu_texture_pools) + PAGE_SIZE - 1) &
@@ -10575,6 +10646,7 @@ NTSTATUS osvgpu_wddm_prepare_texture_backing(osvgpu_wddm_adapter *adapter)
     return osvgpu_wddm_prepare_internal_backing(adapter, bytes,
         &adapter->texture_backing, &adapter->texture_backing_status);
 }
+#endif
 
 static NTSTATUS osvgpu_wddm_upload_texture_pool(osvgpu_wddm_adapter *adapter,
     const VOID *pool, SIZE_T bytes)
@@ -10622,6 +10694,7 @@ NTSTATUS osvgpu_wddm_stage_grass_texture_pool(osvgpu_wddm_adapter *adapter,
     return status;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_record_allocation_rpc)
 static VOID osvgpu_wddm_record_allocation_rpc(
     NTSTATUS status, const ULONG header[8], ULONGLONG indices,
     BOOLEAN poisoned)
@@ -10640,6 +10713,7 @@ static VOID osvgpu_wddm_record_allocation_rpc(
         osvgpu_wddm_record_qword(names[i], (ULONGLONG)header[i * 2] |
             ((ULONGLONG)header[i * 2 + 1] << 32));
 }
+#endif
 
 #ifdef OSVGPU_OFFLINE_PROGRAM_CALLBACK_CHECK
 #include "osvgpu_wddm_program.inc"
@@ -12762,6 +12836,7 @@ static NTSTATUS osvgpu_wddm_setup_twod_locked(osvgpu_wddm_adapter *adapter)
     return status;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_setup_twod)
 static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
 {
     ExAcquireFastMutex(&adapter->escape_mutex);
@@ -12769,6 +12844,7 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *adapter)
     osvgpu_wddm_escape_unlock(adapter);
     return status;
 }
+#endif
 
 static BOOLEAN osvgpu_wddm_twod_surface(const osvgpu_wddm_allocation *allocation,
     osvgpu_twod_surface *surface, BOOLEAN bgrx_fill)
@@ -14192,6 +14268,7 @@ out:
 }
 #endif
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_render_clear)
 static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     HANDLE context_handle, INOUT_PDXGKARG_RENDER args)
 {
@@ -14268,6 +14345,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
         return osvgpu_wddm_render_draw(context_handle, args, header[3]);
     return osvgpu_wddm_render_clear_only(context_handle, args);
 }
+#endif
 
 #if OSVGPU_INTERNAL_SHARED_MAP_TRACE
 #include "osvgpu_wddm_shared_trace.inc"
@@ -16072,6 +16150,7 @@ static BOOLEAN osvgpu_wddm_report_preemption(PVOID context)
     return TRUE;
 }
 
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_finish_preemption)
 static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_preempt_report_context report;
@@ -16135,6 +16214,7 @@ static NTSTATUS osvgpu_wddm_finish_preemption(osvgpu_wddm_adapter *adapter)
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     return status;
 }
+#endif
 
 static NTSTATUS osvgpu_wddm_notify_completed_fence(
     osvgpu_wddm_adapter *adapter, UINT *completed_fence)
@@ -16848,6 +16928,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_reset_engine_logged(
     return osvgpu_wddm_reset_engine(adapter, args);
 }
 
+#ifdef OSVGPU_WDDM_REPLAY
+static __attribute__((unused))
+#endif
 NTSTATUS NTAPI DriverEntry(
     PDRIVER_OBJECT driver_object,
     PUNICODE_STRING registry_path)

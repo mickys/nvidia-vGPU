@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef OSVGPU_WDDM_GPUVA_INC
+#define OSVGPU_WDDM_GPUVA_INC
+
 /* The mapping layer under VidMm's GPU virtual addresses (D3D12 step 2b, card
  * #99; model and limits in notes/d3d12-gpuva-host-interface-20261129.md).
  *
@@ -400,3 +403,5 @@ static NTSTATUS osvgpu_gpuva_destroy(osvgpu_gpuva_space *space)
     osvgpu_gpuva_discard(space);
     return NT_SUCCESS(space->left_mapped) ? status : space->left_mapped;
 }
+
+#endif
