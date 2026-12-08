@@ -1647,7 +1647,7 @@ mod tests {
         };
         let (exit, reply) = response(dispatch(&root, &["ledger", "compact"], &mut NoDomains, &cancelled));
         assert_eq!(exit, 1, "{reply}");
-        assert_eq!(reply["error"], "host command cancelled");
+        assert_eq!(reply["error"], "host command cancelled: stdin EOF");
         assert_eq!(fs::read_to_string(path).unwrap(), COMPACT_BEFORE);
         assert_eq!(fs::read_to_string(backup).unwrap(), "previous backup");
         fs::remove_dir_all(root).unwrap();

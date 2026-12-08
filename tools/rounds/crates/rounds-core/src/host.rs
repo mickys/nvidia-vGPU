@@ -184,6 +184,7 @@ fn runner_input_candidates(root: &Path, source: &str) -> io::Result<Vec<RunnerIn
             "custody not taken (10.2)",
         ));
     }
+    let root = root.canonicalize()?;
     let mut candidates = Vec::new();
     for (id, event) in &records {
         let Some(tool) = id.strip_prefix("input/runner/") else {
@@ -205,11 +206,26 @@ fn runner_input_candidates(root: &Path, source: &str) -> io::Result<Vec<RunnerIn
             root.join("inputs/runner"),
             root.join("inputs/runner").join(tool),
         ];
-        let runner = dirs[2].join("rounds-runner.exe");
-        if !event["paths"]
-            .as_array()
-            .is_some_and(|paths| paths.len() == 1 && paths[0].as_str().is_some_and(|p| Path::new(p) == runner))
-        {
+        let relative = Path::new("inputs/runner").join(tool).join("rounds-runner.exe");
+        let deployed = Path::new("/mnt/vgpu").join(&relative);
+        let runner = root.join(&relative);
+        let matches_runner = |value: &Value| {
+            value
+                .as_str()
+                .is_some_and(|path| Path::new(path) == runner || Path::new(path) == deployed)
+        };
+        // Older input records can lack path metadata. In that case the deployed
+        // tool ID identifies the file, and removal still uses only the derived path.
+        let deployed_id = tool.len() == 40 && tool.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        let valid_paths = match event.get("paths") {
+            None => event.get("path").map_or(deployed_id, matches_runner),
+            Some(Value::Array(paths)) if paths.is_empty() => event.get("path").map_or(deployed_id, matches_runner),
+            Some(Value::Array(paths)) => {
+                paths.len() == 1 && matches_runner(&paths[0]) && event.get("path").is_none_or(matches_runner)
+            }
+            _ => false,
+        };
+        if !valid_paths {
             return Err(io::Error::other("runner path does not match ledger ID"));
         }
         for directory in &dirs {
