@@ -701,6 +701,12 @@ fn managed_exchange(case: &str) {
     assert_eq!(modules["args"]["start_id"], 5);
     assert_eq!(modules["args"]["pid"], 2536);
     assert_eq!(modules["args"]["birth_filetime"], 134395910410000000u64);
+    let module_requests = requests
+        .iter()
+        .filter(|request| request["args"]["observe"] == "modules");
+    for request in module_requests {
+        assert_module_wire_budget(request);
+    }
 }
 
 macro_rules! replay {
@@ -1030,7 +1036,7 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             .iter()
             .find(|request| request["args"]["observe"] == "modules")
             .unwrap();
-        assert!((1..=13_000).contains(&modules["timeout_ms"].as_u64().unwrap()));
+        assert_module_wire_budget(modules);
         if case == "plan-module-relay-timeout" {
             assert_eq!(requests.last(), Some(modules));
         }
@@ -1084,3 +1090,34 @@ replay!(
     qualification_registry_checkpoint_timeout_evidence: "plan-frame1-timeout",
     qualification_registry_activity_required: "plan-no-activity",
 );
+
+fn assert_module_wire_budget(request: &Value) {
+    let ms = request["timeout_ms"].as_u64().unwrap();
+    // Allow time to construct and serialize the request after picking the deadline.
+    assert!(
+        (14_800..=15_000).contains(&ms),
+        "unexpected module wire budget: {ms} ms"
+    );
+}
+
+#[test]
+fn firefox_module_poll_with_51_ms_left_still_gets_its_full_request_budget() {
+    let start = Instant::now();
+    let readiness = start + Duration::from_secs(15);
+    let work = start + Duration::from_secs(100);
+    let late = readiness - Duration::from_millis(51);
+    assert_eq!(
+        super::module_request_deadline(start, readiness, work).unwrap() - start,
+        Duration::from_secs(17)
+    );
+    assert_eq!(
+        super::module_request_deadline(late, readiness, work).unwrap() - late,
+        Duration::from_secs(17)
+    );
+    assert!(matches!(super::module_request_deadline(readiness, readiness, work),
+        Err(Failure::Infra(reason)) if reason.contains("readiness window")));
+    assert!(
+        matches!(super::module_request_deadline(late, readiness, late + Duration::from_millis(51)),
+        Err(Failure::Infra(reason)) if reason.contains("insufficient attempt budget"))
+    );
+}

@@ -168,6 +168,25 @@ fn ready_retry(deadline: Instant, missing: &str) -> Result<()> {
     Ok(())
 }
 
+const MODULE_READINESS: Duration = Duration::from_secs(15);
+const MODULE_REQUEST: Duration = Duration::from_secs(17);
+const MODULES_INCOMPLETE: &str = "firefox desktop modules incomplete after 15000 ms readiness window";
+
+fn module_request_deadline(now: Instant, readiness: Instant, work: Instant) -> Result<Instant> {
+    if now >= readiness {
+        return Err(infra(MODULES_INCOMPLETE));
+    }
+    // A poll admitted before the readiness cutoff gets 15 s to observe
+    // modules plus the 2 s reserved by firefox_call for the reply.
+    let deadline = now + MODULE_REQUEST;
+    if deadline > work {
+        return Err(infra(
+            "firefox desktop modules: insufficient attempt budget for a 15000 ms request and reply",
+        ));
+    }
+    Ok(deadline)
+}
+
 #[derive(Debug)]
 pub(crate) struct Seal {
     pub sha256: String,
@@ -727,17 +746,24 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
     }
 
     fn module_receipt(&mut self, deadline: Instant) -> Result<String> {
-        let deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+        let readiness = Instant::now() + MODULE_READINESS;
         let worker = self.worker.clone().expect("process observation before modules");
+        let selector = json!(DesktopObservation::Modules {
+            start_id: self.start_id,
+            pid: worker.pid,
+            birth_filetime: worker.birth_filetime,
+        });
         let (observed, modules) = loop {
-            let observed: ModuleObservation = self.observe_ready(
-                DesktopObservation::Modules {
-                    start_id: self.start_id,
-                    pid: worker.pid,
-                    birth_filetime: worker.birth_filetime,
-                },
-                deadline,
-            )?;
+            let request_deadline = module_request_deadline(Instant::now(), readiness, deadline)?;
+            let observed: ModuleObservation =
+                match self.request("desktop", selector.clone(), request_deadline, Transfers::default()) {
+                    Ok(reply) => decode(reply)?,
+                    Err(error) if error.code == ErrorCode::NotFound => {
+                        ready_retry(readiness, &error.message)?;
+                        continue;
+                    }
+                    Err(error) => return Err(refused(error)),
+                };
             self.check_identity(&observed.stamp)?;
             if !same_process(&observed.process, &worker) {
                 return Err(invalid("mapped module observation worker birth mismatch"));
@@ -758,10 +784,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             if modules.len() == 2 {
                 break (observed, modules.into_values().collect::<Vec<_>>());
             }
-            ready_retry(
-                deadline,
-                "firefox desktop modules incomplete after 15000 ms observation budget",
-            )?;
+            ready_retry(readiness, MODULES_INCOMPLETE)?;
         };
         let receipt = json!({"source":"GetProcessTimes/QueryFullProcessImageName/EnumProcessModulesEx/GetModuleInformation/GetModuleFileNameEx",
             "boot_id":self.boot,"start_id":self.start_id,"session_id":self.session,"pid":worker.pid,
