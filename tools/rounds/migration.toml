@@ -23,11 +23,12 @@ path = "windrivers2/tests/browser/check_visible_canvas.py"
 kind = "py"
 lines = 302
 purpose = "Evaluate visible canvas evidence from desktop screenshots independently of browser readback."
-callers = ["doc:windrivers2/tests/browser/README.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "Firefox qualification visible canvas verdict. Evidence: qualification_registry_first_pixels and qualification_registry_final_pixels, c37acce1f, exercise the two checkpoint PNG verdicts. The browser orchestration row below tracks the production caller. legacy_checkpoint_replay verifies the successful legacy PNG and geometry verdict."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q6 (verified): rounds-core/src/collectors/visible_canvas.rs:409 and rounds-core/src/run/firefox.rs:259. The managed Firefox test judges both captured checkpoints."
 
 [[script]]
 path = "windrivers2/tests/browser/run-firefox-qualification.ps1"
@@ -769,11 +770,12 @@ path = "windrivers2/tools/check_desktop_browser.ps1"
 kind = "ps1"
 lines = 124
 purpose = "Check Edge's GPU module identity and repeated visible WebGL pixel updates."
-callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md", "doc:windrivers2/notes/g03-flip-modes-20261129.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "Edge desktop qualification plan and interactive capture. Evidence: edge_manifest_is_selectable_with_the_job_page and managed_edge_adapter_uses_the_start_request_id, c1b940484, cover selection and managed acquisition. ARCH-5 supplies the pixel verdict. #500 retains live Edge parity. legacy_display2_control_and_bad_pixels checks the renderer, GPU modules and all ten visible captures at and beyond the legacy pixel tolerance."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q5 (verified): edge-desktop manifest, rounds-core/src/run/qualification/edge.rs and rounds-core/src/edge_desktop.rs"
 
 [[script]]
 path = "windrivers2/tools/check_desktop_updates.ps1"
@@ -1037,11 +1039,12 @@ path = "windrivers2/tools/desktop_baseline/desktop-probe.ps1"
 kind = "ps1"
 lines = 168
 purpose = "Measure responsive shell arrival and composition counters during scripted desktop load."
-callers = ["doc:windrivers2/notes/shell-hang-border-sampler-20261129.md", "script:windrivers2/tools/desktop_baseline/measure.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "interactive desktop baseline probe"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q5 (ported): desktop-baseline-watch and desktop-baseline-load manifests use test_desktop_baseline.c for shell polling, window moves, Start latency and composition counters"
 
 [[script]]
 path = "windrivers2/tools/desktop_baseline/measure.py"
@@ -1060,11 +1063,12 @@ path = "windrivers2/tools/desktop_baseline/system-sampler.ps1"
 kind = "ps1"
 lines = 51
 purpose = "Sample process CPU, disk activity and DWM PIDs at intervals under SYSTEM."
-callers = ["script:windrivers2/tools/desktop_baseline/measure.py"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "guest system performance sampler"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q5 (ported): system-sampler manifest uses test_system_sampler.c for SYSTEM-session process CPU and PDH disk and CPU counters"
 
 [[script]]
 path = "windrivers2/tools/dwm_soak.py"
@@ -1107,11 +1111,12 @@ path = "windrivers2/tools/edge_gpu_info.ps1"
 kind = "ps1"
 lines = 49
 purpose = "Read Edge DevTools GPU information including ANGLE renderer and workarounds."
-callers = ["doc:windrivers2/notes/edge-skia-msaa-20261130.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "Edge GPU information capture. Evidence: managed_edge_adapter_uses_the_start_request_id (c1b940484) exercises the deployed managed reply path. SystemInfo observation landed in 93f1277a8; 160eaa44c completes the verified pin follow-up. collects_system_info_for_the_managed_activity_request verifies collection of the DevTools SystemInfo.getInfo result and its request binding. rejects_partial_foreign_and_unbounded_cdp_replies checks reply framing, identity, errors and size limits."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q5 (verified): rounds-runner/src/edge_activity.rs and its DevTools SystemInfo.getInfo observation"
 
 [[script]]
 path = "windrivers2/tools/extract_gl_fragment.py"
@@ -1275,11 +1280,12 @@ path = "windrivers2/tools/reason14_launch.ps1"
 kind = "ps1"
 lines = 15
 purpose = "Repeatedly open and close a console window in the interactive session."
-callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "interactive console launch workload"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q5 (ported): reason14-console.test.toml and test_reason14_console.c launch five consoles in the interactive session and log their hosts and display-device status"
 
 [[script]]
 path = "windrivers2/tools/reason14_report.ps1"
@@ -1298,11 +1304,12 @@ path = "windrivers2/tools/reason14_trace_start.ps1"
 kind = "ps1"
 lines = 6
 purpose = "Start the DxgKrnl trace used for the terminal device-error investigation."
-callers = ["doc:windrivers2/notes/windows-terminal-reason14-20261130.md"]
+callers = []
 dest_kind = "guest-runner"
 dest_detail = "DxgKrnl ETW session start"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q5 (ported): trace:reason14 in rounds-core/src/run.rs and the runner trace handler in rounds-runner/src/win32/ops.rs acquire and publish reason14.etl"
 
 [[script]]
 path = "windrivers2/tools/record_vulkan_argv.py"
@@ -1321,11 +1328,12 @@ path = "windrivers2/tools/recover_desktop_paint.py"
 kind = "py"
 lines = 66
 purpose = "Recover fully written desktop paint samples after the timed probe is reaped."
-callers = ["import:windrivers2/tests/test_desktop_paint_recovery.py", "import:windrivers2/tools/run_desktop_paint.py", "import:windrivers2/tools/run_desktop_paint_guest.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "desktop paint recovery verdict. Evidence: paint_dead_owner_retry_and_quarantine_release (0971b0673) and paint_wire_recovery_checks_job_and_guest_before_readback (ac65f779d) cover case 4 and its relay. The raw-frame cases in desktop_paint_recovery_cases.rs compare the report, legacy exit code and bytes consumed against legacy recordings: test_complete_and_empty, test_every_torn_second_frame, test_malformed_order_stops_at_first_error, test_oversized_line_read_is_bounded and test_exit_status_is_independent_of_recovered_pairs."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q6 (verified): rounds-core/src/collectors/desktop_paint_recovery.rs:164 and desktop_paint_recovery_cases.rs"
 
 [[script]]
 path = "windrivers2/tools/replay_compiler_build.py"
@@ -1375,7 +1383,8 @@ dest_kind = "guest-runner"
 # registered_paint_runs_manifest_soak_before_exec and paint_wire_replays_pt39_18.
 dest_detail = "rounds run desktop paint qualification plan"
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q6 (verified): windrivers2/tests/desktop-paint.test.toml and rounds-core/src/job.rs:1501. The managed plan runs the approved probe with a watchdog and retains recoverable evidence."
 
 [[script]]
 path = "windrivers2/tools/run_desktop_paint_guest.py"
@@ -1394,11 +1403,12 @@ path = "windrivers2/tools/select_wddm_offline.cmd"
 kind = "cmd"
 lines = 123
 purpose = "Verify offline driver inventories and select the staged WDDM package in WinPE."
-callers = ["doc:windrivers2/notes/cold-offline-driver-staging.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WinPE offline WDDM package selection"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q6 (ported): rounds-runner.exe --offline-wddm select, rounds-runner/src/offline_wddm.rs:160 and rounds-runner/src/win32/offline_wddm.rs:13"
 
 [[script]]
 path = "windrivers2/tools/stage_shader_compiler.py"
@@ -1417,11 +1427,12 @@ path = "windrivers2/tools/stage_wddm_offline.cmd"
 kind = "cmd"
 lines = 47
 purpose = "Stage a driver in an offline Windows volume under guarded WinPE conditions."
-callers = ["doc:windrivers2/notes/cold-offline-driver-staging.md", "script:windrivers2/tools/select_wddm_offline.cmd"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WinPE offline WDDM driver staging"
 owner_card = "PT-18"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q6 (ported): rounds-runner.exe --offline-wddm stage, rounds-runner/src/offline_wddm.rs:160 and rounds-runner/src/win32/offline_wddm.rs:13"
 
 [[script]]
 path = "windrivers2/tools/trace_d3d_device_support.ps1"
