@@ -107,7 +107,7 @@ impl Platform for Fixture {
         stop: bool,
         _: Instant,
         _: Duration,
-    ) -> Result<(Execution, bool), Failure> {
+    ) -> Result<rounds_runner::ManagedTerminal, Failure> {
         if self.browser != Some(start_id) {
             return Err(Failure::new(ErrorCode::NotFound, "unknown browser start"));
         }
@@ -142,8 +142,8 @@ impl Platform for Fixture {
             false
         };
         self.browser = None;
-        Ok((
-            Execution {
+        Ok(rounds_runner::ManagedTerminal {
+            output: Execution {
                 pid: None,
                 exit_code: 0,
                 watchdog_expired: false,
@@ -152,8 +152,10 @@ impl Platform for Fixture {
                 stdout_truncated: false,
                 stderr_truncated: false,
             },
-            stop || forced_by_lifetime,
-        ))
+            forced: stop || forced_by_lifetime,
+            evidence_dir: String::new(),
+            evidence: vec![],
+        })
     }
 
     fn terminal_session_lost(&self) -> bool {

@@ -1,7 +1,7 @@
 //! Edge qualification over the bound runner connection.
 use super::{Capture, Custody, Input, Judgment, Outcome, Request};
 use crate::edge_desktop::{self, Activity, BrowserPin, Display, Launch, ManagedWorker, Process, StreamZero, Window};
-use crate::managed_browser::{BrowserLauncher, DesktopObservation};
+use crate::managed_browser::{BrowserLauncher, DesktopObservation, download_diagnostics};
 use crate::result::Evidence;
 use crate::run::{Child, binding_budget, invalid, response};
 use crate::runner_client::{Client, Transfers};
@@ -16,6 +16,7 @@ struct Worker<'a, T> {
     directory: String,
     page: &'a [u8],
     captures: Vec<StreamZero>,
+    terminal: Value,
 }
 
 impl<T: Read + Write> Worker<'_, T> {
@@ -173,7 +174,7 @@ impl<T: Read + Write> ManagedWorker for Worker<'_, T> {
     }
 
     fn stop(&mut self, start_id: u64, deadline: Instant) -> io::Result<()> {
-        self.call(
+        self.terminal = self.call(
             "exec",
             json!({"action":"stop","start_id":start_id}),
             deadline,
@@ -202,6 +203,7 @@ pub(super) fn acquire<T: Read + Write>(
         directory,
         page,
         captures: Vec::new(),
+        terminal: Value::Null,
     };
     let mut device = None;
     let mut seconds = edge_desktop::DEFAULT_SECONDS;
@@ -212,19 +214,27 @@ pub(super) fn acquire<T: Read + Write>(
             _ => return Err(invalid("unexpected Edge manifest argument")),
         }
     }
-    let report = edge_desktop::run(&mut worker, &json!(browsers), device, seconds, request.deadline)?;
-    let passed = report.passed();
-    let workload = Judgment {
-        outcome: if passed { Outcome::Pass } else { Outcome::Fail },
-        reason: if passed {
-            "Edge desktop captures passed"
-        } else {
-            "Edge desktop capture mismatch"
+    let report = edge_desktop::run(&mut worker, &json!(browsers), device, seconds, request.deadline);
+    let diagnostics = download_diagnostics(worker.client, &worker.terminal, request.deadline);
+    let mut workload = match report {
+        Ok(report) => {
+            let passed = report.passed();
+            Judgment {
+                outcome: if passed { Outcome::Pass } else { Outcome::Fail },
+                reason: if passed {
+                    "Edge desktop captures passed"
+                } else {
+                    "Edge desktop capture mismatch"
+                }
+                .into(),
+                detail: json!({"renderer":report.renderer,"title":report.title,"activity":report.activity,"captures":report.captures}),
+            }
         }
-        .into(),
-        detail: json!({"renderer":report.renderer,"title":report.title,"activity":report.activity,"captures":report.captures}),
+        Err(error) if diagnostics.is_empty() => return Err(error),
+        Err(error) => Judgment::new(Outcome::Infra, error.to_string()),
     };
-    let inputs = worker
+    workload.detail["browser_evidence"] = json!(diagnostics.iter().map(|(file, _)| file).collect::<Vec<_>>());
+    let mut inputs: Vec<_> = worker
         .captures
         .into_iter()
         .enumerate()
@@ -244,6 +254,17 @@ pub(super) fn acquire<T: Read + Write>(
             collectors: vec![],
         })
         .collect();
+    inputs.extend(diagnostics.into_iter().map(|(file, bytes)| Input {
+        custody: request.custody.clone(),
+        inventory: Evidence {
+            path: format!("evidence/tests/{}/qualification/{}", request.custody.test, file.name),
+            sha256: file.sha256,
+            bytes: file.bytes,
+            kind: if file.name == "chrome_debug.log" { "log" } else { "dump" }.into(),
+        },
+        bytes,
+        collectors: vec![],
+    }));
     Ok(Capture {
         plan: request.plan,
         custody: request.custody.clone(),
@@ -285,6 +306,9 @@ mod tests {
         let launcher = json!({"pid":42,"birth_filetime":123,"image":image,"session_id":2});
         let owner = json!({"pid":42,"birth_filetime":123,"image":image,"parent":41,"role":"root","command":"edge"});
         let page = b"job page";
+        let log = b"GPU process terminated";
+        let guest_evidence = r"W:\rounds\scratch\browser-2\evidence";
+        let log_sha = crate::sha256(log.as_slice()).unwrap();
         for (id, reply) in [
             (
                 0,
@@ -307,8 +331,10 @@ mod tests {
             ),
             (
                 4,
-                json!({"exit_code":0,"stdout_sha256":empty,"stderr_sha256":empty,"stdout_bytes":0,"stderr_bytes":0}),
+                json!({"exit_code":0,"stdout_sha256":empty,"stderr_sha256":empty,"stdout_bytes":0,"stderr_bytes":0,
+                    "browser_evidence_dir":guest_evidence,"browser_evidence":[{"name":"chrome_debug.log","bytes":log.len(),"sha256":log_sha}]}),
             ),
+            (5, json!({"bytes":log.len(),"sha256":log_sha})),
         ] {
             if id == 4 {
                 for stream in [1, 2] {
@@ -317,6 +343,18 @@ mod tests {
                         stream,
                         sequence: 0,
                         bytes: Vec::new(),
+                    }
+                    .write(&mut fake_worker)
+                    .unwrap();
+                }
+            }
+            if id == 5 {
+                for (sequence, bytes) in [log.as_slice(), &[]].into_iter().enumerate() {
+                    Frame::Data {
+                        request_id: id,
+                        stream: 0,
+                        sequence: sequence as u32,
+                        bytes: bytes.to_vec(),
                     }
                     .write(&mut fake_worker)
                     .unwrap();
@@ -341,6 +379,7 @@ mod tests {
             directory: r"W:\rounds\media\run-test".into(),
             page,
             captures: Vec::new(),
+            terminal: Value::Null,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         let url = worker.stage_page(edge_desktop::PAGE, deadline).unwrap();
@@ -358,6 +397,11 @@ mod tests {
         let activity = worker.activity(launch.start_id, deadline).unwrap();
         assert_eq!(activity.system_info.result["modelName"], "managed");
         worker.stop(launch.start_id, deadline).unwrap();
+        let diagnostics = download_diagnostics(worker.client, &worker.terminal, deadline);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].0.name, "chrome_debug.log");
+        assert_eq!(diagnostics[0].0.sha256, log_sha);
+        assert_eq!(diagnostics[0].1, log);
         drop(client);
 
         Frame::read(&mut fake_worker).unwrap().unwrap(); // hello
@@ -369,6 +413,10 @@ mod tests {
             ),
             ("desktop", json!({"observe":"activity","start_id":2})),
             ("exec", json!({"action":"stop","start_id":2})),
+            (
+                "get",
+                json!({"guest_path":format!(r"{guest_evidence}\chrome_debug.log"),"max_bytes":log.len()}),
+            ),
         ] {
             let Some(Frame::Request(frame)) = Frame::read(&mut fake_worker).unwrap() else {
                 panic!("missing {op}")

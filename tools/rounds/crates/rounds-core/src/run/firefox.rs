@@ -309,6 +309,7 @@ pub fn execute<T: Read + Write>(
     let mut completed = None;
     let mut inputs = Vec::new();
     let mut inventory = strict_firefox_adapter::Inventory::new();
+    let mut terminal = Value::Null;
     let result = strict_firefox_adapter::acquire_plan(
         client,
         acquisition,
@@ -359,6 +360,7 @@ pub fn execute<T: Read + Write>(
             Ok((Some(start), WorkloadCapture { end_utc, samples }))
         },
         &mut inventory,
+        &mut terminal,
     );
     let (context, acquisition_failure) = match result {
         Ok(context) => (Some(context), None),
@@ -523,6 +525,19 @@ pub fn execute<T: Read + Write>(
             Ok(_) => {}
             Err(error) => qualification::take_worse(&mut output.judgment, verdict(error)),
         }
+    }
+    let diagnostics = crate::managed_browser::download_diagnostics(client, &terminal, request.deadline);
+    for (file, bytes) in &diagnostics {
+        let path = format!(
+            "evidence/tests/{}/qualification/{}/{}",
+            request.custody.test, request.custody.attempt, file.name
+        );
+        let kind = if file.name.ends_with(".moz_log") { "log" } else { "dump" };
+        publish(path, bytes, kind)?;
+    }
+    if !diagnostics.is_empty() {
+        output.judgment.detail["browser_evidence"] =
+            json!(diagnostics.iter().map(|(file, _)| file).collect::<Vec<_>>());
     }
     publish(
         format!("evidence/tests/{}/qualification.json", request.custody.test),

@@ -5262,6 +5262,8 @@ the exec result under **its own** request ID, with whether termination was force
 requests window close. Deadline, cancel or session loss kills the tree. Never retry an
 uncertain start.
 
+Terminal replies may include `browser_evidence_dir` and `browser_evidence: [{name,bytes,sha256}]` for up to eight profile diagnostics totaling at most 64 MiB, copied after exit and fetched with `get` before session cleanup.
+
 PT-29 publishes verified `firefox` and `edge` `{path,sha256}` entries in
 `base.json.components.browsers` (§16.1). Refuse the qualification if its verified base
 inventory lacks that browser. PT-21 takes the entry from the leased base, supplies it as the managed

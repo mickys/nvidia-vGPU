@@ -134,6 +134,7 @@ struct Adapter<'a, T> {
     wait_workload: PlanWorkload<'a, T>,
     tracing: bool,
     terminal_requested: bool,
+    terminal: Value,
     inventory: Option<&'a mut Inventory>,
 }
 
@@ -204,6 +205,7 @@ pub fn acquire<'a, T: Read + Write>(
             wait_workload(client, context.start_id, deadline).map(|capture| (None, capture))
         },
         None,
+        &mut Value::Null,
         |runner, base, binding, deadline| {
             let activity = dispatch(runner, base, binding, deadline)?;
             let report = json!({"status":"pass","activity":activity.iter().map(|row| json!({
@@ -220,6 +222,7 @@ pub(crate) fn acquire_plan<'a, T: Read + Write>(
     deadline: Instant,
     wait_workload: PlanWorkload<'a, T>,
     inventory: &'a mut Inventory,
+    terminal: &mut Value,
 ) -> Result<StrictContext> {
     acquire_inner(
         client,
@@ -227,6 +230,7 @@ pub(crate) fn acquire_plan<'a, T: Read + Write>(
         deadline,
         wait_workload,
         Some(inventory),
+        terminal,
         |runner, base, binding, deadline| {
             let prepared = prepare(runner, base, binding, deadline)?;
             runner.seal("package-pin.json", &prepared.package_pin)?;
@@ -241,6 +245,7 @@ fn acquire_inner<'a, T: Read + Write, J>(
     deadline: Instant,
     wait_workload: PlanWorkload<'a, T>,
     inventory: Option<&'a mut Inventory>,
+    terminal: &mut Value,
     finish: impl FnOnce(&mut Adapter<'a, T>, &Value, &Binding<'_>, Instant) -> Result<(J, Value)>,
 ) -> Result<J> {
     let Acquisition {
@@ -332,6 +337,7 @@ fn acquire_inner<'a, T: Read + Write, J>(
         wait_workload,
         tracing: false,
         terminal_requested: false,
+        terminal: Value::Null,
         inventory,
     };
     // O_EXCL custody: an interrupted attempt keeps its directory and cannot be reused.
@@ -407,12 +413,14 @@ fn acquire_inner<'a, T: Read + Write, J>(
     );
     if runner.launcher.is_some() && !runner.terminal_requested {
         runner.terminal_requested = true;
-        let _ = runner.call(
+        if let Ok(reply) = runner.call(
             "exec",
             json!({"action":"stop","start_id":runner.start_id}),
             deadline,
             Transfers::default(),
-        );
+        ) {
+            runner.terminal = reply;
+        }
     }
     if runner.tracing {
         let _ = runner.finalize_trace(deadline);
@@ -423,6 +431,7 @@ fn acquire_inner<'a, T: Read + Write, J>(
         Err(Failure::Invalid(reason)) => json!({"status":"invalid","reason":reason}),
         Err(Failure::Fail(reason)) => json!({"status":"fail","reason":reason}),
     };
+    *terminal = runner.terminal.take();
     runner.seal("outcome.json", outcome.to_string())?;
     result.map(|(judgment, _)| judgment)
 }
@@ -875,7 +884,8 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             deadline,
             Transfers::default(),
         )?;
-        if terminal["forced"] != false || terminal["exit_code"] != 0 {
+        self.terminal = terminal;
+        if self.terminal["forced"] != false || self.terminal["exit_code"] != 0 {
             return Err(infra("Firefox did not exit cleanly"));
         }
         Ok(())
