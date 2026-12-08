@@ -41,9 +41,14 @@ risk = "memory-management"
 switches = { OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE = 1 }
 
 [profile.restart-adopt]
-description = "Adopt the same-boot session on restart"
+description = "Same-boot adoption with restart qualification policy"
 risk = "restart"
 switches = { OSVGPU_INTERNAL_SAME_BOOT_ADOPT = 1 }
+
+[profile.restart-adopt-off]
+description = "Disable same-boot adoption for restart control runs"
+risk = "restart"
+switches = { OSVGPU_INTERNAL_SAME_BOOT_ADOPT = 0 }
 
 [profile.restart-adopt-trace]
 description = "Trace same-boot session adoption"
