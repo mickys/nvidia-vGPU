@@ -92,6 +92,9 @@ struct Fake {
     fail_cleanup: bool,
     fail_if_converted: bool,
     pending: Value,
+    guest_writes: Vec<(String, Vec<u8>)>,
+    firefox_steps: Vec<Vec<String>>,
+    msiexec_exit: i32,
     registry: BTreeMap<String, u32>,
     image_info: BTreeMap<PathBuf, (i32, String)>,
 }
@@ -135,6 +138,9 @@ impl Fake {
             fail_cleanup: false,
             fail_if_converted: false,
             pending: Value::Null,
+            guest_writes: Vec::new(),
+            firefox_steps: Vec::new(),
+            msiexec_exit: 0,
             registry: BTreeMap::new(),
             image_info: BTreeMap::new(),
         }
@@ -149,10 +155,15 @@ impl Fake {
                 if path.ends_with("balloon.inf") && path != r"E:\Balloon\w11\amd64\balloon.inf" {
                     return reply(1, "");
                 }
+                if args["mode"] == "wb" {
+                    self.guest_writes.push((path.into(), Vec::new()));
+                }
                 guest_reply(json!(1))
             }
             "guest-file-write" => {
-                guest_reply(json!({"count":decode_qga_output(args["buf-b64"].as_str().unwrap())?.len()}))
+                let data = decode_qga_output(args["buf-b64"].as_str().unwrap())?;
+                self.guest_writes.last_mut().unwrap().1.extend_from_slice(&data);
+                guest_reply(json!({"count":data.len()}))
             }
             "guest-file-read" => guest_reply(json!({"buf-b64":"b2ZmbGluZSBydW5uZXI=","count":RUNNER.len(),"eof":true})),
             "guest-exec-status" => guest_reply(std::mem::take(&mut self.pending)),
@@ -183,6 +194,19 @@ impl Fake {
                             self.balloon_copied = true;
                             String::new()
                         }
+                    }
+                    ("msiexec.exe", _) => {
+                        assert_eq!(self.boots, 1, "Firefox is installed before the final cold boot");
+                        self.firefox_steps
+                            .push(argv.iter().map(|arg| (*arg).to_owned()).collect());
+                        exit = self.msiexec_exit;
+                        String::new()
+                    }
+                    ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+                        if script.contains("rounds-firefox.msi") =>
+                    {
+                        self.firefox_steps.push(vec![(*script).to_owned()]);
+                        String::new()
                     }
                     ("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]) => {
                         assert!(script.contains("Get-CimInstance Win32_OperatingSystem"));
@@ -563,7 +587,10 @@ fn fake_runner(mut socket: UnixStream, mismatch: bool, balloon_version: &str) ->
     while let Some(Frame::Request(frame)) = Frame::read(&mut socket)? {
         let id = frame["id"].as_u64().unwrap();
         let args = &frame["args"];
-        let result = if frame["op"] == "registry_get" {
+        let result = if frame["op"] == "base_browser_pin" {
+            assert_eq!(args["browser"], "firefox");
+            json!({"file":{"path":args["path"],"sha256":"f".repeat(64),"bytes":1}})
+        } else if frame["op"] == "registry_get" {
             let values: Vec<_> = args["values"]
                 .as_array()
                 .unwrap()
@@ -1087,6 +1114,104 @@ fn test_retention_keeps_two_and_respects_backing() {
         .map(|row| row["op"].clone())
         .collect();
     assert_eq!(transitions, ["published", "removing", "removed"]);
+}
+
+const FIREFOX: &str = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+
+fn firefox_recipe(root: &Path, msi: &[u8], digest: &str) -> String {
+    let installer = root.join("Firefox Setup.msi");
+    fs::write(&installer, msi).unwrap();
+    format!(
+        "{BASE_FIXTURE}\n[browsers.firefox]\ninstaller = '{}'\ninstaller_sha256 = '{digest}'\npath = '{FIREFOX}'\nsha256 = '{}'\n",
+        installer.display(),
+        "f".repeat(64)
+    )
+}
+
+#[test]
+fn firefox_installer_is_delivered_installed_and_recorded_before_the_pin_is_measured() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let msi = vec![0x4d; 40000];
+    let digest = rounds_core::sha256(msi.as_slice()).unwrap();
+    let (mut fake, thread) = with_runner(&root.0, false);
+    let result = run_recipe(&root.0, &mut fake, true, &firefox_recipe(&root.0, &msi, &digest));
+    assert_eq!(result.status, rounds_core::result::Status::Pass, "{:?}", result.infra);
+    thread.join().unwrap().unwrap();
+    assert_eq!(
+        fake.firefox_steps,
+        [
+            vec!["/i", r"C:\Windows\Temp\rounds-firefox.msi", "/qn", "/norestart"],
+            vec![concat!(
+                r"$ErrorActionPreference = 'Stop'; ",
+                r"Remove-Item -LiteralPath 'C:\Windows\Temp\rounds-firefox.msi' -Force; ",
+                r"[void][IO.Directory]::CreateDirectory('C:\Program Files\Mozilla Firefox\distribution')"
+            )],
+        ]
+    );
+    let written = |path: &str| &fake.guest_writes.iter().find(|(name, _)| name == path).unwrap().1;
+    assert_eq!(written(r"C:\Windows\Temp\rounds-firefox.msi"), &msi);
+    assert_eq!(
+        written(r"C:\Program Files\Mozilla Firefox\distribution\policies.json"),
+        b"{\"policies\":{\"DisableAppUpdate\":true}}\n"
+    );
+    let evidence = root.0.join("evidence/build/b0004");
+    let recorded: Value = serde_json::from_slice(&fs::read(evidence.join("browser-installers.json")).unwrap()).unwrap();
+    assert_eq!(
+        recorded,
+        json!([{
+            "browser":"firefox","installer":root.0.join("Firefox Setup.msi"),"sha256":digest,
+            "bytes":40000,"exit_code":0
+        }])
+    );
+    // The MSI itself never enters the QGA evidence log.
+    let log = fs::read_to_string(evidence.join("qga.jsonl")).unwrap();
+    assert!(log.contains("msiexec.exe") && !log.contains("guest-file-write"));
+    let pin = json!({"path":FIREFOX,"sha256":"f".repeat(64)});
+    let record: Value = serde_json::from_slice(&fs::read(root.0.join("bases/b0004/base.json")).unwrap()).unwrap();
+    assert_eq!(record["components"]["browsers"], json!({"firefox":pin}));
+    assert_eq!(state_op(&root.0, "base/b0004"), "published");
+}
+
+fn state_op(root: &Path, id: &str) -> Value {
+    lifecycle::read_state(root).unwrap()[id]["op"].clone()
+}
+
+#[test]
+fn firefox_installer_with_a_wrong_digest_is_refused_before_any_host_or_guest_step() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c00");
+    let recipe = firefox_recipe(&root.0, b"tampered installer", &"0".repeat(64));
+    let result = run_recipe(&root.0, &mut fake, true, &recipe);
+    assert_eq!(result.status, rounds_core::result::Status::Infra);
+    let infra = result.infra.unwrap();
+    assert!(
+        infra.detail.to_string().contains("Firefox installer digest differs"),
+        "{infra:?}"
+    );
+    assert!(fake.virsh_calls.is_empty(), "{:?}", fake.virsh_calls);
+    assert_eq!(fake.boots, 0);
+    assert!(fake.guest_writes.is_empty() && fake.firefox_steps.is_empty());
+    let state = lifecycle::read_state(&root.0).unwrap();
+    assert!(!state.contains_key("build/b0004") && !state.contains_key("base/b0004"));
+    assert!(!root.0.join("evidence/build/b0004").exists());
+}
+
+#[test]
+fn firefox_installer_failure_stops_before_the_final_boot_and_the_gate() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let msi = b"msi".to_vec();
+    let digest = rounds_core::sha256(msi.as_slice()).unwrap();
+    let mut fake = Fake::new("c00");
+    fake.msiexec_exit = 1603;
+    fake.fail_if_converted = true;
+    let result = run_recipe(&root.0, &mut fake, true, &firefox_recipe(&root.0, &msi, &digest));
+    assert_eq!(fake.boots, 1);
+    assert_eq!(fake.firefox_steps.len(), 1);
+    assert!(!root.0.join("evidence/build/b0004/browser-installers.json").exists());
+    assert_failed(&root.0, &fake, result, "exit 1603");
 }
 
 #[test]

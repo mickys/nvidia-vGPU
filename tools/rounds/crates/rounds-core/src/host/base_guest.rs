@@ -250,25 +250,69 @@ fn with_file<C: Commands, T>(
     Ok(value)
 }
 
-/// Install the pinned PT-19 executable and verify its installed bytes before
-/// registering the automatic LocalSystem service.
-pub fn bootstrap_runner(commands: &mut impl Commands, runner: &[u8]) -> io::Result<()> {
-    if runner.is_empty() {
-        return Err(io::Error::other("empty runner executable"));
-    }
-    with_file(commands, RUNNER_TEMP, "wb", |commands, handle| {
-        for chunk in runner.chunks(CHUNK) {
+fn write_file(commands: &mut impl Commands, path: &str, contents: &[u8]) -> io::Result<()> {
+    with_file(commands, path, "wb", |commands, handle| {
+        for chunk in contents.chunks(CHUNK) {
             let reply = file_call(
                 commands,
                 "guest-file-write",
                 json!({"handle":handle,"buf-b64":encode_qga_output(chunk)}),
             )?;
             if reply["count"].as_u64() != Some(chunk.len() as u64) {
-                return Err(io::Error::other("short QGA runner write"));
+                return Err(io::Error::other("short QGA file write"));
             }
         }
         Ok(())
-    })?;
+    })
+}
+
+const FIREFOX_MSI: &str = r"C:\Windows\Temp\rounds-firefox.msi";
+const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+/// Enterprise policy read from `<install dir>\distribution\policies.json`: no application updates.
+const FIREFOX_POLICIES: &[u8] = b"{\"policies\":{\"DisableAppUpdate\":true}}\n";
+
+/// Deliver the host-verified Firefox MSI over QGA (the runner's delivery path), install it
+/// silently and disable its updater. `firefox` is the guest path of the installed executable.
+/// Returns the msiexec exit code: 0, or 3010 when Windows wants the restart that follows anyway.
+pub(super) fn install_firefox(commands: &mut impl Commands, msi: &[u8], firefox: &str) -> io::Result<i64> {
+    let directory = firefox
+        .rsplit_once('\\')
+        .map(|(directory, _)| format!(r"{directory}\distribution"))
+        .ok_or_else(|| io::Error::other("Firefox path has no directory"))?;
+    if msi.is_empty() {
+        return Err(io::Error::other("empty Firefox installer"));
+    }
+    write_file(commands, FIREFOX_MSI, msi)?;
+    let (exit, _) = guest(
+        commands,
+        "msiexec.exe",
+        &["/i", FIREFOX_MSI, "/qn", "/norestart"],
+        900,
+        |code| matches!(code, 0 | 3010),
+    )?;
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Remove-Item -LiteralPath '{FIREFOX_MSI}' -Force; \
+         [void][IO.Directory]::CreateDirectory('{}')",
+        directory.replace('\'', "''")
+    );
+    guest(
+        commands,
+        POWERSHELL,
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        120,
+        |code| code == 0,
+    )?;
+    write_file(commands, &format!(r"{directory}\policies.json"), FIREFOX_POLICIES)?;
+    Ok(exit)
+}
+
+/// Install the pinned PT-19 executable and verify its installed bytes before
+/// registering the automatic LocalSystem service.
+pub fn bootstrap_runner(commands: &mut impl Commands, runner: &[u8]) -> io::Result<()> {
+    if runner.is_empty() {
+        return Err(io::Error::other("empty runner executable"));
+    }
+    write_file(commands, RUNNER_TEMP, runner)?;
     let (query, status) = guest(commands, "sc.exe", &["query", "RoundsRunner"], 60, |code| {
         matches!(code, 0 | 1060)
     })?;
@@ -717,6 +761,119 @@ mod tests {
         assert_eq!(error.to_string(), "installed runner digest mismatch");
         assert!(!qga.service);
         assert_eq!(qga.closes, 2);
+    }
+
+    struct FirefoxQga {
+        steps: Vec<Value>,
+        open: Option<String>,
+        pending: Option<Value>,
+        msiexec: i64,
+    }
+
+    impl Commands for FirefoxQga {
+        fn run(&mut self, _: &[&str]) -> io::Result<crate::exchange::Exchange> {
+            panic!("QGA calls need a timeout")
+        }
+
+        fn run_with_timeout(&mut self, argv: &[&str], _: Duration) -> io::Result<crate::exchange::Exchange> {
+            let request: Value = serde_json::from_str(argv[5]).unwrap();
+            let args = &request["arguments"];
+            let reply = match request["execute"].as_str().unwrap() {
+                "guest-file-open" => {
+                    assert_eq!(args["mode"], "wb");
+                    assert!(self.open.replace(args["path"].as_str().unwrap().into()).is_none());
+                    json!(7)
+                }
+                "guest-file-write" => {
+                    let data = decode_qga_output(args["buf-b64"].as_str().unwrap()).unwrap();
+                    let digest = format!("{:x}", Sha256::digest(&data));
+                    self.steps
+                        .push(json!({"write":self.open,"bytes":data.len(),"sha256":digest}));
+                    json!({"count":data.len()})
+                }
+                "guest-file-close" => {
+                    self.open.take().unwrap();
+                    json!({})
+                }
+                "guest-exec" => {
+                    assert!(self.open.is_none());
+                    self.steps.push(json!({"path":args["path"],"arg":args["arg"]}));
+                    let exit = if args["path"] == r"C:\Windows\System32\msiexec.exe" {
+                        self.msiexec
+                    } else {
+                        0
+                    };
+                    assert!(self.pending.replace(json!({"exited":true,"exitcode":exit})).is_none());
+                    json!({"pid":23})
+                }
+                "guest-exec-status" => self.pending.take().unwrap(),
+                other => panic!("unexpected QGA operation {other}"),
+            };
+            Ok(crate::exchange::Exchange {
+                exit: Some(0),
+                stdout: Some(json!({"return":reply}).to_string()),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn firefox_install_runs_the_exact_msiexec_argv_then_writes_the_update_policy() {
+        let msi = vec![0x4d; CHUNK + 5];
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        for exit in [0, 3010] {
+            let mut qga = FirefoxQga {
+                steps: Vec::new(),
+                open: None,
+                pending: None,
+                msiexec: exit,
+            };
+            let result = install_firefox(&mut qga, &msi, r"C:\Program Files\Mozilla Firefox\firefox.exe").unwrap();
+            assert_eq!(result, exit);
+            assert_eq!(
+                json!(qga.steps),
+                json!([
+                    {"write":r"C:\Windows\Temp\rounds-firefox.msi","bytes":CHUNK,"sha256":digest(&msi[..CHUNK])},
+                    {"write":r"C:\Windows\Temp\rounds-firefox.msi","bytes":5,"sha256":digest(&msi[CHUNK..])},
+                    {
+                        "path":r"C:\Windows\System32\msiexec.exe",
+                        "arg":["/i", r"C:\Windows\Temp\rounds-firefox.msi", "/qn", "/norestart"]
+                    },
+                    {
+                        "path":r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                        "arg":[
+                            "-NoProfile", "-NonInteractive", "-Command",
+                            concat!(
+                                r"$ErrorActionPreference = 'Stop'; ",
+                                r"Remove-Item -LiteralPath 'C:\Windows\Temp\rounds-firefox.msi' -Force; ",
+                                r"[void][IO.Directory]::CreateDirectory('C:\Program Files\Mozilla Firefox\distribution')"
+                            )
+                        ]
+                    },
+                    {
+                        "write":r"C:\Program Files\Mozilla Firefox\distribution\policies.json",
+                        "bytes":39,
+                        "sha256":digest(b"{\"policies\":{\"DisableAppUpdate\":true}}\n")
+                    },
+                ])
+            );
+            assert!(qga.open.is_none());
+        }
+    }
+
+    #[test]
+    fn firefox_install_stops_on_any_other_msiexec_exit() {
+        let mut qga = FirefoxQga {
+            steps: Vec::new(),
+            open: None,
+            pending: None,
+            msiexec: 1603,
+        };
+        let error = install_firefox(&mut qga, b"msi", r"C:\Program Files\Mozilla Firefox\firefox.exe").unwrap_err();
+        assert!(error.to_string().contains("msiexec.exe"), "{error}");
+        assert!(error.to_string().contains("exit 1603"), "{error}");
+        // Nothing after the failed installer: no policy file and no clean-up script.
+        assert_eq!(qga.steps.len(), 2);
     }
 
     #[test]

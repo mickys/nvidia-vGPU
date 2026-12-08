@@ -5,7 +5,10 @@ mod retention;
 use super::define::write_new;
 use super::lifecycle::{self, Journal, RecipeBuild, SupportBuild, refuse};
 use super::{Commands, StartConfig, StartOutcome, builder_exec, checked_output, output};
-use crate::base::{Record, recipe::Recipe};
+use crate::base::{
+    Record,
+    recipe::{FirefoxInstaller, Recipe},
+};
 use crate::exchange::decode_qga_output;
 use crate::state::utc_now;
 use serde_json::{Value, json};
@@ -70,6 +73,8 @@ pub fn build_recipe(
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("missing builder configuration"))
     };
+    // Verify the pinned installer on the host before any host or guest step.
+    let firefox = firefox_installer(root, &config, recipe)?;
     let mdev = required(&config["slots"]["c01"]["mdev"])?;
     if !output(commands, &["mdevctl", "list", "-d"])?
         .lines()
@@ -156,6 +161,17 @@ pub fn build_recipe(
                 guest.restart(restart)
             }),
             |guest| {
+                if let Some((installer, msi)) = &firefox {
+                    let exit = super::base_guest::install_firefox(guest, msi, installer.path)?;
+                    let row = json!([{
+                        "browser":"firefox","installer":installer.installer,"sha256":installer.sha256,
+                        "bytes":msi.len(),"exit_code":exit,
+                    }]);
+                    write_new(
+                        &evidence.join("browser-installers.json"),
+                        &serde_json::to_vec_pretty(&row)?,
+                    )?;
+                }
                 tidy = tidy_guest(guest);
                 guest.restart(restart)?;
                 verified_boot = guest.start_final_verification(&evidence)?;
@@ -240,6 +256,23 @@ pub fn build_recipe(
             }}),
         )
     }))
+}
+
+/// Read the recipe's Firefox MSI from an input root and require its pinned digest.
+fn firefox_installer<'a>(
+    root: &Path,
+    config: &Value,
+    recipe: &'a Recipe,
+) -> io::Result<Option<(FirefoxInstaller<'a>, Vec<u8>)>> {
+    let Some(installer) = recipe.firefox_installer() else {
+        return Ok(None);
+    };
+    let path = lifecycle::input_file(root, config, Path::new(installer.installer), "Firefox installer")?;
+    let msi = fs::read(path)?;
+    if crate::sha256(msi.as_slice())? != installer.sha256 {
+        return Err(refuse("Firefox installer digest differs"));
+    }
+    Ok(Some((installer, msi)))
 }
 
 // Windows reports the current boot's last boot time via Win32_OperatingSystem.
