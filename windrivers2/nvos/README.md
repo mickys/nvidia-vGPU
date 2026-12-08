@@ -35,7 +35,7 @@ each attempt to preserve its evidence.
 ## What it does
 
 1. Takes the publish lock, checks disk space and requires a clean `nvos/`
-   subtree and receipt ledger.
+   subtree, receipt ledger and receipt index.
 2. Builds the site from those committed inputs and checks the six payload
    files for placeholders. A token formed by surrounding uppercase letters
    or underscores with at signs blocks upload, including in the changelog.

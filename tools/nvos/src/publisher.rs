@@ -10,6 +10,7 @@ use std::time::Duration;
 
 const SITE: &str = "windrivers2/nvos";
 const LEDGER: &str = "windrivers2/notes/plan5-g01-native-receipt-ledger.md";
+const RECEIPT_INDEX: &str = "windrivers2/notes/plan5-matrix-receipts.json";
 const SITE_FILES: [&str; 3] = ["Changelog.md", "evidence.html", "index.html"];
 const COMMAND_TIMEOUT: u64 = 120;
 
@@ -106,6 +107,7 @@ pub fn publish(state: &State, checkout: &Path, options: &Options<'_>) -> io::Res
             "--",
             SITE,
             LEDGER,
+            RECEIPT_INDEX,
         ],
     )
     .map_err(|error| io::Error::other(error.reason))?;
@@ -166,7 +168,7 @@ fn build(state: &State, checkout: &Path, head: &str, run: &Path) -> io::Result<P
             .current_dir(checkout)
             .args(["archive", "--format=tar", "-o"])
             .arg(&archive)
-            .args([head, "--", SITE, LEDGER]),
+            .args([head, "--", SITE, LEDGER, RECEIPT_INDEX]),
         COMMAND_TIMEOUT,
     )?;
     output(
