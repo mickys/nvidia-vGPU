@@ -167,6 +167,53 @@ fn invalid_window_is_retryable_but_other_win32_errors_are_not() {
     assert_eq!(denied.code, ErrorCode::Io);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirefoxWindowAction {
+    Wait,
+    Restore,
+    MoveToPrimary,
+    Use,
+}
+
+pub fn firefox_window_action(
+    browser_window: bool,
+    visible: bool,
+    cloaked: bool,
+    minimized: bool,
+    [left, top, right, bottom]: [i32; 4],
+    on_monitor: bool,
+) -> FirefoxWindowAction {
+    use FirefoxWindowAction::*;
+    if !browser_window || !visible || cloaked {
+        Wait
+    } else if minimized {
+        Restore
+    } else if left >= right || top >= bottom {
+        Wait
+    } else if !on_monitor {
+        MoveToPrimary
+    } else {
+        Use
+    }
+}
+
+#[test]
+fn firefox_window_recovery_never_promotes_helpers_or_hidden_windows() {
+    use FirefoxWindowAction::*;
+    let normal = [0, 0, 1024, 768];
+    let offscreen = [-32000, -32000, -31800, -31800];
+    assert_eq!(firefox_window_action(false, true, false, false, normal, true), Wait);
+    assert_eq!(firefox_window_action(true, false, false, false, normal, true), Wait);
+    assert_eq!(firefox_window_action(true, true, true, false, normal, true), Wait);
+    assert_eq!(firefox_window_action(true, true, false, false, [0; 4], false), Wait);
+    assert_eq!(firefox_window_action(true, true, false, true, offscreen, true), Restore);
+    assert_eq!(
+        firefox_window_action(true, true, false, false, offscreen, false),
+        MoveToPrimary
+    );
+    assert_eq!(firefox_window_action(true, true, false, false, normal, true), Use);
+}
+
 pub fn verify_window_owner(
     actual_pid: u32,
     actual_birth: u64,

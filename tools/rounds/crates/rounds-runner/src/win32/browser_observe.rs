@@ -255,7 +255,7 @@ impl<'a> Observer<'a> {
             Window { .. } => uia::window(root, edge)?,
             Invoke { hwnd, .. } => uia::invoke(root, hwnd)?,
             Activity { .. } => {
-                let mut activity = uia::activity(root)?;
+                let mut activity = uia::activity(root, edge)?;
                 if edge {
                     let mut gpu = Vec::new();
                     for member in members.iter().filter(|member| self.role(member, root) == "gpu") {
