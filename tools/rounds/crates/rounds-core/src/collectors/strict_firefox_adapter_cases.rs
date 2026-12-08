@@ -376,6 +376,12 @@ fn fake_replies(
             ).write(&mut replies.bytes).unwrap();
             replies.id += 1;
         }
+        if case == "plan-pass" {
+            replies.plain(
+                json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"ownerPid":processes.root.pid,
+                "birth_filetime":processes.root.birth_filetime,"title":"vGPU ANGLE — ready","page":null}),
+            );
+        }
         plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 0, case);
         if abort {
             replies.stop();
@@ -1077,6 +1083,28 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             assert_eq!(requests.last(), Some(modules));
         }
     }
+    for request in requests
+        .iter()
+        .filter(|request| request["args"]["observe"] == "activity")
+    {
+        assert_eq!(request["timeout_ms"], json!(super::ACTIVITY_BUDGET_MS));
+    }
+    if case == "plan-pass" {
+        let first = requests
+            .iter()
+            .position(|request| request["args"]["observe"] == "invoke")
+            .unwrap()
+            + 1;
+        let checkpoint = requests[first..]
+            .iter()
+            .take_while(|request| request["op"] != "screenshot");
+        assert_eq!(
+            checkpoint
+                .map(|request| request["args"]["observe"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["window", "window", "window"]
+        );
+    }
     let starts: Vec<_> = requests
         .iter()
         .filter(|request| request["args"]["action"] == "start" && request["op"] == "exec")
@@ -1156,4 +1184,22 @@ fn firefox_module_poll_with_51_ms_left_still_gets_its_full_request_budget() {
         matches!(super::module_request_deadline(late, readiness, late + Duration::from_millis(51)),
         Err(Failure::Infra(reason)) if reason.contains("insufficient attempt budget"))
     );
+}
+
+#[test]
+fn activity_request_admission_does_not_shrink_near_readiness_or_attempt_end() {
+    let now = Instant::now();
+    let readiness = now + Duration::from_secs(15);
+    let late = readiness - Duration::from_millis(655);
+    let work = late + super::ACTIVITY_REQUEST;
+    assert_eq!(
+        super::activity_request_deadline(late, readiness, work).unwrap() - late,
+        Duration::from_secs(8)
+    );
+    assert!(
+        matches!(super::activity_request_deadline(late, readiness, late + Duration::from_millis(655)),
+        Err(Failure::Infra(reason)) if reason.contains("insufficient attempt budget"))
+    );
+    assert!(matches!(super::activity_request_deadline(readiness, readiness, work),
+        Err(Failure::Infra(reason)) if reason.contains("readiness window expired")));
 }

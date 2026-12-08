@@ -102,6 +102,12 @@ fn checkpoint<T: Read + Write>(
     phase: &str,
     samples: &mut Vec<ActivityObservation>,
 ) -> Result<CheckpointCapture> {
+    let first = phase == "frame1";
+    let deadline = if first {
+        deadline.min(Instant::now() + Duration::from_secs(15))
+    } else {
+        deadline
+    };
     let acquisition_error = |error| match checkpoint_error(error) {
         Failure::Infra(reason) => Failure::Infra(format!("firefox checkpoint {phase}: {reason}")),
         other => other,
@@ -115,6 +121,7 @@ fn checkpoint<T: Read + Write>(
         Failure::Infra(format!("firefox checkpoint {phase}: {reason}"))
     };
     let mut last_window_error = None;
+    let mut last_title = None;
     while Instant::now() < deadline {
         let window = match browser_checkpoint::observe_window(client, context.start_id, deadline) {
             Ok(window) => window,
@@ -125,6 +132,7 @@ fn checkpoint<T: Read + Write>(
             Err(error) => return Err(acquisition_error(error)),
         };
         last_window_error = None;
+        last_title = window["title"].as_str().map(str::to_owned);
         check_owner(&window, context)?;
         let page = &window["page"];
         if page.is_object() {
@@ -151,21 +159,25 @@ fn checkpoint<T: Read + Write>(
                 return Ok(capture);
             }
         }
-        samples.push(
-            strict_firefox_adapter::sample_activity(client, context.start_id, deadline).map_err(
+        // The page holds frame1 for only six seconds. Poll its title directly.
+        if !first
+            && let Some(sample) = strict_firefox_adapter::poll_activity(client, context.start_id, deadline).map_err(
                 |error| match error {
                     Failure::Infra(reason) => Failure::Infra(format!("firefox checkpoint {phase}: {reason}")),
                     other => other,
                 },
-            )?,
-        );
+            )?
+        {
+            samples.push(sample);
+        }
         std::thread::sleep(
             deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100)),
         );
     }
-    Err(last_window_error.unwrap_or_else(|| Failure::Infra(format!("missing {phase} checkpoint"))))
+    Err(last_window_error
+        .unwrap_or_else(|| Failure::Infra(format!("missing {phase} checkpoint: last window title={last_title:?}"))))
 }
 
 fn timestamp(page: &Value, key: &str) -> Result<Duration> {
