@@ -629,10 +629,16 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
         self.start_id = self.client.next_request_id();
         let reply = self.call(
             "exec",
-            json!({"action":"start","browser":"firefox","expected_sha256":pin.sha256,
-            "lifetime_ms": deadline.saturating_duration_since(Instant::now()).as_millis().min(1_800_000) as u64,
-            "path":pin.path,"args":self.attempt.browser_args,"env":{"ROUNDS_OUT_DIR":self.attempt.output_dir},
-            "cwd":self.attempt.guest_dir,"session":"interactive","stdin":null}),
+            crate::managed_browser::firefox_start_request(
+                &pin.path,
+                &pin.sha256,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(1_800_000) as u64,
+                self.attempt.browser_args,
+                self.attempt.guest_dir,
+            ),
             deadline,
             Transfers::default(),
         )?;

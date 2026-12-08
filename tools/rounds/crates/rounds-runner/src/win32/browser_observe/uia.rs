@@ -382,7 +382,7 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
         )
     };
     let mut observation = json!({
-        "ownerPid": member.pid, "ownerCreatedUtc": file_mtime(member.birth)?, "birth_filetime":member.birth,
+        "ownerPid": member.pid, "ownerCreatedUtc": rounds_runner::qualification::firefox_owner_created_utc(member.birth)?, "birth_filetime":member.birth,
         "title":title,"window":window_rect.bounds(),"canvas":canvas_rect.bounds(),"screen":screen,
         "dpi_awareness":dpi,"visible":visible,"minimized":minimized,"cloaked":cloaked,"page":record,
     });

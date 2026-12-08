@@ -2,13 +2,18 @@ use super::{Pipe, pair};
 use rounds_core::collectors::visible_canvas;
 use rounds_core::runner_client::Client;
 use rounds_core::runner_session::{ErrorCode, Hello, PROTOCOL, SessionIds, WorkVolume};
-use rounds_runner::qualification::{capture, engine_sample, page_record, verify_mozilla, verify_pin};
+use rounds_runner::qualification::{
+    capture, engine_sample, firefox_owner_created_utc, page_record, verify_mozilla, verify_pin,
+};
 use rounds_runner::{DesktopObservation, Exec, Execution, Failure, Output, Platform, Reply, Upload, serve};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::time::{Duration, Instant};
+
+const OWNER_BIRTH: u64 = 134395910411234567;
+const OWNER_UTC: &str = "2026-11-19T19:44:01.1234567Z";
 
 enum Step {
     Window(Value),
@@ -106,7 +111,11 @@ impl Recording {
                 ("page", meta["page"].clone()),
                 ("session_id", json!(3)),
                 ("boot_id", json!("b".repeat(32))),
-                ("birth_filetime", json!(501)),
+                ("birth_filetime", json!(OWNER_BIRTH)),
+                (
+                    "ownerCreatedUtc",
+                    json!(firefox_owner_created_utc(OWNER_BIRTH).unwrap()),
+                ),
                 ("dpi_awareness", json!(2)),
                 ("title", json!("Firefox")),
                 ("visible", json!(true)),
@@ -170,6 +179,11 @@ fn bracketed_checkpoints_replay_the_visible_canvas() {
                 recording.launch["invokeUtc"].as_str().unwrap(),
             )
             .unwrap();
+        assert_eq!(first.metadata["before"]["ownerCreatedUtc"], OWNER_UTC);
+        // Use the independent process birth as the host does during qualification.
+        let mut launch = serde_json::to_value(launch).unwrap();
+        launch["ownerCreatedUtc"] = json!(OWNER_UTC);
+        let launch = serde_json::from_value(launch).unwrap();
         assert_eq!(last.page["status"], "passed");
         visible_canvas::collect(&launch, first.capture(), last.capture()).unwrap();
     });

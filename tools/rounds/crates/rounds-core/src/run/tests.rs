@@ -408,15 +408,18 @@ impl Write for Replay<'_> {
                     assert_eq!(args["sha256"], crate::sha256(FIREFOX_PAGE)?);
                 }
                 if request["op"] == "exec" && args["action"] == "start" {
-                    assert_eq!(args["path"], firefox_fixture::BROWSER_PATH);
-                    assert_eq!(args["expected_sha256"], FIREFOX_BROWSER_DIGEST);
-                    assert_eq!(args["env"]["ROUNDS_OUT_DIR"], out);
-                    assert_eq!(args["browser"], "firefox");
+                    let lifetime = args["lifetime_ms"].as_u64().unwrap();
+                    assert!((1..=120_000).contains(&lifetime));
                     let url = format!(
                         "file:///{}/angle.html?webgl=2&capture=firefox&run={marker}",
                         directory.replace(char::from(92), "/")
                     );
-                    assert_eq!(args["args"], json!([url]));
+                    assert_eq!(
+                        *args,
+                        json!({"action":"start","browser":"firefox","path":firefox_fixture::BROWSER_PATH,
+                            "expected_sha256":FIREFOX_BROWSER_DIGEST,"lifetime_ms":lifetime,"args":[url],
+                            "env":{},"cwd":directory,"session":"interactive","stdin":null})
+                    );
                     self.calls.lock().unwrap().push("firefox-start".into());
                 }
             } else if let Some(selector @ ("window-drag" | "flip-arm" | "flip-logon" | "flip-diagnostics")) =

@@ -68,6 +68,20 @@ pub(crate) fn download_diagnostics<T: std::io::Read + std::io::Write>(
     captured
 }
 
+/// Managed Firefox start request for a staged workload and a pinned browser.
+pub fn firefox_start_request(
+    path: &str,
+    sha256: &str,
+    lifetime_ms: u64,
+    args: &[String],
+    cwd: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action":"start","browser":"firefox","expected_sha256":sha256,"lifetime_ms":lifetime_ms,
+        "path":path,"args":args,"env":{},"cwd":cwd,"session":"interactive","stdin":null,
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BrowserLauncher {
     pub session_id: u32,

@@ -38,6 +38,12 @@ fn edge_window_receipt_contains_physical_bounds_and_dpi() {
     assert_eq!(receipt["dpi_awareness"], 2);
 }
 
+/// Retain the same FILETIME precision used by the independent launch receipt.
+pub fn firefox_owner_created_utc(birth_filetime: u64) -> Result<String, Failure> {
+    rounds_core::collectors::ci_bookmark::filetime_utc(birth_filetime)
+        .ok_or_else(|| mismatch("invalid Firefox owner FILETIME"))
+}
+
 pub fn engine_sample(text: &str) -> Result<Value, Failure> {
     let mut rows = text.lines().filter(|line| line.starts_with('"') && line.ends_with('"'));
     let fields = |line: &str| {
