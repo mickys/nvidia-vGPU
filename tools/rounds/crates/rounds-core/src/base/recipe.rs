@@ -235,7 +235,7 @@ mod tests {
         let source = include_str!("../../../../bases/b0020-runner.toml");
         let ready = Recipe::parse("b0020-runner", source).unwrap();
         assert_eq!(ready.parent(), "b0023");
-        assert_eq!(ready.runner_tool_id(), "fde49782e79cc8a66825f116e4625b3bfa4722df");
+        assert_eq!(ready.runner_tool_id(), "ef51398628f8cca220b0b8e0eb63a83d0b1d3817");
         assert!(ready.browsers().edge.is_some());
 
         let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
