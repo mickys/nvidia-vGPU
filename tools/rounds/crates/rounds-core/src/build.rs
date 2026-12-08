@@ -756,7 +756,7 @@ fn admit_build<'a>(
             return Err(io::Error::new(io::ErrorKind::TimedOut, "build admission timed out"));
         }
         if let Some(key) = cache_key {
-            let scheduler = state.scheduler()?;
+            let scheduler = state.scheduler_until(start + BUILD_TIMEOUT)?;
             if published(state, key)?.is_some() {
                 break scheduler.create_with_artifacts(build_spec(pending, cache_admission, wait)?, keys.to_vec())?;
             }
@@ -764,7 +764,7 @@ fn admit_build<'a>(
         let mut reason = "cpu";
         for _ in 0..3 {
             let sample = sample_cpu()?;
-            let scheduler = state.scheduler()?;
+            let scheduler = state.scheduler_until(start + BUILD_TIMEOUT)?;
             if let Some(key) = cache_key
                 && published(state, key)?.is_some()
             {
@@ -1785,6 +1785,51 @@ mod tests {
                 "initially_published={initially_published}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_build_admissions_wait_for_scheduler() {
+        use std::sync::Barrier;
+
+        let workspace = Workspace::new();
+        let state = State::open(&workspace.0).unwrap();
+        let held = state.scheduler().unwrap();
+        let sampling = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let contender = || {
+                let spec = pending(TREE);
+                let mut first_sample = true;
+                let mut job = admit_build(
+                    &state,
+                    spec,
+                    &[TOOLCHAIN.into()],
+                    Bounds { cpus: 1, mem_gib: 1 },
+                    true,
+                    (
+                        || {
+                            if std::mem::take(&mut first_sample) {
+                                sampling.wait();
+                            }
+                            Ok(CpuSample::fixture(5.0))
+                        },
+                        |_: &Path, _: &CpuSample| Ok(measurement(22)),
+                    ),
+                    |_| panic!("CPU admission should not wait"),
+                )
+                .unwrap();
+                assert_eq!(job.result_mut().admission.cpu_percent, Some(5.0));
+            };
+            let first = scope.spawn(contender);
+            let second = scope.spawn(contender);
+            sampling.wait();
+            // Give both callers a chance to observe the held scheduler lock.
+            std::thread::sleep(Duration::from_millis(100));
+            let waiting = !first.is_finished() && !second.is_finished();
+            drop(held);
+            assert!(waiting, "both builds should wait while scheduler is held");
+            first.join().unwrap();
+            second.join().unwrap();
+        });
     }
 
     #[test]

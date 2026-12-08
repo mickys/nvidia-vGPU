@@ -2689,15 +2689,18 @@ mod pt22 {
             .unwrap_err();
         assert!(refusal.to_string().contains("slot c03 is wanted by waiting job"));
         set_needs_reset(&state, "c03");
-        crate::queue::run_local_with(
+        let stopped = crate::queue::run_local_with(
             &state,
             &backend,
             prepared("child", 7, json!({"slot":"c03", "action":"stop"})),
             None,
-            measure,
+            || Ok((state.scheduler()?, None)),
             || unreachable!(),
         )
         .unwrap();
+        assert_eq!(stopped.summary, "fixture child exit");
+        assert_eq!(stopped.admission.cpu_percent, None);
+        assert_eq!(stopped.admission.planned.cpus, 0);
         state.scheduler().unwrap().cancel(&coordinator(), &base.job_id).unwrap();
         let samples = std::cell::Cell::new(0);
         let build = prepared("build", 6, json!({}));

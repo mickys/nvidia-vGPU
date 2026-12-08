@@ -635,14 +635,16 @@ impl Document {
             self.admission.mem_available_gib,
             self.admission.free_gib,
         ];
-        if measures.iter().any(Option::is_none)
-            && !(measures.iter().all(Option::is_none)
-                && self.kind == "build"
-                && block["artifact"]["reused"].as_bool() == Some(true)
-                && block["repro"].is_null()
-                && block["compare"].is_null())
+        let cache_hit = self.kind == "build"
+            && block["artifact"]["reused"].as_bool() == Some(true)
+            && block["repro"].is_null()
+            && block["compare"].is_null();
+        let child_stop = self.kind == "child" && self.request["action"] == "stop";
+        if measures.iter().any(Option::is_none) && !(measures.iter().all(Option::is_none) && (cache_hit || child_stop))
         {
-            return Err(invalid("null admission measurements require a cache-hit build"));
+            return Err(invalid(
+                "null admission measurements require a cache-hit build or child stop",
+            ));
         }
         // PT-15 can finish a job in recovery before a producer supplies a block.
         if self.kind != "run" && self.status == Status::Infra && block.as_object().is_some_and(|obj| obj.is_empty()) {

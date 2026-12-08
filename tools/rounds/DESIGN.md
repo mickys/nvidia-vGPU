@@ -3055,7 +3055,7 @@ The common envelope is used for every kind:
 | `caller` | object | `{role, agent, card}`. `card` may be null. |
 | `request` | object | Parsed arguments, as given |
 | `inputs` | object | `{tree, commit (nullable), base_tree (nullable), profile (nullable), toolchain}` |
-| `admission` | object | `{checked_utc, cpu_percent, mem_percent, mem_available_gib, free_gib, job_dir_gib_max, waited_ms, planned: {cpus, mem_gib}, recent_admitted: [job_id,...], edi: object or null}` (8.6). The four measured numbers are null only for a `build` cache hit, which takes no sample (4.3, v7.3 revision 6; never for `--verify-repro` or `--compare`, revision 7) |
+| `admission` | object | `{checked_utc, cpu_percent, mem_percent, mem_available_gib, free_gib, job_dir_gib_max, waited_ms, planned: {cpus, mem_gib}, recent_admitted: [job_id,...], edi: object or null}` (8.6). The four measurements are null for `child stop` and for a `build` cache hit (4.3, v7.3 revision 6; never for `--verify-repro` or `--compare`, revision 7) |
 | `timings` | object | `{total_ms, steps: [{name, started_utc, duration_ms, status}]}` |
 | `infra_events` | array | `[{kind, at_utc, step, detail, evidence (nullable path)}]`. `kind` is one of `boot-retry`, `first-boot-failed`, `timeout`, `host-command-failed`, `runner-lost`, `cancelled`, `tool-recovered`, `admission-wait`, `xid-known`, `disk-limit`, `push-failed`, `foreign-change`, `host-instability`, `install-error`, `orphan-killed`, `clock-behind-registry` (v6, 2.3; informational, it never changes the status), `toolchain-unverified` (v7.3, 4.5: a gate toolchain `failed`; v7.4 r5, 4.3: a build job's toolchain check after the job exists), `ringlog-failed` (v7.3 revision 3, 9.4.4; informational, it never changes the status), `tree-removed` (v7.4 r1, 16.3). |
 | `evidence` | array | `[{path, sha256, bytes, kind}]`. `path` is relative to `tmp/runs/<job>/`. `kind` is one of `log`, `capture`, `eventlog`, `dump`, `ringlog`, `screenshot`, `collector`, `journal`, `report`, `trace`, `other`. |
@@ -7209,7 +7209,7 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
     waiting job before it. When `serve` is not running, nothing dispatches the queue and the waiting jobs are not
     considered. **Exception (v7.4 r5, review PT-01-26 S1 (a)):** an in-process `child stop` is never ordered against
     the queue. It never uses the guest, holds its slot only for the host stop (8.4: 300 s), and is the step a waiting
-    `base` needs (its slots must be shut off, 4.12); it still needs a leasable slot, custody and admission (8.6). An
+    `base` needs (its slots must be shut off, 4.12); it still needs a leasable slot, custody and an open host, with no resource admission check. An
     in-process `child` (other than `stop`), `slot define` or `base` that is not admitted at once is refused (2):
     `refused: slot <slot> is <state>` when the slot is not leasable; `refused: slot <slot> is wanted by waiting job
     <job-id>` when it is leasable but a waiting job holds it by D6; `refused: admission <reason>` for a global

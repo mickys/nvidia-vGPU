@@ -46,24 +46,34 @@ impl State {
 
     /// Poll the caller's shutdown or deadline while waiting for scheduler.
     pub fn scheduler_while(&self, remaining: impl FnMut() -> io::Result<Duration>) -> io::Result<Scheduler<'_>> {
-        self.recovered_scheduler(&self.recovery, false, remaining)
+        self.recovered_scheduler(&self.recovery, false, LOCK_WAIT, remaining)
+    }
+
+    pub(crate) fn scheduler_until(&self, deadline: Instant) -> io::Result<Scheduler<'_>> {
+        self.recovered_scheduler(
+            &self.recovery,
+            false,
+            deadline.saturating_duration_since(Instant::now()),
+            || Ok(deadline.saturating_duration_since(Instant::now())),
+        )
     }
 
     pub fn scheduler_with(&self, registry: &Registry) -> io::Result<Scheduler<'_>> {
-        self.recovered_scheduler(registry, false, || Ok(Duration::MAX))
+        self.recovered_scheduler(registry, false, LOCK_WAIT, || Ok(Duration::MAX))
     }
 
     pub(crate) fn gc_scheduler(&self) -> io::Result<Scheduler<'_>> {
-        self.recovered_scheduler(&self.recovery, true, || Ok(Duration::MAX))
+        self.recovered_scheduler(&self.recovery, true, LOCK_WAIT, || Ok(Duration::MAX))
     }
 
     fn recovered_scheduler(
         &self,
         registry: &Registry,
         local_only: bool,
+        wait: Duration,
         remaining: impl FnMut() -> io::Result<Duration>,
     ) -> io::Result<Scheduler<'_>> {
-        let lock = self.lock_while("scheduler", LOCK_WAIT, remaining)?;
+        let lock = self.lock_while("scheduler", wait, remaining)?;
         // The process shares this State. Scheduler serializes the startup pass
         // across the serve threads and subsequent admission attempts. gc stays
         // local-only and leaves queue recovery to the next ordinary command.
