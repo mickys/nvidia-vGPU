@@ -261,5 +261,6 @@ int main(int argc, char **argv)
     (void)RemoveDirectoryA(TRACE_DIR);
     printf("RESULT edge-gpu-ddi-trace DONE sandbox=%d logs=%u seterror=%u dcomp_removed=%u gpu_crashes=%u\n",
         sandbox, logs, errors, removed, crashes);
+    printf("EXIT 0\n");
     return 0;
 }
