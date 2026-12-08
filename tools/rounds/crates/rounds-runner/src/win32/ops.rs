@@ -1,4 +1,5 @@
 use super::*;
+use crate::logman::{Provider, trace_commands};
 mod acquisition;
 use rounds_core::runner_session::ErrorCode;
 use rounds_runner::{
@@ -231,14 +232,6 @@ enum Trace {
         ci_evtx_sha256: String,
         tdh_reader: Option<(String, String)>,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Provider {
-    guid: String,
-    level: u32,
-    keywords: Value,
 }
 
 #[derive(Deserialize)]
@@ -841,57 +834,27 @@ impl Windows {
                 if simple_name(&name) && !providers.is_empty() && !self.trace_names.contains(&name) =>
             {
                 let path = self.scratch.join(format!("{name}.etl"));
-                let mut args = vec![
-                    "start".into(),
-                    name.clone(),
-                    "-ets".into(),
-                    "-o".into(),
-                    path.to_string_lossy().into_owned(),
-                ];
-                let browser = name.starts_with("OSVGPU-browser-");
-                if browser && providers.len() == 1 {
-                    args.extend([
-                        "-ct".into(),
-                        "perf".into(),
-                        "-bs".into(),
-                        "64".into(),
-                        "-nb".into(),
-                        "32".into(),
-                        "128".into(),
-                        "-f".into(),
-                        "bin".into(),
-                        "-max".into(),
-                        "128".into(),
-                    ]);
-                }
-                if name.starts_with("OSVGPU-reason14-") {
-                    args.extend(["-bs", "1024", "-nb", "64", "256", "-max", "512"].map(str::to_owned));
-                }
-                for Provider { guid, level, keywords } in providers {
-                    let keywords = if let Some(mask) = keywords.as_u64() {
-                        format!("0x{mask:x}")
-                    } else if let Some(mask) = keywords
-                        .as_str()
-                        .and_then(|s| s.strip_prefix("0x"))
-                        .and_then(|s| u64::from_str_radix(s, 16).ok())
-                    {
-                        format!("0x{mask:x}")
-                    } else {
-                        return Err(bad("invalid provider keyword mask"));
-                    };
-                    if guid.len() != 38
-                        || !guid.starts_with('{')
-                        || !guid.ends_with('}')
-                        || !guid[1..37].bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-                        || level > 255
-                    {
-                        return Err(bad("invalid trace provider"));
+                let commands = trace_commands(&name, &path, providers)?;
+                self.successful("logman.exe", commands.start, started, timeout)?;
+                self.trace_names.push(name.clone());
+                for args in commands.updates {
+                    if let Err(error) = self.successful("logman.exe", args, started, timeout) {
+                        // Allow cleanup even when the update exhausted the request budget.
+                        if self
+                            .successful(
+                                "logman.exe",
+                                vec!["stop".into(), name.clone(), "-ets".into()],
+                                Instant::now(),
+                                Duration::from_secs(1),
+                            )
+                            .is_ok()
+                        {
+                            self.trace_names.retain(|entry| entry != &name);
+                        }
+                        return Err(error);
                     }
-                    args.extend(["-p".into(), guid, keywords, level.to_string()]);
                 }
-                self.successful("logman.exe", args, started, timeout)?;
-                self.trace_names.push(name);
-                Ok(if browser {
+                Ok(if name.starts_with("OSVGPU-browser-") {
                     json!({"capture_utc":rounds_core::collectors::ci_bookmark::guest_utc(std::time::SystemTime::now())})
                         .into()
                 } else {

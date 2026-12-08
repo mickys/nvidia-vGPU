@@ -7,6 +7,9 @@ mod console_ready;
 #[cfg(any(windows, test))]
 mod display_worker_checks;
 
+#[cfg(any(windows, test))]
+mod logman;
+
 #[cfg(windows)]
 mod win32;
 
