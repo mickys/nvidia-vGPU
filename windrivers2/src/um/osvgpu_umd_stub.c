@@ -2310,11 +2310,17 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->runtime_device = args->hRTDevice;
     device->sample_mask = UINT_MAX;
 #if OSVGPU_INTERNAL_RGBA8_4X && OSVGPU_ENABLE_D3D10_CLEAR
-    /* Diagnostic 4x admission is fixed at device creation and scoped to
-     * the probe process. Ordinary desktop and browser devices see 1x. */
+    /* 4x admission is fixed at device creation. In this build every device
+     * has it unless its process sets OSVGPU_RGBA8_4X_QUALIFY=0. A browser
+     * cannot be given the variable, and without a multisample answer ANGLE
+     * reports no sample counts and Skia finds no renderable format
+     * (card #586, notes/edge-skia-msaa-20261130.md). */
     WCHAR qualify[2];
-    device->qualify_rgba8_4x = GetEnvironmentVariableW(
-        L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify)) == 1 && qualify[0] == L'1';
+    const DWORD qualify_length = GetEnvironmentVariableW(
+        L"OSVGPU_RGBA8_4X_QUALIFY", qualify, ARRAYSIZE(qualify));
+    device->qualify_rgba8_4x = qualify_length == 0 ?
+        GetLastError() == ERROR_ENVVAR_NOT_FOUND :
+        qualify_length == 1 && qualify[0] == L'1';
 #endif
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
     WCHAR spirv_qualify[2];
