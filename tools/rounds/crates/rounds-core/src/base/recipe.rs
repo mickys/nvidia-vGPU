@@ -18,8 +18,53 @@ pub struct Recipe {
     pub(crate) registry: Vec<Registry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_notifications: bool,
-    #[serde(default, skip_serializing_if = "super::Browsers::is_empty")]
-    pub(crate) browsers: super::Browsers,
+    #[serde(default, skip_serializing_if = "Browsers::is_empty")]
+    pub(crate) browsers: Browsers,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Browsers {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) firefox: Option<Browser>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edge: Option<Browser>,
+}
+
+impl Browsers {
+    fn is_empty(&self) -> bool {
+        self.firefox.is_none() && self.edge.is_none()
+    }
+}
+
+/// A browser pin. With `installer` (Firefox only) the build installs that MSI before measuring.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Browser {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installer_sha256: Option<String>,
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+}
+
+impl Browser {
+    fn pin(&self) -> super::BrowserPin {
+        super::BrowserPin {
+            path: self.path.clone(),
+            sha256: self.sha256.clone(),
+        }
+    }
+}
+
+/// The Firefox MSI a recipe asks the build to install.
+pub struct FirefoxInstaller<'a> {
+    /// Host path of the MSI, below an input root.
+    pub installer: &'a str,
+    pub sha256: &'a str,
+    /// Guest path of the installed `firefox.exe`.
+    pub path: &'a str,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -136,8 +181,20 @@ impl Recipe {
         Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
     }
 
-    pub fn browsers(&self) -> &super::Browsers {
-        &self.browsers
+    pub fn browsers(&self) -> super::Browsers {
+        super::Browsers {
+            firefox: self.browsers.firefox.as_ref().map(Browser::pin),
+            edge: self.browsers.edge.as_ref().map(Browser::pin),
+        }
+    }
+
+    pub fn firefox_installer(&self) -> Option<FirefoxInstaller<'_>> {
+        let firefox = self.browsers.firefox.as_ref()?;
+        Some(FirefoxInstaller {
+            installer: firefox.installer.as_deref()?,
+            sha256: firefox.installer_sha256.as_deref()?,
+            path: &firefox.path,
+        })
     }
 
     pub fn parent(&self) -> &str {
@@ -189,6 +246,33 @@ impl Recipe {
                 return Err(refusal(
                     name,
                     format!("browsers.{browser}: expected absolute DOS path and 64 hex digits"),
+                ));
+            }
+        }
+        if let Some(edge) = &self.browsers.edge
+            && (edge.installer.is_some() || edge.installer_sha256.is_some())
+        {
+            return Err(refusal(name, "browsers.edge.installer: only firefox has an installer"));
+        }
+        if let Some(firefox) = &self.browsers.firefox
+            && (firefox.installer.is_some() || firefox.installer_sha256.is_some())
+        {
+            let installer = firefox.installer.as_deref().unwrap_or_default();
+            if !installer.starts_with('/')
+                || installer.contains('\0')
+                || !installer
+                    .get(installer.len().saturating_sub(4)..)
+                    .is_some_and(|end| end.eq_ignore_ascii_case(".msi"))
+            {
+                return Err(refusal(
+                    name,
+                    "browsers.firefox.installer: expected an absolute host path to an .msi file",
+                ));
+            }
+            if !hex(firefox.installer_sha256.as_deref().unwrap_or_default(), 64) {
+                return Err(refusal(
+                    name,
+                    "browsers.firefox.installer_sha256: expected 64 hex digits",
                 ));
             }
         }
@@ -352,5 +436,75 @@ mod browser_tests {
         assert_eq!(round_trip.browsers.edge.unwrap().path, r"C:\Edge\msedge.exe");
         assert!(round_trip.browsers.firefox.is_none());
         assert!(Recipe::parse("test", &text.replace(&"a".repeat(64), "bad")).is_err());
+    }
+
+    fn firefox(extra: &str) -> String {
+        format!(
+            "{}\n[browsers.firefox]\n{extra}path = 'C:\\Program Files\\Mozilla Firefox\\firefox.exe'\nsha256 = '{}'\n",
+            include_str!("../../../../tests/fixtures/base/fake-recipe.toml"),
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn firefox_installer_is_optional_and_survives_the_canonical_form() {
+        let digest = "b".repeat(64);
+        let plain = Recipe::parse("test", &firefox("")).unwrap();
+        assert!(plain.firefox_installer().is_none());
+        assert!(
+            !String::from_utf8(plain.canonical().unwrap())
+                .unwrap()
+                .contains("installer")
+        );
+
+        let text = firefox(&format!(
+            "installer = '/mnt/support/browsers/Firefox.msi'\ninstaller_sha256 = '{digest}'\n"
+        ));
+        let parsed = Recipe::parse("test", &text).unwrap();
+        let round_trip = Recipe::parse_canonical("test", &parsed.canonical().unwrap()).unwrap();
+        let installer = round_trip.firefox_installer().unwrap();
+        assert_eq!(installer.installer, "/mnt/support/browsers/Firefox.msi");
+        assert_eq!(installer.sha256, digest);
+        assert_eq!(installer.path, r"C:\Program Files\Mozilla Firefox\firefox.exe");
+        // The measured pin stays {path, sha256}: the installer keys never reach base.json.
+        assert_eq!(
+            serde_json::to_value(round_trip.browsers()).unwrap(),
+            serde_json::json!({"firefox":{"path":installer.path,"sha256":"a".repeat(64)}})
+        );
+    }
+
+    #[test]
+    fn firefox_installer_refuses_incomplete_or_malformed_entries() {
+        let digest = "b".repeat(64);
+        for (extra, problem) in [
+            (
+                "installer = '/mnt/support/browsers/Firefox.msi'\n".to_owned(),
+                "browsers.firefox.installer_sha256: expected 64 hex digits",
+            ),
+            (
+                format!("installer_sha256 = '{digest}'\n"),
+                "browsers.firefox.installer: expected an absolute host path to an .msi file",
+            ),
+            (
+                format!("installer = '/mnt/support/browsers/Firefox.exe'\ninstaller_sha256 = '{digest}'\n"),
+                "browsers.firefox.installer: expected an absolute host path to an .msi file",
+            ),
+            (
+                format!("installer = 'browsers/Firefox.msi'\ninstaller_sha256 = '{digest}'\n"),
+                "browsers.firefox.installer: expected an absolute host path to an .msi file",
+            ),
+            (
+                "installer = '/mnt/support/browsers/Firefox.msi'\ninstaller_sha256 = 'B'\n".to_owned(),
+                "browsers.firefox.installer_sha256: expected 64 hex digits",
+            ),
+        ] {
+            let error = Recipe::parse("test", &firefox(&extra)).unwrap_err();
+            assert_eq!(error.to_string(), format!("recipe test: {problem}"));
+        }
+        let edge = firefox("").replace("[browsers.firefox]", "[browsers.edge]\ninstaller = '/e.msi'");
+        assert_eq!(
+            Recipe::parse("test", &edge).unwrap_err().to_string(),
+            "recipe test: browsers.edge.installer: only firefox has an installer"
+        );
     }
 }

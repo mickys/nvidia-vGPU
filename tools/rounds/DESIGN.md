@@ -6506,6 +6506,15 @@ is `infra` (`runner-lost`).
   PT-29 accepts optional recipe `browsers` entries (`firefox` and/or `edge`, each `{path,sha256}`).
   The base gate measures the installed paths and digests, requires a match, and publishes the measured
   entries as optional `components.browsers` in both base records. Omit the field for recipes without pins.
+  FU-580: `browsers.firefox` (not `edge`) also accepts the optional pair `installer` (absolute host path of a
+  Firefox `.msi` below an input root of 10.1) and `installer_sha256` (64 hex); one without the other is refused (2).
+  The host checks the file's digest before any host or guest step (`refused: Firefox installer digest differs`),
+  writes it through the guest agent to `C:\Windows\Temp\rounds-firefox.msi` on the first build boot, runs
+  `C:\Windows\System32\msiexec.exe /i C:\Windows\Temp\rounds-firefox.msi /qn /norestart` (exit 0 or 3010),
+  removes the MSI, writes `{"policies":{"DisableAppUpdate":true}}` to `<directory of path>\distribution\policies.json`
+  and records `[{browser, installer, sha256, bytes, exit_code}]` as evidence `browser-installers.json`. The gate then
+  measures `path` after the final cold boot as above; the installer keys stay in `recipe.json` and never enter
+  `components.browsers`.
 - **aiswarm `base` result block (v7.4 r3, review PT-01-24 S3; replaces 6.1's line).**
   `{base_id: str|null, recipe: str, recipe_sha256: str, components: object|null, gate: {result: "pass"|"fail", ts:
   str, detail: {pins: [{pin, expected, actual}]}, mismatches: [{pin, expected, actual}]} | null}`. `components` is

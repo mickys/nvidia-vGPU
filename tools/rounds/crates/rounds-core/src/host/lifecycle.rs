@@ -11,6 +11,29 @@ pub fn refuse(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, reason.into())
 }
 
+/// Canonical path of a host input file below the tool root or an input root (10.1).
+pub(super) fn input_file(root: &Path, config: &Value, path: &Path, what: &str) -> io::Result<PathBuf> {
+    let file = path
+        .canonicalize()
+        .map_err(|error| refuse(format!("{what}: {error}")))?;
+    let mut allowed = file.starts_with(root.canonicalize()?);
+    if !allowed {
+        if let Some(paths) = config["input_roots"].as_array() {
+            for path in paths.iter().filter_map(Value::as_str) {
+                allowed |= Path::new(path).canonicalize().is_ok_and(|base| file.starts_with(base));
+            }
+        } else {
+            allowed = Path::new("/mnt/support")
+                .canonicalize()
+                .is_ok_and(|base| file.starts_with(base));
+        }
+    }
+    if !allowed || !file.is_file() {
+        return Err(refuse(format!("{what} is outside the configured input roots")));
+    }
+    Ok(file)
+}
+
 pub fn lock(path: &Path, timeout: Duration, cancelled: &impl Fn() -> bool) -> io::Result<File> {
     let file = File::open(path)?;
     let deadline = Instant::now() + timeout;
@@ -851,25 +874,7 @@ pub(super) fn prepare_build(
     let dir = slot_dir(root, "c00")?;
     let base = base_dir(root, &parent)?;
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
-    let iso = build
-        .iso
-        .canonicalize()
-        .map_err(|error| refuse(format!("support ISO: {error}")))?;
-    let mut allowed = iso.starts_with(root.canonicalize()?);
-    if !allowed {
-        if let Some(paths) = config["input_roots"].as_array() {
-            for path in paths.iter().filter_map(Value::as_str) {
-                allowed |= Path::new(path).canonicalize().is_ok_and(|base| iso.starts_with(base));
-            }
-        } else {
-            allowed = Path::new("/mnt/support")
-                .canonicalize()
-                .is_ok_and(|base| iso.starts_with(base));
-        }
-    }
-    if !allowed || !iso.is_file() {
-        return Err(refuse("support ISO is outside the configured input roots"));
-    }
+    let iso = input_file(root, &config, build.iso, "support ISO")?;
     if let Some(recipe) = &recipe
         && crate::sha256_file(&iso)? != recipe.iso_digest
     {
