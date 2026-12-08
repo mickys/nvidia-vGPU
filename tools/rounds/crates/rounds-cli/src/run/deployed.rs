@@ -203,7 +203,7 @@ pub(super) fn execute(
     values: &BTreeMap<&str, &str>,
     flags: &BTreeSet<&str>,
     json: bool,
-    job_ids: &mut Vec<String>,
+    context: &mut super::super::serve::DispatchContext<'_>,
 ) -> Result<(String, u8), Error> {
     let deployment = Deployment::load(state)?;
     let (repo, tree, commit) = build::resolve_source(state, reference)?;
@@ -287,11 +287,14 @@ pub(super) fn execute(
                 plan,
             };
             serde_json::to_value(
-                queue::run_local(state, &dispatcher, spec, priority).map_err(super::super::serve::queue_error)?,
+                queue::run_local_observed(state, &dispatcher, spec, priority, &|admitted| {
+                    context.progress(admitted)
+                })
+                .map_err(super::super::serve::queue_error)?,
             )
             .map_err(io::Error::other)?
         };
-        record_job_ids(std::slice::from_ref(&result), job_ids);
+        record_job_ids(std::slice::from_ref(&result), &mut context.job_ids);
         results.push(result);
     }
     output(results, json)

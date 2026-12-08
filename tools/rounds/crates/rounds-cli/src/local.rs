@@ -261,7 +261,7 @@ fn dispatch_document(
         Command::Merge(args) => super::merge::execute(state, caller, args, json, job_id),
         #[cfg(target_os = "linux")]
         Command::Managed(action) => super::run::managed::execute(state, caller, action, json, job_id),
-        Command::Run(args) => super::run::execute(state, caller, args, json, &mut context.job_ids),
+        Command::Run(args) => super::run::execute(state, caller, args, json, context),
         Command::Gc(apply) => execute_gc(state, root, caller, apply, json),
         Command::Handoff(command) => super::handoff::execute(state, caller, command, json, context.findings, job_id),
         command => execute(state, caller, command, json).map(|output| (output, 0)),

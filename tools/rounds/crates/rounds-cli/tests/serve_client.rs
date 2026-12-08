@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const JOB: &str = "run-20261206T150000Z-00000001";
+const ADMITTED: &str = "admitted run-20261206T150000Z-00000001 slot=c01 waited_ms=7";
 
 struct Fixture(PathBuf);
 
@@ -435,7 +436,20 @@ fn mcp_and_cli_replay_worker_commands_with_identical_documents() {
                         expected["argv"][5] = json!("<inline>");
                     }
                 }
+                // Only the CLI's foreground run asks for progress lines; MCP never does.
+                let progress = index < cases.len() && argv[0] == "run" && !argv.contains(&"--no-wait");
+                if progress {
+                    expected["progress"] = json!(true);
+                }
                 assert_eq!(request, expected);
+                if progress {
+                    writeln!(
+                        stream,
+                        "{}",
+                        json!({"schema":"rounds.serve-progress/1","stderr":format!("{ADMITTED}\n")})
+                    )
+                    .unwrap();
+                }
                 writeln!(
                     stream,
                     "{}",
@@ -450,6 +464,13 @@ fn mcp_and_cli_replay_worker_commands_with_identical_documents() {
             let output = fixture.cli(argv);
             assert_eq!(output.status.code(), Some(i32::from(*code)), "{output:?}");
             assert_eq!(&serde_json::from_slice::<Value>(&output.stdout).unwrap(), expected);
+            let foreground_run = argv[0] == "run" && !argv.contains(&"--no-wait");
+            let stderr = if foreground_run {
+                format!("{ADMITTED}\n")
+            } else {
+                String::new()
+            };
+            assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{argv:?}");
         }
         fs::remove_file(&findings_path).unwrap();
         let replies = fixture.mcp(&calls, 0);
