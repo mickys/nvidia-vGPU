@@ -1399,10 +1399,13 @@ fn recovery_rechecks_ledger_after_taking_job_lock() {
     assert_eq!(snapshot.kind, "job");
     let mut latest = snapshot.clone();
     let paths = JobPaths::new(&state, &fixture.1).unwrap();
+    let mut ledger = RecoveryLedger::prepare(&state).unwrap();
     state.ledger().unwrap().record(&mut latest, Op::Removing).unwrap();
     drop(job);
     wait_for_job_unlock(&state, &paths.job);
-    scheduler.recover_job(&mut snapshot, &Registry::default()).unwrap();
+    scheduler
+        .recover_job(&mut snapshot, &Registry::default(), &mut ledger)
+        .unwrap();
     assert!(paths.job.is_dir());
     assert_eq!(job_ops(&state, &fixture.1), [Op::Intent, Op::Created, Op::Removing]);
 }
@@ -3778,9 +3781,22 @@ mod pt22 {
         let _serve = state.lock("serve", Duration::ZERO).unwrap();
         let _listener = UnixListener::bind(format!("/proc/self/fd/{}/rounds.sock", dir.as_raw_fd())).unwrap();
         assert!(crate::queue::serve_running(&state).unwrap());
+        let draft = Document::decode(include_bytes!("../../../../tests/fixtures/results/build.json")).unwrap();
+        historical_ledger(&state, &draft);
+        {
+            let mut ledger = state.ledger().unwrap();
+            for index in 1..=59 {
+                let id = format!("585-{index}");
+                let mut event = Event::path("work", &id, &state.path(format!("work/{id}")).unwrap());
+                ledger.record(&mut event, Op::Removing).unwrap();
+                ledger.record(&mut event, Op::Removed).unwrap();
+            }
+        }
         let build = prepared("build", 1, json!({}));
         state.scheduler().unwrap().submit(build.clone(), Some(9)).unwrap();
         // The 85% limit leaves just over 10 GiB. Each job fits on its own.
+        let reads_before = state.ledger_reads.load(Ordering::Relaxed);
+        let started = Instant::now();
         let result = crate::queue::run_local_with(
             &state,
             &RunOnly,
@@ -3790,6 +3806,14 @@ mod pt22 {
             || panic!("unsupported waiting job blocked local admission"),
         )
         .unwrap();
+        let elapsed = started.elapsed();
+        let reads = state.ledger_reads.load(Ordering::Relaxed) - reads_before;
+        eprintln!("ordered run with free c01: {reads} ledger reads, {elapsed:?}");
+        assert!(reads <= 16, "historical ledger replayed {reads} times");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "ordered admission exceeded 1 s: {elapsed:?}"
+        );
         assert_eq!(result.status, Status::Pass);
         let listing = serde_json::to_value(state.scheduler().unwrap().listing(false).unwrap()).unwrap();
         assert_eq!(listing["waiting"][0]["job_id"], build.job_id);
@@ -6154,4 +6178,117 @@ fn killed_reference_publication_recovers_complete_entries_only() {
             published
         );
     }
+}
+
+fn historical_ledger(state: &State, draft: &Document) -> u64 {
+    let ledger = state.path("state/ledger.jsonl").unwrap();
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let mut log = io::BufWriter::new(File::create(&ledger).unwrap());
+    let mut seq = 0;
+    let pending = serde_json::to_value(Pending::from(draft)).unwrap();
+    for n in 0..400 {
+        let id = format!("build-20261201T000000Z-{n:08x}");
+        let paths = JobPaths::new(state, &id).unwrap();
+        fs::create_dir_all(&paths.run).unwrap();
+        let mut job = Event::path("job", &id, &paths.job);
+        let mut run = Event::path("run", &id, &paths.run);
+        for (is_job, op) in [
+            (true, Op::Intent),
+            (true, Op::Created),
+            (false, Op::Intent),
+            (false, Op::Created),
+            (true, Op::Removing),
+            (true, Op::Removed),
+        ] {
+            seq += 1;
+            let event = if is_job { &mut job } else { &mut run };
+            event.seq = seq;
+            event.ts = "2026-12-01T00:00:00Z".into();
+            event.op = op;
+            event.spec = (event.kind == "job" && op == Op::Intent).then(|| pending.clone());
+            serde_json::to_writer(&mut log, &event).unwrap();
+            writeln!(log).unwrap();
+        }
+    }
+    log.flush().unwrap();
+    seq
+}
+
+#[test]
+fn historical_ledger_admission() {
+    struct Build;
+    impl crate::queue::SlotBackend for Build {
+        fn slots(&self) -> &[&str] {
+            &[]
+        }
+
+        fn supports(&self, kind: &str) -> bool {
+            kind == "build"
+        }
+
+        fn run(&self, _: &str, _: bool, _: &mut Job<'_>) -> io::Result<(Status, String)> {
+            unreachable!("slotless build")
+        }
+
+        fn execute(&self, _: &[crate::queue::LeasedSlot], _: &mut Job<'_>) -> io::Result<(Status, String)> {
+            Ok((Status::Infra, "fixture backend".into()))
+        }
+    }
+
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let draft = Document::decode(include_bytes!("../../../../tests/fixtures/results/build.json")).unwrap();
+    let seq = historical_ledger(&state, &draft);
+    let ledger = state.path("state/ledger.jsonl").unwrap();
+
+    let started = Instant::now();
+    let result = crate::queue::run_local_with(
+        &state,
+        &Build,
+        Pending::from(&draft),
+        None,
+        || {
+            let reads_before = state.ledger_reads.load(Ordering::Relaxed);
+            let scheduler = state.scheduler()?;
+            let reads = state.ledger_reads.load(Ordering::Relaxed) - reads_before;
+            assert_eq!(reads, 1, "full reads per recovery pass");
+            Ok((
+                scheduler,
+                Some(Measurement {
+                    cpu_percent: 5.0,
+                    cpus: 22,
+                    total_memory: 117 * GIB,
+                    available_memory: 110 * GIB,
+                    free_bytes: 110 * GIB,
+                }),
+            ))
+        },
+        || panic!("fixture build was refused admission"),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    let reads = state.ledger_reads.load(Ordering::Relaxed);
+    eprintln!(
+        "{seq} ledger rows, {} bytes, {reads} ledger reads, local admission and finish: {elapsed:?}",
+        fs::metadata(ledger).unwrap().len()
+    );
+    assert!(reads <= 16, "historical ledger replayed {reads} times");
+    assert_eq!(result.summary, "fixture backend");
+    assert!(elapsed < Duration::from_secs(1), "admission exceeded 1 s: {elapsed:?}");
+}
+
+#[test]
+fn scheduler_preloads_ledger_without_holding_scheduler() {
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let root = fixture.0.clone();
+    CHECKPOINT_HOOK.replace(Some((
+        "recovery-ledger-preload".into(),
+        Box::new(move || {
+            let state = State::open(&root).unwrap();
+            let _scheduler = state.lock("scheduler", Duration::ZERO).unwrap();
+        }),
+    )));
+    let _scheduler = state.scheduler().unwrap();
+    assert!(CHECKPOINT_HOOK.take().is_none(), "ledger preload was bypassed");
 }

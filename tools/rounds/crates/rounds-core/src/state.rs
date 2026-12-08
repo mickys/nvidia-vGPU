@@ -97,6 +97,8 @@ fn check_mounts(root: &Path, path: &Path, mounts: &[u8]) -> io::Result<()> {
 
 pub struct State {
     tmp: PathBuf,
+    #[cfg(test)]
+    pub(crate) ledger_reads: std::sync::atomic::AtomicUsize,
     pub(crate) recovery: crate::recovery::Registry,
     #[cfg(unix)]
     pub(crate) queue_recovered: std::sync::atomic::AtomicBool,
@@ -115,6 +117,8 @@ impl State {
         }
         Ok(Self {
             tmp,
+            #[cfg(test)]
+            ledger_reads: 0.into(),
             recovery,
             #[cfg(unix)]
             queue_recovered: false.into(),
@@ -385,6 +389,8 @@ impl State {
     }
 
     pub(crate) fn ledger_snapshot(&self) -> io::Result<Vec<Event>> {
+        #[cfg(test)]
+        self.ledger_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         read_lines(&self.path("state/ledger.jsonl")?)
     }
 
