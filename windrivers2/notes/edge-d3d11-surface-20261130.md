@@ -1,7 +1,7 @@
 # Edge forced onto the vGPU: what fails (card #48), 2026-11-30
 
 Edge 158.0.4370.45, slot c01, trace trial 2026.11.29.5131 (`58df21a4`) with
-user-mode driver swaps, `tools/check_desktop_browser.ps1` with
+user-mode driver swaps and the legacy Edge visible-pixel probe with
 `--use-angle=d3d11 --ignore-gpu-blocklist --use-adapter-luid=<vGPU>
 --disable-features=msEdgeWelcomePage,SkiaGraphite --disable-gpu-sandbox`
 (diagnostic: no sandbox). Default Edge renders through WARP and was not changed.

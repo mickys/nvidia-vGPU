@@ -31,7 +31,7 @@ It is not a failing driver call, which is why #48's traces showed none.
    no format has `MULTISAMPLE_RENDERTARGET`. WARP capped to 10_1 answers 2x, 4x
    and 8x for 71 formats.
 2. **ANGLE.** Edge links ANGLE into `msedge.dll`, so its own report was read
-   (`tools/edge_gpu_info.ps1`). Both adapters give `OpenGL ES 3.0 (ANGLE
+   through DevTools SystemInfo.getInfo. Both adapters give `OpenGL ES 3.0 (ANGLE
    2.1.49063)` with `GL_OES_rgb8_rgba8` and `GL_EXT_texture_format_BGRA8888`.
    `maxMsaaSamples` is **0 on the vGPU, 16 on WARP**. The only extensions WARP
    has and the vGPU lacks are `GL_ANGLE_multiview_multisample`,
@@ -92,7 +92,5 @@ card, as is the `R8_UNORM` texture.
 - `tools/d3d11_caps_dump.c`: build with
   `x86_64-w64-mingw32-gcc-posix -std=c11 -Wall -Wextra -Werror -static -o d3d11_caps_dump.exe tools/d3d11_caps_dump.c -ld3d11 -ldxgi -ldxguid`,
   run `d3d11_caps_dump.exe hardware` and `d3d11_caps_dump.exe warp 10 1`.
-- `tools/edge_gpu_info.ps1`: new.
-- `tools/check_desktop_browser.ps1`: `-Display` now defaults to the primary
-  screen. With no emulated VGA the vGPU is `DISPLAY1` and the old default
-  `DISPLAY2` stopped the script with no output.
+- The managed Edge desktop qualification records DevTools GPU information and
+  checks visible pixels on the primary display by default.

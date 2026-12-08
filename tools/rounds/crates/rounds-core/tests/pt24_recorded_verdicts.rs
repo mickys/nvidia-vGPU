@@ -22,6 +22,12 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d12-device-harness-warp",
     "d3d9-surface-ops",
     "reference-files",
+    // JSONL replays use the retained desktop baseline captures below.
+    "desktop-baseline-load",
+    "desktop-baseline-watch",
+    "system-sampler",
+    // The run dispatcher tests the Reason 14 trace bracket and evidence custody.
+    "reason14-console",
     // New same-boot diagnostics awaiting native captures on card #547.
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",
@@ -225,4 +231,34 @@ fn srgb_border_trial_6308_fixture_matches_recorded_capture() {
         "6fe031d99c2a8811956408e296763e98babc10bf13e11955f3a9044fca67e7df",
         "trial 6308 capture changed"
     );
+}
+
+#[test]
+fn desktop_acquisition_manifests_accept_recorded_jsonl() {
+    let rounds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixtures = rounds.join("tests/fixtures/collectors/desktop_baseline/boot1");
+    let manifests = load_plan_inputs(&rounds.join("../../windrivers2")).unwrap();
+    for (name, fixture) in [
+        ("desktop-baseline-load", "load.jsonl"),
+        ("desktop-baseline-watch", "boot-desktop.jsonl"),
+        ("system-sampler", "boot-system.jsonl"),
+    ] {
+        let manifest = manifests.iter().find(|manifest| manifest.name == name).unwrap();
+        let stdout = fs::read(fixtures.join(fixture)).unwrap();
+        assert_eq!(
+            verdict::judge(manifest, &stdout, Some(0), None).status,
+            Status::Pass,
+            "{name}"
+        );
+        assert_eq!(
+            verdict::judge(manifest, &stdout, Some(1), None).status,
+            Status::Fail,
+            "{name}"
+        );
+        assert_eq!(
+            verdict::judge(manifest, b"", Some(0), None).status,
+            Status::Fail,
+            "{name}"
+        );
+    }
 }

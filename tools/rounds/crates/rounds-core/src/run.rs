@@ -1178,7 +1178,24 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             let env = outputs.prepare_test(self.runner()?, Some(&entry.files), end)?;
             (Some(entry.capture), Some(env), Some(end))
         };
-        let capture = self.exec(manifest, package, env.as_ref(), &prefix, evidence, deadline)?;
+        let trace = if manifest
+            .steps
+            .last()
+            .is_some_and(|step| step == manifests::REASON14_TRACE)
+        {
+            Some(self.start_reason14_trace()?)
+        } else {
+            None
+        };
+        let capture = self.exec(manifest, package, env.as_ref(), &prefix, evidence, deadline);
+        if let Some(name) = trace {
+            match self.finish_reason14_trace(&name, &prefix) {
+                Ok(path) => evidence.push(path),
+                Err(error) if capture.is_err() => self.event("runner-lost", "trace:reason14", error),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let capture = capture?;
         let checked = verdict::judge(
             manifest,
             &capture.stdout,
@@ -1200,6 +1217,54 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             .join("\n");
         evidence.push(self.evidence(format!("{prefix}/judged.txt"), judged.as_bytes(), "log")?);
         Ok(Some(checked))
+    }
+
+    fn start_reason14_trace(&mut self) -> StepResult<String> {
+        self.boundary(manifests::REASON14_TRACE)?;
+        let name = format!("OSVGPU-reason14-{}", self.job.result_mut().job_id);
+        call(
+            self.runner()?,
+            "trace",
+            reason14_start(&name),
+            30_000,
+            Transfers::default(),
+        )?;
+        Ok(name)
+    }
+
+    fn finish_reason14_trace(&mut self, name: &str, prefix: &str) -> io::Result<String> {
+        let state = self.dispatch.state;
+        let relative = format!("{prefix}/reason14.etl");
+        let path = state.path(self.run_dir().join(&relative))?;
+        let partial = state.path(self.job.scratch().join("reason14.etl.partial"))?;
+        let mut file = fs::File::create(&partial)?;
+        let reply = call(
+            self.runner
+                .as_mut()
+                .ok_or_else(|| invalid("trace runner disconnected"))?,
+            "trace",
+            json!({"action":"stop","name":name}),
+            120_000,
+            Transfers {
+                payload: Some(&mut file),
+                ..Transfers::default()
+            },
+        )?;
+        let bytes = file.metadata()?.len();
+        if reply["format"] != "etl" || bytes == 0 {
+            return Err(invalid("reason14 trace did not return an ETL"));
+        }
+        file.sync_all()?;
+        let sha256 = crate::sha256_file(&partial)?;
+        fs::create_dir_all(path.parent().expect("trace parent"))?;
+        fs::rename(&partial, path)?;
+        self.job.result_mut().evidence.push(Evidence {
+            path: relative.clone(),
+            sha256,
+            bytes,
+            kind: "trace".into(),
+        });
+        Ok(relative)
     }
 
     fn reference(
@@ -1359,6 +1424,10 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
     ) -> StepResult<bool> {
         let prefix = format!("evidence/tests/{}", manifest.name);
         for step in &manifest.steps {
+            if step == manifests::REASON14_TRACE {
+                // Start after preconditions and any reference run, immediately before the workload.
+                continue;
+            }
             self.boundary(step)?;
             let start = Instant::now();
             if step == "restart" {
@@ -1753,6 +1822,17 @@ fn step_budget(timeout: Duration, deadline: Option<Instant>) -> io::Result<Durat
         ));
     }
     Ok(budget)
+}
+
+fn reason14_start(name: &str) -> Value {
+    json!({
+        "action": "start",
+        "name": name,
+        "providers": [
+            {"guid":"{802ec45a-1e99-4b83-9920-87c98277ba9d}","keywords":"0xffffffffffffffff","level":4},
+            {"guid":"{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}","keywords":"0x10","level":4},
+        ]
+    })
 }
 
 fn publish_evidence(
