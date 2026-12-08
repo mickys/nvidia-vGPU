@@ -240,20 +240,19 @@ fn git(repo: &Path, output: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
 }
 
 fn patch(output: &Path, cwd: &Path, file: &Path) -> io::Result<()> {
-    run(
-        output,
-        cwd,
-        "patch",
-        &[
-            "--forward".into(),
-            "--batch".into(),
-            "--fuzz=0".into(),
-            "-p1".into(),
-            "-i".into(),
-            file.as_os_str().to_owned(),
-        ],
-    )?;
+    run(output, cwd, "patch", &patch_args(file))?;
     Ok(())
+}
+
+fn patch_args(file: &Path) -> [OsString; 6] {
+    [
+        "--forward".into(),
+        "--batch".into(),
+        "--fuzz=0".into(),
+        "-p1".into(),
+        "-i".into(),
+        file.as_os_str().to_owned(),
+    ]
 }
 
 fn copy_variant(output: &Path, source: &str, destination: &str) -> io::Result<PathBuf> {
@@ -353,6 +352,23 @@ mod tests {
     }
 
     #[test]
+    fn patch_requires_exact_context_and_strips_archive_prefix() {
+        let args = patch_args(Path::new("evidence/phase-markers.patch"));
+        assert_eq!(
+            args,
+            [
+                "--forward",
+                "--batch",
+                "--fuzz=0",
+                "-p1",
+                "-i",
+                "evidence/phase-markers.patch"
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GNU patch on PATH outside the gate's sealed Rust tool view"]
     fn patch_refuses_mismatched_context() {
         let scratch = Scratch::new(&std::env::temp_dir(), "tutorial07-patch-test").unwrap();
         let dir = &scratch.0;
