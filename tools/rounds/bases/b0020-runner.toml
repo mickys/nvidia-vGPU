@@ -26,3 +26,9 @@ fast_startup = false
 [browsers.edge]
 path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 sha256 = '7b8f341751a1b3ccf73858cf5a5813616976b849748ea3ac6fc796cd93516c0f'
+
+[browsers.firefox]
+installer = "/mnt/support/browsers/firefox-161.0.1-win64-en-US.msi"
+installer_sha256 = "4dcba141325b463c4a20bc2bdd53aba7111da193fc13c62bb300d47a43e8d4b9"
+path = 'C:\Program Files\Mozilla Firefox\firefox.exe'
+sha256 = '0000000000000000000000000000000000000000000000000000000000000000'

@@ -321,6 +321,7 @@ mod tests {
         assert_eq!(ready.parent(), "b0023");
         assert_eq!(ready.runner_tool_id(), "ef51398628f8cca220b0b8e0eb63a83d0b1d3817");
         assert!(ready.browsers().edge.is_some());
+        assert!(ready.firefox_installer().is_some());
 
         let runner_pin = format!(r#"tool_id = "{}""#, ready.runner_tool_id());
         let placeholder = r#"tool_id = "<verified installed PT-19 tool ID>""#;
