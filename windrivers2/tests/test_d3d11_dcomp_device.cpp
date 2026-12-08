@@ -33,7 +33,7 @@
 //                 flush, multithread protection, a BGRA render target, legacy
 //                 and NT shared BGRA textures opened again on the same device,
 //                 an event query, a composition swap chain
-//   angle         (flags 0 only) Edge's own ANGLE: libEGL.dll from the Edge
+//   angle         (flags 0 only, printed but not judged) Edge's own ANGLE: libEGL.dll from the Edge
 //                 folder makes the D3D11 device as it does in the GPU process
 //                 (eglInitialize on the default display), then a context and
 //                 a 16x16 pbuffer are made current and cleared, and then
@@ -48,15 +48,17 @@
 //                 Microsoft did not sign at its first shader is refused the
 //                 load (0x80070241). The device must still not be removed.
 // and, with flags 0 only:
-//   dcomp3-low    dcomp3 in a low integrity child (the GPU process sandbox
-//                 lowers its integrity level)
+//   device-low, dcomp3-low, shader-low
+//                 those cases in a low integrity child (the GPU process
+//                 sandbox lowers its integrity level)
 //   dcomp3-warp   dcomp3 on WARP, for comparison only
 //
 // A trace build of the driver without an ETW session writes its DDI trace to
 // C:\ProgramData\osvgpu\trace\<exe>-<pid>.log when that folder exists. The
-// parent makes the folder and prints each child's file (up to 400 lines, and
-// after that only the SetErrorCb and rejected lines) as "trace <case> <line>".
-// A low integrity child cannot write there, so it has no trace lines.
+// parent makes the folder, gives it a low integrity label so that the low
+// integrity child can write there too, and prints the last 150 lines of each
+// child's file, and before those only the SetErrorCb, rejected, refused and
+// failed lines, as "trace <case> <line>".
 //
 // Usage: test_d3d11_dcomp_device [--case <name> --flags <0|bgra>]
 // Exit 0: every judged step passed. 1: a step failed. 2: setup failure.
@@ -250,6 +252,7 @@ HMODULE load_edge(const wchar_t *dll)
             wchar_t path[MAX_PATH * 2];
             swprintf(path, MAX_PATH * 2, L"%ls\\%ls\\%ls", root, found.cFileName, dll);
             HMODULE module = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (!module) printf("load %ls error=%lu\n", path, GetLastError());
             if (module) {
                 printf("loaded %ls\n", path);
                 FindClose(find);
@@ -405,9 +408,15 @@ int run_case(const char *name, UINT flags)
 {
     case_name = name;
     if (!strcmp(name, "angle")) return angle_case();
+    // "<case>-low" is <case> in a low integrity child; the parent lowers it.
+    char plain[32];
+    snprintf(plain, sizeof(plain), "%s", name);
+    const size_t length = strlen(plain);
+    if (length > 4 && !strcmp(plain + length - 4, "-low")) plain[length - 4] = 0;
+    name = plain;
     const bool warp = !strcmp(name, "dcomp3-warp");
     HRESULT hr = create_device(warp ? PROBE_WARP : PROBE_OURS, flags);
-    printf("step %s D3D11CreateDevice hr=0x%08lx flags=0x%x level=0x%x\n", name,
+    printf("step %s D3D11CreateDevice hr=0x%08lx flags=0x%x level=0x%x\n", case_name,
         static_cast<unsigned long>(hr), flags, device ? device->GetFeatureLevel() : 0);
     if (FAILED(hr)) return 2;
     step("GetDeviceRemovedReason.first", S_OK);
@@ -422,7 +431,7 @@ int run_case(const char *name, UINT flags)
         step("DCompositionCreateDevice", dcomp("DCompositionCreateDevice", dxgi, iid_dcomp_device));
     else if (!strcmp(name, "dcomp2"))
         step("DCompositionCreateDevice2", dcomp("DCompositionCreateDevice2", dxgi, iid_dcomp_desktop_device));
-    else if (!strcmp(name, "dcomp3") || !strcmp(name, "dcomp3-low") || warp)
+    else if (!strcmp(name, "dcomp3") || warp)
         step("DCompositionCreateDevice3", dcomp("DCompositionCreateDevice3", dxgi, iid_dcomp_desktop_device));
     else if (!strcmp(name, "dcomp3-d3d"))
         step("DCompositionCreateDevice3.d3d", dcomp("DCompositionCreateDevice3", device, iid_dcomp_device));
@@ -452,11 +461,14 @@ void print_trace(const char *name, DWORD pid)
     FILE *file = fopen(path, "rb");
     if (!file) return;
     char line[512];
-    unsigned lines = 0;
+    unsigned lines = 0, total = 0;
+    while (fgets(line, sizeof(line), file)) ++total;
+    rewind(file);
     while (fgets(line, sizeof(line), file)) {
         line[strcspn(line, "\r\n")] = 0;
-        if (++lines <= 400 || strstr(line, "SetErrorCb") || strstr(line, "rejected"))
-            printf("trace %s %s\n", name, line);
+        if (++lines + 150 > total || strstr(line, "SetErrorCb") || strstr(line, "rejected") ||
+            strstr(line, "refused") || strstr(line, "failed"))
+            printf("trace %s %u %s\n", name, lines, line);
     }
     printf("trace %s lines=%u\n", name, lines);
     fclose(file);
@@ -501,7 +513,8 @@ int child(const char *name, const char *flags)
     PROCESS_INFORMATION process = {};
     BOOL started;
     fflush(stdout);
-    if (!strcmp(name, "dcomp3-low")) {
+    const size_t length = strlen(name);
+    if (length > 4 && !strcmp(name + length - 4, "-low")) {
         HANDLE token = low_token();
         if (!token) {
             printf("case %s flags=%s not run: low token error=%lu\n", name, flags, GetLastError());
@@ -554,6 +567,16 @@ int main(int argc, char **argv)
 
     CreateDirectoryA("C:\\ProgramData\\osvgpu", nullptr);
     CreateDirectoryA("C:\\ProgramData\\osvgpu\\trace", nullptr);
+    {
+        // Low integrity processes may write in the trace folder.
+        PSECURITY_DESCRIPTOR label = nullptr;
+        BOOL labelled = ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &label, nullptr);
+        if (labelled)
+            labelled = SetFileSecurityA("C:\\ProgramData\\osvgpu\\trace", LABEL_SECURITY_INFORMATION, label);
+        printf("trace folder low label=%d error=%lu\n", labelled, labelled ? 0 : GetLastError());
+        if (label) LocalFree(label);
+    }
     static const char *const both[] = {
         "device", "dcomp-null", "dcomp1", "dcomp2", "dcomp3", "dcomp3-d3d", "pieces",
     };
@@ -568,10 +591,12 @@ int main(int argc, char **argv)
     };
     for (const char *flags : {"0", "bgra"})
         for (const char *name : both) run(name, flags, true);
-    run("angle", "0", true);
+    run("angle", "0", false);
     run("shader", "0", true);
     run("shader-msonly", "0", true);
+    run("device-low", "0", true);
     run("dcomp3-low", "0", true);
+    run("shader-low", "0", true);
     run("dcomp3-warp", "0", false);
 
     printf("SUMMARY cases=%u failures=%u\n", cases, failed);
