@@ -145,7 +145,9 @@ static void dump_traces(snapshot *result)
         L"RingInheritedDescriptorTrace", L"RingDescriptorBeforeSend", L"RingDescriptorBeforeRecv",
         L"AdapterShutdownResetTrace", L"AdapterPowerTransitionTrace",
         L"ChildShutdownResetTrace", L"ChildPowerTransitionTrace",
-        L"AdapterPowerD0Trace", L"ChildPowerD0Trace", L"StopReleasePostDisplayTrace"
+        L"AdapterPowerD0Trace", L"ChildPowerD0Trace", L"StopReleasePostDisplayTrace",
+        L"CeSetupStageTrace", L"CeWorkTokenTrace", L"CeWorkTokenAttemptsTrace",
+        L"CeWorkTokenFirstTrace", L"CeWorkTokenLastTrace", L"RpcFailureTrace"
     };
     HKEY key;
     LONG error = RegOpenKeyExW(HKEY_LOCAL_MACHINE,

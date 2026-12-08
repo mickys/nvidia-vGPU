@@ -17,11 +17,11 @@ release driver and reached the desktop. So the 0 was written by the failed boot:
 **the exchange succeeded and the reply's token was 0.**
 
 This rests on the registry value and the code, not on a repeat of the failure.
-It has been seen once. **Why the reply held no token is not known.** The failed
+At the time of this capture it had been seen once. **Why the reply held no token is not known.** The failed
 start, at about 16:26:32, came a little over a minute after another guest's vGPU
 on the same host raised Xid 31 (16:25:19), and just after that guest was powered
 off (16:26:29). The host logged no error for this guest's own vGPU process.
-Nothing shows that the two are connected. No retry was added: nothing shows that
+Nothing shows that the two are connected. At the time, there was no evidence that
 a second query would answer differently.
 
 ## Why the RPC traces were missing
@@ -170,3 +170,31 @@ none at any read). No memory pressure, no injected fault; no minidump, bugcheck
 1001 or application fault, no display or TDR event; `journalctl -k` on the host
 had 27 kernel lines in the run's window with no `NVRM: Xid` (a live watch ran
 too; the 16:25 control finds that day's Xid 31).
+
+## Second occurrence and bounded retry (card #581, 2026-12-08)
+
+The #547 restart-adopt baseline on c04
+(`tmp/evidence/547-baseline/G04-c04/run-20261208T005655Z-37d3afdd/`)
+reached Code 43 with `StartTrace=0x0000000ec0000186` and a zero CE token
+three seconds after the c03 QEMU process exited. Its adoption and session-resume
+traces match the passing c03 run
+(`tmp/evidence/547/G03-c03/run-20261208T002424Z-faf54c66/`). The timing
+does not establish why RM returned zero.
+
+The miniport now reissues the token query after a successful RPC with an
+invalid token. At `PASSIVE_LEVEL` it makes up to ten queries, with 50 ms
+between attempts and a fresh sequence for each retry. A failed RPC returns its
+own status immediately. COPY0, graphics and compute still require tokens from
+1 through 255. NVENC accepts any nonzero token because it packs the runlist
+into the upper bits. Callers above `PASSIVE_LEVEL` query once.
+
+`CeWorkTokenAttemptsTrace` counts RPC attempts. `CeWorkTokenFirstTrace` and
+`CeWorkTokenLastTrace` hold the first and last raw tokens from successful replies,
+or zero if there was no successful reply. `CeWorkTokenTrace` gives the last raw
+token. Exhausting the invalid replies captures the final reply in
+`CeTokenRefusalTrace` and returns `0xc0000186`. The same-boot restart test prints
+the CE setup stage, token and retry values, and the raw `RpcFailureTrace` in hex.
+
+The fake-WDK RPC test completes CE setup after three zero replies and verifies
+that ten zero replies still fail at the token step. It also checks the attempt
+count, token values, retry sleeps and changing request sequences.
