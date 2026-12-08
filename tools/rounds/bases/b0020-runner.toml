@@ -12,7 +12,7 @@ sha256 = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
 balloon_driver_version = "100.103.104.30200"
 
 [runner]
-tool_id = "be9de1683c57de2e4d69d4e7d4e80e590384a93c"
+tool_id = "fde49782e79cc8a66825f116e4625b3bfa4722df"
 
 [signing]
 testsigning = true
@@ -22,3 +22,7 @@ user = "micky"
 
 [power]
 fast_startup = false
+
+[browsers.edge]
+path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+sha256 = '7b8f341751a1b3ccf73858cf5a5813616976b849748ea3ac6fc796cd93516c0f'
