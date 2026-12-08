@@ -1,4 +1,7 @@
 #[cfg(any(windows, test))]
+mod catalog_member;
+
+#[cfg(any(windows, test))]
 mod offline_wddm;
 
 #[cfg(any(windows, test))]
