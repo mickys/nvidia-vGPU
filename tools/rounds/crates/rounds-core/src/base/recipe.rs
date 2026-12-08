@@ -319,7 +319,7 @@ mod tests {
         let source = include_str!("../../../../bases/b0020-runner.toml");
         let ready = Recipe::parse("b0020-runner", source).unwrap();
         assert_eq!(ready.parent(), "b0023");
-        assert_eq!(ready.runner_tool_id(), "926869c6844d891fcc9ef402be1adce7c56d62a4");
+        assert_eq!(ready.runner_tool_id(), "4067887387b2f9818ec241f5d246405666a7909a");
         assert!(ready.browsers().edge.is_some());
         assert!(ready.firefox_installer().is_some());
 
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn canonical_recipe_rejects_noncanonical_wire_encoding() {
         let bytes = Recipe::parse("test", RECIPE).unwrap().canonical().unwrap();
-        let golden = r#"{"autologon":{"user":"micky"},"parent":"b0003","power":{"fast_startup":false},"registry":[{"hive":"HKLM","key":"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services","name":"fDenyTSConnections","type":"REG_DWORD"}],"runner":{"tool_id":"0123456789abcdef0123456789abcdef01234567"},"schema":"rounds.base-recipe/1","signing":{"testsigning":true},"virtio_win":{"balloon_driver_version":"100.103.104.30200","iso":"/mnt/support/virtio-win-0.1.302.iso","sha256":"4067887387b2f9818ec241f5d246405666a7909a5c37a522d80f9a203867949d"},"windows":{"build":26300}}"#;
+        let golden = r#"{"autologon":{"user":"micky"},"parent":"b0003","power":{"fast_startup":false},"registry":[{"hive":"HKLM","key":"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services","name":"fDenyTSConnections","type":"REG_DWORD"}],"runner":{"tool_id":"0123456789abcdef0123456789abcdef01234567"},"schema":"rounds.base-recipe/1","signing":{"testsigning":true},"virtio_win":{"balloon_driver_version":"100.103.104.30200","iso":"/mnt/support/virtio-win-0.1.302.iso","sha256":"303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"},"windows":{"build":26300}}"#;
         assert_eq!(bytes, golden.as_bytes());
         assert_eq!(
             Recipe::parse_canonical("test", &bytes).unwrap().canonical().unwrap(),
