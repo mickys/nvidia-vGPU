@@ -132,7 +132,19 @@ struct Request {
     // opens a caller-supplied path using its service account's credentials.
     #[serde(skip_serializing_if = "Option::is_none")]
     findings: Option<String>,
+    // The client reads `rounds.serve-progress/1` lines before the response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    progress: bool,
 }
+
+/// One stderr line the client prints at once, sent before the response.
+#[derive(Deserialize, Serialize)]
+struct Progress<'a> {
+    schema: &'a str,
+    stderr: std::borrow::Cow<'a, str>,
+}
+
+const PROGRESS_SCHEMA: &str = "rounds.serve-progress/1";
 
 #[derive(Deserialize)]
 struct RoleToken {
@@ -229,6 +241,16 @@ pub(super) struct DispatchContext<'a> {
     pub job_ids: Vec<String>,
     pub findings: Option<&'a str>,
     pub stderr: String,
+    /// Takes one line for the caller's stderr while the command still runs.
+    pub progress: Option<&'a dyn Fn(&str)>,
+}
+
+impl DispatchContext<'_> {
+    pub fn progress(&self, line: impl std::fmt::Display) {
+        if let Some(progress) = self.progress {
+            progress(&format!("{line}\n"));
+        }
+    }
 }
 
 fn request_with(
@@ -245,7 +267,19 @@ fn request_with(
         Ok(request) => {
             usage = crate::local::command_usage(request.argv.first().map(String::as_str));
             let caller = authenticated_caller(state, request.token.as_deref(), request.card);
+            // A caller that has gone away still gets its job run; the response write reports the error.
+            let send_progress = |text: &str| {
+                let frame = serde_json::to_vec(&Progress {
+                    schema: PROGRESS_SCHEMA,
+                    stderr: text.into(),
+                });
+                if let Ok(mut frame) = frame {
+                    frame.push(b'\n');
+                    let _ = (&socket).write_all(&frame);
+                }
+            };
             let mut context = DispatchContext {
+                progress: request.progress.then_some(&send_progress as &dyn Fn(&str)),
                 json: true,
                 job_id: target_job(&request.argv).map(str::to_owned),
                 findings: request.findings.as_deref(),
@@ -352,7 +386,10 @@ fn target_job(argv: &[String]) -> Option<&str> {
 }
 
 pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(String, u8), Error> {
-    let reply = client_request(root, args, json, None)?;
+    let reply = client_request(root, args, json, None, &|text| {
+        eprint!("{text}");
+        let _ = io::stderr().flush();
+    })?;
     let (mut output, is_error) = rendered_output(&reply);
     if !json && !output.is_empty() {
         output = crate::local::render_human(&root.join("tmp"), args, output)?;
@@ -379,11 +416,17 @@ fn rendered_output(reply: &Reply) -> (String, bool) {
 }
 
 pub(super) fn mcp_call(root: &Path, args: &[OsString], findings: Option<String>) -> Result<(String, bool), Error> {
-    let reply = client_request(root, args, true, findings)?;
+    let reply = client_request(root, args, true, findings, &|_| {})?;
     Ok(rendered_output(&reply))
 }
 
-fn client_request(root: &Path, args: &[OsString], json: bool, findings: Option<String>) -> Result<Reply, Error> {
+fn client_request(
+    root: &Path,
+    args: &[OsString],
+    json: bool,
+    findings: Option<String>,
+    progress: &dyn Fn(&str),
+) -> Result<Reply, Error> {
     let argv = client_args(root, args)?;
     let (token, card) = client_identity()?;
     exchange(
@@ -395,7 +438,9 @@ fn client_request(root: &Path, args: &[OsString], json: bool, findings: Option<S
             argv,
             json,
             findings,
+            progress: true,
         },
+        progress,
     )
 }
 
@@ -440,7 +485,7 @@ pub(super) fn recover_locally(state: &State, args: &[OsString], id: &str, json: 
 
 pub(super) const NO_SCHEDULER: &str = "no scheduler (rounds serve is not running)";
 
-fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
+fn exchange(root: &Path, mut request: Request, progress: &dyn Fn(&str)) -> Result<Reply, Error> {
     let socket = root.join("tmp/state/rounds.sock");
     let (_directory, address) = socket_address(&socket).map_err(|_| error(2, NO_SCHEDULER))?;
     let mut stream = UnixStream::connect(address).map_err(|_| error(2, NO_SCHEDULER))?;
@@ -474,8 +519,16 @@ fn exchange(root: &Path, mut request: Request) -> Result<Reply, Error> {
     stream.write_all(&frame)?;
     let mut line = Vec::new();
     use std::io::BufRead as _;
-    if std::io::BufReader::new(stream).read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
-        return Err(error(70, "incomplete socket response"));
+    let mut stream = std::io::BufReader::new(stream);
+    loop {
+        line.clear();
+        if stream.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            return Err(error(70, "incomplete socket response"));
+        }
+        match serde_json::from_slice::<Progress<'_>>(&line) {
+            Ok(frame) if frame.schema == PROGRESS_SCHEMA => progress(&frame.stderr),
+            _ => break,
+        }
     }
     let reply: Reply = serde_json::from_slice(&line).map_err(|err| error(70, err.to_string()))?;
     if reply.schema != "rounds.serve-response/1" {
@@ -1164,7 +1217,9 @@ mod tests {
                             argv: ["serve".into(), "stop".into()].to_vec(),
                             json: true,
                             findings: None,
+                            progress: false,
                         },
+                        &|_| {},
                     )
                     .unwrap()
                 };
@@ -1206,6 +1261,124 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Run one request whose dispatch reports an admission, and return the raw wire lines.
+    fn admitted_wire(state: &State, progress: Option<bool>) -> Vec<String> {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut frame = serde_json::json!({
+            "schema": "rounds.serve-request/1", "argv": ["run", "main"],
+            "token": WORKER_TOKEN, "card": 588, "json": true
+        });
+        if let Some(progress) = progress {
+            frame["progress"] = serde_json::json!(progress);
+        }
+        writeln!(client, "{frame}").unwrap();
+        request_with(state, server, FIXTURE_TIMEOUT, |_, _, _, context| {
+            context.progress(rounds_core::queue::Admitted {
+                job_id: "run-20261208T000000Z-00000588",
+                slot: Some("c03"),
+                waited_ms: 1250,
+            });
+            Ok(("{\"schema\":\"rounds.result/1\"}\n".into(), 0))
+        })
+        .unwrap();
+        let mut wire = String::new();
+        client.read_to_string(&mut wire).unwrap();
+        wire.lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn admission_is_sent_before_the_response_only_when_requested() {
+        let (root, state) = review2_state("progress-wire");
+        let plain = admitted_wire(&state, None);
+        assert_eq!(plain.len(), 1, "a client that did not ask got a progress line");
+        assert_eq!(admitted_wire(&state, Some(false)), plain);
+        let wire = admitted_wire(&state, Some(true));
+        assert_eq!(
+            wire,
+            [
+                "{\"schema\":\"rounds.serve-progress/1\",\
+                 \"stderr\":\"admitted run-20261208T000000Z-00000588 slot=c03 waited_ms=1250\\n\"}",
+                plain[0].as_str()
+            ],
+            "the response itself must not change"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn client_relays_progress_at_once_and_keeps_the_response() {
+        let (root, state) = review2_state("progress-client");
+        let socket = state.path("state/rounds.sock").unwrap();
+        let stop = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let call = |progress: bool| {
+            exchange(
+                &root,
+                Request {
+                    schema: "rounds.serve-request/1".into(),
+                    token: Some(WORKER_TOKEN.into()),
+                    card: Some(588),
+                    argv: vec!["run".into(), "main".into()],
+                    json: true,
+                    findings: None,
+                    progress,
+                },
+                &|text| {
+                    seen.lock().unwrap().push(text.to_owned());
+                    release.store(true, Ordering::Release);
+                },
+            )
+        };
+        std::thread::scope(|scope| {
+            let daemon = scope.spawn(|| {
+                serve_with_backend(
+                    &state,
+                    &Offline,
+                    &Drain::default(),
+                    || stop.load(Ordering::Acquire),
+                    |_, _, _, context| {
+                        context.progress(rounds_core::queue::Admitted {
+                            job_id: "run-20261208T000000Z-00000588",
+                            slot: None,
+                            waited_ms: 0,
+                        });
+                        // The job ends only after the client has shown the line.
+                        let deadline = Instant::now() + FIXTURE_TIMEOUT;
+                        while context.progress.is_some() && !release.load(Ordering::Acquire) {
+                            if Instant::now() >= deadline {
+                                return Err(error(70, "client did not relay progress while the job ran"));
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(("{\"schema\":\"rounds.result/1\"}\n".into(), 0))
+                    },
+                    || {},
+                )
+            });
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let deadline = Instant::now() + FIXTURE_TIMEOUT;
+                while !socket.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let quiet = call(false).unwrap();
+                assert!(seen.lock().unwrap().is_empty());
+                let reply = call(true).unwrap();
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    ["admitted run-20261208T000000Z-00000588 waited_ms=0\n"]
+                );
+                assert_eq!(reply.exit_code, 0);
+                assert_eq!(reply.stderr, quiet.stderr);
+                assert_eq!(reply.document.unwrap().get(), quiet.document.unwrap().get());
+            }));
+            stop.store(true, Ordering::Release);
+            daemon.join().unwrap().unwrap();
+            checked.unwrap();
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn human_request_carries_the_json_command_document() {
         let (root, state) = review2_state("human-document");
@@ -1243,7 +1416,9 @@ mod tests {
                     argv: argv.iter().map(|arg| (*arg).into()).collect(),
                     json: true,
                     findings: None,
+                    progress: false,
                 },
+                &|_| {},
             )
         };
         std::thread::scope(|scope| {

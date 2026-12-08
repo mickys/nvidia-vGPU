@@ -2287,6 +2287,7 @@ rounds migration list [--open] [--tree <tree>]       -> {schema:"rounds.migratio
   valid JSON, is too long, or times out gets `exit_code` 64 with an error document and is not audited as a command;
   every parsed request is audited (`audit.jsonl`) by `serve` with the caller it carried. `serve` handles at most 16
   connections at a time; further connections wait in the listen backlog.
+  With `"progress":true` in the request, `{"schema":"rounds.serve-progress/1","stderr":str}` lines precede it (#588).
 - **Commands over the socket** (PT-22): `queue list|priority|cancel`, job submission with `--no-wait` (4.0; refused (2)
   when `serve` is not running, a cache hit included, v7.3 revision 7), and `status`. Others are added by their cards (PT-32 `mcp` forwarding, PT-34 none: post retries are internal).
 - **Start.** `serve` takes the `serve` lock (`LOCK_NB`; held → refused (2)), takes `scheduler`, runs recovery (8.3),

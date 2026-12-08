@@ -3820,6 +3820,108 @@ mod pt22 {
     }
 
     #[test]
+    fn local_admission_is_reported_once_before_the_backend_runs() {
+        use crate::queue::Admitted;
+
+        struct Observed<'a> {
+            slots: &'a [&'a str],
+            lines: &'a Mutex<Vec<String>>,
+        }
+        impl SlotBackend for Observed<'_> {
+            fn slots(&self) -> &[&str] {
+                self.slots
+            }
+
+            fn supports(&self, kind: &str) -> bool {
+                matches!(kind, "run" | "build")
+            }
+
+            fn execute(&self, slots: &[crate::queue::LeasedSlot], job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                assert_eq!(self.lines.lock().unwrap().len(), 1, "backend ran before the report");
+                match slots {
+                    [slot] => self.run(&slot.slot, slot.reset, job),
+                    _ => Ok((Status::Pass, "fixture complete".into())),
+                }
+            }
+
+            fn run(&self, slot: &str, _: bool, job: &mut Job<'_>) -> io::Result<(Status, String)> {
+                bind_fixture(job, slot)?;
+                Ok((Status::Pass, "fixture complete".into()))
+            }
+        }
+        let fixture = Fixture::new();
+        let state = state(&fixture);
+        let lines = Mutex::new(Vec::new());
+        let report = |admitted: &Admitted<'_>| lines.lock().unwrap().push(admitted.to_string());
+
+        // A run that waits one retry is reported with its slot and the recorded wait.
+        let run = queued(0);
+        let id = run.job_id.clone();
+        let attempts = AtomicU32::new(0);
+        let result = crate::queue::run_local_admission(
+            &state,
+            &Observed {
+                slots: &["c02"],
+                lines: &lines,
+            },
+            run,
+            None,
+            || {
+                let memory = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    1
+                } else {
+                    28
+                };
+                Ok((state.scheduler()?, Some(measurement(memory))))
+            },
+            || {
+                assert!(
+                    lines.lock().unwrap().is_empty(),
+                    "refused attempt was reported admitted"
+                );
+                std::thread::sleep(Duration::from_millis(3));
+                Ok(())
+            },
+            crate::queue::Watch {
+                shutdown: &|| false,
+                admitted: &report,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.status, Status::Pass);
+        assert!(result.admission.waited_ms >= 3);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [format!(
+                "admitted {id} slot=c02 waited_ms={}",
+                result.admission.waited_ms
+            )]
+        );
+
+        // A job without a slot omits `slot=`.
+        lines.lock().unwrap().clear();
+        let build = prepared("build", 1, json!({}));
+        let id = build.job_id.clone();
+        crate::queue::run_local_admission(
+            &state,
+            &Observed {
+                slots: &[],
+                lines: &lines,
+            },
+            build,
+            None,
+            || Ok((state.scheduler()?, Some(measurement(28)))),
+            || panic!("unexpected admission wait"),
+            crate::queue::Watch {
+                shutdown: &|| false,
+                admitted: &report,
+            },
+        )
+        .unwrap();
+        assert_eq!(*lines.lock().unwrap(), [format!("admitted {id} waited_ms=0")]);
+    }
+
+    #[test]
     fn dispatch_reports_unsupported_jobs_once_each() {
         const CHILD: &str = "PT22_TEST_UNSUPPORTED_DISPATCH";
         if let Some(root) = std::env::var_os(CHILD) {

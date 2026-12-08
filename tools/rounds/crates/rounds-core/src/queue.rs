@@ -1125,6 +1125,35 @@ pub fn run_local(
     run_local_until(state, backend, spec, priority, &|| false)
 }
 
+/// What a foreground caller is told as soon as its job is admitted.
+pub struct Admitted<'a> {
+    pub job_id: &'a str,
+    /// The first slot leased to the job; `None` for a job without slots.
+    pub slot: Option<&'a str>,
+    pub waited_ms: u64,
+}
+
+impl std::fmt::Display for Admitted<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "admitted {}", self.job_id)?;
+        if let Some(slot) = self.slot {
+            write!(f, " slot={slot}")?;
+        }
+        write!(f, " waited_ms={}", self.waited_ms)
+    }
+}
+
+/// `run_local`, calling `admitted` once after admission and before the backend runs.
+pub fn run_local_observed(
+    state: &State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+    admitted: &dyn Fn(&Admitted<'_>),
+) -> io::Result<Document> {
+    run_local_inner(state, backend, spec, priority, &|| false, admitted)
+}
+
 /// Stop waiting for admission when the daemon shuts down. Admitted jobs finish normally.
 pub fn run_local_until(
     state: &State,
@@ -1132,6 +1161,17 @@ pub fn run_local_until(
     spec: Pending,
     priority: Option<u8>,
     shutdown: &dyn Fn() -> bool,
+) -> io::Result<Document> {
+    run_local_inner(state, backend, spec, priority, shutdown, &|_| {})
+}
+
+fn run_local_inner(
+    state: &State,
+    backend: &impl SlotBackend,
+    spec: Pending,
+    priority: Option<u8>,
+    shutdown: &dyn Fn() -> bool,
+    admitted: &dyn Fn(&Admitted<'_>),
 ) -> io::Result<Document> {
     let shutdown = || shutdown() || admission_is_draining();
     let stop = is_child_stop(&spec);
@@ -1158,7 +1198,10 @@ pub fn run_local_until(
             )
         },
         || wait_until_retry(RETRY, &shutdown),
-        &shutdown,
+        Watch {
+            shutdown: &shutdown,
+            admitted,
+        },
     )
 }
 
@@ -1200,7 +1243,10 @@ pub fn run_local_with<'a>(
             wait_retry();
             Ok(())
         },
-        &|| false,
+        Watch {
+            shutdown: &|| false,
+            admitted: &|_| {},
+        },
     )
 }
 
@@ -1208,15 +1254,22 @@ fn is_child_stop(spec: &Pending) -> bool {
     spec.kind == "child" && spec.request["action"] == "stop"
 }
 
-fn run_local_admission<'a>(
+/// The caller's view of a local admission: when to give up, and whom to tell on success.
+pub(crate) struct Watch<'w> {
+    pub shutdown: &'w dyn Fn() -> bool,
+    pub admitted: &'w dyn Fn(&Admitted<'_>),
+}
+
+pub(crate) fn run_local_admission<'a>(
     state: &'a State,
     backend: &impl SlotBackend,
     spec: Pending,
     priority: Option<u8>,
     measure: impl Fn() -> io::Result<(Scheduler<'a>, Option<Measurement>)>,
     mut wait_retry: impl FnMut() -> io::Result<()>,
-    shutdown: &dyn Fn() -> bool,
+    watch: Watch<'_>,
 ) -> io::Result<Document> {
+    let Watch { shutdown, admitted } = watch;
     let priority = priority.unwrap_or(5);
     if priority > 9 || job_id_kind(&spec.job_id) != Some(spec.kind.as_str()) || spec.schema != "rounds.result/1" {
         return Err(invalid("invalid local envelope or priority"));
@@ -1347,6 +1400,7 @@ fn run_local_admission<'a>(
                 }
                 if refused.is_none() {
                     let reset = resets_slot(&spec);
+                    let job_id = spec.job_id.clone();
                     let mut result = spec.result(admission);
                     if let Some(wait) = &wait {
                         result.infra_events.push(wait.event("admission")?);
@@ -1354,6 +1408,11 @@ fn run_local_admission<'a>(
                     check_shutdown(shutdown)?;
                     let job = admit(&scheduler, result, &mut slots)?;
                     drop(scheduler);
+                    admitted(&Admitted {
+                        job_id: &job_id,
+                        slot: slots.first().map(|record| record.slot.as_str()),
+                        waited_ms: elapsed,
+                    });
                     return run_leased(state, backend, job, slots, reset);
                 }
             } else {
@@ -2246,7 +2305,10 @@ mod tests {
                     waiting.send(()).unwrap();
                     wait_until_retry(Duration::from_secs(3), &shutdown)
                 },
-                &shutdown,
+                Watch {
+                    shutdown: &shutdown,
+                    admitted: &|_| panic!("unadmitted job was reported admitted"),
+                },
             )
         });
         fs::remove_dir_all(root).unwrap();

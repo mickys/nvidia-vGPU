@@ -29,7 +29,7 @@ pub(super) fn execute(
     caller: &Caller,
     args: &[OsString],
     json: bool,
-    job_ids: &mut Vec<String>,
+    context: &mut super::serve::DispatchContext<'_>,
 ) -> Result<(String, u8), Error> {
     let bad = || error(64, "invalid run arguments");
     let args: Vec<_> = args
@@ -96,13 +96,13 @@ pub(super) fn execute(
     }
     #[cfg(target_os = "linux")]
     if batch {
-        return deployed::batch::execute(state, caller, refs, &values, &seen, json, job_ids);
+        return deployed::batch::execute(state, caller, refs, &values, &seen, json, &mut context.job_ids);
     }
     #[cfg(target_os = "linux")]
-    return deployed::execute(state, caller, tree, &values, &seen, json, job_ids);
+    return deployed::execute(state, caller, tree, &values, &seen, json, context);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tree, json, job_ids);
+        let _ = (tree, json, context);
         Err(error(2, "run execution requires Linux"))
     }
 }
