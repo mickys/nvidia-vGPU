@@ -234,7 +234,7 @@ mod tests {
     fn production_recipe_requires_installed_runner_tool_id() {
         let source = include_str!("../../../../bases/b0020-runner.toml");
         let ready = Recipe::parse("b0020-runner", source).unwrap();
-        assert_eq!(ready.parent(), "b0020");
+        assert_eq!(ready.parent(), "b0023");
         assert_eq!(ready.runner_tool_id(), "fde49782e79cc8a66825f116e4625b3bfa4722df");
         assert!(ready.browsers().edge.is_some());
 
