@@ -2356,7 +2356,7 @@ fn slot_display_cancellation_after_preflight_leaves_ledger_unchanged() {
     ));
     assert!(cancelled.get());
     assert_eq!(exit, 1, "{result}");
-    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(result["error"], "host command cancelled: stdin EOF");
     assert_eq!(fs::read(ledger).unwrap(), before);
     assert!(!staged.exists());
     assert_eq!(commands.fake.definitions, 0);
@@ -2380,7 +2380,7 @@ fn slot_display_cancellation_before_define_records_failed_intent() {
         &cancelled,
     ));
     assert_eq!(exit, 1, "{result}");
-    assert_eq!(result["error"], "host command cancelled");
+    assert_eq!(result["error"], "host command cancelled: stdin EOF");
     assert_eq!(fake.definitions, 0);
     assert!(!root.0.join("slots/c04/domain.xml.tmp").exists());
     let state = lifecycle::read_state(&root.0).unwrap();
@@ -2436,6 +2436,57 @@ fn test_interrupted_define_xml_is_ledgered_and_collectible() {
     assert_eq!(state[&id]["define_xml"], Value::Null);
     let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
     assert_eq!(plan["actions"], json!([]));
+}
+
+#[test]
+fn host_gc_retires_deployed_runner_inputs_and_keeps_pending_references() {
+    let root = Temp::new();
+    fixture(&root.0);
+    let mut fake = Fake::new("c00");
+    fake.running = true;
+    let mut journal = lifecycle::Journal::open(&root.0).unwrap();
+    let mut runners = Vec::new();
+    for (digit, has_path) in [('a', true), ('b', false), ('c', true)] {
+        let tool = digit.to_string().repeat(40);
+        let id = format!("input/runner/{tool}");
+        let relative = format!("inputs/runner/{tool}/rounds-runner.exe");
+        let file = root.0.join(&relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fixture runner").unwrap();
+        let event = if has_path {
+            json!({"paths": [format!("/mnt/vgpu/{relative}")]})
+        } else {
+            json!({})
+        };
+        journal.append("input", &id, "created", event).unwrap();
+        runners.push((id, file));
+    }
+    journal
+        .append("build", "build/b0004", "created", json!({"runner_input": runners[2].0}))
+        .unwrap();
+    drop(journal);
+
+    let (_, plan) = dispatch(&root.0, &["gc"], &mut fake, &|| false).unwrap();
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["removals"].as_array().unwrap().len(), 2);
+    for (removal, (id, file)) in plan["removals"].as_array().unwrap().iter().zip(&runners) {
+        assert_eq!(removal["id"], *id);
+        assert!(file.is_file());
+    }
+
+    let (_, applied) = dispatch(&root.0, &["gc", "--apply"], &mut fake, &|| false).unwrap();
+    assert_eq!(applied["removed"], json!([runners[0].0, runners[1].0]));
+    assert!(!runners[0].1.parent().unwrap().exists());
+    assert!(!runners[1].1.parent().unwrap().exists());
+    assert_eq!(fs::read_to_string(&runners[2].1).unwrap(), "fixture runner");
+}
+
+#[test]
+fn builder_preflight_names_edi_host_gc() {
+    let state = host::ledger(r#"{"id":"build/b0004","kind":"build","op":"failed","keep":true}"#).unwrap();
+    let error = lifecycle::builder_preflight(&state).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("run rounds host gc --apply on Edi"));
 }
 
 #[test]

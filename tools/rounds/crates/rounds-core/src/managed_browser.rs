@@ -68,6 +68,74 @@ pub(crate) fn download_diagnostics<T: std::io::Read + std::io::Write>(
     captured
 }
 
+/// Managed Firefox start request for a staged workload and a pinned browser.
+pub fn firefox_start_request(
+    path: &str,
+    sha256: &str,
+    lifetime_ms: u64,
+    args: &[String],
+    cwd: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action":"start","browser":"firefox","expected_sha256":sha256,"lifetime_ms":lifetime_ms,
+        "path":path,"args":args,"env":{},"cwd":cwd,"session":"interactive","stdin":null,
+    })
+}
+
+/// Leave time for the runner's refusal to cross the relay before the host drops it.
+pub(crate) fn firefox_call<T: std::io::Read + std::io::Write>(
+    client: &mut crate::runner_client::Client<T>,
+    op: &str,
+    args: serde_json::Value,
+    deadline: std::time::Instant,
+    transfers: crate::runner_client::Transfers<'_>,
+) -> Result<serde_json::Value, crate::runner_client::Refusal> {
+    use crate::{runner_client::Refusal, runner_session::ErrorCode};
+    use std::{io::ErrorKind, time::Duration};
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let slack = (remaining / 4).min(Duration::from_secs(2));
+    let budget = (remaining - slack).as_millis().min(1_800_000) as u64;
+    let selector = args["observe"]
+        .as_str()
+        .or_else(|| args["action"].as_str())
+        .unwrap_or("");
+    let operation = format!("{op} {selector}");
+    let operation = operation.trim_end();
+    let timeout = |message: &str| {
+        format!(
+            "{message}: firefox {operation} after {} ms (runner budget {budget} ms)",
+            remaining.as_millis()
+        )
+    };
+    if budget == 0 {
+        return Err(Refusal {
+            code: ErrorCode::Timeout,
+            message: timeout("runner operation deadline expired"),
+            detail: serde_json::Value::Null,
+        });
+    }
+    client
+        .call_bounded(op, args, budget, deadline, transfers)
+        .map_err(|error| {
+            let (code, message) = match error.kind() {
+                ErrorKind::TimedOut => (ErrorCode::Timeout, timeout(&error.to_string())),
+                ErrorKind::InvalidData => (ErrorCode::ProtocolMismatch, error.to_string()),
+                _ => (ErrorCode::Io, error.to_string()),
+            };
+            Refusal {
+                code,
+                message,
+                detail: serde_json::Value::Null,
+            }
+        })?
+        .map_err(|mut refusal| {
+            if refusal.code == ErrorCode::Timeout {
+                refusal.message = format!("{}: firefox {operation} (runner budget {budget} ms)", refusal.message);
+            }
+            refusal
+        })
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BrowserLauncher {
     pub session_id: u32,

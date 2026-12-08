@@ -1,5 +1,7 @@
 use super::*;
+use crate::catalog_member::{member_tag, verify_member};
 use rounds_core::runner_session::ErrorCode;
+use std::io::Seek;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -124,7 +126,7 @@ pub(super) fn verify_catalog(
     catalog_file: &Path,
     member_path: &Path,
     member_file: &File,
-) -> Result<Option<String>, Failure> {
+) -> Result<(u32, Option<String>), Failure> {
     let name = wide("wintrust.dll");
     // SAFETY: fixed system DLL name and LOAD_LIBRARY_SEARCH_SYSTEM32; no ambient DLL search.
     let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
@@ -154,92 +156,100 @@ pub(super) fn verify_catalog(
             std::mem::transmute::<*mut c_void, Verify>(dll.symbol(b"WinVerifyTrust\0")?),
         )
     };
-    let algorithm = wide("SHA256");
-    let mut admin = null_mut();
-    // SAFETY: writable handle storage and a live algorithm string; optional inputs are null.
-    checked(unsafe { acquire(&mut admin, null(), algorithm.as_ptr(), null(), 0) })?;
-    struct Admin(RawHandle, Release);
-    impl Drop for Admin {
-        fn drop(&mut self) {
-            // SAFETY: this is the live catalog admin context acquired above.
-            unsafe { (self.1)(self.0, 0) };
+    verify_member(|algorithm, expected_size| {
+        let algorithm = wide(algorithm);
+        let mut admin = null_mut();
+        // SAFETY: writable handle storage and a live algorithm string; optional inputs are null.
+        checked(unsafe { acquire(&mut admin, null(), algorithm.as_ptr(), null(), 0) })?;
+        struct Admin(RawHandle, Release);
+        impl Drop for Admin {
+            fn drop(&mut self) {
+                // SAFETY: this is the live catalog admin context acquired above.
+                unsafe { (self.1)(self.0, 0) };
+            }
         }
-    }
-    let admin = Admin(admin, release);
-    let mut hash = [0u8; 32];
-    let mut len = hash.len() as u32;
-    // SAFETY: valid catalog context, open member file and writable 32-byte buffer.
-    checked(unsafe { calculate(admin.0, member_file.as_raw_handle(), &mut len, hash.as_mut_ptr(), 0) })?;
-    if len != 32 {
-        return Err(Failure::new(
-            ErrorCode::ToolFailed,
-            "unexpected catalog member hash length",
-        ));
-    }
-    let tag = wide(&hash.iter().map(|b| format!("{b:02X}")).collect::<String>());
-    let catalog_path = wide(&catalog_file.to_string_lossy());
-    let member = wide(&member_path.to_string_lossy());
-    let info = CatalogInfo {
-        size: std::mem::size_of::<CatalogInfo>() as u32,
-        version: 0,
-        catalog: catalog_path.as_ptr(),
-        tag: tag.as_ptr(),
-        member: member.as_ptr(),
-        file: member_file.as_raw_handle(),
-        hash: hash.as_ptr(),
-        hash_len: len,
-        context: null(),
-        admin: admin.0,
-    };
-    let mut data = TrustData {
-        size: std::mem::size_of::<TrustData>() as u32,
-        policy: null_mut(),
-        sip: null_mut(),
-        ui: 2,
-        revocation: 0,
-        choice: 2,
-        catalog: &info,
-        action: 1,
-        state: null_mut(),
-        url: null(),
-        flags: 0x1000,
-        context: 0,
-        signature: null(),
-    };
-    // WINTRUST_ACTION_GENERIC_VERIFY_V2, represented as its little-endian GUID words.
-    let policy = [0x00aac56b, 0x11d0cd44, 0xc000c28c, 0xee95c24f];
-    let window = (-1isize) as RawHandle;
-    // SAFETY: trust structures, paths and borrowed handles are live throughout this no-UI call.
-    let status = unsafe { verify(window, &policy, &mut data) };
-    let fingerprint = (|| {
-        if status != 0 || data.state.is_null() {
-            return Ok(None);
+        let admin = Admin(admin, release);
+        let mut hash = [0u8; 32];
+        let mut len = expected_size;
+        let mut member_file = member_file;
+        member_file.rewind()?;
+        // SAFETY: valid catalog context, open member file and writable buffer of at least the requested size.
+        checked(unsafe { calculate(admin.0, member_file.as_raw_handle(), &mut len, hash.as_mut_ptr(), 0) })?;
+        if len != expected_size {
+            return Err(Failure::new(
+                ErrorCode::ToolFailed,
+                "unexpected catalog member hash length",
+            ));
         }
-        // SAFETY: provider data and its signer chain belong to the still-open verification state.
-        let information = unsafe { provider(data.state) };
-        if information.is_null() {
-            return Ok(None);
-        }
-        // SAFETY: index zero selects the primary signer of the verified catalog.
-        let Some(signer) = (unsafe { signer(information, 0, 0, 0).as_ref() }) else {
-            return Ok(None);
+        let tag = member_tag(&hash[..len as usize]);
+        let catalog_path = wide(&catalog_file.to_string_lossy());
+        let member = wide(&member_path.to_string_lossy());
+        let info = CatalogInfo {
+            size: std::mem::size_of::<CatalogInfo>() as u32,
+            version: 0,
+            catalog: catalog_path.as_ptr(),
+            tag: tag.as_ptr(),
+            member: member.as_ptr(),
+            file: member_file.as_raw_handle(),
+            hash: hash.as_ptr(),
+            hash_len: len,
+            context: null(),
+            admin: admin.0,
         };
-        if signer.certificate_count == 0 {
-            return Ok(None);
-        }
-        // SAFETY: the provider owns at least one certificate and all referenced storage until close.
-        let certificate = unsafe { signer.certificates.as_ref().and_then(|row| row.certificate.as_ref()) };
-        let Some(certificate) = certificate.filter(|cert| !cert.encoded.is_null() && cert.encoded_len != 0) else {
-            return Ok(None);
+        let mut data = TrustData {
+            size: std::mem::size_of::<TrustData>() as u32,
+            policy: null_mut(),
+            sip: null_mut(),
+            ui: 2,
+            revocation: 0,
+            choice: 2,
+            catalog: &info,
+            action: 1,
+            state: null_mut(),
+            url: null(),
+            flags: 0x1000,
+            context: 0,
+            signature: null(),
         };
-        // SAFETY: the certificate context supplies its exact encoded byte range.
-        let encoded = unsafe { std::slice::from_raw_parts(certificate.encoded, certificate.encoded_len as usize) };
-        rounds_core::sha256(encoded).map(Some)
-    })();
-    if !data.state.is_null() {
-        data.action = 2;
-        // SAFETY: close the verification state once, using the same parameters.
-        unsafe { verify(window, &policy, &mut data) };
-    }
-    Ok(fingerprint?)
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2 checks Authenticode for the UMD.
+        // DRIVER_ACTION_VERIFY adds WHQL driver policy.
+        let policy = [0x00aac56b, 0x11d0cd44, 0xc000c28c, 0xee95c24f];
+        let window = (-1isize) as RawHandle;
+        member_file.rewind()?;
+        // SAFETY: trust structures, paths and borrowed handles are live throughout this no-UI call.
+        let status = unsafe { verify(window, &policy, &mut data) } as u32;
+        let fingerprint = (|| {
+            // Preserve the leaf for a root-only policy error. Other errors may
+            // indicate invalid membership or a bad signature.
+            if !matches!(status, 0 | 0x800B_0109 | 0x800B_010D) || data.state.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: provider data and its signer chain belong to the still-open verification state.
+            let information = unsafe { provider(data.state) };
+            if information.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: index zero selects the primary signer in the live provider state.
+            let Some(signer) = (unsafe { signer(information, 0, 0, 0).as_ref() }) else {
+                return Ok(None);
+            };
+            if signer.certificate_count == 0 {
+                return Ok(None);
+            }
+            // SAFETY: the provider owns at least one certificate and all referenced storage until close.
+            let certificate = unsafe { signer.certificates.as_ref().and_then(|row| row.certificate.as_ref()) };
+            let Some(certificate) = certificate.filter(|cert| !cert.encoded.is_null() && cert.encoded_len != 0) else {
+                return Ok(None);
+            };
+            // SAFETY: the certificate context supplies its exact encoded byte range.
+            let encoded = unsafe { std::slice::from_raw_parts(certificate.encoded, certificate.encoded_len as usize) };
+            rounds_core::sha256(encoded).map(Some)
+        })();
+        if !data.state.is_null() {
+            data.action = 2;
+            // SAFETY: close the verification state once, using the same parameters.
+            unsafe { verify(window, &policy, &mut data) };
+        }
+        Ok((status, fingerprint?))
+    })
 }

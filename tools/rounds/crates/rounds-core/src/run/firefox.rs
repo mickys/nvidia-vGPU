@@ -102,9 +102,13 @@ fn checkpoint<T: Read + Write>(
     phase: &str,
     samples: &mut Vec<ActivityObservation>,
 ) -> Result<CheckpointCapture> {
+    let acquisition_error = |error| match checkpoint_error(error) {
+        Failure::Infra(reason) => Failure::Infra(format!("firefox checkpoint {phase}: {reason}")),
+        other => other,
+    };
     while Instant::now() < deadline {
         let window =
-            browser_checkpoint::observe_window(client, context.start_id, deadline).map_err(checkpoint_error)?;
+            browser_checkpoint::observe_window(client, context.start_id, deadline).map_err(acquisition_error)?;
         check_owner(&window, context)?;
         let page = &window["page"];
         if page.is_object() {
@@ -120,16 +124,19 @@ fn checkpoint<T: Read + Write>(
             }
             if page["presentation"]["phase"] == phase {
                 let capture = browser_checkpoint::capture_observed(client, context.start_id, deadline, window)
-                    .map_err(checkpoint_error)?;
+                    .map_err(acquisition_error)?;
                 check_owner(&capture.metadata["after"], context)?;
                 return Ok(capture);
             }
         }
-        samples.push(strict_firefox_adapter::sample_activity(
-            client,
-            context.start_id,
-            deadline,
-        )?);
+        samples.push(
+            strict_firefox_adapter::sample_activity(client, context.start_id, deadline).map_err(
+                |error| match error {
+                    Failure::Infra(reason) => Failure::Infra(format!("firefox checkpoint {phase}: {reason}")),
+                    other => other,
+                },
+            )?,
+        );
         std::thread::sleep(
             deadline
                 .saturating_duration_since(Instant::now())
@@ -383,6 +390,7 @@ pub fn execute<T: Read + Write>(
         },
     );
     let report_bindings = [
+        ("infra-screen.png", &[][..]),
         (
             "outcome.json",
             &[CollectorKind::FirefoxLaunchBoundary, CollectorKind::FirefoxGpuActivity][..],
@@ -438,11 +446,18 @@ pub fn execute<T: Read + Write>(
         ),
         ("native-payload.jsonl", &[CollectorKind::FirefoxGpuActivity]),
     ];
-    for (name, collectors) in report_bindings {
+    let failure_diagnostics = inventory
+        .keys()
+        .filter(|name| crate::managed_browser::diagnostic_name(name))
+        .map(|name| (name.as_str(), &[][..]));
+    for (name, collectors) in report_bindings.into_iter().chain(failure_diagnostics) {
         let Some(seal) = inventory.get(name) else { continue };
         let mut captured = input(request, name, Vec::new(), collectors);
         captured.inventory.sha256.clone_from(&seal.sha256);
         captured.inventory.bytes = seal.bytes;
+        if crate::managed_browser::diagnostic_name(name) {
+            captured.inventory.kind = if name.ends_with(".moz_log") { "log" } else { "dump" }.into();
+        }
         match std::fs::File::open(path.join(name)) {
             Ok(file) => {
                 file.take(seal.bytes + 1).read_to_end(&mut captured.bytes)?;
@@ -480,7 +495,12 @@ pub fn execute<T: Read + Write>(
         },
         |kind, sealed| {
             let judgment = match kind {
-                CollectorKind::VisibleCanvas => judge_canvas(sealed),
+                CollectorKind::VisibleCanvas => match &acquisition_failure {
+                    Some(failure) if failure.outcome == Outcome::Infra && completed.is_none() => {
+                        Ok(Judgment::new(failure.outcome, &failure.reason))
+                    }
+                    _ => judge_canvas(sealed),
+                },
                 CollectorKind::FirefoxLaunchBoundary => {
                     if context.is_none() {
                         return Ok(acquisition_failure.as_ref().map_or_else(
@@ -608,6 +628,7 @@ pub(super) fn execute_managed<T: Read + Write>(
         }
         stage(client, directory, name, &bytes)
     };
+    let mut invalid_catalog_detail = None;
     let staged = (|| {
         let catalog = package
             .artifact
@@ -644,15 +665,26 @@ pub(super) fn execute_managed<T: Read + Write>(
         let signer = reply["signer_sha256"]
             .as_str()
             .filter(|value| strict_firefox::valid_digest(value));
-        let signer = signer
-            .filter(|_| {
-                reply["boot_id"] == request.custody.boot
-                    && reply["member_path"] == member_path
-                    && reply["member_sha256"] == umd.expected_sha256
-                    && reply["catalog_sha256"] == catalog.sha256
-                    && reply["trusted_member"] == true
-            })
-            .ok_or_else(|| Failure::Invalid("Firefox catalog signer receipt mismatch".into()))?;
+        let failed_checks = [
+            ("signer_sha256", signer.is_some()),
+            ("boot_id", reply["boot_id"] == request.custody.boot),
+            ("member_path", reply["member_path"] == member_path),
+            ("member_sha256", reply["member_sha256"] == umd.expected_sha256),
+            ("catalog_sha256", reply["catalog_sha256"] == catalog.sha256),
+            ("trusted_member", strict_firefox::acceptable_catalog_member(&reply)),
+        ]
+        .into_iter()
+        .filter_map(|(name, passed)| (!passed).then_some(name))
+        .collect::<Vec<_>>();
+        let signer = match signer {
+            Some(signer) if failed_checks.is_empty() => signer,
+            _ => {
+                invalid_catalog_detail = Some(json!({
+                    "catalog_receipt": {"failed_checks": failed_checks, "reply": reply}
+                }));
+                return Err(Failure::Invalid("Firefox catalog signer receipt mismatch".into()));
+            }
+        };
         let tdh = package
             .artifact
             .files
@@ -665,7 +697,13 @@ pub(super) fn execute_managed<T: Read + Write>(
     })();
     let (catalog_path, signer, tdh, page_path) = match staged {
         Ok(staged) => staged,
-        Err(error) => return Ok((verdict(error), vec![])),
+        Err(error) => {
+            let mut judgment = verdict(error);
+            if let Some(detail) = invalid_catalog_detail {
+                judgment.detail = detail;
+            }
+            return Ok((judgment, vec![]));
+        }
     };
     let evidence_dir = std::path::PathBuf::from("runs")
         .join(&request.custody.job)
@@ -707,18 +745,8 @@ fn managed_call<T: Read + Write>(
     args: Value,
     transfers: crate::runner_client::Transfers<'_>,
 ) -> Result<Value> {
-    let budget = super::binding_budget(Instant::now(), deadline).map_err(|error| Failure::Infra(error.to_string()))?;
-    client
-        .call_bounded(op, args, budget, deadline, transfers)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidData {
-                Failure::Invalid(error.to_string())
-            } else {
-                Failure::Infra(error.to_string())
-            }
-        })?
-        .map_err(|error| match error.code {
-            ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => Failure::Invalid(error.message),
-            _ => Failure::Infra(error.message),
-        })
+    crate::managed_browser::firefox_call(client, op, args, deadline, transfers).map_err(|error| match error.code {
+        ErrorCode::DigestMismatch | ErrorCode::ProtocolMismatch => Failure::Invalid(error.message),
+        _ => Failure::Infra(error.message),
+    })
 }

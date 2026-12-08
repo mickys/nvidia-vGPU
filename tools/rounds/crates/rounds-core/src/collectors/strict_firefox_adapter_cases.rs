@@ -15,12 +15,17 @@ pub(crate) const DEVICE: &str = "PCI\\VGPU";
 
 struct Transcript {
     replies: io::Cursor<Vec<u8>>,
+    relay_timeout_at_eof: bool,
     outgoing: Rc<RefCell<Vec<u8>>>,
 }
 
 impl Read for Transcript {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.replies.read(data)
+        let n = self.replies.read(data)?;
+        if n == 0 && self.relay_timeout_at_eof {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "runner relay deadline"));
+        }
+        Ok(n)
     }
 }
 impl Write for Transcript {
@@ -69,10 +74,30 @@ impl Replies {
     }
 
     fn stop(&mut self) {
+        self.stop_with_logs(false);
+    }
+
+    fn failure_screen(&mut self) {
+        let mut png = Vec::new();
+        crate::png::write_bgrx(&mut png, 1, 1, &[0; 4]).unwrap();
+        self.payload(&png, json!({"format":"png","width":1,"height":1}));
+    }
+
+    fn stop_with_logs(&mut self, diagnostics: bool) {
         self.stream(1, b"");
         self.stream(2, b"");
-        self.plain(json!({"exit_code":0,"forced":false,"stdout_bytes":0,"stderr_bytes":0,
-            "stdout_sha256":digest(b""),"stderr_sha256":digest(b"")}));
+        let mut terminal = json!({"exit_code":0,"forced":false,"stdout_bytes":0,"stderr_bytes":0,
+            "stdout_sha256":digest(b""),"stderr_sha256":digest(b"")});
+        if diagnostics {
+            terminal["browser_evidence_dir"] = json!(JOB);
+            terminal["browser_evidence"] = json!([
+                {"name":"firefox-gpu-child.7964.moz_log","bytes":3,"sha256":digest(b"gpu")}
+            ]);
+        }
+        self.plain(terminal);
+        if diagnostics {
+            self.payload(b"gpu", json!({}));
+        }
     }
 
     fn hash(&mut self, path: &str, digest: &str, bytes: usize) {
@@ -98,7 +123,9 @@ fn fake(row: &Value, case: &str, plan: Option<(&str, u8)>) -> (Transcript, Rc<Re
         json!({"protocol":1,"runner_tool_id":"fixture","runner_sha256":DIGEST,"windows_build":"26100.1",
         "boot_id":BOOT,"session_ids":{"console":1},"work_volume":"W"}),
     );
-    transcript(fake_replies(row, case, plan, replies, JOB, DIGEST))
+    let (mut transport, outgoing) = transcript(fake_replies(row, case, plan, replies, JOB, DIGEST));
+    transport.relay_timeout_at_eof = case == "plan-module-relay-timeout";
+    (transport, outgoing)
 }
 
 fn fake_replies(
@@ -248,6 +275,24 @@ fn fake_replies(
         replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
         return replies;
     }
+    if case == "plan-module-relay-timeout" {
+        return replies;
+    }
+    if case == "plan-module-timeout" {
+        refusal(
+            replies.id,
+            ErrorCode::Timeout,
+            "managed worker request expired",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
+        replies.failure_screen();
+        replies.stop_with_logs(true);
+        replies.payload(file("kernel.etl").as_bytes(), json!({"capture_utc":journal["end"]}));
+        return replies;
+    }
     let mut observed_worker = worker;
     if matches!(case, "birth" | "plan-stale-receipt") {
         observed_worker.birth_filetime += 1;
@@ -279,9 +324,13 @@ fn fake_replies(
     }
     for (name, path) in [(UMD, UMD_PATH.into()), (COMPILER, format!("{STORE}\\{COMPILER}"))] {
         replies.hash(&path, DIGEST, 42);
-        replies.plain(json!({"boot_id":BOOT,"member_path":path,"member_sha256":DIGEST,
+        let mut receipt = json!({"boot_id":BOOT,"member_path":path,"member_sha256":DIGEST,
             "catalog_sha256":if case == "catalog" {"other"} else {catalog_digest},
-            "nt_path":format!(r"\Device\HarddiskVolume3\Driver\{name}"),"trusted_member":true,"signer_sha256":if case=="signer" {"wrong signer"} else {DIGEST}}));
+            "nt_path":format!(r"\Device\HarddiskVolume3\Driver\{name}"),"trusted_member":true,"signer_sha256":if case=="signer" {"wrong signer"} else {DIGEST}});
+        if case == "plan-test-signer" {
+            test_signer_receipt(&mut receipt);
+        }
+        replies.plain(receipt);
         if matches!(case, "catalog" | "signer") {
             replies.stop();
             replies.payload(etl, json!({"capture_utc":journal["end"]}));
@@ -291,6 +340,21 @@ fn fake_replies(
     replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"utc":"2026-11-19T19:44:09Z"}));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
+    if case == "plan-frame1-timeout" {
+        refusal(
+            replies.id,
+            ErrorCode::Timeout,
+            "managed worker request expired",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
+        replies.failure_screen();
+        replies.stop_with_logs(true);
+        replies.payload(etl, json!({"capture_utc":journal["end"]}));
+        return replies;
+    }
     if let Some((marker, webgl)) = plan {
         let abort = matches!(case, "plan-stale" | "plan-owner");
         plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 0, case);
@@ -322,6 +386,10 @@ fn fake_replies(
         )
         .write(&mut replies.bytes)
         .unwrap();
+        if case == "plan-no-launch" {
+            replies.id += 1;
+            replies.failure_screen();
+        }
         return replies;
     }
     replies.plain(after);
@@ -363,6 +431,37 @@ fn fake_replies(
 #[cfg(unix)]
 pub(crate) const CATALOG_BYTES: &[u8] = b"fixture catalog";
 
+fn test_signer_receipt(receipt: &mut Value) {
+    receipt["trusted_member"] = json!(false);
+    receipt["signer_sha256"] = json!(crate::collectors::strict_firefox::TEST_CATALOG_SIGNER);
+    receipt["trust_status"] = json!(0x800B_0109u32);
+}
+
+#[cfg(unix)]
+pub(crate) fn catalog_receipt(case: &str) -> Value {
+    let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
+        "catalog_sha256":digest(CATALOG_BYTES),"trusted_member":true,"signer_sha256":DIGEST});
+    match case {
+        "pass" => {}
+        "test-signer" => test_signer_receipt(&mut receipt),
+        "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
+        "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
+        "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
+        "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
+        "catalog-untrusted" => {
+            receipt["trusted_member"] = json!(false);
+            receipt["trust_status"] = json!(0x800B_010Du32);
+        }
+        "catalog-bad-signature" => {
+            test_signer_receipt(&mut receipt);
+            receipt["trust_status"] = json!(0x8009_6010u32); // TRUST_E_BAD_DIGEST
+        }
+        "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
+        _ => panic!("unexpected Firefox catalog case: {case}"),
+    }
+    receipt
+}
+
 #[cfg(unix)]
 pub(crate) fn append_managed(
     wire: &mut Vec<u8>,
@@ -372,33 +471,25 @@ pub(crate) fn append_managed(
     case: &str,
 ) -> u64 {
     let mut replies = Replies { bytes: Vec::new(), id };
-    if case == "pass" || case.starts_with("catalog-") {
+    let passes = matches!(case, "pass" | "test-signer");
+    if passes || case.starts_with("catalog-") {
         replies.uploaded(CATALOG_BYTES);
-        let catalog_digest = digest(CATALOG_BYTES);
-        let mut receipt = json!({"boot_id":BOOT,"member_path":UMD_PATH,"member_sha256":DIGEST,
-            "catalog_sha256":catalog_digest,"trusted_member":true,"signer_sha256":DIGEST});
-        match case {
-            "pass" => {}
-            "catalog-boot" => receipt["boot_id"] = json!("wrong boot"),
-            "catalog-path" => receipt["member_path"] = json!(r"C:\Other\osvgpu-wddm-umd.dll"),
-            "catalog-member-digest" => receipt["member_sha256"] = json!("b".repeat(64)),
-            "catalog-digest" => receipt["catalog_sha256"] = json!("b".repeat(64)),
-            "catalog-untrusted" => receipt["trusted_member"] = json!(false),
-            "catalog-signer" => receipt["signer_sha256"] = json!("malformed"),
-            _ => panic!("unexpected Firefox catalog case: {case}"),
-        }
-        replies.plain(receipt);
-        if case == "pass" {
+        replies.plain(catalog_receipt(case));
+        if passes {
             replies.uploaded(page);
             let marker = crate::run::firefox::attempt_marker(custody);
             let output_dir = format!(r"W:\rounds\tests\{}\{}\out\firefox-{marker}", custody.job, custody.test);
             replies = fake_replies(
                 &fixture(),
-                "plan-pass",
+                if case == "test-signer" {
+                    "plan-test-signer"
+                } else {
+                    "plan-pass"
+                },
                 Some((&marker, 2)),
                 replies,
                 &output_dir,
-                &catalog_digest,
+                &digest(CATALOG_BYTES),
             );
         }
     }
@@ -411,6 +502,7 @@ fn transcript(replies: Replies) -> (Transcript, Rc<RefCell<Vec<u8>>>) {
     (
         Transcript {
             replies: io::Cursor::new(replies.bytes),
+            relay_timeout_at_eof: false,
             outgoing: Rc::clone(&outgoing),
         },
         outgoing,
@@ -609,6 +701,12 @@ fn managed_exchange(case: &str) {
     assert_eq!(modules["args"]["start_id"], 5);
     assert_eq!(modules["args"]["pid"], 2536);
     assert_eq!(modules["args"]["birth_filetime"], 134395910410000000u64);
+    let module_requests = requests
+        .iter()
+        .filter(|request| request["args"]["observe"] == "modules");
+    for request in module_requests {
+        assert_module_wire_budget(request);
+    }
 }
 
 macro_rules! replay {
@@ -792,6 +890,8 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
     let (transport, outgoing) = fake(row, case, Some((&marker, webgl)));
     let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
     let state = acquisition.state;
+    let guest_dir = acquisition.attempt.guest_dir;
+    let browser_digest = acquisition.base["components"]["browsers"]["firefox"]["sha256"].clone();
     let output = state.tmp().join("published");
     let retained_etl = acquisition.attempt.evidence_dir.join("kernel.etl");
     let original_etl = row["trace"]["kernel.etl"].as_str().unwrap().as_bytes();
@@ -875,6 +975,33 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             assert_eq!(judgment.outcome, Outcome::Invalid, "{}", judgment.reason);
             assert!(judgment.reason.contains("worker"), "{}", judgment.reason);
         }
+        "plan-module-relay-timeout" => {
+            assert_eq!(judgment.outcome, Outcome::Infra);
+            assert!(
+                judgment
+                    .reason
+                    .starts_with("runner relay deadline: firefox desktop modules after ")
+            );
+            assert!(judgment.reason.contains("runner budget"));
+        }
+        "plan-module-timeout" | "plan-frame1-timeout" => {
+            assert_eq!(judgment.outcome, Outcome::Infra, "{}", judgment.reason);
+            let stage = if case == "plan-module-timeout" {
+                "firefox desktop modules"
+            } else {
+                "firefox checkpoint frame1"
+            };
+            assert!(judgment.reason.contains(stage), "{}", judgment.reason);
+            assert!(judgment.reason.contains("runner budget"), "{}", judgment.reason);
+            assert_eq!(canvas["judgment"]["reason"], judgment.reason);
+            let scope = output.join(format!("evidence/tests/{}/qualification/2", custody.test));
+            let png = std::fs::read(scope.join("infra-screen.png")).unwrap();
+            assert_eq!(crate::png::dimensions(&png).unwrap(), (1, 1));
+            assert_eq!(
+                std::fs::read(scope.join("firefox-gpu-child.7964.moz_log")).unwrap(),
+                b"gpu"
+            );
+        }
         "plan-no-launch" => {
             assert_eq!(judgment.outcome, Outcome::Infra);
             assert_eq!(launch["judgment"]["outcome"], "infra");
@@ -904,6 +1031,16 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             _ => None,
         })
         .collect();
+    if case.starts_with("plan-module-") {
+        let modules = requests
+            .iter()
+            .find(|request| request["args"]["observe"] == "modules")
+            .unwrap();
+        assert_module_wire_budget(modules);
+        if case == "plan-module-relay-timeout" {
+            assert_eq!(requests.last(), Some(modules));
+        }
+    }
     let starts: Vec<_> = requests
         .iter()
         .filter(|request| request["args"]["action"] == "start" && request["op"] == "exec")
@@ -913,13 +1050,24 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
         "{source}?webgl={webgl}&capture=firefox&run={}",
         firefox::attempt_marker(&custody)
     );
-    assert_eq!(starts[0]["args"]["args"], json!([args]));
+    let start = &starts[0]["args"];
+    let lifetime = start["lifetime_ms"].as_u64().unwrap();
+    assert!((1..=120_000).contains(&lifetime));
+    assert_eq!(
+        *start,
+        json!({"action":"start","browser":"firefox","expected_sha256":browser_digest,
+            "lifetime_ms":lifetime,"path":BROWSER_PATH,"args":[args],"env":{},"cwd":guest_dir,
+            "session":"interactive","stdin":null})
+    );
     assert_eq!(
         requests
             .iter()
             .filter(|request| request["args"]["observe"] == "invoke")
             .count(),
-        usize::from(case != "plan-stale-receipt")
+        usize::from(!matches!(
+            case,
+            "plan-stale-receipt" | "plan-module-timeout" | "plan-module-relay-timeout"
+        ))
     );
 }
 
@@ -937,5 +1085,39 @@ replay!(
     qualification_registry_stale_receipt: "plan-stale-receipt",
     qualification_registry_owner: "plan-owner",
     qualification_registry_launch_required: "plan-no-launch",
+    qualification_registry_module_timeout_evidence: "plan-module-timeout",
+    qualification_registry_module_relay_deadline: "plan-module-relay-timeout",
+    qualification_registry_checkpoint_timeout_evidence: "plan-frame1-timeout",
     qualification_registry_activity_required: "plan-no-activity",
 );
+
+fn assert_module_wire_budget(request: &Value) {
+    let ms = request["timeout_ms"].as_u64().unwrap();
+    // Allow time to construct and serialize the request after picking the deadline.
+    assert!(
+        (14_800..=15_000).contains(&ms),
+        "unexpected module wire budget: {ms} ms"
+    );
+}
+
+#[test]
+fn firefox_module_poll_with_51_ms_left_still_gets_its_full_request_budget() {
+    let start = Instant::now();
+    let readiness = start + Duration::from_secs(15);
+    let work = start + Duration::from_secs(100);
+    let late = readiness - Duration::from_millis(51);
+    assert_eq!(
+        super::module_request_deadline(start, readiness, work).unwrap() - start,
+        Duration::from_secs(17)
+    );
+    assert_eq!(
+        super::module_request_deadline(late, readiness, work).unwrap() - late,
+        Duration::from_secs(17)
+    );
+    assert!(matches!(super::module_request_deadline(readiness, readiness, work),
+        Err(Failure::Infra(reason)) if reason.contains("readiness window")));
+    assert!(
+        matches!(super::module_request_deadline(late, readiness, late + Duration::from_millis(51)),
+        Err(Failure::Infra(reason)) if reason.contains("insufficient attempt budget"))
+    );
+}

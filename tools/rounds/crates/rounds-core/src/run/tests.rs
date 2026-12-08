@@ -408,15 +408,18 @@ impl Write for Replay<'_> {
                     assert_eq!(args["sha256"], crate::sha256(FIREFOX_PAGE)?);
                 }
                 if request["op"] == "exec" && args["action"] == "start" {
-                    assert_eq!(args["path"], firefox_fixture::BROWSER_PATH);
-                    assert_eq!(args["expected_sha256"], FIREFOX_BROWSER_DIGEST);
-                    assert_eq!(args["env"]["ROUNDS_OUT_DIR"], out);
-                    assert_eq!(args["browser"], "firefox");
+                    let lifetime = args["lifetime_ms"].as_u64().unwrap();
+                    assert!((1..=120_000).contains(&lifetime));
                     let url = format!(
                         "file:///{}/angle.html?webgl=2&capture=firefox&run={marker}",
                         directory.replace(char::from(92), "/")
                     );
-                    assert_eq!(args["args"], json!([url]));
+                    assert_eq!(
+                        *args,
+                        json!({"action":"start","browser":"firefox","path":firefox_fixture::BROWSER_PATH,
+                            "expected_sha256":FIREFOX_BROWSER_DIGEST,"lifetime_ms":lifetime,"args":[url],
+                            "env":{},"cwd":directory,"session":"interactive","stdin":null})
+                    );
                     self.calls.lock().unwrap().push("firefox-start".into());
                 }
             } else if let Some(selector @ ("window-drag" | "flip-arm" | "flip-logon" | "flip-diagnostics")) =
@@ -2009,14 +2012,15 @@ collectors = ["dwm_soak"]
 
     let calls = fake.calls.lock().unwrap();
     if let Case::Firefox(case) = case {
+        let passes = matches!(case, "pass" | "test-signer");
         assert_eq!(
             calls.iter().filter(|op| *op == "firefox-start").count(),
-            usize::from(case == "pass")
+            usize::from(passes)
         );
         assert!(!calls.iter().any(|op| op == "acquire"));
         let uploads = calls.iter().filter(|op| *op == "put").count();
         let reason = match case {
-            "pass" => {
+            "pass" | "test-signer" => {
                 assert!(uploads >= 2);
                 assert_eq!(calls.iter().filter(|op| *op == "firefox-render").count(), 1);
                 "both workload readbacks passed"
@@ -2047,7 +2051,22 @@ collectors = ["dwm_soak"]
         assert_eq!(report["custody"]["attempt"], 1);
         assert_eq!(report["custody"]["job"], fixture.job_id);
         assert_eq!(report["judgment"]["reason"], reason);
-        if case == "pass" {
+        if case.starts_with("catalog-") {
+            let failed = match case {
+                "catalog-boot" => "boot_id",
+                "catalog-path" => "member_path",
+                "catalog-member-digest" => "member_sha256",
+                "catalog-digest" => "catalog_sha256",
+                "catalog-untrusted" | "catalog-bad-signature" => "trusted_member",
+                "catalog-signer" => "signer_sha256",
+                _ => panic!("unexpected Firefox catalog case: {case}"),
+            };
+            assert_eq!(
+                report["judgment"]["detail"]["catalog_receipt"],
+                json!({"failed_checks": [failed], "reply": firefox_fixture::catalog_receipt(case)})
+            );
+        }
+        if passes {
             let sealed = |name| -> Value {
                 let relative = format!("evidence/tests/{FIREFOX_TEST}/qualification/1/{name}");
                 assert!(written.evidence.iter().any(|entry| entry.path == relative));
@@ -2239,12 +2258,14 @@ fn repository_dwm_and_paint_select_approved_artifacts() {
 fn firefox_ordinary_manifest_dispatch() {
     for (case, status, test, collectors) in [
         ("pass", Status::Pass, TestStatus::Pass, 3),
+        ("test-signer", Status::Pass, TestStatus::Pass, 3),
         ("no-pin", Status::Infra, TestStatus::Infra, 0),
         ("catalog-boot", Status::Invalid, TestStatus::Invalid, 0),
         ("catalog-path", Status::Invalid, TestStatus::Invalid, 0),
         ("catalog-member-digest", Status::Invalid, TestStatus::Invalid, 0),
         ("catalog-digest", Status::Invalid, TestStatus::Invalid, 0),
         ("catalog-untrusted", Status::Invalid, TestStatus::Invalid, 0),
+        ("catalog-bad-signature", Status::Invalid, TestStatus::Invalid, 0),
         ("catalog-signer", Status::Invalid, TestStatus::Invalid, 0),
         ("bad-artifact", Status::Invalid, TestStatus::Invalid, 0),
     ] {

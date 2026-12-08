@@ -54,7 +54,10 @@ pub fn lock(path: &Path, timeout: Duration, cancelled: &impl Fn() -> bool) -> io
 
 pub fn check_cancel(cancelled: &impl Fn() -> bool) -> io::Result<()> {
     if cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "host command cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "host command cancelled: stdin EOF",
+        ));
     }
     Ok(())
 }
@@ -205,11 +208,17 @@ pub(super) fn no_open_round(state: &Ledger, reason: &str) -> io::Result<()> {
     }
 }
 
+const EDI_GC_HINT: &str = concat!(
+    "run rounds host gc --apply on Edi via ",
+    "ssh edi /usr/local/libexec/rounds/current/rounds host --json --stdin-argv",
+    " (send [\"gc\",\"--apply\"] and keep stdin open)",
+);
+
 pub fn builder_preflight(state: &Ledger) -> io::Result<()> {
     no_open_round(state, "a round is open; the builder borrows a slot mdev")?;
     if let Some((id, _)) = state.iter().find(|(_, record)| super::pending_build(record)) {
         return Err(refuse(format!(
-            "{id} still owns builder files; run gc --apply once c00 is shut off"
+            "{id} still owns builder files; once c00 is shut off, {EDI_GC_HINT}"
         )));
     }
     Ok(())
@@ -606,7 +615,7 @@ pub fn audit(root: &Path, commands: &mut impl Commands) -> io::Result<std::colle
                 "unfinished"
             };
             findings.insert(format!(
-                "{label} build: {id} (builder state: {builder}; run gc --apply once c00 is shut off)"
+                "{label} build: {id} (builder state: {builder}; once c00 is shut off, {EDI_GC_HINT})"
             ));
         }
     }
@@ -922,7 +931,7 @@ pub(super) fn prepare_build(
         .iter()
         .any(|path| path.symlink_metadata().is_ok())
     {
-        return Err(refuse("leftover builder state; run gc --apply"));
+        return Err(refuse(format!("leftover builder state; {EDI_GC_HINT}")));
     }
     let gib = 1u64 << 30;
     let amount = |key| {

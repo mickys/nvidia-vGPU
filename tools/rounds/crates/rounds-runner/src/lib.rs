@@ -417,6 +417,16 @@ fn managed_exec(
             {
                 return Err(bad("invalid managed browser start"));
             }
+            let valid_args = match args.browser {
+                Browser::Firefox => {
+                    matches!(args.args.as_slice(), [url] if url.starts_with("file:///") && !url.contains('\0'))
+                }
+                Browser::Edge => rounds_core::edge_desktop::valid_launch_args(&args.args),
+            };
+            // Only the runner supplies browser process environment and policy.
+            if !args.env.is_empty() || !valid_args {
+                return Err(bad("expected one local browser workload URL"));
+            }
             platform
                 .browser_start(id, args, received, timeout)
                 .map(|launcher| json!(launcher))

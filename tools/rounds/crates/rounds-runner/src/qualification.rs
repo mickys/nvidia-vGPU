@@ -38,6 +38,12 @@ fn edge_window_receipt_contains_physical_bounds_and_dpi() {
     assert_eq!(receipt["dpi_awareness"], 2);
 }
 
+/// Retain the same FILETIME precision used by the independent launch receipt.
+pub fn firefox_owner_created_utc(birth_filetime: u64) -> Result<String, Failure> {
+    rounds_core::collectors::ci_bookmark::filetime_utc(birth_filetime)
+        .ok_or_else(|| mismatch("invalid Firefox owner FILETIME"))
+}
+
 pub fn engine_sample(text: &str) -> Result<Value, Failure> {
     let mut rows = text.lines().filter(|line| line.starts_with('"') && line.ends_with('"'));
     let fields = |line: &str| {
@@ -160,5 +166,31 @@ pub fn verify_window_owner(
 
 pub fn fresh_profile(path: &std::path::Path) -> Result<(), Failure> {
     std::fs::create_dir(path)?;
+    Ok(())
+}
+
+/// Firefox's strict module receipt measures only the two bound package DLLs.
+pub fn firefox_package_module(name: &std::ffi::OsStr) -> bool {
+    ["osvgpu-wddm-umd.dll", "osvgpu-shader-compiler.dll"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+}
+
+pub fn fresh_firefox_profile(path: &std::path::Path) -> Result<(), Failure> {
+    use std::io::Write as _;
+    fresh_profile(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path.join("user.js"))?
+        .write_all(
+            br#"user_pref("browser.aboutwelcome.enabled", false);
+user_pref("startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+"#,
+        )?;
     Ok(())
 }

@@ -88,6 +88,10 @@ impl Platform for Fixture {
         timeout: Duration,
     ) -> Result<BrowserLauncher, Failure> {
         assert_eq!(args.browser, Browser::Firefox);
+        assert_eq!(args.path, FIREFOX_IMAGE);
+        assert_eq!(args.args, [FIREFOX_URL]);
+        assert_eq!(args.cwd, FIREFOX_CWD);
+        assert!(args.env.is_empty());
         assert!(received.elapsed() < timeout);
         assert_eq!(timeout, Duration::from_secs(1));
         assert_eq!(args.lifetime_ms, 10_000);
@@ -1041,13 +1045,41 @@ fn interactive_exec_followed_by_typed_screenshot() {
     });
 }
 
+const FIREFOX_URL: &str = "file:///W:/rounds/media/job/firefox-attempt/angle.html?webgl=2&capture=firefox&run=0123456789abcdef0123456789abcdef";
+const FIREFOX_IMAGE: &str = r"C:\Program Files\Mozilla Firefox\firefox.exe";
+const FIREFOX_CWD: &str = r"W:\rounds\media\job\firefox-attempt";
+
 fn firefox_start() -> Value {
-    let mut args = exec_args("interactive", Value::Null);
-    args["action"] = json!("start");
-    args["browser"] = json!("firefox");
-    args["expected_sha256"] = json!("ab".repeat(32));
-    args["lifetime_ms"] = json!(10000);
-    args
+    rounds_core::managed_browser::firefox_start_request(
+        FIREFOX_IMAGE,
+        &"ab".repeat(32),
+        10_000,
+        &[FIREFOX_URL.into()],
+        FIREFOX_CWD,
+    )
+}
+
+#[test]
+fn managed_browser_rejects_caller_environment_and_non_workload_args() {
+    let (host, mut guest) = pair();
+    std::thread::scope(|scope| {
+        scope.spawn(move || serve(&mut guest, &hello(), &mut Fixture::default()).unwrap());
+        let mut client = Client::connect(host, "host", |_| Ok(())).unwrap();
+        for (field, replacement) in [
+            ("env", json!({"ROUNDS_OUT_DIR":r"W:\rounds\tests\job\out"})),
+            ("args", json!([FIREFOX_URL, "-profile"])),
+            ("args", json!(["https://example.invalid/angle.html"])),
+        ] {
+            let mut request = firefox_start();
+            request[field] = replacement;
+            let refusal = client
+                .call("exec", request, 1000, Transfers::default(), |_| Ok(()))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::BadRequest);
+            assert_eq!(refusal.message, "expected one local browser workload URL");
+        }
+    });
 }
 
 #[test]
