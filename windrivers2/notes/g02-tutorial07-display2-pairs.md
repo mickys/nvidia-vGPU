@@ -72,13 +72,14 @@ does not identify a compositor frame or physical scanout.
 
 The existing marked round51 collector is sufficient for pixel capture.
 Build using the pinned SDK Samples and DirectXMath repositories, MinGW
-and the retained round46/47/51 inputs. The builder verifies its retained
+and the retained round46/47/51 inputs. Supply the [Wine variant diffs](g01-tutorial07-paired-frames.md#round51-collector-build).
+The builder verifies its retained
 patches and headers and emits separate native and software executables.
 
 ```sh
-windrivers2/tools/build_tutorial07_paired_capture.sh \
-  /tmp/g02-sdk-344 /tmp/g02-dxmath-344 /mnt/data \
-  /root/.t3/qualification-artifacts /var/tmp/tutorial07-collector-new
+osvgpu-gen build-tutorial07-paired-capture \
+  "$sdk_git" "$directxmath_git" "$legacy_evidence" "$qualification_artifacts" \
+  "$wine_patches" "$new_output"
 ```
 
 For a separately authorized native replay on an already qualified

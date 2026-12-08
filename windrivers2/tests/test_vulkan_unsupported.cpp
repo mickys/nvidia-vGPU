@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Commands the shipped ICD (Vulkan 1.0) must not resolve. The commands and the
 // extensions that provide them come from vk.xml through
-// tools/gen_vulkan_unsupported.py (vulkan_unsupported_table.inc). It extends
+// osvgpu-gen vulkan-unsupported (vulkan_unsupported_table.inc). It extends
 // the lookup and refusal checks of test_vulkan_dynamic_state.cpp from three
 // hand-listed extensions to a generated table.
 //

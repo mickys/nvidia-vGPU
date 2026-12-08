@@ -2823,12 +2823,12 @@ unchanged:
 ```make
 OSVGPU_GEN ?=
 vulkan-unsupported-table:
-	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+	$(or $(OSVGPU_GEN),osvgpu-gen) vulkan-unsupported "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
 vulkan-unsupported-table-check:
-	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-unsupported,python3 tools/gen_vulkan_unsupported.py) --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
+	$(or $(OSVGPU_GEN),osvgpu-gen) vulkan-unsupported --check "$(VK_REGISTRY)" tests/vulkan_unsupported_commands.txt $(VULKAN_UNSUPPORTED_TABLE)
 $(VULKAN_CATALOG_TABLE): ...unchanged prerequisites...
 	@mkdir -p "$(@D)"
-	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-catalog-sweep,python3 -B tools/gen_vulkan_catalog_sweep.py) nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
+	$(or $(OSVGPU_GEN),osvgpu-gen) vulkan-catalog-sweep nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
 $(BUILD)/production_gl_fragment.h: ...unchanged prerequisites...
 	$(WDDM_PACKAGE_TOOL) gl-fragment --source "$<" --output "$@"
 $(BUILD)/vulkan-icd-argv.record: FORCE

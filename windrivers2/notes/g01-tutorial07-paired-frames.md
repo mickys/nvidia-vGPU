@@ -43,14 +43,15 @@ data exits 1, and invalid CLI usage exits 2.
 
 Build offline with the local DirectX SDK Samples and DirectXMath Git
 repositories, the retained G02 evidence and the G01 qualification archives.
-The script extracts the pinned revisions and regenerates the COFF resource.
+The builder extracts the pinned revisions and regenerates the COFF resource.
 It uses the historical .345 staging header and the round46 collector patch.
 The repository's render-readback patch implements a later, different staging
 diagnostic. The small round46 base patch restores the older source changes.
 
 ```sh
-windrivers2/tools/build_tutorial07_paired_capture.sh \
-  "$sdk_git" "$directxmath_git" "$legacy_evidence" "$qualification_artifacts" "$new_output"
+osvgpu-gen build-tutorial07-paired-capture \
+  "$sdk_git" "$directxmath_git" "$legacy_evidence" "$qualification_artifacts" \
+  "$wine_patches" "$new_output"
 ```
 
 The legacy evidence directory contains `g02-344` and `g02-345-output`.
@@ -60,6 +61,14 @@ The qualification root contains `G01-round46`, `G01-round47` and
 clean and interruption builds. Only the Wine sources receive the software
 adapter and client-size overrides. Only the interruption builds respond to
 `ROUND51_TEST_SITE`. The runtime shader and DDS are under `sample/`.
+
+The Wine patch directory supplies three unified diffs with `a/` and `b/`
+paths. `wine-clean.patch` applies the round47 adaptation to the marked
+native source. `wine-base-interrupt.patch` applies the round47 adaptation
+and round51 interruption changes to the round46 control.
+`wine-interrupt.patch` applies the round51 interruption changes to the
+Wine clean source. Export these diffs from the retained variant sources
+or the archived transforms before invoking the builder.
 
 The output's parent directory must exist. The builder stages files in a
 private sibling directory and publishes the whole tree with a no-replace

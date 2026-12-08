@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0 OR MIT
 Excerpt of xml/vk.xml, header version 369, from github.com/KhronosGroup/Vulkan-Docs
 (main branch, file SHA-256 d564790fd4580c2be3fd01e68d134df6e5210feb555f9445586105469248fe76,
 read 2026-11-27): only what the pinned registry (header version 363) lacks for names
-in vulkan_unsupported_commands.txt. tools/gen_vulkan_unsupported.py adds an entry
+in vulkan_unsupported_commands.txt. osvgpu-gen vulkan-unsupported adds an entry
 only when the registry it is given does not have it.
 -->
 <registry>

@@ -1,6 +1,6 @@
 # Commands the shipped ICD (API 1.0) must not resolve: every command that only
 # unadvertised extensions provide, and core 1.1-1.4 names. Input of
-# tools/gen_vulkan_unsupported.py.
+# osvgpu-gen vulkan-unsupported.
 vkCreateSamplerYcbcrConversion
 vkDestroySamplerYcbcrConversion
 vkCmdPipelineBarrier2

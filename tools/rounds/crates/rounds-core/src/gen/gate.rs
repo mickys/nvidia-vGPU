@@ -2,10 +2,8 @@ use super::{GENERATORS, GenError, Generator, Inputs, Kind, Row, VK_XML, digest, 
 use serde::Serialize;
 use std::fs;
 use std::io;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -106,104 +104,30 @@ pub fn generated(tree: &Path, toolchains: &Path, toolchain: &str, evidence: &Pat
     report(evidence, outputs)
 }
 
-/// Compares generators with legacy implementations or recordings.
+/// Compares the GL fragment generator with its recorded fixture; the Vulkan
+/// generators use recorded parity fixtures after cutover.
 pub fn gen_parity(
     tree: &Path,
-    toolchains: &Path,
-    toolchain: &str,
-    scratch: &Path,
+    _toolchains: &Path,
+    _toolchain: &str,
+    _scratch: &Path,
     evidence: &Path,
 ) -> Result<u8, GenError> {
-    let verified = toolchain_gate(toolchains, toolchain);
-    let mut outputs = Vec::new();
-    for row in GENERATORS.iter() {
-        if row.name == "gl-fragment" && !tree.join(row.legacy).is_file() {
-            let fixture = tree.join("tools/rounds/tests/fixtures/gen/gl-fragment/output");
-            let expected = fs::read(fixture.join("expected"))
-                .map(Some)
-                .map_err(|error| error.to_string());
-            let actual = generated_bytes(
-                row,
-                Inputs::GlFragment {
-                    source: fixture.join("fragment.cpp"),
-                },
-            );
-            outputs.push(compare(row, expected, actual, false));
-            continue;
-        }
-        let Some(inputs) = fixed_inputs(row.name, tree) else {
-            continue;
-        };
-        let (expected, actual) = match &verified {
-            Ok(()) => (legacy(row, &inputs, tree, scratch), generated_bytes(row, inputs)),
-            Err(error) if !matches!(inputs, Inputs::GlFragment { .. }) => (Ok(None), Err(GenError::input(error))),
-            Err(_) => (legacy(row, &inputs, tree, scratch), generated_bytes(row, inputs)),
-        };
-        outputs.push(compare(row, expected, actual, true));
-    }
-    report(evidence, outputs)
-}
-
-fn legacy(row: &Row, inputs: &Inputs, tree: &Path, scratch: &Path) -> Result<Option<Vec<u8>>, String> {
-    let directory = scratch.join("gen-parity").join(row.name);
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let output = directory.join("legacy");
-    if let Err(error) = fs::remove_file(&output)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error.to_string());
-    }
-    let stderr = directory.join("legacy.stderr");
-    let mut command = Command::new("python3");
-    command
-        .args([Path::new("-B"), &tree.join(row.legacy)])
-        .current_dir(tree.join("windrivers2"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&stderr).map_err(|error| error.to_string())?)
-        .process_group(0);
-    match inputs {
-        Inputs::VulkanUnsupported { xml, commands } => {
-            command.args([xml, commands, &output]);
-        }
-        Inputs::VulkanCatalogSweep {
-            xml,
-            supplement,
-            catalog,
-        } => {
-            command.args([catalog, xml, supplement, &output]);
-        }
-        Inputs::GlFragment { source } => {
-            command.args([Path::new("--source"), source, Path::new("--output"), &output]);
-        }
-        Inputs::VulkanIcdArgv { .. } => return Err("argv generator has no file inputs".into()),
-    }
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            if status.success() {
-                return fs::read(&output).map(Some).map_err(|error| error.to_string());
-            }
-            let message = fs::read_to_string(stderr).map_err(|error| error.to_string())?;
-            return Err(comparable_message(&message).into());
-        }
-        if start.elapsed() >= TIMEOUT {
-            let _ = crate::sys_unix::kill_group(child.id() as i32, libc::SIGKILL);
-            let _ = child.wait();
-            return Err("legacy generator timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn comparable_message(stderr: &str) -> &str {
-    let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
-    if let Some(message) = stderr.strip_prefix("gen_vulkan_unsupported: ") {
-        return message;
-    }
-    let last = stderr.lines().last().unwrap_or("");
-    last.split_once(": ").map_or(last, |(_, message)| message)
+    let row = GENERATORS
+        .iter()
+        .find(|row| row.name == "gl-fragment")
+        .ok_or(GenError::Canonical)?;
+    let fixture = tree.join("tools/rounds/tests/fixtures/gen/gl-fragment/output");
+    let expected = fs::read(fixture.join("expected"))
+        .map(Some)
+        .map_err(|error| error.to_string());
+    let actual = generated_bytes(
+        row,
+        Inputs::GlFragment {
+            source: fixture.join("fragment.cpp"),
+        },
+    );
+    report(evidence, vec![compare(row, expected, actual, false)])
 }
 
 #[cfg(all(test, target_os = "linux"))]

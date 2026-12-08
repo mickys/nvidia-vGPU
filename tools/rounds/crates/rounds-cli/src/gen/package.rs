@@ -12,6 +12,8 @@ mod media;
 #[cfg(target_os = "linux")]
 mod release;
 #[cfg(target_os = "linux")]
+mod tutorial07;
+#[cfg(target_os = "linux")]
 mod wow64;
 
 pub(super) fn run(args: &[OsString]) -> Option<u8> {
@@ -39,6 +41,8 @@ pub(super) fn run(args: &[OsString]) -> Option<u8> {
             verify_exports(Path::new(dll), DriverExports::Wow64Umd)
         }
         ("check-umd-exports", [flag, dll]) if flag == "--icd" => verify_exports(Path::new(dll), DriverExports::Icd),
+        #[cfg(target_os = "linux")]
+        ("build-tutorial07-paired-capture", options) => tutorial07::build(options),
         ("check-wddm-media", [inf]) => media::check(Path::new(inf)),
         ("verify-vulkan-argv", [receipt]) => fs::read(receipt).and_then(|bytes| {
             read_vulkan_icd_argv(&bytes).map_err(io::Error::other)?;
