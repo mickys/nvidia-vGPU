@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-dcomp-device"
+program = "test_d3d11_dcomp_device.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 300
+risk = "user-mode"
+judged = ["^SUMMARY cases=15 failures=0$", "^RESULT dcomp device PASS$"]
+cards = [586]
+cold = false
+steps = []
+collectors = []

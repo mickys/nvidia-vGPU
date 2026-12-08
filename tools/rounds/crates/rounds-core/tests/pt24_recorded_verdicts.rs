@@ -36,6 +36,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",
     "wddm-same-boot-restart-adopt",
+    // Edge GPU-process start repro awaiting its first native capture on card #586.
+    "d3d11-dcomp-device",
 ];
 
 const RECORDINGS: &[Recording] = &[

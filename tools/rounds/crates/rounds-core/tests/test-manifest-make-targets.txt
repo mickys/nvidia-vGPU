@@ -50,6 +50,7 @@ test_d3d11_bgra_vertex.exe
 test_d3d11_byte_targets.exe
 test_d3d11_byte_textures.exe
 test_d3d11_cube_readback.exe
+test_d3d11_dcomp_device.exe
 test_d3d11_default_sampler.exe
 test_d3d11_device_cycle.exe
 test_d3d11_dynamic_buffers.exe
