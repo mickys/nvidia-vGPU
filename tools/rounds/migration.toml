@@ -839,11 +839,12 @@ path = "windrivers2/tools/check_miniport_sections.py"
 kind = "py"
 lines = 41
 purpose = "Require memory access flags on every nonempty miniport PE section."
-callers = ["make:wddm-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "WDDM package PE-section check. Offline port in PT-39/PT-39-8.handoff.md; pending PT-09 package integration."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q1 (ported): `osvgpu-gen check-miniport-sections` in `rounds-cli/src/gen/package.rs`, called by `wddm-package` and backed by `rounds-core/src/build/miniport_sections.rs`"
 
 [[script]]
 path = "windrivers2/tools/check_nvos_placeholders.sh"
@@ -909,11 +910,12 @@ path = "windrivers2/tools/check_umd_exports.py"
 kind = "py"
 lines = 61
 purpose = "Verify required graphics-driver exports for UMD, WoW64 and ICD outputs."
-callers = ["import:windrivers2/tools/package_wddm_wow64.py", "make:wddm-package", "make:wddm-umd-wow64", "make:wgl-extension-package"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "driver package export validation. Offline transcript verdict port in PT-39/PT-39-8.handoff.md. Pending PT-09 package integration and PT-07 pinned inspector."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q1 (ported): `osvgpu-gen check-umd-exports [--wow64|--icd]` in `rounds-cli/src/gen/package.rs`, shared with the existing WoW64 packager, backed by `rounds-core/src/build/driver_exports.rs` and the toolchain's LLVM inspector"
 
 [[script]]
 path = "windrivers2/tools/check_wddm_media.py"
@@ -970,11 +972,12 @@ path = "windrivers2/tools/configure_windows_compiler.py"
 kind = "py"
 lines = 168
 purpose = "Configure a dedicated Mesa cross build for the Windows shader compiler."
-callers = ["doc:windrivers2/PLAN.md", "doc:windrivers2/tests/browser/README.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Windows Mesa compiler build configuration. Evidence: attach_and_full_preserve_legacy_target_and_setup_contract and standalone_archive_patch_meson_and_definitions_are_deterministic (11e0bf5ef) cover private cross setup; b3c0d185d completes backend pin checks."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q1 (verified): `rounds toolchain mesa-prepare --mode standalone/full` in `rounds-cli/src/toolchain/mesa.rs`, documented in the browser test README"
 
 [[script]]
 path = "windrivers2/tools/correlate_present_phase.py"
@@ -1111,11 +1114,12 @@ path = "windrivers2/tools/extract_gl_fragment.py"
 kind = "py"
 lines = 20
 purpose = "Extract the production concatenated HLSL fragment for compiler-only fixtures."
-callers = ["make:$(BUILD)/production_gl_fragment.h"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "GL fragment fixture build step"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q1 (ported): `osvgpu-gen gl-fragment` in `rounds-cli/src/gen.rs`, used directly by the Makefile and backed by `rounds-core/src/gen/gl_fragment.rs`. `gen-parity` reads the recorded fixture after the script is removed."
 
 [[script]]
 path = "windrivers2/tools/fixtures/verify_wgl_identity.py"
@@ -1298,11 +1302,12 @@ path = "windrivers2/tools/record_vulkan_argv.py"
 kind = "py"
 lines = 20
 purpose = "Serialize exact Vulkan ICD compiler argument tokens in a hex receipt."
-callers = ["make:$(BUILD)/vulkan-icd-argv.record"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Vulkan ICD build argument receipt"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q1 (ported): `osvgpu-gen vulkan-icd-argv` in `rounds-cli/src/gen.rs`, used directly by the Makefile and backed by `rounds-core/src/gen/vulkan_icd_argv.rs`"
 
 [[script]]
 path = "windrivers2/tools/recover_desktop_paint.py"
