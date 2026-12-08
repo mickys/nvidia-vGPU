@@ -55,3 +55,7 @@ NVRM Xid.
 The Rust `trace_reports::reason14_report` collector takes decoded DxgKrnl and
 kernel process events plus the process names observed during capture. It
 counts scheduler errors by reason and process and reports terminal devices.
+
+The managed test named reason14-console brackets five interactive console
+launches with a DxgKrnl and Kernel-Process trace. The test records the console
+hosts and display device status in stdout and preserves reason14.etl as evidence.

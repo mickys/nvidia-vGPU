@@ -82,7 +82,7 @@ In the boot where the driver had just been hot-installed, this test and
 passed after a cold boot. The cause was not examined.
 
 **Three cold boots with OSVGPU as the only display**, probed with
-`tools/desktop_baseline/desktop-probe.ps1` (taskbar `WM_NULL`, 1 s limit; eight
+the legacy desktop baseline probe (taskbar `WM_NULL`, 1 s limit; eight
 Start open/close cycles):
 
 | | boot 1 | boot 2 | boot 3 |
@@ -110,3 +110,8 @@ Start open/close cycles):
   legal D3D state meaning the default sampler) and an SRV slot the shader
   declares but nothing is bound to are still refused; such draws are now dropped.
 - Three boots on one slot. No long soak.
+
+The managed tests named desktop-baseline-watch and desktop-baseline-load emit
+desktop JSONL in their stdout evidence. The system-sampler test emits process
+and counter JSONL from the SYSTEM session. The desktop baseline collector
+accepts those JSONL streams.

@@ -845,6 +845,9 @@ impl Windows {
                         "128".into(),
                     ]);
                 }
+                if name.starts_with("OSVGPU-reason14-") {
+                    args.extend(["-bs", "1024", "-nb", "64", "256", "-max", "512"].map(str::to_owned));
+                }
                 for Provider { guid, level, keywords } in providers {
                     let keywords = if let Some(mask) = keywords.as_u64() {
                         format!("0x{mask:x}")

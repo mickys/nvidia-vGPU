@@ -4012,6 +4012,14 @@ guest: its tests use recorded stdout (PT-23-2's fixture and probe output recorde
 `trace:<profile>` steps start an ETW session before the test and stop it after the test (9.4 `trace`). The `.etl`
 file becomes evidence of kind `trace`.
 
+The reason14 trace profile is the last step of an executable test. It starts
+after preconditions and reference capture, and stops after the executable
+returns, including on an exec refusal with the runner still connected. It
+records DxgKrnl at level 4 with all keywords and Kernel-Process at level 4
+with process-lifetime keyword 0x10. The executable's verdict remains separate
+from the trace contents.
+
+
 **Prerequisite run in the same boot (v7, review PT-01-6 R5; PT-20-1 review finding 1).**
 
 - `run:<name>`: before this test, in the same boot, job and session, the runner runs manifest `<name>`'s `program`

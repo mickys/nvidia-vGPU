@@ -307,7 +307,7 @@ trace does not show which target a draw uses.
 
 **Edge itself drew on the vGPU only with the variable** (second boot, no other window open; flags `--use-angle=d3d11
 --ignore-gpu-blocklist --disable-features=msEdgeWelcomePage,SkiaGraphite,CalculateNativeWinOcclusion
---disable-gpu-sandbox --force-color-profile=srgb`, one run each by `tools/check_desktop_browser.ps1`):
+--disable-gpu-sandbox --force-color-profile=srgb`, one run each with the legacy Edge visible-pixel probe):
 
 - With it: **PASS, 10 of 10 screen captures** matched the probe's blocks, the WebGL one among them. The GPU process had
   loaded `osvgpu-wddm-umd.dll` and `osvgpu-shader-compiler.dll`, the title named the vGPU as WebGL renderer, and the

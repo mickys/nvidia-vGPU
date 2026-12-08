@@ -207,6 +207,7 @@ enum Case {
     XidAfterFinalStop,
     XidVetoAtFinalStop,
     Timeout,
+    Reason14(bool),
 }
 
 const STAGED_FILES: &[&str] = &[
@@ -241,6 +242,7 @@ fn staged_bytes(path: &str) -> &[u8] {
 }
 
 struct Replay<'a> {
+    reason14_job: Option<&'a str>,
     staging_job: Option<&'a str>,
     input: Cursor<Vec<u8>>,
     calls: &'a Mutex<Vec<String>>,
@@ -361,7 +363,25 @@ impl Write for Replay<'_> {
                 }
             }
             let args = &request["args"];
-            if let Some((case, job)) = self.reference {
+            if let Some(job) = self.reason14_job
+                && request["op"] == "trace"
+            {
+                let name = format!("OSVGPU-reason14-{job}");
+                match args["action"].as_str() {
+                    Some("start") => assert_eq!(
+                        *args,
+                        json!({
+                            "action":"start","name":name,
+                            "providers":[
+                                {"guid":"{802ec45a-1e99-4b83-9920-87c98277ba9d}","keywords":"0xffffffffffffffff","level":4},
+                                {"guid":"{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}","keywords":"0x10","level":4},
+                            ]
+                        })
+                    ),
+                    Some("stop") => assert_eq!(*args, json!({"action":"stop","name":name})),
+                    _ => panic!("unexpected trace action"),
+                }
+            } else if let Some((case, job)) = self.reference {
                 case.check_request(&request, job, self.calls);
             } else if let Some(custody) = &self.firefox {
                 let marker = firefox::attempt_marker(custody);
@@ -1418,6 +1438,34 @@ impl<'a> Backend for &'a Fake<'a> {
                 id += 1;
             } else if let Case::Reference(case) = self.case {
                 id = case.replies(&mut wire, id)?;
+            } else if let Case::Reason14(refuse_exec) = self.case {
+                reply(&mut wire, id, json!({}));
+                id += 1;
+                if refuse_exec {
+                    refusal(id, ErrorCode::AccessDenied, "console refused", Value::Null).write(&mut wire)?;
+                } else {
+                    let log = send_stream(
+                        &mut wire,
+                        id,
+                        1,
+                        b"PASS: pictures=6 of 6 failures=0\nRESULT bgra pictures PASS\nEXIT 0\n".as_slice(),
+                    )?;
+                    let error = send_stream(&mut wire, id, 2, b"".as_slice())?;
+                    reply(
+                        &mut wire,
+                        id,
+                        json!({"exit_code":0,"stdout_bytes":log.bytes(),"stdout_sha256":log.digest(),
+                        "stderr_bytes":error.bytes(),"stderr_sha256":error.digest()}),
+                    );
+                }
+                id += 1;
+                let etl = send_stream(&mut wire, id, 0, b"reason14 trace fixture".as_slice())?;
+                reply(
+                    &mut wire,
+                    id,
+                    json!({"format":"etl","bytes":etl.bytes(),"sha256":etl.digest()}),
+                );
+                id += 1;
             } else if self.case == Case::Timeout {
                 refusal(id, ErrorCode::Timeout, "probe deadline", Value::Null).write(&mut wire)?;
                 id += 1;
@@ -1475,6 +1523,7 @@ impl<'a> Backend for &'a Fake<'a> {
         );
         Client::connect(
             Replay {
+                reason14_job: matches!(self.case, Case::Reason14(_)).then_some(self.id.as_str()),
                 staging_job: staging.then_some(&self.id),
                 input: Cursor::new(wire),
                 calls: &self.calls,
@@ -1596,6 +1645,14 @@ fn check_run_in_state(
         .unwrap()
         .remove("default")
         .unwrap();
+    if matches!(case, Case::Reason14(_)) {
+        plan.manifests
+            .get_mut(TEST)
+            .unwrap()
+            .0
+            .steps
+            .push(manifests::REASON14_TRACE.into());
+    }
     if case.stages_test_files() {
         let (manifest, digest) = plan.manifests.get_mut(TEST).unwrap();
         let text = concat!(
@@ -2944,6 +3001,40 @@ fn batch_attribution_survives_the_guest_run() {
 #[test]
 fn pass() {
     check(Case::Pass, Status::Pass, TestStatus::Pass, &[], NORMAL);
+}
+
+#[test]
+fn reason14_trace_brackets_workload_and_keeps_etl_on_exec_refusal() {
+    let calls: Vec<_> = NORMAL
+        .iter()
+        .flat_map(|op| {
+            if *op == "exec" {
+                vec!["trace", "exec", "trace"]
+            } else {
+                vec![*op]
+            }
+        })
+        .collect();
+    for refused in [false, true] {
+        let status = if refused { Status::Infra } else { Status::Pass };
+        let test = if refused { TestStatus::Infra } else { TestStatus::Pass };
+        let result = check_run(
+            Case::Reason14(refused),
+            status,
+            test,
+            &[],
+            &calls,
+            ("b0003", true, None),
+        );
+        let relative = format!("evidence/tests/{TEST}/reason14.etl");
+        let trace = result.evidence.iter().find(|row| row.path == relative).unwrap();
+        assert_eq!(trace.kind, "trace");
+        assert_eq!(
+            trace.sha256,
+            crate::sha256(b"reason14 trace fixture".as_slice()).unwrap()
+        );
+        assert!(result.run_block().unwrap().tests[0].evidence.contains(&relative));
+    }
 }
 
 #[test]

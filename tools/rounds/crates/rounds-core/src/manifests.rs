@@ -144,6 +144,8 @@ fn valid_program(program: &str) -> bool {
     program.len() <= 200 && program.ends_with(".exe") && program.split('/').all(valid_file_name)
 }
 
+pub(crate) const REASON14_TRACE: &str = "trace:reason14";
+
 pub const SPIRV_MAKE_DIR: &str = "vulkan-raster-replay";
 pub const SPIRV_MAKE_OVERRIDE: &str = "VULKAN_RASTER_REPLAY=../../build/vulkan-raster-replay";
 
@@ -249,7 +251,10 @@ impl TestManifest {
             return Err(format!("invalid step {step:?}"));
         }
         let mut ran = false;
-        for step in &self.steps {
+        for (index, step) in self.steps.iter().enumerate() {
+            if step == REASON14_TRACE && (index + 1 != self.steps.len() || self.qualification.is_some()) {
+                return Err("trace:reason14 must be the final step of an executable test".into());
+            }
             if ran && step == "restart" {
                 return Err(format!("run step before restart: {}", self.name));
             }
