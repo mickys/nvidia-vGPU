@@ -20,8 +20,7 @@ pass for either is on record.
 ## Native check
 
 Round child `c01`, base b0003, released driver 2026.11.27.357, Code 0, probe run
-as the logged-on user (not elevated) with
-`tools/trace_d3d_device_support.ps1`. The probe is the release's own
+as the logged-on user with a kernel-process image trace. The probe was the release's own
 `osvgpu-api-probe.exe` (SHA-256 `b074cbf0...3188`). Against the release source
 snapshot (`tmp/runs/G03/release-357/snap`), main at `d1f55d1c` has the same
 `osvgpu_umd_d3d12.inc`, `osvgpu_umd_d3d9_context.c` and probe source,
@@ -93,10 +92,9 @@ Missing; native result added). The catalogue generator held the new descriptions
 
 ## Repeat
 
-Copy `osvgpu-api-probe.exe` (`make <BUILD>/osvgpu-api-probe.exe`) and
-`tools/trace_d3d_device_support.ps1` into a clean round child and run, as SYSTEM
-through the guest agent, with the user logged on:
-
-```powershell
-.\trace_d3d_device_support.ps1 -Probe C:\ProgramData\d3d-support\osvgpu-api-probe.exe
-```
+Run the managed `d3d9-api-trace`, `d3d11-api-trace`, and `d3d12-api-trace`
+manifests for the corresponding profiles. Each runs the staged probe in the
+interactive session and saves its output, PID, ordered image events, miniport
+capability values, and raw ETL. The D3D9 and D3D12 manifests select the enabled
+probe profiles. To repeat a historical release observation, use the same
+driver profile and staged probe as that observation.

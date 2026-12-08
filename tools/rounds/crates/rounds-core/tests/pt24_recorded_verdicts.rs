@@ -28,6 +28,10 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "system-sampler",
     // The run dispatcher tests the Reason 14 trace bracket and evidence custody.
     "reason14-console",
+    // Runner image traces awaiting native captures on card #578.
+    "d3d9-api-trace",
+    "d3d11-api-trace",
+    "d3d12-api-trace",
     // New same-boot diagnostics awaiting native captures on card #547.
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",

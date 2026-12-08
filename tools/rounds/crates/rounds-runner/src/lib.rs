@@ -105,6 +105,7 @@ pub struct Screenshot {
 }
 
 pub struct Execution {
+    pub pid: Option<u32>,
     pub exit_code: u32,
     pub watchdog_expired: bool,
     pub stdout: Vec<u8>,

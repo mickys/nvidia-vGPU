@@ -70,6 +70,7 @@ impl Platform for Fixture {
         output.chunk(2, &[0, 255, 10])?;
         output.chunk(2, &[])?;
         Ok(Execution {
+            pid: None,
             exit_code: 0xc0000005,
             watchdog_expired: false,
             stdout: Vec::new(),
@@ -143,6 +144,7 @@ impl Platform for Fixture {
         self.browser = None;
         Ok((
             Execution {
+                pid: None,
                 exit_code: 0,
                 watchdog_expired: false,
                 stdout: b"browser stdout".to_vec(),

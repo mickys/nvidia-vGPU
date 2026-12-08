@@ -128,5 +128,6 @@ pub mod qualification;
 pub mod run;
 
 mod utc;
+pub use utc::parse_utc_seconds;
 
 pub mod managed_browser;

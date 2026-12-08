@@ -1429,6 +1429,10 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
                 continue;
             }
             self.boundary(step)?;
+            if step == "trace:d3d-probe" {
+                // The runner owns the trace across launch and process exit.
+                continue;
+            }
             let start = Instant::now();
             if step == "restart" {
                 self.restart(deadline)?;
@@ -1587,6 +1591,9 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         deadline: Option<Instant>,
     ) -> StepResult<Capture> {
         let (_, path) = test_program(manifest, package)?;
+        if let Some(mode) = manifest.d3d_probe_mode() {
+            return self.exec_d3d_probe(manifest, path, mode, prefix, evidence, deadline);
+        }
         let cwd = path
             .rsplit_once('\\')
             .map(|(dir, _)| dir)
@@ -1652,6 +1659,66 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
             )?);
         }
         Ok(capture)
+    }
+
+    fn exec_d3d_probe(
+        &mut self,
+        manifest: &TestManifest,
+        path: &str,
+        mode: &str,
+        prefix: &str,
+        evidence: &mut Vec<String>,
+        deadline: Option<Instant>,
+    ) -> StepResult<Capture> {
+        let end = Instant::now() + Duration::from_secs(u64::from(manifest.timeout_s));
+        let mut trace = Vec::new();
+        let reply = response(self.runner()?.call_within(
+            "trace",
+            json!({"action":"d3d-probe","probe":path,"mode":mode}),
+            deadline.map_or(end, |limit| end.min(limit)),
+            Transfers {
+                payload: Some(&mut trace),
+                ..Transfers::default()
+            },
+        ));
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                self.event("timeout", &manifest.name, &error);
+                return Ok(Capture {
+                    stdout: vec![],
+                    stderr: vec![],
+                    exit: None,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let output = |key| {
+            reply[key]
+                .as_str()
+                .map(|text| text.as_bytes().to_vec())
+                .ok_or_else(|| invalid("Direct3D probe receipt missing output"))
+        };
+        let exit = reply["exit_code"]
+            .as_u64()
+            .and_then(|code| u32::try_from(code).ok())
+            .ok_or_else(|| invalid("Direct3D probe receipt missing exit code"))?;
+        let stdout = output("stdout")?;
+        let stderr = output("stderr")?;
+        evidence.push(self.evidence(format!("{prefix}/stdout.txt"), &stdout, "log")?);
+        evidence.push(self.evidence(format!("{prefix}/stderr.txt"), &stderr, "log")?);
+        evidence.push(self.evidence(format!("{prefix}/images.etl"), &trace, "trace")?);
+        let receipt = serde_json::to_vec_pretty(&reply).map_err(io::Error::other)?;
+        evidence.push(self.evidence(format!("{prefix}/images.json"), &receipt, "log")?);
+        Ok(Capture {
+            stdout,
+            stderr,
+            exit: Some(exit),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        })
     }
 
     fn pull_guest_evidence(&mut self) -> StepResult<()> {
