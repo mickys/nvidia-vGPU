@@ -5,7 +5,7 @@ use rounds_runner::edge_activity::{
     EdgeActivity,
     win32::{self as edge, WorkerEnds},
 };
-use rounds_runner::{Browser, BrowserLauncher, BrowserStart, DesktopObservation};
+use rounds_runner::{Browser, BrowserFile, BrowserLauncher, BrowserStart, DesktopObservation, ManagedTerminal};
 use serde::{Deserialize, Serialize};
 use std::os::windows::fs::OpenOptionsExt;
 
@@ -50,6 +50,7 @@ impl From<WireError> for Failure {
 
 #[derive(Serialize, Deserialize)]
 struct Terminal {
+    evidence: Vec<BrowserFile>,
     code: u32,
     forced: bool,
     stdout: usize,
@@ -61,6 +62,7 @@ struct Terminal {
 pub(in crate::win32) struct ManagedWorker {
     worker: ConsoleWorker,
     pipe: File,
+    evidence: PathBuf,
 }
 
 impl Drop for ManagedWorker {
@@ -97,6 +99,7 @@ impl ManagedWorker {
             let mut managed = Self {
                 worker,
                 pipe: File::from(pipe),
+                evidence: profile.join("evidence"),
             };
             let launcher = managed.exchange(
                 received,
@@ -181,7 +184,8 @@ impl ManagedWorker {
         received: Instant,
         timeout: Duration,
         host_check: impl FnMut() -> io::Result<()>,
-    ) -> Result<(Execution, bool), Failure> {
+    ) -> Result<ManagedTerminal, Failure> {
+        let evidence_dir = self.evidence.to_string_lossy().into_owned();
         self.exchange(received, timeout, host_check, |pipe| {
             send_json(pipe, &Command::Terminal { stop })?;
             let reply = recv_json::<Result<Terminal, WireError>>(pipe)?.map_err(Failure::from)?;
@@ -192,8 +196,8 @@ impl ManagedWorker {
             let mut stderr = vec![0; reply.stderr];
             pipe.read_exact(&mut stdout)?;
             pipe.read_exact(&mut stderr)?;
-            Ok((
-                Execution {
+            Ok(ManagedTerminal {
+                output: Execution {
                     pid: None,
                     exit_code: reply.code,
                     watchdog_expired: false,
@@ -202,13 +206,16 @@ impl ManagedWorker {
                     stdout_truncated: reply.stdout_truncated,
                     stderr_truncated: reply.stderr_truncated,
                 },
-                reply.forced,
-            ))
+                forced: reply.forced,
+                evidence_dir,
+                evidence: reply.evidence,
+            })
         })
     }
 }
 
 struct BrowserJob {
+    browser: Browser,
     child: LocalChild,
     launcher: BrowserLauncher,
     image: PathBuf,
@@ -225,7 +232,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         lifetime_ms,
         path,
         mut args,
-        env,
+        mut env,
         cwd,
         ..
     } = start.request;
@@ -264,6 +271,12 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
     let profile_arg = profile.to_string_lossy().into_owned();
     match browser {
         Browser::Firefox => {
+            env.insert("MOZ_LOG".into(), "Gfx:5".into());
+            env.insert(
+                "MOZ_LOG_FILE".into(),
+                profile.join("firefox-gpu").to_string_lossy().into_owned(),
+            );
+            env.insert("MOZ_CRASHREPORTER_NO_REPORT".into(), "1".into());
             args.splice(
                 0..0,
                 [
@@ -275,15 +288,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
             );
         }
         Browser::Edge => {
-            args.splice(
-                0..0,
-                [
-                    format!("--user-data-dir={profile_arg}"),
-                    "--no-first-run".into(),
-                    "--no-default-browser-check".into(),
-                    "--disable-features=msEdgeWelcomePage".into(),
-                ],
-            );
+            args.splice(0..0, rounds_runner::browser_evidence::edge_profile_args(&profile_arg));
         }
     }
     let pipes = (browser == Browser::Edge).then(edge::prepare).transpose()?;
@@ -319,6 +324,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         birth_filetime: browser_observe::birth(&child.process)?,
     };
     Ok(BrowserJob {
+        browser,
         child,
         launcher,
         image,
@@ -412,6 +418,7 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
         Err(error) => return send_json(pipe, &Err::<BrowserLauncher, _>(WireError::from(error))),
     };
     let BrowserJob {
+        browser,
         child,
         launcher,
         image,
@@ -508,6 +515,7 @@ pub(super) fn run(pipe: &mut File) -> io::Result<()> {
             send_json(
                 pipe,
                 &Ok::<_, WireError>(Terminal {
+                    evidence: rounds_runner::browser_evidence::collect(browser, &profile, &work.join("evidence")),
                     code,
                     forced: forced || deadline_forced.load(Ordering::Acquire),
                     stdout: stdout_spool.len()?,

@@ -2335,7 +2335,7 @@ impl Platform for Windows {
         stop: bool,
         received: Instant,
         timeout: Duration,
-    ) -> Result<(Execution, bool), Failure> {
+    ) -> Result<rounds_runner::ManagedTerminal, Failure> {
         let worker = self.browsers.remove(&start_id).ok_or_else(|| {
             Failure::new(
                 rounds_core::runner_session::ErrorCode::NotFound,

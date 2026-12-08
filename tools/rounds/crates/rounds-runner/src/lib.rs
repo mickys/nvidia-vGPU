@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod browser_evidence;
 pub mod dwm;
 pub mod edge_activity;
 pub mod file_policy;
@@ -94,7 +95,14 @@ struct BrowserTerminal {
     start_id: u64,
 }
 
-pub use rounds_core::managed_browser::{BrowserLauncher, DesktopObservation};
+pub use rounds_core::managed_browser::{BrowserFile, BrowserLauncher, DesktopObservation};
+
+pub struct ManagedTerminal {
+    pub output: Execution,
+    pub forced: bool,
+    pub evidence_dir: String,
+    pub evidence: Vec<BrowserFile>,
+}
 
 /// Arguments for the console screenshot operation (DESIGN §9.4.8).
 #[derive(Default, Deserialize, Serialize)]
@@ -232,7 +240,7 @@ pub trait Platform {
         _stop: bool,
         _received: Instant,
         _timeout: Duration,
-    ) -> Result<(Execution, bool), Failure> {
+    ) -> Result<ManagedTerminal, Failure> {
         Err(bad("managed exec unavailable"))
     }
     fn desktop_observe(
@@ -426,7 +434,12 @@ fn managed_exec(
                     "host disconnected during managed exec",
                 ));
             }
-            let (output, forced) = match terminal {
+            let ManagedTerminal {
+                output,
+                forced,
+                evidence_dir,
+                evidence,
+            } = match terminal {
                 Ok(result) => result,
                 Err(failure) => return Ok(Err(failure)),
             };
@@ -440,6 +453,7 @@ fn managed_exec(
             let [stdout, stderr] = frames.finish()?;
             Ok(Ok(json!({
                 "exit_code": output.exit_code, "forced": forced,
+                "browser_evidence_dir": evidence_dir, "browser_evidence": evidence,
                 "stdout_sha256": stdout.digest(), "stdout_bytes": stdout.bytes(), "stdout_truncated": output.stdout_truncated,
                 "stderr_sha256": stderr.digest(), "stderr_bytes": stderr.bytes(), "stderr_truncated": output.stderr_truncated,
                 "duration_ms": received.elapsed().as_millis() as u64,

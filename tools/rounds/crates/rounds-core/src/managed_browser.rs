@@ -2,6 +2,72 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const EVIDENCE_FILES: usize = 8;
+pub const EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BrowserFile {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+pub fn diagnostic_name(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .as_bytes()
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+        && (name == "chrome_debug.log"
+            || name.to_ascii_lowercase().ends_with(".dmp")
+            || (name.starts_with("firefox-gpu") && name.ends_with(".moz_log")))
+}
+
+/// Retrieve only the bounded diagnostic inventory from a managed terminal reply.
+#[cfg(unix)]
+pub(crate) fn download_diagnostics<T: std::io::Read + std::io::Write>(
+    client: &mut crate::runner_client::Client<T>,
+    terminal: &serde_json::Value,
+    deadline: std::time::Instant,
+) -> Vec<(BrowserFile, Vec<u8>)> {
+    let Some(directory) = terminal["browser_evidence_dir"].as_str() else {
+        return Vec::new();
+    };
+    let Ok(files) = Vec::<BrowserFile>::deserialize(&terminal["browser_evidence"]) else {
+        return Vec::new();
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut remaining = EVIDENCE_BYTES;
+    let mut captured = Vec::new();
+    for file in files.into_iter().take(EVIDENCE_FILES) {
+        if !diagnostic_name(&file.name) || file.bytes > remaining || !names.insert(file.name.to_ascii_lowercase()) {
+            continue;
+        }
+        remaining -= file.bytes;
+        let mut bytes = Vec::new();
+        let reply = client.call_bounded(
+            "get",
+            serde_json::json!({"guest_path":format!(r"{directory}\{}", file.name),"max_bytes":file.bytes}),
+            30_000,
+            deadline,
+            crate::runner_client::Transfers {
+                payload: Some(&mut bytes),
+                ..Default::default()
+            },
+        );
+        if reply.is_err() {
+            break;
+        }
+        if reply.is_ok_and(|reply| reply.is_ok())
+            && bytes.len() as u64 == file.bytes
+            && crate::sha256(bytes.as_slice()).is_ok_and(|sha256| sha256 == file.sha256)
+        {
+            captured.push((file, bytes));
+        }
+    }
+    captured
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BrowserLauncher {
     pub session_id: u32,
