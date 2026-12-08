@@ -79,30 +79,78 @@ pub(crate) struct WorkloadContext<'a> {
 type PlanWorkload<'a, T> =
     &'a mut dyn FnMut(&mut Client<T>, WorkloadContext<'_>, Instant) -> Result<(Option<String>, WorkloadCapture)>;
 
-/// Sample managed activity under the shared attempt deadline.
+const ACTIVITY_READINESS: Duration = Duration::from_secs(15);
+pub(crate) const ACTIVITY_BUDGET_MS: u64 = 6_000;
+pub(crate) const ACTIVITY_REQUEST: Duration = Duration::from_millis(ACTIVITY_BUDGET_MS + 2_000);
+
+fn activity_request_deadline(now: Instant, readiness: Instant, work: Instant) -> Result<Instant> {
+    if now >= readiness {
+        return Err(infra("firefox desktop activity: 15000 ms readiness window expired"));
+    }
+    let deadline = now + ACTIVITY_REQUEST;
+    if deadline > work {
+        return Err(infra(
+            "firefox desktop activity: insufficient attempt budget for a 6000 ms request and reply",
+        ));
+    }
+    Ok(deadline)
+}
+
+fn activity_request<T: Read + Write>(
+    client: &mut Client<T>,
+    start_id: u64,
+    deadline: Instant,
+) -> std::result::Result<Value, Refusal> {
+    crate::managed_browser::firefox_call_bounded(
+        client,
+        "desktop",
+        json!(DesktopObservation::Activity { start_id }),
+        ACTIVITY_BUDGET_MS,
+        deadline,
+        Transfers::default(),
+    )
+}
+
+/// Each admitted retry gets a complete rate-sample interval and reply budget.
 pub fn sample_activity<T: Read + Write>(
     client: &mut Client<T>,
     start_id: u64,
     deadline: Instant,
 ) -> Result<ActivityObservation> {
+    let readiness = Instant::now() + ACTIVITY_READINESS;
+    let mut last_refusal = None;
     loop {
-        match crate::managed_browser::firefox_call(
-            client,
-            "desktop",
-            json!(DesktopObservation::Activity { start_id }),
-            deadline,
-            Transfers::default(),
-        ) {
+        let request = activity_request_deadline(Instant::now(), readiness, deadline).map_err(|error| {
+            last_refusal
+                .as_ref()
+                .map_or(error, |reason: &String| infra(reason.clone()))
+        })?;
+        match activity_request(client, start_id, request) {
             Ok(reply) => return decode(reply),
             Err(error) if error.code == ErrorCode::NotFound => {
-                // A new typeperf rate sample needs a one-second interval plus reply time.
-                if deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
-                    return Err(infra(error.message));
-                }
-                ready_retry(deadline, &error.message)?;
+                ready_retry(readiness, &error.message)?;
+                last_refusal = Some(error.message);
             }
             Err(error) => return Err(refused(error)),
         }
+    }
+}
+
+/// A checkpoint poll rechecks the page between rate samples. If a full sample
+/// no longer fits, leave the time for the visual checkpoint.
+pub(crate) fn poll_activity<T: Read + Write>(
+    client: &mut Client<T>,
+    start_id: u64,
+    deadline: Instant,
+) -> Result<Option<ActivityObservation>> {
+    let now = Instant::now();
+    let Ok(request) = activity_request_deadline(now, deadline, deadline) else {
+        return Ok(None);
+    };
+    match activity_request(client, start_id, request) {
+        Ok(reply) => decode(reply).map(Some),
+        Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(refused(error)),
     }
 }
 
@@ -853,6 +901,13 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             .as_u64()
             .filter(|hwnd| *hwnd != 0)
             .ok_or_else(|| infra("missing Firefox window"))?;
+        // The page runs for 30 s, holds its last marker for 10 s, and
+        // the post-workload activity request must still fit afterward.
+        if deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(40) + ACTIVITY_REQUEST {
+            return Err(infra(
+                "insufficient Firefox attempt budget for 30 s workload, complete capture and final activity",
+            ));
+        }
         // Never repeat an invocation after any refusal or uncertain response.
         let invoke = self.call(
             "desktop",

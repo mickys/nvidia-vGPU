@@ -324,6 +324,8 @@ fn firefox_profile_prefs_and_package_module_scope() {
     std::fs::remove_dir_all(path).unwrap();
     for pref in [
         r#"user_pref("browser.aboutwelcome.enabled", false);"#,
+        r#"user_pref("browser.preonboarding.enabled", false);"#,
+        r#"user_pref("termsofuse.bypassNotification", true);"#,
         r#"user_pref("startup.homepage_override.mstone", "ignore");"#,
         r#"user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);"#,
         r#"user_pref("datareporting.policy.dataSubmissionEnabled", false);"#,

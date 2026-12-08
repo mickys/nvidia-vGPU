@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 // Gecko module names are case-sensitive. Flush short-lived child output as it is written.
-pub const FIREFOX_LOG_MODULES: &str =
-    "timestamp,sync,gfxPlatform:5,Compositor:5,Layers:5,WebRender:5,GLContext:5,WebGL:5,webgl:5";
+pub const FIREFOX_LOG_MODULES: &str = "timestamp,sync,ChildProcessLifecycle:3,ipc:4,gfxPlatform:5,Compositor:5,Layers:5,WebRender:5,GLContext:5,WebGL:5,webgl:5";
+
+pub fn firefox_log_path(profile: &Path) -> PathBuf {
+    // Leave extension and child suffix construction to Gecko. Its Windows
+    // broker uses the mapped child basename to grant access to the log.
+    profile.join("firefox-gpu%PID")
+}
 
 pub fn edge_profile_args(profile: &str) -> [String; 6] {
     [
@@ -170,6 +175,18 @@ mod tests {
             [("chrome_debug.log", b"log".to_vec()), ("gpu.dmp", b"dump".to_vec())]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn firefox_logging_uses_an_extensionless_child_basename() {
+        let path = firefox_log_path(Path::new("profile"));
+        assert_eq!(path, Path::new("profile").join("firefox-gpu%PID"));
+        assert!(FIREFOX_LOG_MODULES.split(',').any(|module| module == "ipc:4"));
+        assert!(
+            FIREFOX_LOG_MODULES
+                .split(',')
+                .any(|module| module == "ChildProcessLifecycle:3")
+        );
     }
 
     #[test]

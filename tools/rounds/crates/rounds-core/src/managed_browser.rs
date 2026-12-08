@@ -91,11 +91,24 @@ pub(crate) fn firefox_call<T: std::io::Read + std::io::Write>(
     deadline: std::time::Instant,
     transfers: crate::runner_client::Transfers<'_>,
 ) -> Result<serde_json::Value, crate::runner_client::Refusal> {
-    use crate::{runner_client::Refusal, runner_session::ErrorCode};
-    use std::{io::ErrorKind, time::Duration};
+    use std::time::Duration;
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let slack = (remaining / 4).min(Duration::from_secs(2));
     let budget = (remaining - slack).as_millis().min(1_800_000) as u64;
+    firefox_call_bounded(client, op, args, budget, deadline, transfers)
+}
+
+pub(crate) fn firefox_call_bounded<T: std::io::Read + std::io::Write>(
+    client: &mut crate::runner_client::Client<T>,
+    op: &str,
+    args: serde_json::Value,
+    budget: u64,
+    deadline: std::time::Instant,
+    transfers: crate::runner_client::Transfers<'_>,
+) -> Result<serde_json::Value, crate::runner_client::Refusal> {
+    use crate::{runner_client::Refusal, runner_session::ErrorCode};
+    use std::io::ErrorKind;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let selector = args["observe"]
         .as_str()
         .or_else(|| args["action"].as_str())

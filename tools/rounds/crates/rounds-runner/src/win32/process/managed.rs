@@ -296,7 +296,9 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
             );
             env.insert(
                 "MOZ_LOG_FILE".into(),
-                profile.join("firefox-gpu%PID.moz_log").to_string_lossy().into_owned(),
+                rounds_runner::browser_evidence::firefox_log_path(&profile)
+                    .to_string_lossy()
+                    .into_owned(),
             );
             env.insert("MOZ_CRASHREPORTER".into(), "1".into());
             env.insert("MOZ_CRASHREPORTER_NO_REPORT".into(), "1".into());

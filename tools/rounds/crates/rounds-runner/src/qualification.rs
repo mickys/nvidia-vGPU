@@ -291,6 +291,8 @@ pub fn fresh_firefox_profile(path: &std::path::Path) -> Result<(), Failure> {
         .open(path.join("user.js"))?
         .write_all(
             br#"user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.preonboarding.enabled", false);
+user_pref("termsofuse.bypassNotification", true);
 user_pref("startup.homepage_override.mstone", "ignore");
 user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
