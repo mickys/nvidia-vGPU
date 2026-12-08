@@ -1237,6 +1237,8 @@ impl<'a, 'job, 'state, B: Backend> Run<'a, 'job, 'state, B> {
         let relative = format!("{prefix}/reason14.etl");
         let path = state.path(self.run_dir().join(&relative))?;
         let partial = state.path(self.job.scratch().join("reason14.etl.partial"))?;
+        // Run jobs do not create scratch up front (#587 native: ENOENT here on b0024).
+        fs::create_dir_all(partial.parent().expect("scratch parent"))?;
         let mut file = fs::File::create(&partial)?;
         let reply = call(
             self.runner
