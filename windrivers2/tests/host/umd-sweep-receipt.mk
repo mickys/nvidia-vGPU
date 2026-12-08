@@ -18,10 +18,10 @@ check:
 # Use the C recipe with a fake Wine loader and the gate's compiler inputs.
 .PHONY: replay
 replay:
-	mkdir -p "$(UMD_SWEEP_DIR)/pass/msaa4x-build" "$(UMD_SWEEP_DIR)/fail/msaa4x-build" \
-	  "$(UMD_SWEEP_DIR)/cannot-run/msaa4x-build" "$(UMD_SWEEP_DIR)/cannot-run/run"
+	mkdir -p "$(UMD_SWEEP_DIR)/pass/rgba8-4x-off-build" "$(UMD_SWEEP_DIR)/fail/rgba8-4x-off-build" \
+	  "$(UMD_SWEEP_DIR)/cannot-run/rgba8-4x-off-build" "$(UMD_SWEEP_DIR)/cannot-run/run"
 	touch $(foreach file,$(standins),"$(BUILD)/$(file)") \
-	  $(foreach mode,pass fail cannot-run,"$(UMD_SWEEP_DIR)/$(mode)/msaa4x-build/osvgpu-wddm-umd.dll")
+	  $(foreach mode,pass fail cannot-run,"$(UMD_SWEEP_DIR)/$(mode)/rgba8-4x-off-build/osvgpu-wddm-umd.dll")
 	$(sweep_make) MAKE=true UMD_SWEEP_DIR="$(UMD_SWEEP_DIR)/pass" umd-sweep > "$(UMD_SWEEP_DIR)/pass.log" 2>&1
 	test "$$(cat "$(UMD_SWEEP_DIR)/pass/run/result")" = passed
 	sed -n 's/^CASE \(test_umd_.*\|test_capture_program_compile\) PASS$$/\1=0/p' "$(UMD_SWEEP_DIR)/pass.log" > "$(UMD_SWEEP_DIR)/cases"

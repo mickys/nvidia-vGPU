@@ -49,6 +49,7 @@ tessellation-draw|OSVGPU_INTERNAL_TESSELLATION_DRAW=1
 alpha-coverage-upload-trace|OSVGPU_INTERNAL_ALPHA_COVERAGE_1X=1 OSVGPU_INTERNAL_LEVEL_ZERO_UPLOAD_TRACE=1
 # rgba8-4x: qualification-queue/card147-level-zero-probe-r3/evidence/sweep-hal0.log:107
 rgba8-4x|OSVGPU_INTERNAL_RGBA8_4X=1
+rgba8-4x-off|OSVGPU_INTERNAL_RGBA8_4X=0
 # capture-setup: runs/G02/362-20261203T084352Z/package.sh:43
 capture-setup|OSVGPU_INTERNAL_CAPTURE_SETUP_PROBE=1 OSVGPU_INTERNAL_SCREEN_CAPTURE=1
 # fp16-cube-storage: runs/G01/takeover-381-20261203T035438Z/comment.md:3
