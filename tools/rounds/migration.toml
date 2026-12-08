@@ -46,11 +46,12 @@ path = "windrivers2/tests/decode_preempt_telemetry.py"
 kind = "py"
 lines = 91
 purpose = "Decode the sealed x64 PreemptTelemetryV1 registry payload."
-callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md", "script:windrivers2/tests/test_decode_preempt_telemetry.py", "script:windrivers2/tests/test_preempt_recorder.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "preempt_telemetry"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `preempt_telemetry.rs:110`, `decode`"
 
 [[script]]
 path = "windrivers2/tests/extract_c6_queue.py"
@@ -151,8 +152,8 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust tests of browser_etw"
 owner_card = "PT-39"
-status = "verified"
-evidence = "PT-35/PT-35-2.review.md (12 recorded browser_etw cases; landed in ad9b7b2e2)"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_browser_module_identity.py"
@@ -183,12 +184,13 @@ path = "windrivers2/tests/test_check_flip_order.py"
 kind = "py"
 lines = 95
 purpose = "Check flip-order verdicts on ordered, early, retired, untrusted and empty captures."
-callers = ["make:flip-order-check-test"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-35/PT-35-8-fix1.review.md
 dest_detail = "collectors::flip_order::tests::{ordered, early, retired, extra_programming, lost, idle, truncated_programming_event}"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_correlate_present_phase.py"
@@ -212,7 +214,8 @@ callers = []
 dest_kind = "collector"
 dest_detail = "Judge centroid sampling from the guest probe CSV capture."
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `d3d11_readback.rs:174`, `centroid`"
 
 [[script]]
 path = "windrivers2/tests/test_d3d11_interpolation.py"
@@ -223,7 +226,8 @@ callers = []
 dest_kind = "collector"
 dest_detail = "Judge interpolation from the guest probe CSV capture."
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `d3d11_readback.rs:83`, `interpolation`"
 
 [[script]]
 path = "windrivers2/tests/test_d3d11_mixed_interpolation.py"
@@ -234,19 +238,21 @@ callers = []
 dest_kind = "collector"
 dest_detail = "Judge mixed interpolation from the guest probe CSV capture."
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `d3d11_readback.rs:141`, `mixed_interpolation`"
 
 [[script]]
 path = "windrivers2/tests/test_decode_preempt_telemetry.py"
 kind = "py"
 lines = 66
 purpose = "Check preemption decoding against native recorder layout and malformed inputs."
-callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-35/PT-35-8-fix1.review.md
 dest_detail = "collectors::preempt_telemetry::tests::{native_c_layout, incomplete_status, malformed_input}"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_desktop_paint_recovery.py"
@@ -282,18 +288,20 @@ dest_kind = "tool-command"
 # Reviewed parity: PT-35/PT-35-9.review.md
 dest_detail = "collectors::framebuffer_profile_pair::tests::{test_matched_and_mismatched_span, test_attempt_sequence_and_underflow, test_boot_scope_rejects_stale_fn51_even_with_matching_attempt, test_failure_and_poison_are_unpaired}"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_firefox_gpu_activity.py"
 kind = "py"
 lines = 371
 purpose = "Test Firefox GPU activity attribution and reject mismatched or stale identities."
-callers = ["make:test"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust tests of the Firefox qualification GPU activity verdict. Evidence: firefox_gpu_activity::tests::legacy_recordings (a623c9e66), legacy_strict_activity_recordings (c9aa48db7) and managed_rejects_wrong_catalog (4b3d8345c, updated in 2f36b191c). The normal Firefox caller gap is on PT-36."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_firefox_launch_boundary.py"
@@ -304,7 +312,8 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust tests of the Firefox launch boundary verdict. Evidence: firefox_launch_boundary_cases::legacy_recordings, rejects_kernel_and_ci_mutants and rejects_native_receipt_mutants (c9aa48db7)."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_flip_contract.py"
@@ -336,12 +345,12 @@ path = "windrivers2/tests/test_preempt_recorder.py"
 kind = "py"
 lines = 101
 purpose = "Exercise the native preemption recorder and its bounded append-only event sequence."
-callers = ["doc:windrivers2/tests/README_PREEMPT_TELEMETRY.md"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_preempt_recorder"
 owner_card = "PT-39"
-status = "verified"
-evidence = "PT-39/PT-39-6.review.md and PT-39/PT-39-6.review2.md; windrivers2/tests/host/case-map.toml"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_publish_nvos.py"
@@ -376,7 +385,8 @@ callers = []
 dest_kind = "collector"
 dest_detail = "Judge scissor results from the guest probe RGBA readback and receipt."
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `scissor_receipt.rs:5`, `verify`"
 
 [[script]]
 path = "windrivers2/tests/test_timeout_snapshot.py"
@@ -407,12 +417,13 @@ path = "windrivers2/tests/test_va_history.py"
 kind = "py"
 lines = 66
 purpose = "Check VA history decoding and filtering against records in the miniport's layout."
-callers = ["make:test"]
+callers = []
 dest_kind = "tool-command"
 # Reviewed parity: PT-35/PT-35-8-fix1.review.md
 dest_detail = "collectors::va_history::tests::{ring_wrap, hex_text_and_utf16, malformed_histories, address_filter_and_fences}"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_verify_wow64_run.py"
@@ -423,7 +434,8 @@ callers = []
 dest_kind = "tool-command"
 dest_detail = "Rust WoW64 verdict replay (7ef61020d). The eight named_cases! tests in tools/rounds/crates/rounds-core/src/collectors/wow64_native_run_identity.rs:243 check 16 recorded outcomes. Carry managed PT-24 inventory and PT-21 receipt binding to the #500 WoW64 native run identity and loaded UMD/compiler proof workload."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tests/test_vgpu_c04_admission.py"
@@ -650,11 +662,12 @@ path = "windrivers2/tools/browser_capture_artifacts.py"
 kind = "py"
 lines = 20
 purpose = "Verify hashes before reading retained browser capture artifacts."
-callers = ["import:windrivers2/tools/check_firefox_gpu_activity.py", "import:windrivers2/tools/check_firefox_launch_boundary.py", "import:windrivers2/tools/ingest-browser-etw.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "browser_capture artifact integrity"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `browser_etw.rs:80` and `:89`, `lines` and `verify`, enforced by `browser_etw::collect` and `firefox_launch_boundary::collect`"
 
 [[script]]
 path = "windrivers2/tools/build_tutorial07_paired_capture.sh"
@@ -790,33 +803,36 @@ path = "windrivers2/tools/check_firefox_gpu_activity.py"
 kind = "py"
 lines = 298
 purpose = "Join Firefox process and GPU Engine records to same-boot DXGI adapter identity."
-callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "Firefox qualification GPU activity verdict. Evidence: firefox_gpu_activity::tests::legacy_recordings (a623c9e66) and legacy_strict_activity_recordings (c9aa48db7) cover the judgment. qualification_registry_activity_required (c37acce1f) requires strict evidence at the plan boundary."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tools/check_firefox_launch_boundary.py"
 kind = "py"
 lines = 159
 purpose = "Validate Firefox launch journal identity and retained ETL and Code Integrity boundaries."
-callers = ["doc:windrivers2/tests/browser/README.md", "import:windrivers2/tests/test_firefox_gpu_activity.py", "import:windrivers2/tools/check_firefox_gpu_activity.py", "script:windrivers2/tests/test_firefox_launch_boundary.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "Firefox launch boundary verdict. Evidence: firefox_launch_boundary_cases::legacy_recordings (c9aa48db7) and qualification_registry_launch_required (c37acce1f) cover the checker and required receipt."
 owner_card = "PT-36"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tools/check_flip_order.py"
 kind = "py"
 lines = 138
 purpose = "Check DxgKrnl captures for flips issued before earlier context packets complete."
-callers = ["doc:windrivers2/notes/dwm-flip-copy-20261130.md", "import:windrivers2/tests/test_check_flip_order.py", "make:flip-order-check-test"]
+callers = []
 dest_kind = "collector"
 dest_detail = "flip_order"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `flip_order.rs:123`, `analyse`"
 
 [[script]]
 path = "windrivers2/tools/check_miniport_sections.py"
@@ -942,11 +958,12 @@ path = "windrivers2/tools/compare_tutorial07_paired_frames.py"
 kind = "py"
 lines = 296
 purpose = "Verify Tutorial07 software controls and measure native paired DISPLAY2 frames."
-callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md", "import:windrivers2/tests/test_tutorial07_paired_frames.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "tutorial07_paired_frames"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `tutorial07_paired_frames.rs:549`, `collect`"
 
 [[script]]
 path = "windrivers2/tools/configure_windows_compiler.py"
@@ -1105,11 +1122,12 @@ path = "windrivers2/tools/fixtures/verify_wgl_identity.py"
 kind = "py"
 lines = 90
 purpose = "Check a native WGL fixture receipt against the pinned signed-manifest digest."
-callers = ["doc:windrivers2/tools/fixtures/README.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "native WGL fixture identity"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `wgl_identity.rs:11`, `verify`"
 
 [[script]]
 path = "windrivers2/tools/flip_logon_loop.py"
@@ -1175,12 +1193,12 @@ path = "windrivers2/tools/ingest-browser-etw.py"
 kind = "py"
 lines = 454
 purpose = "Normalize bounded Kernel-Process XML into browser process and image evidence."
-callers = ["doc:windrivers2/tests/browser/README.md", "doc:windrivers2/tests/browser/prelaunch-trace.md", "script:windrivers2/tests/test_browser_etw_ingest.py", "script:windrivers2/tests/test_firefox_gpu_activity.py", "script:windrivers2/tools/check_firefox_gpu_activity.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "browser_etw"
 owner_card = "PT-35"
-status = "verified"
-evidence = "tools/rounds/tests/fixtures/collectors/browser_etw/cases.jsonl"
+status = "removed"
+evidence = "#578 PORT P08 (removed): replaced by rounds-core collectors and their offline fixture tests (P08 handoff, 252 collector tests pass)"
 
 [[script]]
 path = "windrivers2/tools/logon_ddi_trace.py"
@@ -1433,22 +1451,24 @@ path = "windrivers2/tools/tutorial07_bmp.py"
 kind = "py"
 lines = 14
 purpose = "Validate and read fixed-size top-down 32-bit Tutorial07 BMP payloads."
-callers = ["import:windrivers2/tools/compare_tutorial07_paired_frames.py", "import:windrivers2/tools/verify_tutorial07_frames.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "shared Tutorial07 BMP reader"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `tutorial07_bmp.rs:9`, `read_rgb`, shared by both Tutorial07 judges"
 
 [[script]]
 path = "windrivers2/tools/umd_resource_asks.py"
 kind = "py"
 lines = 79
 purpose = "Summarize resource and view creation requests and failures from per-process UMD logs."
-callers = ["doc:windrivers2/notes/dwm-resources-20261130.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "umd_resource_requests"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `umd_resource_requests.rs:61`, `collect`"
 
 [[script]]
 path = "windrivers2/tools/umd_sweep.sh"
@@ -1490,22 +1510,24 @@ path = "windrivers2/tools/va_history.py"
 kind = "py"
 lines = 74
 purpose = "Decode the miniport GPU virtual-address history from raw or hexadecimal registry data."
-callers = ["doc:windrivers2/notes/aperture-overcommit-20261130.md", "import:windrivers2/tests/test_va_history.py", "make:test"]
+callers = []
 dest_kind = "collector"
 dest_detail = "va_history"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `va_history.rs:125` and `:69`, `load` and `History::report`"
 
 [[script]]
 path = "windrivers2/tools/validate_fb_profile_pair.py"
 kind = "py"
 lines = 103
 purpose = "Validate that raw Fn51 and Fn80 values belong to the same StartDevice attempt."
-callers = ["doc:windrivers2/notes/fb-profile-pair-acquisition.md", "script:windrivers2/tests/test_fb_profile_pair.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "framebuffer_profile_pair"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `framebuffer_profile_pair.rs:90` and `:141`, `validate` and `validate_capture`"
 
 [[script]]
 path = "windrivers2/tools/verify_native_receipt.py"
@@ -1516,18 +1538,20 @@ callers = []
 dest_kind = "collector"
 dest_detail = "registry binary receipt comparison"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `native_registry_receipt.rs:35`, `verify`"
 
 [[script]]
 path = "windrivers2/tools/verify_tutorial07_frames.py"
 kind = "py"
 lines = 198
 purpose = "Compare archived Tutorial07 staging frames and classify desktop update bursts."
-callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md"]
+callers = []
 dest_kind = "collector"
 dest_detail = "tutorial07 archived frame verification"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (ported): `tutorial07_frames.rs:37` and `:253`, `staging` and `desktop`"
 
 [[script]]
 path = "windrivers2/tools/verify_vulkan_argv_record.py"
@@ -1546,11 +1570,12 @@ path = "windrivers2/tools/verify_wow64_run.py"
 kind = "py"
 lines = 92
 purpose = "Verify WoW64 evidence against pinned LUID and module digests and native D3D9/10 outcomes."
-callers = ["import:windrivers2/tests/test_verify_wow64_run.py"]
+callers = []
 dest_kind = "collector"
 dest_detail = "wow64_native_run_identity"
 owner_card = "PT-35"
-status = "open"
+status = "removed"
+evidence = "#578 PORT P08 (verified): `wow64_native_run_identity.rs:147`, `verify`"
 
 [[script]]
 path = "windrivers2/tools/vgpu_admission_lock.py"
