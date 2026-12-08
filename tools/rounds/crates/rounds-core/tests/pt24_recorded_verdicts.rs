@@ -22,6 +22,10 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d12-device-harness-warp",
     "d3d9-surface-ops",
     "reference-files",
+    // Runner image traces awaiting native captures on card #578.
+    "d3d9-api-trace",
+    "d3d11-api-trace",
+    "d3d12-api-trace",
     // New same-boot diagnostics awaiting native captures on card #547.
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",
