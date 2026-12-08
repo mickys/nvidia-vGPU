@@ -106,31 +106,31 @@ pub fn generated(tree: &Path, toolchains: &Path, toolchain: &str, evidence: &Pat
     report(evidence, outputs)
 }
 
-/// Runs the legacy implementations against the same effective file inputs.
+/// Runs the remaining legacy implementation against the same effective file inputs.
+/// The Vulkan generators use recorded parity fixtures after cutover.
 pub fn gen_parity(
     tree: &Path,
-    toolchains: &Path,
-    toolchain: &str,
+    _toolchains: &Path,
+    _toolchain: &str,
     scratch: &Path,
     evidence: &Path,
 ) -> Result<u8, GenError> {
-    let verified = toolchain_gate(toolchains, toolchain);
-    let mut outputs = Vec::new();
-    for row in GENERATORS.iter() {
-        let Some(inputs) = fixed_inputs(row.name, tree) else {
-            continue;
-        };
-        let (expected, actual) = match &verified {
-            Ok(()) => (legacy(row, &inputs, tree, scratch), generated_bytes(row, inputs)),
-            Err(error) if !matches!(inputs, Inputs::GlFragment { .. }) => (Ok(None), Err(GenError::input(error))),
-            Err(_) => (legacy(row, &inputs, tree, scratch), generated_bytes(row, inputs)),
-        };
-        outputs.push(compare(row, expected, actual, true));
-    }
-    report(evidence, outputs)
+    let row = GENERATORS
+        .iter()
+        .find(|row| row.name == "gl-fragment")
+        .ok_or(GenError::Canonical)?;
+    let inputs = fixed_inputs(row.name, tree).ok_or(GenError::Canonical)?;
+    let Inputs::GlFragment { source } = &inputs else {
+        return Err(GenError::Canonical);
+    };
+    let expected = legacy(row, source, tree, scratch);
+    report(
+        evidence,
+        vec![compare(row, expected, generated_bytes(row, inputs), true)],
+    )
 }
 
-fn legacy(row: &Row, inputs: &Inputs, tree: &Path, scratch: &Path) -> Result<Option<Vec<u8>>, String> {
+fn legacy(row: &Row, source: &Path, tree: &Path, scratch: &Path) -> Result<Option<Vec<u8>>, String> {
     let directory = scratch.join("gen-parity").join(row.name);
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let output = directory.join("legacy");
@@ -148,22 +148,7 @@ fn legacy(row: &Row, inputs: &Inputs, tree: &Path, scratch: &Path) -> Result<Opt
         .stdout(Stdio::null())
         .stderr(fs::File::create(&stderr).map_err(|error| error.to_string())?)
         .process_group(0);
-    match inputs {
-        Inputs::VulkanUnsupported { xml, commands } => {
-            command.args([xml, commands, &output]);
-        }
-        Inputs::VulkanCatalogSweep {
-            xml,
-            supplement,
-            catalog,
-        } => {
-            command.args([catalog, xml, supplement, &output]);
-        }
-        Inputs::GlFragment { source } => {
-            command.args([Path::new("--source"), source, Path::new("--output"), &output]);
-        }
-        Inputs::VulkanIcdArgv { .. } => return Err("argv generator has no file inputs".into()),
-    }
+    command.args([Path::new("--source"), source, Path::new("--output"), &output]);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let start = Instant::now();
     loop {
@@ -185,9 +170,6 @@ fn legacy(row: &Row, inputs: &Inputs, tree: &Path, scratch: &Path) -> Result<Opt
 
 fn comparable_message(stderr: &str) -> &str {
     let stderr = stderr.strip_suffix('\n').unwrap_or(stderr);
-    if let Some(message) = stderr.strip_prefix("gen_vulkan_unsupported: ") {
-        return message;
-    }
     let last = stderr.lines().last().unwrap_or("");
     last.split_once(": ").map_or(last, |(_, message)| message)
 }

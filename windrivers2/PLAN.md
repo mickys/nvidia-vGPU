@@ -3748,7 +3748,7 @@ SPIRV -> NIR/NAKSM89. NativeVS112bytes/PS256bytes,24GPRs each,128-byteSPH each.
 Matching varying address0x90 in VS store/PS interpolation. Check tool captures
 sizes/hashes/assembly and scopedmanifest; NO GPU execution or guestinstallation.
 NAKprobe built atbuild/mesa-nak-host/src/nouveau/compiler/osvgpu-nak-probe;
-attach_nak_probe.py modifiesonlydedicatedignoredMesa copy. Its zero auxiliary
+`rounds toolchain mesa-prepare --mode attach` prepares a private Mesa copy. Its zero auxiliary
 constant tables are offlinefixture-only, not a guestCBABI. NativeWindows
 compiler integration, realDDI pipeline state, WDDMdraw submission and pixel
 readback remain required before shader support can be claimed.

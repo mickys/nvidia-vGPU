@@ -11,6 +11,8 @@ mod media;
 #[cfg(target_os = "linux")]
 mod release;
 #[cfg(target_os = "linux")]
+mod tutorial07;
+#[cfg(target_os = "linux")]
 mod wow64;
 
 pub(super) fn run(args: &[OsString]) -> Option<u8> {
@@ -32,6 +34,8 @@ pub(super) fn run(args: &[OsString]) -> Option<u8> {
         ),
         #[cfg(target_os = "linux")]
         ("package-wddm-release", options) => release::package(options),
+        #[cfg(target_os = "linux")]
+        ("build-tutorial07-paired-capture", options) => tutorial07::build(options),
         ("check-wddm-media", [inf]) => media::check(Path::new(inf)),
         ("verify-vulkan-argv", [receipt]) => fs::read(receipt).and_then(|bytes| {
             read_vulkan_icd_argv(&bytes).map_err(io::Error::other)?;
