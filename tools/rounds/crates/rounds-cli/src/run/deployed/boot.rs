@@ -138,6 +138,7 @@ fn reconcile(request: &mut Request<'_>, slot: &str, recovering: bool) -> bool {
 struct Outcome {
     attempts: u32,
     host_exit: u8,
+    summary: Option<String>,
     events: Vec<InfraEvent>,
     evidence: Vec<Evidence>,
     timings: Vec<StepTiming>,
@@ -663,6 +664,11 @@ fn stop_child(request: &mut Request<'_>, slot: &str, option: Option<&str>) -> (C
     } else {
         one_step_class(exit)
     };
+    if let Ok(reply) = &reply
+        && exit == 0
+    {
+        outcome.summary = reply.data["message"].as_str().map(str::to_owned);
+    }
     if exit != 0 {
         let timed_out = reply.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::TimedOut);
         let detail = match reply {
@@ -721,7 +727,7 @@ fn child_leased(
     result.infra_events.extend(outcome.events);
     result.evidence.extend(outcome.evidence);
     result.timings.steps.extend(outcome.timings);
-    Ok((status, class.name().into()))
+    Ok((status, outcome.summary.unwrap_or_else(|| class.name().into())))
 }
 
 pub(crate) struct BootRecovery;

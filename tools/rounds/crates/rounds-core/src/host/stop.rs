@@ -21,27 +21,24 @@ pub fn stop_child(
         return clean_shutdown(commands, &domain, budget, wait, elapsed).map(Some);
     }
     let initial = state(commands)?;
-    let mut message = None;
-    if initial != "shut off" {
-        output(commands, &["virsh", "shutdown", &domain])?;
-        let mut elapsed = Duration::ZERO;
-        while elapsed < budget && state(commands)? != "shut off" {
-            let delay = Duration::from_secs(5).min(budget - elapsed);
-            wait(delay);
-            elapsed += delay;
-        }
-        if state(commands)? == "shut off" {
-            message = Some(format!("{domain}: clean shutdown in {}s", elapsed.as_secs()));
-        } else {
-            output(commands, &["virsh", "destroy", &domain])?;
-            message = Some(format!(
-                "{domain}: no clean shutdown after {}s, destroying",
-                elapsed.as_secs()
-            ));
-        }
+    if initial == "shut off" {
+        return Ok(Some(format!("{domain}: already shut off")));
     }
+    output(commands, &["virsh", "shutdown", &domain])?;
+    let mut elapsed = Duration::ZERO;
+    while elapsed < budget && state(commands)? != "shut off" {
+        let delay = Duration::from_secs(5).min(budget - elapsed);
+        wait(delay);
+        elapsed += delay;
+    }
+    let message = if state(commands)? == "shut off" {
+        format!("{domain}: clean shutdown in {}s", elapsed.as_secs())
+    } else {
+        output(commands, &["virsh", "destroy", &domain])?;
+        format!("{domain}: no clean shutdown after {}s, destroying", elapsed.as_secs())
+    };
     stop_tpm(commands, &domain)?;
-    Ok(message)
+    Ok(Some(message))
 }
 
 pub(super) fn clean_shutdown(
@@ -187,6 +184,14 @@ mod tests {
             ..Exchange::default()
         };
         let query = ["virsh", "domstate", domain];
+        let mut already_off = Replay([exchange(&query, "shut off")].into());
+        let outcome = stop_child(&mut already_off, "c01", false, Duration::from_secs(30), |_| {
+            panic!("an already stopped domain must not wait");
+        })
+        .unwrap();
+        assert_eq!(outcome.as_deref(), Some("vgpu-round-c01: already shut off"));
+        assert!(already_off.0.is_empty());
+
         let mut off = Replay([exchange(&query, "shut off")].into());
         let error = stop_child(&mut off, "c01", true, Duration::from_secs(30), |_| {
             panic!("an already stopped domain must be refused");

@@ -172,7 +172,7 @@ pub(super) fn dispatch(
     if context.json || output.is_empty() {
         return Ok((output, code));
     }
-    Ok((render_human(args, output)?, code))
+    Ok((render_human(state.tmp(), args, output)?, code))
 }
 
 fn dispatch_document(
@@ -268,7 +268,7 @@ fn dispatch_document(
     }
 }
 
-pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, Error> {
+pub(super) fn render_human(tmp: &Path, args: &[OsString], output: String) -> Result<String, Error> {
     let doc: serde_json::Value = serde_json::from_str(&output).map_err(std::io::Error::other)?;
     let cmd = args.first().and_then(|arg| arg.to_str()).unwrap_or_default();
     let sub = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
@@ -278,6 +278,15 @@ pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, 
     let line = |key: &str| format!("{}\n", text(key));
     let job = text("job_id");
     let summary = text("summary");
+    let run_line = |doc: &serde_json::Value| {
+        let job = field(doc, "job_id");
+        if doc["schema"] == "rounds.pending/1" {
+            format!("{job} queued\n")
+        } else {
+            let path = tmp.join("runs").join(job).join("result.json");
+            format!("{job}: {} ({})\n", field(doc, "summary"), path.display())
+        }
+    };
     let rendered = match text("schema") {
         "rounds.error/1" => String::new(),
         "rounds.version/1" => format!(
@@ -307,11 +316,13 @@ pub(super) fn render_human(args: &[OsString], output: String) -> Result<String, 
                 field(&doc["inputs"], "tree"),
                 doc["gate"]["cache"]["hit"]
             ),
-            "build" | "run" => line("summary"),
+            "build" => line("summary"),
+            "run" => run_line(&doc),
             _ => format!("{job} {summary}\n"),
         },
         "rounds.pending/1" if cmd == "result" => format!("{job}: {}\n", text("state")),
-        "rounds.pending/1" if cmd == "run" => format!("{job} queued\n"),
+        "rounds.pending/1" if cmd == "run" => run_line(&doc),
+        "rounds.result-list/1" if cmd == "run" => rows("results").map(run_line).collect(),
         "rounds.result-verify/1" if doc["exit_code"] == 0 => format!("{id}: verified\n"),
         "rounds.result-verify/1" => format!("{id}: {} invalid entries\n", rows("bad").count()),
         "rounds.recover/1" => format!("{} {job}\n", text("outcome")),
@@ -449,7 +460,7 @@ pub(super) fn version_output(json: bool) -> Result<String, Error> {
     if json {
         Ok(output)
     } else {
-        render_human(&["version".into()], output)
+        render_human(Path::new("tmp"), &["version".into()], output)
     }
 }
 
@@ -1097,5 +1108,29 @@ impl rounds_core::board::Board for ConfiguredBoard {
             .map_err(|cause| error(cause.to_string()))?;
         let config: Config = toml::from_str(&source).map_err(|cause| error(cause.to_string()))?;
         config.board.card_column(card)
+    }
+}
+
+#[cfg(test)]
+mod run_output_tests {
+    use super::*;
+
+    #[test]
+    fn completed_run_reports_job_and_result_path_in_both_outcomes() {
+        let tmp = Path::new("/workspace/tmp");
+        for (job, summary) in [
+            ("run-20261208T002059Z-495ace74", "run failed"),
+            ("run-20261208T002059Z-6cc3b348", "run passed"),
+        ] {
+            let output = serde_json::json!({
+                "schema": "rounds.result/1",
+                "job_id": job,
+                "summary": summary
+            });
+            assert_eq!(
+                render_human(tmp, &["run".into()], output.to_string()).unwrap(),
+                format!("{job}: {summary} (/workspace/tmp/runs/{job}/result.json)\n")
+            );
+        }
     }
 }

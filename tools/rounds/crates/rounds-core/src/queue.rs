@@ -11,7 +11,7 @@ use crate::job::{
     read_json,
 };
 use crate::recovery::{HookOutcome, RecoveryCtx, RecoveryHook, Resource};
-use crate::result::{Bounds, Caller, Document, InfraEvent, Pending, Role, Status};
+use crate::result::{Admission, Bounds, Caller, Document, InfraEvent, Pending, Role, Status};
 use crate::state::{State, invalid, parse_utc_seconds, utc_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1134,12 +1134,22 @@ pub fn run_local_until(
     shutdown: &dyn Fn() -> bool,
 ) -> io::Result<Document> {
     let shutdown = || shutdown() || admission_is_draining();
+    let stop = is_child_stop(&spec);
     run_local_admission(
         state,
         backend,
         spec,
         priority,
         || {
+            if stop {
+                return Ok((
+                    state.scheduler_while(|| {
+                        check_shutdown(&shutdown)?;
+                        Ok(Duration::MAX)
+                    })?,
+                    None,
+                ));
+            }
             measure_admission(
                 state,
                 || Measurement::sample_cpu(state),
@@ -1194,6 +1204,10 @@ pub fn run_local_with<'a>(
     )
 }
 
+fn is_child_stop(spec: &Pending) -> bool {
+    spec.kind == "child" && spec.request["action"] == "stop"
+}
+
 fn run_local_admission<'a>(
     state: &'a State,
     backend: &impl SlotBackend,
@@ -1211,12 +1225,13 @@ fn run_local_admission<'a>(
     if !backend.supports(&spec.kind) {
         return Err(invalid("no backend for this job kind"));
     }
+    let stop = is_child_stop(&spec);
     let started = Instant::now();
     let mut seq = None;
     let mut wait: Option<AdmissionWait> = None;
     loop {
         check_shutdown(shutdown)?;
-        let ordered = !(spec.kind == "child" && spec.request["action"] == "stop") && serve_running(state)?;
+        let ordered = !stop && serve_running(state)?;
         let (scheduler, measured) = measure()?;
         let recent = Recent::read(state)?.bounds();
         let stopped =
@@ -1225,17 +1240,37 @@ fn run_local_admission<'a>(
             return Err(denied("slot custody has not been taken"));
         }
         let mut refused = None;
-        if let Some(measured) = measured.filter(|_| !stopped) {
-            let elapsed = if wait.is_some() {
-                started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
-            } else {
-                0
-            };
-            let (reason, admission) = measured.evaluate_with_reason(backend.planned(&spec.kind), &recent, elapsed);
+        let elapsed = if wait.is_some() {
+            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let decision = if stop {
+            Some((
+                None,
+                Admission {
+                    checked_utc: utc_now(),
+                    cpu_percent: None,
+                    mem_percent: None,
+                    mem_available_gib: None,
+                    free_gib: None,
+                    job_dir_gib_max: 10.0,
+                    waited_ms: 0,
+                    planned: Bounds { cpus: 0, mem_gib: 0 },
+                    recent_admitted: Vec::new(),
+                    edi: None,
+                },
+            ))
+        } else {
+            measured
+                .as_ref()
+                .map(|m| m.evaluate_with_reason(backend.planned(&spec.kind), &recent, elapsed))
+        };
+        if let Some((reason, admission)) = decision.filter(|_| !stopped) {
             if let Some(reason) = reason {
                 refused = Some((reason, format!("admission {reason}")));
             } else if let Some(mut slots) = select_slots(state, backend.slots(), &spec)? {
-                if ordered {
+                if let Some(measured) = measured.filter(|_| ordered) {
                     let mut reserved = Vec::new();
                     let mut projected = Bounds { cpus: 0, mem_gib: 0 };
                     let mut slot_blocked = false;

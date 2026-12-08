@@ -355,7 +355,7 @@ pub(super) fn client(root: &Path, args: &[OsString], json: bool) -> Result<(Stri
     let reply = client_request(root, args, json, None)?;
     let (mut output, is_error) = rendered_output(&reply);
     if !json && !output.is_empty() {
-        output = crate::local::render_human(args, output)?;
+        output = crate::local::render_human(&root.join("tmp"), args, output)?;
     }
     if !json || !is_error {
         eprint!("{}", reply.stderr);
@@ -433,7 +433,7 @@ pub(super) fn recover_locally(state: &State, args: &[OsString], id: &str, json: 
     let document = result?;
     let mut output = json_output(&document)?;
     if !json {
-        output = crate::local::render_human(args, output)?;
+        output = crate::local::render_human(state.tmp(), args, output)?;
     }
     Ok((output, code))
 }
@@ -825,6 +825,25 @@ mod tests {
             }),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn refused_child_stop_returns_nonzero_even_in_human_mode() {
+        let (_root, state) = review2_state("stop-refusal");
+        let reply = socket_frame(
+            &state,
+            serde_json::json!({
+                "schema": "rounds.serve-request/1", "json": false,
+                "argv": ["child", "stop", "c01"], "token": WORKER_TOKEN
+            }),
+        );
+        assert_eq!(reply["exit_code"], 2);
+        assert!(
+            reply["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("refused: command requires a coordinator")
+        );
     }
 
     #[test]
