@@ -195,7 +195,7 @@ fn validate_description(text: &str) -> io::Result<&str> {
     Ok(paragraph)
 }
 
-fn placeholder() -> Regex {
+pub(crate) fn placeholder() -> Regex {
     Regex::new(r"@[A-Z_]+@").unwrap()
 }
 
@@ -617,7 +617,7 @@ fn same_unchanged_files(before: &BTreeMap<String, String>, after: &BTreeMap<Stri
             .filter(|(path, _)| !matches!(path.as_str(), CHANGELOG | INDEX)))
 }
 
-fn asset_regex() -> Regex {
+pub(crate) fn asset_regex() -> Regex {
     Regex::new(r"catalog-[A-Za-z0-9_-]{8}\.json|matrix-[A-Za-z0-9_-]{8}\.(?:js|css)").unwrap()
 }
 
