@@ -65,7 +65,8 @@ pub(super) fn windows(member: &Member) -> io::Result<Vec<RawHandle>> {
 }
 
 fn check_owner(window: RawHandle, member: &Member) -> Result<(), Failure> {
-    let pid = owner_pid(window)?;
+    let pid = owner_pid(window)
+        .map_err(|error| rounds_runner::qualification::window_api_error("GetWindowThreadProcessId", error))?;
     // SAFETY: this opens the current PID independently of the retained handle.
     let process = handle(unsafe { OpenProcess(0x1000, 0, pid) })?;
     // SAFETY: member.handle is retained and live as a Win32 object.
@@ -85,6 +86,12 @@ pub(super) fn close(member: &Member) -> Result<(), Failure> {
 fn front(member: &Member) -> Result<RawHandle, Failure> {
     // SAFETY: GetForegroundWindow takes no inputs.
     let window = unsafe { GetForegroundWindow() };
+    if window.is_null() {
+        return Err(Failure::new(
+            ErrorCode::NotFound,
+            "GetForegroundWindow returned no window",
+        ));
+    }
     check_owner(window, member)?;
     Ok(window)
 }
@@ -313,7 +320,8 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     if edge {
         let mut window_rect = Rect::default();
         // SAFETY: HWND was verified above and the output is writable.
-        checked(unsafe { GetWindowRect(window, &mut window_rect) })?;
+        checked(unsafe { GetWindowRect(window, &mut window_rect) })
+            .map_err(|error| rounds_runner::qualification::window_api_error("GetWindowRect", error))?;
         let display = capture::window_display(window)?;
         let cloaked = cloaked(window)?;
         let foreground = front(member)?;
@@ -357,7 +365,8 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     unsafe {
         hr(offscreen(canvas.0, &mut hidden))?;
         hr(bounds(canvas.0, &mut canvas_rect))?;
-        checked(GetWindowRect(window, &mut window_rect))?;
+        checked(GetWindowRect(window, &mut window_rect))
+            .map_err(|error| rounds_runner::qualification::window_api_error("GetWindowRect", error))?;
     }
     if hidden != 0 || canvas_rect.left >= canvas_rect.right || canvas_rect.top >= canvas_rect.bottom {
         return Err(Failure::new(

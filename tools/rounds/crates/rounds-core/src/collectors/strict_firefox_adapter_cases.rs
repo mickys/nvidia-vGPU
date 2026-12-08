@@ -337,6 +337,17 @@ fn fake_replies(
             return replies;
         }
     }
+    if case == "readiness" {
+        refusal(
+            replies.id,
+            ErrorCode::NotFound,
+            "GetForegroundWindow returned no window",
+            Value::Null,
+        )
+        .write(&mut replies.bytes)
+        .unwrap();
+        replies.id += 1;
+    }
     replies.plain(json!(activity("2026-11-19T19:44:03Z", "2026-11-19T19:44:04Z", 0.0)));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"hwnd":77,"utc":"2026-11-19T19:44:09Z"}));
     replies.plain(json!({"boot_id":BOOT,"session_id":1,"invoked":true,"utc":args["start"]}));
@@ -647,6 +658,12 @@ fn managed_exchange(case: &str) {
                         .count(),
                     2
                 );
+                let before_invoke: Vec<_> = requests
+                    .iter()
+                    .filter_map(|request| request["args"]["observe"].as_str())
+                    .take_while(|observe| *observe != "invoke")
+                    .collect();
+                assert!(before_invoke.ends_with(&["activity", "activity", "window"]));
             }
             let journal: Value = serde_json::from_slice(&evidence("launch.json")).unwrap();
             let activity: Value = serde_json::from_slice(&evidence("activity.json")).unwrap();
@@ -995,6 +1012,9 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
             assert!(judgment.reason.contains("runner budget"), "{}", judgment.reason);
             assert_eq!(canvas["judgment"]["reason"], judgment.reason);
             let scope = output.join(format!("evidence/tests/{}/qualification/2", custody.test));
+            let terminal: Value =
+                serde_json::from_slice(&std::fs::read(scope.join("browser-terminal.json")).unwrap()).unwrap();
+            assert_eq!(terminal["exit_code"], 0);
             let png = std::fs::read(scope.join("infra-screen.png")).unwrap();
             assert_eq!(crate::png::dimensions(&png).unwrap(), (1, 1));
             assert_eq!(

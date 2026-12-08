@@ -391,6 +391,7 @@ pub fn execute<T: Read + Write>(
     );
     let report_bindings = [
         ("infra-screen.png", &[][..]),
+        ("browser-terminal.json", &[][..]),
         (
             "outcome.json",
             &[CollectorKind::FirefoxLaunchBoundary, CollectorKind::FirefoxGpuActivity][..],
