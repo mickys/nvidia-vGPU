@@ -819,6 +819,8 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
     let (transport, outgoing) = fake(row, case, Some((&marker, webgl)));
     let mut client = Client::connect(transport, "fixture", |_| Ok(())).unwrap();
     let state = acquisition.state;
+    let guest_dir = acquisition.attempt.guest_dir;
+    let browser_digest = acquisition.base["components"]["browsers"]["firefox"]["sha256"].clone();
     let output = state.tmp().join("published");
     let retained_etl = acquisition.attempt.evidence_dir.join("kernel.etl");
     let original_etl = row["trace"]["kernel.etl"].as_str().unwrap().as_bytes();
@@ -940,7 +942,15 @@ collectors = ["visible_canvas", "firefox_launch_boundary", "firefox_gpu_activity
         "{source}?webgl={webgl}&capture=firefox&run={}",
         firefox::attempt_marker(&custody)
     );
-    assert_eq!(starts[0]["args"]["args"], json!([args]));
+    let start = &starts[0]["args"];
+    let lifetime = start["lifetime_ms"].as_u64().unwrap();
+    assert!((1..=120_000).contains(&lifetime));
+    assert_eq!(
+        *start,
+        json!({"action":"start","browser":"firefox","expected_sha256":browser_digest,
+            "lifetime_ms":lifetime,"path":BROWSER_PATH,"args":[args],"env":{},"cwd":guest_dir,
+            "session":"interactive","stdin":null})
+    );
     assert_eq!(
         requests
             .iter()

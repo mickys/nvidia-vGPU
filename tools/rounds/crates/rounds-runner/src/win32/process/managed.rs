@@ -253,19 +253,6 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         let (valid, signer) = trust::signature(&image, &file)?;
         rounds_runner::qualification::verify_mozilla(valid, signer.as_deref())?;
     }
-    // Browser-specific runtime policy is runner-owned. Only a workload URL may
-    // be passed by the qualification plan.
-    let local_page = |url: &str| url.starts_with("file:///") && !url.contains('\0');
-    let valid_args = match browser {
-        Browser::Firefox => matches!(args.as_slice(), [url] if local_page(url)),
-        Browser::Edge => rounds_core::edge_desktop::valid_launch_args(&args),
-    };
-    if !env.is_empty() || !valid_args {
-        return Err(Failure::new(
-            ErrorCode::BadRequest,
-            "expected one local browser workload URL",
-        ));
-    }
     let profile = start.profile.join("profile");
     rounds_runner::qualification::fresh_profile(&profile)?;
     let profile_arg = profile.to_string_lossy().into_owned();
