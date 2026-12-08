@@ -18,6 +18,8 @@ static struct {
     fake_rm_action action;
     ULONG results[3], token;
     unsigned silent_from, calls, frees;
+    unsigned initial_zero_tokens, token_queries;
+    ULONG token_sequence;
     ULONGLONG va;
     BOOLEAN bad_ack;
 } host;
@@ -40,6 +42,12 @@ static fake_rm_action reply(void *context, const fake_rm_request *request, ULONG
     *result = call < RTL_NUMBER_OF(host.results) ? host.results[call] : 0;
     words[9] = 0xc0de0001u;
     words[10] = host.token;
+    if (request->function == OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN) {
+        CHECK(!host.token_queries || host.token_sequence != words[6]);
+        host.token_sequence = words[6];
+        if (++host.token_queries <= host.initial_zero_tokens)
+            words[10] = 0;
+    }
     for (unsigned i = 11; i < 16; ++i)
         words[i] = i;
     if (request->function == OSVGPU_FN_ALLOC_VIRTMEM)
@@ -261,10 +269,54 @@ static void test_token_refusal(void)
             CHECK(refusal.version == 2 && refusal.start_attempt == 5 + i &&
                   refusal.time_100ns == now());
             CHECK(refusal.reply[3] == OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN &&
-                  refusal.reply[6] == TEST_SEQUENCE && refusal.reply[10] == tokens[i] &&
+                  refusal.reply[6] == host.token_sequence && refusal.reply[10] == tokens[i] &&
                   refusal.reply[15] == 15);
         }
     }
+}
+
+static ULONGLONG token_trace(const char *name)
+{
+    ULONGLONG value;
+    read_registry(name, REG_QWORD, &value, sizeof(value));
+    return value;
+}
+
+static void test_token_retry_recovers(void)
+{
+    reset();
+    adapter.ce_stage = 6;
+    host.initial_zero_tokens = 3;
+    host.token = 24;
+    host.va = OSVGPU_CE_PUSH_GPU_OFFSET;
+    const ULONGLONG before = now();
+
+    const NTSTATUS status = osvgpu_wddm_setup_ce_channel(&adapter);
+    if (adapter.ce_push_page != NULL)
+        MmFreeContiguousMemory(adapter.ce_push_page);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(adapter.ce_stage == 10 && adapter.ce_work_token == 24);
+    CHECK(host.token_queries == 4 && now() - before >= 1500000ull);
+    CHECK(token_trace("CeWorkTokenAttemptsTrace") == 4);
+    CHECK(token_trace("CeWorkTokenFirstTrace") == 0);
+    CHECK(token_trace("CeWorkTokenLastTrace") == 24);
+    CHECK(token_trace("CeWorkTokenTrace") == 24);
+    CHECK(!fake_registry_value_writes("CeTokenRefusalTrace") && !records());
+}
+
+static void test_token_retry_exhausted(void)
+{
+    reset();
+    adapter.ce_stage = 6;
+    const ULONGLONG before = now();
+
+    CHECK(osvgpu_wddm_setup_ce_channel(&adapter) == (NTSTATUS)0xc0000186u);
+    CHECK(adapter.ce_stage == 6 && adapter.ce_work_token == 0);
+    CHECK(host.token_queries == 10 && now() - before >= 4500000ull);
+    CHECK(token_trace("CeWorkTokenAttemptsTrace") == 10);
+    CHECK(token_trace("CeWorkTokenFirstTrace") == 0);
+    CHECK(token_trace("CeWorkTokenLastTrace") == 0);
+    CHECK(!adapter.rpc_poisoned && !records());
 }
 
 static NTSTATUS guest_info(void)
@@ -640,6 +692,8 @@ static const ctest_case cases[] = {
     {"test_success_refusal_unmapped", test_success_refusal_unmapped, 0},
     {"test_poisoned_once", test_poisoned_once, 0},
     {"test_token_refusal", test_token_refusal, 0},
+    {"test_token_retry_recovers", test_token_retry_recovers, 0},
+    {"test_token_retry_exhausted", test_token_retry_exhausted, 0},
     {"check_guest_info", check_guest_info, 0},
     {"check_dynamic_map", check_dynamic_map, 0},
     {"check_alias_free", check_alias_free, 0},

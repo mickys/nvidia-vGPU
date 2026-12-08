@@ -3466,6 +3466,58 @@ static NTSTATUS osvgpu_wddm_map_dynamic_system_page(
     return status;
 }
 
+typedef int (*osvgpu_wddm_token_encoder)(uint8_t *, size_t,
+    const osvgpu_work_token *, uint32_t);
+
+/* A scheduled channel can briefly have no usable token (cards #159 and
+ * #581). Retry successful exchanges at PASSIVE_LEVEL only. Runtime callers
+ * holding the escape fast mutex keep the single-query behavior. */
+static NTSTATUS osvgpu_wddm_query_work_token(osvgpu_wddm_adapter *adapter,
+    ULONG channel, osvgpu_wddm_token_encoder encode, ULONG sequence,
+    ULONG max_token, ULONG *work_token)
+{
+    const osvgpu_work_token request = { .h_client = 0xc1d00001u, .h_object = channel };
+    const ULONG limit = KeGetCurrentIrql() == PASSIVE_LEVEL ? 10u : 1u;
+    ULONG attempts = 0, first = 0, last = 0;
+    NTSTATUS status;
+
+    do {
+        if (encode(adapter->message_page, PAGE_SIZE, &request, sequence) != OSVGPU_OK) {
+            status = STATUS_DATA_ERROR;
+            break;
+        }
+        ++attempts;
+        status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
+                                          OSVGPU_TOKEN_MESSAGE, sequence);
+        if (!NT_SUCCESS(status))
+            break;
+
+        last = *(volatile ULONG *)((PUCHAR)adapter->message_page + 0x28);
+        if (attempts == 1)
+            first = last;
+        if (last != 0 && last <= max_token) {
+            *work_token = last;
+            break;
+        }
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+        if (attempts == limit) {
+            if (channel == OSVGPU_CE_CHANNEL_H_OBJECT)
+                osvgpu_wddm_record_ce_token_refusal(adapter->message_page);
+            break;
+        }
+        osvgpu_wddm_rpc_sleep(NULL, 50000u);
+        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    } while (TRUE);
+
+    if (channel == OSVGPU_CE_CHANNEL_H_OBJECT) {
+        osvgpu_wddm_record_qword(L"CeWorkTokenAttemptsTrace", attempts);
+        osvgpu_wddm_record_qword(L"CeWorkTokenFirstTrace", first);
+        osvgpu_wddm_record_qword(L"CeWorkTokenLastTrace", last);
+        osvgpu_wddm_record_qword(L"CeWorkTokenTrace", last);
+    }
+    return status;
+}
+
 #if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_setup_graphics_channel)
 static NTSTATUS osvgpu_wddm_setup_graphics_channel(
     osvgpu_wddm_adapter *adapter)
@@ -3474,7 +3526,6 @@ static NTSTATUS osvgpu_wddm_setup_graphics_channel(
     osvgpu_alloc_ctxshare share = {0};
     osvgpu_alloc_channel channel = {0};
     osvgpu_schedule schedule = {0};
-    osvgpu_work_token token = {0};
     osvgpu_alloc_i2m i2m = {0};
     osvgpu_alloc_gr gr = {0};
     ULONG sequence;
@@ -3596,20 +3647,11 @@ static NTSTATUS osvgpu_wddm_setup_graphics_channel(
         adapter->graphics_stage = 9;
     }
     if (adapter->graphics_stage == 9) {
-        token.h_client = 0xc1d00001u;
-        token.h_object = OSVGPU_CHANNEL_H_OBJECT;
-        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-        OSVGPU_GRAPHICS_ENCODE(osvgpu_encode_work_token(
-            adapter->message_page, PAGE_SIZE, &token, sequence));
-        OSVGPU_GRAPHICS_RPC(OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
-            OSVGPU_TOKEN_MESSAGE, sequence);
-        adapter->graphics_work_token = *(volatile ULONG *)
-            ((PUCHAR)adapter->message_page + 0x28);
-        if (adapter->graphics_work_token == 0 ||
-            adapter->graphics_work_token > 0xffu) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        status = osvgpu_wddm_query_work_token(adapter, OSVGPU_CHANNEL_H_OBJECT,
+            osvgpu_encode_work_token, osvgpu_wddm_next_rpc_sequence(adapter),
+            0xffu, &adapter->graphics_work_token);
+        if (!NT_SUCCESS(status))
             goto graphics_failed;
-        }
         adapter->graphics_stage = 10;
     }
     if (adapter->graphics_stage == 10) {
@@ -3747,7 +3789,6 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
 {
     osvgpu_alloc_channel channel = {0};
     osvgpu_schedule schedule = {0};
-    osvgpu_work_token token = {0};
     const BOOLEAN isolated = state->vas_handle != 0;
 #if OSVGPU_INTERNAL_GPUMMU
     const ULONG ready_stage = state->graphics_handle != 0 ?
@@ -3861,20 +3902,11 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
         state->stage = 7;
     }
     if (state->stage == 7) {
-        token.h_client = 0xc1d00001u;
-        token.h_object = state->channel_handle;
-        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-        OSVGPU_COMPUTE_ENCODE((isolated ? osvgpu_encode_compute_work_token_isolated : osvgpu_encode_compute_work_token)(
-            adapter->message_page, PAGE_SIZE, &token, sequence));
-        OSVGPU_COMPUTE_RPC(OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
-            OSVGPU_TOKEN_MESSAGE, sequence);
-        state->work_token = *(volatile ULONG *)
-            ((PUCHAR)adapter->message_page + 0x28);
-        if (state->work_token == 0 ||
-            state->work_token > 0xffu) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        status = osvgpu_wddm_query_work_token(adapter, state->channel_handle,
+            isolated ? osvgpu_encode_compute_work_token_isolated : osvgpu_encode_compute_work_token,
+            osvgpu_wddm_next_rpc_sequence(adapter), 0xffu, &state->work_token);
+        if (!NT_SUCCESS(status))
             goto compute_done;
-        }
         state->stage = 8;
     }
     if (state->stage == 8) {
@@ -4634,7 +4666,6 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
     osvgpu_alloc_tsg tsg = {0};
     osvgpu_alloc_channel channel = {0};
     osvgpu_schedule schedule = {0};
-    osvgpu_work_token token = {0};
     osvgpu_alloc_ce copy = {0};
     NTSTATUS status;
 
@@ -4723,30 +4754,10 @@ static NTSTATUS osvgpu_wddm_setup_ce_channel(osvgpu_wddm_adapter *adapter)
         adapter->ce_stage = 6;
     }
     if (adapter->ce_stage == 6) {
-        token.h_client = 0xc1d00001u;
-        token.h_object = OSVGPU_CE_CHANNEL_H_OBJECT;
-        if (osvgpu_encode_ce_work_token(adapter->message_page, PAGE_SIZE,
-                                        &token, 21) != OSVGPU_OK)
-            return STATUS_DATA_ERROR;
-        KeMemoryBarrier();
-        status = osvgpu_wddm_rpc_exchange(adapter,
-                                          OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN,
-                                          OSVGPU_TOKEN_MESSAGE, 21);
+        status = osvgpu_wddm_query_work_token(adapter, OSVGPU_CE_CHANNEL_H_OBJECT,
+            osvgpu_encode_ce_work_token, 21, 0xffu, &adapter->ce_work_token);
         if (!NT_SUCCESS(status))
             return status;
-        {
-            ULONG work_token = *(volatile ULONG *)
-                ((PUCHAR)adapter->message_page + 0x28);
-            osvgpu_wddm_record_qword(L"CeWorkTokenTrace", work_token);
-            if (work_token == 0 || work_token > 0xffu) {
-                /* Seen once with a token of 0 after a successful exchange
-                 * (card #159): keep the reply's header and first payload
-                 * words. StartDevice still owns the message page here. */
-                osvgpu_wddm_record_ce_token_refusal(adapter->message_page);
-                return STATUS_DEVICE_PROTOCOL_ERROR;
-            }
-            adapter->ce_work_token = work_token;
-        }
         adapter->ce_stage = 7;
     }
     if (adapter->ce_stage == 7) {
@@ -4794,7 +4805,6 @@ static NTSTATUS osvgpu_wddm_setup_nvenc_channel(osvgpu_wddm_adapter *adapter)
     osvgpu_alloc_tsg tsg = {0};
     osvgpu_alloc_channel channel = {0};
     osvgpu_schedule schedule = {0};
-    osvgpu_work_token token = {0};
     osvgpu_alloc_nvenc nvenc = {0};
     ULONG sequence;
     NTSTATUS status = STATUS_SUCCESS;
@@ -4888,20 +4898,12 @@ static NTSTATUS osvgpu_wddm_setup_nvenc_channel(osvgpu_wddm_adapter *adapter)
         adapter->nvenc_stage = 8;
     }
     if (adapter->nvenc_stage == 8) {
-        token.h_client = 0xc1d00001u;
-        token.h_object = OSVGPU_NVENC_CHANNEL_H_OBJECT;
-        sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-        OSVGPU_NVENC_ENCODE(osvgpu_encode_nvenc_work_token(
-            adapter->message_page, PAGE_SIZE, &token, sequence));
-        OSVGPU_NVENC_STEP(OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN, OSVGPU_TOKEN_MESSAGE);
-        adapter->nvenc_work_token = *(volatile ULONG *)
-            ((PUCHAR)adapter->message_page + 0x28);
-        /* The token carries the runlist in its upper bits (0x40021 on
-         * NVENC0), unlike the small COPY0 token. Only zero is invalid. */
-        if (adapter->nvenc_work_token == 0) {
-            status = STATUS_DEVICE_PROTOCOL_ERROR;
+        /* NVENC0 carries the runlist in the upper bits, e.g. 0x40021. */
+        status = osvgpu_wddm_query_work_token(adapter, OSVGPU_NVENC_CHANNEL_H_OBJECT,
+            osvgpu_encode_nvenc_work_token, osvgpu_wddm_next_rpc_sequence(adapter),
+            (ULONG)-1, &adapter->nvenc_work_token);
+        if (!NT_SUCCESS(status))
             goto nvenc_done;
-        }
         adapter->nvenc_stage = 9;
     }
     if (adapter->nvenc_stage == 9) {
