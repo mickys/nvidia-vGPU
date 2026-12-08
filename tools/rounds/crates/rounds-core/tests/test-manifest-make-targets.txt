@@ -82,6 +82,7 @@ test_d3d9_untransformed.exe
 test_d3d9_window_ops.exe
 test_desktop_adapter_identity.exe
 test_desktop_baseline.exe
+test_edge_gpu_ddi_trace.exe
 test_edge_gpu_trace.exe
 test_gl_attribute_groups.exe
 test_gl_client_array_pixels.exe
