@@ -2487,6 +2487,12 @@ static HRESULT APIENTRY osvgpu_create_device(
         ReleaseSRWLockExclusive(&osvgpu_wow64_receipt_lock);
     }
 #endif
+    /* Load the shader compiler now, not at the first shader (card #586). A
+     * browser's GPU process makes its device first and then locks its sandbox
+     * down; after that Windows refuses to load the compiler there
+     * (ERROR_INVALID_IMAGE_HASH), the first shader fails and the device is
+     * reported removed. A failed load here is kept for that shader to report. */
+    (void)osvgpu_load_compiler(device);
     return S_OK;
 }
 
