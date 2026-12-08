@@ -735,7 +735,8 @@ callers = []
 dest_kind = "guest-runner"
 dest_detail = "WDDM restart callback receipt"
 owner_card = "PT-19"
-status = "open"
+status = "removed"
+evidence = "#578/#547 (removed): test_wddm_same_boot_restart + wddm-same-boot-* manifests; native on Edi run-20261208T002059Z-6cc3b348, run-20261208T002058Z-8938fa12, run-20261208T002424Z-faf54c66, run-20261208T002057Z-c02eae19"
 
 [[script]]
 path = "windrivers2/tools/capture_registry_binary.ps1"
