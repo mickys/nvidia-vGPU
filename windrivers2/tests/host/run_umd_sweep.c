@@ -16,8 +16,8 @@ typedef struct {
     char text[PATH_MAX];
 } path;
 
-static path build, work, compiler, tess, d3dcompiler, msaa_umd;
-static path generate, fixtures, stage, msaa, tessellation, logs;
+static path build, work, compiler, tess, d3dcompiler, rgba8_4x_off_umd;
+static path generate, fixtures, stage, rgba8_4x_off_stage, tessellation, logs;
 static char **runner;
 static size_t runner_count;
 
@@ -221,13 +221,13 @@ static void prepare(void)
     ensure_directory(generate);
     ensure_directory(fixtures);
     ensure_directory(stage);
-    ensure_directory(msaa);
+    ensure_directory(rgba8_4x_off_stage);
     ensure_directory(tessellation);
     for (size_t i = 0; i < COUNT(runtime); ++i) {
         path dll = join(compiler, runtime[i]);
         copy(dll, join(generate, runtime[i]), fd);
         copy(dll, join(stage, runtime[i]), fd);
-        copy(dll, join(msaa, runtime[i]), fd);
+        copy(dll, join(rgba8_4x_off_stage, runtime[i]), fd);
         copy(dll, join(tessellation, runtime[i]), fd);
     }
     const char *const tools[] = { "hlsl_to_dxbc.exe", "compiler-abi-probe.exe", "tessellation_fixtures.exe" };
@@ -241,12 +241,12 @@ static void prepare(void)
     path compiler_dll = join(compiler, COMPILER);
     copy(compiler_dll, join(generate, COMPILER), fd);
     copy(compiler_dll, join(stage, COMPILER), fd);
-    copy(compiler_dll, join(msaa, COMPILER), fd);
+    copy(compiler_dll, join(rgba8_4x_off_stage, COMPILER), fd);
     copy(tess, join(tessellation, COMPILER), fd);
     copy(tess, join(generate, "tessellation-compiler.dll"), fd);
     copy(d3dcompiler, join(generate, "d3dcompiler_47.dll"), fd);
     copy(join(build, UMD), join(stage, UMD), fd);
-    copy(msaa_umd, join(msaa, UMD), fd);
+    copy(rgba8_4x_off_umd, join(rgba8_4x_off_stage, UMD), fd);
     copy(join(build, "test_umd_tessellation.exe"), join(tessellation, "test_umd_tessellation.exe"), fd);
 
 #define STAGE(binary) copy(join(build, #binary ".exe"), join(stage, #binary ".exe"), fd);
@@ -347,7 +347,7 @@ static void test_capture_program_compile(void)
            (const char *const[]){ dll.text, NULL }, 0);
 }
 
-enum draw_kind { draw_plain, draw_dll, draw_array, draw_msaa, draw_geometry };
+enum draw_kind { draw_plain, draw_dll, draw_array, draw_rgba8_4x_off, draw_geometry };
 
 static void draw(const char *name, const char *mode, enum draw_kind kind)
 {
@@ -361,7 +361,7 @@ static void draw(const char *name, const char *mode, enum draw_kind kind)
         for (size_t i = 0; i < COUNT(paths); ++i)
             args[i + 1] = paths[i].text;
     } else if (kind != draw_plain) {
-        paths[0] = windows_path(join(kind == draw_msaa ? msaa : stage, UMD));
+        paths[0] = windows_path(join(kind == draw_rgba8_4x_off ? rgba8_4x_off_stage : stage, UMD));
         args[1] = paths[0].text;
     }
     replay(name, stage, "test_umd_draw.exe", args, kind == draw_array);
@@ -399,7 +399,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--list"))
         return ctest_main("run_umd_sweep", replays, COUNT(replays), argc, argv);
     if (argc < 8 || argc - 7 > MAX_RUNNER_WORDS) {
-        fprintf(stderr, "usage: %s BUILD MSAA_UMD WORK COMPILER TESS_COMPILER D3DCOMPILER RUNNER [ARG...]\n",
+        fprintf(stderr, "usage: %s BUILD RGBA8_4X_OFF_UMD WORK COMPILER TESS_COMPILER D3DCOMPILER RUNNER [ARG...]\n",
                 argv[0]);
         return 2;
     }
@@ -409,7 +409,7 @@ int main(int argc, char **argv)
         perror("remove previous sweep result");
         return 2;
     }
-    if (!resolve(argv[1], &build) || !resolve(argv[2], &msaa_umd) ||
+    if (!resolve(argv[1], &build) || !resolve(argv[2], &rgba8_4x_off_umd) ||
         !resolve(argv[4], &compiler) || !resolve(argv[5], &tess) ||
         !resolve(argv[6], &d3dcompiler))
         return 2;
@@ -418,7 +418,7 @@ int main(int argc, char **argv)
     generate = join(work, "generate");
     fixtures = join(work, "geometry");
     stage = join(work, "stage");
-    msaa = join(work, "msaa4x");
+    rgba8_4x_off_stage = join(work, "rgba8-4x-off");
     tessellation = join(work, "tessellation");
     logs = join(work, "logs");
 

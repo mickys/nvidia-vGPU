@@ -110,6 +110,11 @@ description = "Enable the internal RGBA8 four-sample path"
 risk = "kernel-submit"
 switches = { OSVGPU_INTERNAL_RGBA8_4X = 1 }
 
+[profile.rgba8-4x-off]
+description = "Disable the internal RGBA8 four-sample path"
+risk = "kernel-submit"
+switches = { OSVGPU_INTERNAL_RGBA8_4X = 0 }
+
 [profile.capture-setup]
 description = "Screen capture with setup diagnostics"
 risk = "kernel-submit"

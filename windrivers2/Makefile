@@ -687,6 +687,11 @@ $(BUILD)/test_d3d11_fp16_hdr.exe: tests/test_d3d11_fp16_hdr.cpp tests/native_har
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 
+$(BUILD)/test_d3d11_dcomp_device.exe: tests/test_d3d11_dcomp_device.cpp tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	  -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47 -ladvapi32
+
 $(BUILD)/osvgpu-d3d11-fp16-test.exe: src/um/osvgpu_d3d11_fp16_test.cpp src/um/osvgpu_test_adapter.hpp
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \

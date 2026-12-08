@@ -30,6 +30,69 @@ struct osvgpu_umd_shader {
     UINT code[];
 };
 
+/* The compiler's Mesa makes a scratch file in the temporary directory for
+ * every compile (u_memstream_open: GetTempPathA, GetTempFileNameA, fopen) and
+ * fails the compile when it cannot. A sandboxed or low-integrity process, such
+ * as a browser's GPU process, cannot write there, so every shader failed and
+ * the device was reported removed (card #586). The file only receives debug
+ * text that is never read back in this build. When Windows cannot make it,
+ * name the null device, which any process may open. */
+static UINT (WINAPI *osvgpu_real_temp_file_name)(LPCSTR, LPCSTR, UINT, LPSTR);
+
+static UINT WINAPI osvgpu_compiler_temp_file_name(LPCSTR directory, LPCSTR prefix,
+    UINT unique, LPSTR name)
+{
+    const UINT made = osvgpu_real_temp_file_name(directory, prefix, unique, name);
+    if (made != 0 || name == NULL)
+        return made;
+    memcpy(name, "NUL", sizeof("NUL"));
+    return 1;
+}
+
+/* Points the compiler module's import of GetTempFileNameA at the function
+ * above. Pin the UMD as well as the compiler so the import target and its
+ * saved function pointer survive device destruction and UMD release. */
+static void osvgpu_redirect_compiler_scratch(HMODULE module)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    BYTE *base = (BYTE *)module;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    FARPROC real = kernel ? GetProcAddress(kernel, "GetTempFileNameA") : NULL;
+    if (real == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY *imports =
+        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (nt->Signature != IMAGE_NT_SIGNATURE || imports->VirtualAddress == 0)
+        return;
+    AcquireSRWLockExclusive(&lock);
+    for (const IMAGE_IMPORT_DESCRIPTOR *entry =
+            (const IMAGE_IMPORT_DESCRIPTOR *)(base + imports->VirtualAddress);
+        entry->Name != 0; ++entry) {
+        if (_stricmp((const char *)(base + entry->Name), "KERNEL32.dll") != 0)
+            continue;
+        for (IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + entry->FirstThunk);
+            thunk->u1.Function != 0; ++thunk) {
+            DWORD protection;
+            HMODULE owner;
+            if ((FARPROC)(ULONG_PTR)thunk->u1.Function != real)
+                continue;
+            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                    GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    (LPCWSTR)(ULONG_PTR)&osvgpu_compiler_temp_file_name, &owner) &&
+                VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
+                    PAGE_READWRITE, &protection)) {
+                memcpy(&osvgpu_real_temp_file_name, &real, sizeof(real));
+                thunk->u1.Function = (ULONG_PTR)osvgpu_compiler_temp_file_name;
+                (void)VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
+                    protection, &protection);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
 /* Resolve only beside this UMD in its installed package. Never search the
  * application directory or PATH for a shader compiler dependency. */
 static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
@@ -80,6 +143,7 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
     memcpy(&device->compile_cube, &proc, sizeof(device->compile_cube));
     proc = GetProcAddress(device->compiler_module, "osvgpu_compiler_compile_1d");
     memcpy(&device->compile_1d, &proc, sizeof(device->compile_1d));
+    osvgpu_redirect_compiler_scratch(device->compiler_module);
     /* Every unload of the compiler leaks a thread-local storage slot, and a
      * process that keeps creating devices runs out of them. Keep a usable
      * compiler loaded; later devices get the same module. */

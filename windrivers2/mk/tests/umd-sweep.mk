@@ -44,9 +44,9 @@ umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd
 	  mkdir -p "$(UMD_SWEEP_DIR)/run" && \
 	  printf 'failed\n' > "$(UMD_SWEEP_DIR)/run/result.tmp" && \
 	  mv -f "$(UMD_SWEEP_DIR)/run/result.tmp" "$(UMD_SWEEP_DIR)/run/result"; exit 1; }
-	$(MAKE) BUILD="$(UMD_SWEEP_DIR)/msaa4x-build" OSVGPU_INTERNAL_RGBA8_4X=1 \
-	  "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll"
+	$(MAKE) BUILD="$(UMD_SWEEP_DIR)/rgba8-4x-off-build" OSVGPU_INTERNAL_RGBA8_4X=0 \
+	  "$(UMD_SWEEP_DIR)/rgba8-4x-off-build/osvgpu-wddm-umd.dll"
 	mkdir -p "$(UMD_SWEEP_DIR)/run"
-	"$(BUILD)/c_run_umd_sweep" "$(BUILD)" "$(UMD_SWEEP_DIR)/msaa4x-build/osvgpu-wddm-umd.dll" \
+	"$(BUILD)/c_run_umd_sweep" "$(BUILD)" "$(UMD_SWEEP_DIR)/rgba8-4x-off-build/osvgpu-wddm-umd.dll" \
 	  "$(UMD_SWEEP_DIR)/run" "$(UMD_SWEEP_COMPILER)" "$(UMD_SWEEP_TESS_COMPILER)" \
 	  "$(UMD_SWEEP_D3DCOMPILER)" $(WINDOWS_TEST_RUNNER)

@@ -6126,7 +6126,9 @@ int main(int argc, char **argv)
         const BOOL request = enabled || msaa_release || release_10_1 || !strcmp(argv[1], "--rgba8-4x-release");
         const BOOL use_10_1 = off_10_1 || release_10_1 || staging_busy_10_1 || subresources_10_1 ||
             (msaa_compiled && !compiled_10_0) || (msaa_release && !production_10_0);
-        assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", request ? L"1" : L"0"));
+        /* The default DLL must advertise 4x with the override absent. */
+        const WCHAR *qualify = !strcmp(argv[1], "--rgba8-4x-on") ? NULL : request ? L"1" : L"0";
+        assert(SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", qualify));
         HMODULE umd = LoadLibraryExA(argv[2], NULL,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!umd) {
@@ -6155,6 +6157,12 @@ int main(int argc, char **argv)
             if (!strcmp(argv[1], "--rgba8-4x-on")) test_bgra8_4x_callbacks(open_adapter);
         }
         assert(FreeLibrary(umd));
+        if (!strcmp(argv[1], "--rgba8-4x-on")) {
+            /* The installed compiler's scratch import still points into this DLL. */
+            HMODULE retained = GetModuleHandleA(loaded);
+            assert(retained == umd);
+            puts("Compiler scratch wrapper's UMD survived FreeLibrary");
+        }
         return 0;
     }
     if (argc != 1) {

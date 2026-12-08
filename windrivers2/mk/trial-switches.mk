@@ -3,7 +3,7 @@
 
 OSVGPU_D3D_UMD_INTERFACE_VERSION ?= 0xB003
 OSVGPU_ENABLE_D3D10_CLEAR ?= 1
-OSVGPU_INTERNAL_RGBA8_4X ?= 0
+OSVGPU_INTERNAL_RGBA8_4X ?= 1
 # D3D9 HAL (card #18): off, the D3D9 adapter reports no HAL, as release 357 does.
 OSVGPU_INTERNAL_D3D9_HAL ?= 0
 # make test's host programs whose source this switch changes take the value make

@@ -192,8 +192,8 @@ dependencies = [
 name = "rounds-runner"
 version = "0.1.0"
 dependencies = [
- "roxmltree",
  "rounds-core",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
