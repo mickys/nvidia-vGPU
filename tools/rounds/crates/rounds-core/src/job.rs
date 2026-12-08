@@ -39,6 +39,85 @@ pub(crate) fn job_lock_held(state: &State, job: &Path) -> io::Result<bool> {
     }
 }
 
+/// A pass-local index. Ledger writers may finish jobs while scheduler is held,
+/// so validate the file identity under ledger before using cached entries.
+struct RecoveryLedger<'a> {
+    state: &'a State,
+    path: PathBuf,
+    stamp: Option<LedgerStamp>,
+    latest: std::collections::BTreeMap<(String, String), Event>,
+}
+
+#[derive(Eq, PartialEq)]
+struct LedgerStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl<'a> RecoveryLedger<'a> {
+    fn prepare(state: &'a State) -> io::Result<Self> {
+        let path = state.path("state/ledger.jsonl")?;
+        let mut ledger = Self {
+            state,
+            path,
+            stamp: None,
+            latest: Default::default(),
+        };
+        // A concurrent append can invalidate this speculative read. If it
+        // changes or fails, retry under ledger during the authoritative pass.
+        if let Ok(stamp) = ledger.stamp() {
+            checkpoint("recovery-ledger-preload");
+            let _ = ledger.replay(stamp);
+        }
+        Ok(ledger)
+    }
+
+    fn stamp(&self) -> io::Result<Option<LedgerStamp>> {
+        match fs::metadata(&self.path) {
+            Ok(meta) => Ok(Some(LedgerStamp {
+                device: meta.dev(),
+                inode: meta.ino(),
+                len: meta.len(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn replay(&mut self, stamp: Option<LedgerStamp>) -> io::Result<()> {
+        self.latest = self
+            .state
+            .ledger_snapshot()?
+            .into_iter()
+            .map(|event| ((event.kind.clone(), event.id.clone()), event))
+            .collect();
+        self.stamp = stamp;
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> io::Result<()> {
+        let _lock = self.state.lock("ledger", LOCK_WAIT)?;
+        let stamp = self.stamp()?;
+        if self.stamp != stamp {
+            self.replay(stamp)?;
+        }
+        Ok(())
+    }
+
+    fn current_seq(&mut self, event: &Event) -> io::Result<Option<u64>> {
+        self.refresh()?;
+        Ok(self
+            .latest
+            .get(&(event.kind.clone(), event.id.clone()))
+            .map(|current| current.seq))
+    }
+}
+
 impl State {
     pub fn scheduler(&self) -> io::Result<Scheduler<'_>> {
         self.scheduler_with(&self.recovery)
@@ -73,6 +152,7 @@ impl State {
         wait: Duration,
         remaining: impl FnMut() -> io::Result<Duration>,
     ) -> io::Result<Scheduler<'_>> {
+        let mut ledger = RecoveryLedger::prepare(self)?;
         let lock = self.lock_while("scheduler", wait, remaining)?;
         // The process shares this State. Scheduler serializes the startup pass
         // across the serve threads and subsequent admission attempts. gc stays
@@ -87,7 +167,7 @@ impl State {
             _lock: lock,
             recovery_errors: Default::default(),
         };
-        scheduler.recover(registry, local_only)?;
+        scheduler.recover(registry, local_only, &mut ledger)?;
         Ok(scheduler)
     }
 }
@@ -590,31 +670,31 @@ impl<'a> Scheduler<'a> {
         })
     }
 
-    fn recover(&mut self, registry: &Registry, local_only: bool) -> io::Result<()> {
-        let (toolchains, other): (Vec<_>, Vec<_>) = self
-            .state
-            .ledger()?
-            .latest()
-            .into_iter()
-            .partition(|((kind, _), _)| matches!(kind.as_str(), "toolchain-partial" | "toolchain"));
+    fn recover(&mut self, registry: &Registry, local_only: bool, ledger: &mut RecoveryLedger<'_>) -> io::Result<()> {
+        ledger.refresh()?;
+        let (toolchains, other): (Vec<_>, Vec<_>) = ledger
+            .latest
+            .values()
+            .cloned()
+            .partition(|event| matches!(event.kind.as_str(), "toolchain-partial" | "toolchain"));
         let other = other
             .into_iter()
-            .filter(|(_, event)| !local_only || event.git_ref.is_none())
+            .filter(|event| !local_only || event.git_ref.is_none())
             .collect();
-        self.recover_entries(other, registry)?;
+        self.recover_entries(other, registry, ledger)?;
         // Keep partially published imports and their publication intents together.
         let pending: Vec<_> = toolchains
             .into_iter()
-            .filter(|((kind, _), event)| {
+            .filter(|event| {
                 matches!(event.op, Op::Intent | Op::Removing)
-                    || (kind == "toolchain-partial" && event.op == Op::Created)
+                    || (event.kind == "toolchain-partial" && event.op == Op::Created)
             })
             .collect();
         if !local_only
             && !pending.is_empty()
             && let Some(_toolchain) = self.state.try_toolchain_lock()?
         {
-            self.recover_entries(pending, registry)?;
+            self.recover_entries(pending, registry, ledger)?;
         }
         for directory in ["state", "state/queue", "state/slots", "state/cards"] {
             clean_temps(self.state, &self.state.path(directory)?)?;
@@ -639,8 +719,15 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
-    fn recover_entries(&mut self, events: Vec<((String, String), Event)>, registry: &Registry) -> io::Result<()> {
-        for ((kind, id), mut event) in events {
+    fn recover_entries(
+        &mut self,
+        events: Vec<Event>,
+        registry: &Registry,
+        ledger: &mut RecoveryLedger<'_>,
+    ) -> io::Result<()> {
+        for mut event in events {
+            let kind = &event.kind;
+            let id = &event.id;
             #[cfg(target_os = "linux")]
             let _artifact_lock = if matches!(kind.as_str(), "artifact" | "artifact-partial" | "reference")
                 && matches!(event.op, Op::Intent | Op::Removing)
@@ -650,7 +737,7 @@ impl<'a> Scheduler<'a> {
                         .ok_or_else(|| invalid("invalid artifact partial ID"))?
                         .0
                 } else {
-                    &id
+                    id
                 };
                 match self.state.lock(&crate::build::artifact_lock(key)?, Duration::ZERO) {
                     Ok(lock) => Some(lock),
@@ -661,23 +748,15 @@ impl<'a> Scheduler<'a> {
                 None
             };
             // Recovering a job can finish its run entry from this snapshot.
-            if self
-                .state
-                .ledger()?
-                .events()
-                .iter()
-                .rev()
-                .find(|current| current.kind == kind && current.id == id)
-                .is_some_and(|current| current.seq != event.seq)
-            {
+            if ledger.current_seq(&event)?.is_some_and(|seq| seq != event.seq) {
                 continue;
             }
             if event.kind == "wip-ref" && event.op == Op::Removing {
                 crate::gc::validate_wip_ref(&event)?;
             }
             if event.kind == "job" {
-                if let Err(error) = self.recover_job(&mut event, registry) {
-                    self.recovery_errors.insert(id, error);
+                if let Err(error) = self.recover_job(&mut event, registry, ledger) {
+                    self.recovery_errors.insert(event.id, error);
                 }
             } else if let Some(path) = event.path.clone() {
                 let lock_path = if event.kind == "work"
@@ -695,12 +774,7 @@ impl<'a> Scheduler<'a> {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                         Err(error) => return Err(error),
                     };
-                    if !self
-                        .state
-                        .ledger()?
-                        .current(&event)
-                        .is_some_and(|current| current.seq == event.seq)
-                    {
+                    if ledger.current_seq(&event)? != Some(event.seq) {
                         continue;
                     }
                     lock
@@ -712,12 +786,7 @@ impl<'a> Scheduler<'a> {
                 // taking mirror in rule (a).
                 if event.kind == "mirror"
                     && event.op == Op::Intent
-                    && (self.work_start_is_live()?
-                        || !self
-                            .state
-                            .ledger()?
-                            .current(&event)
-                            .is_some_and(|current| current.seq == event.seq))
+                    && (self.work_start_is_live()? || ledger.current_seq(&event)? != Some(event.seq))
                 {
                     continue;
                 }
@@ -798,12 +867,7 @@ impl<'a> Scheduler<'a> {
                     continue;
                 }
                 let _mirror = self.state.lock("mirror", Duration::from_secs(300))?;
-                if !self
-                    .state
-                    .ledger()?
-                    .current(&event)
-                    .is_some_and(|current| current.seq == event.seq)
-                {
+                if ledger.current_seq(&event)? != Some(event.seq) {
                     continue;
                 }
                 let exists = crate::work::recover_ref(self.state, reference, event.op == Op::Removing)?;
@@ -852,7 +916,7 @@ impl<'a> Scheduler<'a> {
         job_lock_held(self.state, &paths.job)
     }
 
-    fn recover_job(&self, event: &mut Event, registry: &Registry) -> io::Result<()> {
+    fn recover_job(&self, event: &mut Event, registry: &Registry, ledger: &mut RecoveryLedger<'_>) -> io::Result<()> {
         if matches!(event.op, Op::Removed | Op::Failed) {
             return Ok(());
         }
@@ -874,15 +938,7 @@ impl<'a> Scheduler<'a> {
         };
         // Finish can remove the directory while recovery is opening its lock.
         // Recheck the ledger after taking custody, including when the lock was unlinked.
-        if self
-            .state
-            .ledger()?
-            .events()
-            .iter()
-            .rev()
-            .find(|current| current.kind == "job" && current.id == event.id)
-            .is_some_and(|current| current.seq != event.seq)
-        {
+        if ledger.current_seq(event)?.is_some_and(|seq| seq != event.seq) {
             return Ok(());
         }
         self.recover_dead_job(event, registry, &paths, 0)
