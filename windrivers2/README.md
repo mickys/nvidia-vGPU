@@ -14,14 +14,14 @@ miniport, Direct3D user-mode driver, and opt-in amd64 OpenGL ICD.
   BGRA8 sRGB targets. G03 independently qualified standalone RGBA16F
   rendering, sampling, and copies. Combined .340 and .343 also passed
   native FP16, and .343 passed event-query shared-texture handoff.
-  [Direct3D evidence](PLAN.md#native-fp16-qualification)
+  [Direct3D evidence](../old/windrivers2/PLAN.md#native-fp16-qualification)
 - G04 WGL .349 passed standard WGL context setup, exact readbacks and
   300 visible swaps on the .334 WDDM base. The extension is test-signed.
   [WGL evidence](notes/g04-wgl-349-20261119.md)
 
 Ordinary warm restart can return Code 43, and timeout recovery, representative
 game workloads, and stock-browser hardware WebGL remain open. The current
-acceptance criteria and lane rules are in [PLAN.md](PLAN.md#windows-vgpu-driver-completion-criteria).
+acceptance criteria and lane rules are in [PLAN.md](../old/windrivers2/PLAN.md#windows-vgpu-driver-completion-criteria).
 
 The opt-in ICD has a bounded immediate-mode `GL_TEXTURE_2D` path. It accepts
 power-of-two images through 1024 per axis, with zero border and unpack
@@ -106,7 +106,7 @@ On the logged-in G04 desktop, .319 also displayed all 120 expected frames
 from an indexed, textured, depth-tested D3D10 swap chain in each of two runs,
 using the default copy path and opt-in batched backing. DWM and the shell processes stayed up during the run. Direct3D
 coverage remains limited to the implemented paths. See the
-[validation record](PLAN.md#319-interactive-presentation-regression).
+[validation record](../old/windrivers2/PLAN.md#319-interactive-presentation-regression).
 
 `.264` passed four typed-buffer GPU cases with exact pixel results, including
 view subranges, rebinding, and updates. `.266` passed exact clear/readback at
@@ -171,7 +171,7 @@ passes. Visible screen pixels still fail while DWM repeatedly crashes. A separat
 preemption callback replaces a confirmed crashing stub; `.240` observed one
 request and one successful report with no pending preemption.
 
-See [PLAN.md](PLAN.md) for current live state, authorized target-only validation,
+See [PLAN.md](../old/windrivers2/PLAN.md) for current live state, authorized target-only validation,
 and evidence. Builds, copied vendor code, dumps and binaries stay local.
 
 Run one page transfer, or exercise ring wrap with repeated pages:
@@ -337,4 +337,4 @@ sampling, and depth testing with opt-in batched GPU backing
 probes also passed 376 exact pixel checks. The async queue reached three
 entries and drained with zero completion timeouts. A live update from
 .299 timed out on adapter start and required the G04 mdev reset.
-See [the .300 checkpoint](PLAN.md#300-graphics-fence-notification-ordering).
+See [the .300 checkpoint](../old/windrivers2/PLAN.md#300-graphics-fence-notification-ordering).

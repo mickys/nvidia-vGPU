@@ -152,7 +152,7 @@ width 192. At width 184 the staged cube remained correct while the
 desktop observations failed to match. The full-size .345 sample still
 needs paired pre-Present and client captures at two poses across its
 HWND resize. The existing collector and DISPLAY2 replay are described in
-[the G02 paired-frame note](notes/g02-tutorial07-display2-pairs.md).
+[the G02 paired-frame note](../../windrivers2/notes/g02-tutorial07-display2-pairs.md).
 
 The independent desktop capture follow-up stopped during .345
 installation. PnPUtil exited 0, but the health scan recorded NVIDIA
@@ -171,7 +171,7 @@ default and software-control profiles. Both contexts reported Microsoft Basic
 Render Driver. The sampled Firefox GPU PIDs showed activity on its LUID
 `00000000:000070e6`. The archived process snapshots lack creation times and
 the page results lack UTC frame bounds. See
-[Firefox GPU Engine activity](notes/active-display-path-evidence.md#firefox-gpu-engine-activity)
+[Firefox GPU Engine activity](../../windrivers2/notes/active-display-path-evidence.md#firefox-gpu-engine-activity)
 for the offline join and the stock Firefox capture entry point.
 Default support diagnostics reported software WebRender,
 `FEATURE_FAILURE_UNKNOWN_DEVICE_VENDOR` for D3D11 compositing and
@@ -256,7 +256,7 @@ directory. Rollback restored .330 (`oem7.inf`) at Code 0 with matching
 baseline driver hashes, domain and mdev identity, backing chain, private
 EFI and TPM, and Windows policy. See
 `/mnt/data/g03-angle-dcomp-348/qualification.md` and its evidence archive. The
-[offline attachment and visibility comparison](notes/attached-directcomposition-boundary.md)
+[offline attachment and visibility comparison](../../windrivers2/notes/attached-directcomposition-boundary.md)
 records the matched native controls and the remaining compositor-side boundary.
 
 ### G04 WGL window controls on .348
@@ -14051,7 +14051,7 @@ probe in the interactive session with OSVGPU temporarily primary and restore
 the original display topology when it exits. Keep the rollback exports.
 
 The run completed with the staged ICD and exact prior base at Code 0.
-See [the G04 qualification record](notes/g04-wgl-df30e2e-20261119.md) for
+See [the G04 qualification record](../../windrivers2/notes/g04-wgl-df30e2e-20261119.md) for
 the active hashes, warm restart recovery, 300-frame result, and rollback.
 
 ## G04 WGL .340 qualification
@@ -14095,17 +14095,17 @@ selection in the interactive console with OSVGPU temporarily primary.
 Restore the exact prior topology and recheck Code 0, base hashes, loaded ICD,
 BCD, persistent XML, private EFI/TPM identity and rollback integrity.
 
-See the [G04 .352 depth qualification record](notes/g04-wgl-352-depth-20261119.md)
+See the [G04 .352 depth qualification record](../../windrivers2/notes/g04-wgl-352-depth-20261119.md)
 for probe, application, and rollback evidence.
 
 ## G04 WGL .353 fixed-function qualification
 
-See the [G04 .353 lighting qualification record](notes/g04-wgl-353-lighting-20261119.md)
+See the [G04 .353 lighting qualification record](../../windrivers2/notes/g04-wgl-353-lighting-20261119.md)
 for the Mesa call audit, native probe and rollback evidence.
 
 ## G04 WGL .354 wglgears presentation
 
-See the [paired window-size investigation](notes/g04-wgl-354-present-pitch-20261119.md)
+See the [paired window-size investigation](../../windrivers2/notes/g04-wgl-354-present-pitch-20261119.md)
 for the exact .334 source revision, host and guest recovery, and evidence.
 
 The .354 candidate (`75bb075`) passed both hardware display-list modes.
