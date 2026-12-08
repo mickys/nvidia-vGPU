@@ -106,9 +106,25 @@ fn checkpoint<T: Read + Write>(
         Failure::Infra(reason) => Failure::Infra(format!("firefox checkpoint {phase}: {reason}")),
         other => other,
     };
+    let retry = |reason: String| {
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100)),
+        );
+        Failure::Infra(format!("firefox checkpoint {phase}: {reason}"))
+    };
+    let mut last_window_error = None;
     while Instant::now() < deadline {
-        let window =
-            browser_checkpoint::observe_window(client, context.start_id, deadline).map_err(acquisition_error)?;
+        let window = match browser_checkpoint::observe_window(client, context.start_id, deadline) {
+            Ok(window) => window,
+            Err(CheckpointError::Acquisition(error)) if error.code == ErrorCode::NotFound => {
+                last_window_error = Some(retry(error.message));
+                continue;
+            }
+            Err(error) => return Err(acquisition_error(error)),
+        };
+        last_window_error = None;
         check_owner(&window, context)?;
         let page = &window["page"];
         if page.is_object() {
@@ -123,8 +139,14 @@ fn checkpoint<T: Read + Write>(
                 ));
             }
             if page["presentation"]["phase"] == phase {
-                let capture = browser_checkpoint::capture_observed(client, context.start_id, deadline, window)
-                    .map_err(acquisition_error)?;
+                let capture = match browser_checkpoint::capture_observed(client, context.start_id, deadline, window) {
+                    Ok(capture) => capture,
+                    Err(CheckpointError::Acquisition(error)) if error.code == ErrorCode::NotFound => {
+                        last_window_error = Some(retry(error.message));
+                        continue;
+                    }
+                    Err(error) => return Err(acquisition_error(error)),
+                };
                 check_owner(&capture.metadata["after"], context)?;
                 return Ok(capture);
             }
@@ -143,7 +165,7 @@ fn checkpoint<T: Read + Write>(
                 .min(Duration::from_millis(100)),
         );
     }
-    Err(Failure::Infra(format!("missing {phase} checkpoint")))
+    Err(last_window_error.unwrap_or_else(|| Failure::Infra(format!("missing {phase} checkpoint"))))
 }
 
 fn timestamp(page: &Value, key: &str) -> Result<Duration> {

@@ -85,15 +85,19 @@ pub fn sample_activity<T: Read + Write>(
     start_id: u64,
     deadline: Instant,
 ) -> Result<ActivityObservation> {
-    let reply = crate::managed_browser::firefox_call(
-        client,
-        "desktop",
-        json!(DesktopObservation::Activity { start_id }),
-        deadline,
-        Transfers::default(),
-    )
-    .map_err(refused)?;
-    decode(reply)
+    loop {
+        match crate::managed_browser::firefox_call(
+            client,
+            "desktop",
+            json!(DesktopObservation::Activity { start_id }),
+            deadline,
+            Transfers::default(),
+        ) {
+            Ok(reply) => return decode(reply),
+            Err(error) if error.code == ErrorCode::NotFound => ready_retry(deadline, &error.message)?,
+            Err(error) => return Err(refused(error)),
+        }
+    }
 }
 
 struct Adapter<'a, T> {
@@ -165,6 +169,9 @@ fn ready_retry(deadline: Instant, missing: &str) -> Result<()> {
         return Err(infra(missing));
     }
     std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    if Instant::now() >= deadline {
+        return Err(infra(missing));
+    }
     Ok(())
 }
 
@@ -828,12 +835,7 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
 
     fn invoke_and_wait_for_exit(&mut self, deadline: Instant) -> Result<()> {
         // The GPU can load its modules before Firefox owns a foreground window.
-        let before: ActivityObservation = self.observe_ready(
-            DesktopObservation::Activity {
-                start_id: self.start_id,
-            },
-            deadline,
-        )?;
+        let before = sample_activity(self.client, self.start_id, deadline)?;
         let window: Value = self.observe_ready(
             DesktopObservation::Window {
                 start_id: self.start_id,

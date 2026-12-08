@@ -1,5 +1,6 @@
 use super::*;
 use crate::win32::trust::{Guid, SystemLibrary};
+use rounds_runner::qualification::{FirefoxWindowAction, firefox_window_action};
 
 #[repr(C)]
 #[derive(Default)]
@@ -26,6 +27,12 @@ unsafe extern "system" {
     fn GetWindowDpiAwarenessContext(window: RawHandle) -> RawHandle;
     fn GetAwarenessFromDpiAwarenessContext(context: RawHandle) -> i32;
     fn SetThreadDpiAwarenessContext(context: RawHandle) -> RawHandle;
+    fn GetClassNameW(window: RawHandle, name: *mut u16, count: i32) -> i32;
+    fn GetWindow(window: RawHandle, command: u32) -> RawHandle;
+    fn IsZoomed(window: RawHandle) -> i32;
+    fn ShowWindowAsync(window: RawHandle, command: i32) -> i32;
+    fn SetForegroundWindow(window: RawHandle) -> i32;
+    fn SetWindowPos(window: RawHandle, after: RawHandle, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn PostMessageW(window: RawHandle, message: u32, wp: usize, lp: isize) -> i32;
 }
 
@@ -39,7 +46,7 @@ unsafe extern "system" fn collect_window(window: RawHandle, context: isize) -> i
     // SAFETY: EnumWindows runs the callback synchronously with a live Search.
     let search = unsafe { &mut *(context as *mut Search) };
     // SAFETY: HWND was supplied by EnumWindows.
-    if owner_pid(window).ok() == Some(search.pid) && unsafe { IsWindowVisible(window) } != 0 {
+    if owner_pid(window).ok() == Some(search.pid) {
         search.windows.push(window);
     }
     1
@@ -54,7 +61,7 @@ fn owner_pid(window: RawHandle) -> io::Result<u32> {
     Ok(pid)
 }
 
-pub(super) fn windows(member: &Member) -> io::Result<Vec<RawHandle>> {
+fn owned_windows(member: &Member) -> io::Result<Vec<RawHandle>> {
     let mut search = Search {
         pid: member.pid,
         windows: Vec::new(),
@@ -72,6 +79,16 @@ fn check_owner(window: RawHandle, member: &Member) -> Result<(), Failure> {
     // SAFETY: member.handle is retained and live as a Win32 object.
     let live = unsafe { super::super::process_wait(member.handle.as_raw_handle()) } == 258;
     rounds_runner::qualification::verify_window_owner(pid, birth(&process)?, member.pid, member.birth, live)
+}
+
+pub(super) fn windows(member: &Member) -> io::Result<Vec<RawHandle>> {
+    Ok(owned_windows(member)?
+        .into_iter()
+        .filter(|window| {
+            // SAFETY: window was supplied by EnumWindows.
+            unsafe { IsWindowVisible(*window) != 0 }
+        })
+        .collect())
 }
 
 pub(super) fn close(member: &Member) -> Result<(), Failure> {
@@ -94,6 +111,152 @@ fn front(member: &Member) -> Result<RawHandle, Failure> {
     }
     check_owner(window, member)?;
     Ok(window)
+}
+
+struct FirefoxWindow {
+    hwnd: RawHandle,
+    rect: [i32; 4],
+    monitor: RawHandle,
+    class: String,
+    unowned: bool,
+    visible: bool,
+    minimized: bool,
+    maximized: bool,
+    cloaked: bool,
+}
+
+impl FirefoxWindow {
+    fn inspect(hwnd: RawHandle) -> Result<Self, Failure> {
+        let mut class = [0u16; 256];
+        let mut rect = Rect::default();
+        // SAFETY: HWND came from EnumWindows and the outputs are writable.
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        checked(len).map_err(|error| rounds_runner::qualification::window_api_error("GetClassNameW", error))?;
+        // SAFETY: rect is writable and Windows checks HWND validity.
+        checked(unsafe { GetWindowRect(hwnd, &mut rect) })
+            .map_err(|error| rounds_runner::qualification::window_api_error("GetWindowRect", error))?;
+        // SAFETY: these functions query only window-manager state. GW_OWNER is 4.
+        let (unowned, visible, minimized, maximized) = unsafe {
+            (
+                GetWindow(hwnd, 4).is_null(),
+                IsWindowVisible(hwnd) != 0,
+                IsIconic(hwnd) != 0,
+                IsZoomed(hwnd) != 0,
+            )
+        };
+        Ok(Self {
+            hwnd,
+            rect: rect.bounds(),
+            monitor: capture::window_monitor(hwnd),
+            class: String::from_utf16_lossy(&class[..len as usize]),
+            unowned,
+            visible,
+            minimized,
+            maximized,
+            cloaked: cloaked(hwnd)?,
+        })
+    }
+
+    fn browser_window(&self) -> bool {
+        self.unowned && self.class == "MozillaWindowClass"
+    }
+
+    fn action(&self) -> FirefoxWindowAction {
+        firefox_window_action(
+            self.browser_window(),
+            self.visible,
+            self.cloaked,
+            self.minimized,
+            self.rect,
+            !self.monitor.is_null(),
+        )
+    }
+
+    fn pending(&self, reason: &str) -> Failure {
+        let show = if !self.visible {
+            "hidden"
+        } else if self.minimized {
+            "minimized"
+        } else if self.maximized {
+            "maximized"
+        } else {
+            "normal"
+        };
+        Failure::new(
+            ErrorCode::NotFound,
+            format!(
+                "Firefox {reason}: hwnd=0x{:x} class={:?} unowned={} rect={:?} show={show} cloaked={} on_monitor={}",
+                self.hwnd as usize,
+                self.class,
+                self.unowned,
+                self.rect,
+                self.cloaked,
+                !self.monitor.is_null()
+            ),
+        )
+    }
+}
+
+fn firefox_window(member: &Member, recover: bool) -> Result<FirefoxWindow, Failure> {
+    // SAFETY: -4 is the per-monitor-v2 pseudo-handle for this worker thread.
+    if unsafe { SetThreadDpiAwarenessContext(-4isize as RawHandle) }.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: GetForegroundWindow does not take inputs.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut candidates = owned_windows(member)?;
+    candidates.sort_by_key(|hwnd| *hwnd != foreground);
+    let mut pending = None;
+    let mut recovery = None;
+    for hwnd in candidates {
+        let state = match FirefoxWindow::inspect(hwnd) {
+            Ok(state) => state,
+            Err(error) => {
+                if pending.is_none() {
+                    pending = Some(error);
+                }
+                continue;
+            }
+        };
+        let action = state.action();
+        if action == FirefoxWindowAction::Use && foreground == hwnd {
+            check_owner(hwnd, member)?;
+            // SAFETY: GetForegroundWindow does not take inputs.
+            if unsafe { GetForegroundWindow() } != hwnd {
+                return Err(state.pending("foreground changed during window selection"));
+            }
+            return Ok(state);
+        }
+        if pending.is_none() || state.browser_window() {
+            pending = Some(state.pending("top-level window is not ready"));
+        }
+        if action != FirefoxWindowAction::Wait
+            && recovery
+                .as_ref()
+                .is_none_or(|(_, prior)| *prior != FirefoxWindowAction::Use && action == FirefoxWindowAction::Use)
+        {
+            recovery = Some((state, action));
+        }
+    }
+    if recover && let Some((state, action)) = recovery {
+        check_owner(state.hwnd, member)?;
+        // SAFETY: only this job's independently verified Firefox top-level window is changed.
+        let requested = unsafe {
+            match action {
+                FirefoxWindowAction::Restore => ShowWindowAsync(state.hwnd, 9) != 0, // SW_RESTORE
+                FirefoxWindowAction::MoveToPrimary => {
+                    // The primary monitor starts at (0,0). Preserve size and z-order.
+                    // SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE
+                    SetWindowPos(state.hwnd, null_mut(), 0, 0, 0, 0, 0x4015) != 0
+                }
+                FirefoxWindowAction::Use => SetForegroundWindow(state.hwnd) != 0,
+                FirefoxWindowAction::Wait => unreachable!("only actionable windows are scheduled"),
+            }
+        };
+        return Err(state.pending(&format!("window readiness {action:?} requested={requested}")));
+    }
+    Err(pending
+        .unwrap_or_else(|| Failure::new(ErrorCode::NotFound, "Firefox root owns no inspectable top-level window")))
 }
 
 type Out = *mut *mut c_void;
@@ -268,7 +431,7 @@ fn named(automation: &Object, root: &Object, text: &str) -> io::Result<Object> {
 }
 
 pub(super) fn invoke(member: &Member, hwnd: u64) -> Result<Value, Failure> {
-    let window = front(member)?;
+    let window = firefox_window(member, false)?.hwnd;
     if window as u64 != hwnd {
         return Err(Failure::new(
             ErrorCode::NotFound,
@@ -292,7 +455,7 @@ pub(super) fn invoke(member: &Member, hwnd: u64) -> Result<Value, Failure> {
     );
     // SAFETY: 10000 is UIA_InvokePatternId and the output receives IUIAutomationInvokePattern.
     let pattern = Object::get(|out| unsafe { get(button.0, 10000, &iid, out) })?;
-    if front(member)? != window {
+    if firefox_window(member, false)?.hwnd != window {
         return Err(Failure::new(
             ErrorCode::NotFound,
             "foreground HWND changed before invocation",
@@ -313,7 +476,11 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     if unsafe { SetThreadDpiAwarenessContext(-4isize as RawHandle) }.is_null() {
         return Err(io::Error::last_os_error().into());
     }
-    let window = front(member)?;
+    let window = if edge {
+        front(member)?
+    } else {
+        firefox_window(member, true)?.hwnd
+    };
     let (_apartment, automation) = automation()?;
     let root = element(&automation, window)?;
     let title = name(&root)?;
@@ -360,13 +527,10 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
     };
     let mut hidden = 0;
     let mut canvas_rect = Rect::default();
-    let mut window_rect = Rect::default();
-    // SAFETY: all output pointers are writable and the UIA element and HWND were obtained above.
+    // SAFETY: the UIA element is retained and both outputs are writable.
     unsafe {
         hr(offscreen(canvas.0, &mut hidden))?;
         hr(bounds(canvas.0, &mut canvas_rect))?;
-        checked(GetWindowRect(window, &mut window_rect))
-            .map_err(|error| rounds_runner::qualification::window_api_error("GetWindowRect", error))?;
     }
     if hidden != 0 || canvas_rect.left >= canvas_rect.right || canvas_rect.top >= canvas_rect.bottom {
         return Err(Failure::new(
@@ -374,26 +538,17 @@ pub(super) fn window(member: &Member, edge: bool) -> Result<Value, Failure> {
             "browser canvas has no on-screen bounds",
         ));
     }
-    let screen = capture::window_display(window)?;
-    let cloaked = cloaked(window)?;
-    if front(member)? != window {
-        return Err(Failure::new(
-            ErrorCode::NotFound,
-            "foreground HWND changed during observation",
-        ));
+    let state = firefox_window(member, false)?;
+    if state.hwnd != window {
+        return Err(state.pending("foreground HWND changed during observation"));
     }
-    // SAFETY: HWND was just verified and the DPI context is an opaque pseudo-handle.
-    let (visible, minimized, dpi) = unsafe {
-        (
-            IsWindowVisible(window) != 0,
-            IsIconic(window) != 0,
-            GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window)),
-        )
-    };
+    let screen = capture::monitor_display(state.monitor)?;
+    // SAFETY: HWND was verified above and the DPI context is an opaque pseudo-handle.
+    let dpi = unsafe { GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window)) };
     let mut observation = json!({
         "ownerPid": member.pid, "ownerCreatedUtc": rounds_runner::qualification::firefox_owner_created_utc(member.birth)?, "birth_filetime":member.birth,
-        "title":title,"window":window_rect.bounds(),"canvas":canvas_rect.bounds(),"screen":screen,
-        "dpi_awareness":dpi,"visible":visible,"minimized":minimized,"cloaked":cloaked,"page":record,
+        "title":title,"window":state.rect,"canvas":canvas_rect.bounds(),"screen":screen,
+        "dpi_awareness":dpi,"visible":state.visible,"minimized":state.minimized,"cloaked":state.cloaked,"page":record,
     });
     let handles = rounds_runner::qualification::window_handles(window as u64);
     observation["hwnd"] = handles["hwnd"].clone();
@@ -415,9 +570,13 @@ fn cloaked(window: RawHandle) -> io::Result<bool> {
     Ok(state != 0)
 }
 
-pub(super) fn activity(member: &Member) -> Result<Value, Failure> {
-    let hwnd = front(member)?;
-    Ok(json!({"display":capture::window_display(hwnd)?,"dxgi":topology()?}))
+pub(super) fn activity(member: &Member, edge: bool) -> Result<Value, Failure> {
+    let display = if edge {
+        capture::window_display(front(member)?)?
+    } else {
+        capture::monitor_display(firefox_window(member, true)?.monitor)?
+    };
+    Ok(json!({"display":display,"dxgi":topology()?}))
 }
 
 pub(super) fn command_args(command: &str) -> Vec<String> {

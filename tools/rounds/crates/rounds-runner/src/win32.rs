@@ -2637,9 +2637,16 @@ mod capture {
         Ok(areas)
     }
 
+    pub(super) fn window_monitor(window: RawHandle) -> RawHandle {
+        // SAFETY: HWND was obtained from the window manager.
+        unsafe { MonitorFromWindow(window, 0) }
+    }
+
     pub(super) fn window_display(window: RawHandle) -> io::Result<Value> {
-        // SAFETY: HWND was independently verified by the console worker.
-        let monitor = unsafe { MonitorFromWindow(window, 0) };
+        monitor_display(window_monitor(window))
+    }
+
+    pub(super) fn monitor_display(monitor: RawHandle) -> io::Result<Value> {
         if monitor.is_null() {
             return Err(io::Error::other("window has no display"));
         }

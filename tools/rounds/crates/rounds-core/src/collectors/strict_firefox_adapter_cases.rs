@@ -368,6 +368,14 @@ fn fake_replies(
     }
     if let Some((marker, webgl)) = plan {
         let abort = matches!(case, "plan-stale" | "plan-owner");
+        if case == "plan-pass" {
+            refusal(
+                replies.id, ErrorCode::NotFound,
+                "Firefox window readiness MoveToPrimary: rect=[-32000, -32000, -31800, -31800] show=normal cloaked=false on_monitor=false",
+                Value::Null,
+            ).write(&mut replies.bytes).unwrap();
+            replies.id += 1;
+        }
         plan_checkpoint(&mut replies, marker, webgl, processes.root.birth_filetime, 0, case);
         if abort {
             replies.stop();
