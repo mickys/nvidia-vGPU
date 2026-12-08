@@ -851,11 +851,12 @@ path = "windrivers2/tools/check_nvos_placeholders.sh"
 kind = "sh"
 lines = 20
 purpose = "Reject unresolved placeholders in generated NVOS site output."
-callers = ["doc:windrivers2/nvos/README.md", "script:windrivers2/tools/publish_nvos.sh"]
+callers = []
 dest_kind = "nvos"
 dest_detail = "nvos release preview placeholder validation"
 owner_card = "PT-40"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q7 (ported): `nvos site check` at `tools/nvos/src/publisher.rs:269` and the shared file guard in deployment"
 
 [[script]]
 path = "windrivers2/tools/check_present_operands.py"
@@ -1245,11 +1246,12 @@ path = "windrivers2/tools/publish_nvos.sh"
 kind = "sh"
 lines = 235
 purpose = "Build and publish the NVOS site, verify deployed copies and retire unreferenced assets."
-callers = ["doc:windrivers2/nvos/README.md"]
+callers = []
 dest_kind = "nvos"
 dest_detail = "nvos release prepare, release preview, release publish and assets prune --dry-run"
 owner_card = "PT-40"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q7 (ported): `nvos site publish`, `tools/nvos/src/publisher.rs:76` and `:444`"
 
 [[script]]
 path = "windrivers2/tools/read_wddm_debug_snapshot.py"
