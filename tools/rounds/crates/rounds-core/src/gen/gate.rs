@@ -106,7 +106,7 @@ pub fn generated(tree: &Path, toolchains: &Path, toolchain: &str, evidence: &Pat
     report(evidence, outputs)
 }
 
-/// Runs the legacy implementations against the same effective file inputs.
+/// Compares generators with legacy implementations or recordings.
 pub fn gen_parity(
     tree: &Path,
     toolchains: &Path,
@@ -117,6 +117,20 @@ pub fn gen_parity(
     let verified = toolchain_gate(toolchains, toolchain);
     let mut outputs = Vec::new();
     for row in GENERATORS.iter() {
+        if row.name == "gl-fragment" && !tree.join(row.legacy).is_file() {
+            let fixture = tree.join("tools/rounds/tests/fixtures/gen/gl-fragment/output");
+            let expected = fs::read(fixture.join("expected"))
+                .map(Some)
+                .map_err(|error| error.to_string());
+            let actual = generated_bytes(
+                row,
+                Inputs::GlFragment {
+                    source: fixture.join("fragment.cpp"),
+                },
+            );
+            outputs.push(compare(row, expected, actual, false));
+            continue;
+        }
         let Some(inputs) = fixed_inputs(row.name, tree) else {
             continue;
         };

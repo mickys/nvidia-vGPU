@@ -157,13 +157,15 @@ vkd3d_dll="$vkd3d_build/.libs/libvkd3d-shader-1.dll"
 vkd3d_gcc_runtime=$(x86_64-w64-mingw32-gcc-posix -print-file-name=libgcc_s_seh-1.dll)
 ```
 
-Put Meson, Ninja, MinGW-w64 POSIX GCC, bindgen, cbindgen, and the Rust tools
-on `PATH`. Use Rust with the `x86_64-pc-windows-gnu` target installed and
-make libclang available to bindgen. Run from the repository root.
+Use Rust with the `x86_64-pc-windows-gnu` target installed. Prepare a
+[standalone Mesa recipe](../../../tools/rounds/DESIGN.md#44-rounds-toolchain-pt-07),
+pinning the project, Mesa and vkd3d commits, the frontend DLL in
+`$vkd3d_dll`, and the required tools and libclang. Use a private,
+empty output directory under the rounds workspace's `tmp`.
 
 ```sh
-python3 windrivers2/tools/configure_windows_compiler.py --rustc "$rustc" \
-  --standalone "$build_root" "$mesa_repo" "$vkd3d_repo" "$vkd3d_dll"
+rounds toolchain mesa-prepare --mode standalone --out "$build_root" \
+  --mesa "$mesa_repo" --vkd3d "$vkd3d_repo" --recipe "$mesa_recipe"
 ninja -C "$build_root/mesa-nak-windows" src/nouveau/compiler/osvgpu-shader-compiler.dll
 ```
 

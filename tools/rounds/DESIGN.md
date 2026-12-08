@@ -2830,10 +2830,10 @@ $(VULKAN_CATALOG_TABLE): ...unchanged prerequisites...
 	@mkdir -p "$(@D)"
 	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-catalog-sweep,python3 -B tools/gen_vulkan_catalog_sweep.py) nvos/catalog.json "$(VK_CATALOG_REGISTRY)" tests/vulkan_registry_supplement.xml "$@"
 $(BUILD)/production_gl_fragment.h: ...unchanged prerequisites...
-	$(if $(OSVGPU_GEN),$(OSVGPU_GEN) gl-fragment,python3 -B tools/extract_gl_fragment.py) --source src/um/osvgpu_gl_icd.cpp --output $@
+	$(WDDM_PACKAGE_TOOL) gl-fragment --source "$<" --output "$@"
 $(BUILD)/vulkan-icd-argv.record: FORCE
 	@mkdir -p "$(BUILD)"
-	@$(if $(OSVGPU_GEN),$(OSVGPU_GEN) vulkan-icd-argv,python3 tools/record_vulkan_argv.py) --output "$@.new" -- $(vulkan_icd_compile_args)
+	@$(WDDM_PACKAGE_TOOL) vulkan-icd-argv --output "$@.new" -- $(vulkan_icd_compile_args)
 	@cmp -s "$@.new" "$@" && rm -f "$@.new" || mv -f "$@.new" "$@"
 ```
 
@@ -3431,7 +3431,9 @@ results = "exit"
   argv>`, from `<scratch>/src/windrivers2`, output into `<scratch>/gen-parity/<name>/legacy`) and `generate()` on the
   same inputs, and compares bytes. A legacy failure and a Rust `GenError` with the same comparable message (4.18)
   agree; anything else
-  fails. Its log has the same shape with `expected_sha256` = legacy, `actual_sha256` = Rust.
+  fails. After the GL fragment script is removed, this suite compares Rust output for
+  `tools/rounds/tests/fixtures/gen/gl-fragment/output/fragment.cpp` with the recorded legacy bytes.
+  Its log has the same shape with `expected_sha256` = legacy, `actual_sha256` = Rust.
 - Both run without `make`, so `OSVGPU_GEN` does not apply. PT-12 adds the entries; PT-39 implements the builtins
   (`rounds-core::gen`) and PT-12 wires them, in whichever order they land (as for `c-tests`, 13).
 

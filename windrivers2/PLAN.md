@@ -3719,7 +3719,7 @@ backend built. BothVS/PS nativecode and128-byteSPHs exactlymatchLinux;
 Windowsfrontend SPIRV matchesLinux afterdebugrecordsstripped (spirv-val passes).
 Crossbuildrequires GNUbitfieldlayout passedexplicitlytoC/Rustbindgen, portable
 ELFconfig andconditionalnon-WindowsDRMinclude; reproduciblepatches intools/patches.
-Build/configgenerator attools/configure_windows_compiler.py, privateWineprefix
+Configure with `rounds toolchain mesa-prepare`, privateWineprefix
 underbuild/wine-compiler. NoGPUexecution. .246UMDstilluninstalled.
 
 G04 CPU-only compilercheck246-native guard nowpasses0/exact245/Code0;

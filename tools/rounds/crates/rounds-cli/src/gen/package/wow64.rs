@@ -1,5 +1,5 @@
-use super::{OsStr, Path, compiler, fs, inspect, invalid, io, media, run_command, verify_version};
-use rounds_core::build::{DriverExports, check_driver_exports};
+use super::{OsStr, Path, compiler, fs, inspect, invalid, io, media, run_command, verify_exports, verify_version};
+use rounds_core::build::DriverExports;
 use std::collections::BTreeSet;
 
 const INF: &str = "osvgpu-wddm.inf";
@@ -92,33 +92,6 @@ fn objdump(tool: &OsStr, path: &Path) -> io::Result<String> {
     inspect(tool, &[OsStr::new("-p"), path.as_os_str()])
 }
 
-fn umd(path: &Path, kind: DriverExports) -> io::Result<()> {
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    let tool = [
-        "llvm-readobj",
-        "llvm-readobj-22",
-        "llvm-readobj-21",
-        "llvm-readobj-20",
-        "llvm-readobj-19",
-    ]
-    .into_iter()
-    .find_map(|name| {
-        std::env::split_paths(&search)
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-    })
-    .ok_or_else(|| invalid("llvm-readobj is required to verify driver exports"))?;
-    let report = inspect(
-        tool.as_os_str(),
-        &[
-            OsStr::new("--coff-exports"),
-            OsStr::new("--file-headers"),
-            path.as_os_str(),
-        ],
-    )?;
-    check_driver_exports(path, kind, &report)
-}
-
 fn check_native_imports(report: &str, name: &str, package_dlls: &[&str]) -> io::Result<()> {
     let mut allowed = package_dlls.to_vec();
     if name == "osvgpu-vulkan-icd.dll" {
@@ -160,8 +133,8 @@ pub(super) fn prepare(
         let report = objdump(objdump_tool, &native.join(name))?;
         check_native_imports(&report, name, &native_dlls)?;
     }
-    umd(&native.join(UMD), DriverExports::Umd)?;
-    umd(&x86.join(UMD), DriverExports::Wow64Umd)?;
+    verify_exports(&native.join(UMD), DriverExports::Umd)?;
+    verify_exports(&x86.join(UMD), DriverExports::Wow64Umd)?;
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("draft needs a destination directory"))?;
@@ -228,7 +201,7 @@ pub(super) fn prepare(
             fs::write(&target, bytes)?;
         }
     }
-    umd(&wow.join(NAMES[0].1), DriverExports::Wow64Umd)?;
+    verify_exports(&wow.join(NAMES[0].1), DriverExports::Wow64Umd)?;
     let inf = draft.join(INF);
     fs::write(&inf, draft_inf(&stock_inf)?)?;
     verify_version(windres, &inf, &draft.join("osvgpu-wddm.sys"))?;
