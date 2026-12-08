@@ -728,10 +728,10 @@ impl Windows {
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(0))?;
         let nt_path = firefox_receipts::nt_path(&file)?;
-        let signer_sha256 = firefox_receipts::verify_catalog(&catalog, &member, &file)?;
+        let (trust_status, signer_sha256) = firefox_receipts::verify_catalog(&catalog, &member, &file)?;
         Ok(
             json!({"boot_id":self.boot_id,"member_path":args.member_path,"member_sha256":args.member_sha256,
-            "catalog_sha256":args.catalog_sha256,"nt_path":nt_path,"trusted_member":signer_sha256.is_some(),"signer_sha256":signer_sha256}),
+            "catalog_sha256":args.catalog_sha256,"nt_path":nt_path,"trusted_member":trust_status == 0 && signer_sha256.is_some(),"signer_sha256":signer_sha256,"trust_status":trust_status}),
         )
     }
 

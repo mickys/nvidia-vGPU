@@ -608,6 +608,7 @@ pub(super) fn execute_managed<T: Read + Write>(
         }
         stage(client, directory, name, &bytes)
     };
+    let mut invalid_catalog_detail = None;
     let staged = (|| {
         let catalog = package
             .artifact
@@ -644,15 +645,26 @@ pub(super) fn execute_managed<T: Read + Write>(
         let signer = reply["signer_sha256"]
             .as_str()
             .filter(|value| strict_firefox::valid_digest(value));
-        let signer = signer
-            .filter(|_| {
-                reply["boot_id"] == request.custody.boot
-                    && reply["member_path"] == member_path
-                    && reply["member_sha256"] == umd.expected_sha256
-                    && reply["catalog_sha256"] == catalog.sha256
-                    && reply["trusted_member"] == true
-            })
-            .ok_or_else(|| Failure::Invalid("Firefox catalog signer receipt mismatch".into()))?;
+        let failed_checks = [
+            ("signer_sha256", signer.is_some()),
+            ("boot_id", reply["boot_id"] == request.custody.boot),
+            ("member_path", reply["member_path"] == member_path),
+            ("member_sha256", reply["member_sha256"] == umd.expected_sha256),
+            ("catalog_sha256", reply["catalog_sha256"] == catalog.sha256),
+            ("trusted_member", strict_firefox::acceptable_catalog_member(&reply)),
+        ]
+        .into_iter()
+        .filter_map(|(name, passed)| (!passed).then_some(name))
+        .collect::<Vec<_>>();
+        let signer = match signer {
+            Some(signer) if failed_checks.is_empty() => signer,
+            _ => {
+                invalid_catalog_detail = Some(json!({
+                    "catalog_receipt": {"failed_checks": failed_checks, "reply": reply}
+                }));
+                return Err(Failure::Invalid("Firefox catalog signer receipt mismatch".into()));
+            }
+        };
         let tdh = package
             .artifact
             .files
@@ -665,7 +677,13 @@ pub(super) fn execute_managed<T: Read + Write>(
     })();
     let (catalog_path, signer, tdh, page_path) = match staged {
         Ok(staged) => staged,
-        Err(error) => return Ok((verdict(error), vec![])),
+        Err(error) => {
+            let mut judgment = verdict(error);
+            if let Some(detail) = invalid_catalog_detail {
+                judgment.detail = detail;
+            }
+            return Ok((judgment, vec![]));
+        }
     };
     let evidence_dir = std::path::PathBuf::from("runs")
         .join(&request.custody.job)
