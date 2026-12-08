@@ -11,7 +11,7 @@ authorized access and existing security settings.
 1. Verify the signed package against its authenticated manifest, including
    the catalog, INF, SYS, UMD and compiler payload. Record the source
    revision and manifest digest. Put the package on read-only media with
-   `stage_wddm_offline.cmd` and `select_wddm_offline.cmd` at the root and
+   `rounds-runner.exe` at the root and
    the base INF under `wddm\`.
    The helper stages exactly that base INF. G04 should keep the base and
    any opt-in extension individually identified and report extension
@@ -27,20 +27,21 @@ authorized access and existing security settings.
 3. Run the helper with the offline Windows volume and the baseline's
    published base INF. For example, when WinPE assigns C: to Windows
    and D: to package media, run
-   `D:\stage_wddm_offline.cmd C: oem4.inf`. Keep
+   `D:\rounds-runner.exe --offline-wddm stage C: oem4.inf`. Keep
    `C:\OSVGPU-Offline` as evidence. The helper inventories third-party
    packages and uses DISM `/Add-Driver` without a signature override.
-   Confirm successful DISM exit and the old and new published names.
+   Confirm successful DISM exit, `stage-complete.txt`, and the old and new
+   published names in `after.txt`.
    If DISM rejects the package, keep the logs and stop before a
    candidate Windows boot. Preserve signing and security policy.
 4. If the qualification calls for replacing the installed binding and the
    baseline and candidate identities match, run the selection helper in
    the same WinPE session. Supply the drive letter and the published
    name and version of each package from this child's DISM inventory.
-   G01's command was
+   For the package identities recorded on G01, use
 
    ```cmd
-   D:\select_wddm_offline.cmd C: oem4.inf 2026.11.19.336 oem8.inf 2026.11.19.348
+   D:\rounds-runner.exe --offline-wddm select C: oem4.inf 2026.11.19.336 oem8.inf 2026.11.19.348
    ```
 
    The helper verifies that staging introduced the candidate published name

@@ -1,4 +1,7 @@
 #[cfg(any(windows, test))]
+mod offline_wddm;
+
+#[cfg(any(windows, test))]
 mod console_ready;
 
 #[cfg(any(windows, test))]
@@ -13,6 +16,7 @@ fn main() -> std::process::ExitCode {
     let mode = args.first().and_then(|mode| mode.to_str()).unwrap_or("service");
     let result = match args.as_slice() {
         [] => win32::service(),
+        [mode, args @ ..] if mode == "--offline-wddm" => win32::offline_wddm::run(args),
         [mode, request] if mode == "--display-workload-worker" => {
             win32::display_workload::worker(&request.to_string_lossy())
         }
