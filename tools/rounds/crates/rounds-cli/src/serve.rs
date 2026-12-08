@@ -830,7 +830,6 @@ mod tests {
     #[test]
     fn refused_child_stop_returns_nonzero_even_in_human_mode() {
         let (_root, state) = review2_state("stop-refusal");
-        write_token(&state, WORKER_TOKEN, "worker", "2099-01-01T00:00:00Z");
         let reply = socket_frame(
             &state,
             serde_json::json!({
@@ -839,7 +838,12 @@ mod tests {
             }),
         );
         assert_eq!(reply["exit_code"], 2);
-        assert!(reply["stderr"].as_str().unwrap().contains("refused:"));
+        assert!(
+            reply["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("refused: command requires a coordinator")
+        );
     }
 
     #[test]
