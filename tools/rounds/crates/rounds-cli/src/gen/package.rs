@@ -118,7 +118,10 @@ fn driver_source(relative: &str) -> io::Result<String> {
             }
         }
     }
-    Err(invalid(format!("{relative} not found in a windrivers2 tree above {}", cwd.display())))
+    Err(invalid(format!(
+        "{relative} not found in a windrivers2 tree above {}",
+        cwd.display()
+    )))
 }
 
 fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {

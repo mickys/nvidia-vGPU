@@ -111,11 +111,10 @@ readbacks alongside adapter and process observations.
 
 For a strict offline module join on a historical capture, retain the complete
 trace directory (`kernel.etl`, `ci.evtx`, both XML exports, `capture.json`,
-`launch.json`, and `launch-receipt.json`). Generate `modules.json` with
-`ingest-browser-etw.py` from that directory. Supply `--trace-capture` with
-that directory, `--module-bundle` with `modules.json`, `--module-receipt`
-with the runner's `module-receipt.json`, `--expected-luid` with the hardware
-LUID, and `--package-pin` with a separate trusted JSON artifact:
+`launch.json`, and `launch-receipt.json`). Normalize it with the rounds-core
+`browser_etw` collector. Supply the normalized module records, the runner's
+`module-receipt.json`, the expected hardware LUID, and a separate trusted JSON
+artifact to the strict GPU activity collector:
 
 ```json
 {"source":"trusted-package-pin-v1","modules":{"osvgpu-wddm-umd.dll":{"path":"\\\\Device\\\\HarddiskVolume3\\\\Driver\\\\osvgpu-wddm-umd.dll","sha256":"<64 lowercase hex digits>"},"osvgpu-shader-compiler.dll":{"path":"\\\\Device\\\\HarddiskVolume3\\\\Driver\\\\osvgpu-shader-compiler.dll","sha256":"<64 lowercase hex digits>"}}}
@@ -349,11 +348,8 @@ journal JSON needs `computer`, `boot`, `start`, `end`, `logger`, `session`,
 `ci_before` and `ci_after` objects (`record`, `utc`). Record the process
 creation keys from an independent process-start observation and the CI record
 IDs on both sides of the interval (the capture exports a 30-second CI margin). Preserve the original journal beside
-`kernel.etl`, `kernel.xml.txt`, `ci.xml.txt`, and `capture.json`. Run:
-
-```text
-python tools/check_firefox_launch_boundary.py --capture capture.json --journal launch.json --kernel kernel.xml.txt --ci ci.xml.txt
-```
+`kernel.etl`, `kernel.xml.txt`, `ci.xml.txt`, and `capture.json`.
+Validate the capture and journal with `firefox_launch_boundary::collect`.
 
 Keep `kernel.etl` and `ci.evtx` beside `capture.json`. Both evidence tools verify
 the raw capture files and the XML exports against the capture manifest.
@@ -366,10 +362,9 @@ brackets leave the result incomplete. Keep the raw ETL and EVTX for independent
 review; XML alone cannot authenticate its own origin.
 
 For a strict offline Firefox engine and module join, first produce the
-normalized module bundle with `ingest-browser-etw.py` from the verified raw
-capture, then pass it to `check_firefox_gpu_activity.py` with
-`--module-bundle bundle.json --module-receipt module-receipt.json --expected-luid HIGH:LOW` alongside its usual
-desktop, process, engine, and capture arguments. This mode requires positive
+normalized module bundle with `browser_etw::collect` from the verified raw
+capture, then pass it to `firefox_gpu_activity::collect_strict` with the runner’s
+module receipt, expected LUID, and desktop, process, engine, and capture inputs. This mode requires positive
 engine activity only on the selected NVIDIA adapter, a matching traced GPU
 worker birth, and a live API module observation for the expected UMD and shader compiler
 in that worker before the workload. The normal runner saves `module-receipt.json`

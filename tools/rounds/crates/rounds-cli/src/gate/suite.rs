@@ -215,22 +215,7 @@ pub fn worker(path: &Path) -> u8 {
     })
 }
 
-// These validators consume guest captures or retained archives, rather than running offline cases.
-const PYTHON_CAPTURE_VALIDATORS: &[&str] = &[
-    "test_d3d11_centroid",
-    "test_d3d11_interpolation",
-    "test_d3d11_mixed_interpolation",
-];
-const PYTHON_SCRIPTS: &[&str] = &[
-    "test_check_flip_order",
-    "test_decode_preempt_telemetry",
-    "test_flip_contract",
-    "test_preempt_recorder",
-    "test_sampler_lod",
-    "test_scissor_receipt",
-    "test_timeout_snapshot",
-    "test_va_history",
-];
+const PYTHON_SCRIPTS: &[&str] = &["test_flip_contract", "test_sampler_lod", "test_timeout_snapshot"];
 
 fn log_python_script(stdout: &File, module: &str, status: ExitStatus) -> io::Result<()> {
     let verdict = if status.success() { "pass" } else { "fail" };
@@ -535,7 +520,6 @@ fn python_tests(
         if let Some(module) = name.to_str().and_then(|name| name.strip_suffix(".py"))
             && module.starts_with("test")
             && !PYTHON_SCRIPTS.contains(&module)
-            && !PYTHON_CAPTURE_VALIDATORS.contains(&module)
             && module != "test_active_display_paths"
         {
             modules.push(OsString::from(module));
@@ -1507,7 +1491,7 @@ mod tests {
         let stdout = File::create(&stdout_path).unwrap();
         let mut launches = Vec::new();
         let mut stopped = false;
-        let failing_script = "tests/test_check_flip_order.py";
+        let failing_script = "tests/test_flip_contract.py";
         let passed = python_tests(
             &f.work,
             &f.driver,
@@ -1537,7 +1521,7 @@ mod tests {
         assert!(
             fs::read_to_string(stdout_path)
                 .unwrap()
-                .contains("python-tests::test_check_flip_order::test_check_flip_order fail")
+                .contains("python-tests::test_flip_contract::test_flip_contract fail")
         );
         assert!(!passed, "a failing Python script must fail the suite");
         let result = python_tests(

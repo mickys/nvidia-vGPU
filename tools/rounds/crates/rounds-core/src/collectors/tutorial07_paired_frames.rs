@@ -373,30 +373,12 @@ fn verify_log<'a>(capture: &Capture<'a>, mode: Mode) -> Result<LogReport<'a>, Er
 type Rgb = Vec<[u8; 3]>;
 
 fn load(data: Option<&[u8]>, frame: Frame, size: (usize, usize)) -> Result<Rgb, Error> {
+    use super::tutorial07_bmp::{BmpError, read_rgb};
     let data = data.ok_or(Error::MissingFrame(frame))?;
-    let (width, height) = size;
-    // Dimensions come exclusively from the two fixed producer formats.
-    let bytes = 54 + 4 * width * height;
-    if data.len() != bytes || !data.starts_with(b"BM") {
-        return Err(Error::BmpSize(frame));
-    }
-    if data[2..6] != (bytes as u32).to_le_bytes()
-        || data[10..14] != 54u32.to_le_bytes()
-        || data[14..18] != 40u32.to_le_bytes()
-        || data[18..22] != (width as i32).to_le_bytes()
-        || data[22..26] != (-(height as i32)).to_le_bytes()
-        || data[26..28] != 1u16.to_le_bytes()
-        || data[28..30] != 32u16.to_le_bytes()
-        || data[30..34] != [0; 4]
-    {
-        return Err(Error::BmpFormat(frame));
-    }
-    Ok(data[54..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| [p[2], p[1], p[0]])
-        .collect())
+    read_rgb(data, size).map_err(|error| match error {
+        BmpError::Size => Error::BmpSize(frame),
+        BmpError::Format => Error::BmpFormat(frame),
+    })
 }
 
 fn crop(source: &[[u8; 3]]) -> Rgb {

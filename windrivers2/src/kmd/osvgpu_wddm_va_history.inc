@@ -2,7 +2,7 @@
 /* GPU virtual address history (card #158). A host MMU fault names only an
  * address. The history tells which allocation held it, and what the miniport
  * still had queued when the address was given up. The ring is exported as
- * VaHistoryTrace with a terminal head timeout (tools/va_history.py reads it).
+ * VaHistoryTrace with a terminal head timeout (the va_history collector reads it).
  * A free is recorded when it is requested. The recorder does not delay or refuse
  * any; the wait before a free is osvgpu_wddm_drain_va_users (card #201). */
 #define OSVGPU_VA_HISTORY_RECORDS 256u
@@ -33,7 +33,7 @@ typedef struct osvgpu_wddm_va_history {
     osvgpu_wddm_va_record last_free_while_queued;
     osvgpu_wddm_va_record records[OSVGPU_VA_HISTORY_RECORDS];
 } osvgpu_wddm_va_history;
-/* tools/va_history.py reads this layout. */
+/* The va_history collector reads this layout. */
 C_ASSERT(sizeof(osvgpu_wddm_va_record) == 56);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_record, operation) == 32);
 C_ASSERT(FIELD_OFFSET(osvgpu_wddm_va_history, total) == 16);

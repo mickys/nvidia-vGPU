@@ -6763,20 +6763,10 @@ pub enum BoardError { Exit { code: i32, stderr: String }, Timeout, Unparsable { 
   digest or a `State::path` refusal) and is reported as such, never as a stop outcome. The parent maps both as 6.4
   says (`infra`). The job-end path (3.3 step 3), recovery and `recover --retry` keep calling the internal function
   with their own journal (the job's current journal, 3.3); the keep-job handling stays in the job-end path.
-- **(g) Capture validators in `python-tests` (PT-12-4).** Three Python modules under `windrivers2/tests/` are not
-  offline tests: they validate a native capture given as a required argument and have no Make registration:
-  `test_d3d11_centroid.py` (positional `capture`), `test_d3d11_interpolation.py` (`sys.argv[1]`),
-  `test_d3d11_mixed_interpolation.py` (positional `capture`). All three validate guest readback CSVs and are classified
-  **native-only capture validators**: `python-tests` does not import or launch them, they are neither `fail` nor
-  `skipped-missing`, they produce no `python-tests::…` case, and `case-compare` owes them no C port. No offline
-  fixture is staged for them: their input exists only after a native run, and a committed capture would test a
-  stale run, not the tree (v7.4 r3, nit 7; the validators compute their expectations analytically, and brief testing
-  rule 7 applies only in that such a capture must never become an expectation). They
-  run only where a native run (PT-21, PT-36) produces their input; until a manifest wires them, they keep their
-  migration-ledger rows unchanged. `python-tests` names the three files in a fixed exclusion list; any additional module
-  that fails offline for lack of an input is a failure, not a new exclusion, until this list is amended. Test (PT-12):
-  the discovery list on the proof tree excludes exactly these three. Mutant: an empty exclusion list (caught: three
-  argument errors fail the suite).
+- **(g) Capture validators.** The D3D11 float readback and Tutorial07
+  paired-frame judges live in rounds-core collectors. They take probe evidence
+  as input. Offline collector tests replay fixture cases independently of
+  native qualification.
 
 ### 16.5 The `default-unchanged` hook (PT-10-2; PT-12 dispatcher)
 

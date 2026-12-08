@@ -4,6 +4,7 @@ pub mod boot_trace;
 pub mod browser_etw;
 pub mod browser_module_identity;
 pub mod ci_bookmark;
+pub mod d3d11_readback;
 pub mod desktop_baseline;
 pub mod desktop_paint_recovery;
 pub mod dwm_memory_pools;
@@ -13,20 +14,26 @@ pub mod firefox_launch_boundary;
 pub mod flip_order;
 pub mod framebuffer_profile_pair;
 pub mod logon_ddi_trace;
+pub mod native_registry_receipt;
 pub mod preempt_telemetry;
 pub mod present_operands;
 pub mod present_phase;
 pub mod present_ratio;
 pub mod raw_etl;
 mod replay_json;
+pub mod scissor_receipt;
 pub mod strict_firefox;
 #[cfg(unix)]
 pub mod strict_firefox_adapter;
 pub mod trace_reports;
+pub mod tutorial07_bmp;
+pub mod tutorial07_frames;
 pub mod tutorial07_paired_frames;
+pub mod umd_resource_requests;
 pub mod va_history;
 pub mod visible_canvas;
 pub mod wddm_debug_snapshot;
+pub mod wgl_identity;
 pub mod wow64_native_run_identity;
 
 /// Split decoded text using Python's str.splitlines() boundaries.

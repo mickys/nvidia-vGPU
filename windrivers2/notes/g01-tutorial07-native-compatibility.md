@@ -6,8 +6,7 @@ four images and the matching event sequence required by the comparator.
 
 ## Round49 software input contract
 
-Run `python3 windrivers2/tools/compare_tutorial07_paired_frames.py CAPTURE_DIR [CAPTURE_DIR ...]`
-from a tree containing round49. Each directory is one completed
+The Rust `tutorial07_paired_frames::collect` collector reads one or more completed
 WineD3D/llvmpipe run with these files.
 
 | File | Required content |

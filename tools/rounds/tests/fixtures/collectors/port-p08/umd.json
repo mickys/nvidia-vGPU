@@ -1,0 +1,62 @@
+{
+  "logs": {
+    "DWM-42.log": "ResAsk 00000000 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008 00000009 0000000a 0000000b 0000000c 0000000d PID=0x0000002a\nResAsk 00000000 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008 00000009 0000000a 0000000b 0000000c 0000000d PID=0x0000002a\nSrvAsk 00000001 PID=0x0000002a\nSetErrorCb status 0x887b0001\nRenderCb 0x80000001 PID=0x0000002a\n",
+    "dwm-43.log": "ResAsk 00000000 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008 00000009 0000000a 0000000b 0000000c 0000000d PID=0x0000002a\nRefused size 123\n",
+    "test-3.log": "ResAsk 00000000 00000001 00000002 00000003 00000004 00000005 00000006 00000007 00000008 00000009 0000000a 0000000b 0000000c 0000000d PID=0x0000002a\nOpened 00000001 00000002 00000003 00000004 00000005 PID=0x00000003\n"
+  },
+  "output": {
+    "ResAsk": [
+      {
+        "dimension": 0,
+        "format": 1,
+        "width": 2,
+        "height": 3,
+        "mips": 4,
+        "array": 5,
+        "samples": 6,
+        "usage": 7,
+        "bind": 8,
+        "map": 9,
+        "misc": 10,
+        "primary": 11,
+        "initial": 12,
+        "accepted": 13,
+        "processes": {
+          "dwm": 3,
+          "test": 1
+        }
+      }
+    ],
+    "SrvAsk": [],
+    "RtvAsk": [],
+    "ResFailed": [],
+    "Opened": [
+      {
+        "typed format": 1,
+        "storage format": 2,
+        "width": 3,
+        "height": 4,
+        "pitch": 5,
+        "processes": {
+          "test": 1
+        }
+      }
+    ],
+    "refusals_and_failures": [
+      {
+        "process": "dwm",
+        "line": "Refused size 123",
+        "n": 1
+      },
+      {
+        "process": "dwm",
+        "line": "RenderCb 0x80000001",
+        "n": 1
+      }
+    ],
+    "malformed": {
+      "SrvAsk": 1
+    },
+    "logs": 3
+  }
+}

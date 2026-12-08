@@ -18,7 +18,7 @@ Threads of one process write the same log, so the older one-field-per-line
 `ResourceCalc` records interleave: in a first capture 945 of 8735 (11%) did not
 come out whole, and a mixed one can also look whole. A trace build now writes
 `ResAsk`, `SrvAsk`, `RtvAsk`, `ResFailed` and `Opened` as one line each;
-`tools/umd_resource_asks.py` collects them from the per-process logs of
+`umd_resource_requests::collect` collects them from the per-process logs of
 `notes/logon-ddi-trace.md`.
 
 ## Result
