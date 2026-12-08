@@ -168,3 +168,29 @@ pub fn fresh_profile(path: &std::path::Path) -> Result<(), Failure> {
     std::fs::create_dir(path)?;
     Ok(())
 }
+
+/// Firefox's strict module receipt measures only the two bound package DLLs.
+pub fn firefox_package_module(name: &std::ffi::OsStr) -> bool {
+    ["osvgpu-wddm-umd.dll", "osvgpu-shader-compiler.dll"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
+}
+
+pub fn fresh_firefox_profile(path: &std::path::Path) -> Result<(), Failure> {
+    use std::io::Write as _;
+    fresh_profile(path)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path.join("user.js"))?
+        .write_all(
+            br#"user_pref("browser.aboutwelcome.enabled", false);
+user_pref("startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+"#,
+        )?;
+    Ok(())
+}

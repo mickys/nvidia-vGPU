@@ -248,7 +248,9 @@ impl<'a> Observer<'a> {
                     .iter()
                     .find(|member| member.pid == pid && member.birth == birth_filetime)
                     .ok_or_else(|| Failure::new(ErrorCode::NotFound, "browser process birth mismatch"))?;
-                json!({"process":member.observation(self.role(member, root)),"modules":desktop::mapped_modules(&member.handle, pid, birth_filetime)?})
+                json!({"process":member.observation(self.role(member, root)),"modules":desktop::mapped_modules(&member.handle, pid, birth_filetime, |path| {
+                    edge || path.file_name().is_some_and(rounds_runner::qualification::firefox_package_module)
+                })?})
             }
             Window { .. } => uia::window(root, edge)?,
             Invoke { hwnd, .. } => uia::invoke(root, hwnd)?,
@@ -257,7 +259,7 @@ impl<'a> Observer<'a> {
                 if edge {
                     let mut gpu = Vec::new();
                     for member in members.iter().filter(|member| self.role(member, root) == "gpu") {
-                        let modules = desktop::mapped_modules(&member.handle, member.pid, member.birth)?;
+                        let modules = desktop::mapped_modules(&member.handle, member.pid, member.birth, |_| true)?;
                         let args = uia::command_args(&member.command);
                         let use_gl = args.iter().find_map(|arg| arg.strip_prefix("--use-gl="));
                         gpu.push(json!({"process":member.observation("gpu"),

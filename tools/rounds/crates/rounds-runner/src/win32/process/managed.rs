@@ -63,6 +63,8 @@ pub(in crate::win32) struct ManagedWorker {
     worker: ConsoleWorker,
     pipe: File,
     evidence: PathBuf,
+    firefox_token: Option<OwnedHandle>,
+    worker_failed: bool,
 }
 
 impl Drop for ManagedWorker {
@@ -100,6 +102,8 @@ impl ManagedWorker {
                 worker,
                 pipe: File::from(pipe),
                 evidence: profile.join("evidence"),
+                firefox_token: (request.browser == Browser::Firefox).then_some(token),
+                worker_failed: false,
             };
             let launcher = managed.exchange(
                 received,
@@ -147,6 +151,7 @@ impl ManagedWorker {
                 host_check,
             );
             if result.is_err() {
+                self.worker_failed = true;
                 // SAFETY: this is the owned console worker. Closing its job
                 // and pipe unblocks the exchange thread and kills the tree.
                 unsafe { TerminateProcess(worker.as_raw_handle(), 1) };
@@ -183,9 +188,32 @@ impl ManagedWorker {
         stop: bool,
         received: Instant,
         timeout: Duration,
-        host_check: impl FnMut() -> io::Result<()>,
+        mut host_check: impl FnMut() -> io::Result<()>,
     ) -> Result<ManagedTerminal, Failure> {
         let evidence_dir = self.evidence.to_string_lossy().into_owned();
+        if let Some(token) = self.firefox_token.as_ref().filter(|_| stop && self.worker_failed) {
+            host_check()?;
+            let wait = timeout.saturating_sub(received.elapsed()).as_millis().min(1000) as u32;
+            // SAFETY: this is the owned worker that exchange terminated.
+            if unsafe { WaitForSingleObject(self.worker.0.as_raw_handle(), wait) } == 0 {
+                let profile = self.evidence.with_file_name("profile");
+                let evidence = collect_as_browser_user(token, &profile, &self.evidence)?;
+                return Ok(ManagedTerminal {
+                    output: Execution {
+                        pid: None,
+                        exit_code: 1,
+                        watchdog_expired: true,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                    },
+                    forced: true,
+                    evidence_dir,
+                    evidence,
+                });
+            }
+        }
         self.exchange(received, timeout, host_check, |pipe| {
             send_json(pipe, &Command::Terminal { stop })?;
             let reply = recv_json::<Result<Terminal, WireError>>(pipe)?.map_err(Failure::from)?;
@@ -254,14 +282,14 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
         rounds_runner::qualification::verify_mozilla(valid, signer.as_deref())?;
     }
     let profile = start.profile.join("profile");
-    rounds_runner::qualification::fresh_profile(&profile)?;
     let profile_arg = profile.to_string_lossy().into_owned();
     match browser {
         Browser::Firefox => {
-            env.insert("MOZ_LOG".into(), "Gfx:5".into());
+            rounds_runner::qualification::fresh_firefox_profile(&profile)?;
+            env.insert("MOZ_LOG".into(), "Gfx:5,sync".into());
             env.insert(
                 "MOZ_LOG_FILE".into(),
-                profile.join("firefox-gpu").to_string_lossy().into_owned(),
+                profile.join("firefox-gpu%PID.moz_log").to_string_lossy().into_owned(),
             );
             env.insert("MOZ_CRASHREPORTER_NO_REPORT".into(), "1".into());
             args.splice(
@@ -275,6 +303,7 @@ fn prepare(start: Start) -> Result<BrowserJob, Failure> {
             );
         }
         Browser::Edge => {
+            rounds_runner::qualification::fresh_profile(&profile)?;
             args.splice(0..0, rounds_runner::browser_evidence::edge_profile_args(&profile_arg));
         }
     }
@@ -539,6 +568,33 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CreateDirectoryW(path: *const u16, attrs: *const Security) -> i32;
     fn LocalFree(pointer: *mut c_void) -> *mut c_void;
+}
+
+// A terminated console worker cannot copy its logs. Use the same user's
+// permissions when collecting from the browser-writable profile.
+fn collect_as_browser_user(token: &OwnedHandle, profile: &Path, evidence: &Path) -> io::Result<Vec<BrowserFile>> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ImpersonateLoggedOnUser(token: RawHandle) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+    struct Impersonation;
+    impl Drop for Impersonation {
+        fn drop(&mut self) {
+            // SAFETY: this guard is dropped on the thread that impersonated.
+            if unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
+            }
+        }
+    }
+    // SAFETY: the retained console token is live throughout the call.
+    checked(unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) })?;
+    let _guard = Impersonation;
+    Ok(rounds_runner::browser_evidence::collect(
+        Browser::Firefox,
+        profile,
+        evidence,
+    ))
 }
 
 fn profile_container(token: &OwnedHandle, path: &Path) -> io::Result<()> {

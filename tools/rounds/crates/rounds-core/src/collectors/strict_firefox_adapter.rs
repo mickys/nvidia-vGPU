@@ -85,29 +85,14 @@ pub fn sample_activity<T: Read + Write>(
     start_id: u64,
     deadline: Instant,
 ) -> Result<ActivityObservation> {
-    let budget = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .min(1_800_000) as u64;
-    if budget == 0 {
-        return Err(infra("managed activity deadline expired"));
-    }
-    let reply = client
-        .call_bounded(
-            "desktop",
-            json!(DesktopObservation::Activity { start_id }),
-            budget,
-            deadline,
-            Transfers::default(),
-        )
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                invalid(error.to_string())
-            } else {
-                infra(error.to_string())
-            }
-        })?
-        .map_err(refused)?;
+    let reply = crate::managed_browser::firefox_call(
+        client,
+        "desktop",
+        json!(DesktopObservation::Activity { start_id }),
+        deadline,
+        Transfers::default(),
+    )
+    .map_err(refused)?;
     decode(reply)
 }
 
@@ -397,6 +382,14 @@ fn acquire_inner<'a, T: Read + Write, J>(
         return Err(invalid("current installed files disagree with bound device"));
     }
     let members = BTreeMap::from([(COMPILER.into(), compiler.sha256.clone())]);
+    // Reserve diagnostic time within the manifest budget.
+    let diagnostic = runner.inventory.is_some();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let work_deadline = if diagnostic {
+        deadline - (remaining / 5).min(Duration::from_secs(15))
+    } else {
+        deadline
+    };
     let result = finish(
         &mut runner,
         base,
@@ -409,21 +402,39 @@ fn acquire_inner<'a, T: Read + Write, J>(
             artifact_members: &members,
             catalog_signer: catalog.signer,
         },
-        deadline,
+        work_deadline,
     );
-    if runner.launcher.is_some() && !runner.terminal_requested {
+    let on_infra = diagnostic && matches!(result, Err(Failure::Infra(_)));
+    if on_infra && !runner.client.is_closed() {
+        let until = deadline.min(Instant::now() + Duration::from_secs(4));
+        if let Ok(png) = crate::browser_checkpoint::diagnostic_screenshot(runner.client, until) {
+            runner.seal("infra-screen.png", png)?;
+        }
+    }
+    if runner.launcher.is_some() && !runner.terminal_requested && !runner.client.is_closed() {
         runner.terminal_requested = true;
         if let Ok(reply) = runner.call(
             "exec",
             json!({"action":"stop","start_id":runner.start_id}),
-            deadline,
+            deadline.min(Instant::now() + Duration::from_secs(5)),
             Transfers::default(),
         ) {
             runner.terminal = reply;
         }
     }
-    if runner.tracing {
-        let _ = runner.finalize_trace(deadline);
+    if on_infra {
+        let until = deadline.min(Instant::now() + Duration::from_secs(5));
+        for (file, bytes) in crate::managed_browser::download_diagnostics(runner.client, &runner.terminal, until) {
+            runner.seal(&file.name, bytes)?;
+        }
+        // The failure diagnostics have already been fetched before trace cleanup.
+        if runner.terminal.is_object() {
+            runner.terminal["browser_evidence"] = json!([]);
+        }
+    }
+    if runner.tracing && !runner.client.is_closed() {
+        let until = deadline.min(Instant::now() + Duration::from_secs(4));
+        let _ = runner.finalize_trace(until);
     }
     let outcome = match &result {
         Ok((_, report)) => report.clone(),
@@ -444,28 +455,7 @@ impl<T: Read + Write> Adapter<'_, T> {
         deadline: Instant,
         transfers: Transfers<'_>,
     ) -> std::result::Result<Value, Refusal> {
-        let budget = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(1_800_000) as u64;
-        if budget == 0 {
-            return Err(Refusal {
-                code: ErrorCode::Timeout,
-                message: "strict Firefox deadline expired".into(),
-                detail: Value::Null,
-            });
-        }
-        self.client
-            .call_bounded(op, args, budget, deadline, transfers)
-            .map_err(|error| Refusal {
-                code: if error.kind() == std::io::ErrorKind::InvalidData {
-                    ErrorCode::ProtocolMismatch
-                } else {
-                    ErrorCode::Io
-                },
-                message: error.to_string(),
-                detail: Value::Null,
-            })?
+        crate::managed_browser::firefox_call(self.client, op, args, deadline, transfers)
     }
 
     fn call(&mut self, op: &str, args: Value, deadline: Instant, transfers: Transfers<'_>) -> Result<Value> {
@@ -768,7 +758,10 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
             if modules.len() == 2 {
                 break (observed, modules.into_values().collect::<Vec<_>>());
             }
-            ready_retry(deadline, "required mapped module observation is incomplete")?;
+            ready_retry(
+                deadline,
+                "firefox desktop modules incomplete after 15000 ms observation budget",
+            )?;
         };
         let receipt = json!({"source":"GetProcessTimes/QueryFullProcessImageName/EnumProcessModulesEx/GetModuleInformation/GetModuleFileNameEx",
             "boot_id":self.boot,"start_id":self.start_id,"session_id":self.session,"pid":worker.pid,

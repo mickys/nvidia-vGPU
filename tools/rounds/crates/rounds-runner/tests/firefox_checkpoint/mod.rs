@@ -289,3 +289,29 @@ fn firefox_profile_is_fresh_and_writable() {
     result.unwrap();
     assert!(reused.is_err());
 }
+
+#[test]
+fn firefox_profile_prefs_and_package_module_scope() {
+    use rounds_runner::qualification::{firefox_package_module, fresh_firefox_profile};
+    let path = std::env::temp_dir().join(format!("rounds-firefox-prefs-{}", std::process::id()));
+    fresh_firefox_profile(&path).unwrap();
+    let prefs = std::fs::read_to_string(path.join("user.js")).unwrap();
+    let refused_reuse = fresh_firefox_profile(&path);
+    std::fs::remove_dir_all(path).unwrap();
+    for pref in [
+        r#"user_pref("browser.aboutwelcome.enabled", false);"#,
+        r#"user_pref("startup.homepage_override.mstone", "ignore");"#,
+        r#"user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);"#,
+        r#"user_pref("datareporting.policy.dataSubmissionEnabled", false);"#,
+        r#"user_pref("browser.shell.checkDefaultBrowser", false);"#,
+        r#"user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);"#,
+    ] {
+        assert!(prefs.lines().any(|line| line == pref));
+    }
+    assert!(refused_reuse.is_err());
+    let package = |name| firefox_package_module(std::ffi::OsStr::new(name));
+    assert!(package("osvgpu-wddm-umd.dll"));
+    assert!(package("OSVGPU-SHADER-COMPILER.DLL"));
+    assert!(!package("xul.dll"));
+    assert!(!package("osvgpu-wddm-umd.dll.bak"));
+}
