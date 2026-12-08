@@ -117,7 +117,8 @@ callers = []
 dest_kind = "c-test"
 dest_detail = "C port under the #528 X01 exception. c_test_umd_sweep_list (windrivers2/tests/host/test_umd_sweep_list.c) checks the inventory and replay sources, binaries and draw modes via test and test-c. c_run_umd_sweep (windrivers2/tests/host/run_umd_sweep.c) runs the bounded replays via offline-goals and umd-sweep. sweep_receipt_distinguishes_replay_failures_from_infrastructure_failures covers the Rust receipt boundary. Batch 18's matching-tree offline-goals ran the C runner and passed all 40 cases."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q2 (verified): `windrivers2/mk/tests/umd-sweep.mk:43` and `:50` call the existing C inventory checker and bounded replay runner."
 
 [[script]]
 path = "windrivers2/tests/test_active_display_paths.py"
@@ -639,11 +640,12 @@ path = "windrivers2/tools/attach_nak_probe.py"
 kind = "py"
 lines = 49
 purpose = "Attach the authored NAK probe to a scratch Mesa source tree."
-callers = ["doc:windrivers2/PLAN.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "NAK probe build fixture setup. Evidence: attach_and_full_preserve_legacy_target_and_setup_contract (11e0bf5ef) exercises the §4.4 private Mesa attach mode. Pin and archive-link fixes are in b3c0d185d."
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q2 (verified): `rounds toolchain mesa-prepare --mode attach`, with the probe and bridge targets in `tools/rounds/crates/rounds-cli/src/toolchain/mesa.rs:412`."
 
 [[script]]
 path = "windrivers2/tools/bc_decode_check.py"
@@ -674,11 +676,12 @@ path = "windrivers2/tools/build_tutorial07_paired_capture.sh"
 kind = "sh"
 lines = 112
 purpose = "Build paired Tutorial07 capture executables from pinned SDK and DirectXMath inputs."
-callers = ["doc:windrivers2/notes/g01-tutorial07-paired-frames.md", "doc:windrivers2/notes/g02-tutorial07-display2-pairs.md"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Tutorial07 paired-capture probe build"
 owner_card = "PT-24"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q2 (blocked): `osvgpu-gen build-tutorial07-paired-capture` in `tools/rounds/crates/rounds-cli/src/gen/package/tutorial07.rs:14`. The builder is implemented and the old script is deleted. Historical input recovery and byte parity remain open."
 
 [[script]]
 path = "windrivers2/tools/capture-browser-etw.ps1"
@@ -1151,22 +1154,24 @@ path = "windrivers2/tools/gen_vulkan_catalog_sweep.py"
 kind = "py"
 lines = 109
 purpose = "Generate frozen Vulkan sweep cases from catalogue rows and the registry."
-callers = ["make:$(VULKAN_CATALOG_TABLE)"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Vulkan catalogue sweep table build step"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q2 (verified): `osvgpu-gen vulkan-catalog-sweep` in `tools/rounds/crates/rounds-cli/src/gen.rs` and `rounds-core/src/gen/vulkan_catalog_sweep.rs`. Make uses it for the generated catalogue include."
 
 [[script]]
 path = "windrivers2/tools/gen_vulkan_unsupported.py"
 kind = "py"
 lines = 323
 purpose = "Generate the unsupported Vulkan command table from the registry and command list."
-callers = ["import:windrivers2/tools/gen_vulkan_catalog_sweep.py", "make:vulkan-unsupported-table", "make:vulkan-unsupported-table-check"]
+callers = []
 dest_kind = "tool-command"
 dest_detail = "Vulkan unsupported table build and check"
 owner_card = "PT-39"
-status = "ported"
+status = "removed"
+evidence = "#578 PORT Q2 (verified): `osvgpu-gen vulkan-unsupported [--check]` and `rounds-core/src/gen/vulkan_unsupported.rs`. Both Make targets use the Rust tool."
 
 [[script]]
 path = "windrivers2/tools/gen_windows_version.py"
