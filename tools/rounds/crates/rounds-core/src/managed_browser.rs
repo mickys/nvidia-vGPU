@@ -20,6 +20,7 @@ pub fn diagnostic_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
         && (name == "chrome_debug.log"
             || name.to_ascii_lowercase().ends_with(".dmp")
+            || name.ends_with(".extra")
             || (name.starts_with("firefox-gpu") && name.ends_with(".moz_log")))
 }
 

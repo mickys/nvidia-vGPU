@@ -148,6 +148,25 @@ pub fn verify_mozilla(valid: bool, signer: Option<&str>) -> Result<(), Failure> 
     Ok(())
 }
 
+/// A foreground window can disappear between enumeration and inspection.
+pub fn window_api_error(operation: &str, error: std::io::Error) -> Failure {
+    let code = if error.raw_os_error() == Some(1400) {
+        ErrorCode::NotFound
+    } else {
+        ErrorCode::Io
+    };
+    Failure::new(code, format!("{operation}: {error}"))
+}
+
+#[test]
+fn invalid_window_is_retryable_but_other_win32_errors_are_not() {
+    let gone = window_api_error("GetWindowThreadProcessId", std::io::Error::from_raw_os_error(1400));
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    assert!(gone.message.starts_with("GetWindowThreadProcessId:"));
+    let denied = window_api_error("GetWindowRect", std::io::Error::from_raw_os_error(5));
+    assert_eq!(denied.code, ErrorCode::Io);
+}
+
 pub fn verify_window_owner(
     actual_pid: u32,
     actual_birth: u64,

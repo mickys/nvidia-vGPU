@@ -443,6 +443,9 @@ fn acquire_inner<'a, T: Read + Write, J>(
     }
     if on_infra {
         let until = deadline.min(Instant::now() + Duration::from_secs(5));
+        if runner.terminal.is_object() {
+            runner.seal("browser-terminal.json", runner.terminal.to_string())?;
+        }
         for (file, bytes) in crate::managed_browser::download_diagnostics(runner.client, &runner.terminal, until) {
             runner.seal(&file.name, bytes)?;
         }
@@ -824,7 +827,13 @@ impl<T: Read + Write> Runner for Adapter<'_, T> {
     }
 
     fn invoke_and_wait_for_exit(&mut self, deadline: Instant) -> Result<()> {
-        let before = sample_activity(self.client, self.start_id, deadline)?;
+        // The GPU can load its modules before Firefox owns a foreground window.
+        let before: ActivityObservation = self.observe_ready(
+            DesktopObservation::Activity {
+                start_id: self.start_id,
+            },
+            deadline,
+        )?;
         let window: Value = self.observe_ready(
             DesktopObservation::Window {
                 start_id: self.start_id,

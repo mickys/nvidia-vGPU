@@ -83,7 +83,11 @@ pub fn collect(browser: Browser, profile: &Path, evidence: &Path) -> Vec<Browser
             .chain(
                 directory(&reports)
                     .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dmp")))
+                    .filter(|path| {
+                        path.extension().is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("dmp") || (browser == Browser::Firefox && ext == "extra")
+                        })
+                    })
                     .filter_map(|path| Candidate::new(path, false)),
             )
             .collect(),
@@ -160,6 +164,22 @@ mod tests {
             copied,
             [("chrome_debug.log", b"log".to_vec()), ("gpu.dmp", b"dump".to_vec())]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn firefox_copies_local_minidump_and_crash_annotations() {
+        let root = std::env::temp_dir().join(format!("rounds-firefox-evidence-{}", std::process::id()));
+        let profile = root.join("profile");
+        let reports = profile.join("minidumps");
+        let evidence = root.join("evidence");
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(reports.join("gpu.dmp"), b"dump").unwrap();
+        fs::write(reports.join("gpu.extra"), b"annotations").unwrap();
+        let files = collect(Browser::Firefox, &profile, &evidence);
+        assert_eq!(files.len(), 2);
+        assert_eq!(fs::read(evidence.join("gpu.dmp")).unwrap(), b"dump");
+        assert_eq!(fs::read(evidence.join("gpu.extra")).unwrap(), b"annotations");
         fs::remove_dir_all(root).unwrap();
     }
 
