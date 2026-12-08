@@ -194,6 +194,7 @@ impl ManagedWorker {
             pipe.read_exact(&mut stderr)?;
             Ok((
                 Execution {
+                    pid: None,
                     exit_code: reply.code,
                     watchdog_expired: false,
                     stdout,

@@ -282,7 +282,11 @@ impl<T: Read + Write> Client<T> {
             "exec" => [false, true, true],
             "eventlog" if args["action"] == "ci-bookmark" => [false; 3],
             "get" | "eventlog" | "ringlog" | "screenshot" => [true, false, false],
-            "trace" if args["action"] == "stop" => [true, false, false],
+            "trace" if matches!(args["action"].as_str(), Some("stop" | "d3d-probe" | "upload-export")) => {
+                [true, false, false]
+            }
+            "registry_get" if args["action"] == "binary-capture" => [true, false, false],
+            "device" if args["action"] == "wddm-pnp" => [true, false, false],
             _ => [false; 3],
         };
         if upload.is_some() != transfers.upload.is_some() {

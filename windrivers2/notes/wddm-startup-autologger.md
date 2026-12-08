@@ -117,9 +117,9 @@ Admin 549 and Kernel-PnP Device Management 1011 from their durable channels.
 
 ## Attributing a cold registration failure
 
-Use the same [read-only PnP collector](../tools/capture-wddm-pnp.ps1)
-with `-IncludeAdapterRegistration` and the full PCI instance. The extra
-queries begin at the current Windows boot even when `-StartUtc` includes
+Use the [read-only PnP capture](../README.md#read-only-pnp-capture)
+with `adapter_registration` and the full PCI instance. The extra queries
+begin at the current Windows boot even when `since_utc` includes
 pre-boot selection history. They preserve raw XML from
 `Microsoft-Windows-DxgKrnl-Admin` (457/549, all candidates) and
 `Microsoft-Windows-Kernel-PnP/Device Management` (1011, exact

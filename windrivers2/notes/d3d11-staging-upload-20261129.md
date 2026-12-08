@@ -437,6 +437,10 @@ so a resolve Blt would not have had one. `DXGI Blt entered` is written before th
 guest.
 
 Signed trial 2026.11.30.6121 (`main` at `a353d8a0` plus the trace lines as they were then, only that switch), slot
+For a managed repeat, use the runner's `trace upload-arm` action before the
+cold boot. After the capture, use `upload-disarm` with `stop = true` and
+`upload-export` to retrieve the CSV for the Rust upload collector.
+
 c01, cold boots, upload ETW autologger on. On one traced boot, with Notepad and an Explorer window open,
 `tests/test_d3d11_opened_surfaces.cpp` ran its three modes. The probe was later changed to exit non-zero when a
 write or its read-back cannot be made; the guest ran the earlier build (SHA-256 `b5f6ce56…`), in which no write

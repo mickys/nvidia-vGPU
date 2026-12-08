@@ -4012,6 +4012,11 @@ guest: its tests use recorded stdout (PT-23-2's fixture and probe output recorde
 `trace:<profile>` steps start an ETW session before the test and stop it after the test (9.4 `trace`). The `.etl`
 file becomes evidence of kind `trace`.
 
+`trace:d3d-probe` delegates image capture and interactive launch to the runner in one
+operation. It requires the staged `osvgpu-api-probe.exe`, exactly one Direct3D mode and
+`reference = "none"`. The scheduler judges the probe's stdout and exit and retains
+the trace and receipt alongside the test logs.
+
 **Prerequisite run in the same boot (v7, review PT-01-6 R5; PT-20-1 review finding 1).**
 
 - `run:<name>`: before this test, in the same boot, job and session, the runner runs manifest `<name>`'s `program`
@@ -4921,6 +4926,27 @@ call below is in KERNEL32, ADVAPI32, USERENV, WTSAPI32, USER32, GDI32 or ntdll. 
 | `desktop` | `{umd_name}`; observation variants §9.4.9 | none | 9.4.5 |
 | `screenshot` | `{}` or `{display}` (§9.4.9) | out: 0 | `{sha256, bytes, format: "png", width, height}` 9.4.8 |
 | `cleanup` | `{keep_job_id: str\|null}`; paint inventory/removal §16.8 | none | `{removed: [dir names], removed_bytes}` (9.5) |
+
+Acquisition actions extend the existing operations without changing their original request shapes.
+
+| Op and action | Other request fields | Receipt |
+|---|---|---|
+| `device` / `wddm-pnp` | `instance_id`, optional `since_utc`, `adapter_registration`, `package` | Stream 0 JSON with PnP properties and matching package inventory, service queries, boot/capture timestamps and ordered event XML |
+| `registry_get` / `binary-capture` | HKLM `key`, `values` | Stream 0 raw `.reg`. Result `binary` maps independently read REG_BINARY value names to hex |
+| `trace` / `d3d-probe` | staged `probe` path and one `mode` from `d3d9`, `d3d11`, `d3d12` | Stream 0 ETL. Result includes probe PID, exit, stdout/stderr, ordered image events, adapter inventory and capability values |
+| `trace` / `upload-arm` | none | Arms the fixed upload AutoLogger for the next cold boot |
+| `trace` / `upload-disarm` | optional `stop` to stop the live upload session after disarming | Arm and stop state |
+| `trace` / `upload-export` | none | Stream 0 tracerpt CSV from the stopped upload ETL |
+
+PnP package verification takes `{published_inf, media_dir, kind, require_bound_base?,
+require_registered_wgl?, include_store_nt_paths?}`. The verification checks the INF, catalog
+and flat payload against staged media. The optional WGL check follows the exact PnP instance's
+display class key and compares its REG_SZ ICD path with the verified WGL package.
+The optional WDDM NT paths and hashes come from the same open handles. Adapter-registration
+channels always use the current boot as the lower bound. DxgKrnl 457/549 remain unattributed.
+
+The upload arm action refuses to overwrite a previous ETL. It sets `Start=1` after the
+provider and session configuration is complete and Fast Startup is disabled.
 
 Rules for all streamed results: the payload digest and length in the result cover exactly the bytes sent on the
 stream; the host recomputes both and treats a difference as a protocol error. A file the runner produced for a

@@ -3,7 +3,6 @@
 debug-chains/test_vulkan_debug_chains.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. linked ICD fixture with mocked WDDM callbacks and a sibling compiler stub.
 osvgpu-angle-rgba8-probe.exe	unresolved; PT-21: src/um/osvgpu_angle_rgba8_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-angle-window-test.exe	unresolved; PT-21: src/um/osvgpu_angle_window_test.cpp; record native invocation, profile, session, deadline and judged lines.
-osvgpu-api-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-capture-setup-probe.exe	tool; capture setup utility (src/um/osvgpu_capture_setup_probe.c); no test verdict.
 osvgpu-d2d-scene-test.exe	unresolved; PT-21: src/um/osvgpu_d2d_scene_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-d3d10-buffer-test.exe	unresolved; PT-21: src/um/osvgpu_d3d10_buffer_test.cpp; record native invocation, profile, session, deadline and judged lines.

@@ -174,7 +174,19 @@ fn valid_step(step: &str) -> bool {
     }
 }
 
+const D3D_PROBE_STEP: &str = "trace:d3d-probe";
+
 impl TestManifest {
+    pub(crate) fn d3d_probe_mode(&self) -> Option<&str> {
+        let [mode] = self.args.as_slice() else { return None };
+        (self.steps.iter().any(|step| step == D3D_PROBE_STEP)
+            && matches!(mode.as_str(), "d3d9" | "d3d11" | "d3d12")
+            && self.program.as_deref() == Some("osvgpu-api-probe.exe")
+            && self.session == Session::Interactive
+            && self.reference == Reference::None)
+            .then_some(mode)
+    }
+
     /// Parse one declaration and verify its filename, fields and profile reference.
     pub fn parse(path: &Path, text: &str, profiles: &Profiles) -> Result<Self, Error> {
         let manifest: Self = toml::from_str(text).map_err(|error| Error::new(path, error))?;
@@ -247,6 +259,12 @@ impl TestManifest {
         }
         if let Some(step) = self.steps.iter().find(|step| !valid_step(step)) {
             return Err(format!("invalid step {step:?}"));
+        }
+        let d3d_traces = self.steps.iter().filter(|step| step.as_str() == D3D_PROBE_STEP).count();
+        if d3d_traces != 0 && (d3d_traces != 1 || self.d3d_probe_mode().is_none()) {
+            return Err(
+                "trace:d3d-probe requires one interactive osvgpu-api-probe.exe mode without a reference".into(),
+            );
         }
         let mut ran = false;
         for step in &self.steps {

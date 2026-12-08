@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-api-trace"
+program = "osvgpu-api-probe.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["d3d11"]
+expected_exit = 0
+timeout_s = 180
+risk = "user-mode"
+judged = ["^API=d3d11 Result=PASS "]
+cards = [578]
+cold = false
+steps = ["trace:d3d-probe"]
+collectors = []

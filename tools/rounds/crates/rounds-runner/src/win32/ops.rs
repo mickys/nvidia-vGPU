@@ -1,4 +1,5 @@
 use super::*;
+mod acquisition;
 use rounds_core::runner_session::ErrorCode;
 use rounds_runner::{
     Session, arguments,
@@ -205,8 +206,18 @@ enum Verifier {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
 enum Trace {
+    UploadArm {},
+    UploadDisarm {
+        #[serde(default)]
+        stop: bool,
+    },
+    UploadExport {},
+    D3dProbe {
+        probe: String,
+        mode: String,
+    },
     Start {
         name: String,
         providers: Vec<Provider>,
@@ -373,10 +384,14 @@ impl Windows {
                 }
             })
             .map(Reply::from),
+            "registry_get" if args["action"] == "binary-capture" => {
+                self.registry_capture(id, arguments(args)?, started, timeout)
+            }
             "registry_get" => {
                 let args: Registry = arguments(args)?;
                 Ok(registry::values(&args.key, args.values)?.into())
             }
+            "device" if args["action"] == "wddm-pnp" => self.wddm_pnp(arguments(args)?, started, timeout),
             "device" => {
                 let args: Device = arguments(args)?;
                 let action = match args.action.as_str() {
@@ -818,6 +833,10 @@ impl Windows {
 
     fn trace(&mut self, trace: Trace, started: Instant, timeout: Duration) -> Result<Reply, Failure> {
         match trace {
+            Trace::UploadArm {} => self.upload_arm(started, timeout).map(Reply::from),
+            Trace::UploadDisarm { stop } => self.upload_disarm(stop, started, timeout).map(Reply::from),
+            Trace::UploadExport {} => self.upload_export(started, timeout),
+            Trace::D3dProbe { probe, mode } => self.d3d_probe(&probe, &mode, started, timeout),
             Trace::Start { name, providers }
                 if simple_name(&name) && !providers.is_empty() && !self.trace_names.contains(&name) =>
             {
@@ -1087,6 +1106,7 @@ mod tests {
 
     fn output(stdout: &[u8]) -> Execution {
         Execution {
+            pid: None,
             exit_code: 0,
             watchdog_expired: false,
             stdout: stdout.into(),

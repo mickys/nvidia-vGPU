@@ -46,34 +46,16 @@ remain unsupported.
 
 ## Read-only PnP capture
 
-In elevated Windows PowerShell, pass the complete assigned PCI instance ID.
-For example, on G03 from the checkout root:
+Use runner `device` action `wddm-pnp` with the full PCI instance ID.
+The JSON evidence includes the PnP device inventory, service state, current
+binding and matching raw event XML. The event window defaults to the current
+boot and accepts an explicit UTC `since_utc`. Set `adapter_registration` to
+include same-boot exact-instance PnP removals and unattributed DxgKrnl candidates.
 
-```powershell
-powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tools\capture-wddm-pnp.ps1 -InstanceId 'PCI\VEN_10DE&DEV_26B1&SUBSYS_170E10DE&REV_A1\4&28aa03cd&0&0012' > g03-pnp.log
-```
-
-The default window runs from the guest boot through the capture timestamp.
-An explicit `-StartUtc '2026-11-18T19:31:02Z'` includes retained history.
-Device properties and service state always describe the current capture.
-Matching event XML preserves channel, timestamp, record ID, and payload.
-`ScannedRecords=0` means the query found no events in that window.
-A positive scan count with zero matches means the query returned events
-for other instances or events without the supplied instance. Metadata,
-query, and XML parse errors are labeled and cause exit 1. An unavailable
-`ProblemStatus` stays distinguishable from a raw status of zero.
-
-For a cold adapter-registration failure, add `-IncludeAdapterRegistration`.
-It saves exact-instance Kernel-PnP 1011 and unassigned DxgKrnl Admin
-457/549 XML from the current boot, regardless of `-StartUtc`.
-With independently verified base media, also pass `-Package wddm`,
-`-PublishedInf <oemN.inf>`, `-VerifiedPackageDirectory <path>`, and
-`-RequireBoundBase` to pin the selected INF, catalog and payload hashes.
-See [startup evidence and attribution](notes/wddm-startup-autologger.md#attributing-a-cold-registration-failure)
-for the limits of these records.
-
-Run the regression checks on Windows with
-`powershell.exe -NoProfile -NonInteractive -File .\windrivers2\tests\test_capture_wddm_pnp.ps1`.
+For a staged package receipt, specify the published OEM INF, verified media
+directory and package kind. Require the device binding for a base WDDM package
+or its exact registered ICD path for a WGL package. See
+[startup evidence and attribution](notes/wddm-startup-autologger.md#attributing-a-cold-registration-failure).
 
 ## Native browser ETW collection
 

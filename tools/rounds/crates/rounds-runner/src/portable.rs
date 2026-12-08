@@ -1,5 +1,7 @@
 //! Platform-independent runner operation logic.
 
+pub mod acquisition;
+
 use crate::{Execution, Failure, Output, Reply, Upload, arguments, bad};
 use rounds_core::{
     collectors::ci_bookmark::{Bookmark, WAIT},
@@ -119,7 +121,7 @@ impl ScratchFile {
         Self { file: None, path }
     }
 
-    fn into_reply(mut self, result: Value) -> Result<Reply, Failure> {
+    pub fn into_reply(mut self, result: Value) -> Result<Reply, Failure> {
         self.file = Some(File::open(&self.path)?);
         Ok(Reply {
             result,
@@ -420,6 +422,7 @@ mod tests {
 
     fn pnp_output() -> Execution {
         Execution {
+            pid: None,
             exit_code: 0,
             watchdog_expired: false,
             stdout: Vec::new(),

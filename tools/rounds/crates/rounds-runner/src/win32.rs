@@ -56,6 +56,7 @@ mod process {
 
         #[derive(Serialize, Deserialize)]
         struct WorkerOutput {
+            pid: Option<u32>,
             exit_code: u32,
             watchdog_expired: bool,
             stdout_truncated: bool,
@@ -338,6 +339,7 @@ mod process {
             }
             let [stdout, stderr] = buffers;
             Ok(Execution {
+                pid: output.pid,
                 exit_code: output.exit_code,
                 watchdog_expired: output.watchdog_expired,
                 stdout,
@@ -837,6 +839,7 @@ mod process {
                 || check_service_pipe(&pipe),
             )
             .map(|output| WorkerOutput {
+                pid: output.pid,
                 exit_code: output.exit_code,
                 watchdog_expired: output.watchdog_expired,
                 stdout_truncated: output.stdout_truncated,
@@ -1382,6 +1385,7 @@ mod process {
             .map(|paint| started + Duration::from_millis(paint.watchdog_ms));
         let LocalChild {
             process,
+            pid,
             job,
             stdout,
             stderr,
@@ -1440,6 +1444,7 @@ mod process {
             let (stdout, stdout_truncated) = join(stdout)?;
             let (stderr, stderr_truncated) = join(stderr)?;
             Ok(Execution {
+                pid: Some(pid),
                 exit_code,
                 watchdog_expired,
                 stdout,
