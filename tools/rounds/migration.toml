@@ -59,55 +59,60 @@ path = "windrivers2/tests/extract_c6_queue.py"
 kind = "py"
 lines = 51
 purpose = "Extract context, process and queue callbacks for the C6 replay fixture."
-callers = ["make:test-wddm-c6-callbacks"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q3 (ported): windrivers2/tests/test_wddm_c6_callbacks.c:246 includes src/kmd/wddm.c, also used by the virtual and overlap-probe targets"
 
 [[script]]
 path = "windrivers2/tests/extract_c6_render.py"
 kind = "py"
 lines = 140
 purpose = "Extract render, submission and private adapter query code for C6 replay."
-callers = ["make:test-wddm-c6-callbacks"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q3 (ported): windrivers2/tests/test_wddm_c6_callbacks.c:246 includes src/kmd/wddm.c and calls the real QueryAdapterInfo callback"
 
 [[script]]
 path = "windrivers2/tests/extract_c6_types.py"
 kind = "py"
 lines = 23
 purpose = "Extract private types and constants for the C6 callback replay."
-callers = ["make:test-wddm-c6-callbacks"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_c6_callbacks compiles the unmodified miniport sources against the fake WDK."
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q3 (ported): windrivers2/tests/test_wddm_c6_callbacks.c:246 uses the miniport's private structures directly"
 
 [[script]]
 path = "windrivers2/tests/extract_present_callbacks.py"
 kind = "py"
 lines = 80
 purpose = "Extract real miniport Present callbacks for the offline WDK fixture."
-callers = ["make:test-wddm-present-pitch"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_present_pitch compiles the unmodified miniport sources against the fake WDK."
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q3 (ported): windrivers2/tests/test_wddm_present_pitch.c:59 includes src/kmd/wddm.c and uses its adapter type"
 
 [[script]]
 path = "windrivers2/tests/extract_stop_callbacks.py"
 kind = "py"
 lines = 130
 purpose = "Extract production stop and synthetic-vblank callbacks for offline replay."
-callers = ["make:test-wddm-stop"]
+callers = []
 dest_kind = "c-test"
 dest_detail = "test_wddm_stop compiles the unmodified miniport sources against the fake WDK."
 owner_card = "PT-38"
-status = "open"
+status = "removed"
+evidence = "#578 PORT Q3 (ported): windrivers2/tests/test_wddm_stop.c:272 includes src/kmd/wddm.c and replays stop and display DDIs"
 
 [[script]]
 path = "windrivers2/tests/run_umd_sweep.py"
