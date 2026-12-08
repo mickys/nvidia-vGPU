@@ -5,3 +5,6 @@ pub mod catalog;
 
 #[cfg(unix)]
 pub mod release;
+
+#[cfg(unix)]
+pub mod publisher;

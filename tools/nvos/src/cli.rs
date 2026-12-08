@@ -1,3 +1,4 @@
+use nvos::publisher::{self, Options};
 use nvos::release::{Site, add_changelog, json};
 use rounds_core::{state::State, work::parse_card};
 use std::collections::BTreeSet;
@@ -6,6 +7,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 enum Command<'a> {
+    SitePublish(Options<'a>),
+    SiteCheck(&'a Path),
     Prepare {
         artifact: &'a str,
         cards: BTreeSet<u32>,
@@ -55,9 +58,50 @@ fn change_args(args: &[OsString], release: bool) -> Option<Command<'_>> {
     }
 }
 
+fn site_options(mut args: &[OsString]) -> Option<Options<'_>> {
+    let mut work = None;
+    let mut host = "s.www";
+    let mut root = "/var/www/html/nvos";
+    let mut url = "https://nowlive.ro/nvos/";
+    let mut lock = None;
+    let mut dry_run = false;
+    let mut keep_old = false;
+    while let [flag, rest @ ..] = args {
+        match (flag.to_str()?, rest) {
+            ("--dry-run", _) => dry_run = true,
+            ("--keep-old", _) => keep_old = true,
+            (name, [value, tail @ ..]) => {
+                match name {
+                    "--work" => work = Some(Path::new(value)),
+                    "--host" => host = value.to_str()?,
+                    "--root" => root = value.to_str()?,
+                    "--url" => url = value.to_str()?,
+                    "--lock" => lock = Some(Path::new(value)),
+                    _ => return None,
+                }
+                args = tail;
+                continue;
+            }
+            _ => return None,
+        }
+        args = rest;
+    }
+    Some(Options {
+        work: work?,
+        host,
+        root,
+        url,
+        lock,
+        dry_run,
+        keep_old,
+    })
+}
+
 fn parse(args: &[OsString]) -> Option<Command<'_>> {
     let [group, verb, rest @ ..] = args else { return None };
     match (group.to_str()?, verb.to_str()?, rest) {
+        ("site", "publish", args) => Some(Command::SitePublish(site_options(args)?)),
+        ("site", "check", [dir]) => Some(Command::SiteCheck(Path::new(dir))),
         ("release", "prepare", args) => change_args(args, true),
         ("release", "preview", [preview]) => Some(Command::Preview(preview.to_str()?)),
         ("release", "publish", [preview, flag, approval]) if flag == "--approval" => Some(Command::Publish {
@@ -96,7 +140,11 @@ pub fn run(mut args: &[OsString]) -> Option<u8> {
         }
     }
     let command = parse(args)?;
-    let result = execute(selected.map_or_else(root, Ok), command).and_then(|bytes| io::stdout().write_all(&bytes));
+    let result = match command {
+        Command::SiteCheck(dir) => publisher::check_directory(dir),
+        command => execute(selected.map_or_else(root, Ok), command),
+    }
+    .and_then(|bytes| io::stdout().write_all(&bytes));
     Some(match result {
         Ok(()) => 0,
         Err(error) => {
@@ -123,6 +171,8 @@ fn execute(root: io::Result<PathBuf>, command: Command<'_>) -> io::Result<Vec<u8
     let repo = root.join("src");
     let site = Site::new(&state, &repo);
     match command {
+        Command::SitePublish(options) => publisher::publish(&state, &std::env::current_dir()?, &options),
+        Command::SiteCheck(dir) => publisher::check_directory(dir),
         Command::Prepare {
             artifact,
             cards,

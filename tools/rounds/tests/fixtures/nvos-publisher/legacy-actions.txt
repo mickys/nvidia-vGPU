@@ -1,0 +1,7 @@
+upload assets/catalog-ABCDEFGH.json
+upload assets/matrix-ABCDEFGH.css
+upload assets/matrix-ABCDEFGH.js
+upload Changelog.md
+upload evidence.html
+upload index.html
+prune matrix-OLDASSET.js

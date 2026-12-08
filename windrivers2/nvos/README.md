@@ -11,59 +11,46 @@ workspace's `tmp/` and outside the checkout:
 
 ```sh
 cd ~/.t3/worktrees/vgpu-drivers/src
-run=~/.t3/worktrees/vgpu-drivers/tmp/runs/publisher/$(date +%Y%m%d-%H%M%S)
+root=~/.t3/worktrees/vgpu-drivers
+run="$root/tmp/runs/publisher/$(date +%Y%m%d-%H%M%S)"
 
-# 1. Build and check everything. Changes nothing on the server.
+# 1. Build, validate the payload and read the server's asset listing.
 systemd-run --scope --quiet --slice=vgpuwork.slice \
-    windrivers2/tools/publish_nvos.sh --work "$run" --dry-run
+    nvos --root "$root" site publish --work "$run/dry-run" --dry-run
 
-# 2. Publish.
+# 2. Publish from the committed checkout.
 systemd-run --scope --quiet --slice=vgpuwork.slice \
-    windrivers2/tools/publish_nvos.sh --work "$run"
+    nvos --root "$root" site publish --work "$run/deploy"
 ```
 
-It needs `git`, `node`, `npm`, `ssh` and `scp`, network access to the npm
-registry (it installs the pinned Vite into the work directory), and an ssh host
-named `s.www` with its key and known-host entry already set up. The script holds
-no credentials. `--host`, `--root` and `--url` publish somewhere else; `--help`
-lists every option.
+The publisher uses Git, tar, Node.js, npm, OpenSSH and curl. npm installs
+Vite 7.3.1 into the work directory. The SSH destination defaults to
+`s.www` and requires an existing key and known-host entry. The options after
+`site publish` select the SSH host (`--host`), its site directory
+(`--root`, default `/var/www/html/nvos`), the public HTTPS base
+(`--url`, default `https://nowlive.ro/nvos/`) and the local publish lock
+(`--lock`, default `tmp/.project-flock`). Use a fresh work directory for
+each attempt to preserve its evidence.
 
 ## What it does
 
-1. Stops if `nvos/` or the ledger note it reads differs from `HEAD`.
-2. Takes `tmp/.project-flock`, checks free space and builds the site.
-3. Runs `tools/check_nvos_placeholders.sh` on the six files to be uploaded. Any
-   `@UPPER_CASE@` text stops the publish before anything is uploaded. This
-   includes text that only talks about a placeholder, in the changelog too:
-   write it another way.
-4. Uploads the files (assets first, `index.html` last), sets mode 644, compares
-   SHA-256 sums on the server, then downloads each file over HTTPS and compares
-   again. Success is recorded in `PUBLICATION.json` in the work directory.
-5. Only after that, removes old assets.
+1. Takes the publish lock, checks disk space and requires a clean `nvos/`
+   subtree and receipt ledger.
+2. Builds the site from those committed inputs and checks the six payload
+   files for placeholders. A token formed by surrounding uppercase letters
+   or underscores with at signs blocks upload, including in the changelog.
+3. Uploads the assets first and `index.html` last, sets mode 644 and verifies
+   the server SHA-256 sums and modes. It downloads each file over HTTPS and
+   checks the same SHA-256 sums. The receipt is `PUBLICATION.json` in the
+   work directory. Checksums and verification evidence are under `publish/`.
+4. Removes unreferenced Vite-hashed assets after verification. References
+   can come from any of the six published files. The dry run records the
+   candidates in `publish/prune-list.txt`. Use `--keep-old` to retain old
+   assets for clients with cached pages.
 
-## Old assets
-
-Every build gives `assets/catalog-*.json`, `matrix-*.js` and `matrix-*.css`
-new hashed names. After a verified publish the script removes the files in
-`assets/` that have such a name and that **no published file mentions**. The
-pages name the script and style sheet, and only the script names the catalog, so
-it searches all six files. Files with any other name, and everything outside
-`assets/`, are never touched. The dry run writes the list it would remove to
-`logs/prune-list.txt`; `--keep-old` skips the removal.
-
-A browser that still holds the previous `index.html` asks for assets that are
-now gone and shows a page without its data until it is reloaded.
-
-## Check a page by hand
-
-```sh
-windrivers2/tools/check_nvos_placeholders.sh <directory of generated files>
-```
-
-The Rust release rehearsal (`cargo test --offline --locked -p nvos` from
-`tools/`) covers the placeholder guard, the dry run and the removal rules
-offline. This script stays the production publisher until a Rust transport
-for upload, HTTPS verification and remote removal exists.
+Check an existing build with `nvos site check <directory>`. The release
+rehearsal and production publisher tests use local files. Run
+`cargo test --offline --locked -p nvos` from `tools/`.
 
 ## Carried catalogue rows
 
