@@ -33,6 +33,11 @@
 //                 flush, multithread protection, a BGRA render target, legacy
 //                 and NT shared BGRA textures opened again on the same device,
 //                 an event query, a composition swap chain
+//   angle         (flags 0 only) Edge's own ANGLE: libEGL.dll from the Edge
+//                 folder makes the D3D11 device as it does in the GPU process
+//                 (eglInitialize on the default display), then a context and
+//                 a 16x16 pbuffer are made current and cleared, and then
+//                 DCompositionCreateDevice3 is called on ANGLE's device
 // and, with flags 0 only:
 //   dcomp3-low    dcomp3 in a low integrity child (the GPU process sandbox
 //                 lowers its integrity level)
@@ -217,9 +222,141 @@ void pieces()
     }
 }
 
+// Edge's ANGLE, found under Program Files.
+HMODULE load_edge(const wchar_t *dll)
+{
+    static const wchar_t *const roots[] = {
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application",
+        L"C:\\Program Files\\Microsoft\\Edge\\Application",
+    };
+    for (const wchar_t *root : roots) {
+        wchar_t pattern[MAX_PATH];
+        swprintf(pattern, MAX_PATH, L"%ls\\*", root);
+        WIN32_FIND_DATAW found;
+        HANDLE find = FindFirstFileW(pattern, &found);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || found.cFileName[0] == L'.') continue;
+            wchar_t path[MAX_PATH * 2];
+            swprintf(path, MAX_PATH * 2, L"%ls\\%ls\\%ls", root, found.cFileName, dll);
+            HMODULE module = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (module) {
+                printf("loaded %ls\n", path);
+                FindClose(find);
+                return module;
+            }
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    return nullptr;
+}
+
+int angle_case()
+{
+    typedef void *(WINAPI *get_proc)(const char *);
+    typedef void *(WINAPI *get_display)(unsigned, void *, const int *);
+    typedef unsigned (WINAPI *initialize)(void *, int *, int *);
+    typedef int (WINAPI *get_error)();
+    typedef unsigned (WINAPI *query_attrib)(void *, int, intptr_t *);
+    typedef unsigned (WINAPI *choose_config)(void *, const int *, void **, int, int *);
+    typedef void *(WINAPI *create_context)(void *, void *, void *, const int *);
+    typedef void *(WINAPI *create_pbuffer)(void *, void *, const int *);
+    typedef unsigned (WINAPI *make_current)(void *, void *, void *, void *);
+    typedef const unsigned char *(WINAPI *get_string)(unsigned);
+    typedef void (WINAPI *clear_color)(float, float, float, float);
+    typedef void (WINAPI *clear)(unsigned);
+    typedef void (WINAPI *finish)();
+
+    HMODULE gles = load_edge(L"libGLESv2.dll");
+    HMODULE egl = load_edge(L"libEGL.dll");
+    if (!egl || !gles) {
+        printf("step angle load not run: Edge libEGL.dll or libGLESv2.dll not found error=%lu\n", GetLastError());
+        return 2;
+    }
+#define EGL_FN(type, name) const auto name = reinterpret_cast<type>(reinterpret_cast<void *>(GetProcAddress(egl, #name)))
+    EGL_FN(get_proc, eglGetProcAddress);
+    EGL_FN(initialize, eglInitialize);
+    EGL_FN(get_error, eglGetError);
+    EGL_FN(choose_config, eglChooseConfig);
+    EGL_FN(create_context, eglCreateContext);
+    EGL_FN(create_pbuffer, eglCreatePbufferSurface);
+    EGL_FN(make_current, eglMakeCurrent);
+#undef EGL_FN
+    if (!eglGetProcAddress || !eglInitialize || !eglGetError || !eglChooseConfig ||
+        !eglCreateContext || !eglCreatePbufferSurface || !eglMakeCurrent) return 2;
+    const auto platform_display = reinterpret_cast<get_display>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
+    const auto display_attrib = reinterpret_cast<query_attrib>(eglGetProcAddress("eglQueryDisplayAttribEXT"));
+    const auto device_attrib = reinterpret_cast<query_attrib>(eglGetProcAddress("eglQueryDeviceAttribEXT"));
+    if (!platform_display || !display_attrib || !device_attrib) return 2;
+
+    // EGL_PLATFORM_ANGLE_TYPE_ANGLE = D3D11, hardware device.
+    const int display_attributes[] = {0x3203, 0x3208, 0x3209, 0x320A, 0x3038};
+    void *display = platform_display(0x3202, nullptr, display_attributes);
+    int major = 0, minor = 0;
+    if (!display || !eglInitialize(display, &major, &minor)) {
+        printf("step angle eglInitialize failed egl=0x%x\n", eglGetError());
+        return 1;
+    }
+    intptr_t egl_device = 0, d3d = 0;
+    if (!display_attrib(display, 0x322C, &egl_device) ||
+        !device_attrib(reinterpret_cast<void *>(egl_device), 0x33A1, &d3d) || !d3d) {
+        printf("step angle EGL_D3D11_DEVICE_ANGLE failed egl=0x%x\n", eglGetError());
+        return 1;
+    }
+    device = reinterpret_cast<ID3D11Device *>(d3d);
+    device->GetImmediateContext(&context);
+    printf("step angle eglInitialize egl=%d.%d level=0x%x flags=0x%x\n", major, minor,
+        device->GetFeatureLevel(), device->GetCreationFlags());
+    step("GetDeviceRemovedReason.after_eglInitialize", S_OK);
+
+    IDXGIDevice *dxgi = nullptr;
+    IDXGIAdapter *adapter = nullptr;
+    DXGI_ADAPTER_DESC desc = {};
+    HRESULT hr = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi));
+    if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) hr = adapter->GetDesc(&desc);
+    printf("step angle adapter=\"%ls\" vendor=0x%04x device=0x%04x\n", desc.Description,
+        desc.VendorId, desc.DeviceId);
+    if (!step("QI.IDXGIDevice", hr)) return 1;
+    if (!probe_adapter_matches(PROBE_OURS, desc.Description, desc.VendorId, desc.DeviceId, false)) {
+        puts("step angle not run: ANGLE chose another adapter");
+        return 2;
+    }
+
+    // RGBA8 pbuffer config, ES 3 context (ES 2 if refused), 16x16 pbuffer.
+    const int config_attributes[] = {0x3033, 0x0001, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3038};
+    void *config = nullptr;
+    int count = 0;
+    eglChooseConfig(display, config_attributes, &config, 1, &count);
+    const int es3[] = {0x3098, 3, 0x3038}, es2[] = {0x3098, 2, 0x3038};
+    void *gl = count ? eglCreateContext(display, config, nullptr, es3) : nullptr;
+    if (count && !gl) gl = eglCreateContext(display, config, nullptr, es2);
+    step("eglCreateContext", gl ? S_OK : E_FAIL);
+    const int pbuffer_attributes[] = {0x3057, 16, 0x3056, 16, 0x3038};
+    void *surface = gl ? eglCreatePbufferSurface(display, config, pbuffer_attributes) : nullptr;
+    step("eglCreatePbufferSurface", surface ? S_OK : E_FAIL);
+    if (surface && step("eglMakeCurrent", eglMakeCurrent(display, surface, surface, gl) ? S_OK : E_FAIL)) {
+        const auto glGetString = reinterpret_cast<get_string>(reinterpret_cast<void *>(GetProcAddress(gles, "glGetString")));
+        const auto glClearColor = reinterpret_cast<clear_color>(reinterpret_cast<void *>(GetProcAddress(gles, "glClearColor")));
+        const auto glClear = reinterpret_cast<clear>(reinterpret_cast<void *>(GetProcAddress(gles, "glClear")));
+        const auto glFinish = reinterpret_cast<finish>(reinterpret_cast<void *>(GetProcAddress(gles, "glFinish")));
+        if (glGetString && glClearColor && glClear && glFinish) {
+            printf("step angle renderer=%s\n", reinterpret_cast<const char *>(glGetString(0x1F01)));
+            glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+            glClear(0x4000);
+            glFinish();
+            step("glClear.glFinish", S_OK);
+        }
+    }
+    step("DCompositionCreateDevice3", dcomp("DCompositionCreateDevice3", dxgi, iid_dcomp_desktop_device));
+    step("GetDeviceRemovedReason.last", S_OK);
+    return failures ? 1 : 0;
+}
+
 int run_case(const char *name, UINT flags)
 {
     case_name = name;
+    if (!strcmp(name, "angle")) return angle_case();
     const bool warp = !strcmp(name, "dcomp3-warp");
     HRESULT hr = create_device(warp ? PROBE_WARP : PROBE_OURS, flags);
     printf("step %s D3D11CreateDevice hr=0x%08lx flags=0x%x level=0x%x\n", name,
@@ -351,6 +488,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 5 && !strcmp(argv[1], "--case") && !strcmp(argv[3], "--flags")) {
         const UINT flags = !strcmp(argv[4], "bgra") ? D3D11_CREATE_DEVICE_BGRA_SUPPORT : 0;
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         // The parent prints the verdict; a child ends without unloading anything.
         const int code = run_case(argv[2], flags);
         fflush(stdout);
@@ -378,6 +516,7 @@ int main(int argc, char **argv)
     };
     for (const char *flags : {"0", "bgra"})
         for (const char *name : both) run(name, flags, true);
+    run("angle", "0", true);
     run("dcomp3-low", "0", true);
     run("dcomp3-warp", "0", false);
 
