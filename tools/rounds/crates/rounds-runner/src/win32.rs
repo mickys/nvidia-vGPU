@@ -22,6 +22,7 @@ pub(super) fn write_dwm_logon() -> io::Result<()> {
 mod browser_observe;
 mod firefox_receipts;
 mod flip;
+pub(super) mod offline_wddm;
 mod ops;
 mod trust;
 mod process {
@@ -1505,6 +1506,10 @@ mod registry {
         } else {
             Err(io::Error::from_raw_os_error(result))
         }
+    }
+
+    pub(super) fn check_key(path: &str) -> io::Result<()> {
+        open(path).map(drop)
     }
 
     fn open(path: &str) -> io::Result<Key> {

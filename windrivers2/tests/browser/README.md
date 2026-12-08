@@ -305,20 +305,24 @@ browser files were removed. The evidence archive at
 
 ### Verify the Firefox desktop captures
 
-Install Python 3 and Pillow on the offline parser machine. Run
-`python tests/browser/check_visible_canvas.py <copied-evidence-directory>`
-from `windrivers2` and retain its JSON and exit status as the visible-canvas
-result. The runner uses a new launch ID and a marker in a reserved row
+Run the managed Firefox qualification:
+
+```text
+rounds run <tree> --tests firefox-qualification --slot <slot>
+```
+
+Keep the visible-canvas verdict and both checkpoint captures with the run
+evidence. The runner uses a new launch ID and a marker in a reserved row
 for each checkpoint. Ordinary animation uses a third row. The marker
 positions depend on the launch ID, and the verifier requires the rest of
 the strip to be black, including the superseded marker's row.
 
-Each PNG has a digest-linked sidecar with the page's CSS coordinates,
-publication and expiry times, and observations bracketing the PNG capture.
-The verifier joins the two observations to the launch, HWND owner PID and
-owner creation time in capture-run.json. It checks the capture order and
-requires both foreground and title observations to match. These point
-observations do not measure continuous foreground or process state.
+The `frame1.png` and `complete.png` captures have digest-linked JSON
+sidecars with the page's CSS coordinates, publication and expiry times,
+and observations bracketing each PNG capture. The verifier joins those
+observations to the launch, HWND owner PID and owner creation time in
+`canvas-launch.json`. It checks capture order and the foreground and
+title observations at both capture boundaries.
 
 The runner obtains the named canvas's desktop bounding rectangle from
 Windows UI Automation before and after capture on the verified primary
@@ -328,13 +332,9 @@ zoom fixed during measurement. A missed checkpoint, unavailable canvas
 bounds, or incompatible DPI fails visible verification. Native mixed-DPI
 and multi-display capture are outside this verification scope.
 
-`workload.json` describes WebGL readback. The GPU join and browser graphics
-report provide adapter attribution. `browser-process.json` contains the
-immediate HWND-root process snapshot taken before any optional exit wait. A visible pass makes no
-claim about adapter selection or sustained presentation between checkpoints.
-Use `--legacy PNG PNG [PNG ...]` for older screenshots. This reports an
-observed quad and moving marker top row, which can include a clipped marker,
-without granting a runner-qualified visible pass.
+The test's `qualification.json` records the workload and collector
+verdicts. Use the workload verdict for WebGL readback and the Firefox
+GPU activity verdict for adapter attribution.
 
 The two checkpoint markers have 78,400 nominal position pairs. Different launches can produce the same pair, and the one-physical-pixel raster tolerance can make neighboring positions pass with the same screenshots. Use the recorded launch ID, process lifetime, and capture timestamps to correlate a screenshot with its run.
 
