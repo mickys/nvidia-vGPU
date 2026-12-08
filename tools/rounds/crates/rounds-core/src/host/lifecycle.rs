@@ -229,21 +229,59 @@ pub(super) fn base_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
         .strip_prefix("base/")
         .filter(|name| crate::base::base_id(name))
         .ok_or_else(|| io::Error::other("invalid base ID"))?;
-    fixed_dir(root, &root.join("bases").join(name))
+    checked_dir("base dir", root, &root.join("bases").join(name))
 }
 
 pub fn slot_dir(root: &Path, slot: &str) -> io::Result<PathBuf> {
     if !SLOTS.contains(&slot) {
         return Err(io::Error::other("unknown slot"));
     }
-    fixed_dir(root, &root.join("slots").join(slot))
+    checked_dir("slot dir", root, &root.join("slots").join(slot))
 }
 
 pub(super) fn fixed_dir(root: &Path, path: &Path) -> io::Result<PathBuf> {
-    if path.canonicalize()? != root.canonicalize()?.join(path.strip_prefix(root).unwrap()) {
+    checked_dir("host dir", root, path)
+}
+
+/// Names the path in an I/O error and keeps its kind, so that callers matching on `NotFound`
+/// still work and the operator sees which directory is missing.
+fn checked_dir(what: &str, root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let named = |what: &str, path: &Path, error: io::Error| {
+        io::Error::new(error.kind(), format!("{what} {}: {error}", path.display()))
+    };
+    let real = path.canonicalize().map_err(|error| named(what, path, error))?;
+    let real_root = root.canonicalize().map_err(|error| named("host root", root, error))?;
+    if real != real_root.join(path.strip_prefix(root).unwrap()) {
         return Err(io::Error::other("unexpected symlink in host directory"));
     }
     Ok(path.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn missing_host_dirs_name_the_path_and_stay_not_found() {
+    let root = std::env::temp_dir().join(format!("rounds-missing-dir-{}", std::process::id()));
+    fs::create_dir_all(root.join("bases")).unwrap();
+    fs::create_dir_all(root.join("slots")).unwrap();
+    let base = base_dir(&root, "base/b0022").unwrap_err();
+    let slot = slot_dir(&root, "c01").unwrap_err();
+    let fixed = fixed_dir(&root, &root.join("evidence")).unwrap_err();
+    fs::create_dir(root.join("bases/b0022")).unwrap();
+    let present = base_dir(&root, "base/b0022");
+    fs::remove_dir_all(&root).unwrap();
+    let gone = fixed_dir(&root, &root.join("bases")).unwrap_err();
+
+    let os = io::Error::from_raw_os_error(libc::ENOENT);
+    for (error, what, path) in [
+        (base, "base dir", root.join("bases/b0022")),
+        (slot, "slot dir", root.join("slots/c01")),
+        (fixed, "host dir", root.join("evidence")),
+        (gone, "host dir", root.join("bases")),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.to_string(), format!("{what} {}: {os}", path.display()));
+    }
+    assert_eq!(present.unwrap(), root.join("bases/b0022"));
 }
 
 pub(super) fn remove(path: &Path) -> io::Result<()> {
