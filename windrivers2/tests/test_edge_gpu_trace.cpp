@@ -74,7 +74,9 @@ std::vector<std::string> read_lines(const std::string &path, size_t limit)
 
 bool interesting(const std::string &line)
 {
+    if (line.find("MakeResidentCb") == std::string::npos && line.find(" 0x8") != std::string::npos) return true;
     return line.find("SetErrorCb") != std::string::npos || line.find("efused") != std::string::npos ||
+        line.find("Load shader compiler") != std::string::npos ||
         line.find("D3D11 stub") != std::string::npos || line.find("failed") != std::string::npos ||
         line.find("rejected") != std::string::npos;
 }
@@ -219,13 +221,19 @@ void run_edge(const std::string &edge, const std::string &out, const char *tag, 
     const std::vector<std::string> lines = read_lines(log, 16u << 20);
     printf("EDGE %s chrome_debug.log lines=%zu\n", tag, lines.size());
     unsigned shown = 0;
-    for (size_t i = 0; i < lines.size() && shown < 60; ++i) {
+    size_t after_fatal = 0;
+    for (size_t i = 0; i < lines.size() && shown < 220; ++i) {
         const std::string &line = lines[i];
-        if (line.find("DComposition") == std::string::npos && line.find("testDeviceLost") == std::string::npos &&
-            line.find("exit_code") == std::string::npos && line.find("GPU process") == std::string::npos &&
-            line.find(":ERROR:ui\\gl") == std::string::npos && line.find("angle_platform_impl") == std::string::npos &&
-            line.find("--type=gpu-process") == std::string::npos)
+        const bool fatal = line.find(":FATAL:") != std::string::npos;
+        if (fatal) after_fatal = i + 10;
+        if (!fatal && i > after_fatal && line.find(":ERROR:") == std::string::npos &&
+            line.find("GPU process") == std::string::npos && line.find("CONSOLE") == std::string::npos &&
+            line.find("angle_platform_impl") == std::string::npos)
             continue;
+        if (line.find("CopySharedImage") != std::string::npos || line.find("Unable to initialize SkSurface") != std::string::npos) {
+            static unsigned repeats;
+            if (++repeats > 6) continue;
+        }
         printf("EDGE %s log:%zu: %.600s\n", tag, i + 1, line.c_str());
         ++shown;
     }
@@ -258,6 +266,7 @@ int main()
             "function f(){if(gl){gl.clearColor((n%60)/60,0.5,0.2,1);gl.clear(gl.COLOR_BUFFER_BIT);}\n"
             "const x=gl&&gl.getExtension('WEBGL_debug_renderer_info');\n"
             "document.title='frames='+(++n)+' lost='+lost+' renderer='+(x?gl.getParameter(x.UNMASKED_RENDERER_WEBGL):'none');\n"
+            "if(n%120==1)console.log('PAGE '+document.title);\n"
             "requestAnimationFrame(f);}f();</script>\n", file);
         fclose(file);
     }
