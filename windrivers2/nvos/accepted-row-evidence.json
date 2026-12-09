@@ -7864,32 +7864,32 @@
     {
       "api": "WDDM",
       "name": "NVIDIA 539.72 UMDRIVERPRIVATE adapter query",
-      "description": "The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder. The private NVIDIA UMD record now includes host classes C56F and C7B5 and drops C9B0. On c04, run-20261209T015012Z-94ae8674 passed nvumd-record on the default profile and reported eight classes. run-20261209T015326Z-f0b76d11 passed d3d12-device on d3d12-probe. Both tested queue tree d6443b76c and recorded EXIT 0. The UVA heap window is [2^39, 2^40), and the adapter record includes device name and total memory. Native run run-20261209T021400Z-c1c3357b on c01 (queue tree 5a23bc56, default profile) passed nvumd-escapes and nvumd-record with EXIT 0 for both. In a separate run, run-20261209T021645Z-b6b25835 passed d3d12-device on c01 with the same queue tree and the d3d12-probe profile.",
+      "description": "The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder. The private NVIDIA UMD record now includes host classes C56F and C7B5 and drops C9B0. On c04, run-20261209T015012Z-94ae8674 passed nvumd-record on the default profile and reported eight classes. run-20261209T015326Z-f0b76d11 passed d3d12-device on d3d12-probe. Both tested queue tree d6443b76c and recorded EXIT 0. The UVA heap window is [2^39, 2^40), and the adapter record includes device name and total memory. Native run run-20261209T021400Z-c1c3357b on c01 (queue tree 5a23bc56, default profile) passed nvumd-escapes and nvumd-record with EXIT 0 for both. In a separate run, run-20261209T021645Z-b6b25835 passed d3d12-device on c01 with the same queue tree and the d3d12-probe profile. The historical native verdict applies to the earlier tree. The current manifest uses d3d12-probe and awaits a native result on the GR geometry tree. Default builds refuse the NVIDIA adapter record.",
       "carry": {
         "after": null,
         "order": 1,
         "fields": [
-          "Native pass",
-          "539.72 private query",
+          "Partial",
+          "d3d12-probe retest pending",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-5318bbd5e"
+          "./evidence.html#nvos-34dd2fe4f"
         ]
       }
     },
     {
       "api": "WDDM",
       "name": "NVIDIA 539.72 DxgkDdiEscape replies",
-      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. The ca14780c7 follow-up added the judged EXIT line and named the unused device-name and total-memory offsets. Native run run-20261209T012623Z-1e83b5bf passed nvumd-escapes with EXIT 0 on c01, default profile, queue tree 941c8698c. The judged checks cover the tested escape replies and the unknown-escape refusal. The UVA heap window is [2^39, 2^40), and the adapter record includes device name and total memory. Native run run-20261209T021400Z-c1c3357b on c01 (queue tree 5a23bc56, default profile) passed nvumd-escapes and nvumd-record with EXIT 0 for both. In a separate run, run-20261209T021645Z-b6b25835 passed d3d12-device on c01 with the same queue tree and the d3d12-probe profile.",
+      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. The ca14780c7 follow-up added the judged EXIT line and named the unused device-name and total-memory offsets. Native run run-20261209T012623Z-1e83b5bf passed nvumd-escapes with EXIT 0 on c01, default profile, queue tree 941c8698c. The judged checks cover the tested escape replies and the unknown-escape refusal. The UVA heap window is [2^39, 2^40), and the adapter record includes device name and total memory. Native run run-20261209T021400Z-c1c3357b on c01 (queue tree 5a23bc56, default profile) passed nvumd-escapes and nvumd-record with EXIT 0 for both. In a separate run, run-20261209T021645Z-b6b25835 passed d3d12-device on c01 with the same queue tree and the d3d12-probe profile. The historical native verdict applies to the earlier tree. The current manifest uses d3d12-probe and awaits a native result on the GR geometry tree. Default builds refuse the NVIDIA adapter record.",
       "carry": {
         "after": null,
         "order": 2,
         "fields": [
-          "Native pass",
-          "539.72 private escapes",
+          "Partial",
+          "d3d12-probe retest pending",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-5318bbd5e"
+          "./evidence.html#nvos-34dd2fe4f"
         ]
       }
     },
@@ -8023,6 +8023,38 @@
           "WDDM miniport",
           "Project evidence",
           "./evidence.html#nvos-601-part-b-submit"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA virtual packet fault on host channel error",
+      "description": "A host channel error faults the virtual packet fence with DXGK_INTERRUPT_DMA_FAULTED. Review accepted the change with the switch off. Main tree 45c753c8 passed gate-20261209T043454Z-888e96d5. The same tree passed queue gate gate-20261209T042955Z-d3cfeade for #604/1. Native validation is pending. Virtual fault handling is enabled only in nvumd-probe, with an NVDA fault replay. Review accepted the profile for single-tenant spike guests. Escape gating is required before enablement in any other profile. Queue #604/2 on tree a68af2f2 passed gate-20261209T044851Z-a56a4ca4. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 9,
+        "fields": [
+          "Offline pass",
+          "Single-tenant nvumd-probe only",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-041f69610"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA host GR geometry in GPU-MMU builds",
+      "description": "GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. Native validation and the second real-submit result are pending.",
+      "carry": {
+        "after": null,
+        "order": 10,
+        "fields": [
+          "Offline pass",
+          "GPU-MMU builds",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-34dd2fe4f"
         ]
       }
     }
