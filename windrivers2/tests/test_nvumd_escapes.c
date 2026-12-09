@@ -399,6 +399,45 @@ int main(void)
             return 1;
     }
 
+    /* Card #607: c02 escape #204, RM_CONTROL 0x00809909 with one parameter
+     * byte. Exactly this form gets RM status NOT_SUPPORTED at +0x40 and
+     * nothing else; the generic reply path still refuses it. */
+    uint8_t cuda[0x45] = {0}, cuda_expected[0x45];
+    osvgpu_nvesc_put32(cuda, 0, OSVGPU_NVESC_MAGIC);
+    osvgpu_nvesc_put32(cuda, 4, OSVGPU_NVESC_VERSION);
+    osvgpu_nvesc_put32(cuda, 8, sizeof(cuda));
+    osvgpu_nvesc_put32(cuda, 0x0c, OSVGPU_NVESC_TAG);
+    osvgpu_nvesc_put32(cuda, 0x10, 0x0500002b);
+    osvgpu_nvesc_put32(cuda, 0x20, 0x400);
+    osvgpu_nvesc_put32(cuda, 0x30, 0xff028010);
+    osvgpu_nvesc_put32(cuda, 0x34, 0xff020010);
+    osvgpu_nvesc_put32(cuda, 0x38, 0x00809909);
+    osvgpu_nvesc_put32(cuda, 0x3c, 1);
+    cuda[0x44] = 1;
+    memcpy(cuda_expected, cuda, sizeof(cuda));
+    if (osvgpu_nvesc_reply(cuda, sizeof(cuda), 0, 0, NULL) != OSVGPU_NVESC_UNSUPPORTED ||
+        memcmp(cuda_expected, cuda, sizeof(cuda)))
+        return 1;
+    osvgpu_nvesc_put32(cuda_expected, 0x40, 0x56);
+    if (osvgpu_nvesc_refuse_cuda_limit(cuda, sizeof(cuda) - 1) ||
+        !osvgpu_nvesc_refuse_cuda_limit(cuda, sizeof(cuda)) ||
+        memcmp(cuda_expected, cuda, sizeof(cuda)))
+        return 1;
+    {
+        const uint32_t at[] = {0, 4, 8, 0x0c, 0x10, 0x38, 0x3c};
+        const uint32_t bad[] = {0, 0x00010004, 0x44, 0, 0x0500002a, 0x00809908, 2};
+        for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); ++i) {
+            uint8_t malformed[sizeof(cuda)];
+            memcpy(malformed, cuda, sizeof(cuda));
+            osvgpu_nvesc_put32(malformed, 0x40, 0);
+            osvgpu_nvesc_put32(malformed, at[i], bad[i]);
+            memcpy(cuda_expected, malformed, sizeof(malformed));
+            if (osvgpu_nvesc_refuse_cuda_limit(malformed, sizeof(malformed)) ||
+                memcmp(cuda_expected, malformed, sizeof(malformed)))
+                return 1;
+        }
+    }
+
     puts("RESULT nvumd-escape builders PASS");
     return 0;
 }

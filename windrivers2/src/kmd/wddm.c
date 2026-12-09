@@ -10619,6 +10619,17 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
         const ULONGLONG count = (ULONGLONG)InterlockedIncrement64(
             &osvgpu_wddm_nvumd_unknown_escapes);
         osvgpu_wddm_record_qword(L"NvUmdUnknownEscapeCountTrace", count);
+        /* Card #607, trace only: the last refused RM control, command << 32
+         * | parameter size, and the handles at +0x30 << 32 | +0x34.
+         * osvgpu_nvesc_rm_reply checked the header and the 0x44 bytes. */
+        if (osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) == OSVGPU_NVESC_RM_CONTROL) {
+            osvgpu_wddm_record_qword(L"NvUmdRefusedRmControlTrace",
+                (ULONGLONG)osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET) << 32 |
+                osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_SIZE_OFFSET));
+            osvgpu_wddm_record_qword(L"NvUmdRefusedRmObjectTrace",
+                (ULONGLONG)osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CLIENT_OFFSET) << 32 |
+                osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_OBJECT_OFFSET));
+        }
     }
     return STATUS_INVALID_PARAMETER;
 }
@@ -10634,6 +10645,20 @@ static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
         osvgpu_nvesc_refuse_debugger(escape->pPrivateDriverData,
                                      escape->PrivateDriverDataSize))
         return STATUS_SUCCESS;
+#if OSVGPU_NVESC_CUDA_LIMIT_607
+    /* Card #607: sent with the caller's device and no context (escape
+     * #204); a context, if given, must be a live virtual one of it. */
+    {
+        const osvgpu_wddm_device *device = escape->hDevice;
+        if (escape->PrivateDriverDataSize == OSVGPU_NVESC_CUDA_LIMIT_BYTES &&
+            device != NULL && device->magic == OSVGPU_WDDM_DEVICE_MAGIC &&
+            device->adapter == adapter &&
+            (escape->hContext == NULL || osvgpu_wddm_nvumd_live_context(adapter, escape)) &&
+            osvgpu_nvesc_refuse_cuda_limit(escape->pPrivateDriverData,
+                                           escape->PrivateDriverDataSize))
+            return STATUS_SUCCESS;
+    }
+#endif
 #endif
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
     if (osvgpu_wddm_nvumd_provisional(adapter, escape))
