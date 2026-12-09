@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c03 reproduced Xid 31 on packet 11’s copy-engine fill after the driver unmapped the range. The #607 worker attributes the unmap to the vendor library’s failure path after the driver refused two 58 MiB NVUMD allocations against its 32 MiB cap. Independent coordinator verification is pending. A 64 MiB cap and refused-size trace are in development and await review and merge. #608 tracks containing guest writes into freed ranges without a host Xid. c03 remains running and quarantined. The Xid hold remains in place and cuda-compute remains blocked.",
+      "description": "The #607 worker attributes the c03 Xid 31 to the vendor library’s failure path after the driver refused two 58 MiB NVUMD allocations against its 32 MiB cap. Native confirmation is pending. The 64 MiB cap and over-cap refusal trace merged as 2c8c6659d. The queue tree passed its gate and has an exact-tree nvumd-probe artifact for one admitted c02 Part D run. The merged main tree still needs a gate. c03 remains running and quarantined, the host Xid count is three, and cuda-compute remains blocked pending the c02 result. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
@@ -8118,7 +8118,7 @@
           "nvumd-probe repeat Xid 31 on c03",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-607-partc-xid31"
+          "./evidence.html#nvos-2c8c6659d"
         ]
       }
     },
