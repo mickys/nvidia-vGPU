@@ -1004,6 +1004,15 @@ $(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/os
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< -ldxgi -ldxguid
 
+# rounds supplies an imported, digest-verified CUDA 539.72 toolchain fixture.
+CUDA_TEST_INPUTS := nvcuda64.dll nvcubins.bin nvptxjitcompiler64.dll nvvm64.dll
+$(addprefix $(BUILD)/,$(CUDA_TEST_INPUTS)): $(BUILD)/%: $(if $(CUDA_FIXTURE_DIR),$(CUDA_FIXTURE_DIR)/%)
+	@test -n "$(CUDA_FIXTURE_DIR)" || { echo "Missing imported CUDA 539.72 fixture (CUDA_FIXTURE_DIR)" >&2; exit 1; }
+	cp "$(CUDA_FIXTURE_DIR)/$*" "$@"
+
+$(BUILD)/test_cuda_compute.exe: tests/test_cuda_compute.c tests/cuda_fixture.h
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $<
+
 # The adapter record NVIDIA's 535-branch libraries ask for (card #594). With
 # no arguments it checks the record builder; with --kernel it asks the
 # installed miniport for the record.

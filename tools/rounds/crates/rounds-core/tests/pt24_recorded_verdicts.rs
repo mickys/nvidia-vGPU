@@ -24,6 +24,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "reference-files",
     // Pending native qualification on card #594.
     "nvumd-record",
+    // Pending native computation and readback qualification on card #607.
+    "cuda-compute",
     // JSONL replays use the retained desktop baseline captures below.
     "desktop-baseline-load",
     "desktop-baseline-watch",
