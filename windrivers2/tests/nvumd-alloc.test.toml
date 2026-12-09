@@ -12,8 +12,8 @@ args = []
 expected_exit = 0
 timeout_s = 120
 risk = "kernel-submit"
-judged = ["^nvumd case=device PASS$", "^nvumd case=system PASS$", "^nvumd refuse=unaligned status=0x[0-9a-f]{8} PASS$", "^nvumd refuse=kind status=0x[0-9a-f]{8} PASS$", "^nvumd refuse=32mib status=0x[0-9a-f]{8} PASS$", "^RESULT nvumd alloc PASS exit=0$"]
-cards = [596]
+judged = ["^nvumd case=device PASS$", "^nvumd case=system PASS$", "^nvumd refuse=unaligned status=0x[0-9a-f]{8} PASS$", "^nvumd refuse=kind status=0x[0-9a-f]{8} PASS$", "^nvumd case=32mib PASS$", "^nvumd refuse=over32mib status=0x[0-9a-f]{8} PASS$", "^RESULT nvumd alloc PASS exit=0$"]
+cards = [596, 602]
 cold = false
 steps = []
 collectors = []

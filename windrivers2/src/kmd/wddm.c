@@ -185,6 +185,9 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #ifndef OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
 #define OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE 0
 #endif
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVUMD_ALLOC_MAX_PAGES > OSVGPU_TRANSPORT_MAX_PAGES
+#error OSVGPU_TRANSPORT_MAX_PAGES must cover OSVGPU_NVUMD_ALLOC_MAX_PAGES (card 602)
+#endif
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE && !OSVGPU_INTERNAL_GPUMMU
 #error OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE needs OSVGPU_INTERNAL_GPUMMU
 #endif
@@ -11070,7 +11073,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             RtlCopyMemory(copy, allocation_info->pPrivateDriverData, sizeof(copy));
             if (osvgpu_nvumd_alloc_parse(copy, sizeof(copy), &kind, &bytes) ||
                 (bytes & (PAGE_SIZE - 1u)) != 0 ||
-                bytes > (ULONGLONG)OSVGPU_WDDM_MAX_ALLOC_PAGES * PAGE_SIZE)
+                bytes > (ULONGLONG)OSVGPU_NVUMD_ALLOC_MAX_PAGES * PAGE_SIZE)
                 return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
@@ -11247,7 +11250,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         !desc->flags && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
         desc->width <= OSVGPU_LARGE_RENDER_MAX_DIMENSION &&
         desc->height <= OSVGPU_LARGE_RENDER_MAX_DIMENSION;
-    const ULONG max_pages = rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :
+    /* NVIDIA's buffers (card #602) may be up to its 32 MiB push buffer; ours keep
+     * their limits. */
+    const ULONG max_pages = nvumd ? OSVGPU_NVUMD_ALLOC_MAX_PAGES :
+        rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :
         large_color_target ? OSVGPU_LARGE_IMAGE_MAX_PAGES :
         desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
         OSVGPU_TRANSPORT_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
