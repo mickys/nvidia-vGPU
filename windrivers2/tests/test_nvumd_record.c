@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     uint8_t *expected = malloc(OSVGPU_NVUMD_RECORD_BYTES);
     uint8_t *record = malloc(OSVGPU_NVUMD_RECORD_BYTES);
     if (!expected || !record) {
-        printf("FAIL allocation\nRESULT nvumd record FAIL\n");
+        printf("FAIL allocation\nRESULT nvumd record FAIL\nEXIT 1\n");
         return 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -152,5 +152,6 @@ int main(int argc, char **argv)
         check("builder nonzero bytes", nonzero, 38);
     }
     printf("RESULT nvumd record %s\n", failures ? "FAIL" : "PASS");
+    printf("EXIT %d\n", failures ? 1 : 0);
     return failures ? 1 : 0;
 }
