@@ -369,6 +369,36 @@ int main(void)
             return 1;
     }
 
+    uint8_t debugger[0x54] = {0};
+    osvgpu_nvesc_put32(debugger, 0, OSVGPU_NVESC_MAGIC);
+    osvgpu_nvesc_put32(debugger, 4, OSVGPU_NVESC_VERSION);
+    osvgpu_nvesc_put32(debugger, 8, sizeof(debugger));
+    osvgpu_nvesc_put32(debugger, 0x0c, OSVGPU_NVESC_TAG);
+    osvgpu_nvesc_put32(debugger, 0x10, 0x0500002a);
+    osvgpu_nvesc_put32(debugger, 0x40, 12);
+    if (osvgpu_nvesc_refuse_debugger(debugger, sizeof(debugger)))
+        return 1;
+    osvgpu_nvesc_put32(debugger, 0x3c, 0x83de);
+    memcpy(expected, debugger, sizeof(debugger));
+    osvgpu_nvesc_put32(expected, 0x44, 0x56);
+    if (osvgpu_nvesc_refuse_debugger(debugger, sizeof(debugger) - 1) ||
+        !osvgpu_nvesc_refuse_debugger(debugger, sizeof(debugger)) ||
+        memcmp(expected, debugger, sizeof(debugger)))
+        return 1;
+
+    const uint32_t offsets[] = {8, 0x10, 0x40};
+    const uint32_t invalid[] = {0x50, 0x0500002b, 16};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        uint8_t malformed[sizeof(debugger)];
+        memcpy(malformed, debugger, sizeof(debugger));
+        osvgpu_nvesc_put32(malformed, offsets[i], invalid[i]);
+        osvgpu_nvesc_put32(malformed, 0x44, 0);
+        memcpy(expected, malformed, sizeof(malformed));
+        if (osvgpu_nvesc_refuse_debugger(malformed, sizeof(malformed)) ||
+            memcmp(expected, malformed, sizeof(malformed)))
+            return 1;
+    }
+
     puts("RESULT nvumd-escape builders PASS");
     return 0;
 }

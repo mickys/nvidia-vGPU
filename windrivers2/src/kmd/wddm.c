@@ -10141,20 +10141,12 @@ _Static_assert(OSVGPU_NVUMD_UVA_BASE < OSVGPU_NVUMD_UVA_LIMIT &&
                "NVIDIA UVA heap window: ordered, 64 KiB aligned");
 #endif
 
-#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
-/* Card #605, PROVISIONAL and behaviour-derived; the meaning is unknown
- * (nvumd_escape.h). Accepted only from a live virtual context of the
- * caller's device; the buffer goes back as received. */
-static BOOLEAN osvgpu_wddm_nvumd_provisional(osvgpu_wddm_adapter *adapter,
-                                             const DXGKARG_ESCAPE *escape)
+#if OSVGPU_INTERNAL_GPUMMU && (OSVGPU_NVESC_PROVISIONAL_605 || OSVGPU_INTERNAL_NVUMD_SUBMIT)
+static BOOLEAN osvgpu_wddm_nvumd_live_context(const osvgpu_wddm_adapter *adapter,
+                                              const DXGKARG_ESCAPE *escape)
 {
-    const UCHAR *packet = escape->pPrivateDriverData;
     const osvgpu_wddm_context *context = escape->hContext;
-    const uint32_t id = osvgpu_nvesc_provisional(packet,
-                                                 escape->PrivateDriverDataSize);
-    ULONG slot;
-
-    if (id == 0 || context == NULL ||
+    if (context == NULL ||
         context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
         context->device == NULL ||
         context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
@@ -10169,6 +10161,24 @@ static BOOLEAN osvgpu_wddm_nvumd_provisional(osvgpu_wddm_adapter *adapter,
             (volatile LONG *)&context->virtual_process->virtual_generation, 0, 0))
         return FALSE;
 #endif
+    return TRUE;
+}
+#endif
+
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
+/* Card #605, PROVISIONAL and behaviour-derived; the meaning is unknown
+ * (nvumd_escape.h). Accepted only from a live virtual context of the
+ * caller's device; the buffer goes back as received. */
+static BOOLEAN osvgpu_wddm_nvumd_provisional(osvgpu_wddm_adapter *adapter,
+                                             const DXGKARG_ESCAPE *escape)
+{
+    const UCHAR *packet = escape->pPrivateDriverData;
+    const uint32_t id = osvgpu_nvesc_provisional(packet,
+                                                 escape->PrivateDriverDataSize);
+    ULONG slot;
+
+    if (!id || !osvgpu_wddm_nvumd_live_context(adapter, escape))
+        return FALSE;
     slot = id == OSVGPU_NVESC_PROVISIONAL_0200001E ? 0u : 1u;
     if (InterlockedIncrement(&adapter->nvumd_provisional_count[slot]) == 1) {
         adapter->nvumd_provisional_first[slot][0] = osvgpu_nvesc_get32(packet, 0x1c);
@@ -10208,6 +10218,13 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
 static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
                                               const DXGKARG_ESCAPE *escape)
 {
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (escape->PrivateDriverDataSize == OSVGPU_NVESC_DEBUGGER_BYTES &&
+        osvgpu_wddm_nvumd_live_context(adapter, escape) &&
+        osvgpu_nvesc_refuse_debugger(escape->pPrivateDriverData,
+                                     escape->PrivateDriverDataSize))
+        return STATUS_SUCCESS;
+#endif
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
     if (osvgpu_wddm_nvumd_provisional(adapter, escape))
         return STATUS_SUCCESS;
