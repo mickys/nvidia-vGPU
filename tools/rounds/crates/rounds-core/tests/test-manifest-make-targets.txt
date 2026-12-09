@@ -41,6 +41,7 @@ test_active_display_paths.exe
 test_capture_program_compile.exe
 test_compiler_null_multisample.exe
 test_cuda_compute.exe
+test_cuda_mapping.exe
 test_d3d10_default_sampler.exe
 test_d3d10_present_cost.exe
 test_d3d11_aperture_pressure.exe

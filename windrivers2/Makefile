@@ -1010,6 +1010,10 @@ $(addprefix $(BUILD)/,$(CUDA_TEST_INPUTS)): $(BUILD)/%: $(if $(CUDA_FIXTURE_DIR)
 	@test -n "$(CUDA_FIXTURE_DIR)" || { echo "Missing imported CUDA 539.72 fixture (CUDA_FIXTURE_DIR)" >&2; exit 1; }
 	cp "$(CUDA_FIXTURE_DIR)/$*" "$@"
 
+$(BUILD)/test_cuda_mapping.exe: tests/test_cuda_mapping.c include/osvgpu/nvumd_context.h include/osvgpu/nvumd_alloc.h include/osvgpu/umd_protocol.h
+	@mkdir -p "$(@D)"
+	$(WINCC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -idirafter "$(SDK_SHARED)" -o "$@" "$<" -lgdi32
+
 $(BUILD)/test_cuda_compute.exe: tests/test_cuda_compute.c tests/cuda_fixture.h
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $<
 

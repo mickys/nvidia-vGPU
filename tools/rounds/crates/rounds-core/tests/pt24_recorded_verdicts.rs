@@ -26,6 +26,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "nvumd-record",
     // Pending native computation and readback qualification on card #607.
     "cuda-compute",
+    // Mapping-only native capture is pending on card #607.
+    "cuda-mapping",
     // JSONL replays use the retained desktop baseline captures below.
     "desktop-baseline-load",
     "desktop-baseline-watch",
