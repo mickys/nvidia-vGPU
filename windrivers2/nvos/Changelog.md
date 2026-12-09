@@ -1,3 +1,15 @@
+## NVIDIA 539.72 escape test receipt and record offsets (card #595) (`ca14780c7`, 2026-12-09T03:20:42+02:00)
+
+Reviewed and accepted. The nvumd-escapes test now prints the judged EXIT line. The record header names offsets for device name and total memory, which are currently unused. Native validation for #595 is pending.
+
+## Ada compute class bind on process channels (card #600) (`b22052cf1`, 2026-12-09T03:17:36+02:00)
+
+The KMD binds ADA_COMPUTE_A (class C9C0) on subchannel 1. COMPUTE_BIND is enabled only in d3d12-probe and the default profile is unchanged. Native run run-20261209T011640Z-87576c21 on c04 passed wddm-compute-bind and d3d12-device on queue tree d8794175 with EXIT 0 for both. The bind trace was GpuVaVirtualComputeBindTrace=0xc9c000000000, host context status was 0, and the coordinator reported zero Xid.
+
+## D3D12 device test on c01 · NATIVE
+
+Native run run-20261209T011715Z-76c093d3 on c01 independently passed d3d12-device with EXIT 0 on tree c181df07 using d3d12-probe.
+
 ## NVIDIA 539.72 UMDRIVERPRIVATE query passed on c01 (card #594, item 1) (`afdb8f0a5`, 2026-12-09T03:08:53+02:00)
 
 The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder.

@@ -7880,7 +7880,7 @@
     {
       "api": "WDDM",
       "name": "NVIDIA 539.72 DxgkDdiEscape replies",
-      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. Native validation is pending.",
+      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. The ca14780c7 follow-up added the judged EXIT line and named the unused device-name and total-memory offsets. Native validation is pending.",
       "carry": {
         "after": null,
         "order": 2,
@@ -7889,7 +7889,7 @@
           "539.72 private escapes",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-2312ce8b0"
+          "./evidence.html#nvos-ca14780c7"
         ]
       }
     },
@@ -7945,6 +7945,22 @@
       "api": "Direct3D 10",
       "name": "RGBA8 4× MSAA resolve",
       "description": "Private opt-in fixture covers storage, resolve and callback gating. The #586 merge enabled RGBA8 4× MSAA in the default build by owner decision. Edge capture evidence is partial."
+    },
+    {
+      "api": "WDDM",
+      "name": "Ada compute class bind on WDDM process channels",
+      "description": "The KMD binds ADA_COMPUTE_A (class C9C0) on subchannel 1. COMPUTE_BIND is enabled only in d3d12-probe and the default profile is unchanged. Native run run-20261209T011640Z-87576c21 on c04 passed wddm-compute-bind and d3d12-device on queue tree d8794175 with EXIT 0 for both. The bind trace was GpuVaVirtualComputeBindTrace=0xc9c000000000, host context status was 0, and the coordinator reported zero Xid.",
+      "carry": {
+        "after": null,
+        "order": 4,
+        "fields": [
+          "Native pass",
+          "d3d12-probe only",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-b22052cf1"
+        ]
+      }
     }
   ]
 }
