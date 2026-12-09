@@ -7,7 +7,9 @@
 // On a guest (--kernel): finds the osvgpu adapter by its own 28-byte record,
 //   sends the request the library sends (the 16-byte header in a buffer of
 //   0xac67 bytes, the rest filled with 0xa5), and checks that the miniport
-//   answers with exactly the record the builder makes. It then asks for the
+//   answers with exactly the record the builder makes, with the GPC and TPC
+//   counts the miniport read from the host (card #601; checked for range
+//   here and then copied into the expected record). It then asks for the
 //   28-byte record again: the two must not disturb each other.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -53,6 +55,11 @@ static void check_fields(const uint8_t *r)
     check("node type", osvgpu_nvumd_get32(r, 0x5551), 1);
     check("node hardware queue", osvgpu_nvumd_get32(r, 0x5559), 0);
     check("node count", osvgpu_nvumd_get32(r, 0x58b5), 1);
+    /* Card #601: GPC count at 0x24d and TPC count at 0x25d, never zero. */
+    check("gpc count in 1..12", osvgpu_nvumd_get32(r, 0x24d) - 1u < 12u, 1);
+    check("tpc count >= gpc count",
+          osvgpu_nvumd_get32(r, 0x25d) >= osvgpu_nvumd_get32(r, 0x24d), 1);
+    check("tpc count <= 240", osvgpu_nvumd_get32(r, 0x25d) <= 240u, 1);
     check("class count", osvgpu_nvumd_get32(r, 0x9955), 8);
     for (i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
         check("class", osvgpu_nvumd_get32(r, 0x9959 + i * 4), classes[i]);
@@ -80,12 +87,13 @@ static void check_fields(const uint8_t *r)
         check("total memory low bits", (unsigned long)(memory & 0xfffff), 0);
     }
     printf("case nvumd record fields: arch=0x%x impl=0x%x nodes=%u type=%u hwqueue=%u "
-           "flags=0x%x gpus=%u classes=%u compute=0x%x\n",
+           "flags=0x%x gpus=%u classes=%u compute=0x%x gpcs=%u tpcs=%u\n",
            (unsigned)osvgpu_nvumd_get32(r, 0xe8), (unsigned)osvgpu_nvumd_get32(r, 0xec),
            (unsigned)osvgpu_nvumd_get32(r, 0x58b5), (unsigned)osvgpu_nvumd_get32(r, 0x5551),
            (unsigned)osvgpu_nvumd_get32(r, 0x5559), (unsigned)osvgpu_nvumd_get32(r, 0x150c),
            (unsigned)osvgpu_nvumd_get32(r, 0x35fc), (unsigned)osvgpu_nvumd_get32(r, 0x9955),
-           compute);
+           compute, (unsigned)osvgpu_nvumd_get32(r, 0x24d),
+           (unsigned)osvgpu_nvumd_get32(r, 0x25d));
 }
 
 static int own_record(kmt_query_fn query, UINT adapter, osvgpu_umd_adapter_info *info)
@@ -95,7 +103,7 @@ static int own_record(kmt_query_fn query, UINT adapter, osvgpu_umd_adapter_info 
     return query(&args) >= 0 && info->magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC;
 }
 
-static int run_kernel(uint8_t *record, const uint8_t *expected)
+static int run_kernel(uint8_t *record, uint8_t *expected)
 {
     HMODULE gdi = LoadLibraryW(L"gdi32.dll");
     kmt_enum_fn enumerate = gdi ? (kmt_enum_fn)(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2") : NULL;
@@ -131,7 +139,12 @@ static int run_kernel(uint8_t *record, const uint8_t *expected)
                    (unsigned long)status, OSVGPU_NVUMD_RECORD_BYTES);
             check("query status", (unsigned long)status, 0);
             if (status >= 0) {
-                const int same = memcmp(record, expected, OSVGPU_NVUMD_RECORD_BYTES) == 0;
+                osvgpu_nvumd_geometry host = {0};
+                int same;
+                host.gpc_count = osvgpu_nvumd_get32(record, 0x24d);
+                host.num_tpc = (uint16_t)osvgpu_nvumd_get32(record, 0x25d);
+                osvgpu_nvumd_record_set_geometry(expected, &host);
+                same = memcmp(record, expected, OSVGPU_NVUMD_RECORD_BYTES) == 0;
                 check_fields(record);
                 printf("case nvumd record equals builder: %s\n", same ? "yes" : "no");
                 check("record equals builder", (unsigned long)same, 1);
@@ -165,14 +178,22 @@ int main(int argc, char **argv)
         run_kernel(record, expected);
     } else {
         unsigned i, nonzero = 0;
+        /* The counts the c03 host gave (card #601): 11 GPCs, 64 TPCs. */
+        osvgpu_nvumd_geometry host = {0};
+        host.gpc_count = 11;
+        host.num_tpc = 64;
+        osvgpu_nvumd_record_set_geometry(expected, &host);
+        check("gpc count field", osvgpu_nvumd_get32(expected, 0x24d), 11);
+        check("tpc count field", osvgpu_nvumd_get32(expected, 0x25d), 64);
         check_fields(expected);
         for (i = 0; i < OSVGPU_NVUMD_RECORD_BYTES; ++i)
             nonzero += expected[i] != 0;
         /* 13 in the 5 header words, 8 in the 7 single fields, 15 in the
          * 8 classes (0x0080 has one), 22 in the device name and 2 in the
-         * total memory; their zero bytes do not count. */
+         * total memory, 1 each in the GPC and TPC counts; their zero bytes
+         * do not count. */
         printf("case nvumd record builder: nonzero bytes=%u\n", nonzero);
-        check("builder nonzero bytes", nonzero, 60);
+        check("builder nonzero bytes", nonzero, 62);
     }
     printf("RESULT nvumd record %s\n", failures ? "FAIL" : "PASS");
     printf("EXIT %d\n", failures ? 1 : 0);

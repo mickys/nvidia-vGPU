@@ -19,6 +19,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "osvgpu/nvumd_geometry.h"
+
 #define OSVGPU_NVUMD_RECORD_BYTES 0xac67u
 
 #define OSVGPU_NVUMD_MAGIC 0x4e564441u         /* "ADVN" in memory */
@@ -56,6 +58,15 @@
 #define OSVGPU_NVUMD_NODE_FLAGS_RENDER 0x60u
 
 #define OSVGPU_NVUMD_OFF_GPU_COUNT 0x35fcu
+
+/* GR geometry (card #601, nvcuda64 539.72 parser at +0x430760). The TPC
+ * count sizes the context: the library sends roundup(TPCs * 2, 2) / 2 as
+ * the data word of method 0x2ec, which the host rejects when it is 0. A
+ * nonzero GPC count makes the library ask GPU_GET_FERMI_GPC_INFO and, per
+ * GPC, GPU_GET_FERMI_TPC_INFO (nvumd_escape.h). Both come from the host
+ * (osvgpu_nvumd_record_set_geometry()). */
+#define OSVGPU_NVUMD_OFF_GPC_COUNT 0x024du
+#define OSVGPU_NVUMD_OFF_TPC_COUNT 0x025du
 
 /* The classes the adapter offers: a count and that many class numbers. The
  * library refuses an adapter without a compute class it knows, and then
@@ -147,6 +158,16 @@ static inline void osvgpu_nvumd_record_set_device(uint8_t *record,
     out[i * 2u + 1u] = 0;
     memcpy(record + OSVGPU_NVUMD_OFF_TOTAL_MEMORY, &total_memory_bytes,
            sizeof(total_memory_bytes));
+}
+
+/* Writes the host's GR geometry into a record osvgpu_nvumd_record_fill()
+ * made. The miniport refuses the record when it has no geometry, so these
+ * fields are never sent as zero. */
+static inline void osvgpu_nvumd_record_set_geometry(uint8_t *record,
+    const osvgpu_nvumd_geometry *geometry)
+{
+    osvgpu_nvumd_put32(record, OSVGPU_NVUMD_OFF_GPC_COUNT, geometry->gpc_count);
+    osvgpu_nvumd_put32(record, OSVGPU_NVUMD_OFF_TPC_COUNT, geometry->num_tpc);
 }
 
 #endif

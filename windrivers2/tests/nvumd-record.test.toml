@@ -1,7 +1,7 @@
 schema = 1
 name = "nvumd-record"
 program = "test_nvumd_record.exe"
-profile = "default"
+profile = "d3d12-probe"
 session = "interactive"
 reference = "none"
 reference_args = []
@@ -11,17 +11,17 @@ precondition = "desktop"
 args = ["--kernel"]
 expected_exit = 0
 timeout_s = 60
-risk = "user-mode"
+risk = "kernel-submit"
 judged = [
     '^case nvumd record query: status=0x00000000 bytes=0xac67$',
-    '^case nvumd record fields: arch=0x190 impl=0x2 nodes=1 type=1 hwqueue=0 flags=0x60 gpus=1 classes=8 compute=0xc9c0$',
+    '^case nvumd record fields: arch=0x190 impl=0x2 nodes=1 type=1 hwqueue=0 flags=0x60 gpus=1 classes=8 compute=0xc9c0 gpcs=[1-9][0-9]* tpcs=[1-9][0-9]*$',
     '^case nvumd record device: name="NVIDIA RTX 6000 Ada-6Q" memory=0x180000000$',
     '^case nvumd record equals builder: yes$',
     '^case osvgpu record after: present size=28$',
     '^case osvgpu adapter: found of [0-9]+$',
     '^RESULT nvumd record PASS$',
 ]
-cards = [594, 595]
+cards = [594, 595, 601]
 cold = false
 steps = []
 collectors = []

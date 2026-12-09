@@ -377,6 +377,66 @@ static void test_fb_profile_query(void)
     expect_u32("fb profile tail unchanged", msg[sizeof expected], 0xa5u);
 }
 
+static uint32_t static_window_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+static void test_static_window(void)
+{
+    uint8_t msg[OSVGPU_STATIC_WINDOW_MESSAGE(OSVGPU_STATIC_WINDOW_MAX_BYTES) + 1];
+    uint8_t profile[OSVGPU_FB_PROFILE_MESSAGE];
+    osvgpu_header header;
+    size_t i;
+
+    /* The profile query is the window at 0x1458, 0x10 bytes. */
+    expect_int("profile query", osvgpu_encode_fb_profile_query(
+                   profile, sizeof profile, 7), OSVGPU_OK);
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("profile window", osvgpu_encode_static_window(
+                   msg, sizeof msg, OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO, OSVGPU_FB_PROFILE_OFFSET,
+                   OSVGPU_FB_PROFILE_BYTES, 7), OSVGPU_OK);
+    expect_int("profile window bytes", memcmp(msg, profile, sizeof profile), 0);
+    expect_u32("profile window tail", msg[sizeof profile], 0xa5u);
+
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("max window", osvgpu_encode_static_window(
+                   msg, sizeof msg - 1, OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO, 0x3c00u, OSVGPU_STATIC_WINDOW_MAX_BYTES,
+                   0x80601004u), OSVGPU_OK);
+    expect_int("max window header", osvgpu_header_read(msg, sizeof msg, &header),
+               OSVGPU_OK);
+    expect_u32("max window fn", header.function,
+               OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO);
+    expect_u32("max window length", header.length,
+               OSVGPU_STATIC_WINDOW_MESSAGE(OSVGPU_STATIC_WINDOW_MAX_BYTES));
+    expect_u32("max window sequence", header.sequence, 0x80601004u);
+    expect_u32("max window offset", static_window_u32(msg + OSVGPU_RPC_HEADER_BYTES), 0x3c00u);
+    expect_u32("max window size", static_window_u32(msg + OSVGPU_RPC_HEADER_BYTES + 4),
+               OSVGPU_STATIC_WINDOW_MAX_BYTES);
+    for (i = OSVGPU_RPC_HEADER_BYTES + 8; i < sizeof msg - 1; i++)
+        if (msg[i] != 0)
+            break;
+    expect_u32("max window data zeroed", (uint32_t)i, (uint32_t)(sizeof msg - 1));
+    expect_u32("max window tail", msg[sizeof msg - 1], 0xa5u);
+
+    memset(msg, 0xa5, sizeof msg);
+    expect_int("short window", osvgpu_encode_static_window(
+                   msg, OSVGPU_STATIC_WINDOW_MESSAGE(0x100) - 1, OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO, 0, 0x100, 1),
+               OSVGPU_ERR_RANGE);
+    expect_u32("short window unchanged", msg[0], 0xa5u);
+    expect_int("empty window", osvgpu_encode_static_window(
+                   msg, sizeof msg, OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO, 0, 0, 1), OSVGPU_ERR_ARGUMENT);
+    expect_int("other function window", osvgpu_encode_static_window(
+                   msg, sizeof msg, OSVGPU_FN_GET_STATIC_INFO, 0, 0x10, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("oversized window", osvgpu_encode_static_window(
+                   msg, sizeof msg, OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO, 0, OSVGPU_STATIC_WINDOW_MAX_BYTES + 1, 1),
+               OSVGPU_ERR_ARGUMENT);
+    expect_int("null window", osvgpu_encode_static_window(
+                   NULL, sizeof msg, OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO, 0, 0x10, 1), OSVGPU_ERR_ARGUMENT);
+}
+
 static void fill_memory(osvgpu_alloc_memory *mem)
 {
     mem->h_client = 0xc1d00001u;
@@ -9304,6 +9364,7 @@ int main(void)
     test_subdevice();
     test_static_info();
     test_fb_profile_query();
+    test_static_window();
     test_alloc_memory();
     test_alloc_memory_indirect();
     test_alloc_memory_depth_kinds();

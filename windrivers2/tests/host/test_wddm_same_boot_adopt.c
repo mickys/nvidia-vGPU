@@ -212,6 +212,13 @@ static void host_drop(ULONG handle)
     for (unsigned i = 0; i < 32; ++i)
         if (objects[i].live && objects[i].handle == handle) objects[i].live = 0;
 }
+/* Card #601: the host's GR static info (function 156), served window by
+ * window as the 535 plugin does: RM error 0xff000001 past the blob's end. */
+#include "../nvumd_geometry_fixture.h"
+static uint8_t host_gr_blob[OSVGPU_TEST_GR_BLOB_BYTES];
+/* host_gr_fault: 1 = no reply to function 156, 2 = a reply of the wrong
+ * length. */
+static int host_gr_refused, host_gr_fault;
 static ULONG host_handle(uint32_t *m)
 {
     const uint32_t *payload = m + OSVGPU_RPC_HEADER_BYTES / 4;
@@ -228,6 +235,14 @@ static ULONG host_handle(uint32_t *m)
     case OSVGPU_FN_ALLOC_SUBDEVICE:
         return live(payload[2]) ? host_add(payload[4], payload[3]) : HOST_BAD_CLIENT;
     case OSVGPU_FN_GET_STATIC_INFO: return live(0xc1d20001u) ? 0 : HOST_BAD_CLIENT;
+    case OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO:
+        CHECK(m[2] == OSVGPU_STATIC_WINDOW_MESSAGE(payload[1]));
+        if (host_gr_refused || payload[1] == 0 || payload[0] > sizeof(host_gr_blob) ||
+            payload[1] > sizeof(host_gr_blob) - payload[0])
+            return 0xff000001u;
+        memcpy(m + OSVGPU_RPC_HEADER_BYTES / 4 + 2, host_gr_blob + payload[0], payload[1]);
+        if (host_gr_fault == 2) m[2] += 8;
+        return 0;
     case OSVGPU_FN_ALLOC_MEMORY: {
         const uint64_t pfn = (uint64_t)payload[0x38 / 4] |
             ((uint64_t)payload[0x3c / 4] << 32);
@@ -266,7 +281,8 @@ static void host_doorbell(void)
         CHECK(!in_page);
         uint32_t *message = page_of_pfn(message_pfn);
         CHECK(message != NULL);
-        if (host_drop_next && message[3] != OSVGPU_FN_SET_GUEST_SYSTEM_INFO) {
+        if ((host_drop_next && message[3] != OSVGPU_FN_SET_GUEST_SYSTEM_INFO) ||
+            (host_gr_fault == 1 && message[3] == OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO)) {
             host_drop_next = 0;
             /* Result dword appeared without a consumed send or posted reply. */
             message[4] = HOST_BAD_PARENT;
@@ -321,6 +337,7 @@ static void reset_world(void)
     host_free_forms = 1; host_free_ignored = host_drop_next = host_frees = host_allocs = 0;
     rpc_changes_descriptors = rpc_leaves_reply = 0;
     memset(host_refs, 0, sizeof(host_refs));
+    osvgpu_test_gr_blob(host_gr_blob); host_gr_refused = host_gr_fault = 0;
     after_unlock = NULL;
     delete_override = 0; raised = 0;
 }
@@ -508,6 +525,32 @@ static unsigned guest_pages(void)
     return count;
 }
 
+/* NVIDIA's record query and a GPU_GET_FERMI_TPC_INFO escape, through the
+ * miniport's own handlers. */
+static uint8_t nv_record[OSVGPU_NVUMD_RECORD_BYTES];
+static uint8_t nv_escape[0x4c];
+static NTSTATUS nvumd_record(osvgpu_wddm_adapter *a)
+{
+    DXGKARG_QUERYADAPTERINFO query = {
+        .Type = DXGKQAITYPE_UMDRIVERPRIVATE, .pOutputData = nv_record,
+        .OutputDataSize = sizeof(nv_record),
+    };
+    memset(nv_record, 0xa5, sizeof(nv_record));
+    return osvgpu_wddm_query_adapter_info(a, &query);
+}
+static NTSTATUS nvumd_tpc_info(osvgpu_wddm_adapter *a, ULONG gpc)
+{
+    memset(nv_escape, 0, sizeof(nv_escape));
+    osvgpu_nvesc_put32(nv_escape, 0, OSVGPU_NVESC_MAGIC);
+    osvgpu_nvesc_put32(nv_escape, 4, OSVGPU_NVESC_VERSION);
+    osvgpu_nvesc_put32(nv_escape, 8, sizeof(nv_escape));
+    osvgpu_nvesc_put32(nv_escape, 0x0c, OSVGPU_NVESC_TAG);
+    osvgpu_nvesc_put32(nv_escape, OSVGPU_NVESC_ID_OFFSET, OSVGPU_NVESC_RM_CONTROL);
+    osvgpu_nvesc_put32(nv_escape, OSVGPU_NVESC_RM_CMD_OFFSET, OSVGPU_NVESC_RM_TPC_INFO);
+    osvgpu_nvesc_put32(nv_escape, OSVGPU_NVESC_RM_SIZE_OFFSET, 8);
+    osvgpu_nvesc_put32(nv_escape, OSVGPU_NVESC_RM_PARAMS_OFFSET, gpc);
+    return osvgpu_wddm_nvumd_escape(a, nv_escape, sizeof(nv_escape));
+}
 static void test_wddm_same_boot_adopt(void)
 {
     osvgpu_wddm_adapter old, n, m;
@@ -516,9 +559,33 @@ static void test_wddm_same_boot_adopt(void)
     /* Cold start: no descriptors, no record, no session work. */
     reset_world(); fresh(&n, ID);
     CHECK(start(&n) == STATUS_SUCCESS && trace(L"RingAdoptTrace") == OSVGPU_ADOPT_NONE);
-    CHECK(!n.rings_adopted && descriptor_writes == 4 && host_messages == 5 && working(&n));
+    /* Card #601: a build that reads the GR geometry (GPU-MMU) adds three
+     * function 156 reads. */
+    CHECK(!n.rings_adopted && descriptor_writes == 4 &&
+          host_messages == (OSVGPU_WDDM_NVUMD_GEOMETRY ? 8u : 5u) && working(&n));
     CHECK(trace(L"SessionResumeTrace") == ~0ull && host_frees == 0);
     puts("cold start unchanged");
+
+#if OSVGPU_WDDM_NVUMD_GEOMETRY
+    /* Card #601: StartDevice read the host's GR geometry (three windows of
+     * function 156); NVIDIA's record and GR controls carry it. */
+    CHECK(n.nvumd_geometry_valid && trace(L"NvUmdGeometryTrace") == 0);
+    CHECK(n.nvumd_geometry.gpc_count == 11 && n.nvumd_geometry.gpc_mask == 0xf7f &&
+          n.nvumd_geometry.num_sm == 128 && n.nvumd_geometry.num_tpc == 64);
+    CHECK(nvumd_record(&n) == STATUS_SUCCESS);
+    CHECK(osvgpu_nvumd_get32(nv_record, OSVGPU_NVUMD_OFF_GPC_COUNT) == 11 &&
+          osvgpu_nvumd_get32(nv_record, OSVGPU_NVUMD_OFF_TPC_COUNT) == 64);
+    CHECK(nvumd_record(NULL) == STATUS_NOT_SUPPORTED);
+    CHECK(nvumd_tpc_info(&n, 9) == STATUS_SUCCESS && nv_escape[0x48] == 0x3e);
+    puts("GR geometry from the host reaches the NVIDIA record and controls");
+#else
+    /* Card #601: a default build makes no function 156 call, has no
+     * geometry and refuses NVIDIA's record and GR controls. */
+    CHECK(!n.nvumd_geometry_valid && trace(L"NvUmdGeometryTrace") == ~0ull);
+    CHECK(nvumd_record(&n) == STATUS_NOT_SUPPORTED);
+    CHECK(nvumd_tpc_info(&n, 0) == STATUS_INVALID_PARAMETER);
+    puts("default build: no function 156, NVIDIA record and GR controls refused");
+#endif
 
     /* The mock host is the native one: a second root is a duplicate, and
      * guest info is answered 0x40, while the session lives. */
@@ -799,6 +866,38 @@ static void test_wddm_same_boot_adopt(void)
     CHECK(enable(&n) == STATUS_SUCCESS);
     puts("ordinary RPC rejected before and immediately after the stop FREE");
 
+    /* Card #601: a host that refuses the GR windows, or a blob that fails
+     * the checks, starts the adapter without geometry; NVIDIA's record and
+     * GR controls are then refused, not answered with zeros. */
+#if OSVGPU_WDDM_NVUMD_GEOMETRY
+    reset_world(); host_gr_refused = 1; fresh(&old, ID);
+    CHECK(start(&old) == STATUS_SUCCESS && working(&old) && !old.nvumd_geometry_valid);
+    CHECK(trace(L"NvUmdGeometryTrace") == ((ULONGLONG)(ULONG)STATUS_UNSUCCESSFUL << 32 | 0xff));
+    CHECK(nvumd_record(&old) == STATUS_NOT_SUPPORTED);
+    CHECK(nvumd_tpc_info(&old, 0) == STATUS_INVALID_PARAMETER);
+    old.rpc_poisoned = TRUE; stop_and_remove(&old);
+    reset_world(); host_gr_blob[OSVGPU_GR_STATIC_FS_MASKS_OFFSET] = 0; fresh(&old, ID);
+    CHECK(start(&old) == STATUS_SUCCESS && working(&old) && !old.nvumd_geometry_valid);
+    CHECK(trace(L"NvUmdGeometryTrace") == 6);
+    CHECK(nvumd_record(&old) == STATUS_NOT_SUPPORTED);
+    old.rpc_poisoned = TRUE; stop_and_remove(&old);
+    puts("no host geometry: NVIDIA record and GR controls refused");
+
+    /* No reply to function 156, or a reply of the wrong length: the
+     * transport is poisoned and Start fails, as for any StartDevice call. */
+    reset_world(); host_gr_fault = 1; fresh(&old, ID);
+    CHECK(start(&old) == STATUS_DEVICE_PROTOCOL_ERROR && old.rpc_poisoned);
+    CHECK(old.object_stage == 3 && !old.nvumd_geometry_valid);
+    CHECK(old.rpc_failure.function == OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO);
+    stop_and_remove(&old);
+    reset_world(); host_gr_fault = 2; fresh(&old, ID);
+    CHECK(start(&old) == STATUS_DEVICE_PROTOCOL_ERROR && old.rpc_poisoned);
+    CHECK(old.object_stage == 3 && !old.nvumd_geometry_valid);
+    CHECK(old.rpc_failure.function == OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO);
+    stop_and_remove(&old);
+    puts("function 156 without a matching reply fails Start (geometry build)");
+#endif
+
     /* Stop: no free and no record unless the rings are intact. */
     reset_world(); fresh(&old, ID); CHECK(start(&old) == STATUS_SUCCESS);
     old.rpc_poisoned = TRUE; stop_and_remove(&old);
@@ -846,7 +945,13 @@ static void test_wddm_same_boot_adopt(void)
 
 int main(int argc, char **argv)
 {
-    const ctest_case cases[] = {{"test_wddm_same_boot_adopt", test_wddm_same_boot_adopt, 20}};
-    return ctest_main("test_wddm_same_boot_adopt", cases, sizeof(cases) / sizeof(*cases),
+    /* Each build reports its own suite: the gate refuses a suite name twice. */
+#if OSVGPU_WDDM_NVUMD_GEOMETRY
+#define ADOPT_SUITE "test_wddm_same_boot_adopt_geometry"
+#else
+#define ADOPT_SUITE "test_wddm_same_boot_adopt"
+#endif
+    const ctest_case cases[] = {{ADOPT_SUITE, test_wddm_same_boot_adopt, 20}};
+    return ctest_main(ADOPT_SUITE, cases, sizeof(cases) / sizeof(*cases),
                       argc, argv);
 }

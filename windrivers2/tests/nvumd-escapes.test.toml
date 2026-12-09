@@ -1,7 +1,7 @@
 schema = 1
 name = "nvumd-escapes"
 program = "test_nvumd_escapes.exe"
-profile = "default"
+profile = "d3d12-probe"
 session = "system"
 precondition = "driver-code0"
 reference = "none"
@@ -15,14 +15,17 @@ risk = "kernel-submit"
 judged = [
     "^ESCAPE sm-order PASS status=0x00000000$",
     "^ESCAPE fb-info PASS status=0x00000000$",
-    "^ESCAPE uva PASS status=0x00000000 range=invalid$",
+    "^ESCAPE uva PASS status=0x00000000 range=gpummu$",
     "^ESCAPE context-channel PASS status=0x00000000$",
     "^ESCAPE process-adapter PASS status=0x00000000$",
     "^ESCAPE context-property PASS status=0x00000000$",
     "^ESCAPE unknown PASS status=0xc000000d$",
+    "^ESCAPE gpc-info PASS status=0x00000000$",
+    "^ESCAPE tpc-info PASS status=0x00000000$",
+    "^ESCAPE tpc-info-bad-gpc PASS status=0x00000000$",
     "^RESULT nvumd-escapes PASS$",
 ]
-cards = [595]
+cards = [595, 601]
 cold = true
 steps = []
 collectors = []

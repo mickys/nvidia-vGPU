@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "osvgpu/nvumd_geometry.h"
+
 /* NVIDIA 539.72 D3DKMT driver-private escapes (card #595). */
 #define OSVGPU_NVESC_MAGIC 0x4e564441u
 #define OSVGPU_NVESC_TAG 0x4e562a2au
@@ -20,6 +22,15 @@
 
 #define OSVGPU_NVESC_RM_SM_ORDER 0x2080121bu
 #define OSVGPU_NVESC_RM_FB_INFO 0x20808159u
+/* NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO {u32 gpcMask} and
+ * NV2080_CTRL_CMD_GPU_GET_FERMI_TPC_INFO {u32 gpcId, u32 tpcMask}: the
+ * library sends them once the record names a GPC count (card #601). */
+#define OSVGPU_NVESC_RM_GPC_INFO 0x20800137u
+#define OSVGPU_NVESC_RM_TPC_INFO 0x20800138u
+#define OSVGPU_NVESC_GPC_INFO_BYTES 4u
+#define OSVGPU_NVESC_TPC_INFO_BYTES 8u
+#define OSVGPU_NVESC_RM_INVALID_ARGUMENT 0x1fu
+#define OSVGPU_NVESC_SM_ORDER_ENTRIES 512u
 #define OSVGPU_NVESC_RM_NOT_SUPPORTED 0x56u
 #define OSVGPU_NVESC_RM_CMD_OFFSET 0x38u
 #define OSVGPU_NVESC_RM_SIZE_OFFSET 0x3cu
@@ -54,10 +65,13 @@ static inline int osvgpu_nvesc_matches(const uint8_t *packet, uint32_t bytes)
            osvgpu_nvesc_get32(packet, 0x0c) == OSVGPU_NVESC_TAG;
 }
 
+/* `geometry` is the host's GR geometry, or NULL when the miniport has none:
+ * the GR controls are then refused rather than answered with made-up
+ * values. */
 static inline osvgpu_nvesc_result osvgpu_nvesc_rm_reply(uint8_t *packet,
-                                                       uint32_t bytes)
+    uint32_t bytes, const osvgpu_nvumd_geometry *geometry)
 {
-    uint32_t command, params_bytes;
+    uint32_t command, params_bytes, i, f;
     uint8_t *params;
 
     if (bytes < OSVGPU_NVESC_RM_PARAMS_OFFSET)
@@ -67,32 +81,61 @@ static inline osvgpu_nvesc_result osvgpu_nvesc_rm_reply(uint8_t *packet,
     params_bytes = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_SIZE_OFFSET);
     if (params_bytes != bytes - OSVGPU_NVESC_RM_PARAMS_OFFSET)
         return OSVGPU_NVESC_MALFORMED;
+    params = packet + OSVGPU_NVESC_RM_PARAMS_OFFSET;
 
-    if (command == OSVGPU_NVESC_RM_FB_INFO) {
+    switch (command) {
+    case OSVGPU_NVESC_RM_FB_INFO:
         if (params_bytes != OSVGPU_NVESC_FB_INFO_BYTES)
             return OSVGPU_NVESC_MALFORMED;
         osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET,
                            OSVGPU_NVESC_RM_NOT_SUPPORTED);
         return OSVGPU_NVESC_REPLIED;
-    }
-    if (command != OSVGPU_NVESC_RM_SM_ORDER)
+    case OSVGPU_NVESC_RM_SM_ORDER:
+        if (params_bytes != OSVGPU_NVESC_SM_ORDER_BYTES)
+            return OSVGPU_NVESC_MALFORMED;
+        if (geometry == NULL)
+            return OSVGPU_NVESC_UNSUPPORTED;
+        /* The host's global SM order (function 156), entry for entry:
+         * {gpcId, localTpcId, localSmId, globalTpcId, virtualGpcId,
+         * migratableTpcId} u16 each; then numSm and numTpc. */
+        memset(params, 0, OSVGPU_NVESC_SM_ORDER_BYTES);
+        for (i = 0; i < geometry->num_sm; ++i)
+            for (f = 0; f < 6u; ++f)
+                memcpy(params + i * 12u + f * 2u, &geometry->sm[i][f], 2);
+        memcpy(params + OSVGPU_NVESC_SM_ORDER_ENTRIES * 12u, &geometry->num_sm, 2);
+        memcpy(params + OSVGPU_NVESC_SM_ORDER_ENTRIES * 12u + 2u,
+               &geometry->num_tpc, 2);
+        break;
+    case OSVGPU_NVESC_RM_GPC_INFO:
+        if (params_bytes != OSVGPU_NVESC_GPC_INFO_BYTES)
+            return OSVGPU_NVESC_MALFORMED;
+        if (geometry == NULL)
+            return OSVGPU_NVESC_UNSUPPORTED;
+        osvgpu_nvesc_put32(params, 0, geometry->gpc_mask);
+        break;
+    case OSVGPU_NVESC_RM_TPC_INFO:
+        if (params_bytes != OSVGPU_NVESC_TPC_INFO_BYTES)
+            return OSVGPU_NVESC_MALFORMED;
+        if (geometry == NULL)
+            return OSVGPU_NVESC_UNSUPPORTED;
+        i = osvgpu_nvesc_get32(params, 0);
+        if (i >= OSVGPU_GR_MAX_GPC || !(geometry->gpc_mask & (1u << i))) {
+            osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET,
+                               OSVGPU_NVESC_RM_INVALID_ARGUMENT);
+            return OSVGPU_NVESC_REPLIED;
+        }
+        osvgpu_nvesc_put32(params, 4, geometry->tpc_mask[i]);
+        break;
+    default:
         return OSVGPU_NVESC_UNSUPPORTED;
-    if (params_bytes != OSVGPU_NVESC_SM_ORDER_BYTES)
-        return OSVGPU_NVESC_MALFORMED;
-
-    /* The host RPC 51 layout has no verified SM-order field. Use the
-     * probe's initialization reply: one TPC with two local SMs. */
-    params = packet + OSVGPU_NVESC_RM_PARAMS_OFFSET;
-    memset(params, 0, OSVGPU_NVESC_SM_ORDER_BYTES);
-    params[0x10] = 1;   /* localSmId in the second 12-byte entry */
-    params[0x1800] = 2; /* numSm, u16 */
-    params[0x1802] = 1; /* numTpc, u16 */
+    }
     osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0);
     return OSVGPU_NVESC_REPLIED;
 }
 
 static inline osvgpu_nvesc_result osvgpu_nvesc_reply(uint8_t *packet,
-    uint32_t bytes, uint64_t gpuva_floor, uint64_t gpuva_limit)
+    uint32_t bytes, uint64_t gpuva_floor, uint64_t gpuva_limit,
+    const osvgpu_nvumd_geometry *geometry)
 {
     if (!osvgpu_nvesc_matches(packet, bytes) ||
         bytes < OSVGPU_NVESC_HEADER_BYTES ||
@@ -102,7 +145,7 @@ static inline osvgpu_nvesc_result osvgpu_nvesc_reply(uint8_t *packet,
 
     switch (osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET)) {
     case OSVGPU_NVESC_RM_CONTROL:
-        return osvgpu_nvesc_rm_reply(packet, bytes);
+        return osvgpu_nvesc_rm_reply(packet, bytes, geometry);
     case OSVGPU_NVESC_UVA_RANGE:
         if (bytes != 0x45u)
             return OSVGPU_NVESC_MALFORMED;
