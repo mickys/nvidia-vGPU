@@ -73,15 +73,18 @@
  * NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL_PARAMS {NvBool bCudaLimit}
  * (ctrl0080perf.h); they define no CMD macro with this value. The host has
  * no path for RM controls.
- * Reply value, from public open-gpu-kernel-modules 535.98: a handler exists
- * (deviceCtrlCmdKPerfCudaLimitSetControl_IMPL, kern_cuda_limit.c:89), but
- * the Device export table (g_device_nvoc.c, 59 entries) has no entry for
- * 0x801909 or 0x809909, and resControlLookup_IMPL (rs_resource.c:130-131)
- * answers a command without an entry with NV_ERR_NOT_SUPPORTED (0x56,
- * nvstatuscodes.h:115). So the GPU-MMU NVUMD miniport reports RM status
- * NOT_SUPPORTED in the packet, as for 0x83DE: what public RM 535 would
- * return, and a behaviour probe of how the library takes it. No limit is
- * applied; the parameter is left as received. */
+ * Reply: RM status 0 (NV_OK), the parameter byte left as received.
+ * - Run 3 (c02 partd607-run3, measured): with NOT_SUPPORTED (0x56) at +0x40
+ *   the library's very next call was teardown and cuCtxCreate returned 801
+ *   (run 2, refused: 999). 539.72's library requires success here.
+ * - Public open-gpu-kernel-modules 535.98: the set handler
+ *   deviceCtrlCmdKPerfCudaLimitSetControl_IMPL (kern_cuda_limit.c:89) marks
+ *   pParams [In] (:77), only reads pParams->bCudaLimit (:106) and writes no
+ *   field back; the params struct has no other field. It forwards pParams to
+ *   the internal control 0x802009 (:115-119), whose body is not public. So
+ *   success carries no output field and none is invented.
+ * - Our driver applies no limit and keeps no state for it; the reply holds
+ *   nothing the library could read back. */
 #define OSVGPU_NVESC_RM_CUDA_LIMIT 0x00809909u
 #define OSVGPU_NVESC_CUDA_LIMIT_BYTES 0x45u
 #ifndef OSVGPU_NVESC_CUDA_LIMIT_607
@@ -131,8 +134,8 @@ static inline int osvgpu_nvesc_refuse_debugger(uint8_t *packet, uint32_t bytes)
 }
 
 /* The CUDA limit control above, in exactly the form escape #204 had: RM
- * status NOT_SUPPORTED goes into the packet and nothing else changes. */
-static inline int osvgpu_nvesc_refuse_cuda_limit(uint8_t *packet, uint32_t bytes)
+ * status 0 goes into the packet and nothing else changes. */
+static inline int osvgpu_nvesc_answer_cuda_limit(uint8_t *packet, uint32_t bytes)
 {
     if (bytes != OSVGPU_NVESC_CUDA_LIMIT_BYTES || !osvgpu_nvesc_matches(packet, bytes) ||
         osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
@@ -141,7 +144,7 @@ static inline int osvgpu_nvesc_refuse_cuda_limit(uint8_t *packet, uint32_t bytes
         osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET) != OSVGPU_NVESC_RM_CUDA_LIMIT ||
         osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_SIZE_OFFSET) != 1u)
         return 0;
-    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, OSVGPU_NVESC_RM_NOT_SUPPORTED);
+    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0);
     return 1;
 }
 

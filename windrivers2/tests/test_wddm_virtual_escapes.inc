@@ -73,9 +73,11 @@ static void replay_debugger_alloc(osvgpu_wddm_device *device,
 #endif
 
 /* Card #607: c02 partd607-run2 escape #204 byte for byte (RM_CONTROL
- * 0x00809909, one parameter byte of 1), with `command` at +0x38. Replied:
- * RM status NOT_SUPPORTED at +0x40 and nothing else changed. Refused: the
- * packet as received and the refused-control traces naming it. */
+ * 0x00809909, one parameter byte of 1), with `command` at +0x38 and a
+ * poison RM status at +0x40 so that writing 0 is seen. Replied: RM status 0
+ * (NV_OK) at +0x40, nothing else changed, and the answered trace counts it
+ * with the parameter byte. Refused: the packet as received and the
+ * refused-control traces naming it. */
 static void replay_cuda_limit(osvgpu_wddm_device *device,
     osvgpu_wddm_context *context, ULONG command, BOOLEAN replied)
 {
@@ -90,11 +92,14 @@ static void replay_cuda_limit(osvgpu_wddm_device *device,
     DXGKARG_ESCAPE args = {0};
     const LONG64 unknown = osvgpu_wddm_nvumd_unknown_escapes;
     const ULONG calls = host_calls;
+    const ULONGLONG answered = traced_value(L"NvUmdCudaLimitAnsweredTrace");
+    const ULONGLONG answers = answered == ~0ull ? 0 : answered >> 32;
     memcpy(packet, esc204, sizeof(packet));
     osvgpu_nvesc_put32(packet, 0x38, command);
+    osvgpu_nvesc_put32(packet, 0x40, 0xdeadbeefu);
     memcpy(expected, packet, sizeof(packet));
     if (replied)
-        osvgpu_nvesc_put32(expected, 0x40, 0x56);
+        osvgpu_nvesc_put32(expected, 0x40, 0);
     args.hDevice = device;
     args.hContext = context;
     args.pPrivateDriverData = packet;
@@ -103,6 +108,11 @@ static void replay_cuda_limit(osvgpu_wddm_device *device,
           (replied ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
     CHECK(!memcmp(packet, expected, sizeof(packet)));
     CHECK(osvgpu_wddm_nvumd_unknown_escapes == unknown + !replied);
+    if (replied)
+        CHECK(traced_value(L"NvUmdCudaLimitAnsweredTrace") ==
+              ((answers + 1) << 32 | 1u));
+    else
+        CHECK(traced_value(L"NvUmdCudaLimitAnsweredTrace") == answered);
     if (!replied)
         CHECK(traced_value(L"NvUmdRefusedRmControlTrace") ==
                   ((ULONGLONG)command << 32 | 1u) &&
@@ -203,9 +213,12 @@ static void virtual_provisional_escapes(void)
         replay_cuda_limit(da, ca, 0x00809909, FALSE);
         --a->virtual_generation;
 #endif
-        printf("nvumd cuda limit: refused trace 0x%llx object 0x%llx\n",
+        printf("nvumd cuda limit: refused trace 0x%llx object 0x%llx answered 0x%llx\n",
                traced_value(L"NvUmdRefusedRmControlTrace"),
-               traced_value(L"NvUmdRefusedRmObjectTrace"));
+               traced_value(L"NvUmdRefusedRmObjectTrace"),
+               traced_value(L"NvUmdCudaLimitAnsweredTrace"));
+        CHECK(traced_value(L"NvUmdCudaLimitAnsweredTrace") ==
+              (limit ? (3ull << 32 | 1u) : ~0ull));
     }
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and

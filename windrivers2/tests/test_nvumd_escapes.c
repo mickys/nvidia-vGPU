@@ -400,8 +400,8 @@ int main(void)
     }
 
     /* Card #607: c02 escape #204, RM_CONTROL 0x00809909 with one parameter
-     * byte. Exactly this form gets RM status NOT_SUPPORTED at +0x40 and
-     * nothing else; the generic reply path still refuses it. */
+     * byte. Exactly this form gets RM status 0 at +0x40 (over a poison
+     * value) and nothing else; the generic reply path still refuses it. */
     uint8_t cuda[0x45] = {0}, cuda_expected[0x45];
     osvgpu_nvesc_put32(cuda, 0, OSVGPU_NVESC_MAGIC);
     osvgpu_nvesc_put32(cuda, 4, OSVGPU_NVESC_VERSION);
@@ -418,9 +418,11 @@ int main(void)
     if (osvgpu_nvesc_reply(cuda, sizeof(cuda), 0, 0, NULL) != OSVGPU_NVESC_UNSUPPORTED ||
         memcmp(cuda_expected, cuda, sizeof(cuda)))
         return 1;
-    osvgpu_nvesc_put32(cuda_expected, 0x40, 0x56);
-    if (osvgpu_nvesc_refuse_cuda_limit(cuda, sizeof(cuda) - 1) ||
-        !osvgpu_nvesc_refuse_cuda_limit(cuda, sizeof(cuda)) ||
+    osvgpu_nvesc_put32(cuda, 0x40, 0xdeadbeefu);
+    memcpy(cuda_expected, cuda, sizeof(cuda));
+    osvgpu_nvesc_put32(cuda_expected, 0x40, 0);
+    if (osvgpu_nvesc_answer_cuda_limit(cuda, sizeof(cuda) - 1) ||
+        !osvgpu_nvesc_answer_cuda_limit(cuda, sizeof(cuda)) ||
         memcmp(cuda_expected, cuda, sizeof(cuda)))
         return 1;
     {
@@ -429,10 +431,10 @@ int main(void)
         for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); ++i) {
             uint8_t malformed[sizeof(cuda)];
             memcpy(malformed, cuda, sizeof(cuda));
-            osvgpu_nvesc_put32(malformed, 0x40, 0);
+            osvgpu_nvesc_put32(malformed, 0x40, 0xdeadbeefu);
             osvgpu_nvesc_put32(malformed, at[i], bad[i]);
             memcpy(cuda_expected, malformed, sizeof(malformed));
-            if (osvgpu_nvesc_refuse_cuda_limit(malformed, sizeof(malformed)) ||
+            if (osvgpu_nvesc_answer_cuda_limit(malformed, sizeof(malformed)) ||
                 memcmp(cuda_expected, malformed, sizeof(malformed)))
                 return 1;
         }
