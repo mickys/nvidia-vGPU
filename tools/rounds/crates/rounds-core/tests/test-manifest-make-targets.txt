@@ -105,6 +105,7 @@ test_gl_texture1d.exe
 test_gl_texture1d_pixels.exe
 test_gl_texture_upload_types.exe
 test_nvenc_backend_wait.exe
+test_nvumd_escapes.exe
 test_nvumd_record.exe
 test_reason14_console.exe
 test_reference_files.exe
