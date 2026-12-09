@@ -68,6 +68,49 @@ static void replay_debugger_alloc(osvgpu_wddm_device *device,
     CHECK(host_calls == calls && !locks && !mutex_depth);
 }
 
+#ifndef OSVGPU_TEST_EXPECT_NVESC_CUDA_LIMIT
+#define OSVGPU_TEST_EXPECT_NVESC_CUDA_LIMIT OSVGPU_NVESC_CUDA_LIMIT_607
+#endif
+
+/* Card #607: c02 partd607-run2 escape #204 byte for byte (RM_CONTROL
+ * 0x00809909, one parameter byte of 1), with `command` at +0x38. Replied:
+ * RM status NOT_SUPPORTED at +0x40 and nothing else changed. Refused: the
+ * packet as received and the refused-control traces naming it. */
+static void replay_cuda_limit(osvgpu_wddm_device *device,
+    osvgpu_wddm_context *context, ULONG command, BOOLEAN replied)
+{
+    static const UCHAR esc204[0x45] = {
+        0x41, 0x44, 0x56, 0x4e, 0x02, 0x00, 0x01, 0x00, 0x45, 0x00, 0x00, 0x00,
+        0x2a, 0x2a, 0x56, 0x4e, 0x2b, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x80, 0x02, 0xff, 0x10, 0x00, 0x02, 0xff, 0x09, 0x99, 0x80, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+    UCHAR packet[sizeof(esc204)], expected[sizeof(esc204)];
+    DXGKARG_ESCAPE args = {0};
+    const LONG64 unknown = osvgpu_wddm_nvumd_unknown_escapes;
+    const ULONG calls = host_calls;
+    memcpy(packet, esc204, sizeof(packet));
+    osvgpu_nvesc_put32(packet, 0x38, command);
+    memcpy(expected, packet, sizeof(packet));
+    if (replied)
+        osvgpu_nvesc_put32(expected, 0x40, 0x56);
+    args.hDevice = device;
+    args.hContext = context;
+    args.pPrivateDriverData = packet;
+    args.PrivateDriverDataSize = sizeof(packet);
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) ==
+          (replied ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
+    CHECK(!memcmp(packet, expected, sizeof(packet)));
+    CHECK(osvgpu_wddm_nvumd_unknown_escapes == unknown + !replied);
+    if (!replied)
+        CHECK(traced_value(L"NvUmdRefusedRmControlTrace") ==
+                  ((ULONGLONG)command << 32 | 1u) &&
+              traced_value(L"NvUmdRefusedRmObjectTrace") ==
+                  (0xff028010ull << 32 | 0xff020010u));
+    CHECK(host_calls == calls && !locks && !mutex_depth);
+}
+
 static void virtual_provisional_escapes(void)
 {
     const NTSTATUS accepted = OSVGPU_TEST_EXPECT_NVESC_PROVISIONAL ?
@@ -141,6 +184,29 @@ static void virtual_provisional_escapes(void)
     replay_debugger_alloc(da, ca, 0x83de, 12, FALSE);
     --a->virtual_generation;
 #endif
+
+    {
+        const BOOLEAN limit = OSVGPU_TEST_EXPECT_NVUMD_SUBMIT &&
+                              OSVGPU_TEST_EXPECT_NVESC_CUDA_LIMIT;
+        puts("nvumd cuda limit: accepted form");
+        replay_cuda_limit(da, NULL, 0x00809909, limit);
+        replay_cuda_limit(da, ca, 0x00809909, limit);
+        replay_cuda_limit(db, cb, 0x00809909, limit);
+        /* Refused and traced: no device, another process's context, an
+         * ordinary context, another command. */
+        replay_cuda_limit(NULL, NULL, 0x00809909, FALSE);
+        replay_cuda_limit(db, ca, 0x00809909, FALSE);
+        replay_cuda_limit(da, plain, 0x00809909, FALSE);
+        replay_cuda_limit(da, NULL, 0x00809908, FALSE);
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+        ++a->virtual_generation;
+        replay_cuda_limit(da, ca, 0x00809909, FALSE);
+        --a->virtual_generation;
+#endif
+        printf("nvumd cuda limit: refused trace 0x%llx object 0x%llx\n",
+               traced_value(L"NvUmdRefusedRmControlTrace"),
+               traced_value(L"NvUmdRefusedRmObjectTrace"));
+    }
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and
      * the first +0x30 | +0x34 << 32. */

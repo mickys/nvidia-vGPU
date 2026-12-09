@@ -58,6 +58,35 @@
 #define OSVGPU_NVESC_RM_PARAMS_OFFSET 0x44u
 #define OSVGPU_NVESC_SM_ORDER_BYTES 0x1818u
 #define OSVGPU_NVESC_FB_INFO_BYTES 0x14cu
+/* Where the 539.72 RM_CONTROL packets carry their object handles. Inferred
+ * from behaviour: +0x34 is 0xFF030000 on every accepted class-2080 control
+ * and 0xFF020010 on the class-0080 one below. */
+#define OSVGPU_NVESC_RM_CLIENT_OFFSET 0x30u
+#define OSVGPU_NVESC_RM_OBJECT_OFFSET 0x34u
+
+/* Card #607, c02 partd607-run2 escape #204: RM_CONTROL, 0x45 bytes, command
+ * 0x00809909 on the device handle (+0x34 = 0xFF020010), one parameter byte
+ * of 1, sent with no context. The public 535 headers give class 0x0080
+ * (NV01_DEVICE_0), category 0x99 = NV0080_CTRL_PERF_LEGACY_NON_PRIVILEGED
+ * (ctrl0080base.h) and message 0x9 =
+ * NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL_PARAMS_MESSAGE_ID with
+ * NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL_PARAMS {NvBool bCudaLimit}
+ * (ctrl0080perf.h); they define no CMD macro with this value. The host has
+ * no path for RM controls.
+ * Reply value, from public open-gpu-kernel-modules 535.98: a handler exists
+ * (deviceCtrlCmdKPerfCudaLimitSetControl_IMPL, kern_cuda_limit.c:89), but
+ * the Device export table (g_device_nvoc.c, 59 entries) has no entry for
+ * 0x801909 or 0x809909, and resControlLookup_IMPL (rs_resource.c:130-131)
+ * answers a command without an entry with NV_ERR_NOT_SUPPORTED (0x56,
+ * nvstatuscodes.h:115). So the GPU-MMU NVUMD miniport reports RM status
+ * NOT_SUPPORTED in the packet, as for 0x83DE: what public RM 535 would
+ * return, and a behaviour probe of how the library takes it. No limit is
+ * applied; the parameter is left as received. */
+#define OSVGPU_NVESC_RM_CUDA_LIMIT 0x00809909u
+#define OSVGPU_NVESC_CUDA_LIMIT_BYTES 0x45u
+#ifndef OSVGPU_NVESC_CUDA_LIMIT_607
+#define OSVGPU_NVESC_CUDA_LIMIT_607 1 /* 0 only in the revert control */
+#endif
 
 typedef enum osvgpu_nvesc_result {
     OSVGPU_NVESC_REPLIED,
@@ -98,6 +127,21 @@ static inline int osvgpu_nvesc_refuse_debugger(uint8_t *packet, uint32_t bytes)
         osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_SIZE_OFFSET) != 12u)
         return 0;
     osvgpu_nvesc_put32(packet, OSVGPU_NVESC_ALLOC_STATUS_OFFSET, OSVGPU_NVESC_RM_NOT_SUPPORTED);
+    return 1;
+}
+
+/* The CUDA limit control above, in exactly the form escape #204 had: RM
+ * status NOT_SUPPORTED goes into the packet and nothing else changes. */
+static inline int osvgpu_nvesc_refuse_cuda_limit(uint8_t *packet, uint32_t bytes)
+{
+    if (bytes != OSVGPU_NVESC_CUDA_LIMIT_BYTES || !osvgpu_nvesc_matches(packet, bytes) ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_CONTROL ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET) != OSVGPU_NVESC_RM_CUDA_LIMIT ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_SIZE_OFFSET) != 1u)
+        return 0;
+    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, OSVGPU_NVESC_RM_NOT_SUPPORTED);
     return 1;
 }
 
