@@ -11954,9 +11954,13 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                 return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
             RtlCopyMemory(copy, allocation_info->pPrivateDriverData, sizeof(copy));
             if (osvgpu_nvumd_alloc_parse(copy, sizeof(copy), &kind, &bytes) ||
-                (bytes & (PAGE_SIZE - 1u)) != 0 ||
-                bytes > (ULONGLONG)OSVGPU_NVUMD_ALLOC_MAX_PAGES * PAGE_SIZE)
+                (bytes & (PAGE_SIZE - 1u)) != 0)
                 return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            if (bytes > (ULONGLONG)OSVGPU_NVUMD_ALLOC_MAX_PAGES * PAGE_SIZE) {
+                /* Trace only (card #607): the byte count of an over-size refusal. */
+                osvgpu_wddm_record_qword(L"CreateAllocationNvumdRefusedBytesTrace", bytes);
+                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            }
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
             normalized_desc.size = sizeof(normalized_desc);
@@ -12132,7 +12136,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         !desc->flags && desc->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
         desc->width <= OSVGPU_LARGE_RENDER_MAX_DIMENSION &&
         desc->height <= OSVGPU_LARGE_RENDER_MAX_DIMENSION;
-    /* NVIDIA's buffers (card #602) may be up to its 32 MiB push buffer; ours keep
+    /* NVIDIA's buffers (cards #602, #607) may be up to 64 MiB; ours keep
      * their limits. */
     const ULONG max_pages = nvumd ? OSVGPU_NVUMD_ALLOC_MAX_PAGES :
         rg32_array ? OSVGPU_RG32_ARRAY_MAX_PAGES :

@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT */
-/* The host transport for NVIDIA's CUDA allocations (card #602), with the real
- * wire encoders of a GPU-MMU build. The library's default push buffer is 32 MiB
- * (8192 pages). Its page list goes to the host in one indirect ALLOC_MEMORY
- * message that names one PFN table page per 512 pages; the address range and
- * its map follow. Over 8192 pages is refused.
+/* The host transport for NVIDIA's CUDA allocations (cards #602, #607), with the
+ * real wire encoders of a GPU-MMU build. The library's default push buffer is
+ * 32 MiB (8192 pages); after its 10th submit it asks 58 MiB (14848 pages).
+ * Each page list goes to the host in one indirect ALLOC_MEMORY message that
+ * names one PFN table page per 512 pages; the address range and its map
+ * follow. The limit is 64 MiB (16384 pages); over it is refused.
  *
- * Built with OSVGPU_INTERNAL_GPUMMU=1 it must pass. Built with GPUMMU=0 (the
- * 6144-page transport before #602) it must fail: the revert control. */
+ * Built with OSVGPU_INTERNAL_GPUMMU=1 it must pass. Two revert controls must
+ * fail: GPUMMU=0 (the 6144-page transport before #602) and
+ * OSVGPU_NVUMD_ALLOC_MAX_PAGES=8192 (the 32 MiB limit before #607). */
 #include "osvgpu/wire.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,7 +103,7 @@ int main(void)
 
     printf("transport max pages=%u nvumd max pages=%u\n", (unsigned)OSVGPU_TRANSPORT_MAX_PAGES,
            (unsigned)OSVGPU_NVUMD_ALLOC_MAX_PAGES);
-    CHECK(OSVGPU_NVUMD_ALLOC_MAX_PAGES == 8192u);
+    CHECK(OSVGPU_NVUMD_ALLOC_MAX_PAGES == 16384u);
     CHECK(OSVGPU_TRANSPORT_MAX_PAGES >= OSVGPU_NVUMD_ALLOC_MAX_PAGES);
     CHECK(OSVGPU_RESOURCE_PFN_TABLES * OSVGPU_PFN_TABLE_ENTRIES >= OSVGPU_NVUMD_ALLOC_MAX_PAGES);
     /* Our own resources keep their limits. */
@@ -111,11 +113,13 @@ int main(void)
     accepted(6144, 12);
     accepted(6145, 13);
     accepted(8192, 16);
+    accepted(14848, 29); /* card #607: the library's 0x3a00000 request */
+    accepted(16384, 32);
 
-    /* 8193 pages: refused by the encoder, and so are a range and a map of
-     * 32 MiB + 4 KiB. */
-    osvgpu_alloc_memory mem = memory(8193);
-    int refused = osvgpu_encode_alloc_memory_indirect(msg, sizeof msg, &mem, roots, 17, 77) ==
+    /* 16385 pages: refused by the encoder, and so are a range and a map of
+     * 64 MiB + 4 KiB. */
+    osvgpu_alloc_memory mem = memory(16385);
+    int refused = osvgpu_encode_alloc_memory_indirect(msg, sizeof msg, &mem, roots, 33, 77) ==
                   OSVGPU_ERR_RANGE;
     osvgpu_alloc_virtmem virt = {0};
     virt.h_client = mem.h_client;
@@ -135,7 +139,7 @@ int main(void)
     map.dma_offset = 0x100000000ull;
     map.length = mem.length;
     refused &= osvgpu_encode_map_dma_range(msg, sizeof msg, &map, 79) == OSVGPU_ERR_RANGE;
-    printf("case pages=8193 refused %s\n", refused ? "PASS" : "FAIL");
+    printf("case pages=16385 refused %s\n", refused ? "PASS" : "FAIL");
     if (!refused)
         ++failures;
 

@@ -145,10 +145,15 @@
 #ifndef OSVGPU_INTERNAL_GPUMMU
 #define OSVGPU_INTERNAL_GPUMMU 0
 #endif
-/* NVIDIA's CUDA allocations (GPU-MMU builds only, card #602): up to the
- * library's default 32 MiB push buffer. It goes to the host as one indirect
- * ALLOC_MEMORY message with 16 PFN table pages. */
-#define OSVGPU_NVUMD_ALLOC_MAX_PAGES 8192u
+/* NVIDIA's CUDA allocations (GPU-MMU builds only): up to 64 MiB. Card #602
+ * sized it for the library's default 32 MiB push buffer; card #607 found the
+ * library asks 58 MiB (0x3a00000, device kind) after its 10th submit. 64 MiB
+ * goes to the host as one indirect ALLOC_MEMORY message with 32 PFN table
+ * pages, the size the large-image build already sends. Overridable only for
+ * the host test's revert control. */
+#ifndef OSVGPU_NVUMD_ALLOC_MAX_PAGES
+#define OSVGPU_NVUMD_ALLOC_MAX_PAGES 16384u
+#endif
 #define OSVGPU_TRANSPORT_MAX_PAGES (OSVGPU_INTERNAL_FULL_CUBE_BACKING ? OSVGPU_FULL_CUBE_MAX_PAGES : \
     OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ? OSVGPU_LARGE_IMAGE_MAX_PAGES : \
     OSVGPU_INTERNAL_GPUMMU ? OSVGPU_NVUMD_ALLOC_MAX_PAGES : OSVGPU_RG32_ARRAY_MAX_PAGES)

@@ -20,9 +20,12 @@
 // and page count. Then the library's default push buffer (card #602):
 //
 //   32mib     kind 0x01000000, 32 MiB (8192 pages), pSystemMem = own pages
+//   58mib     kind 0x800, 0x3a00000 (14848 pages), the request of card #607
+//   64mib     kind 0x800, 64 MiB (16384 pages, 32 PFN tables), the new limit
 //
 // Then three descriptors must be refused: a size that is not page aligned, an
-// unknown kind, and 32 MiB + 4 KiB (one page over the 8192-page limit).
+// unknown kind, and 64 MiB + 4 KiB (one page over the 16384-page limit). The
+// last must leave CreateAllocationNvumdRefusedBytesTrace = 0x4001000.
 //
 // Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1 (profile d3d12-probe).
 // No context and no submission: nothing reaches the GPU.
@@ -307,8 +310,21 @@ int main()
             std::memset(large_memory, 0x5a, 16u * two_mib + 4096u);
             ok = accepted_case(s, "32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, large_memory,
                 16ull * two_mib) && ok;
-            ok = refused_case(s, "over32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM,
-                16ull * two_mib + 4096u, large_memory) && ok;
+            // Card #607: the library's 58 MiB device request; over 64 MiB is refused.
+            ok = accepted_case(s, "58mib", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr,
+                0x3a00000ull) && ok;
+            ok = accepted_case(s, "64mib", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr,
+                32ull * two_mib) && ok;
+            ok = refused_case(s, "over64mib", OSVGPU_NVUMD_ALLOC_KIND_DEVICE,
+                32ull * two_mib + 4096u, nullptr) && ok;
+            unsigned long long refused_bytes = 0;
+            const bool refused_traced = read_trace(L"CreateAllocationNvumdRefusedBytesTrace",
+                refused_bytes);
+            const bool refused_ok = refused_traced && refused_bytes == 32ull * two_mib + 4096u;
+            std::printf("nvumd refuse=over64mib trace=0x%llx want=0x%llx %s\n",
+                refused_traced ? refused_bytes : 0ull, 32ull * two_mib + 4096u,
+                refused_ok ? "PASS" : "FAIL");
+            ok = refused_ok && ok;
             code = ok ? 0 : 1;
             D3DDDI_DESTROYPAGINGQUEUE destroy_queue{};
             destroy_queue.hPagingQueue = s.paging_queue;
