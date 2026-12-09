@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT
+// NVIDIA's CUDA allocation descriptor through D3DKMT on osvgpu (card #596).
+//
+// NVIDIA's 539.72 user-mode CUDA library creates its allocations with a packed
+// 0x24E-byte private descriptor (include/osvgpu/nvumd_alloc.h). This program
+// sends descriptors of that layout, built here from the measured fields (no
+// NVIDIA bytes), with D3DKMTCreateAllocation2, maps each with
+// D3DKMTMapGpuVirtualAddress, makes it resident and destroys it:
+//
+//   device    kind 0x800, 2 MiB, no pSystemMem
+//   system    kind 0x01000000, 2 MiB, pSystemMem = the program's own pages
+//             (the library's push buffers and fixed-address buffers)
+//
+// For both the descriptor must come back unchanged (the library reads it after
+// the call) and the miniport's CreateAllocationNvumdTrace must name the kind
+// and page count. Then three descriptors must be refused: a size that is not
+// page aligned, an unknown kind, and a 32 MiB size (over the 4096-page buffer
+// limit; the library's 32 MiB push buffer hits this, see the card).
+//
+// Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1 (profile d3d12-probe).
+// No context and no submission: nothing reaches the GPU.
+// Exit 0: every case passed. 1: a case failed. 2: setup failed.
+#define WIN32_NO_STATUS
+#include <windows.h>
+#undef WIN32_NO_STATUS
+#include <winternl.h>
+#include <ntstatus.h>
+#include <bcrypt.h>
+#include <dxgi1_4.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "osvgpu_vulkan_wddm.hpp"
+#include "osvgpu/nvumd_alloc.h"
+
+namespace {
+
+constexpr wchar_t trace_key[] = L"SYSTEM\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters";
+constexpr UINT two_mib = 2u * 1024u * 1024u;
+constexpr UINT nvumd_flags = 0x40001u; // CreateResource | AllowNotZeroed, as the library sends
+
+bool read_trace(const wchar_t *name, unsigned long long &value)
+{
+    DWORD bytes = sizeof(value);
+    value = 0;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, trace_key, name, RRF_RT_REG_QWORD, nullptr,
+               &value, &bytes) == ERROR_SUCCESS;
+}
+
+void print_own_hash()
+{
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    unsigned char digest[32] = {};
+    bool ok = length > 0 && length < MAX_PATH;
+    HANDLE file = ok ? CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    ok = file != INVALID_HANDLE_VALUE &&
+        BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0;
+    static unsigned char chunk[65536];
+    DWORD got = 0;
+    while (ok && ReadFile(file, chunk, sizeof(chunk), &got, nullptr) && got)
+        ok = BCryptHashData(hash, chunk, got, 0) == 0;
+    ok = ok && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    if (hash)
+        BCryptDestroyHash(hash);
+    if (algorithm)
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (file != INVALID_HANDLE_VALUE)
+        CloseHandle(file);
+    std::printf("exe_sha256=");
+    for (unsigned char byte : digest)
+        std::printf("%02x", ok ? byte : 0u);
+    std::printf("%s\n", ok ? "" : " (not computed)");
+    std::fflush(stdout);
+}
+
+NTSTATUS report(const char *call, NTSTATUS status)
+{
+    std::printf("kmt=%s status=0x%08lx\n", call, static_cast<unsigned long>(status));
+    std::fflush(stdout);
+    return status;
+}
+
+void put32(unsigned char *d, UINT offset, uint32_t v)
+{
+    std::memcpy(d + offset, &v, sizeof(v));
+}
+
+// A descriptor with the measured constant fields and the given kind and size.
+void build_descriptor(unsigned char (&d)[OSVGPU_NVUMD_ALLOC_DESC_BYTES], uint32_t kind,
+    unsigned long long bytes)
+{
+    std::memset(d, 0, sizeof(d));
+    put32(d, 0x00, OSVGPU_NVUMD_SIGNATURE);
+    put32(d, 0x04, OSVGPU_NVUMD_ALLOC_VERSION);
+    put32(d, 0x08, OSVGPU_NVUMD_ALLOC_DESC_BYTES);
+    put32(d, 0x0C, OSVGPU_NVUMD_REQUEST_TAG);
+    put32(d, OSVGPU_NVUMD_ALLOC_KIND_OFFSET, kind);
+    d[0x16] = 4;
+    d[0x28] = 0x42;
+    std::memcpy(d + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, &bytes, sizeof(bytes));
+    std::memcpy(d + 0x10E, &bytes, sizeof(bytes));
+}
+
+struct session {
+    D3DKMT_HANDLE adapter = 0, device = 0, paging_queue = 0, paging_sync = 0;
+};
+
+bool wait_paging(const session &s, UINT64 value)
+{
+    if (!value)
+        return true;
+    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait{};
+    wait.hDevice = s.device;
+    wait.ObjectCount = 1;
+    wait.ObjectHandleArray = &s.paging_sync;
+    wait.FenceValueArray = &value;
+    return report("WaitPaging", D3DKMTWaitForSynchronizationObjectFromCpu(&wait)) == STATUS_SUCCESS;
+}
+
+NTSTATUS create(const session &s, unsigned char (&d)[OSVGPU_NVUMD_ALLOC_DESC_BYTES],
+    const void *system_memory, D3DKMT_HANDLE &resource, D3DKMT_HANDLE &allocation)
+{
+    D3DDDI_ALLOCATIONINFO2 info{};
+    info.pSystemMem = system_memory;
+    info.pPrivateDriverData = d;
+    info.PrivateDriverDataSize = sizeof(d);
+    D3DKMT_CREATEALLOCATION args{};
+    args.hDevice = s.device;
+    args.NumAllocations = 1;
+    args.pAllocationInfo2 = &info;
+    std::memcpy(&args.Flags, &nvumd_flags, sizeof(nvumd_flags));
+    const NTSTATUS status = report("CreateAllocation2", D3DKMTCreateAllocation2(&args));
+    resource = args.hResource;
+    allocation = info.hAllocation;
+    return status;
+}
+
+void destroy(const session &s, D3DKMT_HANDLE resource, D3DKMT_HANDLE allocation, bool &ok)
+{
+    D3DKMT_DESTROYALLOCATION2 args{};
+    args.hDevice = s.device;
+    args.hResource = resource;
+    if (!resource) {
+        args.phAllocationList = &allocation;
+        args.AllocationCount = 1;
+    }
+    if (report("DestroyAllocation2", D3DKMTDestroyAllocation2(&args)) != STATUS_SUCCESS)
+        ok = false;
+}
+
+// One accepted case: create, check the descriptor and the trace, map, make resident, destroy.
+bool accepted_case(const session &s, const char *name, uint32_t kind, void *system_memory)
+{
+    unsigned char d[OSVGPU_NVUMD_ALLOC_DESC_BYTES], sent[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+    build_descriptor(d, kind, two_mib);
+    std::memcpy(sent, d, sizeof(d));
+    D3DKMT_HANDLE resource = 0, allocation = 0;
+    if (create(s, d, system_memory, resource, allocation) != STATUS_SUCCESS || !allocation) {
+        std::printf("nvumd case=%s create FAIL\n", name);
+        return false;
+    }
+    bool ok = true;
+    const bool unchanged = std::memcmp(d, sent, sizeof(d)) == 0;
+    std::printf("nvumd case=%s descriptor %s\n", name, unchanged ? "unchanged" : "CHANGED");
+    ok = ok && unchanged;
+    unsigned long long trace = 0;
+    const bool traced = read_trace(L"CreateAllocationNvumdTrace", trace);
+    const unsigned long long want = (static_cast<unsigned long long>(kind) << 32) | (two_mib / 4096u);
+    std::printf("nvumd case=%s trace=0x%llx want=0x%llx\n", name, traced ? trace : 0ull, want);
+    ok = ok && traced && trace == want;
+
+    D3DDDI_MAPGPUVIRTUALADDRESS map{};
+    map.hPagingQueue = s.paging_queue;
+    map.hAllocation = allocation;
+    map.SizeInPages = two_mib / 4096u;
+    map.Protection.Write = 1;
+    NTSTATUS status = report("MapGpuVirtualAddress", D3DKMTMapGpuVirtualAddress(&map));
+    const bool mapped = (status == STATUS_SUCCESS || status == STATUS_PENDING) &&
+        wait_paging(s, map.PagingFenceValue) && map.VirtualAddress;
+    ok = ok && mapped;
+    if (mapped) {
+        D3DDDI_MAKERESIDENT resident{};
+        resident.hPagingQueue = s.paging_queue;
+        resident.NumAllocations = 1;
+        resident.AllocationList = &allocation;
+        status = report("MakeResident", D3DKMTMakeResident(&resident));
+        ok = ok && (status == STATUS_SUCCESS || status == STATUS_PENDING) &&
+            wait_paging(s, resident.PagingFenceValue);
+    }
+    unsigned long long bind_status = 0, bind_pages = 0;
+    read_trace(L"PrimaryBindStatusTrace", bind_status);
+    read_trace(L"PrimaryBindPagesTrace", bind_pages);
+    std::printf("nvumd case=%s gpu_va=0x%llx bind_status=0x%llx bind_pages=0x%llx\n", name,
+        static_cast<unsigned long long>(map.VirtualAddress), bind_status, bind_pages);
+    destroy(s, resource, allocation, ok);
+    if (mapped) {
+        D3DKMT_FREEGPUVIRTUALADDRESS free_va{};
+        free_va.hAdapter = s.adapter;
+        free_va.BaseAddress = map.VirtualAddress;
+        free_va.Size = two_mib;
+        if (report("FreeGpuVirtualAddress", D3DKMTFreeGpuVirtualAddress(&free_va)) != STATUS_SUCCESS)
+            ok = false;
+    }
+    std::printf("nvumd case=%s %s\n", name, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool refused_case(const session &s, const char *name, uint32_t kind, unsigned long long bytes,
+    void *system_memory)
+{
+    unsigned char d[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+    build_descriptor(d, kind, bytes);
+    D3DKMT_HANDLE resource = 0, allocation = 0;
+    const NTSTATUS status = create(s, d, system_memory, resource, allocation);
+    bool ok = status != STATUS_SUCCESS;
+    if (status == STATUS_SUCCESS)
+        destroy(s, resource, allocation, ok);
+    std::printf("nvumd refuse=%s status=0x%08lx %s\n", name, static_cast<unsigned long>(status),
+        status != STATUS_SUCCESS ? "PASS" : "FAIL");
+    return status != STATUS_SUCCESS;
+}
+
+int finish(int code)
+{
+    std::printf("RESULT nvumd alloc %s exit=%d\n", code == 0 ? "PASS" : "FAIL", code);
+    std::printf("EXIT %d\n", code);
+    std::fflush(stdout);
+    return code;
+}
+
+} // namespace
+
+int main()
+{
+    print_own_hash();
+    IDXGIFactory1 *factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))))
+        return finish(2);
+    LUID luid{};
+    bool found = false;
+    IDXGIAdapter1 *adapter = nullptr;
+    for (UINT i = 0; !found && factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && osvgpu_wddm_candidate(desc, desc.AdapterLuid)) {
+            luid = desc.AdapterLuid;
+            found = true;
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    if (!found) {
+        std::puts("nvumd NO_ADAPTER");
+        return finish(2);
+    }
+    session s;
+    D3DKMT_OPENADAPTERFROMLUID open{};
+    open.AdapterLuid = luid;
+    if (report("OpenAdapterFromLuid", D3DKMTOpenAdapterFromLuid(&open)) != STATUS_SUCCESS)
+        return finish(2);
+    s.adapter = open.hAdapter;
+    int code = 2;
+    D3DKMT_CREATEDEVICE device{};
+    device.hAdapter = s.adapter;
+    if (report("CreateDevice", D3DKMTCreateDevice(&device)) == STATUS_SUCCESS) {
+        s.device = device.hDevice;
+        D3DKMT_CREATEPAGINGQUEUE queue{};
+        queue.hDevice = s.device;
+        queue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+        void *system_memory = VirtualAlloc(nullptr, two_mib, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void *large_memory = VirtualAlloc(nullptr, 16u * two_mib, MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE);
+        if (system_memory && large_memory &&
+            report("CreatePagingQueue", D3DKMTCreatePagingQueue(&queue)) == STATUS_SUCCESS) {
+            s.paging_queue = queue.hPagingQueue;
+            s.paging_sync = queue.hSyncObject;
+            std::memset(system_memory, 0x5a, two_mib);
+            bool ok = accepted_case(s, "device", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr);
+            ok = accepted_case(s, "system", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, system_memory) && ok;
+            ok = refused_case(s, "unaligned", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, two_mib + 0x800u,
+                nullptr) && ok;
+            ok = refused_case(s, "kind", 0x1234u, two_mib, nullptr) && ok;
+            ok = refused_case(s, "32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, 16ull * two_mib,
+                large_memory) && ok;
+            code = ok ? 0 : 1;
+            D3DDDI_DESTROYPAGINGQUEUE destroy_queue{};
+            destroy_queue.hPagingQueue = s.paging_queue;
+            report("DestroyPagingQueue", D3DKMTDestroyPagingQueue(&destroy_queue));
+        }
+        if (system_memory)
+            VirtualFree(system_memory, 0, MEM_RELEASE);
+        if (large_memory)
+            VirtualFree(large_memory, 0, MEM_RELEASE);
+        D3DKMT_DESTROYDEVICE destroy_device{s.device};
+        report("DestroyDevice", D3DKMTDestroyDevice(&destroy_device));
+    }
+    D3DKMT_CLOSEADAPTER close{s.adapter};
+    report("CloseAdapter", D3DKMTCloseAdapter(&close));
+    return finish(code);
+}
