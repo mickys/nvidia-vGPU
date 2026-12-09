@@ -306,7 +306,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -374,7 +374,7 @@ $(BUILD)/kmd-symbols.config: FORCE
 	  printf '%s\n' $(call feature_values,OSVGPU_KMD_SYMBOLS $(SYS_FEATURE_SWITCHES)) > "$$tmp"; \
 	  cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
 
-$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/nvumd_record.h src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc src/kmd/osvgpu_wddm_va_tags.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
+$(BUILD)/wddm.obj: src/kmd/wddm.c include/osvgpu/nvumd_record.h src/osvgpu_rgba8_4x_resolve.h include/osvgpu/wddm_compute_launch.h include/osvgpu/wddm_compute_general.h include/osvgpu/wddm_compute_general_protocol.h include/osvgpu/wddm_compute_store_profile.h include/osvgpu/compute_qmd.h include/osvgpu/spirv_compute.h src/kmd/osvgpu_wddm_mpo.inc src/kmd/osvgpu_wddm_modes.inc src/kmd/osvgpu_wddm_gpummu.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h src/kmd/osvgpu_wddm_shared_trace.inc src/kmd/osvgpu_wddm_display_log.inc src/kmd/osvgpu_wddm_va_tags.inc include/osvgpu/texture.h include/osvgpu/mip_layout.h include/osvgpu/wire.h include/osvgpu/escape.h include/osvgpu/umd_protocol.h include/osvgpu/draw.h $(BUILD)/kmd-symbols.config src/kmd/osvgpu_wddm_primary.inc src/kmd/osvgpu_wddm_va_history.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/compiler.h
 	mkdir -p $(BUILD)
 	$(CLANG) $(WDDM_CFLAGS) $(WDDM_DEBUG_CFLAGS) -c -o $@ $<
 

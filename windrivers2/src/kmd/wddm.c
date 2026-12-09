@@ -169,6 +169,11 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 /* The framebuffer asked of ramfb (osvgpu_wddm_ramfb.inc). */
 #define OSVGPU_WDDM_POST_TARGET_WIDTH 1280u
 #define OSVGPU_WDDM_POST_TARGET_HEIGHT 800u
+/* Card #597: let a parsed NVIDIA (NVDA) GPFIFO list reach the channel. Off
+ * until the channel has NVIDIA's engine objects (card #598). */
+#ifndef OSVGPU_INTERNAL_NVUMD_SUBMIT
+#define OSVGPU_INTERNAL_NVUMD_SUBMIT 0
+#endif
 /* Claim GPU virtual addressing and GPU-MMU (D3D12 step 1, card #26). */
 #ifndef OSVGPU_INTERNAL_GPUMMU
 #define OSVGPU_INTERNAL_GPUMMU 0
@@ -804,6 +809,8 @@ typedef struct osvgpu_wddm_adapter {
 #endif
     /* SubmitCommandVirtual, under graphics_submit_lock. */
     ULONG gpuva_virtual_submits, gpuva_virtual_refusals;
+    ULONG gpuva_nvumd_parsed_entries; /* last NVDA parse (card #597) */
+    ULONG gpuva_nvumd_multi_refusals; /* NVDA packets of >1 connection */
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
 #endif
 } osvgpu_wddm_adapter;
@@ -11976,6 +11983,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
         /* SubmitCommandVirtual can run above PASSIVE_LEVEL, so its counts
          * are recorded here. */
         const osvgpu_wddm_adapter *adapter = context->device->adapter;
+        osvgpu_wddm_record_qword(L"GpuVaNvumdParsedEntriesTrace",
+                                 adapter->gpuva_nvumd_parsed_entries);
+        osvgpu_wddm_record_qword(L"GpuVaNvumdMultiConnectionTrace",
+                                 adapter->gpuva_nvumd_multi_refusals);
         osvgpu_wddm_record_qword(L"GpuVaVirtualSubmitTrace",
                                  adapter->gpuva_virtual_submits);
         osvgpu_wddm_record_qword(L"GpuVaVirtualRefusedTrace",
