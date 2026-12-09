@@ -53,6 +53,7 @@ Vulkan	vkGetDeviceInternalHandleNV
 Vulkan	vkGetPhysicalDeviceInternalHandleNV
 Vulkan	vkGetQueueInternalHandleNV
 WDDM	Ada compute class bind on WDDM process channels
+WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies
 WDDM	NVIDIA 539.72 UMDRIVERPRIVATE adapter query
 WDDM	NVIDIA NVDA submission parser
