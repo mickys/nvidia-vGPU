@@ -200,6 +200,17 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #if OSVGPU_INTERNAL_COMPUTE_BIND && !OSVGPU_INTERNAL_GPUMMU
 #error OSVGPU_INTERNAL_COMPUTE_BIND needs OSVGPU_INTERNAL_GPUMMU
 #endif
+/* Card #606: with the compute bind, a virtual channel also gets an
+ * AMPERE_DMA_COPY_B object bound on subchannel 4, where NVIDIA's CUDA library
+ * sends copy-engine methods without a SET_OBJECT (osvgpu_wddm_alloc_virtual_ce).
+ * On by default with OSVGPU_INTERNAL_COMPUTE_BIND; 0 only for the replay's
+ * revert control. */
+#ifndef OSVGPU_INTERNAL_VIRTUAL_CE
+#define OSVGPU_INTERNAL_VIRTUAL_CE OSVGPU_INTERNAL_COMPUTE_BIND
+#endif
+#if OSVGPU_INTERNAL_VIRTUAL_CE && !OSVGPU_INTERNAL_COMPUTE_BIND
+#error OSVGPU_INTERNAL_VIRTUAL_CE needs OSVGPU_INTERNAL_COMPUTE_BIND
+#endif
 /* Card #603: a CUDA context's other connections each get a channel of their
  * own in the process's TSG, and an NVDA packet's entry k goes to channel k.
  * Off: a packet of more than one connection is refused (card #597). */
@@ -526,6 +537,16 @@ typedef struct osvgpu_wddm_compute_channel {
     ULONG compute_bind_value;  /* the semaphore word it read last */
     ULONG compute_bind_polls;
 #endif
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+    /* The channel's AMPERE_DMA_COPY_B object (card #606): its handle, kept
+     * once given; whether the channel has it now (OSVGPU_VIRTUAL_CE_*); the
+     * copy-engine instance the host took (OSVGPU_VIRTUAL_CE_NO_INSTANCE if
+     * none) and the last answer. Cleared with copy_state. */
+    ULONG ce_handle;
+    ULONG ce_state;
+    ULONG ce_instance;
+    ULONG ce_status;
+#endif
 #endif
     ULONG userd_handle;
     ULONG gpfifo_handle;
@@ -688,6 +709,11 @@ typedef struct osvgpu_wddm_adapter {
     struct osvgpu_wddm_allocation *nvenc_buffers[OSVGPU_ESCAPE_NVENC_BUFFERS];
     ULONG ce_work_token;
     volatile LONG ce_busy;
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+    /* The copy-engine instance the host last took for a virtual channel's
+     * copy object (card #606); the next channel asks for it first. */
+    ULONG virtual_ce_hint;
+#endif
     ULONG d16_queued; /* Includes the active head. Protected by graphics_submit_lock. */
     osvgpu_wddm_allocation *d16_active_source, *d16_active_destination;
     BOOLEAN copy_complete;
@@ -4430,10 +4456,81 @@ enum {
 #define OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET 0x300u
 #define OSVGPU_VIRTUAL_COMPUTE_PAYLOAD 0x600c0b1du
 
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+/* The copy object on subchannel 4 (card #606). NVIDIA's library sends
+ * AMPERE_DMA_COPY_B methods there without a SET_OBJECT (subchannel 4 is
+ * NVA06F_SUBCHANNEL_COPY_ENGINE, cla06fsubch.h). The host's RM takes a copy
+ * object under a channel only for a copy engine on that channel's runlist (the
+ * GR runlist here, so a GRCE): any other instance is refused with
+ * NV_ERR_INVALID_STATE (535 kernel_fifo_gm107.c kfifoRunlistSetId), and which
+ * instance that is is not known in the guest. So the instances are asked in
+ * turn, version 0 (engineType is the instance, kernel_ce_context.c), starting
+ * with the one the host last took; the first it takes is kept. All refused:
+ * the channel keeps compute only, and the host is not asked again for it.
+ * After a lost reply nothing more is asked. The object goes with its channel.
+ * Under escape_mutex. */
+enum {
+    OSVGPU_VIRTUAL_CE_NONE = 0,
+    OSVGPU_VIRTUAL_CE_BOUND,
+    OSVGPU_VIRTUAL_CE_REFUSED,
+};
+#define OSVGPU_VIRTUAL_CE_SUBCHANNEL 4u
+#define OSVGPU_VIRTUAL_CE_INSTANCES OSVGPU_VIRTUAL_CE_MAX_INSTANCE
+#define OSVGPU_VIRTUAL_CE_NO_INSTANCE 0xffffffffu
+
+static NTSTATUS osvgpu_wddm_alloc_virtual_ce(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_compute_channel *state)
+{
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    if (state->ce_state == OSVGPU_VIRTUAL_CE_BOUND)
+        return STATUS_SUCCESS;
+    if (state->ce_state == OSVGPU_VIRTUAL_CE_REFUSED)
+        return STATUS_NOT_SUPPORTED;
+    if (adapter->rpc_poisoned || adapter->message_page == NULL ||
+        state->channel_handle == 0)
+        return STATUS_DEVICE_NOT_READY;
+    state->ce_instance = OSVGPU_VIRTUAL_CE_NO_INSTANCE;
+    if (state->ce_handle == 0)
+        state->ce_handle = osvgpu_wddm_compute_handle(adapter);
+    if (state->ce_handle == 0) {
+        state->ce_state = OSVGPU_VIRTUAL_CE_REFUSED;
+        state->ce_status = (ULONG)STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (ULONG k = 0; k < OSVGPU_VIRTUAL_CE_INSTANCES; ++k) {
+        const ULONG instance = (adapter->virtual_ce_hint + k) %
+            OSVGPU_VIRTUAL_CE_INSTANCES;
+        const ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+        if (osvgpu_encode_alloc_ce_isolated(adapter->message_page, PAGE_SIZE,
+                state->channel_handle, state->ce_handle, instance,
+                sequence) != OSVGPU_OK) {
+            status = STATUS_DATA_ERROR;
+            break;
+        }
+        KeMemoryBarrier();
+        status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_OBJECT,
+            OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+        state->ce_status = (ULONG)status;
+        if (NT_SUCCESS(status)) {
+            state->ce_state = OSVGPU_VIRTUAL_CE_BOUND;
+            state->ce_instance = instance;
+            adapter->virtual_ce_hint = instance;
+            return STATUS_SUCCESS;
+        }
+        if (adapter->rpc_poisoned)
+            return status;
+    }
+    state->ce_state = OSVGPU_VIRTUAL_CE_REFUSED;
+    state->ce_status = (ULONG)status;
+    return status;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_bind_virtual_compute(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_compute_channel *state)
 {
-    uint32_t push[2u + OSVGPU_HOST_SEMA_DWORDS];
+    uint32_t push[4u + OSVGPU_HOST_SEMA_DWORDS];
     uint32_t sema_entry[2], entry[2];
     uint32_t next_put;
     ULONG value = 0, attempt;
@@ -4450,19 +4547,33 @@ static NTSTATUS osvgpu_wddm_bind_virtual_compute(osvgpu_wddm_adapter *adapter,
         state->push_page == NULL || adapter->bar0 == NULL ||
         adapter->rpc_poisoned)
         return STATUS_DEVICE_NOT_READY;
+    ULONG words = 2u; /* the SET_OBJECTs before the release */
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+    /* The copy object first; a refusal leaves the bind as for compute only. */
+    (void)osvgpu_wddm_alloc_virtual_ce(adapter, state);
+    if (adapter->rpc_poisoned)
+        return STATUS_DEVICE_NOT_READY;
+#endif
     const ULONGLONG value_va =
         state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET;
     push[0] = 0x20010000u | (OSVGPU_VIRTUAL_COMPUTE_SUBCHANNEL << 13); /* SET_OBJECT */
     push[1] = OSVGPU_ADA_COMPUTE_A;
-    if (osvgpu_encode_graphics_fence(push + 2, sema_entry) != OSVGPU_OK ||
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+    if (state->ce_state == OSVGPU_VIRTUAL_CE_BOUND) {
+        push[words++] = 0x20010000u | (OSVGPU_VIRTUAL_CE_SUBCHANNEL << 13);
+        push[words++] = OSVGPU_AMPERE_DMA_COPY_B;
+    }
+#endif
+    const ULONG dwords = words + OSVGPU_HOST_SEMA_DWORDS;
+    if (osvgpu_encode_graphics_fence(push + words, sema_entry) != OSVGPU_OK ||
         (value_va >> 32) > 0xffu ||
         osvgpu_encode_gpfifo_entry(
             state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET,
-            RTL_NUMBER_OF(push), entry) != OSVGPU_OK)
+            dwords, entry) != OSVGPU_OK)
         return STATUS_DEVICE_PROTOCOL_ERROR;
-    push[3] = (ULONG)(value_va >> 32);
-    push[4] = (ULONG)value_va;
-    push[5] = OSVGPU_VIRTUAL_COMPUTE_PAYLOAD;
+    push[words + 1u] = (ULONG)(value_va >> 32);
+    push[words + 2u] = (ULONG)value_va;
+    push[words + 3u] = OSVGPU_VIRTUAL_COMPUTE_PAYLOAD;
 
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
     PUCHAR userd = state->userd_page;
@@ -4475,7 +4586,8 @@ static NTSTATUS osvgpu_wddm_bind_virtual_compute(osvgpu_wddm_adapter *adapter,
     }
     PUCHAR page = state->push_page;
     *(volatile ULONG *)(page + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) = 0;
-    RtlCopyMemory(page + OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, push, sizeof(push));
+    RtlCopyMemory(page + OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, push,
+        dwords * sizeof(push[0]));
     RtlCopyMemory((PUCHAR)state->gpfifo_page + (SIZE_T)gp_put * sizeof(entry),
         entry, sizeof(entry));
     KeMemoryBarrier();
@@ -10745,6 +10857,9 @@ static NTSTATUS osvgpu_wddm_destroy_channel(osvgpu_wddm_process *process,
 #if OSVGPU_INTERNAL_COMPUTE_BIND
         state->compute_bind = 0;
 #endif
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+        state->ce_state = 0;
+#endif
 #endif
     }
     while (state == &process->compute &&
@@ -10888,8 +11003,9 @@ static NTSTATUS osvgpu_wddm_nvumd_open_connections(osvgpu_wddm_process *process,
     InsertTailList(&process->nvumd_connections, &block->link);
     for (ULONG k = 0; k < others && NT_SUCCESS(status); ++k) {
         osvgpu_wddm_compute_channel *state = &block->extra[k];
-        /* Eight handles a channel, none given back (compute_handle). */
-        if (adapter->compute_handle_sequence > 0xffffu - 8u) {
+        /* Eight handles a channel, nine with its copy object (card #606),
+         * none given back (compute_handle). */
+        if (adapter->compute_handle_sequence > 0xffffu - 9u) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
@@ -12530,6 +12646,18 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
                                  adapter->gpuva_virtual_refusals);
         osvgpu_wddm_record_qword(L"GpuVaVirtualRefusalTrace",
                                  adapter->gpuva_virtual_refusal);
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+        /* Card #606: the copy-engine instance the host took for the
+         * process's channel (0xffffffff if none) << 32 | its last answer. */
+        {
+            const osvgpu_wddm_compute_channel *channel =
+                &context->virtual_process->virtual_channel;
+            osvgpu_wddm_record_qword(L"GpuVaVirtualCopyEngineTrace",
+                ((ULONGLONG)(channel->ce_state == OSVGPU_VIRTUAL_CE_BOUND ?
+                    channel->ce_instance : OSVGPU_VIRTUAL_CE_NO_INSTANCE) << 32) |
+                channel->ce_status);
+        }
+#endif
 #if OSVGPU_INTERNAL_VIRTUAL_FAULTS
         /* Card #604: channel errors reported << 32 | heads past the deadline;
          * the notifier's info32 | info16 << 32 | status << 48 and the head's
@@ -17252,6 +17380,9 @@ static VOID osvgpu_wddm_channel_freed(osvgpu_wddm_compute_channel *state)
     state->copy_state = 0;
 #if OSVGPU_INTERNAL_COMPUTE_BIND
     state->compute_bind = 0;
+#endif
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+    state->ce_state = 0;
 #endif
 #endif
 }

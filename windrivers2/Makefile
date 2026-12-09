@@ -343,6 +343,24 @@ $(BUILD)/test_wddm_virtual_compute_bind.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_
 	  $(BUILD)/c6-virtual-bind.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Revert control for card #606: the compute-bind suite with the copy object
+# on subchannel 4 left out (OSVGPU_INTERNAL_VIRTUAL_CE=0) but expected. It
+# must fail at the first copy-engine case.
+.PHONY: test-wddm-virtual-ce-revert
+test-wddm-virtual-ce-revert: $(BUILD)/test_wddm_virtual_ce_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_ce_revert.log 2>&1; then \
+	  echo "revert control passed: the copy-engine cases do not detect the change"; exit 1; fi
+	grep -q '^virtual copy engine: GRCE instance 0' $(BUILD)/test_wddm_virtual_ce_revert.log
+	if grep -q '^virtual copy engine cases passed' $(BUILD)/test_wddm_virtual_ce_revert.log; then exit 1; fi
+	echo "copy-engine revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_ce_revert.log)"
+
+C6_VIRTUAL_CE_REVERT_CFLAGS = $(C6_VIRTUAL_BIND_CFLAGS) -UOSVGPU_INTERNAL_VIRTUAL_CE -DOSVGPU_INTERNAL_VIRTUAL_CE=0 -DOSVGPU_TEST_EXPECT_VIRTUAL_CE=1
+$(BUILD)/test_wddm_virtual_ce_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_CE_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-ce-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-ce-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # The compute-bind suite with the card #601 switch on
 # (OSVGPU_INTERNAL_NVUMD_SUBMIT): NVIDIA's single-connection NVDA list goes onto
 # the process channel after the bind, then the fence

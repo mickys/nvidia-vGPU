@@ -291,6 +291,9 @@ static ULONG rung_log[64];
  * ADA_COMPUTE_A on subchannel 1, then a release) when its doorbell rings with
  * the bind as the newest GPFIFO entry, and counts the binds it ran. */
 static UINT compute_binds;
+/* Card #606: binds that also put AMPERE_DMA_COPY_B on subchannel 4, each
+ * checked against the host's copy object under that channel. */
+static UINT ce_binds;
 static BOOLEAN stand_in_bind_on(osvgpu_wddm_compute_channel *state, ULONG token)
 {
     if (state->work_token != token || state->push_page == NULL)
@@ -301,14 +304,30 @@ static BOOLEAN stand_in_bind_on(osvgpu_wddm_compute_channel *state, ULONG token)
         OSVGPU_USERD_GPPUT_OFF);
     const ULONG *last = (const ULONG *)state->gpfifo_page +
         2u * ((put + OSVGPU_CHANNEL_ENTRIES - 1u) % OSVGPU_CHANNEL_ENTRIES);
-    uint32_t entry_words[2];
+    uint32_t entry_words[2], ce_entry_words[2];
     CHECK(osvgpu_encode_gpfifo_entry(state->push_gpu_va +
         OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, 7, entry_words) == OSVGPU_OK);
+    CHECK(osvgpu_encode_gpfifo_entry(state->push_gpu_va +
+        OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, 9, ce_entry_words) == OSVGPU_OK);
+    const BOOLEAN ce = last[0] == ce_entry_words[0] && last[1] == ce_entry_words[1];
     if (state->compute_bind != OSVGPU_VIRTUAL_COMPUTE_NONE ||
-        last[0] != entry_words[0] || last[1] != entry_words[1])
+        (!ce && (last[0] != entry_words[0] || last[1] != entry_words[1])))
         return TRUE;
-    CHECK(words[0] == 0x20012000u && words[1] == 0xc9c0u &&
-          words[3] == (ULONG)((state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) >> 32) &&
+    CHECK(words[0] == 0x20012000u && words[1] == 0xc9c0u);
+    if (ce) {
+        /* SET_OBJECT 0xc7b5 on subchannel 4, of an object the host has
+         * under this channel. */
+        ULONG objects = 0;
+        CHECK(words[2] == 0x20018000u && words[3] == OSVGPU_AMPERE_DMA_COPY_B);
+        for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+            objects += host_objects[i].kind == HOST_CLASS &&
+                host_objects[i].hclass == OSVGPU_AMPERE_DMA_COPY_B &&
+                host_objects[i].channel == state->channel_handle;
+        CHECK(objects == 1);
+        words += 2;
+        ++ce_binds;
+    }
+    CHECK(words[3] == (ULONG)((state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) >> 32) &&
           words[4] == (ULONG)(state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) &&
           words[5] == OSVGPU_VIRTUAL_COMPUTE_PAYLOAD && !(words[6] & (1u << 20)));
     *(volatile ULONG *)((PUCHAR)state->push_page +

@@ -109,6 +109,28 @@ static void gpu_run(const osvgpu_wddm_compute_channel *state)
 #define BIND_ENTRIES 0u
 #endif
 
+/* Card #606's expectation: a channel with the compute bind also gets its copy
+ * object on subchannel 4. The kernel switch sets it; the revert control
+ * builds the kernel with the switch off and this at 1, and must fail. */
+#ifndef OSVGPU_TEST_EXPECT_VIRTUAL_CE
+#define OSVGPU_TEST_EXPECT_VIRTUAL_CE OSVGPU_INTERNAL_VIRTUAL_CE
+#endif
+/* The bind segment's length: the SET_OBJECTs, then the release. */
+#define BIND_DWORDS ((OSVGPU_TEST_EXPECT_VIRTUAL_CE ? 4u : 2u) + OSVGPU_HOST_SEMA_DWORDS)
+
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+/* AMPERE_DMA_COPY_B objects the stand-in host has under a channel. */
+static ULONG ce_objects_on(const osvgpu_wddm_compute_channel *state)
+{
+    ULONG n = 0;
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        n += host_objects[i].kind == HOST_CLASS &&
+            host_objects[i].hclass == OSVGPU_AMPERE_DMA_COPY_B &&
+            host_objects[i].channel == state->channel_handle;
+    return n;
+}
+#endif
+
 static ULONG gp_put_of(const osvgpu_wddm_compute_channel *state)
 {
     return *(const ULONG *)((PUCHAR)state->userd_page + OSVGPU_USERD_GPPUT_OFF);
@@ -824,6 +846,101 @@ static void virtual_copy(void)
 #include "test_wddm_virtual_probe_cases.inc"
 #endif
 
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+/* Card #606: the channel's AMPERE_DMA_COPY_B object, asked of the host when
+ * the channel is made and bound on subchannel 4 in the compute bind's
+ * segment. The host takes only its GRCE instance; with none, the channel
+ * keeps compute alone and its contexts work as before. */
+static void virtual_copy_engine(void)
+{
+    osvgpu_wddm_context *context, *other;
+    osvgpu_wddm_submit_packet reset_packet;
+
+    virtual_adapter();
+    virtual_device_count = 0;
+    compute_binds = ce_binds = 0;
+    osvgpu_wddm_process *a = new_process(0x900, FALSE);
+    vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
+    osvgpu_wddm_device *device = new_device(a);
+    memset(&reset_packet, 0, sizeof(reset_packet));
+    reset_packet.compute_channel = &a->virtual_channel;
+
+    printf("virtual copy engine: GRCE instance 0\n");
+    CHECK(open_context(device, TRUE, &context) == STATUS_SUCCESS);
+    CHECK(host_ce_asks == 1 && ce_objects_on(&a->virtual_channel) == 1 &&
+          compute_binds == 1 && ce_binds == 1 &&
+          gp_put_of(&a->virtual_channel) == 1);
+    write_commands(0x10, 8, 0xc0de0900u);
+    CHECK(submit(context, VIRTUAL_VA + 0x10, 32, 401) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0900u);
+    tick();
+    fences_are(401, 401);
+    /* Another context on the channel asks nothing; its destroy records the
+     * instance and the host's answer. */
+    ULONG calls = host_calls;
+    CHECK(open_context(device, TRUE, &other) == STATUS_SUCCESS &&
+          host_calls == calls);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS &&
+          traced_value(L"GpuVaVirtualCopyEngineTrace") == 0);
+
+    /* A channel made again, on a host whose GRCE is instance 3: 0 to 2 are
+     * refused, 3 is kept, and the next channel asks for 3 first. */
+    CHECK(osvgpu_wddm_quiesce_scheduled_channel(&adapter, &reset_packet) == STATUS_SUCCESS);
+    CHECK(!ce_objects_on(&a->virtual_channel));
+    host_grce_instance = 3;
+    ULONG asks = host_ce_asks;
+    CHECK(open_context(device, TRUE, &other) == STATUS_SUCCESS);
+    CHECK(host_ce_asks == asks + 4u && ce_objects_on(&a->virtual_channel) == 1 &&
+          compute_binds == 2 && ce_binds == 2 && !adapter.rpc_poisoned);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS &&
+          traced_value(L"GpuVaVirtualCopyEngineTrace") == (3ull << 32));
+    CHECK(osvgpu_wddm_quiesce_scheduled_channel(&adapter, &reset_packet) == STATUS_SUCCESS);
+    asks = host_ce_asks;
+    CHECK(open_context(device, TRUE, &other) == STATUS_SUCCESS);
+    CHECK(host_ce_asks == asks + 1u && ce_binds == 3);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+
+    /* No GRCE: all ten refused. The compute bind goes alone, the context is
+     * given out and runs work, and the host is not asked again for the
+     * channel. */
+    printf("virtual copy engine: refused\n");
+    CHECK(osvgpu_wddm_quiesce_scheduled_channel(&adapter, &reset_packet) == STATUS_SUCCESS);
+    host_grce_instance = HOST_NO_GRCE;
+    asks = host_ce_asks;
+    CHECK(open_context(device, TRUE, &other) == STATUS_SUCCESS);
+    CHECK(host_ce_asks == asks + 10u && !ce_objects_on(&a->virtual_channel) &&
+          compute_binds == 4 && ce_binds == 3 && !adapter.rpc_poisoned &&
+          adapter.graphics_accepting_submissions &&
+          gp_put_of(&a->virtual_channel) == 1);
+    write_commands(0x10, 8, 0xc0de0a00u);
+    CHECK(submit(other, VIRTUAL_VA + 0x10, 32, 402) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(8, 0xc0de0a00u);
+    tick();
+    fences_are(402, 402);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS &&
+          traced_value(L"GpuVaVirtualCopyEngineTrace") ==
+              ((0xffffffffull << 32) | (ULONG)STATUS_UNSUCCESSFUL));
+    calls = host_calls;
+    CHECK(open_context(device, TRUE, &other) == STATUS_SUCCESS &&
+          host_calls == calls);
+    CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
+    host_grce_instance = 0;
+
+    /* Teardown: the object went with its channel. */
+    CHECK(osvgpu_wddm_destroy_context(context) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, a) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device->process);
+    for (ULONG kind = HOST_VAS; kind <= HOST_CLASS; ++kind)
+        CHECK(!host_count(kind));
+    CHECK(!adapter.gpuva_handles && !mutex_depth && !locks);
+    puts("virtual copy engine cases passed: AMPERE_DMA_COPY_B on subchannel 4 "
+         "with the compute bind, the host's GRCE found in turn and asked first "
+         "next time, all refused leaves compute working, freed with the channel");
+}
+#endif
+
 #include "test_wddm_virtual_connections.inc"
 
 #include "test_wddm_virtual_faults.inc"
@@ -1119,8 +1236,7 @@ static void virtual_submission(void)
               put >= BIND_ENTRIES &&
               bind_at == a->virtual_channel.push_gpu_va +
                   OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET &&
-              (ring[1] >> OSVGPU_GPFIFO_LENGTH_SHIFT) ==
-                  2u + OSVGPU_HOST_SEMA_DWORDS);
+              (ring[1] >> OSVGPU_GPFIFO_LENGTH_SHIFT) == BIND_DWORDS);
         const UINT binds = compute_binds;
 #endif
         printf("nvumd switch-on: single-connection packet\n");
@@ -1469,6 +1585,9 @@ static void virtual_submission(void)
     virtual_overlap_probe();
 #endif
     virtual_copy();
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    virtual_copy_engine();
+#endif
     virtual_faults();
 #if OSVGPU_TEST_EXPECT_NVUMD_CONNECTIONS
     virtual_connections();
