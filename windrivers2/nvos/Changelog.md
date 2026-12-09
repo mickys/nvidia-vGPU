@@ -1,3 +1,15 @@
+## Offline vendor paging-fence wait review reopened (card #607) (2026-12-09T18:57:35Z)
+
+The owner reopened the offline vendor-wait investigation. The worker found no reference capture in tmp/runs. The c03 partb605-m1 trace records pointers instead of the wait arrays. Under the owner ruling, the stock NVIDIA guest driver cannot run on these guests, so there is no reference stack.
+
+Static analysis of the vendor UMD traces #104 to residency caller 0x1804419e8. The UMD keeps the maximum of the old fence at allocation+0x2c8 and the residency output, then the maximum of that value and the map output (0x1804419f0 and 0x180441c90). Callback 0x180442dd0 either raises the device wait target at +0x640 or checks CPU-visible completion and waits if work is outstanding. The #106 packet matches wait builder 0x18042a0c5.
+
+All 18 c03 mappings use paging queue 0x40000140 (sync 0x40000100), and two paging queues share the device. None of the 440 archived memory spans covers the object or fence-target arrays for #106. There is no CPU wait between #105 and #106, so the already-completed fast path remains possible. The direct callback site requires an intervening null-allocation map and is excluded. Six indirect sites remain.
+
+The existing trace cannot tie #106 to allocation 0x40000bc0, so the vendor wait convention remains unverified. The worker will scope a capture on our stack that records the residency allocation list, the full map output with PagingFenceValue, and the #106 arrays. The capture would stop at the first SubmitCommand family call before it enters the KMD. It requires review before any run. This investigation was offline. Driver and test code are unchanged. The Xid hold remains in place. Full CUDA testing and cuda-compute remain blocked.
+
+Retained project trace: tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log, events #104–#106. Static-analysis findings are attributed to the #607 worker.
+
 ## Mapping diagnostic reports its exit status to the runner (card #607) (`bb1af9f9d`, 2026-12-09T15:40:48+02:00)
 
 Queue #607/13 (71cde407, tree d271cf6e) passed gate-20261209T132726Z-d0ff22cd, and review d271cf6e/1 was accepted. Main bb1af9f9d (tree 82ab09db82f59783863e5b6841efdb3824ffe3e4) passed gate-20261209T134107Z-88fa1ccd. Every path now ends with EXIT <code>, with EXIT 1 on failure. This satisfies the final-line rule in rounds-core verdict.rs:62–65. Test behavior is unchanged and the manifest change is comments only.
@@ -18,7 +30,7 @@ Residency: c03 #104 called MakeResident with CantTrimFurther=1 and returned PEND
 
 Ordering: residency and map share paging queue 0x40000140. WDDM 2.x holds dependent work until the monitored fence is signaled, and the fixed-map RPC waits for the RM reply. The review found no demonstrated ordering defect. Copy-engine translation visibility at fault time remains unconfirmed.
 
-The offline evidence is exhausted. The cause of Xid 31 (CE0 FAULT_PDE at 0x500c1a000) remains undetermined. The remaining discriminator would be a native run that drives copy-engine translation with v2 tracing. That run remains on hold because it would deliberately reproduce a host MMU fault. Full CUDA testing remains on hold and cuda-compute remains blocked. The exit-marker fix merged as bb1af9f9d and passed its main gate.
+That offline review exhausted the evidence it examined. The cause of Xid 31 (CE0 FAULT_PDE at 0x500c1a000) remains undetermined. A native run driving copy-engine translation with v2 tracing remains on hold because it would deliberately reproduce a host MMU fault. Full CUDA testing remains on hold and cuda-compute remains blocked. The exit-marker fix merged as bb1af9f9d and passed its main gate.
 
 [NVIDIA public R535 tag 535.104.05](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/535.104.05) · [Microsoft WDDM device paging queues](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/device-paging-queues)
 
