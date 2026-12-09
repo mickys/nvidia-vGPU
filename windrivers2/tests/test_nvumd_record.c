@@ -59,6 +59,26 @@ static void check_fields(const uint8_t *r)
         if (osvgpu_nvumd_get32(r, 0x9959 + i * 4) == 0xc9c0)
             compute = 0xc9c0;
     }
+    {
+        /* Card #595: device name (UTF-16 at 0xab77) and total memory (u64 at
+         * 0x9925); the miniport reports 6 GiB and has no name from the host. */
+        static const char name[] = "NVIDIA RTX 6000 Ada-6Q";
+        char got[64];
+        uint64_t memory;
+        for (i = 0; i < 63; ++i) {
+            const unsigned lo = r[0xab77 + i * 2], hi = r[0xab77 + i * 2 + 1];
+            got[i] = hi == 0 && lo < 0x80 ? (char)lo : '?';
+            if (lo == 0 && hi == 0)
+                break;
+        }
+        got[i] = '\0';
+        memcpy(&memory, r + 0x9925, sizeof(memory));
+        printf("case nvumd record device: name=\"%s\" memory=0x%llx\n", got,
+               (unsigned long long)memory);
+        check("device name", strcmp(got, name) == 0, 1);
+        check("total memory", (unsigned long)(memory >> 20), 6ul * 1024);
+        check("total memory low bits", (unsigned long)(memory & 0xfffff), 0);
+    }
     printf("case nvumd record fields: arch=0x%x impl=0x%x nodes=%u type=%u hwqueue=%u "
            "flags=0x%x gpus=%u classes=%u compute=0x%x\n",
            (unsigned)osvgpu_nvumd_get32(r, 0xe8), (unsigned)osvgpu_nvumd_get32(r, 0xec),
@@ -139,6 +159,8 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     memset(expected, 0xa5, OSVGPU_NVUMD_RECORD_BYTES);
     osvgpu_nvumd_record_fill(expected);
+    osvgpu_nvumd_record_set_device(expected, "NVIDIA RTX 6000 Ada-6Q",
+                                   6ull * 1024 * 1024 * 1024);
     if (argc > 1 && strcmp(argv[1], "--kernel") == 0) {
         run_kernel(record, expected);
     } else {
@@ -146,10 +168,11 @@ int main(int argc, char **argv)
         check_fields(expected);
         for (i = 0; i < OSVGPU_NVUMD_RECORD_BYTES; ++i)
             nonzero += expected[i] != 0;
-        /* 13 in the 5 header words, 8 in the 7 single fields and 17 in the
-         * 9 classes; their zero bytes do not count. */
+        /* 13 in the 5 header words, 8 in the 7 single fields, 17 in the
+         * 9 classes, 22 in the device name and 2 in the total memory; their
+         * zero bytes do not count. */
         printf("case nvumd record builder: nonzero bytes=%u\n", nonzero);
-        check("builder nonzero bytes", nonzero, 38);
+        check("builder nonzero bytes", nonzero, 62);
     }
     printf("RESULT nvumd record %s\n", failures ? "FAIL" : "PASS");
     printf("EXIT %d\n", failures ? 1 : 0);

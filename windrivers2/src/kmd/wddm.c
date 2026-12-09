@@ -167,6 +167,9 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #define OSVGPU_EDID_PIXEL_RATE 40000000u
 #define OSVGPU_EDID_VSYNC_PERIOD_100NS 165792ll
 #include "osvgpu_wddm_modes.inc"
+/* The frame buffer the miniport reports: the local-memory segment and the
+ * total memory in NVIDIA's adapter record (card #595). */
+#define OSVGPU_WDDM_FRAMEBUFFER_BYTES (6ull * 1024 * 1024 * 1024)
 /* The framebuffer asked of ramfb (osvgpu_wddm_ramfb.inc). */
 #define OSVGPU_WDDM_POST_TARGET_WIDTH 1280u
 #define OSVGPU_WDDM_POST_TARGET_HEIGHT 800u
@@ -6683,6 +6686,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
          * (card #594). It is written in place: it is too large for the
          * kernel stack. */
         osvgpu_nvumd_record_fill(query->pOutputData);
+        osvgpu_nvumd_record_set_device(query->pOutputData,
+            OSVGPU_NVUMD_DEVICE_NAME_FALLBACK, OSVGPU_WDDM_FRAMEBUFFER_BYTES);
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -7135,7 +7140,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     if (query->Type == DXGKQAITYPE_QUERYSEGMENT3) {
         DXGK_QUERYSEGMENTIN *in;
         DXGK_QUERYSEGMENTOUT3 *out;
-        const SIZE_T framebuffer_bytes = 6ull * 1024 * 1024 * 1024;
+        const SIZE_T framebuffer_bytes = OSVGPU_WDDM_FRAMEBUFFER_BYTES;
 
         if (query->pInputData == NULL ||
             query->InputDataSize < sizeof(*in) ||
@@ -7180,7 +7185,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         DXGK_QUERYSEGMENTOUT4 *out;
         DXGK_SEGMENTDESCRIPTOR4 *aperture;
         DXGK_SEGMENTDESCRIPTOR4 *local_memory;
-        const SIZE_T framebuffer_bytes = 6ull * 1024 * 1024 * 1024;
+        const SIZE_T framebuffer_bytes = OSVGPU_WDDM_FRAMEBUFFER_BYTES;
 
         if (query->pInputData == NULL ||
             query->InputDataSize < sizeof(*in) ||
@@ -9826,11 +9831,25 @@ done:
 
 static volatile LONG64 osvgpu_wddm_nvumd_unknown_escapes;
 
+#if OSVGPU_INTERNAL_GPUMMU
+/* Escape 0x01000113: the window nvcuda64 builds its own UVA heap over (it
+ * hands out addresses there itself, CPU address = GPU address). Its fixed
+ * reservations (0x5000000 .. 0x2_02800000) sit far below, so the top half of
+ * what the GPUVA layer maps is reserved for the heap; the miniport places no
+ * GPU addresses of its own, and VidMm tracks the heap's reservations. */
+#define OSVGPU_NVUMD_UVA_BASE (OSVGPU_GPUVA_LIMIT / 2)
+#define OSVGPU_NVUMD_UVA_LIMIT OSVGPU_GPUVA_LIMIT
+_Static_assert(OSVGPU_NVUMD_UVA_BASE < OSVGPU_NVUMD_UVA_LIMIT &&
+               OSVGPU_NVUMD_UVA_BASE % 0x10000ull == 0 &&
+               OSVGPU_NVUMD_UVA_LIMIT % 0x10000ull == 0,
+               "NVIDIA UVA heap window: ordered, 64 KiB aligned");
+#endif
+
 static NTSTATUS osvgpu_wddm_nvumd_escape(UCHAR *packet, ULONG bytes)
 {
 #if OSVGPU_INTERNAL_GPUMMU
-    const ULONGLONG floor = OSVGPU_GPUVA_FLOOR;
-    const ULONGLONG limit = OSVGPU_GPUVA_LIMIT;
+    const ULONGLONG floor = OSVGPU_NVUMD_UVA_BASE;
+    const ULONGLONG limit = OSVGPU_NVUMD_UVA_LIMIT;
 #else
     const ULONGLONG floor = 0;
     const ULONGLONG limit = 0;

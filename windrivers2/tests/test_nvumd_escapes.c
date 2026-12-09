@@ -8,6 +8,11 @@
 #include "osvgpu/umd_protocol.h"
 #endif
 
+/* The UVA heap window the GPU-MMU build reports (card #595): the top half of
+ * the 40-bit space the GPUVA layer maps. The default build reports none. */
+#define UVA_BASE (UINT64_C(1) << 39)
+#define UVA_LIMIT (UINT64_C(1) << 40)
+
 struct escape_case {
     const char *name;
     uint32_t id;
@@ -87,9 +92,14 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const struct escape_case *test = &cases[i];
         D3DKMT_ESCAPE request = {0};
+        uint8_t gpummu[sizeof(packet)];
+        const char *range = "";
         prepare(packet, test);
-        /* The native manifest uses the default build, without GPU-MMU. */
+        /* The default build answers the UVA query with no window, the
+         * GPU-MMU build with [UVA_BASE, UVA_LIMIT); either one passes and
+         * the line says which. */
         expected_reply(expected, test, 0, 0);
+        expected_reply(gpummu, test, UVA_BASE, UVA_LIMIT);
         request.hAdapter = adapter;
         request.hDevice = device;
         request.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
@@ -97,9 +107,19 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
         request.PrivateDriverDataSize = test->bytes;
         const uint32_t status = (uint32_t)D3DKMTEscape(&request);
         const uint32_t want = test->id == 0x0100ffff ? 0xc000000du : 0;
-        const int passed = status == want && !memcmp(packet, expected, test->bytes);
-        printf("ESCAPE %s %s status=0x%08x\n", test->name,
-               passed ? "PASS" : "FAIL", (unsigned)status);
+        int passed = status == want && !memcmp(packet, expected, test->bytes);
+        if (test->id == 0x01000113) {
+            if (passed) {
+                range = " range=invalid";
+            } else if (status == want && !memcmp(packet, gpummu, test->bytes)) {
+                passed = 1;
+                range = " range=gpummu";
+            } else {
+                range = " range=unexpected";
+            }
+        }
+        printf("ESCAPE %s %s status=0x%08x%s\n", test->name,
+               passed ? "PASS" : "FAIL", (unsigned)status, range);
         failed |= !passed;
     }
     return failed;
@@ -160,8 +180,8 @@ int main(void)
     uint8_t storage[0x185d];
     uint8_t *packet = storage + 1; /* Packet data need not be aligned. */
     uint8_t expected[0x185c];
-    const uint64_t floor = 0x10000;
-    const uint64_t limit = UINT64_C(1) << 40;
+    const uint64_t floor = UVA_BASE;
+    const uint64_t limit = UVA_LIMIT;
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const struct escape_case *test = &cases[i];
