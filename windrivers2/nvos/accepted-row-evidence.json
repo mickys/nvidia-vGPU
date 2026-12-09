@@ -8109,16 +8109,16 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 Part D run 2 verified the 1 GiB aperture with zero new host Xids. cuCtxCreate returned 999 after the driver refused RM control 0x00809909. Queue 607/18 merged as d8f407e7a and returns an in-band RM NOT_SUPPORTED reply for the exact run-2 form. The queue gate passed and one c02 run 3 was admitted. cuda-compute remains blocked pending cuCtxCreate=0. c03 remains running and quarantined. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 3 verified the NT-success, RM NOT_SUPPORTED reply on CUDA limit control 0x00809909. The library began teardown immediately and cuCtxCreate returned CUDA_ERROR_NOT_SUPPORTED (801). The probe exited 0, all 22 submits were accepted, and no new host Xid occurred. The proposed RM success reply goes through queue 607/19 and independent review before run 4. c02 shut off after the run, c03 remains running and quarantined, and cuda-compute remains blocked. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
         "fields": [
           "Blocked",
-          "nvumd-probe context creation returns CUDA_ERROR_UNKNOWN on c02",
+          "nvumd-probe context creation returns CUDA_ERROR_NOT_SUPPORTED on c02",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-d8f407e7a"
+          "./evidence.html#nvos-607-partd-run3"
         ]
       }
     },
