@@ -8061,7 +8061,7 @@
     {
       "api": "WDDM",
       "name": "NVIDIA CUDA context creation on nvumd-probe",
-      "description": "CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D.",
+      "description": "CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D. The #605 provisional escape replies merged in df54e7085. Native validation is pending, including whether the immediate 0x01000021 reply needs a bounded wait.",
       "carry": {
         "after": null,
         "order": 11,
@@ -8070,7 +8070,23 @@
           "Follow-up #605",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-601-second-submit"
+          "./evidence.html#nvos-df54e7085"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA provisional virtual-context escape replies",
+      "description": "GPU-MMU builds accept NVIDIA escapes 0x0200001E and 0x01000021 from a virtual context after strict 0x38-byte packet validation. The provisional success reply leaves the buffer unchanged, makes no host call, and records counters and first-call traces at context destroy. Default builds still refuse both escapes with 0xC000000D. Queue #605/1 (17346fb82, tree b7646dc6) passed gate-20261209T063632Z-7c6af808 and review b7646dc6/1 was accepted by R605. The reviewer noted that 0x01000021 may be a wait or flush. It returns immediately while semaphore payload 2 is still in flight. The next native run will determine whether a bounded wait is needed. CUDA context creation remains blocked pending that run.",
+      "carry": {
+        "after": null,
+        "order": 12,
+        "fields": [
+          "Offline pass",
+          "GPU-MMU only",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-df54e7085"
         ]
       }
     }

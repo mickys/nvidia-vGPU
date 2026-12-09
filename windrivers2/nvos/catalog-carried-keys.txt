@@ -61,6 +61,7 @@ WDDM	NVIDIA CUDA context creation on nvumd-probe
 WDDM	NVIDIA NVDA submission parser
 WDDM	NVIDIA host GR geometry in GPU-MMU builds
 WDDM	NVIDIA multi-connection channels per CUDA context
+WDDM	NVIDIA provisional virtual-context escape replies
 WDDM	NVIDIA real submit on nvumd-probe
 WDDM	NVIDIA virtual packet fault on host channel error
 WDDM	Same-boot driver restart
