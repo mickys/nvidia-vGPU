@@ -232,6 +232,21 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
         RtlCopyMemory(adapter->gpuva_error_snapshot,
             adapter->system_memory_page, sizeof(adapter->gpuva_error_snapshot));
 #endif
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    osvgpu_submit_history *history = &adapter->submit_history;
+    const ULONGLONG ordinal = history->count++;
+    history->records[ordinal % RTL_NUMBER_OF(history->records)] =
+        (osvgpu_submit_trace){
+            .ordinal = ordinal + 1, .fence_address = value_va,
+            .fence_id = packet->fence_id, .fence_value = fence_push[3],
+            .vas = state->vas_handle, .channel = state->channel_handle,
+            .work_token = state->work_token,
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+            .ce_object = state->ce_handle, .ce_instance = state->ce_instance,
+            .ce_state = state->ce_state,
+#endif
+        };
+#endif
     *userd_out = userd;
     *token_out = state->work_token;
     *next_out = next_put;

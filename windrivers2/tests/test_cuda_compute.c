@@ -37,7 +37,10 @@ static int succeeded(const char *api, int result)
     return result == 0;
 }
 
-#define CHECK(call) do { if (!succeeded(#call, (call))) goto cleanup; } while (0)
+#define CHECK(call) do { \
+    puts("calling " #call); \
+    if (!succeeded(#call, (call))) goto cleanup; \
+} while (0)
 #define LOAD(name, args) do { \
     name = (void *)GetProcAddress(driver, #name); \
     if (!name) { printf("missing export %s\n", #name); goto cleanup; } \
@@ -52,9 +55,13 @@ int main(void)
     uint32_t input = 35, output = 0;
     int device, pass = 0;
     char driver_path[MAX_PATH];
+    /* Make each completed stage available to the runner before the next API call. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+    puts("stage CUDA fixtures");
     DWORD length = GetFullPathNameA("nvcuda64.dll", MAX_PATH, driver_path, NULL);
     if (!length || length >= MAX_PATH || !stage_cubins() || !SetEnvironmentVariableA("CUDA_DEVICE_MAX_CONNECTIONS", "1"))
         goto cleanup;
+    puts("load CUDA driver");
     driver = LoadLibraryExA(driver_path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!driver) {
         printf("LoadLibrary error=%lu\n", GetLastError());
@@ -79,9 +86,18 @@ int main(void)
     printf("computed=%u\n", (unsigned)output);
     pass = output == input + 7;
 cleanup:
-    if (device_word && !succeeded("cuMemFree", cuMemFree_v2(device_word))) pass = 0;
-    if (module && !succeeded("cuModuleUnload", cuModuleUnload(module))) pass = 0;
-    if (context && !succeeded("cuCtxDestroy", cuCtxDestroy_v2(context))) pass = 0;
+    if (device_word) {
+        puts("calling cuMemFree");
+        if (!succeeded("cuMemFree", cuMemFree_v2(device_word))) pass = 0;
+    }
+    if (module) {
+        puts("calling cuModuleUnload");
+        if (!succeeded("cuModuleUnload", cuModuleUnload(module))) pass = 0;
+    }
+    if (context) {
+        puts("calling cuCtxDestroy");
+        if (!succeeded("cuCtxDestroy", cuCtxDestroy_v2(context))) pass = 0;
+    }
     if (driver) FreeLibrary(driver);
     printf("RESULT cuda compute %s\nEXIT %d\n", pass ? "PASS" : "FAIL", !pass);
     return !pass;

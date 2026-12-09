@@ -144,6 +144,11 @@ static NTSTATUS osvgpu_gpuva_unmap_run(osvgpu_gpuva_space *space,
     const ULONG memory = region->memory[page];
     NTSTATUS status = space->ops->unmap(space->context, region->reservation,
         memory, region->base + page * OSVGPU_GPUVA_PAGE_BYTES);
+#ifdef OSVGPU_TRACE_MAPPING
+    OSVGPU_TRACE_MAPPING(space->context, OsGpuUnmap,
+        region->base + page * OSVGPU_GPUVA_PAGE_BYTES, count,
+        region->reservation, memory, status);
+#endif
     if (!NT_SUCCESS(status))
         return status;
     RtlZeroMemory(&region->frame[page], count * sizeof(region->frame[0]));
@@ -151,7 +156,13 @@ static NTSTATUS osvgpu_gpuva_unmap_run(osvgpu_gpuva_space *space,
     --region->runs;
     --space->runs;
     ++space->unmaps;
-    return space->ops->release(space->context, memory);
+    status = space->ops->release(space->context, memory);
+#ifdef OSVGPU_TRACE_MAPPING
+    OSVGPU_TRACE_MAPPING(space->context, OsGpuRelease,
+        region->base + page * OSVGPU_GPUVA_PAGE_BYTES, count,
+        region->reservation, memory, status);
+#endif
+    return status;
 }
 
 static NTSTATUS osvgpu_gpuva_map_run(osvgpu_gpuva_space *space,
@@ -178,6 +189,11 @@ static NTSTATUS osvgpu_gpuva_map_run(osvgpu_gpuva_space *space,
     status = space->ops->map(space->context, region->reservation, memory,
         region->base + page * OSVGPU_GPUVA_PAGE_BYTES,
         count * OSVGPU_GPUVA_PAGE_BYTES);
+#ifdef OSVGPU_TRACE_MAPPING
+    OSVGPU_TRACE_MAPPING(space->context, OsGpuMap,
+        region->base + page * OSVGPU_GPUVA_PAGE_BYTES, count,
+        region->reservation, memory, status);
+#endif
     if (!NT_SUCCESS(status)) {
         (void)space->ops->release(space->context, memory);
         /* The exchange came back STATUS_DEVICE_PROTOCOL_ERROR: a changed

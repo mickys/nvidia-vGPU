@@ -236,6 +236,38 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #endif
 #if OSVGPU_INTERNAL_GPUMMU
 #include "osvgpu_wddm_gpummu.inc"
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+enum osvgpu_mapping_event { OsGpuMap = 1, OsGpuUnmap, OsGpuRelease };
+typedef struct osvgpu_mapping_record {
+    ULONGLONG ordinal, address, last_submit;
+    ULONG pages, vas, reservation, memory, fence, operation;
+    NTSTATUS status;
+    ULONG reserved;
+} osvgpu_mapping_record;
+
+typedef struct osvgpu_submit_trace {
+    ULONGLONG ordinal, fence_address;
+    ULONG fence_id, fence_value, vas, channel, work_token;
+    ULONG ce_object, ce_instance, ce_state;
+} osvgpu_submit_trace;
+
+typedef struct osvgpu_submit_history {
+    ULONG version, record_bytes;
+    ULONGLONG count;
+    osvgpu_submit_trace records[256];
+} osvgpu_submit_history;
+
+typedef struct osvgpu_mapping_history {
+    ULONG version, record_bytes;
+    ULONGLONG count;
+    osvgpu_mapping_record records[256];
+} osvgpu_mapping_history;
+
+static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
+    ULONGLONG address, ULONG pages, ULONG reservation, ULONG memory,
+    NTSTATUS status);
+#define OSVGPU_TRACE_MAPPING osvgpu_wddm_trace_mapping
+#endif
 #include "osvgpu_wddm_gpuva.inc"
 #endif
 #define OSVGPU_DXGK_DRIVERCAPS_WDDM1_2_BYTES 0x220u
@@ -888,6 +920,10 @@ typedef struct osvgpu_wddm_adapter {
 #if OSVGPU_INTERNAL_GPUMMU
     /* The mapping layer, under escape_mutex. */
     LIST_ENTRY gpuva_processes; /* whose updates it follows */
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    osvgpu_mapping_history mapping_history;
+    osvgpu_submit_history submit_history;
+#endif
     LIST_ENTRY gpuva_records; /* every process with a mapping record */
     ULONG gpuva_handles;        /* resource handles the spaces hold */
     ULONG gpuva_spaces;         /* host address spaces made */
@@ -1580,11 +1616,30 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
     InitializeObjectAttributes(&attributes, &path,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
                                NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &attributes, 0, NULL,
+    ACCESS_MASK access = KEY_SET_VALUE;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    const BOOLEAN durable = wcscmp(value, L"GpuVaMappingHistoryTrace") == 0 ||
+                            wcscmp(value, L"GpuVaFenceHistoryTrace") == 0;
+    if (durable)
+        access |= KEY_QUERY_VALUE;
+#endif
+    if (!NT_SUCCESS(ZwCreateKey(&key, access, &attributes, 0, NULL,
                                 REG_OPTION_NON_VOLATILE, NULL)))
         return;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    const NTSTATUS written = ZwSetValueKey(key, &value_name, 0, REG_BINARY,
+                                           (PVOID)data, data_bytes);
+    if (durable) {
+        const NTSTATUS result = NT_SUCCESS(written) ? ZwFlushKey(key) : written;
+        UNICODE_STRING result_name;
+        RtlInitUnicodeString(&result_name, wcscmp(value, L"GpuVaMappingHistoryTrace") == 0 ?
+            L"GpuVaMappingHistoryPersistStatus" : L"GpuVaFenceHistoryPersistStatus");
+        (void)ZwSetValueKey(key, &result_name, 0, REG_DWORD, (PVOID)&result, sizeof(result));
+    }
+#else
     (void)ZwSetValueKey(key, &value_name, 0, REG_BINARY, (PVOID)data,
                         data_bytes);
+#endif
     ZwClose(key);
 }
 #endif
@@ -1781,6 +1836,38 @@ static VOID osvgpu_wddm_export_va_history(osvgpu_wddm_adapter *adapter)
     ExFreePoolWithTag(copy, OSVGPU_WDDM_ALLOCATION_TAG);
 }
 
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* Copy under the respective writer locks. Issue registry writes at PASSIVE_LEVEL. */
+static void osvgpu_wddm_export_mapping_history(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_mapping_history *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*copy), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (copy == NULL)
+        return;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    RtlCopyMemory(copy, &adapter->mapping_history, sizeof(*copy));
+    osvgpu_wddm_escape_unlock(adapter);
+    copy->version = 1;
+    copy->record_bytes = sizeof(copy->records[0]);
+    if (copy->count != 0)
+        osvgpu_wddm_record_binary(L"GpuVaMappingHistoryTrace", copy, sizeof(*copy));
+    ExFreePoolWithTag(copy, OSVGPU_WDDM_ALLOCATION_TAG);
+    osvgpu_submit_history *submits = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*submits), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (submits == NULL)
+        return;
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    RtlCopyMemory(submits, &adapter->submit_history, sizeof(*submits));
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    submits->version = 1;
+    submits->record_bytes = sizeof(submits->records[0]);
+    if (submits->count != 0)
+        osvgpu_wddm_record_binary(L"GpuVaFenceHistoryTrace", submits, sizeof(*submits));
+    ExFreePoolWithTag(submits, OSVGPU_WDDM_ALLOCATION_TAG);
+}
+#endif
+
 static VOID osvgpu_wddm_graphics_timeout_worker(
     PDEVICE_OBJECT device_object, PVOID context)
 {
@@ -1791,6 +1878,9 @@ static VOID osvgpu_wddm_graphics_timeout_worker(
         &adapter->graphics_timeout_snapshot,
         sizeof(adapter->graphics_timeout_snapshot));
     osvgpu_wddm_export_va_history(adapter);
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    osvgpu_wddm_export_mapping_history(adapter);
+#endif
     /* Final adapter access. Stop and remove wait for the pending write. */
     InterlockedExchange(&adapter->graphics_timeout_work_pending, 0);
 }
@@ -4006,6 +4096,27 @@ static ULONG osvgpu_wddm_reserve_resource_handle(
     osvgpu_wddm_resource_handles *handles);
 static VOID osvgpu_wddm_release_resource_handle(
     osvgpu_wddm_resource_handles *handles, ULONG suffix);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* The mapping callbacks hold escape_mutex. Sample the queue fence under its
+ * own lock, then append to the adapter history while still serialised. */
+static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
+    ULONGLONG address, ULONG pages, ULONG reservation, ULONG memory,
+    NTSTATUS status)
+{
+    osvgpu_wddm_process *process = context;
+    osvgpu_wddm_adapter *adapter = process->adapter;
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    const ULONG fence = adapter->graphics_last_submitted_fence;
+    const ULONGLONG last_submit = adapter->submit_history.count;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    const ULONGLONG index = adapter->mapping_history.count++;
+    adapter->mapping_history.records[index % RTL_NUMBER_OF(adapter->mapping_history.records)] =
+        (osvgpu_mapping_record){index + 1, address, last_submit, pages,
+            process->virtual_channel.vas_handle, reservation, memory, fence,
+            operation, status, 0};
+}
+#endif
 #include "osvgpu_wddm_gpuva_host.inc"
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
 #include "osvgpu_wddm_gpuva_overlap.inc"
@@ -12705,6 +12816,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
         return STATUS_INVALID_PARAMETER;
 #if OSVGPU_INTERNAL_GPUMMU
     if (context->virtual_process != NULL) {
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+        osvgpu_wddm_export_mapping_history(context->device->adapter);
+#endif
         /* SubmitCommandVirtual can run above PASSIVE_LEVEL, so its counts
          * are recorded here. */
         const osvgpu_wddm_adapter *adapter = context->device->adapter;
