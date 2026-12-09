@@ -7965,16 +7965,48 @@
     {
       "api": "WDDM",
       "name": "NVIDIA 0x24E CUDA allocation descriptor under GPUMMU",
-      "description": "Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. The KMD now opens NVIDIA-descriptor allocations and uses the NVDA tag from nvumd_record.h. Native run run-20261209T021642Z-61010b4d failed nvumd-alloc on c02, queue tree 4997a376d, profile d3d12-probe (EXIT 1). Both device and system allocations were created and bound successfully. The system-case test called FreeGpuVirtualAddress after DestroyAllocation2 and got 0xc000000d. The overall verdict remains failed pending a teardown-order test fix.",
+      "description": "Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. The KMD now opens NVIDIA-descriptor allocations and uses the NVDA tag from nvumd_record.h. Native run run-20261209T021642Z-61010b4d failed nvumd-alloc on c02, queue tree 4997a376d, profile d3d12-probe (EXIT 1). Both device and system allocations were created and bound successfully. The system-case test called FreeGpuVirtualAddress after DestroyAllocation2 and got 0xc000000d. The nvumd-alloc test now frees GPU virtual address space before destroying the allocation and retains the #602 32 MiB case. Native run run-20261209T025808Z-2ea55733 passed on c04, integrated tree 0598055e, profile d3d12-probe. The device, system and 32 MiB cases passed with EXIT 0. The destroy-first system case remains informational. The test-only queue tree also passed device and system cases on c02 in run-20261209T024323Z-a683c734.",
       "carry": {
         "after": null,
         "order": 5,
         "fields": [
-          "Blocked",
-          "d3d12-probe native failure",
+          "Native pass",
+          "d3d12-probe only",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-fdf91a1d1"
+          "./evidence.html#nvos-af95fea16"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA 32 MiB push buffer in GPU-MMU builds",
+      "description": "The GPU-MMU KMD admits the NVIDIA 32 MiB (8192-page) push buffer. The wire.h change adjusts guest-side limits. Review accepted the change and recorded exit 0 for each of the four Wine/miniport replays on the exact queue tree, including the callback replay rerun. Native run run-20261209T024114Z-966f2846 on the #602 queue tree failed before the teardown test fix. On integrated tree 0598055e, run-20261209T025808Z-2ea55733 passed on c04 with d3d12-probe, including the 32 MiB case and refusal above 32 MiB. On the same tree, run-20261209T030757Z-0e3b0955 passed d3d12-device on c03 with nvumd-probe.",
+      "carry": {
+        "after": null,
+        "order": 6,
+        "fields": [
+          "Native pass",
+          "d3d12-probe only",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-9cab7dba4"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA multi-connection channels per CUDA context",
+      "description": "Reviewed and accepted with the feature switched off. The KMD can route NVIDIA submissions over multiple channels per CUDA context, and no profile enables the switch. Enablement is blocked: the packet fence covers channel 0 only, and the remaining channels must be fenced or drained before signalling. Gate gate-20261209T030758Z-af63951a passed on main tree cf8ddf3a. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 7,
+        "fields": [
+          "Blocked",
+          "Disabled in all profiles",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-502fc8cb5"
         ]
       }
     }

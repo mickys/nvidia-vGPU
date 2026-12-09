@@ -1,6 +1,18 @@
+## NVIDIA multi-connection channels per CUDA context (card #603, Part A) (`502fc8cb5`, 2026-12-09T05:07:40+02:00)
+
+Reviewed and accepted with the feature switched off. The KMD can route NVIDIA submissions over multiple channels per CUDA context, and no profile enables the switch. Enablement is blocked: the packet fence covers channel 0 only, and the remaining channels must be fenced or drained before signalling. Gate gate-20261209T030758Z-af63951a passed on main tree cf8ddf3a. Native validation is pending.
+
+## GPU virtual address teardown order in nvumd-alloc (card #596) (`af95fea16`, 2026-12-09T04:44:37+02:00)
+
+The nvumd-alloc test now frees GPU virtual address space before destroying the allocation and retains the #602 32 MiB case. Native run run-20261209T025808Z-2ea55733 passed on c04, integrated tree 0598055e, profile d3d12-probe. The device, system and 32 MiB cases passed with EXIT 0. The destroy-first system case remains informational. The test-only queue tree also passed device and system cases on c02 in run-20261209T024323Z-a683c734.
+
+## NVIDIA 32 MiB push buffer in GPU-MMU builds (card #602) (`9cab7dba4`, 2026-12-09T04:41:14+02:00)
+
+The GPU-MMU KMD admits the NVIDIA 32 MiB (8192-page) push buffer. The wire.h change adjusts guest-side limits. Review accepted the change and recorded exit 0 for each of the four Wine/miniport replays on the exact queue tree, including the callback replay rerun. Native run run-20261209T024114Z-966f2846 on the #602 queue tree failed before the teardown test fix. On integrated tree 0598055e, run-20261209T025808Z-2ea55733 passed on c04 with d3d12-probe, including the 32 MiB case and refusal above 32 MiB. On the same tree, run-20261209T030757Z-0e3b0955 passed d3d12-device on c03 with nvumd-probe.
+
 ## NVIDIA descriptor allocation open fix and native teardown failure (card #596) (`fdf91a1d1`, 2026-12-09T04:17:54+02:00)
 
-The KMD now opens NVIDIA-descriptor allocations and uses the NVDA tag from nvumd_record.h. Native run run-20261209T021642Z-61010b4d failed nvumd-alloc on c02, queue tree 4997a376d, profile d3d12-probe (EXIT 1). Both device and system allocations were created and bound successfully. The system-case test called FreeGpuVirtualAddress after DestroyAllocation2 and got 0xc000000d. The overall verdict remains failed pending a teardown-order test fix.
+The KMD now opens NVIDIA-descriptor allocations and uses the NVDA tag from nvumd_record.h. Native run run-20261209T021642Z-61010b4d failed nvumd-alloc on c02, queue tree 4997a376d, profile d3d12-probe (EXIT 1). Both device and system allocations were created and bound successfully. The system-case test called FreeGpuVirtualAddress after DestroyAllocation2 and got 0xc000000d. This run remains failed. The teardown-order fix and passing retest are recorded under af95fea16.
 
 ## UVA heap window and NVIDIA adapter record fields (card #595, phase 2) (`5318bbd5e`, 2026-12-09T04:14:38+02:00)
 
