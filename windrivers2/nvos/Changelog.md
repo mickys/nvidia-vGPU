@@ -1,3 +1,9 @@
+## C7B5 copy-engine bind on virtual channels (card #606) (`ed5834da9`, 2026-12-09T08:59:03+02:00)
+
+Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 on merged tree d9e4662d was running when this entry was prepared.
+
+Native validation is pending. The copy-engine bind adds a host request and one handle per virtual channel. A host that refuses every instance can receive up to ten requests per channel. Before relying on other d3d12-probe results from this build, check GpuVaVirtualComputeBindTrace, GpuVaVirtualCopyEngineTrace and the host journal on the next native d3d12-probe run.
+
 ## Provisional NVIDIA virtual-context escape replies (card #605) (`df54e7085`, 2026-12-09T08:54:13+02:00)
 
 GPU-MMU builds accept NVIDIA escapes 0x0200001E and 0x01000021 from a virtual context after strict 0x38-byte packet validation. The provisional success reply leaves the buffer unchanged, makes no host call, and records counters and first-call traces at context destroy. Default builds still refuse both escapes with 0xC000000D. Queue #605/1 (17346fb82, tree b7646dc6) passed gate-20261209T063632Z-7c6af808 and review b7646dc6/1 was accepted by R605.
