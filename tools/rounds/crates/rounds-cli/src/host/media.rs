@@ -3,11 +3,18 @@ use rounds_core::exchange::Exchange;
 use std::time::Instant;
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
-pub(crate) const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const NAME: &str = "candidate.iso";
 
 pub(crate) fn wire_path(slot: &str) -> String {
     format!("/mnt/vgpu/slots/{slot}/media/{NAME}")
+}
+
+fn managed_iso_size(size: &str) -> io::Result<usize> {
+    size.parse::<usize>()
+        .ok()
+        .filter(|size| (1..=MAX_BYTES as usize).contains(size))
+        .ok_or_else(|| lifecycle::refuse("invalid managed ISO size"))
 }
 
 pub(super) fn put<C: Commands, R: Read>(
@@ -27,11 +34,7 @@ pub(super) fn put<C: Commands, R: Read>(
     let eof = Arc::new(AtomicBool::new(false));
     let cancelled = || eof.load(Ordering::Acquire);
     guard(root, slot, commands, &cancelled, expected, budget, |dir, commands| {
-        let size = size
-            .parse::<usize>()
-            .ok()
-            .filter(|size| (1..=MAX_BYTES as usize).contains(size))
-            .ok_or_else(|| lifecycle::refuse("invalid managed ISO size"))?;
+        let size = managed_iso_size(size)?;
         let contents = receive(open_input, size, commands.remaining()?, Arc::clone(&eof))?;
         commands.remaining()?;
         if rounds_core::sha256(contents.as_slice())? != digest {
@@ -217,5 +220,17 @@ impl<C: Commands, F: Fn() -> bool> Commands for Timed<'_, C, F> {
 
     fn run_with_timeout(&mut self, args: &[&str], timeout: Duration) -> io::Result<Exchange> {
         self.commands.run_with_timeout(args, timeout.min(self.remaining()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_iso_size_accepts_256_mib_and_refuses_one_byte_more() {
+        assert_eq!(managed_iso_size("268435456").unwrap(), 268435456);
+        let error = managed_iso_size("268435457").unwrap_err();
+        assert!(error.to_string().contains("invalid managed ISO size"));
     }
 }

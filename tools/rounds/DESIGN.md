@@ -4560,6 +4560,7 @@ listed status. For a host call, the timeout covers the whole SSH command, includ
 | host `child start` | 1,080 s per attempt (`agent_timeout_s`, deployed 900 and refused above it, + 180 s; v7.4 r2, 16.2), 2 retries | infra after retries; a step timeout as 16.2's timeout row |
 | host `child stop` (clean) | 300 s | infra; the slot becomes `needs-reset` |
 | host `child stop --hard`, `child release` | 120 s | infra; the slot becomes `quarantined` (`uncertain-guest`) |
+| host `put` for the managed install ISO (1 byte through 256 MiB inclusive, checked by both client and host) | 120 s | infra |
 | host `media insert`, `media eject` | 120 s | infra |
 | host `put`, `get` | 120 s + 60 s per GiB | infra |
 | host `base build` | 7200 s | infra |
