@@ -1,0 +1,28 @@
+schema = 1
+name = "nvumd-escapes"
+program = "test_nvumd_escapes.exe"
+profile = "default"
+session = "system"
+precondition = "driver-code0"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+args = []
+expected_exit = 0
+timeout_s = 60
+risk = "kernel-submit"
+judged = [
+    "^ESCAPE sm-order PASS status=0x00000000$",
+    "^ESCAPE fb-info PASS status=0x00000000$",
+    "^ESCAPE uva PASS status=0x00000000$",
+    "^ESCAPE context-channel PASS status=0x00000000$",
+    "^ESCAPE process-adapter PASS status=0x00000000$",
+    "^ESCAPE context-property PASS status=0x00000000$",
+    "^ESCAPE unknown PASS status=0xc000000d$",
+    "^RESULT nvumd-escapes PASS$",
+]
+cards = [595]
+cold = true
+steps = []
+collectors = []

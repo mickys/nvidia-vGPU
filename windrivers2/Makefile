@@ -1912,6 +1912,7 @@ include mk/check-host-test.mk
 
 # Independent test rules avoid parallel additions at the same Makefile location.
 -include $(sort $(wildcard tests/gl_rules/*.mk))
+$(BUILD)/wddm.obj: include/osvgpu/nvumd_escape.h
 # The same for native test targets: one file each in mk/tests/ (see its README).
 -include $(sort $(wildcard mk/tests/*.mk))
 

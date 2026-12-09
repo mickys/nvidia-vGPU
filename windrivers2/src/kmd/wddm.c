@@ -2,6 +2,7 @@
 #include <ntifs.h>
 #include <dispmprt.h>
 #include "osvgpu/escape.h"
+#include "osvgpu/nvumd_escape.h"
 #include "osvgpu/ringlog.h"
 #include "osvgpu/umd_protocol.h"
 #include "osvgpu/wire.h"
@@ -9686,6 +9687,30 @@ done:
 }
 #endif
 
+static volatile LONG64 osvgpu_wddm_nvumd_unknown_escapes;
+
+static NTSTATUS osvgpu_wddm_nvumd_escape(UCHAR *packet, ULONG bytes)
+{
+#if OSVGPU_INTERNAL_GPUMMU
+    const ULONGLONG floor = OSVGPU_GPUVA_FLOOR;
+    const ULONGLONG limit = OSVGPU_GPUVA_LIMIT;
+#else
+    const ULONGLONG floor = 0;
+    const ULONGLONG limit = 0;
+#endif
+    const osvgpu_nvesc_result result = osvgpu_nvesc_reply(packet, bytes,
+                                                         floor, limit);
+
+    if (result == OSVGPU_NVESC_REPLIED)
+        return STATUS_SUCCESS;
+    if (result == OSVGPU_NVESC_UNSUPPORTED) {
+        const ULONGLONG count = (ULONGLONG)InterlockedIncrement64(
+            &osvgpu_wddm_nvumd_unknown_escapes);
+        osvgpu_wddm_record_qword(L"NvUmdUnknownEscapeCountTrace", count);
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
     IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_ESCAPE escape)
 {
@@ -9705,6 +9730,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
 
     if (adapter == NULL || escape == NULL || escape->pPrivateDriverData == NULL)
         return STATUS_INVALID_PARAMETER;
+    if (osvgpu_nvesc_matches(escape->pPrivateDriverData,
+                             escape->PrivateDriverDataSize))
+        return osvgpu_wddm_nvumd_escape(escape->pPrivateDriverData,
+                                       escape->PrivateDriverDataSize);
     packet16 = (osvgpu_escape_packet *)escape->pPrivateDriverData;
     if (escape->PrivateDriverDataSize < sizeof(*packet16) ||
         packet16->magic != OSVGPU_ESCAPE_MAGIC ||
