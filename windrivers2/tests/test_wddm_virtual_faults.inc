@@ -37,6 +37,38 @@ static void fault_host_writes_notifier(ULONG xid)
     memcpy(fault_error_page, words, sizeof(words));
 }
 
+/* Set: every packet of a case is NVIDIA's single-connection NVDA list
+ * (cards #597, #601) with the same one entry, not a plain DMA buffer. */
+static BOOLEAN fault_nvda;
+static UCHAR fault_nvda_blob[0x184 + 8];
+
+static NTSTATUS fault_submit(osvgpu_wddm_context *c, UINT fence)
+{
+    if (!fault_nvda)
+        return submit(c, VIRTUAL_VA + 0x10, 32, fence);
+    const ULONG header[] = { 0x4e564441u, 0x00010004u, 0, 0x184 };
+    const ULONG entry[] = { (ULONG)(VIRTUAL_VA + 0x10), (8u << 10) | 0x200u };
+    memset(fault_nvda_blob, 0, sizeof(fault_nvda_blob));
+    memcpy(fault_nvda_blob, header, sizeof(header));
+    memcpy(fault_nvda_blob + 0x184, entry, sizeof(entry));
+    DXGKARG_SUBMITCOMMANDVIRTUAL args =
+        virtual_args(c, 1, sizeof(fault_nvda_blob), fence);
+    args.pDmaBufferPrivateData = fault_nvda_blob;
+    args.DmaBufferPrivateDataSize = sizeof(fault_nvda_blob);
+    args.DmaBufferUmdPrivateDataSize = sizeof(fault_nvda_blob);
+    const ULONG parsed = adapter.gpuva_nvumd_parsed_entries;
+    adapter.gpuva_nvumd_parsed_entries = 99;
+    const NTSTATUS status = submit_args(&args);
+    if (NT_SUCCESS(status))
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 1);
+    else /* a lost context is refused before the list is read */
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 99 &&
+              adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_LOST);
+    if (adapter.gpuva_nvumd_parsed_entries == 99)
+        adapter.gpuva_nvumd_parsed_entries = parsed;
+    return status;
+}
+
 typedef struct fault_measure {
     ULONGLONG first_report_100ns;
     UINT timeouts, faults, faulted_fence;
@@ -70,7 +102,7 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
 
     const UINT timeouts0 = timeouts, faults0 = fault_notifications;
     const ULONGLONG began = now;
-    CHECK(submit(c, VIRTUAL_VA + 0x10, 32, 200) == STATUS_SUCCESS);
+    CHECK(fault_submit(c, 200) == STATUS_SUCCESS);
     if (channel_error)
         fault_host_writes_notifier(69);
     if (junk) /* not an RC notification: a copy probe's fill */
@@ -98,11 +130,11 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
     m.aborted = reset.LastAbortedFenceId;
     m.accepting_after = adapter.graphics_accepting_submissions;
     m.state_after = adapter.graphics_completion_state;
-    m.same_context = submit(c, VIRTUAL_VA + 0x10, 32, 201);
+    m.same_context = fault_submit(c, 201);
     m.refusal = adapter.gpuva_virtual_refusal;
     /* Another context makes the channel again, and runs on it. */
     CHECK(open_context(d, TRUE, &fresh) == STATUS_SUCCESS);
-    m.same_after_new_context = submit(c, VIRTUAL_VA + 0x10, 32, 202);
+    m.same_after_new_context = fault_submit(c, 202);
     m.refusal_after_new_context = adapter.gpuva_virtual_refusal;
     if (NT_SUCCESS(m.same_after_new_context)) {
         gpu_run(&p->virtual_channel);
@@ -110,7 +142,7 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
         tick();
         fences_are(202, 202);
     }
-    CHECK(submit(fresh, VIRTUAL_VA + 0x10, 32, 203) == STATUS_SUCCESS);
+    CHECK(fault_submit(fresh, 203) == STATUS_SUCCESS);
     gpu_run(&p->virtual_channel);
     ran(8, 0xc0de0400u);
     tick();
@@ -133,6 +165,7 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
            "accepting %lu state %lu; same context 0x%lx refusal %lu; after a "
            "new context 0x%lx refusal %lu; destroy context 0x%lx process 0x%lx "
            "sleeps %u; traces fault 0x%llx notifier 0x%llx gpget 0x%llx\n",
+        fault_nvda ? (channel_error ? "NVDA channel error" : "NVDA GP_GET stuck") :
         channel_error ? "channel error" : junk ? "notifier junk" :
             "GP_GET stuck",
         m.first_report_100ns / 10000u, m.timeouts, m.faults, m.faulted_fence,
@@ -196,6 +229,29 @@ static void virtual_faults(void)
           error.fault_trace == (1ull << 32) &&
           error.notifier_trace == (69ull | 0xffffull << 48) &&
           error.gpget_trace == BIND_ENTRIES);
+#if OSVGPU_TEST_EXPECT_NVUMD_SUBMIT
+    /* Card #604 on the nvumd-probe switch set: NVIDIA's single-connection
+     * list on a channel the host faults ends in a faulted fence at the first
+     * tick, its context is lost, and a context made after the reset in the
+     * same process runs the same list again. */
+    printf("virtual faults: NVDA channel error\n");
+    fault_nvda = TRUE;
+    const fault_measure nvda = virtual_fault_measure(TRUE, FALSE);
+    fault_common(&nvda);
+    CHECK(nvda.first_report_100ns == 100000u && nvda.faults == 1 &&
+          nvda.timeouts == 0 && nvda.faulted_fence == 200 &&
+          nvda.refusal == OSVGPU_VIRTUAL_REFUSE_LOST &&
+          nvda.refusal_after_new_context == OSVGPU_VIRTUAL_REFUSE_LOST &&
+          nvda.fault_trace == (1ull << 32) &&
+          nvda.notifier_trace == (69ull | 0xffffull << 48));
+    /* Without the notifier: the 5 s deadline, as for any packet. */
+    const fault_measure nvda_stuck = virtual_fault_measure(FALSE, FALSE);
+    fault_common(&nvda_stuck);
+    CHECK(nvda_stuck.first_report_100ns == 50000000ull &&
+          nvda_stuck.timeouts == 1 && nvda_stuck.faults == 0 &&
+          nvda_stuck.refusal_after_new_context == OSVGPU_VIRTUAL_REFUSE_LOST);
+    fault_nvda = FALSE;
+#endif
     printf("virtual faults cases passed\n");
 #else
     /* Today: the context runs again once the channel is made again. */
