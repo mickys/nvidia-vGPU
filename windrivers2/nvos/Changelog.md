@@ -1,6 +1,18 @@
+## Shared NVIDIA private request tag build fix (cards #596 and #594) (`01ea13ef9`, 2026-12-09T03:55:03+02:00)
+
+nvumd_alloc.h now spells OSVGPU_NVUMD_REQUEST_TAG exactly as nvumd_record.h, resolving the -Werror conflict introduced when the two changes met on main.
+
+## Host class list in the NVIDIA private adapter record (card #600) (`d67a3a830`, 2026-12-09T03:50:18+02:00)
+
+The private NVIDIA UMD record now includes host classes C56F and C7B5 and drops C9B0. On c04, run-20261209T015012Z-94ae8674 passed nvumd-record on the default profile and reported eight classes. run-20261209T015326Z-f0b76d11 passed d3d12-device on d3d12-probe. Both tested queue tree d6443b76c and recorded EXIT 0. Spike evidence for cards #594 and #600. With the NVIDIA nvcuda64.dll, the trace recorded cuInit=0 and cuDeviceGetCount=0 with one device. cuCtxCreate returned 2 after its first CreateAllocation, which carried 0x24E bytes of private data and returned 0xc000000d. This observation covers initialization and enumeration. CUDA context creation remains blocked.
+
+## NVIDIA CUDA allocation descriptor under GPUMMU (card #596) (`83aa83623`, 2026-12-09T03:25:41+02:00)
+
+Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. A fix is in review and gate.
+
 ## NVIDIA 539.72 escape test receipt and record offsets (card #595) (`ca14780c7`, 2026-12-09T03:20:42+02:00)
 
-Reviewed and accepted. The nvumd-escapes test now prints the judged EXIT line. The record header names offsets for device name and total memory, which are currently unused. Native validation for #595 is pending.
+Reviewed and accepted. The nvumd-escapes test now prints the judged EXIT line. The record header names offsets for device name and total memory, which are currently unused. Native run run-20261209T012623Z-1e83b5bf passed nvumd-escapes with EXIT 0 on c01, default profile, queue tree 941c8698c. The judged checks cover the tested escape replies and the unknown-escape refusal.
 
 ## Ada compute class bind on process channels (card #600) (`b22052cf1`, 2026-12-09T03:17:36+02:00)
 

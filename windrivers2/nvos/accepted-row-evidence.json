@@ -7864,7 +7864,7 @@
     {
       "api": "WDDM",
       "name": "NVIDIA 539.72 UMDRIVERPRIVATE adapter query",
-      "description": "The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder.",
+      "description": "The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder. The private NVIDIA UMD record now includes host classes C56F and C7B5 and drops C9B0. On c04, run-20261209T015012Z-94ae8674 passed nvumd-record on the default profile and reported eight classes. run-20261209T015326Z-f0b76d11 passed d3d12-device on d3d12-probe. Both tested queue tree d6443b76c and recorded EXIT 0.",
       "carry": {
         "after": null,
         "order": 1,
@@ -7873,19 +7873,19 @@
           "539.72 private query",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-afdb8f0a5"
+          "./evidence.html#nvos-d67a3a830"
         ]
       }
     },
     {
       "api": "WDDM",
       "name": "NVIDIA 539.72 DxgkDdiEscape replies",
-      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. The ca14780c7 follow-up added the judged EXIT line and named the unused device-name and total-memory offsets. Native validation is pending.",
+      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. The ca14780c7 follow-up added the judged EXIT line and named the unused device-name and total-memory offsets. Native run run-20261209T012623Z-1e83b5bf passed nvumd-escapes with EXIT 0 on c01, default profile, queue tree 941c8698c. The judged checks cover the tested escape replies and the unknown-escape refusal.",
       "carry": {
         "after": null,
         "order": 2,
         "fields": [
-          "Unassessed",
+          "Native pass",
           "539.72 private escapes",
           "WDDM miniport",
           "Project evidence",
@@ -7959,6 +7959,22 @@
           "WDDM miniport",
           "Project evidence",
           "./evidence.html#nvos-b22052cf1"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA 0x24E CUDA allocation descriptor under GPUMMU",
+      "description": "Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. A fix is in review and gate.",
+      "carry": {
+        "after": null,
+        "order": 5,
+        "fields": [
+          "Blocked",
+          "d3d12-probe native failure",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-83aa83623"
         ]
       }
     }
