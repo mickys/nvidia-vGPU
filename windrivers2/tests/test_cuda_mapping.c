@@ -94,7 +94,7 @@ teardown:;
     return result;
 }
 
-int main(void)
+static int run_mapping(void)
 {
     D3DKMT_ENUMADAPTERS adapters = {0};
     if (failed("enumerate", D3DKMTEnumAdapters(&adapters))) return 1;
@@ -123,6 +123,12 @@ int main(void)
         close.hAdapter = adapter;
         if (failed("close adapter", D3DKMTCloseAdapter(&close))) result = 1;
     }
-    if (!result) puts("RESULT cuda mapping PASS");
+    return result;
+}
+
+int main(void)
+{
+    const int result = run_mapping();
+    printf("RESULT cuda mapping %s\nEXIT %d\n", result ? "FAIL" : "PASS", result);
     return result;
 }
