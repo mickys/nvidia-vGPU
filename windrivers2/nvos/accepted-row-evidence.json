@@ -8093,7 +8093,7 @@
     {
       "api": "WDDM",
       "name": "C7B5 copy-engine bind on WDDM virtual channels",
-      "description": "Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 on merged tree d9e4662d was running when this entry was prepared. Native validation is pending. The copy-engine bind adds a host request and one handle per virtual channel. A host that refuses every instance can receive up to ten requests per channel. Before relying on other d3d12-probe results from this build, check GpuVaVirtualComputeBindTrace, GpuVaVirtualCopyEngineTrace and the host journal on the next native d3d12-probe run.",
+      "description": "Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 passed on merged tree d9e4662d. Native validation is pending. The copy-engine bind adds a host request and one handle per virtual channel. A host that refuses every instance can receive up to ten requests per channel. Before relying on other d3d12-probe results from this build, check GpuVaVirtualComputeBindTrace, GpuVaVirtualCopyEngineTrace and the host journal on the next native d3d12-probe run.",
       "carry": {
         "after": null,
         "order": 13,
@@ -8103,6 +8103,22 @@
           "WDDM miniport",
           "Project evidence",
           "./evidence.html#nvos-ed5834da9"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "CUDA compute test with pinned NVIDIA fixture",
+      "description": "The cuda-compute test runs in the system session with nvumd-probe. It stages the four pinned support files, copies and verifies nvcubins.bin in every osvgpu-wddm DriverStore folder, runs a real CUDA kernel, and checks its readback against host-computed input + 7. Queue #607/3 (tree 1e81dd38) passed gate-20261209T081441Z-5346f007 with toolchain 485a71a2. R607t accepted review 1e81dd38/1. Native validation is pending. Attempt run-20261209T083106Z-1a6723ec stopped at media staging with an invalid artifact install ISO entry before the test ran.",
+      "carry": {
+        "after": null,
+        "order": 14,
+        "fields": [
+          "Offline pass",
+          "nvumd-probe native validation pending",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-de8e19d1c"
         ]
       }
     }

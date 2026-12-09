@@ -1,6 +1,18 @@
+## Native CUDA compute test with pinned support files (card #607) (`de8e19d1c`, 2026-12-09T10:30:48+02:00)
+
+The cuda-compute test runs in the system session with nvumd-probe. It stages the four pinned support files, copies and verifies nvcubins.bin in every osvgpu-wddm DriverStore folder, runs a real CUDA kernel, and checks its readback against host-computed input + 7. Queue #607/3 (tree 1e81dd38) passed gate-20261209T081441Z-5346f007 with toolchain 485a71a2. R607t accepted review 1e81dd38/1. Native validation is pending. Attempt run-20261209T083106Z-1a6723ec stopped at media staging with an invalid artifact install ISO entry before the test ran.
+
+## Driver toolchain re-import with the CUDA fixture (card #607) (`b05e2168c`, 2026-12-09T10:09:24+02:00)
+
+Driver toolchain 485a71a2 re-imports the copied part and system list of 628ca1db with the CUDA fixture. The manifest differs by four fixture lines and the per-import Wine base stamps. Toolchain verification exited 0 with no mismatches. Tool 2b83f8a8 includes the import change and the new driver toolchain configuration. Earlier gates used the previous tool and toolchain.
+
+## Optional hash-pinned CUDA fixture in toolchain import (card #607) (`c302face5`, 2026-12-09T10:02:19+02:00)
+
+rounds toolchain import accepts an optional hash-pinned cuda-fixture directory of four NVIDIA files and exposes it to builds as CUDA_FIXTURE_DIR. Queue #607/2 (tree 59082763) passed gate-20261209T074710Z-4e27df26 on toolchain 628ca1db. R607 accepted review 59082763/1. The importer was deployed in tool 2b83f8a8 with the re-imported toolchain.
+
 ## C7B5 copy-engine bind on virtual channels (card #606) (`ed5834da9`, 2026-12-09T08:59:03+02:00)
 
-Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 on merged tree d9e4662d was running when this entry was prepared.
+Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 passed on merged tree d9e4662d.
 
 Native validation is pending. The copy-engine bind adds a host request and one handle per virtual channel. A host that refuses every instance can receive up to ten requests per channel. Before relying on other d3d12-probe results from this build, check GpuVaVirtualComputeBindTrace, GpuVaVirtualCopyEngineTrace and the host journal on the next native d3d12-probe run.
 
