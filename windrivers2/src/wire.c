@@ -18,6 +18,8 @@ _Static_assert(OSVGPU_STATIC_INFO_PAYLOAD == 0xf60u, "fn51 payload is 0xf60");
 _Static_assert(OSVGPU_STATIC_INFO_MESSAGE == 0xf80u, "fn51 message is header + payload");
 _Static_assert(OSVGPU_STATIC_INFO_MESSAGE <= 4096u, "fn51 message fits one page");
 _Static_assert(OSVGPU_FB_PROFILE_MESSAGE == 0x38u, "fn80 profile query is 0x38");
+_Static_assert(OSVGPU_STATIC_WINDOW_MESSAGE(OSVGPU_STATIC_WINDOW_MAX_BYTES) <= 4096u,
+               "fn80 window fits one page");
 _Static_assert(OSVGPU_ALLOC_MEMORY_PAYLOAD == 0x38u, "fn4 payload is 0x38");
 _Static_assert(OSVGPU_ALLOC_MEMORY_MESSAGE == 0x58u, "fn4 message is header + payload");
 _Static_assert(OSVGPU_ALLOC_MEMORY_WIRE == 0x60u, "fn4 wire holds one page number");
@@ -296,6 +298,25 @@ int osvgpu_encode_fb_profile_query(uint8_t *dst, size_t dst_bytes, uint32_t sequ
     put_u32(payload, OSVGPU_FB_PROFILE_OFFSET);
     put_u32(payload + 4, OSVGPU_FB_PROFILE_BYTES);
     memset(payload + 8, 0, OSVGPU_FB_PROFILE_BYTES);
+    return OSVGPU_OK;
+}
+
+int osvgpu_encode_static_window(uint8_t *dst, size_t dst_bytes, uint32_t function,
+                                uint32_t offset, uint32_t bytes, uint32_t sequence)
+{
+    uint8_t *payload;
+
+    if (dst == NULL || bytes == 0 || bytes > OSVGPU_STATIC_WINDOW_MAX_BYTES ||
+        (function != OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO &&
+         function != OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO))
+        return OSVGPU_ERR_ARGUMENT;
+    if (dst_bytes < OSVGPU_STATIC_WINDOW_MESSAGE(bytes))
+        return OSVGPU_ERR_RANGE;
+    osvgpu_header_write(dst, function, OSVGPU_STATIC_WINDOW_MESSAGE(bytes), sequence);
+    payload = dst + OSVGPU_RPC_HEADER_BYTES;
+    put_u32(payload, offset);
+    put_u32(payload + 4, bytes);
+    memset(payload + 8, 0, bytes);
     return OSVGPU_OK;
 }
 

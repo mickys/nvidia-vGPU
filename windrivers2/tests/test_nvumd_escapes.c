@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include "osvgpu/nvumd_escape.h"
+#ifndef _WIN32
+#include "nvumd_geometry_fixture.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -18,17 +21,28 @@ struct escape_case {
     uint32_t id;
     uint32_t command;
     uint32_t bytes;
+    uint32_t arg; /* the first params word of a GR control */
 };
 
 static const struct escape_case cases[] = {
-    {"sm-order", 0x0500002b, 0x2080121b, 0x185c},
-    {"fb-info", 0x0500002b, 0x20808159, 0x190},
-    {"uva", 0x01000113, 0, 0x45},
-    {"context-channel", 0x02000002, 0, 0x65},
-    {"process-adapter", 0x02000026, 0, 0xdc},
-    {"context-property", 0x01000090, 0, 0x3c},
-    {"unknown", 0x0100ffff, 0, 0x30},
+    {"sm-order", 0x0500002b, 0x2080121b, 0x185c, 0},
+    {"fb-info", 0x0500002b, 0x20808159, 0x190, 0},
+    {"uva", 0x01000113, 0, 0x45, 0},
+    {"context-channel", 0x02000002, 0, 0x65, 0},
+    {"process-adapter", 0x02000026, 0, 0xdc, 0},
+    {"context-property", 0x01000090, 0, 0x3c, 0},
+    {"unknown", 0x0100ffff, 0, 0x30, 0},
+    /* Card #601: the GR controls, answered from the host's geometry. */
+    {"gpc-info", 0x0500002b, 0x20800137, 0x48, 0},
+    {"tpc-info", 0x0500002b, 0x20800138, 0x4c, 0},
+    {"tpc-info-bad-gpc", 0x0500002b, 0x20800138, 0x4c, 12},
 };
+
+static int gr_case(const struct escape_case *test)
+{
+    return test->command == 0x2080121b || test->command == 0x20800137 ||
+           test->command == 0x20800138;
+}
 
 static void prepare(uint8_t *packet, const struct escape_case *test)
 {
@@ -44,11 +58,16 @@ static void prepare(uint8_t *packet, const struct escape_case *test)
         osvgpu_nvesc_put32(packet, 0x34, 0xff030000);
         osvgpu_nvesc_put32(packet, 0x38, test->command);
         osvgpu_nvesc_put32(packet, 0x3c, test->bytes - 0x44);
+        if (test->command == 0x20800138)
+            osvgpu_nvesc_put32(packet, 0x44, test->arg);
     }
 }
 
+/* `g` is the geometry the reply must carry: the fixture's offline, the
+ * one read back from the guest's own replies on a guest. */
 static void expected_reply(uint8_t *packet, const struct escape_case *test,
-                           uint64_t floor, uint64_t limit)
+                           uint64_t floor, uint64_t limit,
+                           const osvgpu_nvumd_geometry *g)
 {
     prepare(packet, test);
     switch (test->id) {
@@ -56,11 +75,19 @@ static void expected_reply(uint8_t *packet, const struct escape_case *test,
         memset(packet + 0x40, 0, 4);
         if (test->command == 0x20808159) {
             packet[0x40] = 0x56;
+        } else if (test->command == 0x20800137) {
+            osvgpu_nvesc_put32(packet, 0x44, g->gpc_mask);
+        } else if (test->command == 0x20800138) {
+            if (test->arg < 12 && (g->gpc_mask >> test->arg & 1))
+                osvgpu_nvesc_put32(packet, 0x48, g->tpc_mask[test->arg]);
+            else
+                packet[0x40] = 0x1f;
         } else {
             memset(packet + 0x44, 0, 0x1818);
-            packet[0x54] = 1;
-            packet[0x1844] = 2;
-            packet[0x1846] = 1;
+            for (uint32_t i = 0; i < g->num_sm; ++i)
+                memcpy(packet + 0x44 + i * 12, g->sm[i], 12);
+            memcpy(packet + 0x1844, &g->num_sm, 2);
+            memcpy(packet + 0x1846, &g->num_tpc, 2);
         }
         break;
     case 0x01000113:
@@ -83,6 +110,36 @@ static void expected_reply(uint8_t *packet, const struct escape_case *test,
 }
 
 #ifdef _WIN32
+/* Takes the geometry a GR reply carries into *g and checks that it is a
+ * plausible GPU: nonzero masks and counts, entries inside them. The
+ * comparison with expected_reply() then checks every other byte. */
+static int learn(const uint8_t *reply, const struct escape_case *test,
+                 osvgpu_nvumd_geometry *g)
+{
+    if (test->command == 0x20800137) {
+        g->gpc_mask = osvgpu_nvesc_get32(reply, 0x44);
+        return g->gpc_mask != 0 && g->gpc_mask < 0x1000u;
+    }
+    if (test->command == 0x20800138) {
+        if (test->arg >= 12)
+            return 1;
+        g->tpc_mask[test->arg] = osvgpu_nvesc_get32(reply, 0x48);
+        return g->tpc_mask[test->arg] != 0;
+    }
+    memcpy(&g->num_sm, reply + 0x1844, 2);
+    memcpy(&g->num_tpc, reply + 0x1846, 2);
+    if (g->num_sm == 0 || g->num_sm > 240 || g->num_tpc == 0 ||
+        g->num_sm % g->num_tpc != 0 || g->num_sm / g->num_tpc > 4)
+        return 0;
+    for (uint32_t i = 0; i < g->num_sm; ++i) {
+        memcpy(g->sm[i], reply + 0x44 + i * 12, 12);
+        if (g->sm[i][0] >= 12 || g->sm[i][2] >= g->num_sm / g->num_tpc ||
+            g->sm[i][3] >= g->num_tpc)
+            return 0;
+    }
+    return 1;
+}
+
 static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
 {
     uint8_t packet[0x185c];
@@ -94,12 +151,12 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
         D3DKMT_ESCAPE request = {0};
         uint8_t gpummu[sizeof(packet)];
         const char *range = "";
+        osvgpu_nvumd_geometry host = {0};
+        int plausible = 1;
         prepare(packet, test);
         /* The default build answers the UVA query with no window, the
          * GPU-MMU build with [UVA_BASE, UVA_LIMIT); either one passes and
          * the line says which. */
-        expected_reply(expected, test, 0, 0);
-        expected_reply(gpummu, test, UVA_BASE, UVA_LIMIT);
         request.hAdapter = adapter;
         request.hDevice = device;
         request.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
@@ -107,7 +164,12 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
         request.PrivateDriverDataSize = test->bytes;
         const uint32_t status = (uint32_t)D3DKMTEscape(&request);
         const uint32_t want = test->id == 0x0100ffff ? 0xc000000du : 0;
-        int passed = status == want && !memcmp(packet, expected, test->bytes);
+        if (gr_case(test))
+            plausible = learn(packet, test, &host);
+        expected_reply(expected, test, 0, 0, &host);
+        expected_reply(gpummu, test, UVA_BASE, UVA_LIMIT, &host);
+        int passed = plausible && status == want &&
+                     !memcmp(packet, expected, test->bytes);
         if (test->id == 0x01000113) {
             if (passed) {
                 range = " range=invalid";
@@ -118,6 +180,11 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
                 range = " range=unexpected";
             }
         }
+        if (test->command == 0x2080121b)
+            printf("ESCAPE sm-order host: sms=%u tpcs=%u\n",
+                   (unsigned)host.num_sm, (unsigned)host.num_tpc);
+        else if (test->command == 0x20800137)
+            printf("ESCAPE gpc-info host: mask=0x%x\n", (unsigned)host.gpc_mask);
         printf("ESCAPE %s %s status=0x%08x%s\n", test->name,
                passed ? "PASS" : "FAIL", (unsigned)status, range);
         failed |= !passed;
@@ -182,14 +249,23 @@ int main(void)
     uint8_t expected[0x185c];
     const uint64_t floor = UVA_BASE;
     const uint64_t limit = UVA_LIMIT;
+    static uint8_t blob[OSVGPU_TEST_GR_BLOB_BYTES];
+    osvgpu_nvumd_geometry geometry;
+
+    osvgpu_test_gr_blob(blob);
+    if (osvgpu_test_gr_parse(&geometry, blob) != 0 || geometry.num_sm != 128 ||
+        geometry.num_tpc != 64 || geometry.gpc_mask != 0xf7f) {
+        fprintf(stderr, "fixture geometry rejected\n");
+        return 1;
+    }
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         const struct escape_case *test = &cases[i];
         const osvgpu_nvesc_result want = test->id == 0x0100ffff
             ? OSVGPU_NVESC_UNSUPPORTED : OSVGPU_NVESC_REPLIED;
         prepare(packet, test);
-        expected_reply(expected, test, floor, limit);
-        if (osvgpu_nvesc_reply(packet, test->bytes, floor, limit) != want ||
+        expected_reply(expected, test, floor, limit, &geometry);
+        if (osvgpu_nvesc_reply(packet, test->bytes, floor, limit, &geometry) != want ||
             memcmp(packet, expected, test->bytes)) {
             fprintf(stderr, "%s: unexpected reply\n", test->name);
             return 1;
@@ -198,7 +274,7 @@ int main(void)
         prepare(packet, test);
         prepare(expected, test);
         for (uint32_t bytes = 0; bytes < test->bytes; ++bytes) {
-            if (osvgpu_nvesc_reply(packet, bytes, floor, limit) !=
+            if (osvgpu_nvesc_reply(packet, bytes, floor, limit, &geometry) !=
                     OSVGPU_NVESC_MALFORMED ||
                 memcmp(packet, expected, test->bytes)) {
                 fprintf(stderr, "%s: accepted or changed a truncated packet\n",
@@ -206,20 +282,39 @@ int main(void)
                 return 1;
             }
         }
+
+        /* Without host geometry a GR control is refused, untouched. */
+        if (gr_case(test)) {
+            prepare(packet, test);
+            prepare(expected, test);
+            if (osvgpu_nvesc_reply(packet, test->bytes, floor, limit, NULL) !=
+                    OSVGPU_NVESC_UNSUPPORTED ||
+                memcmp(packet, expected, test->bytes)) {
+                fprintf(stderr, "%s: answered without geometry\n", test->name);
+                return 1;
+            }
+        }
     }
+
+    /* The SM order reply carries the host's table, not a made-up one. */
+    prepare(packet, &cases[0]);
+    if (osvgpu_nvesc_reply(packet, cases[0].bytes, floor, limit, &geometry) !=
+            OSVGPU_NVESC_REPLIED || packet[0x1844] != 128 || packet[0x1846] != 64 ||
+        packet[0x44 + 127 * 12 + 6] != 63 || packet[0x44 + 128 * 12 + 6] != 0)
+        return 1;
 
     prepare(packet, &cases[0]);
     osvgpu_nvesc_put32(packet, 0x3c, UINT32_MAX);
     prepare(expected, &cases[0]);
     osvgpu_nvesc_put32(expected, 0x3c, UINT32_MAX);
-    if (osvgpu_nvesc_reply(packet, cases[0].bytes, floor, limit) !=
+    if (osvgpu_nvesc_reply(packet, cases[0].bytes, floor, limit, &geometry) !=
             OSVGPU_NVESC_MALFORMED ||
         memcmp(packet, expected, cases[0].bytes))
         return 1;
 
     prepare(packet, &cases[2]);
-    expected_reply(expected, &cases[2], 0, 0);
-    if (osvgpu_nvesc_reply(packet, cases[2].bytes, 0, 0) !=
+    expected_reply(expected, &cases[2], 0, 0, &geometry);
+    if (osvgpu_nvesc_reply(packet, cases[2].bytes, 0, 0, &geometry) !=
             OSVGPU_NVESC_REPLIED ||
         memcmp(packet, expected, cases[2].bytes))
         return 1;

@@ -93,6 +93,11 @@
 #define OSVGPU_FB_PROFILE_OFFSET 0x1458u
 #define OSVGPU_FB_PROFILE_BYTES 0x10u
 #define OSVGPU_FB_PROFILE_MESSAGE (OSVGPU_RPC_HEADER_BYTES + 8u + OSVGPU_FB_PROFILE_BYTES)
+/* Function 80 or 156, any window of the consolidated (GR) static-info blob
+ * (card #601): {u32 offset, u32 bytes, data[bytes]}. The host refuses bytes == 0 and a
+ * window past the blob's end; the window must fit one message page. */
+#define OSVGPU_STATIC_WINDOW_MAX_BYTES 0xf00u
+#define OSVGPU_STATIC_WINDOW_MESSAGE(bytes) (OSVGPU_RPC_HEADER_BYTES + 8u + (bytes))
 
 /* Function 4. The live handler at file 0xe3590 accepts only length 0x58.
  * The first page number is the qword at message offset 0x58, past that
@@ -3126,6 +3131,9 @@ int osvgpu_encode_unmap_dma(uint8_t *dst, size_t dst_bytes,
 #define OSVGPU_FN_GET_CONSOLIDATED_STATIC_INFO 80u
 #define OSVGPU_FN_CTRL_GPFIFO_SCHEDULE 97u
 #define OSVGPU_FN_CTRL_GET_WORK_SUBMIT_TOKEN 186u
+/* R535 GET_CONSOLIDATED_GR_STATIC_INFO: the GR half of the static info, read
+ * like function 80 ({u32 offset, u32 bytes, data}); card #601. */
+#define OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO 156u
 
 typedef struct osvgpu_free_object {
     uint32_t h_client;
@@ -3269,6 +3277,8 @@ int osvgpu_encode_subdevice(uint8_t *dst, size_t dst_bytes,
 
 int osvgpu_encode_static_info(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
 int osvgpu_encode_fb_profile_query(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
+int osvgpu_encode_static_window(uint8_t *dst, size_t dst_bytes, uint32_t function,
+                                uint32_t offset, uint32_t bytes, uint32_t sequence);
 
 typedef struct osvgpu_alloc_memory {
     uint32_t h_client;

@@ -971,7 +971,7 @@ $(BUILD)/test_umd_adapter_record.exe: tests/test_umd_adapter_record.c include/os
 # The adapter record NVIDIA's 535-branch libraries ask for (card #594). With
 # no arguments it checks the record builder; with --kernel it asks the
 # installed miniport for the record.
-$(BUILD)/test_nvumd_record.exe: tests/test_nvumd_record.c include/osvgpu/nvumd_record.h include/osvgpu/umd_protocol.h
+$(BUILD)/test_nvumd_record.exe: tests/test_nvumd_record.c include/osvgpu/nvumd_record.h include/osvgpu/nvumd_geometry.h include/osvgpu/umd_protocol.h
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -o $@ $<
 
 # The replay checks its draw packets with src/draw.c, so it takes the

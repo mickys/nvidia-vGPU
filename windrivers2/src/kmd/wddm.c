@@ -894,6 +894,10 @@ typedef struct osvgpu_wddm_adapter {
 #endif
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
 #endif
+    /* The host's GR geometry for NVIDIA's libraries (card #601), read at
+     * StartDevice; without it their record and GR controls are refused. */
+    BOOLEAN nvumd_geometry_valid;
+    osvgpu_nvumd_geometry nvumd_geometry;
 } osvgpu_wddm_adapter;
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 /* Defined with the wait; the power and stop callbacks above it use it. */
@@ -3080,6 +3084,83 @@ static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
 }
 #endif
 
+/* Card #601: StartDevice reads the host's GR geometry in GPU-MMU builds
+ * only. The host replay sets this alone: the fake WDK cannot build the
+ * GPU-MMU miniport. */
+#ifndef OSVGPU_WDDM_NVUMD_GEOMETRY
+#define OSVGPU_WDDM_NVUMD_GEOMETRY OSVGPU_INTERNAL_GPUMMU
+#endif
+#if OSVGPU_WDDM_NVUMD_GEOMETRY
+/* Card #601: the GR geometry NVIDIA's libraries need, from the host's
+ * consolidated GR static info (function 156, nvumd_geometry.h): three
+ * read-only windows, at 0x0 (0x50 bytes), 0xd40 (0xb44) and 0x6fc8 (0x68).
+ * A refusal or a blob that fails the checks leaves the adapter without
+ * geometry; NVIDIA's record and GR controls are then refused. Only a
+ * poisoned transport (no reply, or a reply that does not match) fails
+ * Start. GPU-MMU builds only: NVIDIA's allocations and submits need the
+ * GPU-MMU path, so a default build makes no fn 156 call, has no geometry
+ * and refuses the record and GR controls. NvUmdGeometryTrace: the last
+ * NTSTATUS in the high half, the parse check (0 = accepted) in the low
+ * half.
+ *
+ * QAI and the NVIDIA escapes read the geometry without a lock. Valid is
+ * cleared before the geometry is rewritten and set only after it is
+ * complete (x64 store order), so a concurrent reader on a restarted
+ * adapter sees either no geometry or a complete one. */
+static NTSTATUS osvgpu_wddm_read_gr_geometry(osvgpu_wddm_adapter *adapter)
+{
+    static const ULONG offsets[3] = {
+        OSVGPU_GR_STATIC_INFO_OFFSET, OSVGPU_GR_STATIC_SM_ORDER_OFFSET,
+        OSVGPU_GR_STATIC_FS_MASKS_OFFSET,
+    };
+    static const ULONG sizes[3] = {
+        OSVGPU_GR_STATIC_INFO_BYTES, OSVGPU_GR_STATIC_SM_ORDER_BYTES,
+        OSVGPU_GR_STATIC_FS_MASKS_BYTES,
+    };
+    const ULONG total = sizes[0] + sizes[1] + sizes[2];
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG check = 0xff, at = 0;
+    UCHAR *blob;
+
+    adapter->nvumd_geometry_valid = FALSE;
+    RtlZeroMemory(&adapter->nvumd_geometry, sizeof(adapter->nvumd_geometry));
+    blob = ExAllocatePool2(POOL_FLAG_PAGED, total, OSVGPU_WDDM_TAG);
+    if (blob == NULL) {
+        osvgpu_wddm_record_qword(L"NvUmdGeometryTrace",
+            (ULONGLONG)(ULONG)STATUS_INSUFFICIENT_RESOURCES << 32 | check);
+        return STATUS_SUCCESS;
+    }
+    for (ULONG i = 0; i < RTL_NUMBER_OF(offsets); ++i) {
+        const ULONG sequence = 0x80601100u + i;
+        if (osvgpu_encode_static_window(adapter->message_page, PAGE_SIZE,
+                OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO, offsets[i], sizes[i],
+                sequence) != OSVGPU_OK) {
+            status = STATUS_DATA_ERROR;
+            break;
+        }
+        KeMemoryBarrier();
+        status = osvgpu_wddm_rpc_exchange(adapter,
+            OSVGPU_FN_GET_CONSOLIDATED_GR_STATIC_INFO,
+            OSVGPU_STATIC_WINDOW_MESSAGE(sizes[i]), sequence);
+        if (!NT_SUCCESS(status))
+            break;
+        RtlCopyMemory(blob + at,
+            (PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 8, sizes[i]);
+        at += sizes[i];
+    }
+    if (NT_SUCCESS(status)) {
+        check = (ULONG)osvgpu_nvumd_geometry_parse(&adapter->nvumd_geometry,
+            blob, sizes[0], blob + sizes[0], sizes[1],
+            blob + sizes[0] + sizes[1], sizes[2]);
+        adapter->nvumd_geometry_valid = check == 0;
+    }
+    osvgpu_wddm_record_qword(L"NvUmdGeometryTrace",
+                             (ULONGLONG)(ULONG)status << 32 | check);
+    ExFreePoolWithTag(blob, OSVGPU_WDDM_TAG);
+    return adapter->rpc_poisoned ? status : STATUS_SUCCESS;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_alloc_root root = {0};
@@ -3153,6 +3234,11 @@ static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
                                           OSVGPU_STATIC_INFO_MESSAGE, 5);
         if (!NT_SUCCESS(status))
             return status;
+#if OSVGPU_WDDM_NVUMD_GEOMETRY
+        status = osvgpu_wddm_read_gr_geometry(adapter);
+        if (!NT_SUCCESS(status))
+            return status;
+#endif
 #if OSVGPU_DIAGNOSTIC_FN51_FRAMEBUFFER
         /* The exchange validated the reply and drained its receive entry.
          * StartDevice is exclusive until the message page is reused. */
@@ -6765,10 +6851,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         query->pOutputData != NULL) {
         /* NVIDIA's user-mode libraries ask for their own adapter record
          * (card #594). It is written in place: it is too large for the
-         * kernel stack. */
+         * kernel stack. Without the host's GR geometry the record is
+         * refused rather than sent with zero GPC and TPC counts (#601). */
+        const osvgpu_wddm_adapter *nv_adapter =
+            (const osvgpu_wddm_adapter *)adapter_handle;
+        if (nv_adapter == NULL || !nv_adapter->nvumd_geometry_valid) {
+            osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_NOT_SUPPORTED);
+            return STATUS_NOT_SUPPORTED;
+        }
         osvgpu_nvumd_record_fill(query->pOutputData);
         osvgpu_nvumd_record_set_device(query->pOutputData,
             OSVGPU_NVUMD_DEVICE_NAME_FALLBACK, OSVGPU_WDDM_FRAMEBUFFER_BYTES);
+        osvgpu_nvumd_record_set_geometry(query->pOutputData,
+                                         &nv_adapter->nvumd_geometry);
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -9929,7 +10024,8 @@ _Static_assert(OSVGPU_NVUMD_UVA_BASE < OSVGPU_NVUMD_UVA_LIMIT &&
                "NVIDIA UVA heap window: ordered, 64 KiB aligned");
 #endif
 
-static NTSTATUS osvgpu_wddm_nvumd_escape(UCHAR *packet, ULONG bytes)
+static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
+                                         UCHAR *packet, ULONG bytes)
 {
 #if OSVGPU_INTERNAL_GPUMMU
     const ULONGLONG floor = OSVGPU_NVUMD_UVA_BASE;
@@ -9939,7 +10035,8 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(UCHAR *packet, ULONG bytes)
     const ULONGLONG limit = 0;
 #endif
     const osvgpu_nvesc_result result = osvgpu_nvesc_reply(packet, bytes,
-                                                         floor, limit);
+        floor, limit,
+        adapter->nvumd_geometry_valid ? &adapter->nvumd_geometry : NULL);
 
     if (result == OSVGPU_NVESC_REPLIED)
         return STATUS_SUCCESS;
@@ -9972,8 +10069,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         return STATUS_INVALID_PARAMETER;
     if (osvgpu_nvesc_matches(escape->pPrivateDriverData,
                              escape->PrivateDriverDataSize))
-        return osvgpu_wddm_nvumd_escape(escape->pPrivateDriverData,
-                                       escape->PrivateDriverDataSize);
+        return osvgpu_wddm_nvumd_escape(adapter, escape->pPrivateDriverData,
+                                        escape->PrivateDriverDataSize);
     packet16 = (osvgpu_escape_packet *)escape->pPrivateDriverData;
     if (escape->PrivateDriverDataSize < sizeof(*packet16) ||
         packet16->magic != OSVGPU_ESCAPE_MAGIC ||
