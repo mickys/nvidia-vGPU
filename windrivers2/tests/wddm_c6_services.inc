@@ -363,8 +363,25 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     return STATUS_SUCCESS;
 }
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+static ULONG mapping_exports, fence_exports;
+#endif
 static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 {
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (!wcscmp(name, L"GpuVaMappingHistoryTrace")) {
+        CHECK(bytes == 14352 && !locks && !mutex_depth);
+        CHECK(((const osvgpu_mapping_history *)data)->version == 1 &&
+              ((const osvgpu_mapping_history *)data)->record_bytes == 56);
+        ++mapping_exports;
+    }
+    if (!wcscmp(name, L"GpuVaFenceHistoryTrace")) {
+        CHECK(bytes == 12304 && !locks && !mutex_depth);
+        CHECK(((const osvgpu_submit_history *)data)->version == 1 &&
+              ((const osvgpu_submit_history *)data)->record_bytes == 48);
+        ++fence_exports;
+    }
+#endif
     if (!wcscmp(name, L"Bc3DrawTicTrace") && bytes == sizeof(bc3_traced_tic))
         memcpy(bc3_traced_tic, data, bytes);
 }

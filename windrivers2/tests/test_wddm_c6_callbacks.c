@@ -17,9 +17,6 @@ __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 int __cdecl printf(const char *, ...);
 int __cdecl puts(const char *);
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
-#if OSVGPU_INTERNAL_GPUMMU
-#include "../src/kmd/osvgpu_wddm_gpuva.inc"
-#endif
 
 static UINT locks, allocations, frees, doorbells, deletions, notifications, rearms;
 static BOOLEAN fail_notify, fail_fault, scheduler_matrix;

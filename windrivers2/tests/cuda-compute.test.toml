@@ -17,4 +17,6 @@ judged = ['^computed=42$', '^cuCtxDestroy=0$', '^RESULT cuda compute PASS$']
 cards = [607]
 cold = false
 steps = []
+# Offline diagnostic values under HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters
+# GpuVaMappingHistoryTrace and GpuVaFenceHistoryTrace each contain at most 256 records.
 collectors = []

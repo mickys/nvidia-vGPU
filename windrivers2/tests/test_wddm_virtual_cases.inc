@@ -960,6 +960,31 @@ static void virtual_submission(void)
     vidmm_maps(paging, VIRTUAL_VA, 8, 1, FALSE);
     CHECK(!host_calls);
     vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    CHECK(adapter.mapping_history.count == 1);
+    const osvgpu_mapping_record *mapped = &adapter.mapping_history.records[0];
+    CHECK(mapped->operation == OsGpuMap && mapped->address == VIRTUAL_VA &&
+          mapped->pages == 2 && mapped->vas == a->virtual_channel.vas_handle &&
+          mapped->status == STATUS_SUCCESS);
+    /* Remove this known mapping through VidMm before restoring it for
+     * submission. Channel-private host mappings have a different lifetime. */
+    DXGK_PTE invalid[2] = {0};
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE clear = {0};
+    clear.hProcess = a;
+    clear.FirstPteVirtualAddress = VIRTUAL_VA;
+    clear.pPageTableEntries = invalid;
+    clear.NumPageTableEntries = RTL_NUMBER_OF(invalid);
+    osvgpu_wddm_gpuva_leaf(&adapter, &clear);
+    CHECK(adapter.mapping_history.count == 3);
+    const osvgpu_mapping_record *unmap = &adapter.mapping_history.records[1];
+    const osvgpu_mapping_record *release = &adapter.mapping_history.records[2];
+    CHECK(unmap->operation == OsGpuUnmap && release->operation == OsGpuRelease);
+    CHECK(unmap->address == mapped->address && release->address == mapped->address &&
+          unmap->memory == mapped->memory && release->memory == mapped->memory &&
+          unmap->pages == 2 && release->pages == 2 &&
+          unmap->status == STATUS_SUCCESS && release->status == STATUS_SUCCESS);
+    vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
+#endif
     vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
     CHECK(host_count(HOST_VAS) == 2 && a->virtual_channel.vas_handle &&
           a->virtual_channel.vas_handle != b->virtual_channel.vas_handle);
@@ -1487,7 +1512,15 @@ static void virtual_submission(void)
     const ULONG a_channel = a->virtual_channel.channel_handle;
     const ULONG a_range = a->gpuva_virtual;
     CHECK(host_objects[host_expect(a_range, HOST_RANGE)].vas == a_vas);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    const ULONG old_maps = mapping_exports, old_fences = fence_exports;
+    const ULONG before_export = host_calls;
+#endif
     CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    CHECK(mapping_exports == old_maps + 1 && fence_exports == old_fences + 1);
+    CHECK(host_calls == before_export);
+#endif
     CHECK(osvgpu_wddm_destroy_context(ordinary_a) == STATUS_SUCCESS);
     osvgpu_wddm_release_process(device_a->process); /* DestroyDevice */
     const ULONG start = host_calls;
