@@ -10654,9 +10654,16 @@ static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
             device != NULL && device->magic == OSVGPU_WDDM_DEVICE_MAGIC &&
             device->adapter == adapter &&
             (escape->hContext == NULL || osvgpu_wddm_nvumd_live_context(adapter, escape)) &&
-            osvgpu_nvesc_refuse_cuda_limit(escape->pPrivateDriverData,
-                                           escape->PrivateDriverDataSize))
+            osvgpu_nvesc_answer_cuda_limit(escape->pPrivateDriverData,
+                                           escape->PrivateDriverDataSize)) {
+            /* Trace only: answers so far << 32 | the last bCudaLimit byte. */
+            static volatile LONG64 answered;
+            const ULONGLONG count = (ULONGLONG)InterlockedIncrement64(&answered);
+            osvgpu_wddm_record_qword(L"NvUmdCudaLimitAnsweredTrace",
+                count << 32 |
+                ((const UCHAR *)escape->pPrivateDriverData)[OSVGPU_NVESC_RM_PARAMS_OFFSET]);
             return STATUS_SUCCESS;
+        }
     }
 #endif
 #endif
