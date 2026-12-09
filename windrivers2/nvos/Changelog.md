@@ -1,6 +1,24 @@
+## c03 busy-trace diagnostic records a third host Xid 31 (card #607) (2026-12-09T21:07:42.028752Z)
+
+Main d0ac917f8 passed gate-20261209T202314Z-202276f7 on tree 9a2c983a7ec789127d6c485459baeadb0be8db6e. The c03 diagnostic used that tree, nvumd-probe artifact 3b209cf5, and admission lane-c03-607c.
+
+R607k returned the kit over the missing cold boot and lease and gaps in Xid checks during guest calls. R607k2 returned it because an Xid during step 0 would allow the run to continue. R607k3 accepted the revised kit. The coordinator reported that R607k4 confirmed the encoded clock command fix and fail-closed guard. Its sole blocker was the run-once guard matching the retained stopped attempt. Renaming that attempt to stopped-run-1-clock cleared the blocker.
+
+The step 0 install job run-20261209T205644Z-6b39865a passed d3d12-device. Child job child-20261209T210000Z-38b2e8ad cold booted c03 at 21:00:25 UTC. The pre-run Xid delta was zero. The first attempt stopped at its boot-time guard owing to a quoting bug, before any CUDA call.
+
+The second attempt started the probe at 21:07:40.434 UTC. At 21:07:42.028752 UTC the host logged Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The signature matches both c02 incidents. The host Xid count since 05:20 EET rose to three. The kit exported the live registry once and exited 3. c03 remains running and is treated as quarantined pending owner approval to shut down.
+
+The live export shows GpuVaPacketTimingTrace accepted=0 and GpuVaUnmapWhileBusyTrace unmaps_busy=0, both with PersistStatus=0. The only decoded event in the probe window was DestroyContext at guest 21:07:41.903 UTC (VAS 0xc1e00003, channel 0xc1e00007). Correcting for the guest clock being 0.434 s ahead places the event about 0.56 s before the Xid.
+
+The live counters provide no support for the earlier overdue-packet teardown hypothesis. The event order suggests that copy-engine work reached channel 0xb without a KMD-accepted virtual packet and that the fault followed context destruction. This is inference from the live export. A stopped-disk read is pending for authoritative final state and to establish whether any records were absent.
+
+The Xid hold remains in place for full CUDA runs. cuda-compute remains blocked.
+
+Retained evidence includes tmp/runs/R607k3-review/findings.md and tmp/runs/spike594/601/evidence/partc607/ (clockfix.diff, clockfix-test.txt, stopped-run-1-clock/run.out, run.out, journal-run.txt, params.reg, and decode/decode-busy.txt). The live params.reg SHA-256 is 12e4a3798ecfb5f88e845a65859bef8bc0d00c773fd0ff62872be62ff8789c8b.
+
 ## Busy-unmap and virtual packet timing traces (card #607) (`d0ac917f8`, 2026-12-09T22:22:45+02:00)
 
-The trace-only KMD change adds GpuVaUnmapWhileBusyTrace, accept, start and retire times for the first 16 virtual packets, and the first overdue and teardown times. Queue #607/14 (caa72b12) merged as d0ac917f8 with identical tree 9a2c983a7ec789127d6c485459baeadb0be8db6e. The worker gate gate-20261209T200120Z-d051bf35 passed on that tree. Main gate gate-20261209T202314Z-202276f7 was running when this entry was prepared.
+The trace-only KMD change adds GpuVaUnmapWhileBusyTrace, accept, start and retire times for the first 16 virtual packets, and the first overdue and teardown times. Queue #607/14 (caa72b12) merged as d0ac917f8 with identical tree 9a2c983a7ec789127d6c485459baeadb0be8db6e. The worker gate gate-20261209T200120Z-d051bf35 passed on that tree. Main gate gate-20261209T202314Z-202276f7 passed on that tree.
 
 R607u returned review 9a2c983a/1 based on a report of zero NVUMD_SUBMIT=1 gate compiles. The coordinator checked the offline-goals logs and found five such unit-test compiles and busy trace output. The gate still lacks a WDK driver build with nvumd-probe switches, a tooling gap of the same kind as #309 and #321. The separate nvumd-probe build build-20261209T201758Z-26af5c9a on the exact tree produced artifact 3b209cf5 and recorded four WDK NVUMD_SUBMIT=1 compile lines with zero errors. R607u2 accepted review 9a2c983a/2.
 
