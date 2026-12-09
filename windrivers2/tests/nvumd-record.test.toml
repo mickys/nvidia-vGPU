@@ -14,7 +14,7 @@ timeout_s = 60
 risk = "user-mode"
 judged = [
     '^case nvumd record query: status=0x00000000 bytes=0xac67$',
-    '^case nvumd record fields: arch=0x190 impl=0x2 nodes=1 type=1 hwqueue=0 flags=0x60 gpus=1 classes=9 compute=0xc9c0$',
+    '^case nvumd record fields: arch=0x190 impl=0x2 nodes=1 type=1 hwqueue=0 flags=0x60 gpus=1 classes=8 compute=0xc9c0$',
     '^case nvumd record equals builder: yes$',
     '^case osvgpu record after: present size=28$',
     '^case osvgpu adapter: found of [0-9]+$',

@@ -38,8 +38,8 @@ static void check(const char *what, unsigned long got, unsigned long want)
 /* The numbers the library needs, as measured; not the header's names. */
 static void check_fields(const uint8_t *r)
 {
-    static const uint32_t classes[] = {0x0080, 0x2080, 0x90f1, 0xc86f, 0xc9b5,
-                                       0xc997, 0xc9c0, 0xc9b0, 0xc9b7};
+    static const uint32_t classes[] = {0x0080, 0x2080, 0x90f1, 0xc56f, 0xc7b5,
+                                       0xc997, 0xc9c0, 0xc9b7};
     unsigned i, compute = 0;
     check("magic", osvgpu_nvumd_get32(r, 0x0), 0x4e564441);
     check("version", osvgpu_nvumd_get32(r, 0x4), 0x00010004);
@@ -53,8 +53,8 @@ static void check_fields(const uint8_t *r)
     check("node type", osvgpu_nvumd_get32(r, 0x5551), 1);
     check("node hardware queue", osvgpu_nvumd_get32(r, 0x5559), 0);
     check("node count", osvgpu_nvumd_get32(r, 0x58b5), 1);
-    check("class count", osvgpu_nvumd_get32(r, 0x9955), 9);
-    for (i = 0; i < 9; ++i) {
+    check("class count", osvgpu_nvumd_get32(r, 0x9955), 8);
+    for (i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
         check("class", osvgpu_nvumd_get32(r, 0x9959 + i * 4), classes[i]);
         if (osvgpu_nvumd_get32(r, 0x9959 + i * 4) == 0xc9c0)
             compute = 0xc9c0;
@@ -146,10 +146,10 @@ int main(int argc, char **argv)
         check_fields(expected);
         for (i = 0; i < OSVGPU_NVUMD_RECORD_BYTES; ++i)
             nonzero += expected[i] != 0;
-        /* 13 in the 5 header words, 8 in the 7 single fields and 17 in the
-         * 9 classes; their zero bytes do not count. */
+        /* 13 in the 5 header words, 8 in the 7 single fields and 15 in the
+         * 8 classes (0x0080 has one); their zero bytes do not count. */
         printf("case nvumd record builder: nonzero bytes=%u\n", nonzero);
-        check("builder nonzero bytes", nonzero, 38);
+        check("builder nonzero bytes", nonzero, 36);
     }
     printf("RESULT nvumd record %s\n", failures ? "FAIL" : "PASS");
     printf("EXIT %d\n", failures ? 1 : 0);

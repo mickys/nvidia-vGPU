@@ -58,7 +58,10 @@
 #define OSVGPU_NVUMD_OFF_GPU_COUNT 0x35fcu
 
 /* The classes the adapter offers: a count and that many class numbers. The
- * library refuses an adapter without a compute class it knows. */
+ * library refuses an adapter without a compute class it knows, and then
+ * without a GPFIFO channel class (card #600: cuInit returns 100 without
+ * either; the other ids do not change its path up to cuCtxCreate). The list
+ * names the classes this host gives us. */
 #define OSVGPU_NVUMD_OFF_CLASS_COUNT 0x9955u
 #define OSVGPU_NVUMD_OFF_CLASSES 0x9959u
 
@@ -74,11 +77,10 @@ static const uint32_t osvgpu_nvumd_classes[] = {
     0x0080u, /* device */
     0x2080u, /* subdevice */
     0x90f1u, /* address space */
-    0xc86fu, /* GPFIFO channel */
-    0xc9b5u, /* copy */
+    0xc56fu, /* GPFIFO channel (AMPERE_CHANNEL_GPFIFO_A, as the host allocates) */
+    0xc7b5u, /* copy (AMPERE_DMA_COPY_B, as the host allocates) */
     0xc997u, /* 3D */
     0xc9c0u, /* compute */
-    0xc9b0u, /* video decode */
     0xc9b7u, /* video encode */
 };
 #define OSVGPU_NVUMD_CLASS_COUNT \
