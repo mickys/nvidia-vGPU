@@ -281,6 +281,81 @@ typedef struct osvgpu_mapping_history {
     osvgpu_mapping_record records[OSVGPU_MAPPING_FIRST_RECORDS + OSVGPU_MAPPING_RECENT_RECORDS];
 } osvgpu_mapping_history;
 
+/* Card #607: unmaps and releases made while a virtual packet is the started,
+ * unretired head on the same process's channel, and the first time of each
+ * event around them. Every time is osvgpu_wddm_head_time's clock (interrupt
+ * time, 100 ns); the export adds that clock and system time (UTC, 100 ns) read
+ * together, so a decoder can place the events against host times. Written
+ * under graphics_submit_lock. Trace only: nothing reads it back. */
+enum osvgpu_busy_event {
+    OsBusyOverdue = 0,     /* a virtual head's first escalation (deadline) */
+    OsBusyChannelError,    /* the notifier showed a channel error (#604) */
+    OsBusyReset,           /* a scheduler reset found a virtual head active */
+    OsBusyResetFree,       /* a reset freed a virtual packet's channel */
+    OsBusyDestroyContext,  /* a virtual context was destroyed */
+    OsBusyDestroyProcess,  /* DestroyProcess unlisted a process */
+    OsBusySpaceClose,      /* a space was closed (last process reference) */
+    OsBusySpaceFailed,     /* a failed update dropped a space */
+    OsBusySpaceForget,     /* the device forgot every space */
+    OsBusyWatchedUnmap,    /* an unmap or release in [WATCH_VA_START, END) */
+    OsBusyEventCount
+};
+
+typedef struct osvgpu_busy_event_record {
+    ULONGLONG first_time; /* 0: never */
+    ULONGLONG detail;     /* per event; see the decoder notes */
+    ULONGLONG aux;
+    ULONG count;
+    ULONG head_ordinal;   /* the head packet's accept ordinal, 0 if none */
+} osvgpu_busy_event_record;
+
+/* Where an unmap or release came from (osvgpu_busy_trace.first_origin). */
+enum {
+    OsBusyOriginNone = 0,
+    OsBusyOriginLeaf,      /* a VidMm leaf update */
+    OsBusyOriginFailure,   /* the space dropped after a failed update */
+    OsBusyOriginClose,     /* the space closed */
+};
+
+typedef struct osvgpu_busy_trace {
+    ULONG version, record_bytes;     /* record_bytes: one events[] entry */
+    ULONGLONG anchor_time, anchor_utc;
+    ULONGLONG unmaps, releases;      /* while busy */
+    ULONGLONG first_time, first_address;
+    ULONG first_pages, first_operation;
+    ULONG head_fence, head_ordinal;  /* the head at the first busy operation */
+    ULONG first_origin, first_vas;
+    ULONGLONG first_mapping_ordinal; /* its GpuVaMappingHistoryTrace ordinal */
+    ULONGLONG last_time, last_address;
+    ULONGLONG watched_busy;          /* busy operations in the watched range */
+    osvgpu_busy_event_record events[OsBusyEventCount];
+} osvgpu_busy_trace;
+
+/* The first virtual packets SubmitCommandVirtual accepted, by accept ordinal. */
+#define OSVGPU_PACKET_TIMING_RECORDS 16u
+enum { OsPacketStartRefused = 1u };
+typedef struct osvgpu_packet_timing {
+    ULONGLONG accept_time, start_time, retire_time; /* 0: not (yet) */
+    ULONGLONG mapping_ordinal; /* mapping_history.count at accept */
+    ULONG ordinal, fence_id;   /* accept ordinal (from 1), SubmissionFenceId */
+    ULONG start_ordinal, flags; /* GpuVaFenceHistoryTrace ordinal at start */
+} osvgpu_packet_timing;
+
+typedef struct osvgpu_packet_timings {
+    ULONG version, record_bytes;
+    ULONGLONG count; /* virtual packets accepted, all of them */
+    ULONGLONG anchor_time, anchor_utc;
+    osvgpu_packet_timing records[OSVGPU_PACKET_TIMING_RECORDS];
+} osvgpu_packet_timings;
+
+C_ASSERT(sizeof(osvgpu_busy_event_record) == 32);
+C_ASSERT(FIELD_OFFSET(osvgpu_busy_trace, events) == 112);
+C_ASSERT(sizeof(osvgpu_busy_trace) == 112 + 32 * OsBusyEventCount);
+C_ASSERT(sizeof(osvgpu_packet_timing) == 48);
+C_ASSERT(FIELD_OFFSET(osvgpu_packet_timings, records) == 32);
+C_ASSERT(sizeof(osvgpu_packet_timings) == 32 + 48 * OSVGPU_PACKET_TIMING_RECORDS);
+static ULONGLONG osvgpu_wddm_head_time(void);
+
 static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
     ULONGLONG address, ULONG pages, ULONG reservation, ULONG memory,
     NTSTATUS status);
@@ -645,6 +720,10 @@ typedef struct osvgpu_wddm_submit_packet {
 #if OSVGPU_INTERNAL_GPUMMU
     /* A refused virtual submission's fence, completed with this packet. */
     ULONG skipped_fence;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* Its accept ordinal (osvgpu_packet_timings), 0 for others (#607). */
+    ULONG timing_ordinal;
+#endif
 #endif
     struct osvgpu_texture_pools textures;
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
@@ -943,6 +1022,10 @@ typedef struct osvgpu_wddm_adapter {
     osvgpu_mapping_history watched_mappings;
     osvgpu_binding_history channel_bindings;
     osvgpu_submit_history submit_history;
+    osvgpu_busy_trace busy_trace;         /* under graphics_submit_lock */
+    osvgpu_packet_timings packet_timings; /* under graphics_submit_lock */
+    ULONG gpuva_trace_origin;             /* under escape_mutex */
+    BOOLEAN busy_trace_exported;          /* the first busy unmap's export */
 #endif
     LIST_ENTRY gpuva_records; /* every process with a mapping record */
     ULONG gpuva_handles;        /* resource handles the spaces hold */
@@ -1647,6 +1730,10 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
         status_name = L"GpuVaChannelBindingPersistStatus";
     else if (wcscmp(value, L"GpuVaFenceHistoryTrace") == 0)
         status_name = L"GpuVaFenceHistoryPersistStatus";
+    else if (wcscmp(value, L"GpuVaUnmapWhileBusyTrace") == 0)
+        status_name = L"GpuVaUnmapWhileBusyPersistStatus";
+    else if (wcscmp(value, L"GpuVaPacketTimingTrace") == 0)
+        status_name = L"GpuVaPacketTimingPersistStatus";
     if (status_name != NULL)
         access |= KEY_QUERY_VALUE;
 #endif
@@ -1863,9 +1950,46 @@ static VOID osvgpu_wddm_export_va_history(osvgpu_wddm_adapter *adapter)
 }
 
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* Card #607: the busy-unmap trace and the packet timings, with the interrupt
+ * time and system time read together. PASSIVE_LEVEL, no lock held. */
+static void osvgpu_wddm_export_busy_trace(osvgpu_wddm_adapter *adapter)
+{
+    /* On the stack, one at a time (432 and 800 bytes): no pool, so callers'
+     * allocation counts are unchanged. */
+    LARGE_INTEGER utc;
+    KIRQL irql;
+    const ULONGLONG anchor = osvgpu_wddm_head_time();
+    KeQuerySystemTimePrecise(&utc);
+    {
+        osvgpu_busy_trace busy;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+        RtlCopyMemory(&busy, &adapter->busy_trace, sizeof(busy));
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        busy.version = 1;
+        busy.record_bytes = sizeof(busy.events[0]);
+        busy.anchor_time = anchor;
+        busy.anchor_utc = (ULONGLONG)utc.QuadPart;
+        osvgpu_wddm_record_binary(L"GpuVaUnmapWhileBusyTrace", &busy,
+                                  sizeof(busy));
+    }
+    {
+        osvgpu_packet_timings timings;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+        RtlCopyMemory(&timings, &adapter->packet_timings, sizeof(timings));
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        timings.version = 1;
+        timings.record_bytes = sizeof(timings.records[0]);
+        timings.anchor_time = anchor;
+        timings.anchor_utc = (ULONGLONG)utc.QuadPart;
+        osvgpu_wddm_record_binary(L"GpuVaPacketTimingTrace", &timings,
+                                  sizeof(timings));
+    }
+}
+
 /* Copy under the respective writer locks. Issue registry writes at PASSIVE_LEVEL. */
 static void osvgpu_wddm_export_mapping_history(osvgpu_wddm_adapter *adapter)
 {
+    osvgpu_wddm_export_busy_trace(adapter);
     osvgpu_mapping_history *copy = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         sizeof(*copy), OSVGPU_WDDM_ALLOCATION_TAG);
     if (copy == NULL)
@@ -4143,16 +4267,113 @@ static VOID osvgpu_wddm_release_resource_handle(
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
 /* The mapping callbacks hold escape_mutex. Sample the queue fence under its
  * own lock, then append to the adapter history while still serialised. */
+/* Card #607: the head packet when it is a started, unretired virtual packet
+ * on `channel`, or on any channel for NULL; else NULL. Holds
+ * graphics_submit_lock. */
+static const osvgpu_wddm_submit_packet *osvgpu_wddm_busy_head(
+    const osvgpu_wddm_adapter *adapter,
+    const osvgpu_wddm_compute_channel *channel)
+{
+    if (adapter->graphics_queue_count == 0 || !adapter->graphics_submit_active)
+        return NULL;
+    const osvgpu_wddm_submit_packet *head =
+        &adapter->graphics_queue[adapter->graphics_queue_head];
+    if (head->diagnostic_kind != OSVGPU_WDDM_VIRTUAL_KIND ||
+        (channel != NULL && head->compute_channel != channel))
+        return NULL;
+    return head;
+}
+
+/* Counts an event and keeps its first time. Holds graphics_submit_lock. */
+static VOID osvgpu_wddm_busy_event_locked(osvgpu_wddm_adapter *adapter,
+    ULONG kind, ULONGLONG detail, ULONGLONG aux)
+{
+    osvgpu_busy_event_record *event = &adapter->busy_trace.events[kind];
+    if (event->count++ != 0)
+        return;
+    const osvgpu_wddm_submit_packet *head = osvgpu_wddm_busy_head(adapter, NULL);
+    event->first_time = osvgpu_wddm_head_time();
+    event->detail = detail;
+    event->aux = aux;
+    event->head_ordinal = head != NULL ? head->timing_ordinal : 0;
+}
+
+/* The same, taking graphics_submit_lock. At or below DISPATCH_LEVEL. */
+static VOID osvgpu_wddm_busy_event(osvgpu_wddm_adapter *adapter, ULONG kind,
+    ULONGLONG detail, ULONGLONG aux)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    osvgpu_wddm_busy_event_locked(adapter, kind, detail, aux);
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+}
+
+/* Exports once, at the first busy unmap, while the evidence is fresh.
+ * PASSIVE_LEVEL, no lock held. */
+static VOID osvgpu_wddm_export_busy_first(osvgpu_wddm_adapter *adapter)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    const BOOLEAN first = !adapter->busy_trace_exported &&
+        adapter->busy_trace.unmaps + adapter->busy_trace.releases != 0;
+    if (first)
+        adapter->busy_trace_exported = TRUE;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    if (first)
+        osvgpu_wddm_export_busy_trace(adapter);
+}
+
+#define OSVGPU_BUSY_EVENT(adapter, kind, detail, aux) \
+    osvgpu_wddm_busy_event((adapter), (kind), (detail), (aux))
+#define OSVGPU_TRACE_ORIGIN(adapter, origin) \
+    ((adapter)->gpuva_trace_origin = (origin))
+#define OSVGPU_BUSY_EXPORT_FIRST(adapter) osvgpu_wddm_export_busy_first(adapter)
+
 static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
     ULONGLONG address, ULONG pages, ULONG reservation, ULONG memory,
     NTSTATUS status)
 {
     osvgpu_wddm_process *process = context;
     osvgpu_wddm_adapter *adapter = process->adapter;
+    /* Compare distances to avoid overflowing the end of a high VA mapping. */
+    const BOOLEAN watched = pages && address < OSVGPU_WATCH_VA_END &&
+        (address >= OSVGPU_WATCH_VA_START ||
+         OSVGPU_WATCH_VA_START - address < (ULONGLONG)pages * OSVGPU_GPUVA_PAGE_BYTES);
     KIRQL irql;
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
     const ULONG fence = adapter->graphics_last_submitted_fence;
     const ULONGLONG last_submit = adapter->submit_history.count;
+    if (operation != OsGpuMap) {
+        const osvgpu_wddm_submit_packet *head =
+            osvgpu_wddm_busy_head(adapter, &process->virtual_channel);
+        if (watched)
+            osvgpu_wddm_busy_event_locked(adapter, OsBusyWatchedUnmap, address,
+                                          head != NULL);
+        if (head != NULL) {
+            osvgpu_busy_trace *busy = &adapter->busy_trace;
+            const ULONGLONG now = osvgpu_wddm_head_time();
+            if (busy->unmaps + busy->releases == 0) {
+                busy->first_time = now;
+                busy->first_address = address;
+                busy->first_pages = pages;
+                busy->first_operation = operation;
+                busy->head_fence = head->fence_id;
+                busy->head_ordinal = head->timing_ordinal;
+                busy->first_origin = adapter->gpuva_trace_origin;
+                busy->first_vas = process->virtual_channel.vas_handle;
+                /* The record this call appends below, under escape_mutex. */
+                busy->first_mapping_ordinal = adapter->mapping_history.count + 1;
+            }
+            if (operation == OsGpuUnmap)
+                ++busy->unmaps;
+            else
+                ++busy->releases;
+            busy->last_time = now;
+            busy->last_address = address;
+            if (watched)
+                ++busy->watched_busy;
+        }
+    }
     KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
     const ULONGLONG index = adapter->mapping_history.count++;
     /* Keep the beginning of context bring-up when later activity wraps. */
@@ -4163,15 +4384,12 @@ static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
         (osvgpu_mapping_record){index + 1, address, last_submit, pages,
             process->virtual_channel.vas_handle, reservation, memory, fence,
             operation, status, 0};
-    /* Compare distances to avoid overflowing the end of a high VA mapping. */
-    if (pages && address < OSVGPU_WATCH_VA_END &&
-        (address >= OSVGPU_WATCH_VA_START ||
-         OSVGPU_WATCH_VA_START - address < (ULONGLONG)pages * OSVGPU_GPUVA_PAGE_BYTES)) {
-        osvgpu_mapping_history *watched = &adapter->watched_mappings;
-        const ULONGLONG match = watched->count++;
+    if (watched) {
+        osvgpu_mapping_history *history = &adapter->watched_mappings;
+        const ULONGLONG match = history->count++;
         /* Preserve the earliest matches. Count beyond capacity reports loss. */
-        if (match < RTL_NUMBER_OF(watched->records))
-            watched->records[match] = adapter->mapping_history.records[slot];
+        if (match < RTL_NUMBER_OF(history->records))
+            history->records[match] = adapter->mapping_history.records[slot];
     }
 }
 #endif
@@ -12888,6 +13106,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
 #if OSVGPU_INTERNAL_GPUMMU
     if (context->virtual_process != NULL) {
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
+        osvgpu_wddm_busy_event(context->device->adapter, OsBusyDestroyContext,
+            context->virtual_process->virtual_channel.vas_handle,
+            context->virtual_process->virtual_channel.channel_handle);
         osvgpu_wddm_export_mapping_history(context->device->adapter);
 #endif
         /* SubmitCommandVirtual can run above PASSIVE_LEVEL, so its counts
@@ -16601,6 +16822,10 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
             osvgpu_wddm_virtual_error_written(adapter)) {
             adapter->gpuva_head_channel_error = TRUE;
             adapter->gpuva_error_gpget = markers->gp_get;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+            osvgpu_wddm_busy_event_locked(adapter, OsBusyChannelError,
+                packet->fence_id, markers->gp_get);
+#endif
             adapter->graphics_queue[adapter->graphics_queue_head].deadline = 0;
         }
 #endif
@@ -16677,6 +16902,12 @@ static VOID osvgpu_wddm_reconcile_graphics_completion(osvgpu_wddm_adapter *adapt
 #if OSVGPU_INTERNAL_GPUMMU
     if (head->skipped_fence != 0)
         osvgpu_wddm_virtual_complete_skipped(adapter, head->skipped_fence);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (head->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND &&
+        head->timing_ordinal - 1u < OSVGPU_PACKET_TIMING_RECORDS)
+        adapter->packet_timings.records[head->timing_ordinal - 1u].retire_time =
+            osvgpu_wddm_head_time();
+#endif
 #endif
     adapter->graphics_queue_head = (adapter->graphics_queue_head + 1u) %
         OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
@@ -16752,6 +16983,11 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
      * Failed or unavailable interrupt synchronization cannot extend it. */
     if (adapter->graphics_escalation_attempts == 0) {
         const ULONG count = (ULONG)InterlockedIncrement(&adapter->graphics_completion_timeout_count);
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+        if (osvgpu_wddm_busy_head(adapter, NULL) != NULL)
+            osvgpu_wddm_busy_event_locked(adapter, OsBusyOverdue,
+                adapter->graphics_queue[head_index].fence_id, markers.gp_get);
+#endif
         osvgpu_wddm_queue_graphics_timeout_snapshot(adapter, polls, markers.semaphore,
             markers.gp_get, markers.expected_gpget, count);
     }
@@ -17691,6 +17927,11 @@ static NTSTATUS osvgpu_wddm_quiesce_scheduled_channel(osvgpu_wddm_adapter *adapt
         return STATUS_SUCCESS;
     }
     if (compute) {
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+        if (packet->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND)
+            osvgpu_wddm_busy_event(adapter, OsBusyResetFree, packet->fence_id,
+                                   state->channel_handle);
+#endif
         osvgpu_wddm_channel_freed(state);
         if (state == &adapter->shared_compute)
             adapter->graphics_restore_compute = TRUE;
@@ -17756,6 +17997,12 @@ static NTSTATUS osvgpu_wddm_reset_scheduled_queue(osvgpu_wddm_adapter *adapter,
     const BOOLEAN quiesced = !active ||
         osvgpu_wddm_sample_graphics_completion(adapter, &markers) ||
         adapter->graphics_publication.matched;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (osvgpu_wddm_busy_head(adapter, NULL) != NULL)
+        osvgpu_wddm_busy_event_locked(adapter, OsBusyReset,
+            adapter->graphics_queue[adapter->graphics_queue_head].fence_id,
+            quiesced);
+#endif
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     if (!quiesced)
         status = osvgpu_wddm_quiesce_scheduled_channel(adapter,
@@ -17902,10 +18149,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_process(
     /* The handle may be given to a new process; the space goes with the last
      * reference. */
     ExAcquireFastMutex(&process->adapter->escape_mutex);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (process->gpuva_listed)
+        osvgpu_wddm_busy_event(process->adapter, OsBusyDestroyProcess,
+            process->virtual_channel.vas_handle, process->gpuva.runs);
+#endif
     osvgpu_wddm_gpuva_unlist(process);
     osvgpu_wddm_escape_unlock(process->adapter);
 #endif
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    osvgpu_wddm_adapter *adapter = process->adapter;
+#endif
     osvgpu_wddm_release_process(process);
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* After the last reference closed the space, if this was it. */
+    osvgpu_wddm_export_busy_trace(adapter);
+#endif
     return STATUS_SUCCESS;
 }
 

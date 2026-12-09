@@ -366,6 +366,10 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
 static const osvgpu_wddm_adapter *expected_export_adapter;
 static ULONG mapping_exports, fence_exports, watched_exports, binding_exports;
+/* Card #607: the last busy-unmap and packet-timing exports, and their count. */
+static ULONG busy_exports, timing_exports;
+static osvgpu_busy_trace exported_busy;
+static osvgpu_packet_timings exported_timings;
 #endif
 static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 {
@@ -397,6 +401,22 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
                           sizeof(bindings->records)));
         }
         ++binding_exports;
+    }
+    if (!wcscmp(name, L"GpuVaUnmapWhileBusyTrace")) {
+        const osvgpu_busy_trace *busy = data;
+        CHECK(bytes == 432 && bytes == sizeof(*busy) && !locks && !mutex_depth);
+        CHECK(busy->version == 1 && busy->record_bytes == 32 &&
+              busy->anchor_time == now && busy->anchor_utc != 0);
+        memcpy(&exported_busy, busy, sizeof(exported_busy));
+        ++busy_exports;
+    }
+    if (!wcscmp(name, L"GpuVaPacketTimingTrace")) {
+        const osvgpu_packet_timings *timings = data;
+        CHECK(bytes == 800 && bytes == sizeof(*timings) && !locks && !mutex_depth);
+        CHECK(timings->version == 1 && timings->record_bytes == 48 &&
+              timings->anchor_time == now && timings->anchor_utc != 0);
+        memcpy(&exported_timings, timings, sizeof(exported_timings));
+        ++timing_exports;
     }
     if (!wcscmp(name, L"GpuVaFenceHistoryTrace")) {
         CHECK(bytes == 12304 && !locks && !mutex_depth);

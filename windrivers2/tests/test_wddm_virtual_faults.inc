@@ -82,7 +82,32 @@ typedef struct fault_measure {
     NTSTATUS destroy_context, destroy_process;
     ULONGLONG fault_trace, notifier_trace, gpget_trace;
     UINT drain_sleeps;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* Card #607: the busy-unmap trace and the first packet's timing at the
+     * end of the case, and the exports on the way. */
+    ULONGLONG began, busy_at;
+    ULONG vas, busy_exports, timing_exports;
+    osvgpu_busy_trace busy;
+    osvgpu_packet_timing first;
+    ULONGLONG timing_count;
+#endif
 } fault_measure;
+
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* VidMm's leaf update that makes `count` pages at `va` invalid. */
+static void vidmm_clears(osvgpu_wddm_process *process, ULONGLONG va,
+    ULONG count)
+{
+    DXGK_PTE invalid[4] = {0};
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update = {0};
+    CHECK(count <= RTL_NUMBER_OF(invalid));
+    update.hProcess = process;
+    update.FirstPteVirtualAddress = va;
+    update.pPageTableEntries = invalid;
+    update.NumPageTableEntries = count;
+    osvgpu_wddm_gpuva_leaf(&adapter, &update);
+}
+#endif
 
 static fault_measure virtual_fault_measure(BOOLEAN channel_error,
     BOOLEAN junk)
@@ -98,6 +123,13 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
     osvgpu_wddm_context *c, *fresh;
     CHECK(open_context(d, TRUE, &c) == STATUS_SUCCESS);
     vidmm_maps(p, VIRTUAL_VA, 0, 2, FALSE);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* A page of the watched range that VidMm takes away while the packet is
+     * stuck, as at a teardown (card #607, path A). */
+    vidmm_maps(p, OSVGPU_WATCH_VA_START, 4, 1, FALSE);
+    const ULONG busy_exports0 = busy_exports, timing_exports0 = timing_exports;
+    m.vas = p->virtual_channel.vas_handle;
+#endif
     write_commands(0x10, 8, 0xc0de0400u);
 
     const UINT timeouts0 = timeouts, faults0 = fault_notifications;
@@ -123,6 +155,12 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
     m.queue = adapter.graphics_queue_count;
     m.accepting = adapter.graphics_accepting_submissions;
     m.state = adapter.graphics_completion_state;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    m.began = began;
+    m.busy_at = now;
+    vidmm_clears(p, OSVGPU_WATCH_VA_START, 1);
+    CHECK(!locks && !mutex_depth);
+#endif
 
     /* What dxgkrnl does next for either report: reset the engine. */
     DXGKARG_RESETENGINE reset = {0};
@@ -158,6 +196,20 @@ static fault_measure virtual_fault_measure(BOOLEAN channel_error,
     osvgpu_wddm_release_process(d->process);
     m.destroy_process = osvgpu_wddm_destroy_process(&adapter, p);
     m.drain_sleeps = drain_sleeps - sleeps;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    m.busy = adapter.busy_trace;
+    m.first = adapter.packet_timings.records[0];
+    m.timing_count = adapter.packet_timings.count;
+    m.busy_exports = busy_exports - busy_exports0;
+    m.timing_exports = timing_exports - timing_exports0;
+    /* The last export is the adapter's record, with its clock anchors. */
+    CHECK(!memcmp(exported_busy.events, adapter.busy_trace.events,
+                  sizeof(exported_busy.events)) &&
+          exported_busy.unmaps == adapter.busy_trace.unmaps &&
+          exported_busy.first_time == adapter.busy_trace.first_time &&
+          !memcmp(exported_timings.records, adapter.packet_timings.records,
+                  sizeof(exported_timings.records)));
+#endif
     adapter.system_memory_page = NULL;
     printf("virtual faults %s: first report after %llu ms: engine timeouts "
            "+%u, DMA faults +%u (fence %u); completed %lld reported %lld queue "
@@ -192,12 +244,66 @@ static void fault_common(const fault_measure *m)
           m->destroy_process == STATUS_SUCCESS && m->drain_sleeps == 0);
 }
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* Card #607: one stuck packet's timeline on the trace's one clock: accepted
+ * and started at `began`, overdue at the first report, the watched page
+ * unmapped and released while it is still the head, then the reset that
+ * frees its channel, and the teardown. Nothing is busy at the teardown. */
+static void fault_busy_timeline(const fault_measure *m)
+{
+    const osvgpu_busy_trace *b = &m->busy;
+    const osvgpu_busy_event_record *e = b->events;
+    const ULONGLONG overdue_at = m->began + m->first_report_100ns;
+    printf("busy trace: unmaps %llu releases %llu first %llu at 0x%llx "
+           "head fence %lu ordinal %lu origin %lu; overdue %lu at %llu; "
+           "reset %lu free %lu; destroy context %lu process %lu close %lu; "
+           "exports %lu/%lu\n",
+        b->unmaps, b->releases, b->first_time, b->first_address,
+        b->head_fence, b->head_ordinal, b->first_origin,
+        e[OsBusyOverdue].count, e[OsBusyOverdue].first_time,
+        e[OsBusyReset].count, e[OsBusyResetFree].count,
+        e[OsBusyDestroyContext].count, e[OsBusyDestroyProcess].count,
+        e[OsBusySpaceClose].count, m->busy_exports, m->timing_exports);
+    CHECK(m->first.ordinal == 1 && m->first.fence_id == 200 &&
+          m->first.accept_time == m->began && m->first.start_time == m->began &&
+          m->first.start_ordinal == 1 && m->first.retire_time == 0 &&
+          m->first.flags == 0 && m->first.mapping_ordinal >= 2 &&
+          m->timing_count >= 2);
+    CHECK(e[OsBusyOverdue].count == 1 && e[OsBusyOverdue].first_time == overdue_at &&
+          e[OsBusyOverdue].detail == 200 && e[OsBusyOverdue].head_ordinal == 1);
+    CHECK(b->unmaps == 1 && b->releases == 1 && b->first_time == m->busy_at &&
+          b->first_time == overdue_at && b->last_time == m->busy_at &&
+          b->first_address == OSVGPU_WATCH_VA_START && b->first_pages == 1 &&
+          b->first_operation == OsGpuUnmap && b->head_fence == 200 &&
+          b->head_ordinal == 1 && b->first_origin == OsBusyOriginLeaf &&
+          b->first_vas == m->vas && b->watched_busy == 2 &&
+          b->first_mapping_ordinal > m->first.mapping_ordinal);
+    CHECK(e[OsBusyWatchedUnmap].count == 2 &&
+          e[OsBusyWatchedUnmap].first_time == m->busy_at &&
+          e[OsBusyWatchedUnmap].detail == OSVGPU_WATCH_VA_START &&
+          e[OsBusyWatchedUnmap].aux == 1);
+    CHECK(e[OsBusyReset].count == 1 && e[OsBusyReset].detail == 200 &&
+          e[OsBusyReset].aux == 0 && e[OsBusyReset].first_time == m->busy_at &&
+          e[OsBusyResetFree].count == 1 && e[OsBusyResetFree].detail == 200);
+    CHECK(e[OsBusyDestroyContext].count == 2 &&
+          e[OsBusyDestroyProcess].count == 1 && e[OsBusySpaceClose].count == 1 &&
+          e[OsBusySpaceClose].head_ordinal == 0 &&
+          e[OsBusySpaceFailed].count == 0 && e[OsBusySpaceForget].count == 0);
+    /* The first busy unmap's own export, then DestroyContext twice and
+     * DestroyProcess at least. */
+    CHECK(m->busy_exports >= 4 && m->timing_exports == m->busy_exports);
+}
+#endif
+
 static void virtual_faults(void)
 {
     /* GP_GET stuck, nothing written: the 5 s head deadline, an engine
      * timeout, with or without the switch. */
     const fault_measure stuck = virtual_fault_measure(FALSE, FALSE);
     fault_common(&stuck);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    fault_busy_timeline(&stuck);
+#endif
     CHECK(stuck.first_report_100ns == 50000000ull && stuck.timeouts == 1 &&
           stuck.faults == 0);
     /* A copy probe's bytes in the page are no RC notification. */
@@ -221,6 +327,14 @@ static void virtual_faults(void)
     printf("virtual faults: channel error\n");
     const fault_measure error = virtual_fault_measure(TRUE, FALSE);
     fault_common(&error);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    fault_busy_timeline(&error);
+    CHECK(error.busy.events[OsBusyChannelError].count == 1 &&
+          error.busy.events[OsBusyChannelError].detail == 200 &&
+          error.busy.events[OsBusyChannelError].first_time ==
+              error.began + error.first_report_100ns);
+    CHECK(stuck.busy.events[OsBusyChannelError].count == 0);
+#endif
     /* At the first tick, DMA_FAULTED for the packet's own fence. */
     CHECK(error.first_report_100ns == 100000u && error.faults == 1 &&
           error.timeouts == 0 && error.faulted_fence == 200);
