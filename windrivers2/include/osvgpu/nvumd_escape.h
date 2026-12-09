@@ -14,6 +14,11 @@
 #define OSVGPU_NVESC_HEADER_BYTES 0x30u
 #define OSVGPU_NVESC_ID_OFFSET 0x10u
 
+#define OSVGPU_NVESC_RM_ALLOC 0x0500002au
+#define OSVGPU_NVESC_ALLOC_CLASS_OFFSET 0x3cu
+#define OSVGPU_NVESC_ALLOC_SIZE_OFFSET 0x40u
+#define OSVGPU_NVESC_ALLOC_STATUS_OFFSET 0x44u
+#define OSVGPU_NVESC_DEBUGGER_BYTES 0x54u
 #define OSVGPU_NVESC_RM_CONTROL 0x0500002bu
 #define OSVGPU_NVESC_UVA_RANGE 0x01000113u
 #define OSVGPU_NVESC_CONTEXT_CHANNEL 0x02000002u
@@ -78,6 +83,22 @@ static inline int osvgpu_nvesc_matches(const uint8_t *packet, uint32_t bytes)
     return packet != NULL && bytes >= 0x10u &&
            osvgpu_nvesc_get32(packet, 0) == OSVGPU_NVESC_MAGIC &&
            osvgpu_nvesc_get32(packet, 0x0c) == OSVGPU_NVESC_TAG;
+}
+
+/* c03 partb605-m1/run-1/trace.log, escape #115: 539.72 asks to allocate GT200_DEBUGGER with the 12-byte
+ * NV83DE_ALLOC_PARAMETERS. Report the RM operation status separately from
+ * successful delivery of the escape. No debugger object is allocated. */
+static inline int osvgpu_nvesc_refuse_debugger(uint8_t *packet, uint32_t bytes)
+{
+    if (bytes != OSVGPU_NVESC_DEBUGGER_BYTES || !osvgpu_nvesc_matches(packet, bytes) ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_ALLOC ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_CLASS_OFFSET) != 0x83deu ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_SIZE_OFFSET) != 12u)
+        return 0;
+    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_ALLOC_STATUS_OFFSET, OSVGPU_NVESC_RM_NOT_SUPPORTED);
+    return 1;
 }
 
 /* The PROVISIONAL escape a well-formed packet carries (card #605): its id,

@@ -41,6 +41,33 @@ static NTSTATUS provisional_escape(osvgpu_wddm_device *device,
     return status;
 }
 
+/* Replay the complete 539.72 debugger allocation and check both the
+ * transport result and the exact returned packet, including the handles. */
+static void replay_debugger_alloc(osvgpu_wddm_device *device,
+    osvgpu_wddm_context *context, ULONG class_id, ULONG params_size, BOOLEAN replied)
+{
+    UCHAR packet[0x54] = {0}, expected[sizeof(packet)];
+    DXGKARG_ESCAPE args = {0};
+    const LONG64 unknown = osvgpu_wddm_nvumd_unknown_escapes;
+    const ULONG calls = host_calls;
+    provisional_packet(packet, 0x0500002a, sizeof(packet), 0, 0, 0xff020000);
+    osvgpu_nvesc_put32(packet, 0x3c, class_id);
+    osvgpu_nvesc_put32(packet, 0x40, params_size);
+    osvgpu_nvesc_put32(packet, 0x50, 0xff1fe032);
+    memcpy(expected, packet, sizeof(packet));
+    if (replied)
+        osvgpu_nvesc_put32(expected, 0x44, 0x56);
+    args.hDevice = device;
+    args.hContext = context;
+    args.pPrivateDriverData = packet;
+    args.PrivateDriverDataSize = sizeof(packet);
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) ==
+          (replied ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
+    CHECK(!memcmp(packet, expected, sizeof(packet)));
+    CHECK(osvgpu_wddm_nvumd_unknown_escapes == unknown + !replied);
+    CHECK(host_calls == calls && !locks && !mutex_depth);
+}
+
 static void virtual_provisional_escapes(void)
 {
     const NTSTATUS accepted = OSVGPU_TEST_EXPECT_NVESC_PROVISIONAL ?
@@ -101,6 +128,18 @@ static void virtual_provisional_escapes(void)
     CHECK(provisional_escape(da, ca, packet, 0x38) == STATUS_INVALID_PARAMETER);
     --a->virtual_generation;
     puts("nvumd provisional escapes: a lost context is refused");
+#endif
+
+    replay_debugger_alloc(da, ca, 0x83de, 12, OSVGPU_TEST_EXPECT_NVUMD_SUBMIT);
+    replay_debugger_alloc(da, NULL, 0x83de, 12, FALSE);
+    replay_debugger_alloc(da, plain, 0x83de, 12, FALSE);
+    replay_debugger_alloc(db, ca, 0x83de, 12, FALSE);
+    replay_debugger_alloc(da, ca, 0x83df, 12, FALSE);
+    replay_debugger_alloc(da, ca, 0x83de, 16, FALSE);
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    ++a->virtual_generation;
+    replay_debugger_alloc(da, ca, 0x83de, 12, FALSE);
+    --a->virtual_generation;
 #endif
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and
