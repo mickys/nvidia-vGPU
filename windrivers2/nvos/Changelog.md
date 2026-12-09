@@ -1,3 +1,9 @@
+## Provisional NVIDIA virtual-context escape replies (card #605) (`df54e7085`, 2026-12-09T08:54:13+02:00)
+
+GPU-MMU builds accept NVIDIA escapes 0x0200001E and 0x01000021 from a virtual context after strict 0x38-byte packet validation. The provisional success reply leaves the buffer unchanged, makes no host call, and records counters and first-call traces at context destroy. Default builds still refuse both escapes with 0xC000000D. Queue #605/1 (17346fb82, tree b7646dc6) passed gate-20261209T063632Z-7c6af808 and review b7646dc6/1 was accepted by R605.
+
+The reviewer noted that 0x01000021 may be a wait or flush. It returns immediately while semaphore payload 2 is still in flight. The next native run will determine whether a bounded wait is needed. CUDA context creation remains blocked pending that run.
+
 ## Second real NVIDIA submit passed the GR geometry spike (card #601) (2026-12-09T06:22:17Z)
 
 Passing spike result. The second real single-connection probe ran on c03 with nvumd-probe, tree d9ab78bbd33a10201cd32a17fe147ed20dfba17c (main 34dd2fe4f), from 06:22:17 to 06:22:21 UTC. The NVIDIA record reported gpcs=11 and tpcs=64. Two submits were accepted and completed, with GpuVaVirtualSubmitTrace=2, GpuVaVirtualFaultTrace=0, zero host Xid in the run window, no HUNG, and probe EXIT 0.
