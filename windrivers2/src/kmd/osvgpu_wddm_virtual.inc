@@ -246,6 +246,15 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
             .ce_state = state->ce_state,
 #endif
         };
+    /* Card #607: when it reached the host. */
+    if (packet->timing_ordinal - 1u < OSVGPU_PACKET_TIMING_RECORDS) {
+        osvgpu_packet_timing *timing =
+            &adapter->packet_timings.records[packet->timing_ordinal - 1u];
+        if (timing->start_time == 0) {
+            timing->start_time = osvgpu_wddm_head_time();
+            timing->start_ordinal = (ULONG)(ordinal + 1);
+        }
+    }
 #endif
     *userd_out = userd;
     *token_out = state->work_token;
@@ -404,6 +413,17 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     packet->connections = routed;
 #endif
     RtlCopyMemory(packet->dma, commands, packet->dma_bytes);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* Card #607: the accept time and how far the mapping history was. */
+    osvgpu_packet_timings *timings = &adapter->packet_timings;
+    packet->timing_ordinal = (ULONG)++timings->count;
+    if (packet->timing_ordinal <= OSVGPU_PACKET_TIMING_RECORDS)
+        timings->records[packet->timing_ordinal - 1u] = (osvgpu_packet_timing){
+            .accept_time = osvgpu_wddm_head_time(),
+            .mapping_ordinal = adapter->mapping_history.count,
+            .ordinal = packet->timing_ordinal, .fence_id = packet->fence_id,
+        };
+#endif
     ++adapter->graphics_queue_count;
     if (adapter->graphics_queue_count > adapter->graphics_queue_high_water)
         adapter->graphics_queue_high_water = adapter->graphics_queue_count;
@@ -411,6 +431,11 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
         osvgpu_wddm_begin_graphics_head(adapter);
         if (!NT_SUCCESS(osvgpu_wddm_start_graphics_packet(adapter, packet))) {
             --adapter->graphics_queue_count;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+            if (packet->timing_ordinal <= OSVGPU_PACKET_TIMING_RECORDS)
+                timings->records[packet->timing_ordinal - 1u].flags |=
+                    OsPacketStartRefused;
+#endif
             return OSVGPU_VIRTUAL_REFUSE_START;
         }
     }

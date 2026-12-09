@@ -41,6 +41,14 @@ static void osvgpu_wddm_gpuva_note(osvgpu_wddm_adapter *adapter,
 }
 
 /* The layer's frees go through wddm.c's, which sends them itself. */
+/* Card #607 trace hooks (wddm.c defines them with OSVGPU_INTERNAL_NVUMD_SUBMIT);
+ * no-ops otherwise, and their arguments are not evaluated. */
+#ifndef OSVGPU_BUSY_EVENT
+#define OSVGPU_BUSY_EVENT(adapter, kind, detail, aux) ((void)0)
+#define OSVGPU_TRACE_ORIGIN(adapter, origin) ((void)0)
+#define OSVGPU_BUSY_EXPORT_FIRST(adapter) ((void)0)
+#endif
+
 static NTSTATUS osvgpu_wddm_gpuva_free(osvgpu_wddm_adapter *adapter,
     ULONG handle)
 {
@@ -385,9 +393,11 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
         /* The caps claim 4 KiB pages only. */
         status = space->failure = STATUS_NOT_SUPPORTED;
     } else {
+        OSVGPU_TRACE_ORIGIN(adapter, OsBusyOriginLeaf);
         status = osvgpu_gpuva_update(space, update->FirstPteVirtualAddress,
             update->pPageTableEntries, update->NumPageTableEntries,
             update->Flags.Repeat != 0);
+        OSVGPU_TRACE_ORIGIN(adapter, OsBusyOriginNone);
     }
     const BOOLEAN first_failure =
         !NT_SUCCESS(status) && NT_SUCCESS(adapter->gpuva_failure);
@@ -400,7 +410,11 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
          * mapping to someone else: drop all the space holds. It stays failed,
          * and nothing is submitted on it. */
         const ULONGLONG before = space->unmaps;
+        OSVGPU_BUSY_EVENT(adapter, OsBusySpaceFailed, (ULONG)status,
+                          process->virtual_channel.vas_handle);
+        OSVGPU_TRACE_ORIGIN(adapter, OsBusyOriginFailure);
         (void)osvgpu_gpuva_destroy(space);
+        OSVGPU_TRACE_ORIGIN(adapter, OsBusyOriginNone);
         adapter->gpuva_unmaps += space->unmaps - before;
     }
     trace->applied = TRUE;
@@ -432,6 +446,7 @@ static void osvgpu_wddm_gpuva_leaf(osvgpu_wddm_adapter *adapter,
     if (!trace.space && !trace.applied)
         trace.refused_function = 0; /* nothing of this update's to record */
     osvgpu_wddm_escape_unlock(adapter);
+    OSVGPU_BUSY_EXPORT_FIRST(adapter);
 
     if (trace.space) {
         osvgpu_wddm_record_qword(L"GpuVaSpaceStatusTrace", trace.space_status);
@@ -466,8 +481,12 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
 {
     if (process->gpuva.ops == NULL)
         return STATUS_SUCCESS;
+    OSVGPU_BUSY_EVENT(process->adapter, OsBusySpaceClose,
+                      process->virtual_channel.vas_handle, process->gpuva.runs);
     const ULONGLONG before = process->gpuva.unmaps;
+    OSVGPU_TRACE_ORIGIN(process->adapter, OsBusyOriginClose);
     NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
+    OSVGPU_TRACE_ORIGIN(process->adapter, OsBusyOriginNone);
     process->adapter->gpuva_unmaps += process->gpuva.unmaps - before;
     /* After the maps made through it, and before the space it covers. */
     if (NT_SUCCESS(status) && process->gpuva_virtual != 0) {
@@ -491,6 +510,7 @@ static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
     PLIST_ENTRY entry;
 
     ExAcquireFastMutex(&adapter->escape_mutex);
+    OSVGPU_BUSY_EVENT(adapter, OsBusySpaceForget, adapter->gpuva_spaces, 0);
     for (entry = adapter->gpuva_records.Flink;
          entry != &adapter->gpuva_records; entry = entry->Flink) {
         osvgpu_wddm_process *process =
