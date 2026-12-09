@@ -989,6 +989,68 @@ static void virtual_submission(void)
     adapter.graphics_queue[2].skipped_fence = 0;
     adapter.graphics_queue_head = adapter.graphics_queue_count = 0;
 
+#if !OSVGPU_INTERNAL_NVUMD_SUBMIT
+    /* NVIDIA's NVDA private data (card #597): Commands = 1 and the GPFIFO
+     * list in the blob, one entry per CUDA connection. With the switch off a
+     * parsed and mapped single-connection list is still refused, before the
+     * channel sees it; several connections are refused and counted. */
+    {
+        UCHAR nvda[0x184 + 8];
+        const ULONG two_waits[] = { 1, 1, 8 };
+        const ULONG entries[] = {
+            (ULONG)(VIRTUAL_VA + 0x10), (8u << 10) | 0x200u,
+            (ULONG)(VIRTUAL_VA + 0x1000), 4u << 10,
+        };
+        const ULONG header[] = { 0x4e564441u, 0x00010004u, 0, 0x184 };
+        memset(nvda, 0, sizeof(nvda));
+        memcpy(nvda, header, sizeof(header));
+        memcpy(nvda + 0x184, entries, 8);
+        bad = virtual_args(context_a, 1, sizeof(nvda), 0);
+        bad.pDmaBufferPrivateData = nvda;
+        bad.DmaBufferPrivateDataSize = sizeof(nvda);
+        bad.DmaBufferUmdPrivateDataSize = sizeof(nvda);
+        const ULONG submits = adapter.gpuva_virtual_submits;
+        const ULONG multi = adapter.gpuva_nvumd_multi_refusals;
+        adapter.gpuva_nvumd_parsed_entries = 99;
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_NVUMD_DISABLED, 125);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 1 &&
+              adapter.gpuva_nvumd_multi_refusals == multi &&
+              adapter.gpuva_virtual_submits == submits);
+        /* The entry outside the mapping. */
+        const ULONG outside = (ULONG)(VIRTUAL_VA + 0x10000);
+        memcpy(nvda + 0x184, &outside, 4);
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_UNMAPPED, 126);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 1);
+        /* Two connections, both entries mapped. */
+        UCHAR two[0x184 + 16];
+        memcpy(two, nvda, 0x184);
+        memcpy(two + 0x178, two_waits, sizeof(two_waits));
+        memcpy(two + 0x184, entries, sizeof(entries));
+        DXGKARG_SUBMITCOMMANDVIRTUAL multiple = bad;
+        multiple.pDmaBufferPrivateData = two;
+        multiple.DmaBufferPrivateDataSize = sizeof(two);
+        multiple.DmaBufferUmdPrivateDataSize = sizeof(two);
+        refused(multiple, OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS, 127);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 2 &&
+              adapter.gpuva_nvumd_multi_refusals == multi + 1u &&
+              adapter.gpuva_virtual_submits == submits);
+        /* A list offset past the end parses nothing. */
+        memcpy(nvda + 0x184, entries, 8);
+        const ULONG past = sizeof(nvda) + 8u;
+        memcpy(nvda + 12, &past, 4);
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 128);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 0);
+        /* A UMD size over the buffer size is not read as NVDA; Commands = 1
+         * is then a misaligned address. */
+        memcpy(nvda + 12, header + 3, 4);
+        bad.DmaBufferUmdPrivateDataSize = sizeof(nvda) + 1u;
+        adapter.gpuva_nvumd_parsed_entries = 99;
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 129);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 99);
+        adapter.gpuva_nvumd_parsed_entries = 0;
+    }
+#endif
+
     /* No commands: the fence alone, also for NullRendering. */
     ULONG put = gp_put_of(&a->virtual_channel);
     CHECK(submit(context_a, 0, 0, 130) == STATUS_SUCCESS);
@@ -1121,8 +1183,13 @@ static void virtual_submission(void)
               adapter.gpuva_virtual_refusals &&
           traced_value(L"GpuVaVirtualRefusalTrace") ==
               OSVGPU_VIRTUAL_REFUSE_SPACE &&
+          traced_value(L"GpuVaNvumdParsedEntriesTrace") ==
+              adapter.gpuva_nvumd_parsed_entries &&
+          traced_value(L"GpuVaNvumdMultiConnectionTrace") ==
+              adapter.gpuva_nvumd_multi_refusals &&
           adapter.gpuva_virtual_submits == 14 &&
-          adapter.gpuva_virtual_refusals == 20);
+          adapter.gpuva_virtual_refusals ==
+              (OSVGPU_INTERNAL_NVUMD_SUBMIT ? 20u : 25u));
 
     /* A channel with queued work is not torn down. */
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);
