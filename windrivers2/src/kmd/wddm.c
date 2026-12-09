@@ -4,6 +4,7 @@
 #include "osvgpu/escape.h"
 #include "osvgpu/ringlog.h"
 #include "osvgpu/umd_protocol.h"
+#include "osvgpu/nvumd_record.h"
 #include "osvgpu/wire.h"
 #include "osvgpu/rpc_poll.h"
 #include "osvgpu/draw.h"
@@ -6548,6 +6549,16 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     osvgpu_wddm_record_qai(qai_sequence, L"Output", query->OutputDataSize);
     osvgpu_wddm_record_qai(qai_sequence, L"Time100ns",
                            (ULONGLONG)qai_time.QuadPart);
+    if (query->Type == DXGKQAITYPE_UMDRIVERPRIVATE &&
+        query->OutputDataSize == OSVGPU_NVUMD_RECORD_BYTES &&
+        query->pOutputData != NULL) {
+        /* NVIDIA's user-mode libraries ask for their own adapter record
+         * (card #594). It is written in place: it is too large for the
+         * kernel stack. */
+        osvgpu_nvumd_record_fill(query->pOutputData);
+        osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
     if (query->Type == DXGKQAITYPE_UMDRIVERPRIVATE) {
         osvgpu_umd_adapter_info record;
         osvgpu_umd_adapter_info *info = &record;

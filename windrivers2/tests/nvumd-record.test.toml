@@ -1,0 +1,26 @@
+schema = 1
+name = "nvumd-record"
+program = "test_nvumd_record.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["--kernel"]
+expected_exit = 0
+timeout_s = 60
+risk = "user-mode"
+judged = [
+    '^case nvumd record query: status=0x00000000 bytes=0xac67$',
+    '^case nvumd record fields: arch=0x190 impl=0x2 nodes=1 type=1 hwqueue=0 flags=0x60 gpus=1 classes=9 compute=0xc9c0$',
+    '^case nvumd record equals builder: yes$',
+    '^case osvgpu record after: present size=28$',
+    '^case osvgpu adapter: found of [0-9]+$',
+    '^RESULT nvumd record PASS$',
+]
+cards = [594]
+cold = false
+steps = []
+collectors = []
