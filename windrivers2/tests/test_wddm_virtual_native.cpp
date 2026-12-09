@@ -25,7 +25,10 @@
 // (card #175, src/kmd/osvgpu_wddm_gpuva_overlap.inc): a reservation over the
 // first page beside a control at its free neighbour, and where the host places
 // a page of its own with VidMm's page where it placed one before. The program
-// prints the probe's GpuVaOverlap* traces from the registry.
+// prints the probe's GpuVaOverlap* traces from the registry. A miniport built
+// with OSVGPU_INTERNAL_COMPUTE_BIND binds the channel's compute object on
+// subchannel 1 as it makes the channel (card #600); --context-only prints its
+// GpuVaVirtualComputeBind* traces.
 // --copy (card #264) first requires the probe's verdict 1 in the registry (run
 // --context-only earlier in the same boot), then runs write and empty, then
 // asks the miniport through the context for the process channel's copy object
@@ -452,6 +455,10 @@ int run(session &s, bool unmapped_case, bool context_only, bool copy)
         }
         print_trace(L"GpuVaVirtualContextStatusTrace");
         print_trace(L"GpuVaVirtualChannelStageTrace");
+        // Card #600 (OSVGPU_INTERNAL_COMPUTE_BIND): the class bound on
+        // subchannel 1 in the high half, the host's completion status low.
+        print_trace(L"GpuVaVirtualComputeBindTrace");
+        print_trace(L"GpuVaVirtualComputeBindValueTrace");
     } else {
         // After a --context-only run this boot: where the host placed this
         // space's first pages (no VidMm page in the way), the placement control.

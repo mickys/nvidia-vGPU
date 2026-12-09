@@ -66,7 +66,11 @@ static BOOLEAN osvgpu_wddm_virtual_channel_ready(
         state->work_token != 0 && state->userd_page != NULL &&
         state->gpfifo_page != NULL && state->push_page != NULL &&
         (!state->copy_wanted ||
-         state->copy_state == OSVGPU_VIRTUAL_COPY_BOUND);
+         state->copy_state == OSVGPU_VIRTUAL_COPY_BOUND)
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        && state->compute_bind == OSVGPU_VIRTUAL_COMPUTE_BOUND
+#endif
+        ;
 }
 
 /* Whether the host's space can still be taken to match VidMm's. A failed
