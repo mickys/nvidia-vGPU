@@ -1,3 +1,19 @@
+## Host GR geometry for the NVIDIA adapter record (card #601) (`34dd2fe4f`, 2026-12-09T08:14:19+02:00)
+
+GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. Native validation and the second real-submit result are pending.
+
+## Virtual fault handling in nvumd-probe (card #604) (`041f69610`, 2026-12-09T06:50:55+02:00)
+
+Virtual fault handling is enabled only in nvumd-probe, with an NVDA fault replay. Review accepted the profile for single-tenant spike guests. Escape gating is required before enablement in any other profile. Queue #604/2 on tree a68af2f2 passed gate-20261209T044851Z-a56a4ca4. Native validation is pending.
+
+## Host channel errors can fault the virtual packet fence (card #604) (`eceed600b`, 2026-12-09T06:34:40+02:00)
+
+A host channel error faults the virtual packet fence with DXGK_INTERRUPT_DMA_FAULTED. Review accepted the change with the switch off. Main tree 45c753c8 passed gate-20261209T043454Z-888e96d5. The same tree passed queue gate gate-20261209T042955Z-d3cfeade for #604/1. Native validation is pending.
+
+## D3D12 static-dump diagnostic result
+
+run-20261209T042705Z-0ab96782 passed d3d12-device with EXIT 0 on c03, static-dump profile, queue tree 6c29a32af (#601/2).
+
 ## First real NVIDIA submit failed with Xid 69 (card #601, Part B) (2026-12-09T03:15:27Z)
 
 Spike evidence. A single real NVIDIA submit on c03 with the nvumd-probe build of tree 0598055e was accepted and queued. X01 confirmed that the host logged one Xid 69 at 03:15:27 UTC: nvidia-vgpu-mgr class error, channel 000b, class 0000c9c0, offset 000002ec, data 00000000, error code 00000004. The spike attributed the failure to the zero TPC count at adapter-record offset +0x25d, which makes the NVIDIA library program an SM count of zero. Real submission is stopped. X01 reported no further Xid, all guests off, and the host normal. No rounds result was issued for this spike.
