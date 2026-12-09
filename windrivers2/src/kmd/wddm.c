@@ -1052,6 +1052,8 @@ typedef struct osvgpu_wddm_allocation {
     BOOLEAN owns_backing_pages;
     /* A shared UMD surface: VidMm's section pages back it, bound at aperture map. */
     BOOLEAN section_backed;
+    /* Created from NVIDIA's 0x24E-byte CUDA descriptor (card #596). */
+    BOOLEAN nvumd;
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     BOOLEAN resolve_destroying;
     ULONG resolve_pins;
@@ -11353,6 +11355,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     allocation->backing_system_address = backing_system_address;
     allocation->owns_backing_pages = owns_backing_pages;
     allocation->section_backed = section_backed;
+    allocation->nvumd = nvumd;
     allocation->is_standard = primary_desc != NULL;
     allocation->is_primary = primary_desc != NULL &&
         primary_desc->magic == OSVGPU_WDDM_PRIMARY_MAGIC;
@@ -11836,7 +11839,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             (args->Flags.Create &&
              (open_info->pPrivateDriverData == NULL ||
              open_info->PrivateDriverDataSize != (allocation->is_standard ?
-                 sizeof(osvgpu_wddm_primary_desc) : sizeof(allocation->desc))))) {
+                 sizeof(osvgpu_wddm_primary_desc) : allocation->nvumd ?
+                 OSVGPU_NVUMD_ALLOC_DESC_BYTES : sizeof(allocation->desc))))) {
             DXGKARGCB_RELEASEHANDLEDATA release_args = {0};
             if (call_id && allocation->trace_id)
                 osvgpu_wddm_emit_allocation_trace(adapter, call_id, device, OSVGPU_ALLOCATION_OPEN_ENTRY,
@@ -11867,7 +11871,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
             if (allocation->is_standard) {
                 osvgpu_wddm_primary_desc *desc = open_info->pPrivateDriverData;
                 desc->gpu_virtual_address = allocation->gpu_virtual_address;
-            } else {
+            } else if (!allocation->nvumd) { /* NVIDIA's descriptor is read back as sent */
                 osvgpu_umd_resource_desc *desc = open_info->pPrivateDriverData;
                 desc->gpu_virtual_address = allocation->gpu_virtual_address;
             }
