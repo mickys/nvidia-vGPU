@@ -393,6 +393,23 @@ $(BUILD)/test_wddm_virtual_nvumd_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_
 	  $(BUILD)/c6-virtual-nvumd-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Revert control for card #607's aperture: the NVDA kernel built with the
+# 256 MiB aperture of builds without GPU-MMU. It must fail at the 1 GiB check.
+.PHONY: test-wddm-virtual-aperture-revert
+test-wddm-virtual-aperture-revert: $(BUILD)/test_wddm_virtual_aperture_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_aperture_revert.log 2>&1; then \
+	  echo "revert control passed: the 1 GiB aperture check does not detect a 256 MiB aperture"; exit 1; fi
+	grep -q '^GPU-MMU aperture segment: size=0x10000000 commit=0x10000000' $(BUILD)/test_wddm_virtual_aperture_revert.log
+	grep -q 'Size == 0x40000000ull' $(BUILD)/test_wddm_virtual_aperture_revert.log
+	echo "aperture revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_aperture_revert.log)"
+
+C6_VIRTUAL_APERTURE_REVERT_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -DOSVGPU_APERTURE_PAGE_COUNT=65536u
+$(BUILD)/test_wddm_virtual_aperture_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_APERTURE_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-aperture-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-aperture-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # The NVDA suite with the card #603 switch on
 # (OSVGPU_INTERNAL_NVUMD_CONNECTIONS): a CUDA context's other connections get
 # channels in the process's TSG, and an NVDA packet's entry k runs on channel k

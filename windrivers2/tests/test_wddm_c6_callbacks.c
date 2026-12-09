@@ -4814,6 +4814,25 @@ void mainCRTStartup(void)
 #endif
     capture_channel_probe();
 #endif
+#if OSVGPU_INTERNAL_GPUMMU
+    {   /* Card #607: GPU-MMU builds report a 1 GiB aperture, all of it committable. */
+        DXGK_QUERYSEGMENTIN4 segment_in = {0};
+        DXGK_QUERYSEGMENTOUT4 segment_out = {0};
+        DXGK_SEGMENTDESCRIPTOR4 segments[2];
+        DXGKARG_QUERYADAPTERINFO segment_query = {
+            .Type = DXGKQAITYPE_QUERYSEGMENT4, .pInputData = &segment_in,
+            .InputDataSize = sizeof(segment_in), .pOutputData = &segment_out,
+            .OutputDataSize = sizeof(segment_out),
+        };
+        CHECK(osvgpu_wddm_query_adapter_info(NULL, &segment_query) == STATUS_SUCCESS);
+        segment_out.pSegmentDescriptor = (BYTE *)segments;
+        CHECK(osvgpu_wddm_query_adapter_info(NULL, &segment_query) == STATUS_SUCCESS);
+        printf("GPU-MMU aperture segment: size=%#llx commit=%#llx\n",
+            (unsigned long long)segments[0].Size, (unsigned long long)segments[0].CommitLimit);
+        CHECK(segments[0].Flags.Aperture && segments[0].Size == 0x40000000ull &&
+              segments[0].CommitLimit == 0x40000000ull);
+    }
+#endif
     osvgpu_umd_adapter_info info;
     memset(&info, 0xa5, sizeof(info));
     DXGKARG_QUERYADAPTERINFO query = {
