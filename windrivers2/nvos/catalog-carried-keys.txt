@@ -62,6 +62,7 @@ WDDM	NVIDIA 539.72 UMDRIVERPRIVATE adapter query
 WDDM	NVIDIA CUDA context creation on nvumd-probe
 WDDM	NVIDIA CUDA module load on nvumd-probe
 WDDM	NVIDIA NVDA submission parser
+WDDM	NVIDIA debugger allocation reply on nvumd-probe
 WDDM	NVIDIA host GR geometry in GPU-MMU builds
 WDDM	NVIDIA multi-connection channels per CUDA context
 WDDM	NVIDIA provisional virtual-context escape replies
