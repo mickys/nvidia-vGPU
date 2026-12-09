@@ -893,6 +893,11 @@ typedef struct osvgpu_wddm_adapter {
     ULONG gpuva_error_gpget;      /* the head's GP_GET then */
 #endif
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
+    /* PROVISIONAL escapes accepted (card #605), [0] 0x0200001E and
+     * [1] 0x01000021: how many, and the first one's words at +0x1C, +0x30
+     * and +0x34 (read when a virtual context goes). */
+    volatile LONG nvumd_provisional_count[2];
+    ULONG nvumd_provisional_first[2][3];
 #endif
     /* The host's GR geometry for NVIDIA's libraries (card #601), read at
      * StartDevice; without it their record and GR controls are refused. */
@@ -10024,6 +10029,44 @@ _Static_assert(OSVGPU_NVUMD_UVA_BASE < OSVGPU_NVUMD_UVA_LIMIT &&
                "NVIDIA UVA heap window: ordered, 64 KiB aligned");
 #endif
 
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
+/* Card #605, PROVISIONAL and behaviour-derived; the meaning is unknown
+ * (nvumd_escape.h). Accepted only from a live virtual context of the
+ * caller's device; the buffer goes back as received. */
+static BOOLEAN osvgpu_wddm_nvumd_provisional(osvgpu_wddm_adapter *adapter,
+                                             const DXGKARG_ESCAPE *escape)
+{
+    const UCHAR *packet = escape->pPrivateDriverData;
+    const osvgpu_wddm_context *context = escape->hContext;
+    const uint32_t id = osvgpu_nvesc_provisional(packet,
+                                                 escape->PrivateDriverDataSize);
+    ULONG slot;
+
+    if (id == 0 || context == NULL ||
+        context->magic != OSVGPU_WDDM_CONTEXT_MAGIC ||
+        context->device == NULL ||
+        context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        context->device->adapter != adapter ||
+        (escape->hDevice != NULL && escape->hDevice != context->device) ||
+        context->virtual_process == NULL)
+        return FALSE;
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* A context a reset has lost (card #604) is not live. */
+    if (context->virtual_generation !=
+        (ULONG)InterlockedCompareExchange(
+            (volatile LONG *)&context->virtual_process->virtual_generation, 0, 0))
+        return FALSE;
+#endif
+    slot = id == OSVGPU_NVESC_PROVISIONAL_0200001E ? 0u : 1u;
+    if (InterlockedIncrement(&adapter->nvumd_provisional_count[slot]) == 1) {
+        adapter->nvumd_provisional_first[slot][0] = osvgpu_nvesc_get32(packet, 0x1c);
+        adapter->nvumd_provisional_first[slot][1] = osvgpu_nvesc_get32(packet, 0x30);
+        adapter->nvumd_provisional_first[slot][2] = osvgpu_nvesc_get32(packet, 0x34);
+    }
+    return TRUE;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
                                          UCHAR *packet, ULONG bytes)
 {
@@ -10048,6 +10091,19 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
     return STATUS_INVALID_PARAMETER;
 }
 
+/* Every NVDA packet: a PROVISIONAL one from a live virtual context (card
+ * #605), else the replies above. */
+static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
+                                              const DXGKARG_ESCAPE *escape)
+{
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_NVESC_PROVISIONAL_605
+    if (osvgpu_wddm_nvumd_provisional(adapter, escape))
+        return STATUS_SUCCESS;
+#endif
+    return osvgpu_wddm_nvumd_escape(adapter, escape->pPrivateDriverData,
+                                    escape->PrivateDriverDataSize);
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_escape(
     IN_CONST_HANDLE adapter_handle, IN_CONST_PDXGKARG_ESCAPE escape)
 {
@@ -10069,8 +10125,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_escape(
         return STATUS_INVALID_PARAMETER;
     if (osvgpu_nvesc_matches(escape->pPrivateDriverData,
                              escape->PrivateDriverDataSize))
-        return osvgpu_wddm_nvumd_escape(adapter, escape->pPrivateDriverData,
-                                        escape->PrivateDriverDataSize);
+        return osvgpu_wddm_nvumd_escape_from(adapter, escape);
     packet16 = (osvgpu_escape_packet *)escape->pPrivateDriverData;
     if (escape->PrivateDriverDataSize < sizeof(*packet16) ||
         packet16->magic != OSVGPU_ESCAPE_MAGIC ||
@@ -12530,6 +12585,20 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
                                  adapter->gpuva_virtual_refusals);
         osvgpu_wddm_record_qword(L"GpuVaVirtualRefusalTrace",
                                  adapter->gpuva_virtual_refusal);
+        /* Card #605, per PROVISIONAL escape: count << 32 | the first
+         * request's +0x1C; its +0x30 | +0x34 << 32. */
+        osvgpu_wddm_record_qword(L"NvUmdEscape0200001ETrace",
+            ((ULONGLONG)(ULONG)adapter->nvumd_provisional_count[0] << 32) |
+            adapter->nvumd_provisional_first[0][0]);
+        osvgpu_wddm_record_qword(L"NvUmdEscape0200001EArgsTrace",
+            ((ULONGLONG)adapter->nvumd_provisional_first[0][2] << 32) |
+            adapter->nvumd_provisional_first[0][1]);
+        osvgpu_wddm_record_qword(L"NvUmdEscape01000021Trace",
+            ((ULONGLONG)(ULONG)adapter->nvumd_provisional_count[1] << 32) |
+            adapter->nvumd_provisional_first[1][0]);
+        osvgpu_wddm_record_qword(L"NvUmdEscape01000021ArgsTrace",
+            ((ULONGLONG)adapter->nvumd_provisional_first[1][2] << 32) |
+            adapter->nvumd_provisional_first[1][1]);
 #if OSVGPU_INTERNAL_VIRTUAL_FAULTS
         /* Card #604: channel errors reported << 32 | heads past the deadline;
          * the notifier's info32 | info16 << 32 | status << 48 and the head's

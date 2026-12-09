@@ -827,6 +827,7 @@ static void virtual_copy(void)
 #include "test_wddm_virtual_connections.inc"
 
 #include "test_wddm_virtual_faults.inc"
+#include "test_wddm_virtual_escapes.inc"
 
 static void virtual_submission(void)
 {
@@ -1470,6 +1471,7 @@ static void virtual_submission(void)
 #endif
     virtual_copy();
     virtual_faults();
+    virtual_provisional_escapes();
 #if OSVGPU_TEST_EXPECT_NVUMD_CONNECTIONS
     virtual_connections();
 #endif

@@ -4709,6 +4709,40 @@ static void check_present_frame_retires(void)
 
 #if OSVGPU_INTERNAL_GPUMMU
 #include "test_wddm_virtual_cases.inc"
+#else
+/* Card #605: without GPU-MMU the PROVISIONAL escapes are refused as before,
+ * even in the form c03 saw and with a context handle. */
+static void default_refuses_provisional_escapes(void)
+{
+    osvgpu_wddm_device device;
+    osvgpu_wddm_context context;
+    UCHAR packet[0x38];
+    DXGKARG_ESCAPE args;
+    static const ULONG ids[2] = {0x0200001e, 0x01000021};
+
+    memset(&device, 0, sizeof(device));
+    memset(&context, 0, sizeof(context));
+    device.magic = OSVGPU_WDDM_DEVICE_MAGIC;
+    device.adapter = &adapter;
+    context.magic = OSVGPU_WDDM_CONTEXT_MAGIC;
+    context.device = &device;
+    for (ULONG i = 0; i < 2; ++i) {
+        memset(packet, 0, sizeof(packet));
+        osvgpu_nvesc_put32(packet, 0, OSVGPU_NVESC_MAGIC);
+        osvgpu_nvesc_put32(packet, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(packet, 8, sizeof(packet));
+        osvgpu_nvesc_put32(packet, 0x0c, OSVGPU_NVESC_TAG);
+        osvgpu_nvesc_put32(packet, 0x10, ids[i]);
+        osvgpu_nvesc_put32(packet, 0x1c, i ? 1u : 0xc8u);
+        memset(&args, 0, sizeof(args));
+        args.hDevice = &device;
+        args.hContext = &context;
+        args.pPrivateDriverData = packet;
+        args.PrivateDriverDataSize = sizeof(packet);
+        CHECK(osvgpu_wddm_escape(&adapter, &args) == STATUS_INVALID_PARAMETER);
+    }
+    puts("NVESC_PROVISIONAL_DEFAULT_REFUSED=PASS");
+}
 #endif
 
 void mainCRTStartup(void)
@@ -4873,6 +4907,8 @@ void mainCRTStartup(void)
         check_present_frame_retires();
 #if OSVGPU_INTERNAL_GPUMMU
     virtual_submission();
+#else
+    default_refuses_provisional_escapes();
 #endif
 #if OSVGPU_INTERNAL_SCREEN_CAPTURE
     capture_idle_reset();
