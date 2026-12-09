@@ -8109,16 +8109,16 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 run 1 verified the 64 MiB NVUMD allocation cap without a new host Xid, but cuCtxCreate returned CUDA_ERROR_OUT_OF_MEMORY (2) against the 256 MiB aperture commit limit. The 1 GiB GPU-MMU aperture merged as c02c948ca. The queue tree passed its gate and has an exact-tree nvumd-probe artifact for the admitted c02 run 2. cuda-compute remains blocked pending probe exit 0 and cuCtxCreate=0. The merged main tree still needs a gate, c03 remains running and quarantined, and the host Xid count is three. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 2 verified the merged 1 GiB aperture on queue tree cd8ee22a with zero new host Xids. All 22 submits were accepted, the paging fence reached the highest requested value, and the previous out-of-memory failure did not recur. The probe exited 0, but cuCtxCreate returned 999. The worker identified a refused RM control and is preparing 607/18. c02 shut off after the run. c03 remains running and quarantined, merged main still needs a gate, and cuda-compute remains blocked pending cuCtxCreate=0. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
         "fields": [
           "Blocked",
-          "nvumd-probe context creation out of memory on c02",
+          "nvumd-probe context creation returns CUDA_ERROR_UNKNOWN on c02",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-c02c948ca"
+          "./evidence.html#nvos-607-partd-run2"
         ]
       }
     },
