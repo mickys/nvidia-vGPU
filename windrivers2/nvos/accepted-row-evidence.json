@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c03 reproduced Xid 31 on channel 0xb (CE0, FAULT_PDE virtual write at 0x5_00c1a000). Two live reads agree on 11 accepted packets. The trace matches the fault to packet 11’s own copy-engine fill, submitted about 25 ms after the driver unmapped the watched range following five DestroyAllocation2 calls. No packet was busy at the unmap. The open defect is why the range was unmapped while the library still used it. Path B was withdrawn and no driver fix is queued. c03 remains running and quarantined. The Xid hold remains in place and cuda-compute remains blocked.",
+      "description": "c03 reproduced Xid 31 on packet 11’s copy-engine fill after the driver unmapped the range. The #607 worker attributes the unmap to the vendor library’s failure path after the driver refused two 58 MiB NVUMD allocations against its 32 MiB cap. Independent coordinator verification is pending. A 64 MiB cap and refused-size trace are in development and await review and merge. #608 tracks containing guest writes into freed ranges without a host Xid. c03 remains running and quarantined. The Xid hold remains in place and cuda-compute remains blocked.",
       "carry": {
         "after": null,
         "order": 14,
