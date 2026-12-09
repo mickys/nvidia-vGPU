@@ -343,6 +343,38 @@ $(BUILD)/test_wddm_virtual_compute_bind.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_
 	  $(BUILD)/c6-virtual-bind.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# The compute-bind suite with the card #601 switch on
+# (OSVGPU_INTERNAL_NVUMD_SUBMIT): NVIDIA's single-connection NVDA list goes onto
+# the process channel after the bind, then the fence
+# (tests/test_wddm_virtual_cases.inc).
+.PHONY: test-wddm-virtual-nvumd
+test-wddm-virtual-nvumd: $(BUILD)/test_wddm_virtual_nvumd.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_NVUMD_CFLAGS = $(C6_VIRTUAL_BIND_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_SUBMIT -DOSVGPU_INTERNAL_NVUMD_SUBMIT=1
+$(BUILD)/test_wddm_virtual_nvumd.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_NVUMD_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-nvumd.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-nvumd.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Its revert control: the kernel built with the switch off and the cases
+# expecting it on. It must fail at the first switch-on case.
+.PHONY: test-wddm-virtual-nvumd-revert
+test-wddm-virtual-nvumd-revert: $(BUILD)/test_wddm_virtual_nvumd_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_nvumd_revert.log 2>&1; then \
+	  echo "revert control passed: the switch-on cases do not detect the switch"; exit 1; fi
+	grep -q '^nvumd switch-on: single-connection packet' $(BUILD)/test_wddm_virtual_nvumd_revert.log
+	if grep -q '^nvumd switch-on cases passed' $(BUILD)/test_wddm_virtual_nvumd_revert.log; then exit 1; fi
+	echo "nvumd revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_nvumd_revert.log)"
+
+C6_VIRTUAL_NVUMD_REVERT_CFLAGS = $(C6_VIRTUAL_BIND_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_SUBMIT -DOSVGPU_INTERNAL_NVUMD_SUBMIT=0 -DOSVGPU_TEST_EXPECT_NVUMD_SUBMIT=1
+$(BUILD)/test_wddm_virtual_nvumd_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_NVUMD_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-nvumd-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-nvumd-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

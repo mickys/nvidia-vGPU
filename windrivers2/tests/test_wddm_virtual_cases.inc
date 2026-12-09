@@ -95,6 +95,13 @@ static void gpu_run(const osvgpu_wddm_compute_channel *state)
     *(ULONG *)(control + OSVGPU_USERD_GPGET_OFF) = put;
 }
 
+/* The NVDA cases' expectation (card #601). The kernel switch sets it; the
+ * revert control builds the kernel with the switch off and this at 1, and
+ * must fail. */
+#ifndef OSVGPU_TEST_EXPECT_NVUMD_SUBMIT
+#define OSVGPU_TEST_EXPECT_NVUMD_SUBMIT OSVGPU_INTERNAL_NVUMD_SUBMIT
+#endif
+
 /* GPFIFO entries a channel's setup took (card #600's compute bind). */
 #if OSVGPU_INTERNAL_COMPUTE_BIND
 #define BIND_ENTRIES 1u
@@ -1015,7 +1022,7 @@ static void virtual_submission(void)
     adapter.graphics_queue[2].skipped_fence = 0;
     adapter.graphics_queue_head = adapter.graphics_queue_count = 0;
 
-#if !OSVGPU_INTERNAL_NVUMD_SUBMIT
+#if !OSVGPU_TEST_EXPECT_NVUMD_SUBMIT
     /* NVIDIA's NVDA private data (card #597): Commands = 1 and the GPFIFO
      * list in the blob, one entry per CUDA connection. With the switch off a
      * parsed and mapped single-connection list is still refused, before the
@@ -1074,6 +1081,116 @@ static void virtual_submission(void)
         refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 129);
         CHECK(adapter.gpuva_nvumd_parsed_entries == 99);
         adapter.gpuva_nvumd_parsed_entries = 0;
+    }
+#else
+    /* Card #601 Part A: the same NVDA path with OSVGPU_INTERNAL_NVUMD_SUBMIT=1.
+     * A single-connection list is range- and mapping-checked, its entry goes
+     * onto the process channel after the channel's compute bind (#600), then
+     * our fence. Every refusal writes nothing. */
+    {
+        UCHAR nvda[0x184 + 8];
+        const ULONG two_waits[] = { 1, 1, 8 };
+        const ULONG entries[] = {
+            (ULONG)(VIRTUAL_VA + 0x10),
+            (8u << 10) | 0x200u | (ULONG)((VIRTUAL_VA >> 32) & 0xffu),
+            (ULONG)(VIRTUAL_VA + 0x1000), 4u << 10,
+        };
+        const ULONG header[] = { 0x4e564441u, 0x00010004u, 0, 0x184 };
+        memset(nvda, 0, sizeof(nvda));
+        memcpy(nvda, header, sizeof(header));
+        memcpy(nvda + 0x184, entries, 8);
+        bad = virtual_args(context_a, 1, sizeof(nvda), 125);
+        bad.pDmaBufferPrivateData = nvda;
+        bad.DmaBufferPrivateDataSize = sizeof(nvda);
+        bad.DmaBufferUmdPrivateDataSize = sizeof(nvda);
+        const ULONG submits = adapter.gpuva_virtual_submits;
+        const ULONG multi = adapter.gpuva_nvumd_multi_refusals;
+        const ULONG *ring = (const ULONG *)a->virtual_channel.gpfifo_page;
+        ULONG put = gp_put_of(&a->virtual_channel);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        /* The bind segment is the channel's first entry, written when the
+         * channel was made, so it is ahead of any packet. */
+        const ULONGLONG bind_at = ring[0] | ((ULONGLONG)(ring[1] & 0xffu) << 32);
+        CHECK(a->virtual_channel.compute_bind == OSVGPU_VIRTUAL_COMPUTE_BOUND &&
+              put >= BIND_ENTRIES &&
+              bind_at == a->virtual_channel.push_gpu_va +
+                  OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET &&
+              (ring[1] >> OSVGPU_GPFIFO_LENGTH_SHIFT) ==
+                  2u + OSVGPU_HOST_SEMA_DWORDS);
+        const UINT binds = compute_binds;
+#endif
+        printf("nvumd switch-on: single-connection packet\n");
+        write_commands(0x10, 8, 0xc0de0600u);
+        adapter.gpuva_nvumd_parsed_entries = 99;
+        CHECK(submit_args(&bad) == STATUS_SUCCESS);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 1 &&
+              adapter.gpuva_nvumd_multi_refusals == multi &&
+              adapter.gpuva_virtual_submits == submits + 1u &&
+              gp_put_of(&a->virtual_channel) ==
+                  (put + 2u) % OSVGPU_CHANNEL_ENTRIES);
+        /* The library's entry as it gave it (LEVEL kept), then our fence. */
+        const ULONG user = put, fence = (put + 1u) % OSVGPU_CHANNEL_ENTRIES;
+        const ULONGLONG fence_va = a->virtual_channel.push_gpu_va +
+            OSVGPU_WDDM_VIRTUAL_FENCE_PUSH_OFFSET;
+        CHECK(ring[user * 2] == entries[0] && ring[user * 2 + 1] == entries[1]);
+        CHECK(ring[fence * 2] == (ULONG)fence_va &&
+              ring[fence * 2 + 1] ==
+                  ((OSVGPU_HOST_SEMA_DWORDS << OSVGPU_GPFIFO_LENGTH_SHIFT) |
+                   (ULONG)((fence_va >> 32) & 0xffu)));
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        CHECK(compute_binds == binds);
+#endif
+        gpu_run(&a->virtual_channel);
+        ran(8, 0xc0de0600u);
+        tick();
+        fences_are(125, 125);
+
+        /* An entry that runs past the process's mapping. */
+        put = gp_put_of(&a->virtual_channel);
+        const ULONG past_end = (ULONG)(VIRTUAL_VA + 2u * PAGE_SIZE - 16);
+        memcpy(nvda + 0x184, &past_end, 4);
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_UNMAPPED, 126);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 1 &&
+              gp_put_of(&a->virtual_channel) == put);
+        memcpy(nvda + 0x184, entries, 8);
+        /* Two connections, both entries mapped. */
+        UCHAR two[0x184 + 16];
+        memcpy(two, nvda, 0x184);
+        memcpy(two + 0x178, two_waits, sizeof(two_waits));
+        memcpy(two + 0x184, entries, sizeof(entries));
+        DXGKARG_SUBMITCOMMANDVIRTUAL multiple = bad;
+        multiple.pDmaBufferPrivateData = two;
+        multiple.DmaBufferPrivateDataSize = sizeof(two);
+        multiple.DmaBufferUmdPrivateDataSize = sizeof(two);
+        refused(multiple, OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS, 127);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 2 &&
+              adapter.gpuva_nvumd_multi_refusals == multi + 1u &&
+              gp_put_of(&a->virtual_channel) == put);
+        /* A zero-length entry. */
+        const ULONG empty = 0x200u;
+        memcpy(nvda + 0x188, &empty, 4);
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 128);
+        CHECK(adapter.gpuva_nvumd_parsed_entries == 0 &&
+              gp_put_of(&a->virtual_channel) == put);
+        memcpy(nvda + 0x188, entries + 1, 4);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        /* Before the compute object is bound the channel takes no packet. */
+        const ULONG kept_bind = a->virtual_channel.compute_bind;
+        a->virtual_channel.compute_bind = 0;
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_CHANNEL, 129);
+        a->virtual_channel.compute_bind = kept_bind;
+#else
+        /* A length over OSVGPU_GPFIFO_MAX_DWORDS. */
+        const ULONG huge = (0x100000u << 10) | 0x200u;
+        memcpy(nvda + 0x188, &huge, 4);
+        refused(bad, OSVGPU_VIRTUAL_REFUSE_RANGE, 129);
+        memcpy(nvda + 0x188, entries + 1, 4);
+#endif
+        CHECK(gp_put_of(&a->virtual_channel) == put &&
+              adapter.gpuva_virtual_submits == submits + 1u);
+        adapter.gpuva_nvumd_parsed_entries = 0;
+        write_commands(0x10, 8, 0xc0de0100u); /* the words later cases run */
+        printf("nvumd switch-on cases passed\n");
     }
 #endif
 
@@ -1213,9 +1330,10 @@ static void virtual_submission(void)
               adapter.gpuva_nvumd_parsed_entries &&
           traced_value(L"GpuVaNvumdMultiConnectionTrace") ==
               adapter.gpuva_nvumd_multi_refusals &&
-          adapter.gpuva_virtual_submits == 14 &&
+          adapter.gpuva_virtual_submits ==
+              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 15u : 14u) &&
           adapter.gpuva_virtual_refusals ==
-              (OSVGPU_INTERNAL_NVUMD_SUBMIT ? 20u : 25u));
+              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u));
 
     /* A channel with queued work is not torn down. */
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);
