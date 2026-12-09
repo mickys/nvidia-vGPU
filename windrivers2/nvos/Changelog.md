@@ -1,3 +1,15 @@
+## NVIDIA descriptor allocation open fix and native teardown failure (card #596) (`fdf91a1d1`, 2026-12-09T04:17:54+02:00)
+
+The KMD now opens NVIDIA-descriptor allocations and uses the NVDA tag from nvumd_record.h. Native run run-20261209T021642Z-61010b4d failed nvumd-alloc on c02, queue tree 4997a376d, profile d3d12-probe (EXIT 1). Both device and system allocations were created and bound successfully. The system-case test called FreeGpuVirtualAddress after DestroyAllocation2 and got 0xc000000d. The overall verdict remains failed pending a teardown-order test fix.
+
+## UVA heap window and NVIDIA adapter record fields (card #595, phase 2) (`5318bbd5e`, 2026-12-09T04:14:38+02:00)
+
+The UVA heap window is [2^39, 2^40), and the adapter record includes device name and total memory. Native run run-20261209T021400Z-c1c3357b on c01 (queue tree 5a23bc56, default profile) passed nvumd-escapes and nvumd-record with EXIT 0 for both. In a separate run, run-20261209T021645Z-b6b25835 passed d3d12-device on c01 with the same queue tree and the d3d12-probe profile. Spike evidence with NVIDIA nvcuda64.dll: cuInit returned 0, the device name was NVIDIA RTX 6000 Ada-6Q, and total memory was 6442450944 bytes. Both traced GPU virtual address reservations succeeded. The earlier cuCtxCreate error 208 was absent in this trace, which reached the first allocation and returned error 2.
+
+## NVUMD probe profile and switch-on Wine replays (card #601, Part A) (`bf8bc5116`, 2026-12-09T04:08:15+02:00)
+
+Reviewed and accepted. The kernel-submit nvumd-probe profile extends d3d12-probe with the NVUMD submit switch. Gate gate-20261209T020628Z-3231968b passed on queue tree a05a80d9c, including the switch-on NVDA submit Wine replays and their revert control. Native validation is pending.
+
 ## Shared NVIDIA private request tag build fix (cards #596 and #594) (`01ea13ef9`, 2026-12-09T03:55:03+02:00)
 
 nvumd_alloc.h now spells OSVGPU_NVUMD_REQUEST_TAG exactly as nvumd_record.h, resolving the -Werror conflict introduced when the two changes met on main.
@@ -8,7 +20,7 @@ The private NVIDIA UMD record now includes host classes C56F and C7B5 and drops 
 
 ## NVIDIA CUDA allocation descriptor under GPUMMU (card #596) (`83aa83623`, 2026-12-09T03:25:41+02:00)
 
-Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. A fix is in review and gate.
+Reviewed and accepted. The KMD adds a GPUMMU path for NVIDIA’s 0x24E-byte CUDA allocation descriptor. Native run run-20261209T012453Z-a2d647c5 failed nvumd-alloc on c02 using d3d12-probe (queue tree 866e8b673). The device and system CreateAllocation2 cases returned 0xc000000d and the probe reported EXIT 1. The coordinator traced the refusal to OpenAllocation. The follow-up and its native result are recorded under fdf91a1d1.
 
 ## NVIDIA 539.72 escape test receipt and record offsets (card #595) (`ca14780c7`, 2026-12-09T03:20:42+02:00)
 
