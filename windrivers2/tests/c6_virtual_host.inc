@@ -59,6 +59,11 @@ static ULONGLONG host_refuse_free_va;
 
 /* While set, every ALLOC_OBJECT of this class is refused (card #264). */
 static ULONG host_refuse_class;
+/* Card #606: the copy-engine instance on the GR runlist, the one copy object
+ * a channel can take (RM refuses any other: 535 kfifoRunlistSetId);
+ * HOST_NO_GRCE refuses them all. And the copy objects asked for. */
+#define HOST_NO_GRCE 0xffffffffu
+static ULONG host_grce_instance, host_ce_asks;
 /* Every message in order, for checking the order of a teardown. */
 static struct { ULONG function, handle; } host_log[2048];
 
@@ -248,6 +253,15 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
     if (function == OSVGPU_FN_ALLOC_OBJECT && host_refuse_class &&
         host_u32(p + 12) == host_refuse_class)
         return STATUS_UNSUCCESSFUL;
+    if (function == OSVGPU_FN_ALLOC_OBJECT &&
+        host_u32(p + 12) == OSVGPU_AMPERE_DMA_COPY_B) {
+        /* NVB0B5_ALLOCATION_PARAMETERS, version 0: the instance. */
+        CHECK(host_u32(p + 0x10) == OSVGPU_CE_COPY_PARAM_LEN &&
+              host_u32(p + 0x18) == 0 && host_u32(p + 0x1c) < 10u);
+        ++host_ce_asks;
+        if (host_u32(p + 0x1c) != host_grce_instance)
+            return STATUS_UNSUCCESSFUL;
+    }
     switch (function) {
     case OSVGPU_FN_ALLOC_OBJECT: {
         const ULONG parent = host_u32(p + 4), handle = host_u32(p + 8);
@@ -475,4 +489,6 @@ static void host_reset(void)
     host_refuse_fixed_below = 0;
     host_refuse_free_va = 0;
     host_refuse_class = 0;
+    host_grce_instance = 0;
+    host_ce_asks = 0;
 }

@@ -4158,6 +4158,14 @@ int osvgpu_encode_alloc_twod(uint8_t *dst, size_t dst_bytes, uint32_t sequence);
  * OSVGPU_INTERNAL_GPUMMU, so the default miniport is unchanged. */
 int osvgpu_encode_alloc_twod_isolated(uint8_t *dst, size_t dst_bytes,
     uint32_t h_parent, uint32_t h_object, uint32_t sequence);
+/* AMPERE_DMA_COPY_B as a child of a process's own channel (card #606), for
+ * subchannel 4. param_len 8: version 0 and the copy-engine instance, as
+ * osvgpu_encode_alloc_ce does on the COPY0 channel; `engine_instance` below
+ * OSVGPU_VIRTUAL_CE_MAX_INSTANCE. Both handles in the process handle range. */
+#define OSVGPU_VIRTUAL_CE_MAX_INSTANCE 10u
+int osvgpu_encode_alloc_ce_isolated(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_parent, uint32_t h_object, uint32_t engine_instance,
+    uint32_t sequence);
 #endif
 int osvgpu_encode_twod_rect(const osvgpu_twod_surface *source,
     const osvgpu_twod_surface *destination, uint32_t source_x, uint32_t source_y,

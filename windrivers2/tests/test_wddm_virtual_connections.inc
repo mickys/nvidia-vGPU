@@ -209,6 +209,11 @@ static void virtual_connections(void)
               other->vas_handle == p->virtual_channel.vas_handle);
         for (ULONG j = 0; j < k; ++j)
             CHECK(other_channel(eight, j)->work_token != other->work_token);
+#if OSVGPU_TEST_EXPECT_VIRTUAL_CE
+        /* Card #606: each channel has its own copy object, bound with its
+         * compute object. */
+        CHECK(ce_objects_on(other) == 1);
+#endif
     }
     connections_route(p, eight, 8, 12);
     CHECK(routed_count() == 2);

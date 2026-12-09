@@ -7246,6 +7246,28 @@ int osvgpu_encode_alloc_twod_isolated(uint8_t *dst, size_t dst_bytes,
     put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 12, OSVGPU_TWOD_CLASS);
     return OSVGPU_OK;
 }
+
+int osvgpu_encode_alloc_ce_isolated(uint8_t *dst, size_t dst_bytes,
+    uint32_t h_parent, uint32_t h_object, uint32_t engine_instance,
+    uint32_t sequence)
+{
+    if (dst == NULL) return OSVGPU_ERR_ARGUMENT;
+    if (!compute_process_handle(h_parent) || !compute_process_handle(h_object) ||
+        h_parent == h_object || engine_instance >= OSVGPU_VIRTUAL_CE_MAX_INSTANCE)
+        return OSVGPU_ERR_FORMAT;
+    if (dst_bytes < OSVGPU_ALLOC_OBJECT_MESSAGE) return OSVGPU_ERR_RANGE;
+    memset(dst, 0, OSVGPU_ALLOC_OBJECT_MESSAGE);
+    osvgpu_header_write(dst, OSVGPU_FN_ALLOC_OBJECT,
+        OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES, 0xc1d00001u);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 4, h_parent);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 8, h_object);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 12, OSVGPU_AMPERE_DMA_COPY_B);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 0x10, OSVGPU_CE_COPY_PARAM_LEN);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 0x18, OSVGPU_CE_COPY_VERSION);
+    put_u32(dst + OSVGPU_RPC_HEADER_BYTES + 0x1c, engine_instance);
+    return OSVGPU_OK;
+}
 #endif
 
 static int osvgpu_twod_surface_valid(const osvgpu_twod_surface *s, uint32_t pixel_bytes)

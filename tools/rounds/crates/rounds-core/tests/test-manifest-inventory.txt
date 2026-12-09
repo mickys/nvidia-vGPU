@@ -204,6 +204,7 @@ test_wddm_mpo.exe	unresolved; PT-12/PT-24: determine the executing suite or nati
 test_wddm_present_pitch.exe	offline; test-wddm-present-pitch runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_stop.exe	offline; test-wddm-stop runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual.exe	offline; test-wddm-virtual runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_ce_revert.exe	offline; test-wddm-virtual-ce-revert runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_compute_bind.exe	offline; test-wddm-virtual-compute-bind runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_connections.exe	offline; test-wddm-virtual-connections runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_connections_revert.exe	offline; test-wddm-virtual-connections-revert runs this program. CPU replay or compile fixture in the host test rules.
