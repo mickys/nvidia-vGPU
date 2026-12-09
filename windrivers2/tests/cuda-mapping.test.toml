@@ -1,0 +1,27 @@
+schema = 1
+name = "cuda-mapping"
+program = "test_cuda_mapping.exe"
+profile = "nvumd-probe"
+support_files = []
+session = "system"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 60
+risk = "kernel-submit"
+judged = ['^paging fence reached$', '^teardown=0x00000000$', '^RESULT cuda mapping PASS$']
+cards = [607]
+cold = false
+steps = []
+# Offline diagnostic values under HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters
+# GpuVaMappingHistoryTrace v2 retains the first 64 mapping events and latest 192.
+# GpuVaWatchedMappingTrace v2 retains the first 256 events overlapping
+# [0x500c00000, 0x500e00000). A total above 256 indicates omitted matches.
+# GpuVaChannelBindingTrace v2 links the work token to the channel, address space,
+# context share and channel group. GpuVaFenceHistoryTrace v2 records submit fences.
+# Each value has a corresponding PersistStatus in place of its Trace suffix.
+collectors = []
