@@ -14,7 +14,7 @@ typedef uintptr_t ULONG_PTR;
 typedef unsigned char KIRQL, *PUCHAR;
 typedef size_t SIZE_T;
 typedef void *PVOID, *HANDLE;
-typedef int32_t NTSTATUS;
+typedef int32_t NTSTATUS, LONG;
 typedef uintptr_t PFN_NUMBER;
 #define APIENTRY
 #define VOID void
@@ -91,6 +91,7 @@ typedef struct {
     int escape_mutex, aperture_lock;
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     int aperture_map_calls, aperture_unmap_calls;
+    LONG aperture_mapped_pages, aperture_mapped_peak;
     struct { int mutex; } post;
 } osvgpu_wddm_adapter;
 /* The boot framebuffer copy reads the primary's pages under post.mutex, so the
@@ -142,6 +143,10 @@ static void unlock(int *mutex)
 #define KeReleaseSpinLock(lock, old) ((void)(lock), (void)(old))
 #define InterlockedIncrement(value) (++*(value))
 #define InterlockedCompareExchange64(value, exchange, comparand) (*(value))
+/* The aperture's mapped-pages trace (card #607). */
+#define InterlockedAdd(value, delta) (*(value) += (delta))
+#define InterlockedCompareExchange(value, exchange, comparand) (*(value))
+#define InterlockedExchange(value, exchange) (*(value) = (exchange))
 static void osvgpu_wddm_drain_va_users(osvgpu_wddm_adapter *adapter, ULONGLONG last_use)
 {
     (void)adapter;

@@ -27,6 +27,9 @@
 // unknown kind, and 64 MiB + 4 KiB (one page over the 16384-page limit). The
 // last must leave CreateAllocationNvumdRefusedBytesTrace = 0x4001000.
 //
+// First, Windows' statistics must show the 1 GiB aperture commit limit of
+// GPU-MMU builds (card #607; 256 MiB before).
+//
 // Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1 (profile d3d12-probe).
 // No context and no submission: nothing reaches the GPU.
 // Exit 0: every case passed. 1: a case failed. 2: setup failed.
@@ -245,6 +248,40 @@ bool refused_case(const session &s, const char *name, uint32_t kind, unsigned lo
     return status != STATUS_SUCCESS;
 }
 
+// Card #607: Windows' statistics for the adapter's aperture segment must show
+// the 1 GiB commit limit of GPU-MMU builds. Prints every segment (info) and one
+// judged line.
+bool aperture_case(LUID luid)
+{
+    D3DKMT_QUERYSTATISTICS adapter_query{};
+    adapter_query.Type = D3DKMT_QUERYSTATISTICS_ADAPTER;
+    adapter_query.AdapterLuid = luid;
+    if (report("QueryStatistics", D3DKMTQueryStatistics(&adapter_query)) != STATUS_SUCCESS) {
+        std::puts("nvumd aperture commit_limit=0x0 want=0x40000000 FAIL");
+        return false;
+    }
+    const ULONG segments = adapter_query.QueryResult.AdapterInformation.NbSegments;
+    unsigned long long commit = 0;
+    for (ULONG id = 0; id < segments; ++id) {
+        D3DKMT_QUERYSTATISTICS q{};
+        q.Type = D3DKMT_QUERYSTATISTICS_SEGMENT;
+        q.AdapterLuid = luid;
+        q.QuerySegment.SegmentId = id;
+        if (D3DKMTQueryStatistics(&q) != STATUS_SUCCESS)
+            continue;
+        const D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION &info = q.QueryResult.SegmentInformation;
+        std::printf("nvumd segment=%lu aperture=%lu commit_limit=0x%llx committed=0x%llx "
+            "resident=0x%llx (info)\n", id, info.Aperture, info.CommitLimit, info.BytesCommitted,
+            info.BytesResident);
+        if (info.Aperture)
+            commit = info.CommitLimit;
+    }
+    const bool ok = commit == 0x40000000ull;
+    std::printf("nvumd aperture commit_limit=0x%llx want=0x40000000 %s\n", commit,
+        ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int finish(int code)
 {
     std::printf("RESULT nvumd alloc %s exit=%d\n", code == 0 ? "PASS" : "FAIL", code);
@@ -299,7 +336,8 @@ int main()
             s.paging_queue = queue.hPagingQueue;
             s.paging_sync = queue.hSyncObject;
             std::memset(system_memory, 0x5a, two_mib);
-            bool ok = accepted_case(s, "device", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr);
+            bool ok = aperture_case(luid);
+            ok = accepted_case(s, "device", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr) && ok;
             ok = accepted_case(s, "system", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, system_memory) && ok;
             // Info only: the order the first native run used (device passed, system got 0xC000000D).
             accepted_case(s, "device-destroy-first", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr, two_mib, false);

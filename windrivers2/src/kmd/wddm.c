@@ -455,8 +455,17 @@ typedef struct osvgpu_wddm_publication {
 /* Allocations are committed to the aperture only (local memory has no commit
  * limit), so this bounds what all processes together keep resident. The shell
  * needs about 80 MiB at 1024x768; with 64 MiB, application starts stalled for
- * 40 to 60 s (card #58). The table costs one PFN per page of nonpaged pool. */
-#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : 65536u)
+ * 40 to 60 s (card #58). The table costs one PFN per page of nonpaged pool.
+ * GPU-MMU builds run NVIDIA's CUDA library, whose context alone keeps 406 MiB
+ * resident; at 256 MiB the device went to ERROR_OUTOFMEMORY (card #607). They
+ * get 1 GiB (a 2 MiB table). Pinned cost: each resident NVIDIA allocation pins
+ * its aperture pages plus its own full-size placeholder pages, so a full 1 GiB
+ * aperture pins about 2 GiB of guest RAM in an 8 GB guest. Overridable only for
+ * the replay's revert control. */
+#ifndef OSVGPU_APERTURE_PAGE_COUNT
+#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_GPUMMU ? 262144u : \
+    OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : 65536u)
+#endif
 
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
@@ -1002,6 +1011,7 @@ typedef struct osvgpu_wddm_adapter {
     PFN_NUMBER aperture_pfns[OSVGPU_APERTURE_PAGE_COUNT];
     volatile LONG aperture_map_calls;
     volatile LONG aperture_unmap_calls;
+    volatile LONG aperture_mapped_pages, aperture_mapped_peak; /* trace only, card #607 */
 #if OSVGPU_INTERNAL_SHARED_MAP_TRACE
     osvgpu_wddm_shared_trace shared_trace;
 #endif
@@ -17281,6 +17291,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
         osvgpu_wddm_record_qword(L"ApertureMapCallCountTrace",
             (ULONG)InterlockedIncrement(&adapter->aperture_map_calls));
         osvgpu_wddm_record_qword(L"ApertureMapPagesTrace", count);
+        {   /* Trace only (card #607): the most aperture pages mapped at once. */
+            const LONG mapped = InterlockedAdd(&adapter->aperture_mapped_pages, (LONG)count);
+            if (mapped > InterlockedCompareExchange(&adapter->aperture_mapped_peak, 0, 0)) {
+                InterlockedExchange(&adapter->aperture_mapped_peak, mapped);
+                osvgpu_wddm_record_qword(L"ApertureMappedPagesPeakTrace", (ULONG)mapped);
+            }
+        }
         return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
     }
 #if OSVGPU_INTERNAL_GPUMMU
@@ -17343,6 +17360,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_build_paging_buffer(
         KeReleaseSpinLock(&adapter->aperture_lock, old_irql);
         osvgpu_wddm_record_qword(L"ApertureUnmapCallCountTrace",
             (ULONG)InterlockedIncrement(&adapter->aperture_unmap_calls));
+        InterlockedAdd(&adapter->aperture_mapped_pages, -(LONG)count);
         osvgpu_wddm_record_qword(L"ApertureUnmapPagesTrace", count);
         return osvgpu_wddm_mode_result(4, STATUS_SUCCESS);
     }
