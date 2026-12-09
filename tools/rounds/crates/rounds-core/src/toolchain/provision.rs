@@ -89,6 +89,7 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
     fs::create_dir(root)?;
     fs::create_dir(root.join("bin"))?;
     stage_d3dcompiler(&staging, root, inputs::D3DCOMPILER, request.shader_compiler_note)?;
+    stage_cuda_fixture(&staging, root)?;
     let mut system = System::parse(&system_list)?;
     copy_tree(&staging.join("sdk"), &root.join("sdk"), false)?;
     checkpoint("during-copy");
@@ -138,6 +139,28 @@ fn prepare(request: Import<'_>, scratch: &Path, root: &Path) -> io::Result<Strin
     write_read_only(&root.join(DIGEST), format!("{digest}\n").as_bytes())?;
 
     Ok(digest)
+}
+
+fn stage_cuda_fixture(staging: &Path, root: &Path) -> io::Result<()> {
+    let source = staging.join("cuda-fixture");
+    match fs::symlink_metadata(&source) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(meta) if !meta.is_dir() => return Err(invalid("expected cuda-fixture directory")),
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(&source)?.collect::<io::Result<Vec<_>>>()?;
+    if entries.len() != inputs::CUDA_FIXTURE.len() {
+        return Err(invalid("cuda-fixture must contain exactly four pinned files"));
+    }
+    for (name, expected) in inputs::CUDA_FIXTURE {
+        let destination = root.join("cuda-fixture").join(name);
+        copy_file(&source.join(name), &destination, false)?;
+        if sha256_file(&destination)? != *expected {
+            return Err(invalid(format!("CUDA fixture has unexpected digest: {name}")));
+        }
+    }
+    Ok(())
 }
 
 fn stage_d3dcompiler(
@@ -959,6 +982,22 @@ mod tests {
 #[cfg(test)]
 mod requirements {
     use super::*;
+
+    #[test]
+    fn cuda_fixture_is_optional_and_rejects_a_mismatched_binary() {
+        let temp = super::super::tests::Temporary::new();
+        let staging = temp.0.join("staging");
+        let root = temp.0.join("output");
+        fs::create_dir(&staging).unwrap();
+        stage_cuda_fixture(&staging, &root).unwrap();
+        let fixture = staging.join("cuda-fixture");
+        fs::create_dir(&fixture).unwrap();
+        for (name, _) in inputs::CUDA_FIXTURE {
+            fs::write(fixture.join(name), b"wrong version").unwrap();
+        }
+        let error = stage_cuda_fixture(&staging, &root).unwrap_err();
+        assert_eq!(error.to_string(), "CUDA fixture has unexpected digest: nvcuda64.dll");
+    }
 
     #[test]
     fn names_every_required_staging_input_omitted_from_import() {

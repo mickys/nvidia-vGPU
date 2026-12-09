@@ -322,6 +322,10 @@ impl Build<'_> {
         let bin = toolchain.join("bin");
         let path = std::env::join_paths([scratch.join("bin"), bin]).map_err(io::Error::other)?;
         command.env_clear();
+        let cuda_fixture = toolchain.join("cuda-fixture");
+        if cuda_fixture.is_dir() {
+            command.env("CUDA_FIXTURE_DIR", cuda_fixture);
+        }
         if !use_ccache {
             command.env("CCACHE_DISABLE", "1");
         }
