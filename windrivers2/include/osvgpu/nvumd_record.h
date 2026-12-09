@@ -66,12 +66,15 @@
 #define OSVGPU_NVUMD_OFF_CLASSES 0x9959u
 
 /* Read by cuDeviceGetName and cuDeviceTotalMem (card #595, measured with
- * marker values on c01). Not filled yet, so the library reports "" and 0.
+ * marker values on c01); osvgpu_nvumd_record_set_device() writes them.
  * Device name: UTF-16, NUL-terminated, at most 63 characters (the library
  * returns 63 of a longer string). Total memory: u64, in bytes. */
 #define OSVGPU_NVUMD_OFF_DEVICE_NAME 0xab77u
 #define OSVGPU_NVUMD_DEVICE_NAME_CHARS 64u
 #define OSVGPU_NVUMD_OFF_TOTAL_MEMORY 0x9925u
+/* The host sends this miniport no name string, so the record names the vGPU
+ * type the miniport is built for. */
+#define OSVGPU_NVUMD_DEVICE_NAME_FALLBACK "NVIDIA RTX 6000 Ada-6Q"
 
 static const uint32_t osvgpu_nvumd_classes[] = {
     0x0080u, /* device */
@@ -126,6 +129,24 @@ static inline void osvgpu_nvumd_record_fill(uint8_t *record)
     for (i = 0; i < OSVGPU_NVUMD_CLASS_COUNT; ++i)
         osvgpu_nvumd_put32(record, OSVGPU_NVUMD_OFF_CLASSES + i * 4u,
                            osvgpu_nvumd_classes[i]);
+}
+
+/* Writes the device name (ASCII, widened to UTF-16, cut to 63 characters)
+ * and the total memory in bytes into a record osvgpu_nvumd_record_fill()
+ * made. */
+static inline void osvgpu_nvumd_record_set_device(uint8_t *record,
+    const char *name, uint64_t total_memory_bytes)
+{
+    uint8_t *out = record + OSVGPU_NVUMD_OFF_DEVICE_NAME;
+    uint32_t i;
+    for (i = 0; name[i] != '\0' && i + 1u < OSVGPU_NVUMD_DEVICE_NAME_CHARS; ++i) {
+        out[i * 2u] = (uint8_t)name[i];
+        out[i * 2u + 1u] = 0;
+    }
+    out[i * 2u] = 0;
+    out[i * 2u + 1u] = 0;
+    memcpy(record + OSVGPU_NVUMD_OFF_TOTAL_MEMORY, &total_memory_bytes,
+           sizeof(total_memory_bytes));
 }
 
 #endif

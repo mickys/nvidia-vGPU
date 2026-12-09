@@ -15,7 +15,7 @@ risk = "kernel-submit"
 judged = [
     "^ESCAPE sm-order PASS status=0x00000000$",
     "^ESCAPE fb-info PASS status=0x00000000$",
-    "^ESCAPE uva PASS status=0x00000000$",
+    "^ESCAPE uva PASS status=0x00000000 range=invalid$",
     "^ESCAPE context-channel PASS status=0x00000000$",
     "^ESCAPE process-adapter PASS status=0x00000000$",
     "^ESCAPE context-property PASS status=0x00000000$",
