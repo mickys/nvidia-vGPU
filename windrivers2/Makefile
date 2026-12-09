@@ -306,7 +306,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_escapes.inc include/osvgpu/nvumd_escape.h tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -437,6 +437,24 @@ $(BUILD)/test_wddm_virtual_faults_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test
 	$(CLANG) $(C6_VIRTUAL_FAULTS_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-faults-revert.obj tests/test_wddm_c6_callbacks.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/c6-virtual-faults-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Card #605's revert control: the GPU-MMU kernel built without the
+# PROVISIONAL escapes (OSVGPU_NVESC_PROVISIONAL_605=0) and the cases expecting
+# them accepted. It must fail at the accepted form.
+.PHONY: test-wddm-virtual-escapes-revert
+test-wddm-virtual-escapes-revert: $(BUILD)/test_wddm_virtual_escapes_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_escapes_revert.log 2>&1; then \
+	  echo "revert control passed: the escape cases do not detect the change"; exit 1; fi
+	grep -q '^nvumd provisional escapes: accepted form' $(BUILD)/test_wddm_virtual_escapes_revert.log
+	if grep -q '^nvumd provisional escapes passed' $(BUILD)/test_wddm_virtual_escapes_revert.log; then exit 1; fi
+	echo "escapes revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_escapes_revert.log)"
+
+C6_VIRTUAL_ESCAPES_REVERT_CFLAGS = $(C6_VIRTUAL_CFLAGS) -DOSVGPU_NVESC_PROVISIONAL_605=0 -DOSVGPU_TEST_EXPECT_NVESC_PROVISIONAL=1
+$(BUILD)/test_wddm_virtual_escapes_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_ESCAPES_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-escapes-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-escapes-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Link a real WDDM miniport image. The WDK display support library requires

@@ -20,6 +20,21 @@
 #define OSVGPU_NVESC_PROCESS_ADAPTER 0x02000026u
 #define OSVGPU_NVESC_CONTEXT_PROPERTY 0x01000090u
 
+/* PROVISIONAL, behaviour-derived (card #605); their meaning is unknown.
+ * After a real submit on c03 the library sent 0x0200001E once (right after
+ * the first accepted submit: +0x1C = 0xC8, +0x30 = 0x32, +0x34 = 5) and
+ * 0x01000021 twice (after the second: +0x1C = 1), each 0x38 bytes with its
+ * context handle set. Both were refused and cuCtxCreate returned 999. The
+ * GPU-MMU miniport accepts exactly that form for a live virtual context of
+ * the caller and leaves the buffer as received: no reply field is invented.
+ * Everything else is refused as before. */
+#define OSVGPU_NVESC_PROVISIONAL_0200001E 0x0200001eu
+#define OSVGPU_NVESC_PROVISIONAL_01000021 0x01000021u
+#define OSVGPU_NVESC_PROVISIONAL_BYTES 0x38u
+#ifndef OSVGPU_NVESC_PROVISIONAL_605
+#define OSVGPU_NVESC_PROVISIONAL_605 1 /* 0 only in the revert control */
+#endif
+
 #define OSVGPU_NVESC_RM_SM_ORDER 0x2080121bu
 #define OSVGPU_NVESC_RM_FB_INFO 0x20808159u
 /* NV2080_CTRL_CMD_GPU_GET_FERMI_GPC_INFO {u32 gpcMask} and
@@ -63,6 +78,27 @@ static inline int osvgpu_nvesc_matches(const uint8_t *packet, uint32_t bytes)
     return packet != NULL && bytes >= 0x10u &&
            osvgpu_nvesc_get32(packet, 0) == OSVGPU_NVESC_MAGIC &&
            osvgpu_nvesc_get32(packet, 0x0c) == OSVGPU_NVESC_TAG;
+}
+
+/* The PROVISIONAL escape a well-formed packet carries (card #605): its id,
+ * or 0 for any other packet, a wrong size or a bad header. Whether the
+ * caller may have it accepted (a live virtual context) is the miniport's
+ * check. */
+static inline uint32_t osvgpu_nvesc_provisional(const uint8_t *packet,
+                                                uint32_t bytes)
+{
+    uint32_t id;
+
+    if (!osvgpu_nvesc_matches(packet, bytes) ||
+        bytes != OSVGPU_NVESC_PROVISIONAL_BYTES ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes)
+        return 0;
+    id = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET);
+    return id == OSVGPU_NVESC_PROVISIONAL_0200001E ||
+                   id == OSVGPU_NVESC_PROVISIONAL_01000021
+               ? id
+               : 0;
 }
 
 /* `geometry` is the host's GR geometry, or NULL when the miniport has none:

@@ -319,6 +319,56 @@ int main(void)
         memcmp(packet, expected, cases[2].bytes))
         return 1;
 
+    /* Card #605: the PROVISIONAL forms. Only a well-formed 0x38-byte packet
+     * of either id is one; the reply path refuses them as unknown, so a
+     * build without the miniport's acceptance (the default) refuses them,
+     * and leaves the buffer as received. */
+    static const uint32_t provisional[2] = {0x0200001e, 0x01000021};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t form[0x3c];
+        memset(form, 0, sizeof(form));
+        osvgpu_nvesc_put32(form, 0, 0x4e564441);
+        osvgpu_nvesc_put32(form, 4, 0x00010002);
+        osvgpu_nvesc_put32(form, 8, 0x38);
+        osvgpu_nvesc_put32(form, 0x0c, 0x4e562a2a);
+        osvgpu_nvesc_put32(form, 0x10, provisional[i]);
+        osvgpu_nvesc_put32(form, 0x1c, i ? 1u : 0xc8u);
+        osvgpu_nvesc_put32(form, 0x30, i ? 0u : 0x32u);
+        osvgpu_nvesc_put32(form, 0x34, i ? 0u : 5u);
+        memcpy(expected, form, sizeof(form));
+        if (osvgpu_nvesc_provisional(form, 0x38) != provisional[i] ||
+            osvgpu_nvesc_provisional(NULL, 0x38) != 0 ||
+            osvgpu_nvesc_reply(form, 0x38, floor, limit, &geometry) !=
+                OSVGPU_NVESC_UNSUPPORTED ||
+            memcmp(form, expected, sizeof(form)))
+            return 1;
+        /* Wrong size, in the header or the call. */
+        osvgpu_nvesc_put32(form, 8, 0x3c);
+        if (osvgpu_nvesc_provisional(form, 0x3c) != 0 ||
+            osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 8, 0x38);
+        if (osvgpu_nvesc_provisional(form, 0x3c) != 0 ||
+            osvgpu_nvesc_provisional(form, 0x30) != 0)
+            return 1;
+        /* Bad header: version, magic, tag. Another id. */
+        osvgpu_nvesc_put32(form, 4, 0x00010004);
+        if (osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 4, 0x00010002);
+        osvgpu_nvesc_put32(form, 0x0c, 0);
+        if (osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 0x0c, 0x4e562a2a);
+        osvgpu_nvesc_put32(form, 0, 0);
+        if (osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 0, 0x4e564441);
+        osvgpu_nvesc_put32(form, 0x10, provisional[i] + 1u);
+        if (osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+    }
+
     puts("RESULT nvumd-escape builders PASS");
     return 0;
 }
