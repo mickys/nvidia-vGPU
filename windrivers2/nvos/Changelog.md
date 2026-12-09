@@ -1,3 +1,13 @@
+## Watched GPU VA mappings and virtual channel binding diagnostics (card #607) (`86e696c4e`, 2026-12-09T14:44:15+02:00)
+
+Observation only, in nvumd-probe. GpuVaWatchedMappingTrace v2 retains the first 256 map, unmap and release records overlapping 0x500c00000–0x500e00000 and counts overflow. It records VA, pages, process VAS, reservation and memory handles, host map status, fence and submit ordinal. GpuVaChannelBindingTrace v2 records channel, work token, guest VAS, context share and TSG for virtual and connection channels. Mapping history v2 retains the first 64 records and a rolling 192. Fence history is also v2. Each export has a PersistStatus value. Review returned #607/10 for missing watched-range replay coverage, then accepted #607/11 as review 876b9319/1. Queue tree 876b9319 passed gate-20261209T123103Z-d9440571; main tree f50c99d2 passed gate-20261209T124439Z-e780a63c. Native validation is pending.
+
+Offline analysis on queue tree 876b9319. The older c03 trace, events #103–#107, shows 2 MiB allocation 0x40000bc0, residency, a 512-page map at 0x500c00000 through paging queue 0x40000140, and a fill at page 26. The worker traced leaf updates from hProcess through MAP_MEMORY_DMA into process->virtual_channel.vas_handle. Channel groups and context shares use that VAS, and #603 extra channels inherit connection 0’s VAS. The code review found no evidence of a VAS split. Comparing handles across runs cannot establish a mismatch. The native cause remains undetermined.
+
+Full CUDA testing remains on hold and cuda-compute remains blocked. The next assigned native step under #607 is one mapping-only run on c02 after a passing gate, independent review and merge. The test will create one process and virtual context, allocate and make resident the same 2 MiB range, map it, wait on the paging fence from the CPU, destroy the context and read the v2 exports. The test will issue no submit and perform no write through the mapping. The KMD’s internal compute-bind setup at context creation is permitted.
+
+Retained evidence: tmp/runs/R607p-review/findings-2.md and tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log, events #103–#107.
+
 ## Stopped-guest registry recovery after the second CUDA Xid 31 (card #607) (2026-12-09T12:05:38Z)
 
 After the owner approved a graceful ACPI shutdown, c02 shut off at 12:05:38 UTC. The stopped overlay copy at /mnt/vgpu/evidence/607-run-20261209T105023Z-c7523fcb/disk-stopped-copy.qcow2 matched the source SHA-256 (78b64f954ab4c227e7a19c5e669dace2603d0878e6fdd0fdcfe2d59ab6672329) and passed qemu-img check.
