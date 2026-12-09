@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "Native incident 2. run-20261209T105023Z-c7523fcb quarantined c02 while running cuda-compute on queue tree 5f5e92be with nvumd-probe. At 10:53:02 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE on a virtual write at 0x5_00c1a000. Streamed output verified the fixtures and recorded cuInit=0 and cuDeviceGet=0. The last marker entered cuCtxCreate_v2, with no return. The earlier diagnostic reached cuCtxCreate=0 and then error 709 at module load. X01 reported the host GPU idle afterwards, with no other Xid. CUDA and nvumd-probe native work is stopped. c02 remains quarantined and running pending the owner decision on a clean shutdown for a stopped-guest registry read. cuda-compute remains blocked.",
+      "description": "Native incident 2. run-20261209T105023Z-c7523fcb quarantined c02 while running cuda-compute on queue tree 5f5e92be with nvumd-probe. At 10:53:02 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE on a virtual write at 0x5_00c1a000. Streamed output verified the fixtures and recorded cuInit=0 and cuDeviceGet=0. The last marker entered cuCtxCreate_v2, with no return. The earlier diagnostic reached cuCtxCreate=0 and then error 709 at module load. X01 reported the host GPU idle afterwards, with no other Xid. CUDA and nvumd-probe native work is stopped. c02 was quarantined and running at the time of this live copy. The stopped-guest recovery records the subsequent shutdown and quarantine release. cuda-compute remains blocked. The coordinator released the c02 quarantine. c02 remains shut off. The #607 worker will decode the histories. Native CUDA work stays paused, and cuda-compute remains blocked.",
       "carry": {
         "after": null,
         "order": 14,
@@ -8118,7 +8118,7 @@
           "nvumd-probe repeat Xid 31",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-607-xid31-incident-2"
+          "./evidence.html#nvos-607-stopped-guest-recovery"
         ]
       }
     },
@@ -8157,7 +8157,7 @@
     {
       "api": "WDDM",
       "name": "CUDA mapping and fence history persistence",
-      "description": "Observation only, in nvumd-probe. Version 1 bounded rings record GPU virtual address mapping lifetimes and fence targets. The timeout worker and context teardown persist GpuVaMappingHistoryTrace and GpuVaFenceHistoryTrace under HKLM\\SYSTEM\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters, with flush and PersistStatus values. Review returned #607/8 because the mapping trace was compiled out of every replay. Review 5f5e92be/1 accepted #607/9, which passed gate-20261209T103509Z-d341f3b2. Main tree 9c5b93b0 passed gate-20261209T104927Z-69b6e892. The history and related values were not found in a live copy after incident 2. A stopped-guest registry read remains pending.",
+      "description": "Observation only, in nvumd-probe. Version 1 bounded rings record GPU virtual address mapping lifetimes and fence targets. The timeout worker and context teardown persist GpuVaMappingHistoryTrace and GpuVaFenceHistoryTrace under HKLM\\SYSTEM\\CurrentControlSet\\Services\\osvgpu-wddm\\Parameters, with flush and PersistStatus values. Review returned #607/8 because the mapping trace was compiled out of every replay. Review 5f5e92be/1 accepted #607/9, which passed gate-20261209T103509Z-d341f3b2. Main tree 9c5b93b0 passed gate-20261209T104927Z-69b6e892. The history and related values were not found in a live copy after incident 2. virt-win-reg read 882 values from HKLM\\SYSTEM\\ControlSet001\\Services\\osvgpu-wddm\\Parameters (Select\\Current=1). It recovered GpuVaMappingHistoryTrace (version 1, record size 0x38) and GpuVaFenceHistoryTrace (version 1, record size 0x30), both with PersistStatus=0. The earlier live-copy read could only see values already present in the host-visible image. The stopped copy contains both histories and other GpuVaVirtual values. GpuVaVirtualSubmitTrace=11 and GpuVaVirtualFaultTrace=1, indicating one head past deadline with zero channel errors reported by that trace. GpuVaVirtualCopyEngineTrace=0xffffffff00000000 records no CE instance bound. This makes the #606 CE-bind lead less likely and leaves the fault cause open. The coordinator released the c02 quarantine. c02 remains shut off. The #607 worker will decode the histories. Native CUDA work stays paused, and cuda-compute remains blocked.",
       "carry": {
         "after": null,
         "order": 17,
@@ -8166,7 +8166,7 @@
           "nvumd-probe observation only",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-607-xid31-incident-2"
+          "./evidence.html#nvos-607-stopped-guest-recovery"
         ]
       }
     }
