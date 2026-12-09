@@ -8,7 +8,7 @@ slots = ["c01", "c02", "c03", "c04"]
 input_roots = ["/mnt/support"]
 
 [toolchain]
-driver = "628ca1dba69883292247beffc1c1dd7eb965df544a0d0a001d8a1b70274fcaf5"
+driver = "485a71a2f9f50519967bf881dbbc792001471ff7abd7a206833f3221f07869d8"
 rust = "rust-1.100.0"
 
 [budget]
