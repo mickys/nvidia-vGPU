@@ -1,3 +1,7 @@
+## First real NVIDIA submit failed with Xid 69 (card #601, Part B) (2026-12-09T03:15:27Z)
+
+Spike evidence. A single real NVIDIA submit on c03 with the nvumd-probe build of tree 0598055e was accepted and queued. X01 confirmed that the host logged one Xid 69 at 03:15:27 UTC: nvidia-vgpu-mgr class error, channel 000b, class 0000c9c0, offset 000002ec, data 00000000, error code 00000004. The spike attributed the failure to the zero TPC count at adapter-record offset +0x25d, which makes the NVIDIA library program an SM count of zero. Real submission is stopped. X01 reported no further Xid, all guests off, and the host normal. No rounds result was issued for this spike.
+
 ## NVIDIA multi-connection channels per CUDA context (card #603, Part A) (`502fc8cb5`, 2026-12-09T05:07:40+02:00)
 
 Reviewed and accepted with the feature switched off. The KMD can route NVIDIA submissions over multiple channels per CUDA context, and no profile enables the switch. Enablement is blocked: the packet fence covers channel 0 only, and the remaining channels must be fenced or drained before signalling. Gate gate-20261209T030758Z-af63951a passed on main tree cf8ddf3a. Native validation is pending.
@@ -8,7 +12,7 @@ The nvumd-alloc test now frees GPU virtual address space before destroying the a
 
 ## NVIDIA 32 MiB push buffer in GPU-MMU builds (card #602) (`9cab7dba4`, 2026-12-09T04:41:14+02:00)
 
-The GPU-MMU KMD admits the NVIDIA 32 MiB (8192-page) push buffer. The wire.h change adjusts guest-side limits. Review accepted the change and recorded exit 0 for each of the four Wine/miniport replays on the exact queue tree, including the callback replay rerun. Native run run-20261209T024114Z-966f2846 on the #602 queue tree failed before the teardown test fix. On integrated tree 0598055e, run-20261209T025808Z-2ea55733 passed on c04 with d3d12-probe, including the 32 MiB case and refusal above 32 MiB. On the same tree, run-20261209T030757Z-0e3b0955 passed d3d12-device on c03 with nvumd-probe.
+The GPU-MMU KMD admits the NVIDIA 32 MiB (8192-page) push buffer. The wire.h change adjusts guest-side limits. Review accepted the change and recorded exit 0 for each of the four Wine/miniport replays on the exact queue tree, including the callback replay rerun. Native run run-20261209T024114Z-966f2846 on the #602 queue tree failed before the teardown test fix. On integrated tree 0598055e, run-20261209T025808Z-2ea55733 passed on c04 with d3d12-probe, including the 32 MiB case and refusal above 32 MiB. On the same tree, run-20261209T030757Z-0e3b0955 passed d3d12-device on c03 with nvumd-probe. On the same c03 tree, run-20261209T032453Z-b361061e passed d3d12-device with d3d12-probe.
 
 ## NVIDIA descriptor allocation open fix and native teardown failure (card #596) (`fdf91a1d1`, 2026-12-09T04:17:54+02:00)
 
