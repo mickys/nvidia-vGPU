@@ -105,13 +105,21 @@ static int run_cases(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device)
     return failed;
 }
 
+/* The scheduler requires `EXIT <code>` as the last stdout line. */
+static int finish(int code)
+{
+    printf("EXIT %d\n", code);
+    fflush(stdout);
+    return code;
+}
+
 int main(void)
 {
     D3DKMT_ENUMADAPTERS adapters = {0};
 
     if (D3DKMTEnumAdapters(&adapters) != 0) {
         puts("RESULT nvumd-escapes enum failed");
-        return 1;
+        return finish(1);
     }
     int result = 1;
     int found = 0;
@@ -140,11 +148,11 @@ int main(void)
         close.hAdapter = adapter;
         if (D3DKMTCloseAdapter(&close) != 0) {
             puts("RESULT nvumd-escapes close failed");
-            return 1;
+            return finish(1);
         }
     }
     puts(result ? "RESULT nvumd-escapes FAIL" : "RESULT nvumd-escapes PASS");
-    return result;
+    return finish(result);
 }
 #else
 int main(void)
