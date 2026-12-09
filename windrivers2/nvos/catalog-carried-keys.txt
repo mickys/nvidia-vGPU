@@ -53,6 +53,7 @@ Vulkan	vkGetDeviceInternalHandleNV
 Vulkan	vkGetPhysicalDeviceInternalHandleNV
 Vulkan	vkGetQueueInternalHandleNV
 WDDM	Ada compute class bind on WDDM process channels
+WDDM	C7B5 copy-engine bind on WDDM virtual channels
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies

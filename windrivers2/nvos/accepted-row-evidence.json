@@ -8089,6 +8089,22 @@
           "./evidence.html#nvos-df54e7085"
         ]
       }
+    },
+    {
+      "api": "WDDM",
+      "name": "C7B5 copy-engine bind on WDDM virtual channels",
+      "description": "Virtual channels bind a C7B5 copy-engine object on subchannel 4. OSVGPU_INTERNAL_VIRTUAL_CE follows COMPUTE_BIND and is on in d3d12-probe and nvumd-probe. Default builds keep it off. R606 accepted review dbd6c6d2/1 for queue #606/1 (e9d3c7545). Gate gate-20261209T064257Z-d1e53cab and the queue-listed gate-20261209T065523Z-1e109ff2 both passed on queue tree dbd6c6d2. The merge retained both #605 and #606 traces in the destroy_context block. Gate gate-20261209T065928Z-dfaaea35 on merged tree d9e4662d was running when this entry was prepared. Native validation is pending. The copy-engine bind adds a host request and one handle per virtual channel. A host that refuses every instance can receive up to ten requests per channel. Before relying on other d3d12-probe results from this build, check GpuVaVirtualComputeBindTrace, GpuVaVirtualCopyEngineTrace and the host journal on the next native d3d12-probe run.",
+      "carry": {
+        "after": null,
+        "order": 13,
+        "fields": [
+          "Offline pass",
+          "d3d12-probe and nvumd-probe",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-ed5834da9"
+        ]
+      }
     }
   ]
 }
