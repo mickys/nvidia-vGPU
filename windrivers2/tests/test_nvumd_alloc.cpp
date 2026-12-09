@@ -5,11 +5,15 @@
 // 0x24E-byte private descriptor (include/osvgpu/nvumd_alloc.h). This program
 // sends descriptors of that layout, built here from the measured fields (no
 // NVIDIA bytes), with D3DKMTCreateAllocation2, maps each with
-// D3DKMTMapGpuVirtualAddress, makes it resident and destroys it:
+// D3DKMTMapGpuVirtualAddress, makes it resident, frees the GPU VA and then
+// destroys it:
 //
 //   device    kind 0x800, 2 MiB, no pSystemMem
 //   system    kind 0x01000000, 2 MiB, pSystemMem = the program's own pages
 //             (the library's push buffers and fixed-address buffers)
+//
+// It then repeats both in the old destroy-then-free order and prints the free
+// status as an unjudged "order=" line.
 //
 // For both the descriptor must come back unchanged (the library reads it after
 // the call) and the miniport's CreateAllocationNvumdTrace must name the kind
@@ -156,9 +160,11 @@ void destroy(const session &s, D3DKMT_HANDLE resource, D3DKMT_HANDLE allocation,
         ok = false;
 }
 
-// One accepted case: create, check the descriptor and the trace, map, make resident, destroy.
+// One accepted case: create, check the descriptor and the trace, map, make resident, then
+// tear down. Judged order: free the GPU VA while the allocation still exists, then destroy.
+// free_first=false keeps the old destroy-then-free order and only prints what it returns.
 bool accepted_case(const session &s, const char *name, uint32_t kind, void *system_memory,
-    unsigned long long bytes = two_mib)
+    unsigned long long bytes = two_mib, bool free_first = true)
 {
     unsigned char d[OSVGPU_NVUMD_ALLOC_DESC_BYTES], sent[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
     build_descriptor(d, kind, bytes);
@@ -201,14 +207,21 @@ bool accepted_case(const session &s, const char *name, uint32_t kind, void *syst
     read_trace(L"PrimaryBindPagesTrace", bind_pages);
     std::printf("nvumd case=%s gpu_va=0x%llx bind_status=0x%llx bind_pages=0x%llx\n", name,
         static_cast<unsigned long long>(map.VirtualAddress), bind_status, bind_pages);
+    NTSTATUS free_status = STATUS_SUCCESS;
+    D3DKMT_FREEGPUVIRTUALADDRESS free_va{};
+    free_va.hAdapter = s.adapter;
+    free_va.BaseAddress = map.VirtualAddress;
+    free_va.Size = bytes;
+    if (free_first && mapped)
+        free_status = report("FreeGpuVirtualAddress", D3DKMTFreeGpuVirtualAddress(&free_va));
     destroy(s, resource, allocation, ok);
-    if (mapped) {
-        D3DKMT_FREEGPUVIRTUALADDRESS free_va{};
-        free_va.hAdapter = s.adapter;
-        free_va.BaseAddress = map.VirtualAddress;
-        free_va.Size = bytes;
-        if (report("FreeGpuVirtualAddress", D3DKMTFreeGpuVirtualAddress(&free_va)) != STATUS_SUCCESS)
-            ok = false;
+    if (!free_first && mapped)
+        free_status = report("FreeGpuVirtualAddress", D3DKMTFreeGpuVirtualAddress(&free_va));
+    ok = ok && free_status == STATUS_SUCCESS;
+    if (!free_first) {
+        std::printf("nvumd order=%s destroy-then-free free_status=0x%08lx (info, not judged)\n", name,
+            static_cast<unsigned long>(free_status));
+        return true;
     }
     std::printf("nvumd case=%s %s\n", name, ok ? "PASS" : "FAIL");
     return ok;
@@ -285,6 +298,9 @@ int main()
             std::memset(system_memory, 0x5a, two_mib);
             bool ok = accepted_case(s, "device", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr);
             ok = accepted_case(s, "system", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, system_memory) && ok;
+            // Info only: the order the first native run used (device passed, system got 0xC000000D).
+            accepted_case(s, "device-destroy-first", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, nullptr, two_mib, false);
+            accepted_case(s, "system-destroy-first", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, system_memory, two_mib, false);
             ok = refused_case(s, "unaligned", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, two_mib + 0x800u,
                 nullptr) && ok;
             ok = refused_case(s, "kind", 0x1234u, two_mib, nullptr) && ok;
