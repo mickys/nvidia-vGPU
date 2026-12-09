@@ -7844,6 +7844,107 @@
       "api": "DXGI",
       "name": "Flip discard",
       "description": "Flip discard capability on the selected Windows adapter. Project evidence: a 192x192 flip-discard window matched 60 of 60 frames, composed by DWM (trial 2026.11.29.5310, card #33)."
+    },
+    {
+      "api": "WDDM",
+      "name": "Same-boot driver restart",
+      "description": "The shipped driver frees the host RM session at stop and adopts its RPC rings on restart in the same Windows boot. The recorded arm C observation on c03 returned problem 0 with a new LUID, a healthy ringlog, StartTrace stage 12, RingAdoptTrace 1 and session resume status 0. The restart-adopt-off profile retains the previous behavior for control runs.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Partial",
+          "Default build",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-6d540f74e"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA 539.72 UMDRIVERPRIVATE adapter query",
+      "description": "The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "539.72 private query",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-afdb8f0a5"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA 539.72 DxgkDdiEscape replies",
+      "description": "Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Unassessed",
+          "539.72 private escapes",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-2312ce8b0"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA NVDA submission parser",
+      "description": "Reviewed and accepted. The parser translates the NVDA submission record into GPFIFO entries. The feature is off by default. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 3,
+        "fields": [
+          "Unassessed",
+          "Disabled by default",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-dcb44c606"
+        ]
+      }
+    },
+    {
+      "api": "WebGL",
+      "name": "Edge WebGL on ANGLE D3D11",
+      "description": "The default build preloads the shader compiler, uses the pinned low-integrity scratch fallback, and enables RGBA8 4× MSAA by owner decision. Edge-alone run run-20261208T185456Z-77202043 on c03 observed the OSVGPU ANGLE D3D11 renderer and 9 of 10 correct captures. Capture 9 mismatched, so the overall verdict was fail. Follow-up #592 tracks the mismatch.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Partial",
+          "Edge on OSVGPU",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-1e5fcbb92"
+        ]
+      }
+    },
+    {
+      "api": "WebGL",
+      "name": "Firefox guest qualification",
+      "description": "The final runner pin follows fix9 (3b42cee30). Firefox is installed in base b0034 and stays in the base by owner decision. firefox-qualification does not gate anything. No passing Firefox qualification is recorded.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Unassessed",
+          "Base b0034",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-39131fcd5"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "RGBA8 4× MSAA resolve",
+      "description": "Private opt-in fixture covers storage, resolve and callback gating. The #586 merge enabled RGBA8 4× MSAA in the default build by owner decision. Edge capture evidence is partial."
     }
   ]
 }
