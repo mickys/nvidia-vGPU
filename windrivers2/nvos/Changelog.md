@@ -1,3 +1,15 @@
+## Busy-unmap and virtual packet timing traces (card #607) (`d0ac917f8`, 2026-12-09T22:22:45+02:00)
+
+The trace-only KMD change adds GpuVaUnmapWhileBusyTrace, accept, start and retire times for the first 16 virtual packets, and the first overdue and teardown times. Queue #607/14 (caa72b12) merged as d0ac917f8 with identical tree 9a2c983a7ec789127d6c485459baeadb0be8db6e. The worker gate gate-20261209T200120Z-d051bf35 passed on that tree. Main gate gate-20261209T202314Z-202276f7 was running when this entry was prepared.
+
+R607u returned review 9a2c983a/1 based on a report of zero NVUMD_SUBMIT=1 gate compiles. The coordinator checked the offline-goals logs and found five such unit-test compiles and busy trace output. The gate still lacks a WDK driver build with nvumd-probe switches, a tooling gap of the same kind as #309 and #321. The separate nvumd-probe build build-20261209T201758Z-26af5c9a on the exact tree produced artifact 3b209cf5 and recorded four WDK NVUMD_SUBMIT=1 compile lines with zero errors. R607u2 accepted review 9a2c983a/2.
+
+Non-blocking limits: unmaps after the head retires carry no time, timing retains only the first 16 packets, and there is no other-process busy-head test.
+
+One c03 diagnostic run is admitted for tree 9a2c983a with nvumd-probe artifact 3b209cf5. The expected measured event is a repeat host Xid 31. The run kit is under independent safety review R607k. The Xid hold remains in place for other full CUDA runs, and cuda-compute remains blocked.
+
+Retained evidence: tmp/runs/607/busytrace/evidence-q14/INDEX.md, its artifact build log, and the worker gate offline-goals logs.
+
 ## Stop-before-fill capture verifies CUDA paging order (card #607) (2026-12-09T19:34:04Z)
 
 Spike took over #607 from Astra. One c03 stop-before-fill capture was admitted on tree e873a01c (main 3780b1ec6), which passed gate-20261209T185931Z-72be03e3. R607s returned the initial probe because it did not fail closed. R607s2 accepted the fixed probe (executable SHA-256 prefix 07de1f72) with no blocking findings and seven non-blocking findings. Those included setting the range flag before the map and using per-thread parse state (N1), enabling pipefail for the live Xid check (N3), and refusing to run when the stop variable is off or a required hook is missing (N4).
