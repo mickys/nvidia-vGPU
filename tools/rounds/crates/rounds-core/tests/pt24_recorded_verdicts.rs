@@ -22,6 +22,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d12-device-harness-warp",
     "d3d9-surface-ops",
     "reference-files",
+    // Pending native qualification on card #594.
+    "nvumd-record",
     // JSONL replays use the retained desktop baseline captures below.
     "desktop-baseline-load",
     "desktop-baseline-watch",
