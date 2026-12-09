@@ -62,6 +62,14 @@
 #define OSVGPU_NVUMD_OFF_CLASS_COUNT 0x9955u
 #define OSVGPU_NVUMD_OFF_CLASSES 0x9959u
 
+/* Read by cuDeviceGetName and cuDeviceTotalMem (card #595, measured with
+ * marker values on c01). Not filled yet, so the library reports "" and 0.
+ * Device name: UTF-16, NUL-terminated, at most 63 characters (the library
+ * returns 63 of a longer string). Total memory: u64, in bytes. */
+#define OSVGPU_NVUMD_OFF_DEVICE_NAME 0xab77u
+#define OSVGPU_NVUMD_DEVICE_NAME_CHARS 64u
+#define OSVGPU_NVUMD_OFF_TOTAL_MEMORY 0x9925u
+
 static const uint32_t osvgpu_nvumd_classes[] = {
     0x0080u, /* device */
     0x2080u, /* subdevice */
