@@ -1,3 +1,17 @@
+## Stop-before-fill capture verifies CUDA paging order (card #607) (2026-12-09T19:34:04Z)
+
+Spike took over #607 from Astra. One c03 stop-before-fill capture was admitted on tree e873a01c (main 3780b1ec6), which passed gate-20261209T185931Z-72be03e3. R607s returned the initial probe because it did not fail closed. R607s2 accepted the fixed probe (executable SHA-256 prefix 07de1f72) with no blocking findings and seven non-blocking findings. Those included setting the range flag before the map and using per-thread parse state (N1), enabling pipefail for the live Xid check (N3), and refusing to run when the stop variable is off or a required hook is missing (N4).
+
+The capture ran at 19:34 UTC after install run run-20261209T192702Z-c4b2a881. The probe stopped before forwarding the fill submit and returned its designed exit code 7. No new host Xid was reported. The previous last Xid was Xid 31 at 12:53:02 EET, and the count since 05:20 EET remained two. The retained final check shows c03 shut off at 19:35:33 UTC.
+
+Measured: the vendor library maps the range, issues a GPU wait on the map fence, then attempts the fill submit. All 32 host maps covering the 2 MiB range completed before the fill packet. The capture rules out chunk construction and submit-before-map as explanations for this sequence.
+
+Leading inference: packet 11 stalls and the five-second overdue path tears down the mapping while channel 0xb still has copy-engine work. Xid 31 landed 11–12 seconds after test start in both c02 boots. The unmap timing and outstanding copy work remain unmeasured.
+
+The next proposed change is KMD tracing only: GpuVaUnmapWhileBusyTrace, per-packet accept, start and retire times, and the first overdue and teardown times. It must pass gate, queue and review before one c03 native run under the stop rules. The Xid hold on full CUDA runs remains in place and cuda-compute remains blocked.
+
+Retained evidence: tmp/runs/607/gating/findings.md, tmp/runs/R607s-review/findings.md, tmp/runs/R607s2-review/findings.md and tmp/runs/spike594/601/evidence/partb607/ (watched-decode.txt, run-1/trace.log, run-1/probe-judge.txt and xid-final.txt).
+
 ## Offline vendor paging-fence wait review reopened (card #607) (2026-12-09T18:57:35Z)
 
 The owner reopened the offline vendor-wait investigation. The worker found no reference capture in tmp/runs. The c03 partb605-m1 trace records pointers instead of the wait arrays. Under the owner ruling, the stock NVIDIA guest driver cannot run on these guests, so there is no reference stack.
@@ -6,7 +20,7 @@ Static analysis of the vendor UMD traces #104 to residency caller 0x1804419e8. T
 
 All 18 c03 mappings use paging queue 0x40000140 (sync 0x40000100), and two paging queues share the device. None of the 440 archived memory spans covers the object or fence-target arrays for #106. There is no CPU wait between #105 and #106, so the already-completed fast path remains possible. The direct callback site requires an intervening null-allocation map and is excluded. Six indirect sites remain.
 
-The existing trace cannot tie #106 to allocation 0x40000bc0, so the vendor wait convention remains unverified. The worker will scope a capture on our stack that records the residency allocation list, the full map output with PagingFenceValue, and the #106 arrays. The capture would stop at the first SubmitCommand family call before it enters the KMD. It requires review before any run. This investigation was offline. Driver and test code are unchanged. The Xid hold remains in place. Full CUDA testing and cuda-compute remain blocked.
+The older c03 trace could not tie wait #106 to allocation 0x40000bc0. See the later stop-before-fill capture for the measured wait order. The reviewed follow-up is recorded in the stop-before-fill entry. This investigation was offline. Driver and test code are unchanged. The Xid hold remains in place. Full CUDA testing and cuda-compute remain blocked.
 
 Retained project trace: tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log, events #104–#106. Static-analysis findings are attributed to the #607 worker.
 
