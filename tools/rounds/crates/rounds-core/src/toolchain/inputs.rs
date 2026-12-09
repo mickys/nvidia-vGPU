@@ -144,3 +144,22 @@ pub const SHADER_FILES: &[(&str, &str)] = &[
         "0ce4d5c704e7c3261735a39e6ce8879cc4806c97953e5de61d99b48180b29243",
     ),
 ];
+
+pub(super) const CUDA_FIXTURE: &[(&str, &str)] = &[
+    (
+        "nvcuda64.dll",
+        "6ef37da6ee0adcc234cfa948b6d969cf36a991ba5feb1b81cd950a9227b701c0",
+    ),
+    (
+        "nvcubins.bin",
+        "c1bd37bdb5c40c6cfb7eae43fcf1a99a0a756cc9e216d0cdff769cd846b2b95f",
+    ),
+    (
+        "nvptxjitcompiler64.dll",
+        "89edac050fde5024d26b136b481efdaa6df36e3a653502266a9f78b6a85eee1f",
+    ),
+    (
+        "nvvm64.dll",
+        "643ee100df9f75eae83999fed542c13cfc5e80687ac7b41620f5e26bddcde85f",
+    ),
+];

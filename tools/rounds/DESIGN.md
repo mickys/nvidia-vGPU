@@ -1107,6 +1107,10 @@ system list expands to one `system` line per regular file below it.
   Before PT-07's patch, a toolchain without the file is valid, and `offline-goals` records goal `umd-sweep` as
   `cannot-run` (exit null) without running `make` when `d3dcompiler/d3dcompiler_47.dll` is not a `file` line of the
   verified toolchain.
+- Optional `cuda-fixture/` contains the four pinned NVIDIA 539.72 test inputs listed in
+  `toolchain/inputs.rs`. Import verifies each copied file before sealing the toolchain.
+  Builds receive `CUDA_FIXTURE_DIR` when this directory is present. The CUDA test requests
+  these inputs as manifest support files. Driver packages do not include them.
 - `wine-base/`, the read-only Wine base prefix that `toolchain import` creates itself (below).
 - `SYSTEM-VERSIONS` (below).
 - **Not in the toolchain:** `extra.mk` and the `windres` wrapper. `extra.mk` held two switch registrations
