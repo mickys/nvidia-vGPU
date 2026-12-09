@@ -11,9 +11,9 @@ risk = "kernel-submit"
 switches = { OSVGPU_INTERNAL_COMPUTE_BIND = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1 }
 
 [profile.nvumd-probe]
-description = "NVIDIA user-mode submit path (card #601): d3d12-probe plus OSVGPU_INTERNAL_NVUMD_SUBMIT"
+description = "NVIDIA user-mode submit path (cards #601, #604): d3d12-probe plus OSVGPU_INTERNAL_NVUMD_SUBMIT and OSVGPU_INTERNAL_VIRTUAL_FAULTS"
 risk = "kernel-submit"
-switches = { OSVGPU_INTERNAL_COMPUTE_BIND = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_NVUMD_SUBMIT = 1 }
+switches = { OSVGPU_INTERNAL_COMPUTE_BIND = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1, OSVGPU_INTERNAL_NVUMD_SUBMIT = 1, OSVGPU_INTERNAL_VIRTUAL_FAULTS = 1 }
 
 [profile.d3d12-trace]
 description = "D3D12 GPU MMU trial with DDI tracing"
