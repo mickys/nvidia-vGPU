@@ -8109,16 +8109,16 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "The cuda-compute test runs in the system session with nvumd-probe. It stages the four pinned support files, copies and verifies nvcubins.bin in every osvgpu-wddm DriverStore folder, runs a real CUDA kernel, and checks its readback against host-computed input + 7. Queue #607/3 (tree 1e81dd38) passed gate-20261209T081441Z-5346f007 with toolchain 485a71a2. R607t accepted review 1e81dd38/1. Diagnostic native failure. run-20261209T090406Z-9bf0a066 on c02 ran cuda-compute with nvumd-probe on main tree 199afa18. The fixture was verified in two osvgpu-wddm DriverStore directories. cuInit, cuDeviceGet, cuCtxCreate and cuCtxGetCurrent each returned 0, reaching native CUDA context creation on OSVGPU for the first time. cuModuleLoadData and cuCtxDestroy both returned 709. No kernel launched. Follow-up #607-5 investigates a narrow RM unsupported reply for the 0x83de debugger allocation seen in the earlier trace, with no host RPC or new class allocation. The test reported EXIT 1 and the result recorded no quarantine. X01 confirmed c02 was shut off.",
+      "description": "Native failure. run-20261209T094147Z-71f863e2 on c02 ran cuda-compute with nvumd-probe on queue tree 75ea8321. The scheduler quarantined the run and exited 5. At 09:45:05 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The test produced no stdout before the fault. The effect of the debugger reply on the earlier module-load error 709 remains unknown. X01 reviewed the incident as a per-channel fault and released the c02 quarantine after confirming the host GPU was idle and healthy, the control window was clean, and no further Xid appeared. X01 confirmed c02 was shut off. CUDA and nvumd-probe native work remains paused. The next permitted native step is one observation-only cuda-compute trace run on c02 after an accepted review.",
       "carry": {
         "after": null,
         "order": 14,
         "fields": [
           "Blocked",
-          "nvumd-probe native diagnostic failure",
+          "nvumd-probe native failure (Xid 31)",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-607-native-diagnostic"
+          "./evidence.html#nvos-607-xid31-incident"
         ]
       }
     },
@@ -8135,6 +8135,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-607-native-diagnostic"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA debugger allocation reply on nvumd-probe",
+      "description": "nvumd-probe builds return RM NV_ERR_NOT_SUPPORTED (0x56) for the captured 0x83de debugger allocation escape (#115, 0x0500002a) on a live virtual context. The reply makes no host call and allocates no object. The +0x44 status offset remains inferred. Review returned #607/5 for a missing miniport replay and accepted #607/6 as review 75ea8321/1. Queue tree 75ea8321 passed gate-20261209T092503Z-7ae3e42c; main tree d9eeb01e passed gate-20261209T093948Z-e20f6937.",
+      "carry": {
+        "after": null,
+        "order": 16,
+        "fields": [
+          "Offline pass",
+          "nvumd-probe native reply unconfirmed",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-19cf896a4"
         ]
       }
     }

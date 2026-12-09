@@ -1,3 +1,17 @@
+## CUDA compute run quarantined after Xid 31 (card #607) (2026-12-09T09:45:05Z)
+
+Native failure. run-20261209T094147Z-71f863e2 on c02 ran cuda-compute with nvumd-probe on queue tree 75ea8321. The scheduler quarantined the run and exited 5. At 09:45:05 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The test produced no stdout before the fault. The effect of the debugger reply on the earlier module-load error 709 remains unknown.
+
+Offline lead from the older c03 trace: #105 mapped 0x200 pages at 0x500c00000 guest-side, and #107 requested an 8-byte CE fill to 0x500c1a000. The fault suggests the CE channel may lack that mapping in its address space. The #606 CE bind is an unconfirmed lead.
+
+X01 reviewed the incident as a per-channel fault and released the c02 quarantine after confirming the host GPU was idle and healthy, the control window was clean, and no further Xid appeared. X01 confirmed c02 was shut off. CUDA and nvumd-probe native work remains paused. The next permitted native step is one observation-only cuda-compute trace run on c02 after an accepted review.
+
+Retained evidence: tmp/runs/run-20261209T094147Z-71f863e2/result.json, evidence/host/journal.txt and evidence/tests/cuda-compute/stdout.txt in that run, the c02 quarantine-release entry in tmp/state/audit.jsonl, and tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log lines 724 and 788.
+
+## Provisional NVIDIA debugger allocation reply (card #607) (`19cf896a4`, 2026-12-09T11:39:26+02:00)
+
+nvumd-probe builds return RM NV_ERR_NOT_SUPPORTED (0x56) for the captured 0x83de debugger allocation escape (#115, 0x0500002a) on a live virtual context. The reply makes no host call and allocates no object. The +0x44 status offset remains inferred. Review returned #607/5 for a missing miniport replay and accepted #607/6 as review 75ea8321/1. Queue tree 75ea8321 passed gate-20261209T092503Z-7ae3e42c; main tree d9eeb01e passed gate-20261209T093948Z-e20f6937.
+
 ## CUDA context creation reached; module load failed (card #607) (2026-12-09T09:04:06Z)
 
 Diagnostic native failure. run-20261209T090406Z-9bf0a066 on c02 ran cuda-compute with nvumd-probe on main tree 199afa18. The fixture was verified in two osvgpu-wddm DriverStore directories. cuInit, cuDeviceGet, cuCtxCreate and cuCtxGetCurrent each returned 0, reaching native CUDA context creation on OSVGPU for the first time. cuModuleLoadData and cuCtxDestroy both returned 709. No kernel launched. Follow-up #607-5 investigates a narrow RM unsupported reply for the 0x83de debugger allocation seen in the earlier trace, with no host RPC or new class allocation. The test reported EXIT 1 and the result recorded no quarantine. X01 confirmed c02 was shut off.
