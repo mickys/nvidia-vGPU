@@ -6,24 +6,21 @@ R607k returned the kit over the missing cold boot and lease and gaps in Xid chec
 
 The step 0 install job run-20261209T205644Z-6b39865a passed d3d12-device. Child job child-20261209T210000Z-38b2e8ad cold booted c03 at 21:00:25 UTC. The pre-run Xid delta was zero. The first attempt stopped at its boot-time guard owing to a quoting bug, before any CUDA call.
 
-The second attempt started the probe at 21:07:40.434 UTC. At 21:07:42.028752 UTC, about 1.6 s after probe start, the host logged Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The signature matches both c02 incidents. The host Xid count since 05:20 EET rose to three. The kit exported the live registry once and exited 3. c03 remains running and is treated as quarantined pending owner approval to shut down.
+The probe started at 21:07:40.434 UTC on its second attempt. At 21:07:42.028752 UTC, about 1.6 s later, the host logged Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The signature matches both c02 incidents. The host Xid count since 05:20 EET rose to three. On the guest clock the Xid falls around 21:07:42.46 UTC, with ±0.79 s uncertainty in the clock offset.
 
-The live registry held a snapshot from DestroyContext at guest 21:07:41.903 UTC (VAS 0xc1e00003, channel 0xc1e00007). After correcting for clock skew, the snapshot was about 0.56 s before the Xid. Both timing and busy-unmap exports had PersistStatus=0. The submit and 0x01000021 escape counters were both zero in this snapshot.
+Two read-only live registry reads agree. The second guest export was taken after the probe exited. An independent coordinator read used a disk copy taken while c03 was running. Both reads establish which records were present. Neither establishes that an unrecorded event did not occur.
 
-| Registry value | c02 stopped disk | c03 Part B at 19:34 UTC | c03 Part C live export |
-| --- | --- | --- | --- |
-| GpuVaVirtualSubmitTrace | 0xb | 0x4 | 0 |
-| NvUmdEscape01000021Trace count | 0xfe | 0x1d | 0 |
+The driver accepted 11 virtual packets (GpuVaVirtualSubmitTrace=0xb). Packets 1–10 each retired within about 1.9 ms. At guest 21:07:42.541 UTC, 73 ms after packet 10 retired, the driver logged 64 unmaps of the watched range at 0x500c00000. Its busy-unmap counter was zero and the trace shows no packet at the head at that event.
 
-The driver writes those scalar counters in osvgpu_wddm_destroy_context (windrivers2/src/kmd/wddm.c:13101–13137). Virtual context teardown also exports the busy and timing traces, which are exported again at process teardown. This snapshot predates the vendor library’s escapes and submits. Any later probe activity leading up to the Xid was still in kernel memory when the live registry was exported.
+The driver accepted packet 11 (fence 0x1032) at guest 21:07:42.566 UTC. The packet never retired. The driver marked it overdue after five seconds and recorded Reset at 21:08:52.702 UTC, followed by ResetFree and SpaceClose. The probe log ends with a hung submit and EXIT 4.
 
-What the probe submitted, whether path A or B occurred, and what triggered the early context destroy remain undetermined.
+The measured unmap occurred after the driver had retired the previous packet and before it accepted the next one, refuting path A (unmapping while a packet is busy in the driver’s view). The FAULT_PDE virtual write and the timing fit path B (the driver reports fence completion while the copy engine is still working, then unmaps the range). Hardware completion before the unmap remains unverified.
 
-The main result is the need for a stopped-disk registry copy after a graceful shutdown. That shutdown lets the probe’s context and process teardown write the packet timing, busy-unmap events, and counters. A hard power-off would discard any of those records still in kernel memory. Collection awaits owner approval.
+The driver worker is implementing a fence-completion fix. It requires a queue submission, independent review and a passing gate for kernel-submit risk before any native run.
 
-The Xid hold remains in place for full CUDA runs. cuda-compute remains blocked.
+c03 remains running and quarantined. The tools’ permission layer refused both the coordinator’s virsh shutdown and the lane’s rounds child stop. Neither route will be retried. Shutdown requires the owner’s own command or a permission rule. The Xid hold remains in place for full CUDA runs, and cuda-compute remains blocked.
 
-Retained evidence includes tmp/runs/R607k3-review/findings.md and tmp/runs/spike594/601/evidence/partc607/ (clockfix.diff, clockfix-test.txt, stopped-run-1-clock/run.out, run.out, journal-run.txt, params.reg, decode/decode-busy.txt, and analysis/scalar-compare.txt). The live params.reg SHA-256 is 12e4a3798ecfb5f88e845a65859bef8bc0d00c773fd0ff62872be62ff8789c8b.
+The #607 note at 21:20:47 UTC summarizes the trace. In tmp/runs/spike594/601/evidence/partc607/, after-exit/params-after-exit.reg has SHA-256 4ce00f5bdb9e5f82a890a7caf87312acde1be54765139a5bd679137d01d3e1ba, and after-stop/params-livecopy.reg has SHA-256 6c1ed2f842950390bfd4ba0f5cb75d8187749172a0f490feb09e1b4272861df1. See after-exit/decode/decode-busy.txt, after-stop/decode/decode-busy.txt, after-exit/probe-status.txt, after-exit/probe-stdout.txt, after-stop/actions.log, journal-run.txt, and tmp/runs/R607k3-review/findings.md.
 
 ## Busy-unmap and virtual packet timing traces (card #607) (`d0ac917f8`, 2026-12-09T22:22:45+02:00)
 
