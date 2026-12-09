@@ -1,3 +1,19 @@
+## c02 verifies the 1 GiB aperture and reaches the next CUDA blocker (card #607) (2026-12-09T23:01:24Z)
+
+c02 Part D run 2 used queue tree cd8ee22a0b55bb8d4056fc863e07db14da8441f6, merged as c02c948ca, and nvumd-probe artifact a872604d7617049c00479f4ca90e9ac7dd54622b1962b4c57b7ef3d5cc283a22. Install job run-20261209T225002Z-971e4c71 passed.
+
+The probe exited 0 and cuCtxCreate returned 999 (CUDA_ERROR_UNKNOWN). The 1 GiB aperture was verified natively and the earlier out-of-memory failure did not recur. The trace recorded zero GetDeviceState calls, a paging-fence high-water of 0x1b8e equal to the highest requested fence, and ApertureMappedPagesPeakTrace of 118159 pages (461.6 MiB). All 22 submits were accepted and ModeFailureCountTrace was zero. Guest free memory was 5.09 of 7.91 GiB about four minutes after probe exit.
+
+The host journal check for 22:50:00–23:01:23 UTC returned 0 and found zero new Xids. The host count remains three. Criterion (a), no allocation refusal, passed. Criterion (b), probe exit 0 and cuCtxCreate=0, failed. Criterion (c), no new host Xid, passed. Criterion (d), absent refused-bytes trace in a complete export, passed. The overall run verdict was FAIL. The kit confirmed c02 shut off at 23:01:45 UTC. c03 remained running and quarantined.
+
+The worker traced the next context-creation blocker to escape #204, an RM control (0x0500002b) of size 0x45. It carries command 0x00809909 on the device handle with a one-byte parameter set to 1. The worker decoded it using the public NVIDIA 535 headers as class 0x0080, category PERF_LEGACY_NON_PRIVILEGED, with parameter NvBool bCudaLimit in NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL_PARAMS. The driver has no reply-table entry and returns 0xc000000d. The vendor library then tears down the context.
+
+The worker is preparing queue 607/18 with an exact-form reply based on the public handler source, a revert control, and a trace of the last refused RM control. Review and a build come before a run-3 kit delta review and one more c02 run.
+
+c03 needs owner action. The coordinator token has expired and needs owner renewal, so merged main still needs a gate. cuda-compute remains blocked pending cuCtxCreate=0.
+
+The worker posted the run result on #607 at 23:02:09 UTC. Retained evidence is in tmp/runs/spike594/601/evidence/partd607-run2/ (pass-criteria.txt, post.out, child-stop.txt, decode/extra.txt, decode/params-norm.reg, and run-2/probe-stdout.txt, trace.log and guest-memory.txt). The install receipt is tmp/runs/run-20261209T225002Z-971e4c71/result.json.
+
 ## GPU-MMU aperture grows to 1 GiB (card #607) (`c02c948ca`, 2026-12-10T00:48:03+02:00)
 
 Main merged queue 607/17 (commit 08715252, queue tree cd8ee22a0b55bb8d4056fc863e07db14da8441f6) as c02c948ca (main tree e4d4c7c140e39475cd2edb11eb02b53b786395fd). GPU-MMU builds now use a 1 GiB aperture segment and commit limit (262144 pages). Default builds retain 256 MiB. ApertureMappedPagesPeakTrace records the peak number of mapped aperture pages.
@@ -10,7 +26,7 @@ Queue gate gate-20261209T223306Z-9bc15d69 passed. The nvumd-probe build build-20
 
 Independent reviewer R607k7 returned the Part D run-2 kit because step0 stop lacked an Xid gate (B1). Independent reviewer R607k8 accepted the revised kit. Stop refuses on any Xid, Xid mode, a missing post result, or a non-zero count. All 21 dry cases passed. Run-2 criterion (b) requires both probe exit 0 and cuCtxCreate=0.
 
-One c02 Part D run is admitted on queue tree cd8ee22a with artifact a872604d. A new Xid stops the run. The last host Xid was at 21:07:42 UTC on December 9 and the count remains three. c03 remains running and quarantined pending owner action. The merged main tree still needs a gate because the coordinator token expired and needs owner renewal. cuda-compute remains blocked pending a successful cuCtxCreate on c02 run 2.
+One c02 Part D run was admitted on queue tree cd8ee22a with artifact a872604d. A new Xid stops the run. The last host Xid was at 21:07:42 UTC on December 9 and the count remains three. c03 remains running and quarantined pending owner action. The merged main tree still needs a gate because the coordinator token expired and needs owner renewal. Run 2 verified the aperture. cuda-compute remains blocked because cuCtxCreate returned 999.
 
 Retained receipts include tmp/runs/gate-20261209T223306Z-9bc15d69/result.json, tmp/runs/build-20261209T224507Z-b8272c7c/result.json and its evidence/build/build.log, tmp/state/reviews/cd8ee22a0b55bb8d4056fc863e07db14da8441f6/1.json, tmp/runs/R607k7-review/findings.md and the Part D admission in tmp/runs/COORD-PT/LOG.md.
 
@@ -24,7 +40,7 @@ The 58 MiB CreateAllocation request #122 returned status 0. All 27 allocation re
 
 Spike’s reading, under verification by the driver worker, points to the 256 MiB aperture limit in windrivers2/src/kmd/wddm.c at line 459. After submit #139 the library allocated four 64 MiB buffers and one 44 MiB buffer. These five total 300 MiB, and successful NVIDIA allocations totaled 406 MiB over the run. MakeResident and MapGpuVirtualAddress calls #149–158 returned STATUS_PENDING. GetDeviceState calls #167 and #168 reported execution state 5 (out of memory).
 
-The GPU-MMU aperture fix merged as c02c948ca. The c02 run-2 result is pending.
+The GPU-MMU aperture fix merged as c02c948ca and was verified natively on c02 run 2.
 
 c03 remains running and quarantined pending owner action. The coordinator token has expired and needs owner renewal, so the merged main tree still needs a gate. cuda-compute remains blocked because context creation fails.
 
