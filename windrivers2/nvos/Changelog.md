@@ -1,16 +1,32 @@
+## c02 verifies the 64 MiB NVUMD allocation cap (card #607) (2026-12-09T22:11:56Z)
+
+The c02 Part D probe used queue tree c14b184b28881f491114a2845d26561bd3cf1df1 (merged as main 2c8c6659d) and nvumd-probe artifact e8e8ba5b739fb2f1c28fdd569845fd5ea15e951bfe6709c3543847e06cf18830. Install job run-20261209T220437Z-521e687a passed d3d12-device. Device status was Started and the NVUMD record check passed.
+
+The first poll, six seconds after launch, found the probe already exited with code 0. The probe counted 15 SubmitCommand calls, up from 11, and ended at call sequence 202. cuInit returned 0 and the probe identified NVIDIA RTX 6000 Ada-6Q. cuCtxCreate returned 2 (CUDA_ERROR_OUT_OF_MEMORY), so CUDA context creation remains blocked.
+
+The 58 MiB CreateAllocation request #122 returned status 0. All 27 allocation requests had status 0 and the completed post-exit registry export lacked CreateAllocationNvumdRefusedBytesTrace. No new host Xid occurred. The last remained the c03 Xid 31 at 21:07:42 UTC on December 9, and the host count stayed at three. This verifies the 64 MiB allocation-cap fix natively.
+
+Spike’s reading, under verification by the driver worker, points to the 256 MiB aperture limit in windrivers2/src/kmd/wddm.c at line 459. After submit #139 the library allocated four 64 MiB buffers and one 44 MiB buffer. These five total 300 MiB, and successful NVIDIA allocations totaled 406 MiB over the run. MakeResident and MapGpuVirtualAddress calls #149–158 returned STATUS_PENDING. GetDeviceState calls #167 and #168 reported execution state 5 (out of memory).
+
+The worker is preparing a larger aperture for NVIDIA-library builds only, with the default unchanged. Queue 607/17, independent review, a build and one more c02 run are planned.
+
+c03 remains running and quarantined pending owner action. The coordinator token has expired and needs owner renewal, so the merged main tree still needs a gate. cuda-compute remains blocked because context creation fails.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd607/. See run-1/probe-poll.txt, probe-stdout.txt, trace.log, capture.txt, params.reg and xid-live.txt inside run-1, plus pnputil-start.txt and record-check.txt in its parent. The full worker report with pass criteria will follow on card #607.
+
 ## NVUMD allocation cap rises to 64 MiB (card #607) (`2c8c6659d`, 2026-12-10T00:03:25+02:00)
 
-Main merged queue 607/16 (commit 0af57c69, queue tree c14b184b28881f491114a2845d26561bd3cf1df1) as 2c8c6659d (main tree 35764147310db53c679b719c266aef545ebc0e96). OSVGPU_NVUMD_ALLOC_MAX_PAGES rises from 8192 to 16384 pages (64 MiB). The driver writes CreateAllocationNvumdRefusedBytesTrace only when it refuses an allocation for exceeding the cap. The allocation-cap root cause remains the worker’s finding pending native confirmation.
+Main merged queue 607/16 (commit 0af57c69, queue tree c14b184b28881f491114a2845d26561bd3cf1df1) as 2c8c6659d (main tree 35764147310db53c679b719c266aef545ebc0e96). OSVGPU_NVUMD_ALLOC_MAX_PAGES rises from 8192 to 16384 pages (64 MiB). The driver writes CreateAllocationNvumdRefusedBytesTrace only when it refuses an allocation for exceeding the cap. The worker’s allocation-cap finding is supported by the c02 native result.
 
 R607v returned 607/15 (review 4e039abc/1) for two missing native test checks. R607v2 accepted 607/16 (review c14b184b/1). The revised test judges the refused-bytes trace at 0x4001000 and accepts exactly 64 MiB across 32 tables.
 
 Gate gate-20261209T214928Z-448e9da1 passed on the queue tree. The nvumd-probe build build-20261209T220200Z-742e95eb produced artifact e8e8ba5b739fb2f1c28fdd569845fd5ea15e951bfe6709c3543847e06cf18830 on that same tree with all nvumd-probe switches on its compile lines.
 
-R607k5 returned the Part D kit because the record executable was built from a source checkout that lacked the target tree (B1). The coordinator reported R607k6 accepted the corrected kit after rerunning all 14 dry cases.
+R607k5 returned the Part D kit because the record executable was built from a source checkout that lacked the target tree (B1). R607k6, an independent delegated reviewer, accepted the corrected kit after rerunning all 14 dry cases.
 
-One partd607 run is admitted on c02 using queue tree c14b184b and artifact e8e8ba5b. c02 has the same RTX6000-Ada-6Q vGPU type as c03. The pass criteria require zero CreateAllocation refusals, either probe exit 0 or more than 11 packets with FIRST-WORKLOAD=yes, zero new host Xids, and an absent refused-bytes trace in a complete export. A new Xid stops the run. The 64 MiB case is the first live 32-table allocation.
+One partd607 run was admitted on c02 using queue tree c14b184b and artifact e8e8ba5b. c02 has the same RTX6000-Ada-6Q vGPU type as c03. The pass criteria require zero CreateAllocation refusals, either probe exit 0 or more than 11 packets with FIRST-WORKLOAD=yes, zero new host Xids, and an absent refused-bytes trace in a complete export. A new Xid stops the run. The 64 MiB case is the first live 32-table allocation.
 
-The merged main tree still needs a gate. The coordinator token expired and needs owner renewal. c03 remains running and quarantined pending owner action. The host Xid count is three. cuda-compute remains blocked pending the c02 result.
+The merged main tree still needs a gate. The coordinator token expired and needs owner renewal. c03 remains running and quarantined pending owner action. The host Xid count is three. cuda-compute remains blocked by CUDA context creation failing on c02.
 
 Retained receipts include tmp/runs/gate-20261209T214928Z-448e9da1/result.json, tmp/runs/build-20261209T220200Z-742e95eb/result.json and its evidence/build/build.log, tmp/runs/607/alloc64/INDEX.md, and tmp/runs/R607k5-review/findings.md.
 
@@ -40,7 +56,7 @@ The #607 note at 21:24:36 UTC withdrew path B and cancelled the proposed fence-c
 
 The worker’s root-cause finding in the #607 notes at 21:25:47 and 21:28:20 UTC awaits independent coordinator verification. The driver caps NVUMD allocations at 8192 pages (32 MiB), set by OSVGPU_NVUMD_ALLOC_MAX_PAGES in windrivers2/include/osvgpu/wire.h at line 151 and enforced in windrivers2/src/kmd/wddm.c at line 11958. After its tenth submit, the vendor library made two 58 MiB CreateAllocation requests. The driver refused both. According to the worker, the library’s failure path destroyed the allocations, which unmapped the range. The library then submitted packet 11’s copy-engine fill into that range, causing the Xid 31 FAULT_PDE at 0x5_00c1a000 and the hung submit.
 
-The allocation-cap fix merged as 2c8c6659d. Native confirmation is pending.
+The allocation-cap fix merged as 2c8c6659d and was verified natively on c02.
 
 c03 remains running and quarantined. The tools’ permission layer refused both the coordinator’s virsh shutdown and the lane’s rounds child stop. Shutdown requires the owner’s own command or a permission rule. The coordinator’s rounds token expired at 20:56:49 UTC and needs owner renewal. The Xid hold remains in place for full CUDA runs (host count 3), and cuda-compute remains blocked.
 
