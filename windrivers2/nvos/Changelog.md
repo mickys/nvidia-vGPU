@@ -1,6 +1,380 @@
-## Same-boot driver restart enabled by default (card #547, 2026-12-08) · NATIVE
+## NVIDIA 539.72 UMDRIVERPRIVATE query passed on c01 (card #594, item 1) (`afdb8f0a5`, 2026-12-09T03:08:53+02:00)
 
-The shipped driver frees the host RM session at stop and adopts its RPC rings on restart in the same Windows boot. The arm C trial on c03 returned problem 0 with a new LUID, a healthy ringlog, StartTrace stage 12, RingAdoptTrace 1 and session resume status 0. The `restart-adopt-off` profile retains the previous behavior for control runs.
+The follow-up added the judged EXIT line. Native run run-20261209T010843Z-571c0e66 passed nvumd-record on c01 with tree 0ed1ff1a, artifact d784de6d, EXIT 0 and zero Xid reported. The query returned the 0xAC67-byte record and matched the reference record builder.
+
+## NVIDIA NVDA submission parser merged disabled (card #597) (`dcb44c606`, 2026-12-09T02:58:39+02:00)
+
+Reviewed and accepted. The parser translates the NVDA submission record into GPFIFO entries. The feature is off by default. Native validation is pending.
+
+## NVIDIA 539.72 escape replies merged (card #595) (`2312ce8b0`, 2026-12-09T02:42:06+02:00)
+
+Reviewed and accepted. The driver answers the covered NVIDIA 539.72 escapes in DxgkDdiEscape. Native validation is pending.
+
+## NVIDIA 539.72 private adapter record merged (card #594, item 1) (`fed60c4ed`, 2026-12-09T02:40:36+02:00)
+
+OSVGPU answers the 0xAC67-byte UMDRIVERPRIVATE query made by nvcuda64.dll. The native result is recorded on the afdb8f0a5 follow-up.
+
+## Firefox remains installed in the guest base (card #591) (`39131fcd5`, 2026-12-08T23:35:36+02:00)
+
+The final runner pin follows fix9 (3b42cee30). Firefox is installed in base b0034 and stays in the base by owner decision. firefox-qualification does not gate anything. No passing Firefox qualification is recorded.
+
+## Firefox qualification tooling fix9 merged (card #591) (`3b42cee30`, 2026-12-08T23:35:36+02:00)
+
+Fixes 1–9 cover catalog validation, launch and relay budgets, window readiness, GPU process sampling and evidence capture. The last fix gives each Firefox activity sample its full budget, suppresses the Terms of Use prompt and keeps the frame marker interval clear of GPU counter collection.
+
+## Edge WebGL on ANGLE D3D11 (card #586) (`1e5fcbb92`, 2026-12-08T20:39:20+02:00)
+
+The default build preloads the shader compiler, uses the pinned low-integrity scratch fallback, and enables RGBA8 4× MSAA by owner decision. Edge-alone run run-20261208T185456Z-77202043 on c03 observed the OSVGPU ANGLE D3D11 renderer and 9 of 10 correct captures. Capture 9 mismatched, so the overall verdict was fail. Follow-up #592 tracks the mismatch.
+
+## Host runner input retirement and clearer CLI diagnostics (card #590) (`f43e2e46b`, 2026-12-08T09:29:10+02:00)
+
+Done. The merged change adds deployed runner inputs to host GC and improves cancel and preflight messages. The base runner pin followed in fad803c01.
+
+## Same-boot driver restart enabled by default (card #547) (`6d540f74e`, 2026-12-08T02:53:00+02:00)
+
+The shipped driver frees the host RM session at stop and adopts its RPC rings on restart in the same Windows boot. The recorded arm C observation on c03 returned problem 0 with a new LUID, a healthy ringlog, StartTrace stage 12, RingAdoptTrace 1 and session resume status 0. The restart-adopt-off profile retains the previous behavior for control runs.
+
+## Other commits integrated since the last publication
+
+- 2026-12-08T22:49:18+02:00 `07504b1ac` Base recipe: fix d7490f859 — restore the virtio-win ISO sha256 and pin runner 40678873 (#591 fix8)
+- 2026-12-08T22:41:09+02:00 `d7490f859` Base recipe: pin runner 40678873 (#591 fix8 Firefox GPU Engine sampling) (#591)
+- 2026-12-08T22:41:09+02:00 `103294f1a` Merge FU-591 fix8 (7414328f8): Firefox GPU Engine sample validated only for the Firefox GPU pid, rejections name instance and value; Firefox gfx/WebGL MOZ_LOG, empty logs skipped (#591)
+- 2026-12-08T21:56:32+02:00 `46ee668a7` Base recipe: pin runner 926869c6 (#591 fix7 Firefox window readiness) (#591)
+- 2026-12-08T21:56:32+02:00 `cb5123fbf` Merge FU-591 fix7 (0e3d825d5): Firefox qualification selects the visible uncloaked browser window, restores or moves it on screen, retries readiness, names window state on failure (#591)
+- 2026-12-08T21:38:15+02:00 `bc93455e5` Docs: rounds usage guide (docs/rounds-usage.md + docs/rounds/); move goal and plan files to old/
+- 2026-12-08T21:10:32+02:00 `5ad110ce0` Base recipe: pin runner 8406223d (#591 fix6 Firefox foreground readiness) (#591)
+- 2026-12-08T21:10:22+02:00 `85c6e53de` Merge FU-591 fix6 (49b9b1ee9): Firefox activity sample waits for a foreground window; Win32 1400 retryable and named; Firefox crash annotations and terminal status kept (#591)
+- 2026-12-08T18:38:29+02:00 `c8730d2d0` Merge FU-591 fix5 (b4727b537): each Firefox module poll gets a full 15 s runner + 2 s reply budget within the readiness window (#591)
+- 2026-12-08T13:12:00+02:00 `4bd0a8583` Base recipe: pin runner 26406ae3 (#591 fix4 Firefox relay budgets) (#591)
+- 2026-12-08T13:12:00+02:00 `543ef12f2` Merge FU-591 fix4 (2b6c095d4): Firefox desktop-module observation bounded to the bound DLLs; relay budgets leave reply time; named timeouts; first-run prefs; infra screenshot and logs (#591)
+- 2026-12-08T12:20:35+02:00 `7d29bc08a` Base recipe: pin runner cb8de08f (#591 fix3 Firefox start contract) (#591)
+- 2026-12-08T12:20:35+02:00 `7b41de4c1` Merge FU-591 fix3 (3d78adbe7): Firefox start sends no env; owner FILETIME precision matches the launch receipt (#591)
+- 2026-12-08T11:18:37+02:00 `f0770c696` Base recipe: pin runner b3cbf221 (#591 fix2 SHA-1 catalog tag) (#591)
+- 2026-12-08T11:18:23+02:00 `d2cc15917` Merge FU-591 fix2 (335bcd852): catalog member check retries with the SHA-1 SIP tag our gencat uses (#591)
+- 2026-12-08T10:13:59+02:00 `fad803c01` Base recipe: pin runner 66f690c1 (#590 host gc, #591 catalog signer) (#591)
+- 2026-12-08T09:39:59+02:00 `981c33c55` Merge FU-591 (eb2913c44): Firefox catalog receipt detail; accept the pinned test signer on untrusted-root status (#591)
+- 2026-12-08T08:39:33+02:00 `4998cfb6d` Base recipe: pin installed Firefox 161.0.1 firefox.exe (measured by base-20261208T063535Z-c472e922) (#580)
+- 2026-12-08T08:20:30+02:00 `850914634` Base recipe: install Firefox 161.0.1 from the pinned MSI; firefox.exe digest placeholder until the first build measures it (#580)
+- 2026-12-08T08:09:59+02:00 `5a04b358f` Merge fu/580-firefox-install (75f2d71eb): base recipe installs Firefox from a pinned MSI (#580)
+- 2026-12-08T07:53:31+02:00 `462212e13` Merge fu/588-early-jobid (d98dd1923): rounds run prints the job id on stderr at admission (#588)
+- 2026-12-08T07:36:12+02:00 `3bfbb85dd` Merge fu/583-enoent-path (30ebeadee): name the missing path in host directory errors (#583)
+- 2026-12-08T06:46:05+02:00 `d344f7fd3` reason14 trace: create the run job's scratch dir before writing the ETL (#587)
+- 2026-12-08T06:19:14+02:00 `5fec99775` Base recipe: pin runner ef513986 (#587 logman, #586 browser evidence) (#589)
+- 2026-12-08T06:14:18+02:00 `2259f5f66` Merge fu/586-edge-crash-evidence (cb65a771d): collect Edge/Firefox GPU logs and crash dumps in browser qualification (#586)
+- 2026-12-08T06:00:06+02:00 `5f80d61a2` Merge fu/587-logman-providers (76f6c5ef8): one -p per logman call for multi-provider traces (#587)
+- 2026-12-08T04:54:37+02:00 `1d5cd983d` Merge fu/585-admission (b338ce023): index ledger recovery once per scheduler pass (#585)
+- 2026-12-08T04:26:37+02:00 `54e225e69` api-trace manifests: legacy_exit_line = true; osvgpu-api-probe prints no EXIT line (#584)
+- 2026-12-08T03:46:18+02:00 `5ca0dca88` Base recipe parent b0023: b0020 stays on the old Edi disk (#582)
+- 2026-12-08T03:32:10+02:00 `ad12070df` Merge drv/D581-ce-token (fd7d9cd2f): bounded work-submit token retry; CE token traces in the restart probe (#581)
+- 2026-12-08T03:27:18+02:00 `b37720a28` Base recipe: pin runner fde49782 (wave-2 runner ops) and Edge (#578)
+- 2026-12-08T03:09:49+02:00 `0dd8e1e96` Retire capture-wddm-restart.ps1: replaced by the same-boot restart test (#578, #547)
+- 2026-12-08T03:09:18+02:00 `95273188d` Ledger: wave2 Q3 rows (#578)
+- 2026-12-08T03:09:12+02:00 `0a513f306` Merge commit '9195b3839'
+- 2026-12-08T03:03:45+02:00 `8dc8eb0ff` Merge fu/579-lanes (bfa1f86ae): scheduler-lock wait in package builds, run output job id, child stop without admission (#579)
+- 2026-12-08T03:02:01+02:00 `57d460c7d` Ledger: wave2 Q4 rows (#578)
+- 2026-12-08T02:56:44+02:00 `adc46439b` Merge commit 'db755a0e8'
+- 2026-12-08T02:49:00+02:00 `db04292d0` Ledger: wave2 Q5/Q6 rows (#578)
+- 2026-12-08T02:48:45+02:00 `3071eb74f` Merge commit 'bcdfccfff'
+- 2026-12-08T02:48:43+02:00 `e116a979c` Merge commit 'f12e1530f'
+- 2026-12-08T02:48:12+02:00 `528f7f983` Ledger: wave2 Q2 rows (#578)
+- 2026-12-08T02:48:12+02:00 `03f7e6386` Merge port2/Q2-vulkan-umd (6baa35039): Vulkan generators, NAK probe, UMD sweep, Tutorial07 build in Rust (#578)
+- 2026-12-08T02:34:30+02:00 `b5b0363b5` Ledger: wave2 Q7 rows (#578)
+- 2026-12-08T02:34:30+02:00 `8e553a462` Merge commit '97b4cacf3'
+- 2026-12-08T02:32:52+02:00 `403cd050e` Ledger: wave2 Q1 rows (#578)
+- 2026-12-08T02:32:47+02:00 `8fd8e01d7` Merge commit '107473613'
+- 2026-12-08T02:03:16+02:00 `9fe601d74` Ledger: P08 port rows (#578)
+- 2026-12-08T02:03:07+02:00 `4a421363e` Merge port/P08-collectors-a (f4e8133f0): retire 16 Python collectors for rounds-core judges (#578)
+- 2026-12-08T01:46:58+02:00 `30e37cee0` Merge drv/D547-restart-test (dbc244bfb): same-boot restart, disable/enable and restart-adopt native tests (#547)
+- 2026-12-08T01:41:57+02:00 `be894c633` rounds gen package: read driver sources at runtime (#578)
+- 2026-12-08T01:38:00+02:00 `93761313a` Ledger: P02 port rows (#578)
+- 2026-12-08T01:37:45+02:00 `003c82b0c` Merge branch 'port/P02-package'
+- 2026-12-08T01:35:15+02:00 `72647352f` Ledger: P07/P09 port rows (#578)
+- 2026-12-08T01:35:03+02:00 `b4d08f2c2` Merge branch 'port/P09-collectors-b'
+- 2026-12-08T01:35:03+02:00 `542f9d88e` Merge branch 'port/P07-ctest-c'
+- 2026-12-08T01:34:08+02:00 `5f6a818bd` Ledger: P06/P10 port rows (#578)
+- 2026-12-08T01:33:53+02:00 `d972ff663` Merge branch 'port/P10-guest'
+- 2026-12-08T01:33:47+02:00 `b13b81945` Merge branch 'port/P06-ctest-b'
+- 2026-12-08T01:31:49+02:00 `3ab89ae3a` Ledger: P03/P04/P05 port rows (#578)
+- 2026-12-08T01:31:29+02:00 `4ee887fa6` Merge port/P04-nvos (7cfe82063): retire catalog.py and its Python test; keep the production publisher (#578)
+- 2026-12-08T01:31:20+02:00 `f8d3c556e` Merge branch 'port/P05-ctest-a'
+- 2026-12-08T01:31:20+02:00 `1503cfff6` Merge branch 'port/P03-gate-build'
+- 2026-12-08T01:29:02+02:00 `69af9e768` Merge port/P01-lifecycle (f9414e63c): retire legacy lifecycle scripts; ledger rows updated (#578)
+- 2026-12-08T01:09:22+02:00 `bdba59b76` Merge docs/PT-44-agents (b5fb8108e): AGENTS.md for the rounds process; drop plan8/PLAN6
+- 2026-12-08T00:40:43+02:00 `5b83cdb6c` rounds: compare DWM and flip driver versions against the DriverVer version token
+- 2026-12-07T23:54:11+02:00 `1d580ae3c` rounds: pin the b0020 runner base recipe to installed tool be9de168
+- 2026-12-07T23:50:24+02:00 `ca4400ea2` Merge pt/FU-575-fix2 (4abe5178d)
+- 2026-12-07T22:58:51+02:00 `bf1309c15` rounds: pin the b0020 runner base recipe to installed tool 9ee7de55
+- 2026-12-07T22:54:14+02:00 `753eac9b6` Merge pt/FU-575-dwm-session (3f6b5a8aa)
+- 2026-12-07T22:54:14+02:00 `d9a183ca2` Merge pt/FU-574-retention-parent (e8d387cdc)
+- 2026-12-07T21:52:42+02:00 `03b020e71` rounds: pin the b0009 runner base recipe to installed tool b410052a
+- 2026-12-07T21:44:49+02:00 `3c41f5790` Merge pt/FU-570-logon-wait (79c2792da6d0d09eb4f99b4a9d4e7065b0afe1ab)
+- 2026-12-07T21:10:44+02:00 `a22d93e3d` rounds: release a shut-off child before redefining its slot
+- 2026-12-07T20:40:48+02:00 `2605c5de4` rounds: slot define keeps the CPU topology in step with vcpus
+- 2026-12-07T20:18:36+02:00 `f19a4271f` rounds: apply configured slot vCPU counts on define
+- 2026-12-07T19:54:35+02:00 `6149df585` rounds: give the suite-admission shutdown test its own fixture directory
+- 2026-12-07T19:54:35+02:00 `b1c619992` rounds: retention records a published base whose directory is gone
+- 2026-12-07T19:14:15+02:00 `5c468621a` Drop the Windows Feeds policy from the notification recipe
+- 2026-12-07T18:50:03+02:00 `3ef86d5ea` Drop the Dsh widgets policy from the notification recipe
+- 2026-12-07T18:28:43+02:00 `014acf7c0` rounds: pin the b0009 runner base recipe to installed tool 87fc35d7
+- 2026-12-07T17:42:41+02:00 `f829be8d9` Merge pt/display-changes-internal (43be2b47096b1045569ae3a9912f8a8964fab76b)
+- 2026-12-07T17:42:41+02:00 `de0fc2917` Merge pt/FU-568-ref-files (67f55819835d73c936d9df4fa7f950490ea5faf7)
+- 2026-12-07T17:42:41+02:00 `c24175ee1` Merge pt/FU-567-d3d9-surface (0aefde2c53ecf106904d70312368b23f142e7e30)
+- 2026-12-07T17:42:41+02:00 `f600ab32a` Merge pt/FU-565-support-files (d850d42d4eac5a3ad67ad92208467fc34b337cac)
+- 2026-12-07T17:42:41+02:00 `81e97525c` Merge pt/FU-566-cold-restart-fix1 (fdadfa91a8ea0538baf4a01e574fd6b14ec1f16d)
+- 2026-12-07T17:42:41+02:00 `ed3b8ccea` Merge pt/FU-564-notifications (8b1c29e80056f1ee48451b90d4f65d3996af18b0)
+- 2026-12-07T14:55:44+02:00 `5d0cce2ea` Merge pt/FU-562-display-fix1 (800077af1a804b7cb59bd306d58377f37b9567c2)
+- 2026-12-07T14:55:44+02:00 `fb344e794` Merge pt/FU-561-dwm-soak-fix1 (857a4d6a334a18d115b4d4f057803afa7a670ccd)
+- 2026-12-07T14:55:44+02:00 `4c9947ab3` Merge pt/FU-563-exchange (fe70301f7b639749a6d861144e2d5992e14488ff)
+- 2026-12-07T13:28:35+02:00 `b762366e9` Merge pt/FU-560-fingerprint (a2b9f7e7d2184efcdb2f3a13bc2ff4dcb7aa9ee3)
+- 2026-12-07T12:33:17+02:00 `a2e60f9c8` Fix snapshot restore and run readiness after native replay
+- 2026-12-07T11:02:32+02:00 `9a8cfab9e` Merge pt/FU-557-paint-retained-fix1 (8c8d082d00ddcb2468439c4c1cd0380a3ead002c)
+- 2026-12-07T11:02:30+02:00 `7dd9cb2b6` Merge pt/FU-558-start-admission-fix1 (8c9307d85b2daa93936e5296d634a3f8725682f2)
+- 2026-12-07T11:02:29+02:00 `5033c14f3` Merge pt/FU-556-desktop-wait-fix1 (d6be3404d7b5c2e87f269e12401d45e5d07004b9)
+- 2026-12-07T08:34:52+02:00 `7f9e24040` Merge pt/FU-552-media-fix1 (0030f273dde9d8314739f11ad4d3648dbd960978)
+- 2026-12-07T08:34:26+02:00 `a52869ac5` Merge pt/FU-553-staging (7f4f739671d160200ee0183480320e566d6c31ac)
+- 2026-12-07T08:33:14+02:00 `ff5903185` Merge commit '749855ea9' into batch/28
+- 2026-12-07T08:17:22+02:00 `f76e01744` Merge FU-554: run manifests for D3D9 surface ops, D3D12 device, WARP control and #369 fullscreen
+- 2026-12-07T07:14:25+02:00 `e8b2122e4` Report vGPU ringlog enumeration and escape failures
+- 2026-12-07T06:36:12+02:00 `036f2c282` Configure the rounds thread board
+- 2026-12-07T06:27:32+02:00 `c1e323a4a` Merge FU-550: runner relay client for native PnP export qualification
+- 2026-12-07T06:08:46+02:00 `08064b8be` Merge FU-549: run wineserver with a private /run/user (Wine 11)
+- 2026-12-07T05:13:14+02:00 `461c1534a` Record the latest Edi capacity refusal in admission waits
+- 2026-12-07T04:13:01+02:00 `6bd194627` Verify runner-check installed files against all package roles
+- 2026-12-07T03:11:00+02:00 `6967ff67c` Merge branch 'pt/FU-545-resetbase' into batch/26
+- 2026-12-07T02:47:31+02:00 `c3b534c92` Replay full native driver inventory for the bound package
+- 2026-12-07T01:19:06+02:00 `5c9083118` rounds: pin the b0009 runner base recipe to installed tool 7a180e9f
+- 2026-12-07T01:19:00+02:00 `c751cfe42` Merge branch 'pt/FU-544-consolewait' into batch/25
+- 2026-12-07T00:34:47+02:00 `b9ca99c70` Merge branch 'pt/FU-543-runnersession' into batch/24
+- 2026-12-06T23:48:48+02:00 `c39874627` Fix native runner-check install, boot retry and error results
+- 2026-12-06T22:17:23+02:00 `7d9083362` Merge branch 'pt/FU-541-fingerprintdev' into batch/23e
+- 2026-12-06T22:09:36+02:00 `6385a02e6` Merge branch 'pt/FU-539-flakes' into batch/23d
+- 2026-12-06T22:09:36+02:00 `bcdd74fb3` Merge branch 'pt/B23-474-mcpadapter-r3' into batch/23d
+- 2026-12-06T21:34:34+02:00 `ed8f0ebe7` Merge branch 'pt/B23-468-refrun' into batch/23c
+- 2026-12-06T21:34:34+02:00 `c9878f57a` Merge branch 'pt/B23-536-hostadopt' into batch/23c
+- 2026-12-06T21:12:15+02:00 `ab89e4dbc` Confirm host health when the journal feed is quiet
+- 2026-12-06T20:22:21+02:00 `88f571524` Overwrite read-only BalloonService executable during base build
+- 2026-12-06T19:33:12+02:00 `74e2359d3` Merge branch 'pt/B23-466-srgbborder' into batch/23b
+- 2026-12-06T19:33:02+02:00 `51bcc82a8` Merge branch 'pt/B23-535-mgrcheck' into batch/23b
+- 2026-12-06T19:33:02+02:00 `782c3bd14` Merge branch 'pt/FU-538-ballooncopy' into batch/23b
+- 2026-12-06T18:45:25+02:00 `5d6505a6a` Merge branch 'pt/B23-466-copycompat' into batch/23
+- 2026-12-06T18:45:25+02:00 `6a7558ce4` Merge branch 'pt/B23-466-largefb' into batch/23
+- 2026-12-06T18:45:25+02:00 `7fc58402a` Merge branch 'pt/B23-466-linearformats' into batch/23
+- 2026-12-06T18:45:25+02:00 `b90bdabcf` Merge branch 'pt/B23-466-hostimagecopy' into batch/23
+- 2026-12-06T18:45:25+02:00 `c81974c29` Merge branch 'pt/B23-468-cachekey' into batch/23
+- 2026-12-06T18:45:24+02:00 `07ff7655d` Merge branch 'pt/B23-468-identity' into batch/23
+- 2026-12-06T17:38:53+02:00 `6de68eb17` rounds: test the installed runner pin in the b0009 recipe
+- 2026-12-06T17:31:37+02:00 `b45f0f89f` rounds: allow balloon pnputil exit 259 to reach the base gate
+- 2026-12-06T17:16:21+02:00 `bb29b078c` rounds: pin the b0009 runner base recipe to installed tool 1fff2ae8
+- 2026-12-06T16:55:35+02:00 `d094971fa` rounds: match libvirt inactive runner channel readback
+- 2026-12-06T16:30:53+02:00 `eabadd21a` rounds: define slots in the approved admission partition
+- 2026-12-06T16:06:14+02:00 `325381277` rounds: filter journal tail and Xid follower consistently
+- 2026-12-05T18:24:32+02:00 `41c43df6a` Merge branch 'pt/FU-529-dwmshell' into batch/22
+- 2026-12-05T18:24:29+02:00 `a3f3e7a7a` Merge branch 'pt/FU-531-retentiontests' into batch/22
+- 2026-12-05T18:24:07+02:00 `e3363e6ba` Merge branch 'pt/FU-530-socktimeout' into batch/22
+- 2026-12-05T15:58:57+02:00 `e798597e7` Merge branch 'pt/FU-521-display' into batch/21
+- 2026-12-05T15:57:21+02:00 `855fb8c50` Merge branch 'pt/FU-524-slotdef' into batch/21
+- 2026-12-05T15:56:28+02:00 `ee6eb7f1c` Merge branch 'pt/FU-526-retention' into batch/21
+- 2026-12-05T15:19:26+02:00 `6fdbb37c3` Merge branch 'pt/FU-527-compact' into batch/20
+- 2026-12-05T15:18:55+02:00 `edb3642db` Merge branch 'pt/FU-525-failstart' into batch/20
+- 2026-12-05T14:38:35+02:00 `cc0a40494` Merge branch 'pt/FU-520-firefox' into batch/19
+- 2026-12-05T14:37:18+02:00 `d03b884e1` Merge branch 'pt/FU-522-dragflip' into batch/19
+- 2026-12-05T14:37:02+02:00 `b04a15bd2` Merge branch 'pt/FU-523-dwmpaint' into batch/19
+- 2026-12-05T14:36:30+02:00 `e220178ea` Merge branch 'pt/FU-528-ledger' into batch/19
+- 2026-12-05T11:28:47+02:00 `b1437833b` Merge branch 'pt/FU-519-ssh81' into batch/18
+- 2026-12-05T11:28:15+02:00 `a20157881` Merge branch 'pt/FU-518-transport' into batch/18
+- 2026-12-05T10:05:26+02:00 `0202d0e07` Merge branch 'pt/PT-32-503-roles' into batch/17
+- 2026-12-05T09:17:28+02:00 `ae2b35997` Merge branch 'pt/FU-cfg-edi' into batch/16
+- 2026-12-05T08:43:50+02:00 `de75547d3` Merge branch 'pt/FU-517-edge-wiring' into batch/16
+- 2026-12-05T08:41:31+02:00 `c4249a808` Merge branch 'pt/FU-515-dwm-provider' into batch/16
+- 2026-12-05T08:24:05+02:00 `46dbbb6eb` Isolate host wire fixtures from gate PATH and socket length
+- 2026-12-05T07:39:12+02:00 `e7068bb00` Merge branch 'pt/ARCH-4-ff-plan' into batch/15
+- 2026-12-05T07:39:04+02:00 `3f321fe46` Merge branch 'pt/FU-516-rebase' into batch/15
+- 2026-12-05T07:38:37+02:00 `71aac128e` Merge branch 'pt/PT-30-506-rebase' into batch/15
+- 2026-12-05T06:17:29+02:00 `781185e31` Merge branch 'pt/ARCH-9-paint' into batch/14
+- 2026-12-05T06:12:18+02:00 `68e3097c7` Merge branch 'pt/ARCH-3-strict-ff' into batch/14
+- 2026-12-05T06:09:27+02:00 `d933f1e53` Merge branch 'pt/ARCH-8-dwm' into batch/14
+- 2026-12-05T06:08:55+02:00 `dafd2016e` Merge branch 'pt/ARCH-1-manifest' into batch/14
+- 2026-12-05T06:08:46+02:00 `bcff6a8be` Merge branch 'pt/ARCH-5-edge' into batch/14
+- 2026-12-05T06:08:38+02:00 `686296d4c` Merge branch 'pt/ARCH-6-desktop-updates' into batch/14
+- 2026-12-05T06:08:33+02:00 `acbc840f6` Merge branch 'pt/ARCH-10-mesa' into batch/14
+- 2026-12-05T06:08:24+02:00 `50cfd7827` Merge branch 'pt/ARCH-7-drag-flip' into batch/14
+- 2026-12-05T06:08:23+02:00 `a29973a48` Merge branch 'pt/ARCH-11-sweep' into batch/14
+- 2026-12-05T06:08:06+02:00 `9bcd5fdad` Merge branch 'pt/FU-514' into batch/14
+- 2026-12-05T06:05:46+02:00 `9bb17accf` Merge branch 'pt/FU-PT27-xid' into batch/14
+- 2026-12-05T05:10:32+02:00 `2803b8609` Merge branch 'pt/PT-18-503-fix1' into batch/13b
+- 2026-12-05T05:10:21+02:00 `99fd426c0` Merge branch 'pt/SELF-513' into batch/13b
+- 2026-12-05T03:46:32+02:00 `3856cfcaa` Specify case-four paint retry response and hook outcome
+- 2026-12-05T03:41:22+02:00 `706cf3c76` Close strict browser and native recovery design gaps
+- 2026-12-05T03:35:14+02:00 `847ff34ac` Resolve qualification and toolchain design review findings
+- 2026-12-05T03:26:11+02:00 `afe718d16` Specify browser and desktop qualification and Mesa preparation
+- 2026-12-05T02:54:16+02:00 `def8ecdbd` Mark five reviewed PT-39 test ports in the migration ledger
+- 2026-12-05T02:09:39+02:00 `36097f285` Merge branch 'pt/FU-TESTS-p17' into batch/12
+- 2026-12-05T02:07:45+02:00 `d4159486f` Merge branch 'pt/FU-TESTS-b10' into batch/12
+- 2026-12-05T01:23:42+02:00 `bfbfcae4d` Merge branch 'pt/PT-39-17-fix1' into batch/11
+- 2026-12-05T01:22:29+02:00 `8509b673d` Merge branch 'pt/FU-PT41-GC-508-fix2' into batch/11
+- 2026-12-05T00:49:14+02:00 `a6d18fd17` Merge branch 'pt/PT-39-18' into batch/10
+- 2026-12-05T00:49:14+02:00 `0edfbc640` Merge branch 'pt/PT-39-16' into batch/10
+- 2026-12-05T00:49:13+02:00 `db430019a` Merge branch 'pt/PT-39-15' into batch/10
+- 2026-12-05T00:49:13+02:00 `d8df7d8d5` Merge branch 'pt/FU-PT30-RECONNECT-509' into batch/10
+- 2026-12-05T00:47:24+02:00 `d2371283f` Merge branch 'pt/FU-PT27-510' into batch/10
+- 2026-12-05T00:47:21+02:00 `797f9c386` Merge branch 'pt/FU-SCHED-507-fix1' into batch/10
+- 2026-12-05T00:42:59+02:00 `9142abf88` Merge branch 'pt/FU-PT17-PROOF-512' into batch/10
+- 2026-12-05T00:42:58+02:00 `8ace6998e` Merge branch 'pt/FU-PT22-511' into batch/10
+- 2026-12-05T00:42:53+02:00 `f9e54822d` Merge branch 'pt/PT-13-496-fu' into batch/10
+- 2026-12-04T23:52:29+02:00 `cd8a475e1` Merge branch 'pt/PT-39-ledger' into batch/9
+- 2026-12-04T23:52:28+02:00 `abbbb7897` Merge branch 'pt/PT-39-14' into batch/9
+- 2026-12-04T23:51:56+02:00 `02fd506cf` Merge branch 'pt/PT-39-13' into batch/9
+- 2026-12-04T23:51:56+02:00 `95ddb2830` Merge branch 'pt/PT-39-12' into batch/9
+- 2026-12-04T23:45:29+02:00 `743b038d1` Merge branch 'pt/PT-11-495' into batch/9
+- 2026-12-04T23:41:36+02:00 `9ff133c4f` Merge branch 'pt/PT-33-494' into batch/9
+- 2026-12-04T23:41:33+02:00 `2dda140d0` Merge branch 'pt/PT-12-490' into batch/9
+- 2026-12-04T23:04:30+02:00 `4265cc4f6` Format run.rs re-exports after the PT-30 merge
+- 2026-12-04T22:58:52+02:00 `30fe5dc0c` Merge branch 'pt/PT-09-491' into batch/8
+- 2026-12-04T22:58:02+02:00 `007e92906` Merge branch 'pt/PT-22-489' into batch/8
+- 2026-12-04T22:58:01+02:00 `d91cd36ac` Merge branch 'pt/PT-35-488' into batch/8
+- 2026-12-04T22:58:01+02:00 `303970e76` Merge branch 'pt/PT-40-492' into batch/8
+- 2026-12-04T22:58:00+02:00 `fa4de329e` Merge branch 'pt/PT-42-1-fix2' into batch/8
+- 2026-12-04T22:58:00+02:00 `047da717e` Merge branch 'pt/PT-30-1-fix3' into batch/8
+- 2026-12-04T22:56:08+02:00 `eee673d16` Merge branch 'pt/PT-27-1-fix3' into batch/8
+- 2026-12-04T22:55:50+02:00 `20dff5fba` Merge branch 'pt/PT-28-1-fix2' into batch/8
+- 2026-12-04T22:55:12+02:00 `813e820c0` Merge branch 'pt/PT-25-1-fix2' into batch/8
+- 2026-12-04T22:55:11+02:00 `d9bfe9167` Merge branch 'pt/PT-41-1-fix2' into batch/8
+- 2026-12-04T22:55:10+02:00 `a9322665b` Merge branch 'pt/PT-08-sched-fix1' into batch/8
+- 2026-12-04T21:40:18+02:00 `647036b6e` Merge branch 'pt/PT-36-1-fix1' into batch/7
+- 2026-12-04T21:40:18+02:00 `2d691306e` Merge branch 'pt/PT-21-502-fix1' into batch/7
+- 2026-12-04T21:40:17+02:00 `c18c8651a` Merge branch 'pt/PT-21-502' into batch/7
+- 2026-12-04T21:40:17+02:00 `1cf187b17` Merge branch 'pt/PT-17-504' into batch/7
+- 2026-12-04T21:40:16+02:00 `e08d363ba` Merge branch 'pt/PT-35-501' into batch/7
+- 2026-12-04T21:40:15+02:00 `ed446ff3e` Merge branch 'pt/DEFLAKE-3' into batch/7
+- 2026-12-04T21:39:40+02:00 `f3ffe39c7` Merge branch 'pt/DEFLAKE-2' into batch/7
+- 2026-12-04T21:39:39+02:00 `33e321de6` Merge branch 'pt/DEFLAKE-1-fix1' into batch/7
+- 2026-12-04T21:39:33+02:00 `bd4e842ad` Merge branch 'pt/PT-29-sockpath' into batch/7
+- 2026-12-04T21:39:32+02:00 `1b130c2d7` Merge branch 'pt/PT-29-2-fix4' into batch/7
+- 2026-12-04T21:39:32+02:00 `b89f09fda` Merge branch 'batch/6-incl-PT-29-2-fix3' into batch/7
+- 2026-12-04T20:13:23+02:00 `2040596c6` Merge branch 'pt/PT-35-9-fix1' into batch/6
+- 2026-12-04T20:13:22+02:00 `a76e8daea` Merge branch 'pt/PT-35-8-fix1' into batch/6
+- 2026-12-04T20:13:12+02:00 `52b4bf22e` Merge branch 'pt/PT-39-11-fix1' into batch/6
+- 2026-12-04T20:13:11+02:00 `4f39396fa` Merge branch 'pt/PT-39-10-fix1' into batch/6
+- 2026-12-04T20:13:11+02:00 `52879260d` Merge branch 'pt/PT-17-1-fix2' into batch/6
+- 2026-12-04T20:13:10+02:00 `069c9f1be` Merge branch 'pt/PT-21-3-fix2' into batch/6
+- 2026-12-04T19:06:36+02:00 `fc52b512e` Fix read-only host GC planning and runner output
+- 2026-12-04T18:24:28+02:00 `bf4869ba2` Merge branch 'pt/PT-39-9' into batch/5
+- 2026-12-04T18:24:23+02:00 `1d9049b18` Merge branch 'pt/PT-33-6-fix1' into batch/5
+- 2026-12-04T18:19:07+02:00 `1739d54de` Merge branch 'pt/PT-33-close-fix1' into batch/5
+- 2026-12-04T18:18:57+02:00 `f01ae5505` Merge branch 'pt/PT-35-6' into batch/5
+- 2026-12-04T18:18:34+02:00 `1008fe254` Merge branch 'pt/PT-35-7' into batch/5
+- 2026-12-04T18:18:33+02:00 `5f253ee18` Merge branch 'pt/PT-35-close' into batch/5
+- 2026-12-04T18:18:33+02:00 `aae77c0f3` Merge branch 'pt/PT-34-close' into batch/5
+- 2026-12-04T18:18:29+02:00 `288777aa7` Merge branch 'pt/PT-40-close' into batch/5
+- 2026-12-04T17:31:44+02:00 `6fae0ba58` Remove sampler LOD make prerequisite from source-only inventory
+- 2026-12-04T16:58:41+02:00 `0057dd429` Merge branch 'pt/PT-21-2' into batch/4
+- 2026-12-04T16:53:53+02:00 `dff5795c6` Merge branch 'pt/GATE-1' into batch/4
+- 2026-12-04T16:42:38+02:00 `dbf5b83a5` Merge branch 'pt/PT-18-9' into batch/4
+- 2026-12-04T16:35:30+02:00 `2297304ad` Merge branch 'pt/PT-19-8' into batch/4
+- 2026-12-04T16:35:07+02:00 `62a0f1ac9` Merge branch 'pt/PT-39-7' into batch/4
+- 2026-12-04T16:27:35+02:00 `ff24ef311` Merge branch 'pt/PT-39-6' into batch/4
+- 2026-12-04T16:27:28+02:00 `bbeea5de1` Merge branch 'pt/PT-39-8' into batch/4
+- 2026-12-04T16:27:14+02:00 `c5f8dd186` Merge branch 'pt/PT-39-close' into batch/4
+- 2026-12-04T16:27:10+02:00 `719edfadb` Merge branch 'pt/PT-14-1' into batch/4
+- 2026-12-04T16:26:31+02:00 `75b19b537` Merge branch 'pt/PT-10-4' into batch/4
+- 2026-12-04T16:26:19+02:00 `fe21d63bf` Merge branch 'pt/PT-16-3' into batch/4
+- 2026-12-04T16:09:03+02:00 `ab75706d1` Fix batch 3 review finding: validate default-unchanged declaration
+- 2026-12-04T15:24:35+02:00 `4185a5dc3` Merge branch 'pt/PT-10-3' into batch/3
+- 2026-12-04T15:19:59+02:00 `dbd879414` Merge branch 'pt/PT-16-2' into batch/3
+- 2026-12-04T15:19:09+02:00 `e1d055bfe` Merge branch 'pt/PT-13-2' into batch/3
+- 2026-12-04T15:18:37+02:00 `9589a0bf1` Merge branch 'pt/PT-11-2' into batch/3
+- 2026-12-04T14:52:06+02:00 `747e9a92e` Merge branch 'pt/PT-40-6' into batch/2
+- 2026-12-04T14:52:06+02:00 `0c09d3239` Merge branch 'pt/PT-35-5' into batch/2
+- 2026-12-04T14:52:05+02:00 `ab086e7ab` Merge branch 'pt/PT-29-8' into batch/2
+- 2026-12-04T14:52:04+02:00 `cc4cbff5f` Merge branch 'pt/PT-09-10' into batch/2
+- 2026-12-04T14:52:00+02:00 `4c42ed40e` Merge branch 'pt/PT-12-9' into batch/2
+- 2026-12-04T14:51:44+02:00 `1d07e512d` Merge branch 'pt/PT-33-5' into batch/2
+- 2026-12-04T14:51:43+02:00 `890cef532` Merge branch 'pt/PT-22-7' into batch/2
+- 2026-12-04T13:24:38+02:00 `8dcb2a0ea` batch/1 fix pass: build admission-wait step is "admission" (16.11 D2), load_plan_inputs doc comment restored
+- 2026-12-04T13:21:52+02:00 `0266ff25e` PT-40-5: `rounds nvos catalog generate [--check]` ports the NVOS catalogue onto the verified registry and SDK snapshot, carrying checked-in rows for accepted evidence keys missing from the generated catalogue, with recorded legacy parity tests
+- 2026-12-04T13:21:21+02:00 `746e7d1e2` PT-35-4: collectors strip exactly one leading UTF-8 BOM (Python utf-8-sig) at the browser_etw and browser_module_identity sites, with recorded repeated-BOM cases
+- 2026-12-04T13:21:16+02:00 `67ac9df63` PT-09-9: build and compare review fixes — side B records its build-verify reservation under the scheduler lock, one admission-wait summary per wait, both cache-hit paths record the artifact key, tree-relative read summaries and the resolver fallback tested
+- 2026-12-04T13:17:17+02:00 `5f7bfd41e` PT-12-8: gate review fixes — production probe and Wine stop tested, suite loop keeps stopped rows on disk refusal, shared AdmissionWait summary with per-suite admission and disk waits at gate admission, byte-flip cache check, injected CPU sample
+- 2026-12-04T13:14:00+02:00 `938cb4c89` PT-22-6: queue and scheduler review fixes — dead job's lease kept until its result exists, quarantine and Xid kept on release, admission::Recent on serve and in-process paths, unsupported jobs skipped without blocking, finished-job cancel refused
+- 2026-12-04T12:00:03+02:00 `b1f3cb3bd` PT-34-8: reader tests for required nullable keys (binding, caller.card, inputs.commit) across show/verify/diff/post, lower-cased hex --candidate, git's error text kept when main or a queue ref cannot be resolved, ancestry fixture works under the gate's restricted PATH
+- 2026-12-04T11:43:58+02:00 `7cd66d9c1` PT-34-7: result diff per 16.6 r10 — stored bindings compared first, equal gives null with no warning, otherwise both sides annotated with one warning per null side; show prints no ancestry warning for results without ancestry; 7.3 post comment test matches line starts; null-log pass/fail suites refused and tree-removed accepted, with tests
+- 2026-12-04T11:41:22+02:00 `c3a2dc1a9` PT-29-6: runs that fail before binding are published — backend error, cancel before start and recovery after a pre-binding kill write a typed infra (or quarantined) run block with binding null and no tests; completion_status allows null binding only for infra/quarantined with every test not-run
+- 2026-12-04T11:32:07+02:00 `d56c0cb7c` PT-15-11: job runtime on PT-22 — end step 1 under scheduler consumes the cancel marker and rewrites done:<status>, end step 5 writes slot records, closes slot locks and removes the job dir in one scheduler hold, finish errors write the slot state under one hold and keep quarantine, admission::Recent is the single recent-admissions reader/writer, queue-created jobs omit artifact_keys, compare jobs check base_tree
+- 2026-12-04T11:07:15+02:00 `64c45cc2b` PT-01: DESIGN v7.4 r11 — after a failed slot-record write recovery releases the slot to the D9 state for the job's status (quarantined stays quarantined), D9 still-leased definition, D8 names both release paths, test 2 pauses at scratch-removed, PT-34 per-test check matches the line start
+- 2026-12-04T11:06:28+02:00 `7f5ad0024` PT-34-6: result reader per v7.4 r7–r9 — nullable build artifact, r8 verdict-status and null-binding checks, string infra event details, post reports the real read error, --candidate names a commit, per-command usage lines, ETXTBSY flakes fixed
+- 2026-12-04T10:58:13+02:00 `6b379f792` PT-01: DESIGN v7.4 r10 — job end step 5 in one scheduler hold (slot records, slot locks closed, job dir removed, then release; end-5-locked hook), finish error with leased slots written under one scheduler hold, slot-record write failure left leased for the recovery sweep, kept-run base_tree protected in the gc plan, queue-created jobs omit artifact_keys, removals-and-mounts fail closed, commit-based ancestry with the rounds merge consequence, diff --candidate order, merge order PT-15-11 → PT-22-5 → PT-33-5
+- 2026-12-04T10:30:28+02:00 `4293b9f54` PT-01: DESIGN v7.4 r9 — r8 review nits (post accepts infra/quarantined with all tests not-run and null binding, ownership note narrowed to check 1, build-block {} only for infra), candidate validation I/O errors on existing inputs are infra, --candidate on result show/diff names a commit (40-hex, main or queue ref; other forms usage 64; null plus warning for non-commit IDs and results without inputs.commit)
+- 2026-12-04T10:22:56+02:00 `915982d1d` PT-29-5: regression tests for the 6.1 r8 status rule — quarantined with bad binding accepted, invalid refusals, quarantined encode failure quarantines the slot, pass with a failed test refused
+- 2026-12-04T10:15:31+02:00 `9f2104ab9` PT-29-4: completion status per 6.1 r8 — infra/quarantined carry any test statuses, slot released to needs-reset (or quarantine) when the result cannot be encoded, finish errors no longer leave a stuck lease; rebased on PT-22
+- 2026-12-04T09:53:40+02:00 `35e93c9f2` PT-01: DESIGN v7.4 r8 — 6.1 verdict-status rule (pass/fail/invalid equal the verdict; infra/quarantined may carry any test statuses; null binding only for infra/quarantined with all tests not-run), artifact nullable in the schema block, reader-before-writer merge rule covers nullability, candidate validation defined, base_tree kept by 4.14
+- 2026-12-04T09:46:48+02:00 `ab4cf6552` PT-01: DESIGN v7.4 r7 — nullable build.artifact for builds that published nothing, build logs kind log, steps.jsonl note lines (scheduler retry, admission) skipped by readers, compare jobs check base_tree, gc keeps base_tree refs
+- 2026-12-04T09:29:12+02:00 `fb54c5065` PT-22: rounds serve and queue — r11 socket envelope sharing the CLI error document, 16-connection cap with 10 s deadline, durable waits, priority FIFO, cancel, kill recovery; corrupt queue files skipped, stale staging dir reused
+- 2026-12-04T08:37:22+02:00 `a9a8197ca` PT-01: DESIGN v7.4 — lenient readers within a major (baseline v7.4 r6), leases with/without reset, base build queues for all four slots, per-class head-of-line, status decision and cancel check under scheduler with unlimited end-step wait, post lock, not-run suites, toolchain-unverified infra after job start, timeouts as §8.4 constants; Q1 pending owner
+- 2026-12-04T08:36:25+02:00 `096903ffe` PT-38-13: StopDevice keeps backing when the host FREE gets no reply and RemoveDevice abandons it without a retry; usage errors leave no scratch directory
+- 2026-12-04T08:27:46+02:00 `0412b06ee` PT-34: rounds result show/verify/diff/post with r11 result schema, contract field order, retryable board post record, cleared t3-kb child environment and thread-board-only config
+- 2026-12-04T08:24:10+02:00 `05f43ef7e` PT-38-12: StopDevice releases backing after host-confirmed FREE and keeps it when the host refuses, fake FREE reply checks the MDL is live, test scratch removed only after a pass and kept with its path printed on failure
+- 2026-12-04T08:14:26+02:00 `aab927e5c` PT-07-11: tests for forced cleanup through the public run path and for the import worker keeping its live handle after a failed stop
+- 2026-12-04T08:02:44+02:00 `1d376823e` PT-07-10: forced cleanup after a failed stop kills the process group with SIGKILL and waits at most 2 s for the leader, keeping the original error kind
+- 2026-12-04T08:00:03+02:00 `447fbe562` PT-31-6: ring log io refusal, digest-mismatch protocol and missing events decode cases
+- 2026-12-04T07:54:10+02:00 `7e65b984b` PT-38-10: ctest runner self-test passes at long build paths, StopDevice keeps backing when host free unconfirmed (lifecycle case 8), c_only map entries, README count
+- 2026-12-04T07:45:56+02:00 `83b1ad842` PT-31-5: ring log collection per DESIGN v7.3 §9.4.4 — full 64-record ring accepted, oversize/decode/write/provider failures reported as informational ringlog-failed events
+- 2026-12-04T07:22:46+02:00 `494437ee0` PT-18-7: exchange timeout test uses /usr/bin/sleep so it runs under the gate's pinned PATH
+- 2026-12-04T07:17:04+02:00 `988afbd4d` PT-38-9: ctest runner unbuffered stdout so LeakSanitizer sees page-sized leaks in later cases, later-case leak self-test, ctest.c includes ctest.h, shared ctest_root_dir
+- 2026-12-04T07:15:08+02:00 `fefa2cb7b` PT-08-5: replay identity assertions (epoch, iso_label, programs), key detail prefix assertion, repro_codeview_replay skips with a reason when ROUNDS_REPLAY_TOOLCHAIN is unset
+- 2026-12-04T06:58:30+02:00 `ad9b7b2e2` PT-35-2: collector replay modules (wddm_debug_snapshot, bc_decode, present_operands, browser_module_identity, browser_etw) in rounds-core with every old case replayed from recorded old-script fixtures
+- 2026-12-04T06:55:20+02:00 `c70dd3278` PT-15-8: job runtime — zombie-leader group check, CLI step gate (exit 4 on 0, stdin /dev/null), job HOME/prefix/TMP from the job, Job::stop_wine, result show reports unfinished jobs pending, real-Wine tests skip without wineserver; reviewer's HOME-inside-scratch test (merge addition)
+- 2026-12-04T06:52:08+02:00 `76521d6cd` PT-06-5: versions tests — conflict names key and both pairs, out-of-range clock exits 4, append I/O error exits 70
+- 2026-12-04T06:46:36+02:00 `5a33bcae2` PT-38-8: C tests link LeakSanitizer in PIE mode with a link guard, failure reasons kept in multi-file suites, case map from Python suites to C cases; ringlog test links ctest.o (merge fix)
+- 2026-12-04T06:38:29+02:00 `152b700a7` PT-06-4: versions registry — corruption exit 4, key conflict exit 70 naming key and both tree/profile pairs, clock/date/serialization failures exit 4
+- 2026-12-04T06:34:38+02:00 `c2232b307` PT-31-4: ring log tests — restart and physical-submit discriminators, deterministic concurrent export, count/sequence fixtures, oversize replay
+- 2026-12-04T06:32:03+02:00 `0ab408c2e` PT-23-7: exit_line_ok verdict grid completed (legacy timeout and killed wrong-line assertions)
+- 2026-12-04T06:15:59+02:00 `0a3a4b1dd` PT-23-6: exit_line_ok timeout and legacy-field assertions, unused workspace dependencies denied by cargo lint (#465)
+- 2026-12-04T06:15:59+02:00 `ff4f5bd37` PT-07-8: exact toolchain verify refusal test for modified bin/ links, EOF-monitor comment corrected (#449)
+- 2026-12-04T06:15:59+02:00 `d785e60e9` PT-24-4..11: native test programs ported to the shared harness, batches 4–9 (Direct3D, D3D9, Vulkan, resource and upload probes) with recorded-verdict manifests, batch fixes 10–11 (#466)
+- 2026-12-04T06:12:34+02:00 `a7186211b` PT-01: DESIGN v7.3 (revision 11), owner-accepted 2026-12-04 — catalogue inputs, gate rules, build directories and side clearing, one Wine prefix per job with a stop after each build, repro build order, gc boundary and lock windows (#443)
+- 2026-12-04T02:38:21+02:00 `2d2e96554` PT-18-6: reaper signals carriers that appear after 2 s, push validated before the reaper starts, stale payload temporaries removed under the lock, scan failure to the kill deadline appends the cancellation line (#460)
+- 2026-12-04T02:34:39+02:00 `01755dbe2` PT-08-4: reproducible builds and masked-CodeView compare (rounds build --verify-repro), cross-side key, recipe and identity checks, repro.reason values, one-sided catalogue test (#450)
+- 2026-12-04T02:14:05+02:00 `c1948b701` PT-31-3b: ring log provider osvgpu-ringlog.exe and runner op, evidence/guest/ringlog.bin, bounded read and event-count checks (#473)
+- 2026-12-04T02:14:05+02:00 `4d9d49632` PT-31-3a: kernel ring log in osvgpu-wddm.sys (nonpaged ring, engine-reset and post-display-stop records, consistent export under the lock), fake-kernel C tests (#473)
+- 2026-12-04T02:12:00+02:00 `6db570ced` PT-39-4: c_run_umd_sweep builds with GCC (bounded failure message), legacy-recorded lone-CR and decimal-length generator fixtures, RECORDING.txt form, panic-safe test cleanup (#481)
+- 2026-12-04T01:54:19+02:00 `5ce130beb` PT-07-7: pin x86_64-w64-mingw32-dlltool, spirv-val and timeout in the driver toolchain, refusal tests per program (#449)
+- 2026-12-04T01:50:39+02:00 `f74631c9d` PT-23-5: verdict reference must print every judged line (Infra otherwise), exit_line_ok decided by the EXIT line alone, unused regex-syntax workspace dependency removed (#465)
+- 2026-12-04T01:45:37+02:00 `a0840be75` PT-18-5: host recorder and reaper fixes — reaper scans the full 10 s, push bytes and stored payload digests validated before the reaper or real command starts, review F1–F7 tests (#460)
+- 2026-12-04T01:30:24+02:00 `2463183bd` PT-39-3: Rust `gen` ports of the Vulkan catalogue sweep and GL fragment generators beside the Python ones (byte-identical outputs), roxmltree =0.20.0 shared with rounds-runner (#481)
+- 2026-12-04T01:13:48+02:00 `4385e9f46` PT-19: Windows guest runner `rounds-runner` (schtasks XML route, service pipe and worker with service-death kill, case-insensitive environment block, tasklist CSV checks), vendored roxmltree 0.20.0 (#461)
+- 2026-12-04T01:05:33+02:00 `37bb7053c` PT-06: version registry reader validates key, tree, profile and date order (corruption → infra), empty ROUNDS_AGENT refused, rollover tests (#448)
+- 2026-12-04T01:05:33+02:00 `a32272b5b` PT-07: step timeout and supervisor EOF send TERM, wait 10 s, then KILL (45 s watchdog), one `..` resolver for import and verify, pinned grep/tail/as/spirv-as/realpath, Rust catgen fixture parity (#449)
+- 2026-12-04T01:05:33+02:00 `93be78cfa` PT-38: WDDM host tests as C beside Python (lifecycle, delivery, release, fence notification, same-boot adopt, allocation formats), per-case LeakSanitizer through the report pipe (#480)
+- 2026-12-03T21:12:30+02:00 `a51f420c2` PT-39: umd-sweep C port beside the Python suite (case list, receipt recipe, stale-receipt and missing-verdict handling), migration rows (#481)
+- 2026-12-03T21:00:55+02:00 `cfdf400e1` PT-23: verdict compile shared by manifest validator and judge (one regex dialect, §6.9), native harness C test, vendored regex/regex-automata/aho-corasick (#465)
+- 2026-12-03T20:39:16+02:00 `9ebed6fc9` PT-07: Rust catalogue generator and import watchdog, group kill, pinned ar, v7.2 toolchain lock with batched recovery of import partials (#449)
+- 2026-12-03T20:31:12+02:00 `2b7c2cdee` PT-15: Wine cleanup resolves wineserver through the verified toolchain (Verified::program); state paths still refuse symlinks (#457)
+- 2026-12-03T20:07:22+02:00 `1663736a7` PT-01: rounds design note v7.2 (generators, toolchain lock, full lock order, masked symbol compare, recorder cancellation and reaper, schtasks XML route) (#443)
+- 2026-12-03T19:58:44+02:00 `3325cea6b` PT-24: shared-harness ports of 9 D3D11 probes (BGRA vertex, FP16 cube, D3D10/11 default sampler, clear with --mrt-word-budget #265, sRGB border/precision, format upload, byte textures) with manifests (#466)
+- 2026-12-03T19:51:25+02:00 `9670c2e4b` PT-15: job runtime with reservation lock, recovery at transaction boundaries, unique test job IDs (#457)
+- 2026-12-03T19:42:30+02:00 `c3eda5e6e` PT-20: test manifests and native test inventory with live make-db check; 47 build-only programs unresolved; regex-syntax vendored (#462)
+- 2026-12-03T19:17:40+02:00 `0baec4d00` PT-06: driver version, INF date and trial number from the version registry (#448)
+- 2026-12-03T19:07:06+02:00 `5df01c1b5` PT-18: Edi inventory fixture, recorder/replay and read-only host custody check (phase 1) (#460)
+- 2026-12-03T19:02:07+02:00 `ad2b00350` PT-23: shared native C probe harness with flushed result lines and fixed exit codes (#465)
+- 2026-12-03T18:55:02+02:00 `6eb5592b4` PT-07: pinned read-only toolchain with manifest digest, compiler cache and deterministic catalogue/sign wrappers (#449)
+- 2026-12-03T18:51:02+02:00 `0645b97fe` PT-38: C ports of the wddm rpc_failure, resource_handles, adapter_bits, debug_snapshot and ddi_table suites; runner kills descendants on normal exit (#480)
+- 2026-12-03T18:48:47+02:00 `fd7b46182` PT-01: rounds design note and command contract v7.1 (#443)
+- 2026-12-03T16:33:21+02:00 `04c7558cc` PT-37: test-c target, case map and reusable C test runner (#479)
+- 2026-12-03T16:07:39+02:00 `429788bd9` PT-03: ledger follow-up — owner cards for version, media, admission and windres rows; gencat.sh helper (#445)
+- 2026-12-03T15:54:11+02:00 `ff630b9ff` PT-15: tool-owned checkouts and shared job runtime (#457)
+- 2026-12-03T15:47:23+02:00 `ae7d041d5` PT-37: C host tests compile the real driver sources against a fake kernel (#479)
+- 2026-12-03T15:30:33+02:00 `62d640d33` PT-05: named switch profiles in windrivers2/profiles.toml with validator (#447)
+- 2026-12-03T15:08:47+02:00 `42bdfde65` PT-19: runner frame codec in rounds-core (#461)
+- 2026-12-03T14:21:05+02:00 `26ec255bb` PT-03: migration ledger tools/rounds/migration.toml (#445)
+- 2026-12-03T14:16:34+02:00 `cae19ac5d` PT-02: Rust workspace at tools/ with pinned toolchain and vendored crates (#444)
+- 2026-12-03T14:10:37+02:00 `26ef745c6` PT-04: split Makefile hot spots into per-test and per-switch fragments (#446)
+- 2026-12-03T11:13:30+02:00 `b81ae3918` D3D12: committed buffers create natively: alignment 1 for empty auxiliary segments, heap size derived when the runtime passes UINT64_MAX, coherent heap flag (#29)
+- 2026-12-03T10:58:11+02:00 `2d4be487b` D3D10/11: level-zero upload probe with route, flag and receipt correlation; WARP expectations from the #193 box model (#147)
+- 2026-12-03T10:54:38+02:00 `9215c8a82` D3D10/11: drop 1x multi-target draws that exceed the 768-word command limit instead of losing the device (#265)
+- 2026-12-03T10:53:07+02:00 `ad4311983` Tests: D3D9 probes verify and record the reference device; managed DXT levels judged; EXIT line (#436)
+- 2026-12-03T10:47:03+02:00 `3bdc1ceb2` D3D11: hull/domain shader and resource binding, distinct hull and compute stage IDs, patch draw validation (internal, no submission) (#280)
+- 2026-12-03T10:47:03+02:00 `026f1e01c` Compiler: export osvgpu_compile_tessellation_pair at ordinal 13 (#280)
+- 2026-12-03T10:36:55+02:00 `257ba73ab` D3D12: committed buffers with write-combined kernel alias; accept the runtime's SRV/UAV buffer flags (#29)
 
 ## Driver unload leak and shutdown fault found with Driver Verifier (card #397, merge `65094528`, 2026-12-03T08:21:05+02:00) · NATIVE
 

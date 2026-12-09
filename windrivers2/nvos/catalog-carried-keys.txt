@@ -52,3 +52,9 @@ Vulkan	vkGetCommandBufferInternalHandleNV
 Vulkan	vkGetDeviceInternalHandleNV
 Vulkan	vkGetPhysicalDeviceInternalHandleNV
 Vulkan	vkGetQueueInternalHandleNV
+WDDM	NVIDIA 539.72 DxgkDdiEscape replies
+WDDM	NVIDIA 539.72 UMDRIVERPRIVATE adapter query
+WDDM	NVIDIA NVDA submission parser
+WDDM	Same-boot driver restart
+WebGL	Edge WebGL on ANGLE D3D11
+WebGL	Firefox guest qualification
