@@ -57,6 +57,7 @@ WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies
 WDDM	NVIDIA 539.72 UMDRIVERPRIVATE adapter query
+WDDM	NVIDIA CUDA context creation on nvumd-probe
 WDDM	NVIDIA NVDA submission parser
 WDDM	NVIDIA host GR geometry in GPU-MMU builds
 WDDM	NVIDIA multi-connection channels per CUDA context

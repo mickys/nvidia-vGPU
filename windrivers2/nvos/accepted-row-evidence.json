@@ -8013,16 +8013,16 @@
     {
       "api": "WDDM",
       "name": "NVIDIA real submit on nvumd-probe",
-      "description": "Spike evidence. A single real NVIDIA submit on c03 with the nvumd-probe build of tree 0598055e was accepted and queued. X01 confirmed that the host logged one Xid 69 at 03:15:27 UTC: nvidia-vgpu-mgr class error, channel 000b, class 0000c9c0, offset 000002ec, data 00000000, error code 00000004. The spike attributed the failure to the zero TPC count at adapter-record offset +0x25d, which makes the NVIDIA library program an SM count of zero. Real submission is stopped. X01 reported no further Xid, all guests off, and the host normal. No rounds result was issued for this spike.",
+      "description": "Spike evidence. A single real NVIDIA submit on c03 with the nvumd-probe build of tree 0598055e was accepted and queued. X01 confirmed that the host logged one Xid 69 at 03:15:27 UTC: nvidia-vgpu-mgr class error, channel 000b, class 0000c9c0, offset 000002ec, data 00000000, error code 00000004. The spike attributed the failure to the zero TPC count at adapter-record offset +0x25d, which makes the NVIDIA library program an SM count of zero. Real submission is stopped. X01 reported no further Xid, all guests off, and the host normal. No rounds result was issued for this spike. Passing spike result. The second real single-connection probe ran on c03 with nvumd-probe, tree d9ab78bbd33a10201cd32a17fe147ed20dfba17c (main 34dd2fe4f), from 06:22:17 to 06:22:21 UTC. The NVIDIA record reported gpcs=11 and tpcs=64. Two submits were accepted and completed, with GpuVaVirtualSubmitTrace=2, GpuVaVirtualFaultTrace=0, zero host Xid in the run window, no HUNG, and probe EXIT 0. CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D.",
       "carry": {
         "after": null,
         "order": 8,
         "fields": [
-          "Blocked",
-          "nvumd-probe spike",
+          "Native pass",
+          "Single-connection spike",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-601-part-b-submit"
+          "./evidence.html#nvos-601-second-submit"
         ]
       }
     },
@@ -8045,16 +8045,32 @@
     {
       "api": "WDDM",
       "name": "NVIDIA host GR geometry in GPU-MMU builds",
-      "description": "GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. Native validation and the second real-submit result are pending.",
+      "description": "GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. The second real-submit spike passed on this tree. Formal native qualification remains pending. Passing spike result. The second real single-connection probe ran on c03 with nvumd-probe, tree d9ab78bbd33a10201cd32a17fe147ed20dfba17c (main 34dd2fe4f), from 06:22:17 to 06:22:21 UTC. The NVIDIA record reported gpcs=11 and tpcs=64. Two submits were accepted and completed, with GpuVaVirtualSubmitTrace=2, GpuVaVirtualFaultTrace=0, zero host Xid in the run window, no HUNG, and probe EXIT 0. CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D.",
       "carry": {
         "after": null,
         "order": 10,
         "fields": [
-          "Offline pass",
-          "GPU-MMU builds",
+          "Native pass",
+          "nvumd-probe spike",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-34dd2fe4f"
+          "./evidence.html#nvos-601-second-submit"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVIDIA CUDA context creation on nvumd-probe",
+      "description": "CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D.",
+      "carry": {
+        "after": null,
+        "order": 11,
+        "fields": [
+          "Blocked",
+          "Follow-up #605",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-601-second-submit"
         ]
       }
     }

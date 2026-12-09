@@ -1,6 +1,14 @@
+## Second real NVIDIA submit passed the GR geometry spike (card #601) (2026-12-09T06:22:17Z)
+
+Passing spike result. The second real single-connection probe ran on c03 with nvumd-probe, tree d9ab78bbd33a10201cd32a17fe147ed20dfba17c (main 34dd2fe4f), from 06:22:17 to 06:22:21 UTC. The NVIDIA record reported gpcs=11 and tpcs=64. Two submits were accepted and completed, with GpuVaVirtualSubmitTrace=2, GpuVaVirtualFaultTrace=0, zero host Xid in the run window, no HUNG, and probe EXIT 0.
+
+CUDA context creation remains blocked on #605. cuCtxCreate returned 999, and the trace shows escapes 0x0200001E and 0x01000021 refused with 0xC000000D. X01 reported c03 shut off at 06:23:37 UTC. The retained final check confirmed it was off.
+
+Retained evidence in tmp/runs/spike594/601/evidence/partb: record-check.txt (record fields), run-1/probe.utc and run-1/probe-end.utc (run window), run-1/probe-stdout.txt and run-1/trace.log (probe and escapes), run-1/trace-after.txt (submit and fault counters), post.txt (host Xid window), and xid-final.txt (shutdown confirmation).
+
 ## Host GR geometry for the NVIDIA adapter record (card #601) (`34dd2fe4f`, 2026-12-09T08:14:19+02:00)
 
-GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. Native validation and the second real-submit result are pending.
+GPU-MMU builds query host function 156 at adapter start for GR geometry, including GPC/TPC counts, SM order and GPC/TPC mask controls. The geometry fills the NVIDIA adapter record TPC count, which was zero in the Xid 69 spike. Default builds make no new start-time host call and return STATUS_NOT_SUPPORTED for the NVIDIA record. The nvumd-record and nvumd-escapes manifests moved to d3d12-probe. Review returned #601/3 because of the default-build start dependency and accepted #601/4. The accepted queue tree d9ab78bb passed gate-20261209T061005Z-94e9e849. The second real-submit spike passed on this tree. Formal native qualification remains pending.
 
 ## Virtual fault handling in nvumd-probe (card #604) (`041f69610`, 2026-12-09T06:50:55+02:00)
 
