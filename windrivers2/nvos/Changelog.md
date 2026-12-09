@@ -6,15 +6,24 @@ R607k returned the kit over the missing cold boot and lease and gaps in Xid chec
 
 The step 0 install job run-20261209T205644Z-6b39865a passed d3d12-device. Child job child-20261209T210000Z-38b2e8ad cold booted c03 at 21:00:25 UTC. The pre-run Xid delta was zero. The first attempt stopped at its boot-time guard owing to a quoting bug, before any CUDA call.
 
-The second attempt started the probe at 21:07:40.434 UTC. At 21:07:42.028752 UTC the host logged Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The signature matches both c02 incidents. The host Xid count since 05:20 EET rose to three. The kit exported the live registry once and exited 3. c03 remains running and is treated as quarantined pending owner approval to shut down.
+The second attempt started the probe at 21:07:40.434 UTC. At 21:07:42.028752 UTC, about 1.6 s after probe start, the host logged Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The signature matches both c02 incidents. The host Xid count since 05:20 EET rose to three. The kit exported the live registry once and exited 3. c03 remains running and is treated as quarantined pending owner approval to shut down.
 
-The live export shows GpuVaPacketTimingTrace accepted=0 and GpuVaUnmapWhileBusyTrace unmaps_busy=0, both with PersistStatus=0. The only decoded event in the probe window was DestroyContext at guest 21:07:41.903 UTC (VAS 0xc1e00003, channel 0xc1e00007). Correcting for the guest clock being 0.434 s ahead places the event about 0.56 s before the Xid.
+The live registry held a snapshot from DestroyContext at guest 21:07:41.903 UTC (VAS 0xc1e00003, channel 0xc1e00007). After correcting for clock skew, the snapshot was about 0.56 s before the Xid. Both timing and busy-unmap exports had PersistStatus=0. The submit and 0x01000021 escape counters were both zero in this snapshot.
 
-The live counters provide no support for the earlier overdue-packet teardown hypothesis. The event order suggests that copy-engine work reached channel 0xb without a KMD-accepted virtual packet and that the fault followed context destruction. This is inference from the live export. A stopped-disk read is pending for authoritative final state and to establish whether any records were absent.
+| Registry value | c02 stopped disk | c03 Part B at 19:34 UTC | c03 Part C live export |
+| --- | --- | --- | --- |
+| GpuVaVirtualSubmitTrace | 0xb | 0x4 | 0 |
+| NvUmdEscape01000021Trace count | 0xfe | 0x1d | 0 |
+
+The driver writes those scalar counters in osvgpu_wddm_destroy_context (windrivers2/src/kmd/wddm.c:13101–13137). Virtual context teardown also exports the busy and timing traces, which are exported again at process teardown. This snapshot predates the vendor library’s escapes and submits. Any later probe activity leading up to the Xid was still in kernel memory when the live registry was exported.
+
+What the probe submitted, whether path A or B occurred, and what triggered the early context destroy remain undetermined.
+
+The main result is the need for a stopped-disk registry copy after a graceful shutdown. That shutdown lets the probe’s context and process teardown write the packet timing, busy-unmap events, and counters. A hard power-off would discard any of those records still in kernel memory. Collection awaits owner approval.
 
 The Xid hold remains in place for full CUDA runs. cuda-compute remains blocked.
 
-Retained evidence includes tmp/runs/R607k3-review/findings.md and tmp/runs/spike594/601/evidence/partc607/ (clockfix.diff, clockfix-test.txt, stopped-run-1-clock/run.out, run.out, journal-run.txt, params.reg, and decode/decode-busy.txt). The live params.reg SHA-256 is 12e4a3798ecfb5f88e845a65859bef8bc0d00c773fd0ff62872be62ff8789c8b.
+Retained evidence includes tmp/runs/R607k3-review/findings.md and tmp/runs/spike594/601/evidence/partc607/ (clockfix.diff, clockfix-test.txt, stopped-run-1-clock/run.out, run.out, journal-run.txt, params.reg, decode/decode-busy.txt, and analysis/scalar-compare.txt). The live params.reg SHA-256 is 12e4a3798ecfb5f88e845a65859bef8bc0d00c773fd0ff62872be62ff8789c8b.
 
 ## Busy-unmap and virtual packet timing traces (card #607) (`d0ac917f8`, 2026-12-09T22:22:45+02:00)
 
