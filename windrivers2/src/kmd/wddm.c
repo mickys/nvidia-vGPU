@@ -251,16 +251,34 @@ typedef struct osvgpu_submit_trace {
     ULONG ce_object, ce_instance, ce_state;
 } osvgpu_submit_trace;
 
+/* Host RM owns the page directory. The context share is the handle
+ * supplied in the channel allocation request that selects its address space. */
+typedef struct osvgpu_channel_binding {
+    ULONGLONG ordinal;
+    ULONG channel, work_token, vas, context_share, tsg, reserved;
+} osvgpu_channel_binding;
+
+typedef struct osvgpu_binding_history {
+    ULONG version, record_bytes;
+    ULONGLONG count;
+    osvgpu_channel_binding records[256];
+} osvgpu_binding_history;
+
 typedef struct osvgpu_submit_history {
     ULONG version, record_bytes;
     ULONGLONG count;
     osvgpu_submit_trace records[256];
 } osvgpu_submit_history;
 
+#define OSVGPU_WATCH_VA_START 0x500c00000ULL
+#define OSVGPU_WATCH_VA_END   0x500e00000ULL
+#define OSVGPU_MAPPING_FIRST_RECORDS 64u
+#define OSVGPU_MAPPING_RECENT_RECORDS 192u
+
 typedef struct osvgpu_mapping_history {
     ULONG version, record_bytes;
     ULONGLONG count;
-    osvgpu_mapping_record records[256];
+    osvgpu_mapping_record records[OSVGPU_MAPPING_FIRST_RECORDS + OSVGPU_MAPPING_RECENT_RECORDS];
 } osvgpu_mapping_history;
 
 static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
@@ -922,6 +940,8 @@ typedef struct osvgpu_wddm_adapter {
     LIST_ENTRY gpuva_processes; /* whose updates it follows */
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
     osvgpu_mapping_history mapping_history;
+    osvgpu_mapping_history watched_mappings;
+    osvgpu_binding_history channel_bindings;
     osvgpu_submit_history submit_history;
 #endif
     LIST_ENTRY gpuva_records; /* every process with a mapping record */
@@ -1618,9 +1638,16 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
                                NULL, NULL);
     ACCESS_MASK access = KEY_SET_VALUE;
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
-    const BOOLEAN durable = wcscmp(value, L"GpuVaMappingHistoryTrace") == 0 ||
-                            wcscmp(value, L"GpuVaFenceHistoryTrace") == 0;
-    if (durable)
+    PCWSTR status_name = NULL;
+    if (wcscmp(value, L"GpuVaMappingHistoryTrace") == 0)
+        status_name = L"GpuVaMappingHistoryPersistStatus";
+    else if (wcscmp(value, L"GpuVaWatchedMappingTrace") == 0)
+        status_name = L"GpuVaWatchedMappingPersistStatus";
+    else if (wcscmp(value, L"GpuVaChannelBindingTrace") == 0)
+        status_name = L"GpuVaChannelBindingPersistStatus";
+    else if (wcscmp(value, L"GpuVaFenceHistoryTrace") == 0)
+        status_name = L"GpuVaFenceHistoryPersistStatus";
+    if (status_name != NULL)
         access |= KEY_QUERY_VALUE;
 #endif
     if (!NT_SUCCESS(ZwCreateKey(&key, access, &attributes, 0, NULL,
@@ -1629,11 +1656,10 @@ static void osvgpu_wddm_record_binary(PWSTR value, const void *data,
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
     const NTSTATUS written = ZwSetValueKey(key, &value_name, 0, REG_BINARY,
                                            (PVOID)data, data_bytes);
-    if (durable) {
+    if (status_name != NULL) {
         const NTSTATUS result = NT_SUCCESS(written) ? ZwFlushKey(key) : written;
         UNICODE_STRING result_name;
-        RtlInitUnicodeString(&result_name, wcscmp(value, L"GpuVaMappingHistoryTrace") == 0 ?
-            L"GpuVaMappingHistoryPersistStatus" : L"GpuVaFenceHistoryPersistStatus");
+        RtlInitUnicodeString(&result_name, status_name);
         (void)ZwSetValueKey(key, &result_name, 0, REG_DWORD, (PVOID)&result, sizeof(result));
     }
 #else
@@ -1847,11 +1873,29 @@ static void osvgpu_wddm_export_mapping_history(osvgpu_wddm_adapter *adapter)
     ExAcquireFastMutex(&adapter->escape_mutex);
     RtlCopyMemory(copy, &adapter->mapping_history, sizeof(*copy));
     osvgpu_wddm_escape_unlock(adapter);
-    copy->version = 1;
+    copy->version = 2;
     copy->record_bytes = sizeof(copy->records[0]);
-    if (copy->count != 0)
-        osvgpu_wddm_record_binary(L"GpuVaMappingHistoryTrace", copy, sizeof(*copy));
+    osvgpu_wddm_record_binary(L"GpuVaMappingHistoryTrace", copy, sizeof(*copy));
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    RtlCopyMemory(copy, &adapter->watched_mappings, sizeof(*copy));
+    osvgpu_wddm_escape_unlock(adapter);
+    copy->version = 2;
+    copy->record_bytes = sizeof(copy->records[0]);
+    /* Publish an empty snapshot too, so a previous boot cannot supply matches. */
+    osvgpu_wddm_record_binary(L"GpuVaWatchedMappingTrace", copy, sizeof(*copy));
     ExFreePoolWithTag(copy, OSVGPU_WDDM_ALLOCATION_TAG);
+    osvgpu_binding_history *bindings = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        sizeof(*bindings), OSVGPU_WDDM_ALLOCATION_TAG);
+    if (bindings != NULL) {
+        KIRQL bind_irql;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &bind_irql);
+        RtlCopyMemory(bindings, &adapter->channel_bindings, sizeof(*bindings));
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, bind_irql);
+        bindings->version = 2;
+        bindings->record_bytes = sizeof(bindings->records[0]);
+        osvgpu_wddm_record_binary(L"GpuVaChannelBindingTrace", bindings, sizeof(*bindings));
+        ExFreePoolWithTag(bindings, OSVGPU_WDDM_ALLOCATION_TAG);
+    }
     osvgpu_submit_history *submits = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         sizeof(*submits), OSVGPU_WDDM_ALLOCATION_TAG);
     if (submits == NULL)
@@ -1860,7 +1904,7 @@ static void osvgpu_wddm_export_mapping_history(osvgpu_wddm_adapter *adapter)
     KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
     RtlCopyMemory(submits, &adapter->submit_history, sizeof(*submits));
     KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
-    submits->version = 1;
+    submits->version = 2;
     submits->record_bytes = sizeof(submits->records[0]);
     if (submits->count != 0)
         osvgpu_wddm_record_binary(L"GpuVaFenceHistoryTrace", submits, sizeof(*submits));
@@ -4111,10 +4155,24 @@ static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
     const ULONGLONG last_submit = adapter->submit_history.count;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
     const ULONGLONG index = adapter->mapping_history.count++;
-    adapter->mapping_history.records[index % RTL_NUMBER_OF(adapter->mapping_history.records)] =
+    /* Keep the beginning of context bring-up when later activity wraps. */
+    const ULONG slot = index < OSVGPU_MAPPING_FIRST_RECORDS ? (ULONG)index :
+        OSVGPU_MAPPING_FIRST_RECORDS + (ULONG)((index - OSVGPU_MAPPING_FIRST_RECORDS) %
+                                              OSVGPU_MAPPING_RECENT_RECORDS);
+    adapter->mapping_history.records[slot] =
         (osvgpu_mapping_record){index + 1, address, last_submit, pages,
             process->virtual_channel.vas_handle, reservation, memory, fence,
             operation, status, 0};
+    /* Compare distances to avoid overflowing the end of a high VA mapping. */
+    if (pages && address < OSVGPU_WATCH_VA_END &&
+        (address >= OSVGPU_WATCH_VA_START ||
+         OSVGPU_WATCH_VA_START - address < (ULONGLONG)pages * OSVGPU_GPUVA_PAGE_BYTES)) {
+        osvgpu_mapping_history *watched = &adapter->watched_mappings;
+        const ULONGLONG match = watched->count++;
+        /* Preserve the earliest matches. Count beyond capacity reports loss. */
+        if (match < RTL_NUMBER_OF(watched->records))
+            watched->records[match] = adapter->mapping_history.records[slot];
+    }
 }
 #endif
 #include "osvgpu_wddm_gpuva_host.inc"
@@ -4246,6 +4304,19 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
             osvgpu_wddm_next_rpc_sequence(adapter), 0xffu, &state->work_token);
         if (!NT_SUCCESS(status))
             goto compute_done;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+        if (isolated) {
+            osvgpu_binding_history *history = &adapter->channel_bindings;
+            KIRQL bind_irql;
+            KeAcquireSpinLock(&adapter->graphics_submit_lock, &bind_irql);
+            const ULONGLONG index = history->count++;
+            history->records[index % RTL_NUMBER_OF(history->records)] =
+                (osvgpu_channel_binding){index + 1, state->channel_handle,
+                    state->work_token, state->vas_handle, state->share_handle,
+                    state->tsg_handle, 0};
+            KeReleaseSpinLock(&adapter->graphics_submit_lock, bind_irql);
+        }
+#endif
         state->stage = 8;
     }
     if (state->stage == 8) {

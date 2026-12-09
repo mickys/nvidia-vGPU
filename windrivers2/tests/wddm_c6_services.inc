@@ -364,20 +364,43 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
 }
 
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
-static ULONG mapping_exports, fence_exports;
+static const osvgpu_wddm_adapter *expected_export_adapter;
+static ULONG mapping_exports, fence_exports, watched_exports, binding_exports;
 #endif
 static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 {
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
     if (!wcscmp(name, L"GpuVaMappingHistoryTrace")) {
         CHECK(bytes == 14352 && !locks && !mutex_depth);
-        CHECK(((const osvgpu_mapping_history *)data)->version == 1 &&
+        CHECK(((const osvgpu_mapping_history *)data)->version == 2 &&
               ((const osvgpu_mapping_history *)data)->record_bytes == 56);
         ++mapping_exports;
     }
+    if (!wcscmp(name, L"GpuVaWatchedMappingTrace")) {
+        const osvgpu_mapping_history *watched = data;
+        CHECK(bytes == sizeof(*watched) && !locks && !mutex_depth);
+        CHECK(watched->version == 2 && watched->record_bytes == sizeof(watched->records[0]));
+        if (expected_export_adapter) {
+            CHECK(bytes == 14352 && watched->count == 3);
+            CHECK(!memcmp(watched->records, expected_export_adapter->watched_mappings.records,
+                          sizeof(watched->records)));
+        }
+        ++watched_exports;
+    }
+    if (!wcscmp(name, L"GpuVaChannelBindingTrace")) {
+        const osvgpu_binding_history *bindings = data;
+        CHECK(bytes == sizeof(*bindings) && !locks && !mutex_depth);
+        CHECK(bindings->version == 2 && bindings->record_bytes == sizeof(bindings->records[0]));
+        if (expected_export_adapter) {
+            CHECK(bytes == 8208 && bindings->count >= 1);
+            CHECK(!memcmp(bindings->records, expected_export_adapter->channel_bindings.records,
+                          sizeof(bindings->records)));
+        }
+        ++binding_exports;
+    }
     if (!wcscmp(name, L"GpuVaFenceHistoryTrace")) {
         CHECK(bytes == 12304 && !locks && !mutex_depth);
-        CHECK(((const osvgpu_submit_history *)data)->version == 1 &&
+        CHECK(((const osvgpu_submit_history *)data)->version == 2 &&
               ((const osvgpu_submit_history *)data)->record_bytes == 48);
         ++fence_exports;
     }

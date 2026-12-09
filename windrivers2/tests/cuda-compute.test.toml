@@ -18,5 +18,10 @@ cards = [607]
 cold = false
 steps = []
 # Offline diagnostic values under HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters
-# GpuVaMappingHistoryTrace and GpuVaFenceHistoryTrace each contain at most 256 records.
+# GpuVaMappingHistoryTrace v2 retains the first 64 mapping events and latest 192.
+# GpuVaWatchedMappingTrace v2 retains the first 256 events overlapping
+# [0x500c00000, 0x500e00000). A total above 256 indicates omitted matches.
+# GpuVaChannelBindingTrace v2 links the work token to the channel, address space,
+# context share and channel group. GpuVaFenceHistoryTrace v2 records submit fences.
+# Each value has a corresponding PersistStatus in place of its Trace suffix.
 collectors = []
