@@ -205,10 +205,11 @@ test_wddm_present_pitch.exe	offline; test-wddm-present-pitch runs this program. 
 test_wddm_stop.exe	offline; test-wddm-stop runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual.exe	offline; test-wddm-virtual runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_compute_bind.exe	offline; test-wddm-virtual-compute-bind runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_nvumd.exe	offline; test-wddm-virtual-nvumd runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_nvumd_revert.exe	offline; test-wddm-virtual-nvumd-revert runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.
 test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path. Microsoft GDI Generic is an RGB control; an equivalent Microsoft RGBA ICD reference is pending.
 wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
-
 # Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.
 tests/browser/sm41.cpp	source-only; no make goal.
 tests/shaders/tessellation.c	source-only; no make goal.
