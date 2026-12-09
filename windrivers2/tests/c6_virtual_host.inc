@@ -11,9 +11,9 @@
 
 enum { HOST_NONE, HOST_VAS, HOST_RANGE, HOST_VIRTUAL, HOST_MEMORY, HOST_TSG, HOST_SHARE,
        HOST_CHANNEL, HOST_CLASS };
-#define HOST_OBJECTS 96u
-#define HOST_MAPS 64u
-#define HOST_PAGES 12u
+#define HOST_OBJECTS 192u
+#define HOST_MAPS 128u
+#define HOST_PAGES 40u /* 8 channels of a CUDA context (#603) */
 #define HOST_RAM_PAGES 16u
 /* Frames of the driver's own pages, and of the pages VidMm names. */
 #define HOST_PAGE_FRAME 0x700u
@@ -38,6 +38,8 @@ static struct { ULONG live, dma, memory; ULONGLONG at, bytes; }
     host_maps[HOST_MAPS];
 static ULONGLONG host_next_va;
 static ULONG host_next_token, host_calls, host_refuse_function;
+/* Calls of host_refuse_function let through before the refused one. */
+static ULONG host_refuse_skip;
 /* Card #175's probe cases (test_wddm_virtual_probe_cases.inc) let this host
  * answer an overlap instead of failing the test on it, in one of the ways a
  * real host might. Every other case leaves host_overlap_rules FALSE. */
@@ -58,7 +60,7 @@ static ULONGLONG host_refuse_free_va;
 /* While set, every ALLOC_OBJECT of this class is refused (card #264). */
 static ULONG host_refuse_class;
 /* Every message in order, for checking the order of a teardown. */
-static struct { ULONG function, handle; } host_log[512];
+static struct { ULONG function, handle; } host_log[2048];
 
 static ULONG host_find(ULONG handle)
 {
@@ -237,7 +239,9 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         OSVGPU_FN_MAP_MEMORY_DMA || function == OSVGPU_FN_UNMAP_MEMORY_DMA ?
         0x0c : 0x08));
     ++host_calls;
-    if (host_refuse_function == function) {
+    if (host_refuse_function == function && host_refuse_skip != 0) {
+        --host_refuse_skip;
+    } else if (host_refuse_function == function) {
         host_refuse_function = 0;
         return STATUS_UNSUCCESSFUL;
     }
@@ -465,6 +469,7 @@ static void host_reset(void)
     host_next_token = 0x30u;
     host_calls = 0;
     host_refuse_function = 0;
+    host_refuse_skip = 0;
     host_overlap_rules = FALSE;
     host_overlap_takes = 0;
     host_refuse_fixed_below = 0;

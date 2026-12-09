@@ -232,6 +232,8 @@ test_wddm_same_boot_restart.exe
 test_wddm_stop.exe
 test_wddm_virtual.exe
 test_wddm_virtual_compute_bind.exe
+test_wddm_virtual_connections.exe
+test_wddm_virtual_connections_revert.exe
 test_wddm_virtual_native.exe
 test_wddm_virtual_nvumd.exe
 test_wddm_virtual_nvumd_revert.exe
