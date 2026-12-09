@@ -826,6 +826,8 @@ static void virtual_copy(void)
 
 #include "test_wddm_virtual_connections.inc"
 
+#include "test_wddm_virtual_faults.inc"
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -1279,7 +1281,8 @@ static void virtual_submission(void)
     CHECK(host_maps_in(a->virtual_channel.vas_handle) == 3);
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 151) ==
               STATUS_INVALID_PARAMETER &&
-          adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_CHANNEL);
+          adapter.gpuva_virtual_refusal == (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ?
+              OSVGPU_VIRTUAL_REFUSE_LOST : OSVGPU_VIRTUAL_REFUSE_CHANNEL));
     CHECK(submit(context_b, VIRTUAL_VA + 0x10, 32, 152) == STATUS_SUCCESS);
     gpu_run(&b->virtual_channel);
     ran(8, 0xc0de0200u);
@@ -1287,7 +1290,19 @@ static void virtual_submission(void)
     fences_are(152, 152);
     CHECK(open_context(device_a, TRUE, &other) == STATUS_SUCCESS &&
           a->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE);
+#if OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS
+    /* Card #604: the context whose channel the reset took stays lost; the
+     * new one runs on the channel made again. */
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 153) ==
+              STATUS_INVALID_PARAMETER &&
+          adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_LOST);
+    osvgpu_wddm_context *const lost = context_a;
+    context_a = other; /* A's cases below go on with the new context */
+    other = lost;
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 153) == STATUS_SUCCESS);
+#else
+    CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 153) == STATUS_SUCCESS);
+#endif
     gpu_run(&a->virtual_channel);
     ran(8, 0xc0de0100u);
     tick();
@@ -1335,7 +1350,8 @@ static void virtual_submission(void)
           adapter.gpuva_virtual_submits ==
               (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 15u : 14u) &&
           adapter.gpuva_virtual_refusals ==
-              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u));
+              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u) +
+              (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ? 1u : 0u));
 
     /* A channel with queued work is not torn down. */
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);
@@ -1453,6 +1469,7 @@ static void virtual_submission(void)
     virtual_overlap_probe();
 #endif
     virtual_copy();
+    virtual_faults();
 #if OSVGPU_TEST_EXPECT_NVUMD_CONNECTIONS
     virtual_connections();
 #endif

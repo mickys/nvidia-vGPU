@@ -207,6 +207,8 @@ test_wddm_virtual.exe	offline; test-wddm-virtual runs this program. CPU replay o
 test_wddm_virtual_compute_bind.exe	offline; test-wddm-virtual-compute-bind runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_connections.exe	offline; test-wddm-virtual-connections runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_connections_revert.exe	offline; test-wddm-virtual-connections-revert runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_faults.exe	offline; test-wddm-virtual-faults runs this program. CPU replay or compile fixture in the host test rules.
+test_wddm_virtual_faults_revert.exe	offline; test-wddm-virtual-faults-revert runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_nvumd.exe	offline; test-wddm-virtual-nvumd runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_nvumd_revert.exe	offline; test-wddm-virtual-nvumd-revert runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.

@@ -45,6 +45,7 @@ enum {
     OSVGPU_VIRTUAL_REFUSE_START,       /* the channel took nothing */
     OSVGPU_VIRTUAL_REFUSE_NVUMD_DISABLED, /* NVDA list, switch off (#597) */
     OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS, /* NVDA, several connections */
+    OSVGPU_VIRTUAL_REFUSE_LOST,        /* a reset took its channel (#604) */
 };
 
 static LONG64 osvgpu_wddm_packet_breadcrumb(
@@ -72,6 +73,36 @@ static BOOLEAN osvgpu_wddm_virtual_channel_ready(
 #endif
         ;
 }
+
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+/* Card #604: every channel we make names our one notifier page as its
+ * hObjectError, and on a channel error the host's RM writes an NvNotification
+ * at index 0 (NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR): time stamp, info32 =
+ * the RC type (the Xid), info16, then a nonzero status (open-gpu-kernel-modules
+ * nvgputypes.h, nvos.h, nverror.h). The page is shared, but one packet runs at
+ * a time, so a write while a virtual packet is the head is that packet's. Not
+ * yet seen on this host: the last fault's bytes are traced so a run that hits
+ * an error anyway shows whether the host writes them. Holds
+ * graphics_submit_lock. */
+static BOOLEAN osvgpu_wddm_virtual_error_written(osvgpu_wddm_adapter *adapter)
+{
+    UCHAR seen[sizeof(adapter->gpuva_error_snapshot)];
+    BOOLEAN changed = FALSE;
+    if (adapter->system_memory_page == NULL)
+        return FALSE;
+    KeMemoryBarrier();
+    RtlCopyMemory(seen, adapter->system_memory_page, sizeof(seen));
+    for (ULONG i = 0; i < sizeof(seen); ++i)
+        changed |= seen[i] != adapter->gpuva_error_snapshot[i];
+    const ULONG info32 = (ULONG)seen[8] | ((ULONG)seen[9] << 8) |
+        ((ULONG)seen[10] << 16) | ((ULONG)seen[11] << 24);
+    const USHORT info16 = (USHORT)(seen[12] | (seen[13] << 8));
+    const USHORT status = (USHORT)(seen[14] | (seen[15] << 8));
+    adapter->gpuva_error_seen = info32 | ((ULONGLONG)info16 << 32) |
+        ((ULONGLONG)status << 48);
+    return changed && status != 0 && info32 != 0 && info32 <= 0xffu;
+}
+#endif
 
 /* Whether the host's space can still be taken to match VidMm's. A failed
  * space does not, and after a lost reply the layer makes no more host calls, so
@@ -194,6 +225,13 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
         (LONG64)commands[0].address);
     InterlockedExchange(&adapter->graphics_last_submit_dwords,
         (LONG)(commands[0].bytes / sizeof(ULONG)));
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* What the notifier holds before this packet can fault (card #604). */
+    adapter->gpuva_head_channel_error = FALSE;
+    if (adapter->system_memory_page != NULL)
+        RtlCopyMemory(adapter->gpuva_error_snapshot,
+            adapter->system_memory_page, sizeof(adapter->gpuva_error_snapshot));
+#endif
     *userd_out = userd;
     *token_out = state->work_token;
     *next_out = next_put;
@@ -252,6 +290,12 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     if (!adapter->graphics_accepting_submissions)
         return OSVGPU_VIRTUAL_REFUSE_CLOSED;
     osvgpu_wddm_process *process = context->virtual_process;
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* Its GR context went with the channel: the library has to make a new
+     * context (card #604). */
+    if (context->virtual_generation != process->virtual_generation)
+        return OSVGPU_VIRTUAL_REFUSE_LOST;
+#endif
     if (!osvgpu_wddm_virtual_channel_ready(&process->virtual_channel))
         return OSVGPU_VIRTUAL_REFUSE_CHANNEL;
     if (!osvgpu_wddm_virtual_space_follows(adapter, process))

@@ -211,6 +211,18 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
      !OSVGPU_INTERNAL_NVUMD_SUBMIT)
 #error OSVGPU_INTERNAL_NVUMD_CONNECTIONS needs GPUMMU, COMPUTE_BIND and NVUMD_SUBMIT
 #endif
+/* Card #604: a virtual packet whose channel the host faulted. On: the RC error
+ * notification the host writes in our notifier page while a virtual packet is
+ * the head is reported as DMA_FAULTED at once, not as an engine timeout at the
+ * head deadline, and a context whose channel a reset took is lost for good.
+ * Off: the deadline alone, and a context runs again once its process's channel
+ * is made again. */
+#ifndef OSVGPU_INTERNAL_VIRTUAL_FAULTS
+#define OSVGPU_INTERNAL_VIRTUAL_FAULTS 0
+#endif
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS && !OSVGPU_INTERNAL_GPUMMU
+#error OSVGPU_INTERNAL_VIRTUAL_FAULTS needs GPUMMU
+#endif
 #if OSVGPU_INTERNAL_GPUMMU
 #include "osvgpu_wddm_gpummu.inc"
 #include "osvgpu_wddm_gpuva.inc"
@@ -868,6 +880,18 @@ typedef struct osvgpu_wddm_adapter {
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
     ULONG gpuva_nvumd_routed; /* packets spread over 1 + n channels (#603) */
 #endif
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* Card #604, under graphics_submit_lock: the notifier as the head was
+     * published, whether it has changed to an RC error since, and what the
+     * last fault or timeout of a virtual head saw (read at PASSIVE_LEVEL when
+     * a virtual context goes). */
+    UCHAR gpuva_error_snapshot[16];
+    BOOLEAN gpuva_head_channel_error;
+    ULONG gpuva_virtual_faults;   /* channel errors reported */
+    ULONG gpuva_virtual_overdue;  /* virtual heads past the deadline */
+    ULONGLONG gpuva_error_seen;   /* info32 | info16 << 32 | status << 48 */
+    ULONG gpuva_error_gpget;      /* the head's GP_GET then */
+#endif
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
 #endif
 } osvgpu_wddm_adapter;
@@ -956,6 +980,11 @@ typedef struct osvgpu_wddm_process {
      * (osvgpu_wddm_nvumd_connections), under escape_mutex. The TSG is not
      * freed while one is listed. */
     LIST_ENTRY nvumd_connections;
+#endif
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* Bumped when a reset takes the channel; a context made before then is
+     * lost (card #604). Under graphics_submit_lock. */
+    ULONG virtual_generation;
 #endif
 #endif
 } osvgpu_wddm_process;
@@ -1063,6 +1092,10 @@ typedef struct osvgpu_wddm_context {
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
     /* A CUDA context's other connections' channels, or NULL (card #603). */
     osvgpu_wddm_nvumd_connections *connections;
+#endif
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* Its process's virtual_generation when it was made (card #604). */
+    ULONG virtual_generation;
 #endif
 #endif
 } osvgpu_wddm_context;
@@ -12242,6 +12275,12 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context,
 #else
     (void)others;
 #endif
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* The channel this context runs on is the one made before the next reset
+     * (card #604). */
+    context->virtual_generation = (ULONG)InterlockedCompareExchange(
+        (volatile LONG *)&process->virtual_generation, 0, 0);
+#endif
     stage = process->virtual_channel.stage;
 #if OSVGPU_INTERNAL_COMPUTE_BIND
     const ULONG compute_bind = process->virtual_channel.compute_bind;
@@ -12394,6 +12433,18 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
                                  adapter->gpuva_virtual_refusals);
         osvgpu_wddm_record_qword(L"GpuVaVirtualRefusalTrace",
                                  adapter->gpuva_virtual_refusal);
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+        /* Card #604: channel errors reported << 32 | heads past the deadline;
+         * the notifier's info32 | info16 << 32 | status << 48 and the head's
+         * GP_GET at the last of them. */
+        osvgpu_wddm_record_qword(L"GpuVaVirtualFaultTrace",
+            ((ULONGLONG)adapter->gpuva_virtual_faults << 32) |
+            adapter->gpuva_virtual_overdue);
+        osvgpu_wddm_record_qword(L"GpuVaVirtualErrorNotifierTrace",
+                                 adapter->gpuva_error_seen);
+        osvgpu_wddm_record_qword(L"GpuVaVirtualErrorGpGetTrace",
+                                 adapter->gpuva_error_gpget);
+#endif
     }
 #endif
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
@@ -16044,8 +16095,21 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
             markers->gp_get == markers->expected_gpget;
     }
     if (markers->semaphore != expected_semaphore ||
-        markers->gp_get != markers->expected_gpget)
+        markers->gp_get != markers->expected_gpget) {
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+        /* The host faulted the channel: the head is overdue now, and the
+         * timer reports DMA_FAULTED for it (card #604). */
+        if (packet->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND &&
+            adapter->graphics_submit_active &&
+            !adapter->gpuva_head_channel_error &&
+            osvgpu_wddm_virtual_error_written(adapter)) {
+            adapter->gpuva_head_channel_error = TRUE;
+            adapter->gpuva_error_gpget = markers->gp_get;
+            adapter->graphics_queue[adapter->graphics_queue_head].deadline = 0;
+        }
+#endif
         return FALSE;
+    }
 
     /* Publish marker proof for this head before releasing the submit lock.
      * A query that sampled earlier can report this fence during synchronization. */
@@ -16203,6 +16267,26 @@ static VOID osvgpu_wddm_graphics_completion_timer(PEX_TIMER timer, PVOID context
         .status = adapter->graphics_queued_fault_status,
         .engine_timeout = !unpublished,
     };
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* A virtual head the host faulted is reported as such, with its own fence;
+     * one past the deadline stays an engine timeout. Either way the notifier
+     * and GP_GET as they were are kept for the trace (card #604). */
+    if (!report_debt && adapter->graphics_submit_active &&
+        adapter->graphics_queue[head_index].diagnostic_kind ==
+            OSVGPU_WDDM_VIRTUAL_KIND) {
+        if (adapter->gpuva_head_channel_error) {
+            fault.engine_timeout = FALSE;
+            fault.fence_id = adapter->graphics_queue[head_index].fence_id;
+            fault.status = STATUS_DEVICE_HARDWARE_ERROR;
+            if (adapter->graphics_escalation_attempts == 1u)
+                ++adapter->gpuva_virtual_faults;
+        } else if (adapter->graphics_escalation_attempts == 1u) {
+            ++adapter->gpuva_virtual_overdue;
+            (void)osvgpu_wddm_virtual_error_written(adapter);
+            adapter->gpuva_error_gpget = markers.gp_get;
+        }
+    }
+#endif
     BOOLEAN reported = FALSE;
     NTSTATUS status = STATUS_NOT_SUPPORTED;
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
@@ -17111,6 +17195,13 @@ static NTSTATUS osvgpu_wddm_quiesce_scheduled_channel(osvgpu_wddm_adapter *adapt
         osvgpu_wddm_channel_freed(state);
         if (state == &adapter->shared_compute)
             adapter->graphics_restore_compute = TRUE;
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+        /* The process's contexts made so far lost what ran on this channel,
+         * its GR context with it; none of them runs again (card #604). */
+        if (packet->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND)
+            InterlockedIncrement((volatile LONG *)&CONTAINING_RECORD(state,
+                osvgpu_wddm_process, virtual_channel)->virtual_generation);
+#endif
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
         /* The packet's other entries ran on its context's other channels
          * (card #603); those go too. They are made again with the context. */

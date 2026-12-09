@@ -306,7 +306,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -406,6 +406,37 @@ $(BUILD)/test_wddm_virtual_connections_revert.exe: $(C6_VIRTUAL_CONNECTIONS_INPU
 	$(CLANG) $(C6_VIRTUAL_CONNECTIONS_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-connections-revert.obj tests/test_wddm_c6_callbacks.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/c6-virtual-connections-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# The NVDA suite with the card #604 switch on (OSVGPU_INTERNAL_VIRTUAL_FAULTS):
+# an RC error notification on a virtual head is reported as DMA_FAULTED at
+# once, and a context whose channel a reset took is lost
+# (tests/test_wddm_virtual_faults.inc).
+.PHONY: test-wddm-virtual-faults
+test-wddm-virtual-faults: $(BUILD)/test_wddm_virtual_faults.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_FAULTS_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_VIRTUAL_FAULTS -DOSVGPU_INTERNAL_VIRTUAL_FAULTS=1
+$(BUILD)/test_wddm_virtual_faults.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_FAULTS_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-faults.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-faults.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Its revert control: the kernel built with the switch off and the cases
+# expecting it on. It must fail at the channel-error case.
+.PHONY: test-wddm-virtual-faults-revert
+test-wddm-virtual-faults-revert: $(BUILD)/test_wddm_virtual_faults_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_faults_revert.log 2>&1; then \
+	  echo "revert control passed: the fault cases do not detect the switch"; exit 1; fi
+	if grep -q '^virtual faults cases passed' $(BUILD)/test_wddm_virtual_faults_revert.log; then exit 1; fi
+	echo "faults revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_faults_revert.log)"
+
+C6_VIRTUAL_FAULTS_REVERT_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_VIRTUAL_FAULTS -DOSVGPU_INTERNAL_VIRTUAL_FAULTS=0 -DOSVGPU_TEST_EXPECT_VIRTUAL_FAULTS=1
+$(BUILD)/test_wddm_virtual_faults_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_FAULTS_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-faults-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-faults-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Link a real WDDM miniport image. The WDK display support library requires
