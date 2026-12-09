@@ -38,6 +38,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "wddm-same-boot-disable-enable",
     "wddm-same-boot-restart",
     "wddm-same-boot-restart-adopt",
+    // Pending native qualification on card #596.
+    "nvumd-alloc",
     // Diagnostic probe for card #586: prints the Edge GPU process DDI trace, judges only that it finished.
     "edge-gpu-trace",
     // Edge GPU-process start repro awaiting its first native capture on card #586.

@@ -11,6 +11,7 @@
 #include "osvgpu/wddm_compute_general.h"
 #include "osvgpu/wddm_compute_store_profile.h"
 #include "osvgpu/texture.h"
+#include "osvgpu/nvumd_alloc.h"
 #include "../osvgpu_rgba8_4x_resolve.h"
 #if OSVGPU_INTERNAL_TESSELLATION_DRAW
 #include "../osvgpu_tessellation_draw.h"
@@ -10797,6 +10798,9 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     NTSTATUS status;
     BOOLEAN created_resource = FALSE;
     BOOLEAN owns_backing_pages = FALSE;
+    /* NVIDIA's CUDA allocation descriptor (card #596); system: pSystemMem pages. */
+    BOOLEAN nvumd = FALSE;
+    BOOLEAN nvumd_system = FALSE;
     ULONG rpc_header[8];
     ULONGLONG rpc_indices;
     BOOLEAN rpc_poisoned;
@@ -10863,6 +10867,35 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             RtlCopyMemory(&normalized_desc,
                           allocation_info->pPrivateDriverData,
                           sizeof(normalized_desc));
+#if OSVGPU_INTERNAL_GPUMMU
+        } else if (private_magic == OSVGPU_NVUMD_SIGNATURE) {
+            /* A linear buffer of the size the descriptor names. Its pages are
+             * bound at MapApertureSegment like a section-backed surface: VidMm's
+             * own pages, or with ExistingSysMem the caller's pSystemMem pages,
+             * which VidMm probes and locks. The descriptor is not written back. */
+            unsigned char copy[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+            unsigned int kind = 0;
+            unsigned long long bytes = 0;
+            if (allocation_info->PrivateDriverDataSize != sizeof(copy) || !args->Flags.Resource)
+                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            RtlCopyMemory(copy, allocation_info->pPrivateDriverData, sizeof(copy));
+            if (osvgpu_nvumd_alloc_parse(copy, sizeof(copy), &kind, &bytes) ||
+                (bytes & (PAGE_SIZE - 1u)) != 0 ||
+                bytes > (ULONGLONG)OSVGPU_WDDM_MAX_ALLOC_PAGES * PAGE_SIZE)
+                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
+            normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
+            normalized_desc.size = sizeof(normalized_desc);
+            normalized_desc.width = (ULONG)bytes;
+            normalized_desc.height = 1;
+            normalized_desc.pitch = (ULONG)bytes;
+            normalized_desc.flags = OSVGPU_UMD_RESOURCE_BUFFER;
+            normalized_desc.allocation_bytes = (ULONG)bytes;
+            nvumd = TRUE;
+            nvumd_system = kind == OSVGPU_NVUMD_ALLOC_KIND_SYSTEM;
+            osvgpu_wddm_record_qword(L"CreateAllocationNvumdTrace",
+                ((ULONGLONG)kind << 32) | (bytes / PAGE_SIZE));
+#endif
         } else {
             return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
         }
@@ -11004,10 +11037,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * creating the resource as shared, so refusing it would protect nothing.
      * What has to hold either way is that the GPU never reaches a page the
      * driver has let go of (tests/host/allocation-paging.c). */
-    const BOOLEAN section_backed = !owns_backing_pages && args->Flags.Resource &&
+    const BOOLEAN section_backed = nvumd || (!owns_backing_pages && args->Flags.Resource &&
         desc->user_address == 0 && desc->flags == 0 &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&
-        desc->gpu_virtual_address == 0;
+        desc->gpu_virtual_address == 0);
     if (!owns_backing_pages && !section_backed &&
         (desc->user_address == 0 || desc->gpu_virtual_address != 0 ||
          desc->user_address > MAXULONGLONG - desc->allocation_bytes ||
@@ -11217,7 +11250,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     allocation->desc.gpu_virtual_address = allocation->gpu_virtual_address;
     if (primary_desc != NULL)
         primary_desc->gpu_virtual_address = allocation->gpu_virtual_address;
-    else
+    else if (!nvumd)
         ((osvgpu_umd_resource_desc *)allocation_info->pPrivateDriverData)->
             gpu_virtual_address = allocation->gpu_virtual_address;
     osvgpu_wddm_record_qword(L"CreateAllocationGpuVirtualAddressTrace",
@@ -11268,6 +11301,12 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         !allocation->desc.flags && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(allocation->desc.format)) {
         allocation->trace_id = InterlockedIncrement64(&osvgpu_wddm_allocation_trace_sequence);
         allocation->trace_flags = allocation_info->FlagsWddm2.Value;
+    }
+    /* NVIDIA's system kind: the GPU must reach the caller's own pages
+     * (after the flag block tests/host/allocation-residency.c copies). */
+    if (nvumd_system) {
+        allocation_info->FlagsWddm2.ExistingSysMem = TRUE;
+        allocation_info->FlagsWddm2.Cached = TRUE;
     }
     allocation_info->pAllocationUsageHint = NULL;
     allocation_info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
