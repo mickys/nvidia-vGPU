@@ -8,7 +8,7 @@ switches = {}
 [profile.d3d12-probe]
 description = "D3D12 probe with GPU MMU"
 risk = "kernel-submit"
-switches = { OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1 }
+switches = { OSVGPU_INTERNAL_COMPUTE_BIND = 1, OSVGPU_INTERNAL_D3D12 = 1, OSVGPU_INTERNAL_GPUMMU = 1 }
 
 [profile.d3d12-trace]
 description = "D3D12 GPU MMU trial with DDI tracing"

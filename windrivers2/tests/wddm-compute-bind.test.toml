@@ -1,0 +1,19 @@
+schema = 1
+name = "wddm-compute-bind"
+program = "test_wddm_virtual_native.exe"
+profile = "d3d12-probe"
+session = "system"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = ["--context-only"]
+expected_exit = 0
+timeout_s = 600
+risk = "kernel-submit"
+judged = ["^trace GpuVaVirtualComputeBindTrace=0xc9c000000000$", "^trace GpuVaVirtualContextStatusTrace=0x0$", "^VIRTUAL_NATIVE=CONTEXT_ONLY exit=0$", "^RESULT virtual native PASS$"]
+cards = [600]
+cold = true
+steps = []
+collectors = []

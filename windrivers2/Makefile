@@ -329,6 +329,20 @@ $(BUILD)/test_wddm_virtual_probe.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_vi
 	  $(BUILD)/c6-virtual-probe.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# The same suite with the card #600 compute bind built in (switch
+# OSVGPU_INTERNAL_COMPUTE_BIND): every virtual channel binds its compute object
+# on subchannel 1 as it is made (tests/test_wddm_virtual_cases.inc).
+.PHONY: test-wddm-virtual-compute-bind
+test-wddm-virtual-compute-bind: $(BUILD)/test_wddm_virtual_compute_bind.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_BIND_CFLAGS = $(C6_VIRTUAL_CFLAGS) -UOSVGPU_INTERNAL_COMPUTE_BIND -DOSVGPU_INTERNAL_COMPUTE_BIND=1
+$(BUILD)/test_wddm_virtual_compute_bind.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_BIND_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-bind.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-bind.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

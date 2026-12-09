@@ -95,6 +95,13 @@ static void gpu_run(const osvgpu_wddm_compute_channel *state)
     *(ULONG *)(control + OSVGPU_USERD_GPGET_OFF) = put;
 }
 
+/* GPFIFO entries a channel's setup took (card #600's compute bind). */
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+#define BIND_ENTRIES 1u
+#else
+#define BIND_ENTRIES 0u
+#endif
+
 static ULONG gp_put_of(const osvgpu_wddm_compute_channel *state)
 {
     return *(const ULONG *)((PUCHAR)state->userd_page + OSVGPU_USERD_GPPUT_OFF);
@@ -377,7 +384,7 @@ static void virtual_queued_recheck(BOOLEAN lost_reply)
           traced_value(L"VaDrainGaveUpCountTrace") == ~0ull);
     CHECK(!locks && !mutex_depth);
     fences_are(201, 201);
-    CHECK(doorbells == rung && !gp_put_of(&b->virtual_channel) &&
+    CHECK(doorbells == rung && gp_put_of(&b->virtual_channel) == BIND_ENTRIES &&
           !adapter.graphics_submit_active &&
           adapter.graphics_queue_count == 1);
     CHECK(adapter.graphics_queued_fault_fence == 202 &&
@@ -853,12 +860,31 @@ static void virtual_submission(void)
               HOST_CLASS)].hclass == OSVGPU_ADA_A);
     CHECK(traced_value(L"GpuVaVirtualContextStatusTrace") == 0 &&
           traced_value(L"GpuVaVirtualChannelStageTrace") == 10);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    /* Card #600: the compute object went onto subchannel 1 on the channel
+     * itself before the context was given out; the release landed. */
+    CHECK(a->virtual_channel.compute_bind == OSVGPU_VIRTUAL_COMPUTE_BOUND &&
+          compute_binds == 1 && gp_put_of(&a->virtual_channel) == 1 &&
+          rung_token == a->virtual_channel.work_token &&
+          traced_value(L"GpuVaVirtualComputeBindTrace") ==
+              ((ULONGLONG)OSVGPU_ADA_COMPUTE_A << 32) &&
+          traced_value(L"GpuVaVirtualComputeBindValueTrace") ==
+              ((1ull << 32) | OSVGPU_VIRTUAL_COMPUTE_PAYLOAD));
+#endif
     const ULONG made = host_calls;
     CHECK(open_context(device_a, TRUE, &other) == STATUS_SUCCESS &&
           host_calls == made);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    /* A second context on the same channel binds nothing again. */
+    CHECK(compute_binds == 1 && gp_put_of(&a->virtual_channel) == 1);
+#endif
     CHECK(osvgpu_wddm_destroy_context(other) == STATUS_SUCCESS);
     CHECK(open_context(device_b, TRUE, &context_b) == STATUS_SUCCESS);
     CHECK(b->virtual_channel.work_token != a->virtual_channel.work_token);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    CHECK(b->virtual_channel.compute_bind == OSVGPU_VIRTUAL_COMPUTE_BOUND &&
+          compute_binds == 2);
+#endif
 
     /* The commands at a VidMm address reach the GPU: the pages VidMm named,
      * through the process's own space, across a page boundary. */
@@ -866,7 +892,7 @@ static void virtual_submission(void)
     write_commands(2u * PAGE_SIZE + 0x10, 8, 0xc0de0200u);
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 101) == STATUS_SUCCESS);
     CHECK(rung_token == a->virtual_channel.work_token &&
-          gp_put_of(&a->virtual_channel) == 2 &&
+          gp_put_of(&a->virtual_channel) == BIND_ENTRIES + 2 &&
           adapter.graphics_queue[adapter.graphics_queue_head].compute_channel ==
               &a->virtual_channel);
     /* Nothing completes before the GPU has released the fence. */

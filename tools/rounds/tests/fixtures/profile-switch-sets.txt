@@ -8,7 +8,7 @@
 # default: qualification-queue/card436-d3d9-reference-r2/HANDOFF.md:28
 default|
 # d3d12-probe: runs/F02/plan8-29-native-inputs/HANDOFF.md:8
-d3d12-probe|OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1
+d3d12-probe|OSVGPU_INTERNAL_COMPUTE_BIND=1 OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1
 # d3d12-trace: qualification-queue/card29-committed-buffer-r4/evidence/package.sh:56-62
 d3d12-trace|OSVGPU_DDI_TRACE=1 OSVGPU_INTERNAL_D3D12=1 OSVGPU_INTERNAL_GPUMMU=1
 # d3d12-overlap: qualification-queue/card29-committed-buffer-r3/HANDOFF.md:89

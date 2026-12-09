@@ -177,6 +177,15 @@ enum { OSVGPU_PRE_ACCEPT = 1, OSVGPU_PRE_SELECT,
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE && !OSVGPU_INTERNAL_GPUMMU
 #error OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE needs OSVGPU_INTERNAL_GPUMMU
 #endif
+/* Card #600: a process's virtual channel binds its compute object on
+ * subchannel 1 before any context runs on it (osvgpu_wddm_bind_virtual_compute).
+ * NVIDIA's CUDA library sends compute methods there without a SET_OBJECT. */
+#ifndef OSVGPU_INTERNAL_COMPUTE_BIND
+#define OSVGPU_INTERNAL_COMPUTE_BIND 0
+#endif
+#if OSVGPU_INTERNAL_COMPUTE_BIND && !OSVGPU_INTERNAL_GPUMMU
+#error OSVGPU_INTERNAL_COMPUTE_BIND needs OSVGPU_INTERNAL_GPUMMU
+#endif
 #if OSVGPU_INTERNAL_GPUMMU
 #include "osvgpu_wddm_gpummu.inc"
 #include "osvgpu_wddm_gpuva.inc"
@@ -472,6 +481,14 @@ typedef struct osvgpu_wddm_compute_channel {
     ULONG copy_handle;
     ULONG copy_state;
     BOOLEAN copy_wanted;
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    /* Whether the channel has its compute object on subchannel 1 now
+     * (OSVGPU_VIRTUAL_COMPUTE_*). Cleared with copy_state. */
+    ULONG compute_bind;
+    ULONG compute_bind_status; /* the last bind's NTSTATUS */
+    ULONG compute_bind_value;  /* the semaphore word it read last */
+    ULONG compute_bind_polls;
+#endif
 #endif
     ULONG userd_handle;
     ULONG gpfifo_handle;
@@ -4212,6 +4229,103 @@ static NTSTATUS osvgpu_wddm_bind_virtual_copy(osvgpu_wddm_adapter *adapter,
     return status;
 }
 
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+/* The compute object on subchannel 1 (card #600). The channel's ADA_COMPUTE_A
+ * object exists from its setup (stage 8); the bind is one SET_OBJECT the
+ * driver sends on the channel itself, followed by a host semaphore release
+ * that waits for idle, into the channel's push page. The release landing is
+ * the host's completion. The channel takes no packet until then
+ * (osvgpu_wddm_virtual_channel_ready), so its ring has nothing else on it. A
+ * bind that did not complete leaves the channel unready and is not tried
+ * again until the channel is made again. Under escape_mutex, PASSIVE_LEVEL
+ * below it. */
+enum {
+    OSVGPU_VIRTUAL_COMPUTE_NONE = 0,
+    OSVGPU_VIRTUAL_COMPUTE_BOUND,
+    OSVGPU_VIRTUAL_COMPUTE_FAILED,
+};
+#define OSVGPU_VIRTUAL_COMPUTE_SUBCHANNEL 1u
+/* Clear of the virtual fence's words at 0 and 0x100. */
+#define OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET 0x200u
+#define OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET 0x300u
+#define OSVGPU_VIRTUAL_COMPUTE_PAYLOAD 0x600c0b1du
+
+static NTSTATUS osvgpu_wddm_bind_virtual_compute(osvgpu_wddm_adapter *adapter,
+    osvgpu_wddm_compute_channel *state)
+{
+    uint32_t push[2u + OSVGPU_HOST_SEMA_DWORDS];
+    uint32_t sema_entry[2], entry[2];
+    uint32_t next_put;
+    ULONG value = 0, attempt;
+    KIRQL old_irql;
+    NTSTATUS status;
+
+    if (state->compute_bind == OSVGPU_VIRTUAL_COMPUTE_BOUND)
+        return STATUS_SUCCESS;
+    if (state->compute_bind == OSVGPU_VIRTUAL_COMPUTE_FAILED)
+        return STATUS_DEVICE_NOT_READY;
+    if (state->stage != OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE ||
+        state->class_handle == 0 || state->work_token == 0 ||
+        state->userd_page == NULL || state->gpfifo_page == NULL ||
+        state->push_page == NULL || adapter->bar0 == NULL ||
+        adapter->rpc_poisoned)
+        return STATUS_DEVICE_NOT_READY;
+    const ULONGLONG value_va =
+        state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET;
+    push[0] = 0x20010000u | (OSVGPU_VIRTUAL_COMPUTE_SUBCHANNEL << 13); /* SET_OBJECT */
+    push[1] = OSVGPU_ADA_COMPUTE_A;
+    if (osvgpu_encode_graphics_fence(push + 2, sema_entry) != OSVGPU_OK ||
+        (value_va >> 32) > 0xffu ||
+        osvgpu_encode_gpfifo_entry(
+            state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET,
+            RTL_NUMBER_OF(push), entry) != OSVGPU_OK)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    push[3] = (ULONG)(value_va >> 32);
+    push[4] = (ULONG)value_va;
+    push[5] = OSVGPU_VIRTUAL_COMPUTE_PAYLOAD;
+
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &old_irql);
+    PUCHAR userd = state->userd_page;
+    const ULONG gp_get = *(volatile ULONG *)(userd + OSVGPU_USERD_GPGET_OFF);
+    const ULONG gp_put = *(volatile ULONG *)(userd + OSVGPU_USERD_GPPUT_OFF);
+    if (gp_get != gp_put || osvgpu_gpfifo_ring_reserve(gp_put, gp_get,
+            OSVGPU_CHANNEL_ENTRIES, 1, &next_put) != OSVGPU_OK) {
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+        return STATUS_DEVICE_BUSY;
+    }
+    PUCHAR page = state->push_page;
+    *(volatile ULONG *)(page + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) = 0;
+    RtlCopyMemory(page + OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, push, sizeof(push));
+    RtlCopyMemory((PUCHAR)state->gpfifo_page + (SIZE_T)gp_put * sizeof(entry),
+        entry, sizeof(entry));
+    KeMemoryBarrier();
+    *(volatile ULONG *)(userd + OSVGPU_USERD_GPPUT_OFF) = next_put;
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
+        OSVGPU_USERMODE_DOORBELL), state->work_token);
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
+
+    status = STATUS_IO_TIMEOUT;
+    for (attempt = 0; attempt < 200; ++attempt) {
+        LARGE_INTEGER delay;
+        KeMemoryBarrier();
+        value = *(volatile ULONG *)(page + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET);
+        if (value == OSVGPU_VIRTUAL_COMPUTE_PAYLOAD) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        delay.QuadPart = -100000LL; /* 10 ms; 2 s in all */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    state->compute_bind = NT_SUCCESS(status) ?
+        OSVGPU_VIRTUAL_COMPUTE_BOUND : OSVGPU_VIRTUAL_COMPUTE_FAILED;
+    state->compute_bind_status = (ULONG)status;
+    state->compute_bind_value = value;
+    state->compute_bind_polls = attempt + 1u;
+    return status;
+}
+#endif
+
 /* The process's virtual channel, in the address space the mapping layer fills.
  * `asked` and `space` report the host's answer if this asked for the space.
  * Under escape_mutex. */
@@ -4239,6 +4353,10 @@ static NTSTATUS osvgpu_wddm_setup_virtual_channel(
      * channel lacks is a channel error. */
     if (NT_SUCCESS(status) && state->copy_wanted)
         status = osvgpu_wddm_bind_virtual_copy(adapter, state);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    if (NT_SUCCESS(status))
+        status = osvgpu_wddm_bind_virtual_compute(adapter, state);
+#endif
     return status;
 }
 #endif
@@ -10376,6 +10494,9 @@ static NTSTATUS osvgpu_wddm_destroy_channel(osvgpu_wddm_process *process,
         state->stage = 5;
 #if OSVGPU_INTERNAL_GPUMMU
         state->copy_state = 0; /* the channel's objects went with it */
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        state->compute_bind = 0;
+#endif
 #endif
     }
     while (state == &process->compute &&
@@ -11831,6 +11952,12 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context)
     }
 #endif
     stage = process->virtual_channel.stage;
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+    const ULONG compute_bind = process->virtual_channel.compute_bind;
+    const ULONG compute_bind_status = process->virtual_channel.compute_bind_status;
+    const ULONG compute_bind_value = process->virtual_channel.compute_bind_value;
+    const ULONG compute_bind_polls = process->virtual_channel.compute_bind_polls;
+#endif
     refused_function = adapter->gpuva_refused_function;
     refused_result = adapter->gpuva_refused_result;
     osvgpu_wddm_escape_unlock(adapter);
@@ -11845,6 +11972,16 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context)
         osvgpu_wddm_record_qword(L"GpuVaVirtualContextStatusTrace",
                                  (ULONG)status);
         osvgpu_wddm_record_qword(L"GpuVaVirtualChannelStageTrace", stage);
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        /* Card #600: class bound on subchannel 1 and the host's completion
+         * status; 0 in the low half once the release landed. */
+        if (compute_bind != OSVGPU_VIRTUAL_COMPUTE_NONE) {
+            osvgpu_wddm_record_qword(L"GpuVaVirtualComputeBindTrace",
+                ((ULONGLONG)OSVGPU_ADA_COMPUTE_A << 32) | compute_bind_status);
+            osvgpu_wddm_record_qword(L"GpuVaVirtualComputeBindValueTrace",
+                ((ULONGLONG)compute_bind_polls << 32) | compute_bind_value);
+        }
+#endif
     }
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
     if (probed)
@@ -16629,6 +16766,9 @@ static NTSTATUS osvgpu_wddm_quiesce_scheduled_channel(osvgpu_wddm_adapter *adapt
         /* Its objects went with the channel; copy_wanted brings the copy
          * object back when the channel is made again. */
         state->copy_state = 0;
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        state->compute_bind = 0;
+#endif
 #endif
         if (state == &adapter->shared_compute)
             adapter->graphics_restore_compute = TRUE;
