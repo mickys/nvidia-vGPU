@@ -946,6 +946,24 @@ static void virtual_copy_engine(void)
 #include "test_wddm_virtual_faults.inc"
 #include "test_wddm_virtual_escapes.inc"
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+static void virtual_watched_mapping_boundaries(void)
+{
+    virtual_adapter();
+    osvgpu_wddm_process *process = new_process(0x600, FALSE);
+    vidmm_maps(process, OSVGPU_WATCH_VA_START - 2 * OSVGPU_GPUVA_PAGE_BYTES,
+               0, 2, FALSE);
+    vidmm_maps(process, OSVGPU_WATCH_VA_END, 2, 1, FALSE);
+    CHECK(adapter.mapping_history.count >= 2 && adapter.watched_mappings.count == 0);
+    vidmm_maps(process, OSVGPU_WATCH_VA_START - 3 * OSVGPU_GPUVA_PAGE_BYTES,
+               4, 4, FALSE);
+    CHECK(adapter.watched_mappings.count >= 1);
+    CHECK(adapter.watched_mappings.records[0].operation == OsGpuMap &&
+          adapter.watched_mappings.records[0].status == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, process) == STATUS_SUCCESS);
+}
+#endif
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -959,19 +977,20 @@ static void virtual_submission(void)
     /* VidMm maps the same address in two processes, to different pages. */
     vidmm_maps(paging, VIRTUAL_VA, 8, 1, FALSE);
     CHECK(!host_calls);
-    vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
-    CHECK(adapter.mapping_history.count == 1);
+    const ULONGLONG watched_va = OSVGPU_WATCH_VA_START + PAGE_SIZE;
+    vidmm_maps(a, watched_va, 0, 2, FALSE);
+    CHECK(adapter.mapping_history.count == 1 && adapter.watched_mappings.count == 1);
     const osvgpu_mapping_record *mapped = &adapter.mapping_history.records[0];
-    CHECK(mapped->operation == OsGpuMap && mapped->address == VIRTUAL_VA &&
+    CHECK(mapped->operation == OsGpuMap && mapped->address == watched_va &&
           mapped->pages == 2 && mapped->vas == a->virtual_channel.vas_handle &&
-          mapped->status == STATUS_SUCCESS);
+          mapped->status == STATUS_SUCCESS && mapped->reserved == 0);
     /* Remove this known mapping through VidMm before restoring it for
      * submission. Channel-private host mappings have a different lifetime. */
     DXGK_PTE invalid[2] = {0};
     DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE clear = {0};
     clear.hProcess = a;
-    clear.FirstPteVirtualAddress = VIRTUAL_VA;
+    clear.FirstPteVirtualAddress = watched_va;
     clear.pPageTableEntries = invalid;
     clear.NumPageTableEntries = RTL_NUMBER_OF(invalid);
     osvgpu_wddm_gpuva_leaf(&adapter, &clear);
@@ -983,9 +1002,15 @@ static void virtual_submission(void)
           unmap->memory == mapped->memory && release->memory == mapped->memory &&
           unmap->pages == 2 && release->pages == 2 &&
           unmap->status == STATUS_SUCCESS && release->status == STATUS_SUCCESS);
-    vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
+    CHECK(adapter.watched_mappings.count == 3);
+    CHECK(!memcmp(adapter.watched_mappings.records, adapter.mapping_history.records,
+                  3 * sizeof(*mapped)));
 #endif
+    vidmm_maps(a, VIRTUAL_VA, 0, 2, FALSE);
     vidmm_maps(b, VIRTUAL_VA, 2, 1, FALSE);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    CHECK(adapter.watched_mappings.count == 3);
+#endif
     CHECK(host_count(HOST_VAS) == 2 && a->virtual_channel.vas_handle &&
           a->virtual_channel.vas_handle != b->virtual_channel.vas_handle);
 
@@ -1005,6 +1030,15 @@ static void virtual_submission(void)
      * in, with a compute and a 3D object. */
     CHECK(open_context(device_a, TRUE, &context_a) == STATUS_SUCCESS &&
           context_a->virtual_process == a);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    CHECK(adapter.channel_bindings.count == 1);
+    const osvgpu_channel_binding *binding = adapter.channel_bindings.records;
+    CHECK(binding->ordinal == 1 && binding->channel == a->virtual_channel.channel_handle &&
+          binding->work_token == a->virtual_channel.work_token &&
+          binding->tsg == a->virtual_channel.tsg_handle && binding->reserved == 0 &&
+          binding->context_share == a->virtual_channel.share_handle &&
+          binding->vas == adapter.watched_mappings.records[0].vas);
+#endif
     CHECK(a->virtual_channel.stage == OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE);
     CHECK(host_objects[host_expect(a->virtual_channel.tsg_handle,
               HOST_TSG)].vas == a->virtual_channel.vas_handle);
@@ -1514,11 +1548,15 @@ static void virtual_submission(void)
     CHECK(host_objects[host_expect(a_range, HOST_RANGE)].vas == a_vas);
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
     const ULONG old_maps = mapping_exports, old_fences = fence_exports;
+    expected_export_adapter = &adapter;
+    const ULONG old_watched = watched_exports, old_bindings = binding_exports;
     const ULONG before_export = host_calls;
 #endif
     CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
     CHECK(mapping_exports == old_maps + 1 && fence_exports == old_fences + 1);
+    expected_export_adapter = NULL;
+    CHECK(watched_exports == old_watched + 1 && binding_exports == old_bindings + 1);
     CHECK(host_calls == before_export);
 #endif
     CHECK(osvgpu_wddm_destroy_context(ordinary_a) == STATUS_SUCCESS);
@@ -1614,6 +1652,9 @@ static void virtual_submission(void)
          "virtual memory object and its space stay at the host; the process "
          "record stays only with a virtual channel");
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT
+    virtual_watched_mapping_boundaries();
+#endif
     virtual_running_counts();
 #if OSVGPU_INTERNAL_GPUVA_OVERLAP_PROBE
     virtual_overlap_probe();

@@ -194,6 +194,11 @@ static void virtual_connections(void)
     CHECK(open_connections_context(device, &two) == STATUS_SUCCESS);
     CHECK(host_count(HOST_CHANNEL) == 2 && compute_binds == binds + 2u &&
           traced_value(L"GpuVaNvumdConnectionsTrace") == (1ull << 32));
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    CHECK(adapter.channel_bindings.count == 2);
+    CHECK(adapter.channel_bindings.records[1].channel == other_channel(two, 0)->channel_handle &&
+          adapter.channel_bindings.records[1].vas == p->virtual_channel.vas_handle);
+#endif
     connections_route(p, two, 2, 11);
 
     /* The default eight: seven more channels, all in the process's TSG. */
