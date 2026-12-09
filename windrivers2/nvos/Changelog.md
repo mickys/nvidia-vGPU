@@ -1,6 +1,22 @@
+## Offline CUDA fault review complete (card #607) (2026-12-09T13:33:22Z)
+
+Main commit 751c6b5b6 passed gate-20261209T131926Z-2a88a4b1 on tree 53e3948212a33fde3ec58acacdfd4f732d83df86. The offline reviews identified no demonstrated defect and changed no code.
+
+Host map flags: OSVGPU_MAP_DMA_FLAGS=0x8110 leaves bit 31 (NVOS46_FLAGS_DEFER_TLB_INVALIDATION) clear. The offline review found that public R535 tag 535.104.05 maps, then flushes and invalidates on the non-deferred path. The deployed 535.309.01 behavior remains unverified.
+
+Fail-closed checks: osvgpu_wddm_virtual_space_follows (osvgpu_wddm_virtual.inc:110) checks rpc_poisoned and gpuva.failure at admission (:155) and queued start (:316). A host leaf failure hidden by the UPDATE_PAGE_TABLE DDI still blocks submit. The evidence gives no basis for adding a blind FLUSH_TLB or forwarding PDEs.
+
+Residency: c03 #104 called MakeResident with CantTrimFurther=1 and returned PENDING with fence 0x1b7b. This rules out a skipped MakeResident call. The #104 allocation identity and the fence #106 waited on remain unverified because the trace captured pointers only.
+
+Ordering: residency and map share paging queue 0x40000140. WDDM 2.x holds dependent work until the monitored fence is signaled, and the fixed-map RPC waits for the RM reply. The review found no demonstrated ordering defect. Copy-engine translation visibility at fault time remains unconfirmed.
+
+The offline evidence is exhausted. The cause of Xid 31 (CE0 FAULT_PDE at 0x500c1a000) remains undetermined. The remaining discriminator would be a native run that drives copy-engine translation with v2 tracing. That run remains on hold because it would deliberately reproduce a host MMU fault. Full CUDA testing remains on hold and cuda-compute remains blocked. The exit-marker fix is in a separate gate.
+
+[NVIDIA public R535 tag 535.104.05](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/535.104.05) · [Microsoft WDDM device paging queues](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/device-paging-queues)
+
 ## Mapping-only CUDA run failed on the missing exit marker (card #607) (2026-12-09T13:20:14Z)
 
-The scheduler recorded run-20261209T132014Z-2b7a31bb on c02 as FAIL because exit_line_ok=false: the EXIT 0 marker was missing. The guest exited 0 and all three judged lines matched. The slot was not quarantined, and X01 reported no host Xid. The worker is correcting the exit marker. No retry was requested.
+The scheduler recorded run-20261209T132014Z-2b7a31bb on c02 as FAIL because exit_line_ok=false: the EXIT 0 marker was missing. The guest exited 0 and all three judged lines matched. The slot was not quarantined, and X01 reported no host Xid. The exit-marker fix is in a separate gate. No retry was requested.
 
 The stopped copy matched the slot disk SHA-256 (174cfc8ae42b47d9b5c20a31d9b7080aea1d74b6a8d8fdfc79c8bc96d9e79d7b) and passed qemu-img check. The copy is retained on Edi at /mnt/vgpu/evidence/607-run-20261209T132014Z-2b7a31bb/. The Parameters export is tmp/runs/run-20261209T132014Z-2b7a31bb/recovery/params-stopped.reg (SHA-256 7c6a0a02b8c77c4a2258dccace05d273f4639d017199a741a7afe1ebdac405ef).
 
@@ -8,13 +24,13 @@ The worker decoded 32 contiguous 64 KiB maps covering exactly 2 MiB, all with st
 
 Offline c03 trace review: #103 resource 0x40000b80 owns allocation 0x40000bc0. #119 DestroyAllocation2 destroys it successfully, after the fill. #118 frees [0x05000000, 0x09000000), disjoint from the destination. Between #105 map and #107 submit, #106 is a wait. The UMD requested no destruction before the fill. GPU timing, residency trimming and the c02 allocation lifetime remain unverified.
 
-The worker is assigned to compare fault run c7523fcb with mapping-only run 2b7a31bb offline. Full CUDA testing stays on hold and cuda-compute remains blocked.
+The offline comparison is complete. See the #607 offline review for the findings. Full CUDA testing stays on hold and cuda-compute remains blocked.
 
 Retained evidence: tmp/runs/run-20261209T132014Z-2b7a31bb/result.json, evidence/tests/cuda-mapping/stdout.txt and judged.txt, recovery/actions.log, recovery/stopped-read.log and recovery/params-stopped.reg, plus tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log for the older c03 trace.
 
 ## Mapping-only CUDA paging diagnostic (card #607) (`751c6b5b6`, 2026-12-09T15:19:07+02:00)
 
-Merged queue #607/12, tree d8a3c778, with accepted review d8a3c778/1 and passing gate gate-20261209T130236Z-0d9b5895. Main-tree gate gate-20261209T131926Z-2a88a4b1 was running when this entry was prepared. The test allocates, makes resident and maps the 2 MiB watched range, waits on the paging fence from the CPU, and tears down the context. It issues no submit and performs no write through the mapping.
+Merged queue #607/12, tree d8a3c778, with accepted review d8a3c778/1 and passing gate gate-20261209T130236Z-0d9b5895. Main-tree gate gate-20261209T131926Z-2a88a4b1 passed. The test allocates, makes resident and maps the 2 MiB watched range, waits on the paging fence from the CPU, and tears down the context. It issues no submit and performs no write through the mapping.
 
 ## Watched GPU VA mappings and virtual channel binding diagnostics (card #607) (`86e696c4e`, 2026-12-09T14:44:15+02:00)
 
