@@ -1,3 +1,13 @@
+## CUDA context creation reached; module load failed (card #607) (2026-12-09T09:04:06Z)
+
+Diagnostic native failure. run-20261209T090406Z-9bf0a066 on c02 ran cuda-compute with nvumd-probe on main tree 199afa18. The fixture was verified in two osvgpu-wddm DriverStore directories. cuInit, cuDeviceGet, cuCtxCreate and cuCtxGetCurrent each returned 0, reaching native CUDA context creation on OSVGPU for the first time. cuModuleLoadData and cuCtxDestroy both returned 709. No kernel launched. Follow-up #607-5 investigates a narrow RM unsupported reply for the 0x83de debugger allocation seen in the earlier trace, with no host RPC or new class allocation. The test reported EXIT 1 and the result recorded no quarantine. X01 confirmed c02 was shut off.
+
+Retained evidence in tmp/runs/run-20261209T090406Z-9bf0a066: result.json (verdict, tree, profile and exit), evidence/tests/cuda-compute/stdout.txt (fixture and CUDA return codes), and evidence/tests/cuda-compute/precondition.json (driver Code 0).
+
+## Managed install ISO limit raised to 256 MiB (card #607) (`0929c650b`, 2026-12-09T10:48:11+02:00)
+
+The managed install ISO bound rose from 64 MiB to 256 MiB in the client and Edi host. Queue #607/4 (tree dbe2d8fe) passed gate-20261209T083448Z-071f67ef; R607m accepted review dbe2d8fe/1. Tool 129cf377 was deployed and serve restarted. Merged tree 199afa18 passed gate-20261209T085216Z-02d67e5e. Earlier c02 run run-20261209T083106Z-1a6723ec stopped at media staging because its 172,025,856-byte ISO exceeded the old cap. The test did not run.
+
 ## Native CUDA compute test with pinned support files (card #607) (`de8e19d1c`, 2026-12-09T10:30:48+02:00)
 
 The cuda-compute test runs in the system session with nvumd-probe. It stages the four pinned support files, copies and verifies nvcubins.bin in every osvgpu-wddm DriverStore folder, runs a real CUDA kernel, and checks its readback against host-computed input + 7. Queue #607/3 (tree 1e81dd38) passed gate-20261209T081441Z-5346f007 with toolchain 485a71a2. R607t accepted review 1e81dd38/1. Native validation is pending. Attempt run-20261209T083106Z-1a6723ec stopped at media staging with an invalid artifact install ISO entry before the test ran.
