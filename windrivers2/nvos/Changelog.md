@@ -10,17 +10,17 @@ The probe started at 21:07:40.434 UTC on its second attempt. At 21:07:42.028752 
 
 Two read-only live registry reads agree. The second guest export was taken after the probe exited. An independent coordinator read used a disk copy taken while c03 was running. Both reads establish which records were present. Neither establishes that an unrecorded event did not occur.
 
-The driver accepted 11 virtual packets (GpuVaVirtualSubmitTrace=0xb). Packets 1–10 each retired within about 1.9 ms. At guest 21:07:42.541 UTC, 73 ms after packet 10 retired, the driver logged 64 unmaps of the watched range at 0x500c00000. Its busy-unmap counter was zero and the trace shows no packet at the head at that event.
+The driver accepted 11 virtual packets (GpuVaVirtualSubmitTrace=0xb). Packet 5 completed earlier copy-engine fills into the watched range while it was mapped. After packet 10 retired and the vendor library issued five DestroyAllocation2 calls, the driver logged 64 watched unmap and release operations at 21:07:42.541 UTC on the guest clock (ordinals 1353–1416, range starting at 0x500c00000). The busy-unmap counter was zero and the trace shows an empty packet head.
 
-The driver accepted packet 11 (fence 0x1032) at guest 21:07:42.566 UTC. The packet never retired. The driver marked it overdue after five seconds and recorded Reset at 21:08:52.702 UTC, followed by ResetFree and SpaceClose. The probe log ends with a hung submit and EXIT 4.
+About 25 ms later, at guest 21:07:42.566 UTC, the driver accepted packet 11 (probe submit #132, fence 0x1032). Its own copy-engine fill targets 0x500c1a200 for 0x50000 bytes. The Xid fault address, 0x5_00c1a000, is the fill’s first page. The trace matches the fault to that fill. Packet 11 never retired, went overdue five seconds later and was reset. The probe log ends with hung submit #132 and EXIT 4.
 
-The measured unmap occurred after the driver had retired the previous packet and before it accepted the next one, refuting path A (unmapping while a packet is busy in the driver’s view). The FAULT_PDE virtual write and the timing fit path B (the driver reports fence completion while the copy engine is still working, then unmaps the range). Hardware completion before the unmap remains unverified.
+The unmap preceded packet 11 and occurred with no packet busy, refuting path A. The open defect is why the range was unmapped before the library finished using it. The library submitted a fill after destroying the allocations and after the driver unmapped the range. The c02 stopped export for run-20261209T105023Z-c7523fcb matches the c03 submit, fault, error and mapping counters, supporting the same failure sequence on c02.
 
-The driver worker is implementing a fence-completion fix. It requires a queue submission, independent review and a passing gate for kernel-submit risk before any native run.
+The #607 note at 21:24:36 UTC withdrew path B and cancelled the proposed fence-completion fix. No driver fix is in the queue.
 
 c03 remains running and quarantined. The tools’ permission layer refused both the coordinator’s virsh shutdown and the lane’s rounds child stop. Neither route will be retried. Shutdown requires the owner’s own command or a permission rule. The Xid hold remains in place for full CUDA runs, and cuda-compute remains blocked.
 
-The #607 note at 21:20:47 UTC summarizes the trace. In tmp/runs/spike594/601/evidence/partc607/, after-exit/params-after-exit.reg has SHA-256 4ce00f5bdb9e5f82a890a7caf87312acde1be54765139a5bd679137d01d3e1ba, and after-stop/params-livecopy.reg has SHA-256 6c1ed2f842950390bfd4ba0f5cb75d8187749172a0f490feb09e1b4272861df1. See after-exit/decode/decode-busy.txt, after-stop/decode/decode-busy.txt, after-exit/probe-status.txt, after-exit/probe-stdout.txt, after-stop/actions.log, journal-run.txt, and tmp/runs/R607k3-review/findings.md.
+The #607 note at 21:20:47 UTC summarizes the trace. In tmp/runs/spike594/601/evidence/partc607/, after-exit/params-after-exit.reg has SHA-256 4ce00f5bdb9e5f82a890a7caf87312acde1be54765139a5bd679137d01d3e1ba, and after-stop/params-livecopy.reg has SHA-256 6c1ed2f842950390bfd4ba0f5cb75d8187749172a0f490feb09e1b4272861df1. See after-exit/RESULT.md, after-exit/trace.log, after-exit/decode/decode-watch.txt, after-exit/decode/decode-busy.txt, after-stop/decode/decode-busy.txt, after-exit/probe-status.txt, after-exit/probe-stdout.txt, after-stop/actions.log, journal-run.txt, and tmp/runs/R607k3-review/findings.md.
 
 ## Busy-unmap and virtual packet timing traces (card #607) (`d0ac917f8`, 2026-12-09T22:22:45+02:00)
 
@@ -42,7 +42,7 @@ The capture ran at 19:34 UTC after install run run-20261209T192702Z-c4b2a881. Th
 
 Measured: the vendor library maps the range, issues a GPU wait on the map fence, then attempts the fill submit. All 32 host maps covering the 2 MiB range completed before the fill packet. The capture rules out chunk construction and submit-before-map as explanations for this sequence.
 
-Leading inference: packet 11 stalls and the five-second overdue path tears down the mapping while channel 0xb still has copy-engine work. Xid 31 landed 11–12 seconds after test start in both c02 boots. The unmap timing and outstanding copy work remain unmeasured.
+The later c03 diagnostic traced the watched unmap and the faulting fill. See the c03 busy-trace result above.
 
 The next proposed change is KMD tracing only: GpuVaUnmapWhileBusyTrace, per-packet accept, start and retire times, and the first overdue and teardown times. It must pass gate, queue and review before one c03 native run under the stop rules. The Xid hold on full CUDA runs remains in place and cuda-compute remains blocked.
 

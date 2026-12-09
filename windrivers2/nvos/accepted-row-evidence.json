@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c03 reproduced Xid 31 on channel 0xb (CE0, FAULT_PDE virtual write at 0x5_00c1a000). Two post-exit live registry reads agree on 11 accepted packets. The driver logged 64 unmaps of the watched range after packet 10 retired and before packet 11 was accepted. Packet 11 never retired and the probe exited 4 after a hung submit. The trace refutes unmapping while a packet was busy in the driver’s view. Early fence completion fits the evidence and remains an inference. A fence-completion fix is in development. c03 remains running and quarantined. The Xid hold remains in place and cuda-compute remains blocked.",
+      "description": "c03 reproduced Xid 31 on channel 0xb (CE0, FAULT_PDE virtual write at 0x5_00c1a000). Two live reads agree on 11 accepted packets. The trace matches the fault to packet 11’s own copy-engine fill, submitted about 25 ms after the driver unmapped the watched range following five DestroyAllocation2 calls. No packet was busy at the unmap. The open defect is why the range was unmapped while the library still used it. Path B was withdrawn and no driver fix is queued. c03 remains running and quarantined. The Xid hold remains in place and cuda-compute remains blocked.",
       "carry": {
         "after": null,
         "order": 14,
