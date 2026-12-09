@@ -1,3 +1,11 @@
+## Mapping diagnostic reports its exit status to the runner (card #607) (`bb1af9f9d`, 2026-12-09T15:40:48+02:00)
+
+Queue #607/13 (71cde407, tree d271cf6e) passed gate-20261209T132726Z-d0ff22cd, and review d271cf6e/1 was accepted. Main bb1af9f9d (tree 82ab09db82f59783863e5b6841efdb3824ffe3e4) passed gate-20261209T134107Z-88fa1ccd. Every path now ends with EXIT <code>, with EXIT 1 on failure. This satisfies the final-line rule in rounds-core verdict.rs:62–65. Test behavior is unchanged and the manifest change is comments only.
+
+No cuda-mapping rerun is planned. For any future run, check GpuVaVirtualCopyEngineTrace because internal bind setup may create a C7B5 object. The context teardown export precedes the later unmap, and the 10-second wait timeout prints no message.
+
+The Xid 31 cause remains undetermined. The native discriminator is on hold. Full CUDA testing and cuda-compute remain blocked.
+
 ## Offline CUDA fault review complete (card #607) (2026-12-09T13:33:22Z)
 
 Main commit 751c6b5b6 passed gate-20261209T131926Z-2a88a4b1 on tree 53e3948212a33fde3ec58acacdfd4f732d83df86. The offline reviews identified no demonstrated defect and changed no code.
@@ -10,13 +18,13 @@ Residency: c03 #104 called MakeResident with CantTrimFurther=1 and returned PEND
 
 Ordering: residency and map share paging queue 0x40000140. WDDM 2.x holds dependent work until the monitored fence is signaled, and the fixed-map RPC waits for the RM reply. The review found no demonstrated ordering defect. Copy-engine translation visibility at fault time remains unconfirmed.
 
-The offline evidence is exhausted. The cause of Xid 31 (CE0 FAULT_PDE at 0x500c1a000) remains undetermined. The remaining discriminator would be a native run that drives copy-engine translation with v2 tracing. That run remains on hold because it would deliberately reproduce a host MMU fault. Full CUDA testing remains on hold and cuda-compute remains blocked. The exit-marker fix is in a separate gate.
+The offline evidence is exhausted. The cause of Xid 31 (CE0 FAULT_PDE at 0x500c1a000) remains undetermined. The remaining discriminator would be a native run that drives copy-engine translation with v2 tracing. That run remains on hold because it would deliberately reproduce a host MMU fault. Full CUDA testing remains on hold and cuda-compute remains blocked. The exit-marker fix merged as bb1af9f9d and passed its main gate.
 
 [NVIDIA public R535 tag 535.104.05](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/535.104.05) · [Microsoft WDDM device paging queues](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/device-paging-queues)
 
 ## Mapping-only CUDA run failed on the missing exit marker (card #607) (2026-12-09T13:20:14Z)
 
-The scheduler recorded run-20261209T132014Z-2b7a31bb on c02 as FAIL because exit_line_ok=false: the EXIT 0 marker was missing. The guest exited 0 and all three judged lines matched. The slot was not quarantined, and X01 reported no host Xid. The exit-marker fix is in a separate gate. No retry was requested.
+The scheduler recorded run-20261209T132014Z-2b7a31bb on c02 as FAIL because exit_line_ok=false: the EXIT 0 marker was missing. The guest exited 0 and all three judged lines matched. The slot was not quarantined, and X01 reported no host Xid. The exit-marker fix merged as bb1af9f9d and passed its main gate. No retry was requested.
 
 The stopped copy matched the slot disk SHA-256 (174cfc8ae42b47d9b5c20a31d9b7080aea1d74b6a8d8fdfc79c8bc96d9e79d7b) and passed qemu-img check. The copy is retained on Edi at /mnt/vgpu/evidence/607-run-20261209T132014Z-2b7a31bb/. The Parameters export is tmp/runs/run-20261209T132014Z-2b7a31bb/recovery/params-stopped.reg (SHA-256 7c6a0a02b8c77c4a2258dccace05d273f4639d017199a741a7afe1ebdac405ef).
 
