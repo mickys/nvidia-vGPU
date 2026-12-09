@@ -13,9 +13,12 @@
 //
 // For both the descriptor must come back unchanged (the library reads it after
 // the call) and the miniport's CreateAllocationNvumdTrace must name the kind
-// and page count. Then three descriptors must be refused: a size that is not
-// page aligned, an unknown kind, and a 32 MiB size (over the 4096-page buffer
-// limit; the library's 32 MiB push buffer hits this, see the card).
+// and page count. Then the library's default push buffer (card #602):
+//
+//   32mib     kind 0x01000000, 32 MiB (8192 pages), pSystemMem = own pages
+//
+// Then three descriptors must be refused: a size that is not page aligned, an
+// unknown kind, and 32 MiB + 4 KiB (one page over the 8192-page limit).
 //
 // Needs a miniport built with OSVGPU_INTERNAL_GPUMMU=1 (profile d3d12-probe).
 // No context and no submission: nothing reaches the GPU.
@@ -154,10 +157,11 @@ void destroy(const session &s, D3DKMT_HANDLE resource, D3DKMT_HANDLE allocation,
 }
 
 // One accepted case: create, check the descriptor and the trace, map, make resident, destroy.
-bool accepted_case(const session &s, const char *name, uint32_t kind, void *system_memory)
+bool accepted_case(const session &s, const char *name, uint32_t kind, void *system_memory,
+    unsigned long long bytes = two_mib)
 {
     unsigned char d[OSVGPU_NVUMD_ALLOC_DESC_BYTES], sent[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
-    build_descriptor(d, kind, two_mib);
+    build_descriptor(d, kind, bytes);
     std::memcpy(sent, d, sizeof(d));
     D3DKMT_HANDLE resource = 0, allocation = 0;
     if (create(s, d, system_memory, resource, allocation) != STATUS_SUCCESS || !allocation) {
@@ -170,14 +174,14 @@ bool accepted_case(const session &s, const char *name, uint32_t kind, void *syst
     ok = ok && unchanged;
     unsigned long long trace = 0;
     const bool traced = read_trace(L"CreateAllocationNvumdTrace", trace);
-    const unsigned long long want = (static_cast<unsigned long long>(kind) << 32) | (two_mib / 4096u);
+    const unsigned long long want = (static_cast<unsigned long long>(kind) << 32) | (bytes / 4096u);
     std::printf("nvumd case=%s trace=0x%llx want=0x%llx\n", name, traced ? trace : 0ull, want);
     ok = ok && traced && trace == want;
 
     D3DDDI_MAPGPUVIRTUALADDRESS map{};
     map.hPagingQueue = s.paging_queue;
     map.hAllocation = allocation;
-    map.SizeInPages = two_mib / 4096u;
+    map.SizeInPages = bytes / 4096u;
     map.Protection.Write = 1;
     NTSTATUS status = report("MapGpuVirtualAddress", D3DKMTMapGpuVirtualAddress(&map));
     const bool mapped = (status == STATUS_SUCCESS || status == STATUS_PENDING) &&
@@ -202,7 +206,7 @@ bool accepted_case(const session &s, const char *name, uint32_t kind, void *syst
         D3DKMT_FREEGPUVIRTUALADDRESS free_va{};
         free_va.hAdapter = s.adapter;
         free_va.BaseAddress = map.VirtualAddress;
-        free_va.Size = two_mib;
+        free_va.Size = bytes;
         if (report("FreeGpuVirtualAddress", D3DKMTFreeGpuVirtualAddress(&free_va)) != STATUS_SUCCESS)
             ok = false;
     }
@@ -272,7 +276,7 @@ int main()
         queue.hDevice = s.device;
         queue.Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
         void *system_memory = VirtualAlloc(nullptr, two_mib, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        void *large_memory = VirtualAlloc(nullptr, 16u * two_mib, MEM_RESERVE | MEM_COMMIT,
+        void *large_memory = VirtualAlloc(nullptr, 16u * two_mib + 4096u, MEM_RESERVE | MEM_COMMIT,
             PAGE_READWRITE);
         if (system_memory && large_memory &&
             report("CreatePagingQueue", D3DKMTCreatePagingQueue(&queue)) == STATUS_SUCCESS) {
@@ -284,8 +288,11 @@ int main()
             ok = refused_case(s, "unaligned", OSVGPU_NVUMD_ALLOC_KIND_DEVICE, two_mib + 0x800u,
                 nullptr) && ok;
             ok = refused_case(s, "kind", 0x1234u, two_mib, nullptr) && ok;
-            ok = refused_case(s, "32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, 16ull * two_mib,
-                large_memory) && ok;
+            std::memset(large_memory, 0x5a, 16u * two_mib + 4096u);
+            ok = accepted_case(s, "32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM, large_memory,
+                16ull * two_mib) && ok;
+            ok = refused_case(s, "over32mib", OSVGPU_NVUMD_ALLOC_KIND_SYSTEM,
+                16ull * two_mib + 4096u, large_memory) && ok;
             code = ok ? 0 : 1;
             D3DDDI_DESTROYPAGINGQUEUE destroy_queue{};
             destroy_queue.hPagingQueue = s.paging_queue;
