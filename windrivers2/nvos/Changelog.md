@@ -1,3 +1,17 @@
+## CUDA limit RM control receives an in-band reply (card #607) (`d8f407e7a`, 2026-12-10T01:28:13+02:00)
+
+Main merged queue 607/18 (commit 3145889b, tree 03158562915d0ec441a811e28c0a5c5ca455a284) as d8f407e7a. RM control 0x00809909 (NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL) in the exact run-2 form now returns NT STATUS_SUCCESS with RM NOT_SUPPORTED (0x56) at offset +0x40.
+
+The public NVIDIA open-gpu-kernel-modules 535.98 Device export table lacks this command, so resControlLookup returns NOT_SUPPORTED. Whether the closed 539.72 driver or the host RM would give the same reply remains unverified. Run 3 tests whether the in-band reply lets CUDA continue. That result can show how CUDA handles NOT_SUPPORTED on this stack, while the closed RM reply remains an inference.
+
+Independent reviewer R607x accepted 03158562/1. Queue gate gate-20261209T231159Z-97a4f037 passed all 12 suites. Non-blocking findings: the match leaves the +0x30 and +0x34 handles unchecked and accepts any device on the adapter. The refused-control trace also runs in default builds. Size near-misses are covered by the unit test only.
+
+The nvumd-probe artifact deea04ee was verified against queue tree 03158562 and driver SHA-256 prefix ada9a807. R607k9 accepted kit d7ad0bb0. The c02 lane permit lane-c02-607f was minted at 23:28:23 UTC on December 9 (01:28 Bucharest time on December 10) for one partd607 run 3. Spike received GO. The native result is pending.
+
+c03 remains running and quarantined after its Xid at 21:07:42 UTC and needs the owner to shut it down. The X01 token expired at 20:56:49 UTC. cuda-compute remains blocked pending cuCtxCreate=0.
+
+Retained evidence includes tmp/state/reviews/03158562915d0ec441a811e28c0a5c5ca455a284/1.json, tmp/runs/gate-20261209T231159Z-97a4f037/result.json, the deea04ee artifact manifest, and the run-3 admission in tmp/runs/COORD-PT/LOG.md.
+
 ## c02 verifies the 1 GiB aperture and reaches the next CUDA blocker (card #607) (2026-12-09T23:01:24Z)
 
 c02 Part D run 2 used queue tree cd8ee22a0b55bb8d4056fc863e07db14da8441f6, merged as c02c948ca, and nvumd-probe artifact a872604d7617049c00479f4ca90e9ac7dd54622b1962b4c57b7ef3d5cc283a22. Install job run-20261209T225002Z-971e4c71 passed.
@@ -8,7 +22,7 @@ The host journal check for 22:50:00–23:01:23 UTC returned 0 and found zero new
 
 The worker traced the next context-creation blocker to escape #204, an RM control (0x0500002b) of size 0x45. It carries command 0x00809909 on the device handle with a one-byte parameter set to 1. The worker decoded it using the public NVIDIA 535 headers as class 0x0080, category PERF_LEGACY_NON_PRIVILEGED, with parameter NvBool bCudaLimit in NV0080_CTRL_PERF_CUDA_LIMIT_CONTROL_PARAMS. The driver has no reply-table entry and returns 0xc000000d. The vendor library then tears down the context.
 
-The worker is preparing queue 607/18 with an exact-form reply based on the public handler source, a revert control, and a trace of the last refused RM control. Review and a build come before a run-3 kit delta review and one more c02 run.
+The exact-form reply merged as d8f407e7a. The c02 run-3 result is pending.
 
 c03 needs owner action. The coordinator token has expired and needs owner renewal, so merged main still needs a gate. cuda-compute remains blocked pending cuCtxCreate=0.
 
