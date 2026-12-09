@@ -102,6 +102,21 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
         return STATUS_INVALID_PARAMETER;
     if (state == NULL || !osvgpu_wddm_virtual_channel_ready(state))
         return STATUS_DEVICE_NOT_READY;
+    /* Entries 1.. of a routed packet go to the context's other channels,
+     * one each; channel 0 takes entry 0 and the fence (card #603). */
+    ULONG others = 0;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    osvgpu_wddm_nvumd_connections *block = packet->connections;
+    uint32_t other_put[OSVGPU_NVUMD_CONTEXT_MAX_OTHERS];
+    if (block != NULL) {
+        if (count != 1u + block->count || block->count != block->others)
+            return STATUS_INVALID_PARAMETER;
+        others = block->count;
+    }
+    for (ULONG k = 0; k < others; ++k)
+        if (!osvgpu_wddm_virtual_channel_ready(&block->extra[k]))
+            return STATUS_DEVICE_NOT_READY;
+#endif
     /* A queued packet was checked when it was accepted, and the space may have
      * stopped following VidMm since. It must not run then. SubmitCommandVirtual
      * has returned for it, so this takes the queued-fault path, not the
@@ -122,6 +137,8 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
     fence_push[1] = (ULONG)(value_va >> 32);
     fence_push[2] = (ULONG)value_va;
     const ULONG entry_count = commands[0].bytes != 0 ? count : 0;
+    if (others != 0 && entry_count == 0)
+        return STATUS_INVALID_PARAMETER;
     for (ULONG i = 0; i < entry_count; ++i) {
         if (osvgpu_encode_gpfifo_entry(commands[i].address,
                 commands[i].bytes / sizeof(ULONG), command_entries[i]) != OSVGPU_OK)
@@ -132,14 +149,41 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
     const ULONG gp_get = *(volatile ULONG *)(userd + OSVGPU_USERD_GPGET_OFF);
     ULONG gp_put = *(volatile ULONG *)(userd + OSVGPU_USERD_GPPUT_OFF);
     if (osvgpu_gpfifo_ring_reserve(gp_put, gp_get, OSVGPU_CHANNEL_ENTRIES,
-            entry_count + 1u, &next_put) != OSVGPU_OK)
+            entry_count - others + 1u, &next_put) != OSVGPU_OK)
         return STATUS_DEVICE_BUSY;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    /* Room on every channel before any of them is written. */
+    for (ULONG k = 0; k < others; ++k) {
+        const PUCHAR other_userd = block->extra[k].userd_page;
+        if (osvgpu_gpfifo_ring_reserve(
+                *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPPUT_OFF),
+                *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPGET_OFF),
+                OSVGPU_CHANNEL_ENTRIES, 1u, &other_put[k]) != OSVGPU_OK)
+            return STATUS_DEVICE_BUSY;
+    }
+    /* Each other connection's entry ends with its release, which entry 0
+     * acquires; so channel 0's fence follows all of them. */
+    for (ULONG k = 0; k < others; ++k) {
+        osvgpu_wddm_compute_channel *other = &block->extra[k];
+        PUCHAR other_userd = other->userd_page;
+        const ULONG put =
+            *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPPUT_OFF);
+        RtlCopyMemory((PUCHAR)other->gpfifo_page +
+            (SIZE_T)put * sizeof(ULONGLONG), command_entries[1u + k],
+            sizeof(command_entries[0]));
+        KeMemoryBarrier();
+        *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPPUT_OFF) = other_put[k];
+        KeMemoryBarrier();
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)adapter->bar0 +
+            OSVGPU_USERMODE_DOORBELL), other->work_token);
+    }
+#endif
     PUCHAR push = state->push_page;
     *(volatile ULONG *)(push + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET) = 0;
     RtlCopyMemory(push + OSVGPU_WDDM_VIRTUAL_FENCE_PUSH_OFFSET, fence_push,
         sizeof(fence_push));
     PUCHAR ring = state->gpfifo_page;
-    for (ULONG i = 0; i < entry_count; ++i) {
+    for (ULONG i = 0; i < entry_count - others; ++i) {
         RtlCopyMemory(ring + (SIZE_T)gp_put * sizeof(ULONGLONG),
             command_entries[i], sizeof(command_entries[i]));
         gp_put = (gp_put + 1u) % OSVGPU_CHANNEL_ENTRIES;
@@ -218,6 +262,9 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     }};
     ULONG count = 1;
     BOOLEAN nvumd = FALSE;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    osvgpu_wddm_nvumd_connections *routed = NULL;
+#endif
     /* NVIDIA's user-mode library (card #597) passes Commands = 1 and its
      * GPFIFO entry list in the private data, which starts with NVDA. */
     const UINT private_size = args->DmaBufferUmdPrivateDataSize;
@@ -234,11 +281,27 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
         if (count == 0)
             return OSVGPU_VIRTUAL_REFUSE_RANGE;
         /* Entry 0 waits for semaphores the other connections' entries
-         * release; on our one channel that never completes. */
+         * release; on one channel that never completes. With the context's
+         * other channels (card #603) entry k runs on channel k. */
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+        const osvgpu_wddm_nvumd_connections *block = context->connections;
+        if (connections != 1 && (block == NULL ||
+                block->count != block->others ||
+                connections != 1u + block->others)) {
+            ++adapter->gpuva_nvumd_multi_refusals;
+            return OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS;
+        }
+        for (ULONG k = 0; connections != 1 && k < block->count; ++k)
+            if (!osvgpu_wddm_virtual_channel_ready(&block->extra[k]))
+                return OSVGPU_VIRTUAL_REFUSE_CHANNEL;
+        if (connections != 1 && !args->Flags.NullRendering)
+            routed = context->connections;
+#else
         if (connections != 1) {
             ++adapter->gpuva_nvumd_multi_refusals;
             return OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS;
         }
+#endif
         if (args->Flags.NullRendering) {
             commands[0].bytes = 0;
             count = 1;
@@ -278,6 +341,9 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     packet->dma_epoch = 0; /* no allocation list: a free waits for it */
     packet->skipped_fence = 0;
     packet->frame = (osvgpu_wddm_post_frame){0};
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    packet->connections = routed;
+#endif
     RtlCopyMemory(packet->dma, commands, packet->dma_bytes);
     ++adapter->graphics_queue_count;
     if (adapter->graphics_queue_count > adapter->graphics_queue_high_water)
@@ -292,6 +358,10 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     adapter->graphics_last_submitted_fence = packet->fence_id;
     InterlockedExchange64(&adapter->graphics_last_accepted_packet,
                           osvgpu_wddm_packet_breadcrumb(packet));
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    if (routed != NULL)
+        ++adapter->gpuva_nvumd_routed;
+#endif
     return 0;
 }
 

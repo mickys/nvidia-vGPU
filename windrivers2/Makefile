@@ -375,6 +375,39 @@ $(BUILD)/test_wddm_virtual_nvumd_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_
 	  $(BUILD)/c6-virtual-nvumd-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# The NVDA suite with the card #603 switch on
+# (OSVGPU_INTERNAL_NVUMD_CONNECTIONS): a CUDA context's other connections get
+# channels in the process's TSG, and an NVDA packet's entry k runs on channel k
+# (tests/test_wddm_virtual_connections.inc).
+.PHONY: test-wddm-virtual-connections
+test-wddm-virtual-connections: $(BUILD)/test_wddm_virtual_connections.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_CONNECTIONS_INPUTS = $(C6_VIRTUAL_INPUTS) tests/test_wddm_virtual_connections.inc include/osvgpu/nvumd_context.h include/osvgpu/nvumd_record.h
+C6_VIRTUAL_CONNECTIONS_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_CONNECTIONS -DOSVGPU_INTERNAL_NVUMD_CONNECTIONS=1
+$(BUILD)/test_wddm_virtual_connections.exe: $(C6_VIRTUAL_CONNECTIONS_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_CONNECTIONS_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-connections.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-connections.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Its revert control: the kernel built with the switch off and the cases
+# expecting it on. It must fail at the first case that needs another channel.
+.PHONY: test-wddm-virtual-connections-revert
+test-wddm-virtual-connections-revert: $(BUILD)/test_wddm_virtual_connections_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_connections_revert.log 2>&1; then \
+	  echo "revert control passed: the connection cases do not detect the switch"; exit 1; fi
+	grep -q '^nvumd connections: two-connection context' $(BUILD)/test_wddm_virtual_connections_revert.log
+	if grep -q '^nvumd connections cases passed' $(BUILD)/test_wddm_virtual_connections_revert.log; then exit 1; fi
+	echo "connections revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_connections_revert.log)"
+
+C6_VIRTUAL_CONNECTIONS_REVERT_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_CONNECTIONS -DOSVGPU_INTERNAL_NVUMD_CONNECTIONS=0 -DOSVGPU_TEST_EXPECT_NVUMD_CONNECTIONS=1
+$(BUILD)/test_wddm_virtual_connections_revert.exe: $(C6_VIRTUAL_CONNECTIONS_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_CONNECTIONS_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-connections-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-connections-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

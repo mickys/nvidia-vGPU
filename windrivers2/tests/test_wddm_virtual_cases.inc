@@ -824,6 +824,8 @@ static void virtual_copy(void)
 #include "test_wddm_virtual_probe_cases.inc"
 #endif
 
+#include "test_wddm_virtual_connections.inc"
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -1451,6 +1453,9 @@ static void virtual_submission(void)
     virtual_overlap_probe();
 #endif
     virtual_copy();
+#if OSVGPU_TEST_EXPECT_NVUMD_CONNECTIONS
+    virtual_connections();
+#endif
     virtual_host = FALSE;
     puts("WDDM virtual submission: a running virtual packet still counts for "
          "the free wait passed");

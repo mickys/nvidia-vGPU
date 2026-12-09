@@ -283,43 +283,60 @@ static UINT resolve_doorbells, resolve_expected[3] = {0, 1, 0};
 static UINT published;
 #if OSVGPU_INTERNAL_GPUMMU
 static ULONG rung_token;
+/* Every virtual doorbell's token, by doorbell count (card #603). */
+static ULONG rung_log[64];
 #endif
 #if OSVGPU_INTERNAL_COMPUTE_BIND
 /* Card #600: the stand-in GPU runs a channel's compute bind (SET_OBJECT of
  * ADA_COMPUTE_A on subchannel 1, then a release) when its doorbell rings with
  * the bind as the newest GPFIFO entry, and counts the binds it ran. */
 static UINT compute_binds;
+static BOOLEAN stand_in_bind_on(osvgpu_wddm_compute_channel *state, ULONG token)
+{
+    if (state->work_token != token || state->push_page == NULL)
+        return FALSE;
+    const ULONG *words = (const ULONG *)((PUCHAR)state->push_page +
+        OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET);
+    const ULONG put = *(volatile ULONG *)((PUCHAR)state->userd_page +
+        OSVGPU_USERD_GPPUT_OFF);
+    const ULONG *last = (const ULONG *)state->gpfifo_page +
+        2u * ((put + OSVGPU_CHANNEL_ENTRIES - 1u) % OSVGPU_CHANNEL_ENTRIES);
+    uint32_t entry_words[2];
+    CHECK(osvgpu_encode_gpfifo_entry(state->push_gpu_va +
+        OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, 7, entry_words) == OSVGPU_OK);
+    if (state->compute_bind != OSVGPU_VIRTUAL_COMPUTE_NONE ||
+        last[0] != entry_words[0] || last[1] != entry_words[1])
+        return TRUE;
+    CHECK(words[0] == 0x20012000u && words[1] == 0xc9c0u &&
+          words[3] == (ULONG)((state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) >> 32) &&
+          words[4] == (ULONG)(state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) &&
+          words[5] == OSVGPU_VIRTUAL_COMPUTE_PAYLOAD && !(words[6] & (1u << 20)));
+    *(volatile ULONG *)((PUCHAR)state->push_page +
+        OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) = OSVGPU_VIRTUAL_COMPUTE_PAYLOAD;
+    *(volatile ULONG *)((PUCHAR)state->userd_page +
+        OSVGPU_USERD_GPGET_OFF) = put; /* the entry is consumed */
+    ++compute_binds;
+    return TRUE;
+}
 static void stand_in_compute_bind(ULONG token)
 {
     for (PLIST_ENTRY entry = adapter.gpuva_processes.Flink;
          entry != &adapter.gpuva_processes; entry = entry->Flink) {
         osvgpu_wddm_process *process =
             CONTAINING_RECORD(entry, osvgpu_wddm_process, gpuva_link);
-        osvgpu_wddm_compute_channel *state = &process->virtual_channel;
-        if (state->work_token != token || state->push_page == NULL)
-            continue;
-        const ULONG *words = (const ULONG *)((PUCHAR)state->push_page +
-            OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET);
-        const ULONG put = *(volatile ULONG *)((PUCHAR)state->userd_page +
-            OSVGPU_USERD_GPPUT_OFF);
-        const ULONG *last = (const ULONG *)state->gpfifo_page +
-            2u * ((put + OSVGPU_CHANNEL_ENTRIES - 1u) % OSVGPU_CHANNEL_ENTRIES);
-        uint32_t entry_words[2];
-        CHECK(osvgpu_encode_gpfifo_entry(state->push_gpu_va +
-            OSVGPU_VIRTUAL_COMPUTE_PUSH_OFFSET, 7, entry_words) == OSVGPU_OK);
-        if (state->compute_bind != OSVGPU_VIRTUAL_COMPUTE_NONE ||
-            last[0] != entry_words[0] || last[1] != entry_words[1])
+        if (stand_in_bind_on(&process->virtual_channel, token))
             return;
-        CHECK(words[0] == 0x20012000u && words[1] == 0xc9c0u &&
-              words[3] == (ULONG)((state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) >> 32) &&
-              words[4] == (ULONG)(state->push_gpu_va + OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) &&
-              words[5] == OSVGPU_VIRTUAL_COMPUTE_PAYLOAD && !(words[6] & (1u << 20)));
-        *(volatile ULONG *)((PUCHAR)state->push_page +
-            OSVGPU_VIRTUAL_COMPUTE_VALUE_OFFSET) = OSVGPU_VIRTUAL_COMPUTE_PAYLOAD;
-        *(volatile ULONG *)((PUCHAR)state->userd_page +
-            OSVGPU_USERD_GPGET_OFF) = put; /* the entry is consumed */
-        ++compute_binds;
-        return;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+        /* A CUDA context's other channels (card #603). */
+        for (PLIST_ENTRY link = process->nvumd_connections.Flink;
+             link != &process->nvumd_connections; link = link->Flink) {
+            osvgpu_wddm_nvumd_connections *block = CONTAINING_RECORD(link,
+                osvgpu_wddm_nvumd_connections, link);
+            for (ULONG k = 0; k < block->count; ++k)
+                if (stand_in_bind_on(&block->extra[k], token))
+                    return;
+        }
+#endif
     }
 }
 #endif
@@ -328,6 +345,7 @@ static void doorbell(ULONG token)
 #if OSVGPU_INTERNAL_GPUMMU
     if (virtual_host) {
         rung_token = token;
+        rung_log[doorbells % RTL_NUMBER_OF(rung_log)] = token;
         ++doorbells;
 #if OSVGPU_INTERNAL_COMPUTE_BIND
         stand_in_compute_bind(token);
