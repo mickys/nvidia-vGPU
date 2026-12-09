@@ -1,10 +1,22 @@
+## Stopped-guest registry recovery after the second CUDA Xid 31 (card #607) (2026-12-09T12:05:38Z)
+
+After the owner approved a graceful ACPI shutdown, c02 shut off at 12:05:38 UTC. The stopped overlay copy at /mnt/vgpu/evidence/607-run-20261209T105023Z-c7523fcb/disk-stopped-copy.qcow2 matched the source SHA-256 (78b64f954ab4c227e7a19c5e669dace2603d0878e6fdd0fdcfe2d59ab6672329) and passed qemu-img check.
+
+virt-win-reg read 882 values from HKLM\SYSTEM\ControlSet001\Services\osvgpu-wddm\Parameters (Select\Current=1). It recovered GpuVaMappingHistoryTrace (version 1, record size 0x38) and GpuVaFenceHistoryTrace (version 1, record size 0x30), both with PersistStatus=0. The earlier live-copy read could only see values already present in the host-visible image. The stopped copy contains both histories and other GpuVaVirtual values.
+
+GpuVaVirtualSubmitTrace=11 and GpuVaVirtualFaultTrace=1, indicating one head past deadline with zero channel errors reported by that trace. GpuVaVirtualCopyEngineTrace=0xffffffff00000000 records no CE instance bound. This makes the #606 CE-bind lead less likely and leaves the fault cause open.
+
+The coordinator released the c02 quarantine. c02 remains shut off. The #607 worker will decode the histories. Native CUDA work stays paused, and cuda-compute remains blocked.
+
+Retained evidence in tmp/runs/run-20261209T105023Z-c7523fcb/recovery: actions.log, params-stopped.reg (SHA-256 60d532fe261c5c876e9d5e70750a3ef76ac29204877351aa4dfaa671108bafde) and stopped-read-summary.txt. The quarantine release is recorded in tmp/state/audit.jsonl.
+
 ## Repeat CUDA Xid 31 during context creation (card #607) (2026-12-09T10:53:02Z)
 
 Native incident 2. run-20261209T105023Z-c7523fcb quarantined c02 while running cuda-compute on queue tree 5f5e92be with nvumd-probe. At 10:53:02 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE on a virtual write at 0x5_00c1a000. Streamed output verified the fixtures and recorded cuInit=0 and cuDeviceGet=0. The last marker entered cuCtxCreate_v2, with no return. The earlier diagnostic reached cuCtxCreate=0 and then error 709 at module load. X01 reported the host GPU idle afterwards, with no other Xid.
 
-Managed child stop was refused because c02 was quarantined. The guest remained running. The read-only live overlay copy at /mnt/vgpu/evidence/607-run-20261209T105023Z-c7523fcb/ has SHA-256 7619552355619d71162408e2d315e4c8ab3f4929e61c24a8242d1713c9861e8d. virt-win-reg selected ControlSet001 (Select Current=1) and exported 849 osvgpu-wddm Parameters values (params-live.reg SHA-256 fc418e006f9f3b7282e83a09a7109c13ae434c05f5446d8de7441e3c43688163). GpuVaMappingHistoryTrace, GpuVaFenceHistoryTrace, any PersistStatus values and any GpuVaVirtual-prefixed values were not found in a live copy. The stopped-guest registry remains unverified.
+Managed child stop was refused because c02 was quarantined. The guest remained running. The read-only live overlay copy at /mnt/vgpu/evidence/607-run-20261209T105023Z-c7523fcb/ has SHA-256 7619552355619d71162408e2d315e4c8ab3f4929e61c24a8242d1713c9861e8d. virt-win-reg selected ControlSet001 (Select Current=1) and exported 849 osvgpu-wddm Parameters values (params-live.reg SHA-256 fc418e006f9f3b7282e83a09a7109c13ae434c05f5446d8de7441e3c43688163). GpuVaMappingHistoryTrace, GpuVaFenceHistoryTrace, any PersistStatus values and any GpuVaVirtual-prefixed values were not found in a live copy. The stopped-guest follow-up recovered the histories.
 
-CUDA and nvumd-probe native work is stopped. c02 remains quarantined and running pending the owner decision on a clean shutdown for a stopped-guest registry read. cuda-compute remains blocked.
+CUDA and nvumd-probe native work is stopped. c02 was quarantined and running at the time of this live copy. The stopped-guest recovery records the subsequent shutdown and quarantine release. cuda-compute remains blocked.
 
 Retained evidence in tmp/runs/run-20261209T105023Z-c7523fcb: result.json, evidence/host/journal.txt, evidence/tests/cuda-compute/stdout.txt, and recovery/actions.log, recovery/child-stop.json, recovery/domstate-after-stop.txt, recovery/params-live.reg and recovery/reg-read.log.
 
