@@ -1,10 +1,24 @@
+## Repeat CUDA Xid 31 during context creation (card #607) (2026-12-09T10:53:02Z)
+
+Native incident 2. run-20261209T105023Z-c7523fcb quarantined c02 while running cuda-compute on queue tree 5f5e92be with nvumd-probe. At 10:53:02 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE on a virtual write at 0x5_00c1a000. Streamed output verified the fixtures and recorded cuInit=0 and cuDeviceGet=0. The last marker entered cuCtxCreate_v2, with no return. The earlier diagnostic reached cuCtxCreate=0 and then error 709 at module load. X01 reported the host GPU idle afterwards, with no other Xid.
+
+Managed child stop was refused because c02 was quarantined. The guest remained running. The read-only live overlay copy at /mnt/vgpu/evidence/607-run-20261209T105023Z-c7523fcb/ has SHA-256 7619552355619d71162408e2d315e4c8ab3f4929e61c24a8242d1713c9861e8d. virt-win-reg selected ControlSet001 (Select Current=1) and exported 849 osvgpu-wddm Parameters values (params-live.reg SHA-256 fc418e006f9f3b7282e83a09a7109c13ae434c05f5446d8de7441e3c43688163). GpuVaMappingHistoryTrace, GpuVaFenceHistoryTrace, any PersistStatus values and any GpuVaVirtual-prefixed values were not found in a live copy. The stopped-guest registry remains unverified.
+
+CUDA and nvumd-probe native work is stopped. c02 remains quarantined and running pending the owner decision on a clean shutdown for a stopped-guest registry read. cuda-compute remains blocked.
+
+Retained evidence in tmp/runs/run-20261209T105023Z-c7523fcb: result.json, evidence/host/journal.txt, evidence/tests/cuda-compute/stdout.txt, and recovery/actions.log, recovery/child-stop.json, recovery/domstate-after-stop.txt, recovery/params-live.reg and recovery/reg-read.log.
+
+## Mapping and fence histories for CUDA diagnostics (card #607) (`b8acbc34d`, 2026-12-09T12:49:07+02:00)
+
+Observation only, in nvumd-probe. Version 1 bounded rings record GPU virtual address mapping lifetimes and fence targets. The timeout worker and context teardown persist GpuVaMappingHistoryTrace and GpuVaFenceHistoryTrace under HKLM\SYSTEM\CurrentControlSet\Services\osvgpu-wddm\Parameters, with flush and PersistStatus values. Review returned #607/8 because the mapping trace was compiled out of every replay. Review 5f5e92be/1 accepted #607/9, which passed gate-20261209T103509Z-d341f3b2. Main tree 9c5b93b0 passed gate-20261209T104927Z-69b6e892.
+
 ## CUDA compute run quarantined after Xid 31 (card #607) (2026-12-09T09:45:05Z)
 
 Native failure. run-20261209T094147Z-71f863e2 on c02 ran cuda-compute with nvumd-probe on queue tree 75ea8321. The scheduler quarantined the run and exited 5. At 09:45:05 UTC the host journal recorded Xid 31 on channel 0xb, CE0 HUBCLIENT_CE1, with FAULT_PDE ACCESS_TYPE_VIRT_WRITE at 0x5_00c1a000. The test produced no stdout before the fault. The effect of the debugger reply on the earlier module-load error 709 remains unknown.
 
 Offline lead from the older c03 trace: #105 mapped 0x200 pages at 0x500c00000 guest-side, and #107 requested an 8-byte CE fill to 0x500c1a000. The fault suggests the CE channel may lack that mapping in its address space. The #606 CE bind is an unconfirmed lead.
 
-X01 reviewed the incident as a per-channel fault and released the c02 quarantine after confirming the host GPU was idle and healthy, the control window was clean, and no further Xid appeared. X01 confirmed c02 was shut off. CUDA and nvumd-probe native work remains paused. The next permitted native step is one observation-only cuda-compute trace run on c02 after an accepted review.
+X01 reviewed the incident as a per-channel fault and released the c02 quarantine after confirming the host GPU was idle and healthy, the control window was clean, and no further Xid appeared. X01 confirmed c02 was shut off. CUDA and nvumd-probe native work remains paused. The approved observation-only follow-up is recorded in the second Xid 31 incident.
 
 Retained evidence: tmp/runs/run-20261209T094147Z-71f863e2/result.json, evidence/host/journal.txt and evidence/tests/cuda-compute/stdout.txt in that run, the c02 quarantine-release entry in tmp/state/audit.jsonl, and tmp/runs/spike594/601/evidence/partb605-m1/run-1/trace.log lines 724 and 788.
 
