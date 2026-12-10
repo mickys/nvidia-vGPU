@@ -172,6 +172,7 @@ struct osvgpu_spirv_compute {
  * byte-range meaning is retained for buffer records. */
 #define OSVGPU_SPIRV_COMPUTE_IMAGE 4u
 #define OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC 8u
+#define OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER 16u
 #define OSVGPU_SPIRV_COMPUTE_READ 1u
 #define OSVGPU_SPIRV_COMPUTE_WRITE 2u
 #define OSVGPU_SPIRV_COMPUTE_DYNAMIC_ADDRESS 1u
@@ -251,6 +252,10 @@ OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_graphics_sampled(
  * storage-buffer store. Uses the existing program ownership contract. */
 /* Initialize size/abi and native.program.size/abi. See the compute profile
  * specification before consuming the returned code or metadata. */
+/* SM5.0 compute token stream with R32_UINT typed UAVs. */
+OSVGPU_COMPILER_API int osvgpu_compiler_compile_d3d11_compute(
+    const uint32_t *tokens, uint32_t count, struct osvgpu_spirv_compute_profile *,
+    char *error, uint32_t error_bytes);
 OSVGPU_COMPILER_API int osvgpu_compiler_compile_spirv_compute_profile(
     const struct osvgpu_spirv_request *, struct osvgpu_spirv_compute_profile *,
     char *, uint32_t);

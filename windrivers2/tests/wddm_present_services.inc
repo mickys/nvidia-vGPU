@@ -14,6 +14,9 @@ static BOOLEAN fail_free_backing_once;
 static unsigned vsync_lock_depth;
 static int fast_mutex_depth;
 static ULONGLONG reported_primary_address;
+/* All runtime callbacks in this fixture run in one simulated caller. */
+#undef PsGetCurrentProcess
+#define PsGetCurrentProcess() ((PEPROCESS)(ULONG_PTR)17)
 #define PsGetCurrentProcessId() ((HANDLE)(ULONG_PTR)17)
 #define PsGetCurrentThreadId() ((HANDLE)(ULONG_PTR)23)
 static unsigned setup_calls, owned_calls, external_calls, published;
@@ -170,10 +173,27 @@ static void probe_external(PMDL mdl, KPROCESSOR_MODE mode, LOCK_OPERATION operat
 static ULONGLONG pool[44][128];
 static unsigned pool_count;
 
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+/* These diagnostic exports share one scratch buffer, one copy at a time. */
+static union {
+    osvgpu_mapping_history mappings;
+    osvgpu_binding_history bindings;
+    osvgpu_submit_history submits;
+} trace_copy;
+#define is_trace_copy(pointer) ((const void *)(pointer) == (const void *)&trace_copy)
+#else
+#define is_trace_copy(pointer) FALSE
+#endif
+
 static PVOID allocate_pool(SIZE_T bytes)
 {
     if (bytes == sizeof(va_export_copy))
         return va_export_allocation_fails ? NULL : &va_export_copy;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+    if (bytes == sizeof(trace_copy.mappings) || bytes == sizeof(trace_copy.bindings) ||
+        bytes == sizeof(trace_copy.submits))
+        return &trace_copy;
+#endif
     CHECK(pool_count < RTL_NUMBER_OF(pool) && bytes <= sizeof(pool[0]));
     return pool[pool_count++];
 }
@@ -230,6 +250,7 @@ static void free_owned_mdl(PMDL mdl);
 #define ExFreePool(mdl) free_owned_mdl(mdl)
 #define ExFreePoolWithTag(pointer, tag) do { \
     CHECK(pointer); \
+    if (is_trace_copy(pointer)) break; \
     if ((tag) == OSVGPU_WDDM_ALLOCATION_TAG) ++allocation_frees; \
     else { CHECK((tag) == OSVGPU_WDDM_RESOURCE_TAG); ++resource_frees; } \
 } while (0)

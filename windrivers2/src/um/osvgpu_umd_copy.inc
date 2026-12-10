@@ -100,13 +100,23 @@ static HRESULT osvgpu_copy_rectangle(const struct osvgpu_copy_view *sv,
     return S_OK;
 }
 
+struct osvgpu_copy_timing {
+    LONGLONG begin, lock_ticks, copy_ticks;
+    BOOL staging_gpu;
+};
+
 /* CPU fallback copies use blocking runtime locks on the real allocations. Submitting prior
  * work before locking preserves GPU->CPU->GPU ordering; no copy is deferred
  * to a later Map (which would incorrectly observe subsequent source writes). */
-static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
+static HRESULT osvgpu_copy_impl(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
-    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT whole_chain)
+    osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT whole_chain,
+    struct osvgpu_copy_timing *timing)
 {
+    LONGLONG trace_start = dst && src && dst->usage == D3D10_DDI_USAGE_STAGING &&
+        src->usage == D3D10_DDI_USAGE_DEFAULT && !linear_chain && !whole_chain &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) ? timing->begin : 0;
+    LARGE_INTEGER before_lock, after_lock, after_copy, after_unlock, frequency;
     D3DDDICB_LOCK src_lock = {0}, dst_lock = {0};
     D3DDDICB_UNLOCK unlock = {0};
     D3DKMT_HANDLE locked[2];
@@ -120,31 +130,36 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     if (!device || !src || !dst || src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->mapped || dst->mapped ||
         src->texture_1d != dst->texture_1d ||
-        ((src->desc.flags | dst->desc.flags) &
-         OSVGPU_UMD_RESOURCE_D24S8_4X) ||
+        osvgpu_depth_samples(src->desc.flags) > 1 || osvgpu_depth_samples(dst->desc.flags) > 1 ||
         z ||
         (!stencil_stage && (src->format == DXGI_FORMAT_R24G8_TYPELESS ||
                             src->desc.format != dst->desc.format)) ||
         dst->usage == D3D10_DDI_USAGE_IMMUTABLE || dst->usage > D3D10_DDI_USAGE_STAGING)
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    /* The R32_UINT image carries a four-byte color backing descriptor. */
+    if ((src->format == DXGI_FORMAT_R32_UINT || dst->format == DXGI_FORMAT_R32_UINT) &&
+        src->format != dst->format)
+        return E_INVALIDARG;
+#endif
     if (box && (box->left >= box->right || box->top >= box->bottom ||
                 box->front >= box->back)) return S_OK;
     const BOOL depth = ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_DEPTH) != 0;
     struct osvgpu_mip_level depth_layout;
     struct osvgpu_mip_layout linear_layout;
     UINT linear_texel = 0;
-    const BOOL color_4x = (src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_RGBA8_4X;
-    if (color_4x) {
+    const UINT samples = osvgpu_color_samples(src->desc.flags);
+    const BOOL color_msaa = samples > 1 || osvgpu_color_samples(dst->desc.flags) > 1;
+    if (color_msaa) {
         /* MSAA CopySubresourceRegion copies the entire subresource with a
          * null box. Both private allocations use the same sample layout. */
         if (!device->qualify_rgba8_4x || box || x || y || src_sub || dst_sub ||
-            src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
-            dst->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+            samples == 1 || src->desc.flags != dst->desc.flags ||
             src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
             src->desc.pitch != dst->desc.pitch ||
             src->desc.allocation_bytes != dst->desc.allocation_bytes ||
-            !osvgpu_rgba8_4x_backing_matches(src->desc.width, src->desc.height,
-                src->desc.pitch, src->desc.allocation_bytes))
+            !osvgpu_color_msaa_backing_matches(src->desc.format, src->desc.width, src->desc.height,
+                src->desc.pitch, src->desc.allocation_bytes, samples))
             return E_INVALIDARG;
     } else if (stencil_stage) {
         if (linear_chain || whole_chain || box || x || y ||
@@ -237,11 +252,70 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         !(src->desc.flags | dst->desc.flags) && !sv.tiled && !dv.tiled;
     const BOOL linear_pitches = !(((sv.tiled ? 0 : sv.pitch) | (dv.tiled ? 0 : dv.pitch)) %
         OSVGPU_TWOD_PITCH_ALIGNMENT);
+#if OSVGPU_INTERNAL_FAST_READBACK
+    /* Queue a snapshot now, while the source is owned by the caller. VidMm
+     * orders the two allocation references; a subsequent staging Map locks
+     * the destination and observes its write fence (including DONOTWAIT). */
+    if (device->gpu_color_copy && device->context_created && device->adapter &&
+        (device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY) &&
+        src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_STAGING &&
+        dst->map_flags == D3D10_DDI_CPU_ACCESS_READ && dst->pixels &&
+        !src_sub && !dst_sub && !linear_chain && !whole_chain && !depth && !stencil_stage &&
+        !src->texture_1d && !src->linear_mip_count && !dst->linear_mip_count &&
+        !dst->desc.flags && (!src->desc.flags || src->desc.flags == tiled) &&
+        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && linear_pitches &&
+        src->desc.width <= 65535 && src->desc.height <= 65535 &&
+        dst->desc.width <= 65535 && dst->desc.height <= 65535) {
+        /* ResourceCopyRegion passes its validated rectangle here too. Both
+         * paths submit before returning, while the source still belongs to
+         * this frame. */
+        const LONGLONG submit_begin = osvgpu_upload_sample(timing->begin);
+        status = osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
+        if (SUCCEEDED(status)) {
+            timing->copy_ticks = osvgpu_upload_sample(submit_begin) - submit_begin;
+            timing->staging_gpu = TRUE;
+            return status;
+        }
+        /* Prior work was submitted above. Only this rejected packet could
+         * still be pending. Never replay it after the CPU fallback. A shared
+         * allocation can lack an aperture mapping even after a residency retry. */
+        osvgpu_cancel_render_for_allocation(device, dst->allocation);
+        if (status != E_INVALIDARG && status != DXGI_ERROR_UNSUPPORTED) return status;
+    }
+#endif
     if (linear_pitches && !linear_chain && !whole_chain && !depth && OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->desc.format) && device->gpu_color_copy && device->context_created &&
         (primaries || (sv.tiled != dv.tiled && (src->desc.flags | dst->desc.flags) == tiled)) &&
         !src_sub && !dst_sub && sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
         src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT)
         return osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
+#if OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+    /* Capture clients retain a frame in their own DEFAULT texture before
+     * releasing it to DXGI. Queue the read and write as allocation references
+     * while the frame is owned, using the existing linear BGRA 2D packet. */
+    if (linear_pitches && !linear_chain && !whole_chain && !depth &&
+        !src_sub && !dst_sub && !src->texture_1d &&
+        !src->linear_mip_count && !dst->linear_mip_count &&
+        !src->desc.flags && !dst->desc.flags && !sv.base && !dv.base &&
+        sv.pitch == src->desc.pitch && dv.pitch == dst->desc.pitch &&
+        src->desc.format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+        src->usage == D3D10_DDI_USAGE_DEFAULT && dst->usage == D3D10_DDI_USAGE_DEFAULT &&
+        (src->pitch_origin == OSVGPU_PITCH_OPEN_UMD ||
+         src->pitch_origin == OSVGPU_PITCH_OPEN_STANDARD ||
+         src->pitch_origin == OSVGPU_PITCH_OPEN_PRIMARY) &&
+        dst->pitch_origin == OSVGPU_PITCH_CREATE && dst->pixels &&
+        !dst->presentable && !dst->scanout_primary && !dst->misc_flags &&
+        device->gpu_color_copy && device->context_created && device->adapter &&
+        (device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY)) {
+        status = osvgpu_submit_color_copy(device, src, dst, left, top, x, y, width, height);
+        if (SUCCEEDED(status))
+            return status;
+        /* An opened surface can lack a usable GPU mapping. Retire only the
+         * refused submission before the synchronized CPU fallback. */
+        osvgpu_cancel_render_for_allocation(device, dst->allocation);
+        if (status != E_INVALIDARG && status != DXGI_ERROR_UNSUPPORTED)
+            return status;
+    }
+#endif
     /* From linear texels the CPU can read without a lock into a texture the
      * GPU has been given: queue the copy rather than wait for it. */
     if (!linear_chain && !whole_chain && !depth && !stencil_stage && !same &&
@@ -261,12 +335,16 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     osvgpu_trace_status("379 copy lock src gpu_referenced", src->gpu_referenced);
     osvgpu_trace_status("379 copy lock dst gpu_referenced", dst->gpu_referenced);
 #endif
+    if (trace_start && !QueryPerformanceCounter(&before_lock)) trace_start = 0;
+    LONGLONG copy_begin = 0;
     src_lock.hAllocation = src->allocation;
     src_lock.Flags.LockEntire = TRUE; src_lock.Flags.ReadOnly = !same;
     if (osvgpu_cpu_owned(src)) {
         src_lock.pData = src->pixels;
     } else {
+        const LONGLONG lock_begin = osvgpu_upload_sample(timing->begin);
         status = device->callbacks->pfnLockCb(device->runtime_device.handle, &src_lock);
+        timing->lock_ticks = osvgpu_upload_sample(lock_begin) - lock_begin;
         if (FAILED(status)) return status;
         locked[locks++] = src_lock.hAllocation;
     }
@@ -280,16 +358,20 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         if (osvgpu_cpu_owned(dst)) {
             dst_lock.pData = dst->pixels;
         } else {
+            const LONGLONG lock_begin = osvgpu_upload_sample(timing->begin);
             status = device->callbacks->pfnLockCb(device->runtime_device.handle, &dst_lock);
+            timing->lock_ticks += osvgpu_upload_sample(lock_begin) - lock_begin;
             if (FAILED(status)) goto release;
             locked[locks++] = dst_lock.hAllocation;
         }
         if (!dst_lock.pData) { status = E_FAIL; goto release; }
     }
+    if (trace_start && !QueryPerformanceCounter(&after_lock)) trace_start = 0;
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_bgra_read(L"copy-cpu", src, dst, src_lock.hAllocation,
         src_sub, NULL, 0, 0);
 #endif
+    copy_begin = osvgpu_upload_sample(timing->begin);
     if (linear_chain) {
         for (UINT slice = 0; slice < src->linear_array_size; ++slice) {
             const SIZE_T slice_base = (SIZE_T)slice * linear_layout.bytes;
@@ -302,7 +384,7 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
                 }
             }
         }
-    } else if (color_4x) {
+    } else if (color_msaa) {
         memcpy(dst_lock.pData, src_lock.pData, src->desc.allocation_bytes);
     } else if (depth && !stencil_stage) {
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
@@ -321,12 +403,28 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         status = osvgpu_copy_rectangle(&sv, &dv, src_lock.pData, dst_lock.pData,
             left, top, x, y, width, height);
     }
+    if (trace_start && !QueryPerformanceCounter(&after_copy)) trace_start = 0;
 release:
+    if (copy_begin)
+        timing->copy_ticks = osvgpu_upload_sample(copy_begin) - copy_begin;
     /* Release every successful lock, including successful locks with NULL
      * mappings and failures of the second lock. Keep the first failure. */
     unlock.NumAllocations = locks; unlock.phAllocations = locked;
     released = locks ?
         device->callbacks->pfnUnlockCb(device->runtime_device.handle, &unlock) : S_OK;
+    if (trace_start && SUCCEEDED(status) && SUCCEEDED(released) &&
+        QueryPerformanceCounter(&after_unlock) && QueryPerformanceFrequency(&frequency)) {
+        WCHAR line[320];
+        int length = _snwprintf(line, ARRAYSIZE(line),
+            L"osvgpu-readback-cpu-v1 qpc_hz=%lld prepare_ticks=%lld lock_ticks=%lld "
+            L"copy_ticks=%lld unlock_ticks=%lld locks=%u origin=%u tiled=%u src_pitch=%u dst_pitch=%u",
+            frequency.QuadPart, before_lock.QuadPart - trace_start,
+            after_lock.QuadPart - before_lock.QuadPart, after_copy.QuadPart - after_lock.QuadPart,
+            after_unlock.QuadPart - after_copy.QuadPart, locks, (UINT)src->pitch_origin,
+            (UINT)sv.tiled, sv.pitch, dv.pitch);
+        if (length > 0 && (UINT)length < ARRAYSIZE(line))
+            EventWriteString(osvgpu_present_trace_handle, 4, OSVGPU_UPLOAD_KEYWORD, line);
+    }
     if (stencil_stage)
         dst->stencil_snapshot_valid = SUCCEEDED(status) && SUCCEEDED(released);
     return FAILED(status) ? status : released;
@@ -336,11 +434,11 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
     osvgpu_umd_resource *dst, UINT dst_sub, UINT x, UINT y, UINT z,
     osvgpu_umd_resource *src, UINT src_sub, const D3D10_DDI_BOX *box, BOOL linear_chain, UINT whole_chain)
 {
-    const LONGLONG begin = osvgpu_upload_begin();
+    struct osvgpu_copy_timing timing = { .begin = osvgpu_upload_begin() };
     const BOOL dst_used = dst && dst->gpu_referenced, src_used = src && src->gpu_referenced;
     const UINT64 gpu_copies = device ? device->gpu_copies : 0;
-    const HRESULT status = osvgpu_copy_untimed(device, dst, dst_sub, x, y, z, src, src_sub,
-        box, linear_chain, whole_chain);
+    const HRESULT status = osvgpu_copy_impl(device, dst, dst_sub, x, y, z, src, src_sub,
+        box, linear_chain, whole_chain, &timing);
 #if OSVGPU_DDI_TRACE
     if (dst && src)
         osvgpu_trace_opened_write(1, dst,
@@ -348,11 +446,13 @@ static HRESULT osvgpu_copy_now(osvgpu_umd_device *device,
             box ? (UINT)(box->bottom - box->top) : src->desc.height,
             device && device->gpu_copies != gpu_copies);
 #endif
-    if (begin && dst && src)
-        osvgpu_upload_end(begin, device && device->gpu_copies != gpu_copies ? "copy-gpu" : "copy",
+    if (timing.begin && dst && src)
+        osvgpu_upload_end_timed(timing.begin, timing.staging_gpu ? "copy-stage-gpu" :
+            device && device->gpu_copies != gpu_copies ? "copy-gpu" : "copy",
             dst, dst_used, src, src_used,
             box ? (UINT)(box->right - box->left) : src->desc.width,
-            box ? (UINT)(box->bottom - box->top) : src->desc.height, status);
+            box ? (UINT)(box->bottom - box->top) : src->desc.height, status,
+            timing.lock_ticks, timing.copy_ticks);
     return status;
 }
 
@@ -379,6 +479,7 @@ static void APIENTRY osvgpu_copy_region(D3D10DDI_HDEVICE h,
     D3D10DDI_HRESOURCE src, UINT src_sub, const D3D10_DDI_BOX *box)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(h);
+    if (device && device->predicate_skip) return;
     osvgpu_umd_resource *destination = osvgpu_resource_from_handle(dst);
     if (destination && destination->device == device &&
         destination->format == DXGI_FORMAT_R24G8_TYPELESS) {
@@ -394,9 +495,29 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
     D3D10DDI_HRESOURCE dst_h, D3D10DDI_HRESOURCE src_h)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(h);
+    if (device && device->predicate_skip) return;
     osvgpu_umd_resource *dst = osvgpu_resource_from_handle(dst_h);
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     HRESULT status = E_INVALIDARG;
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if ((src && osvgpu_planar(src->format)) || (dst && osvgpu_planar(dst->format)) ||
+        (src && dst && src->plane_storage && dst->plane_storage)) {
+        osvgpu_copy_result(device, osvgpu_plane_copy(device,dst,src));
+        return;
+    }
+#elif OSVGPU_INTERNAL_D3D11_DDI
+    if ((src && src->format == DXGI_FORMAT_NV12) || (dst && dst->format == DXGI_FORMAT_NV12)) {
+        if (src && dst && src->device == device && dst->device == device &&
+            src->format == dst->format && !src->mapped && !dst->mapped &&
+            src->desc.width == dst->desc.width && src->desc.height == dst->desc.height &&
+            src->desc.allocation_bytes == dst->desc.allocation_bytes) {
+            if (src != dst) memcpy(dst->pixels,src->pixels,src->desc.allocation_bytes);
+            status=S_OK;
+        }
+        osvgpu_copy_result(device,status);
+        return;
+    }
+#endif
     if (dst && dst->device == device && dst->format == DXGI_FORMAT_R24G8_TYPELESS)
         dst->stencil_snapshot_valid = FALSE;
     if (src && dst && src->desc.width == dst->desc.width && src->desc.height == dst->desc.height) {
@@ -408,9 +529,7 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
         const UINT dst_slices = max(1u, max(dst->linear_array_size, osvgpu_umd_layer_count(dst->desc.flags)));
         if (sc == dc && slices == dst_slices) {
             if ((src->desc.flags | dst->desc.flags) &
-                (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_LINEAR_BC3 |
-                 OSVGPU_UMD_RESOURCE_TILED_BC3 | OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
-                 OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
+                (OSVGPU_UMD_RESOURCE_TILED_ARRAY | OSVGPU_UMD_RESOURCE_BC_MASK)) {
                 status = osvgpu_copy_now(device, dst, 0, 0, 0, 0, src, 0, NULL, FALSE, sc * slices);
             } else if (sc * slices > 1 && src->linear_mip_count && dst->linear_mip_count &&
                 !src->desc.flags && !dst->desc.flags && !src->presentable && !dst->presentable) {
@@ -428,60 +547,54 @@ static void APIENTRY osvgpu_copy_resource(D3D10DDI_HDEVICE h,
 
 /* The backing stores encoded bytes. Quantize the linear average by
  * comparing it with the decoded midpoints of adjacent sRGB codes. */
-static BYTE osvgpu_srgb_resolve_channel(UINT64 sum, const UINT64 midpoints[255])
+static BYTE osvgpu_srgb_resolve_channel(UINT64 sum, const UINT64 midpoints[255], UINT slack)
 {
     UINT low = 0, high = 255;
     while (low < high) {
         const UINT mid = (low + high) / 2;
-        if (sum + 3u < midpoints[mid]) high = mid;
+        if (sum + slack < midpoints[mid]) high = mid;
         else low = mid + 1;
     }
     return (BYTE)low;
 }
 
-static int osvgpu_resolve_rgba8_srgb(const osvgpu_umd_resource_desc *src_desc,
-    const BYTE *src, const osvgpu_umd_resource_desc *dst_desc, BYTE *dst, BOOL bgra)
+static int osvgpu_resolve_rgba8_channels(const osvgpu_umd_resource_desc *src_desc,
+    const BYTE *src, const osvgpu_umd_resource_desc *dst_desc, BYTE *dst, BOOL bgra, BOOL srgb)
 {
     struct osvgpu_mip_layout samples, tiled;
-    if (osvgpu_rgba8_4x_layout_make(src_desc->width, src_desc->height, &samples))
+    osvgpu_umd_resource_desc same_layout = *dst_desc;
+    same_layout.format = src_desc->format;
+    if (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src_desc->format) ||
+        osvgpu_color_msaa_resolve_layout(src_desc, &same_layout, &samples, &tiled))
         return -1;
-    if (dst_desc->flags) {
-        if (osvgpu_mip_layout_from_resource(dst_desc->format, dst_desc->width,
-                dst_desc->height, dst_desc->pitch, dst_desc->allocation_bytes,
-                dst_desc->flags, &tiled) || tiled.count != 1)
-            return -1;
-    } else if (dst_desc->pitch < dst_desc->width * 4u ||
-        (UINT64)(dst_desc->height - 1) * dst_desc->pitch + dst_desc->width * 4u >
-        dst_desc->allocation_bytes)
-        return -1;
-
-    /* Fixed-point sums make the result invariant under sample permutation.
-     * Allow three least-significant units in the comparison for four
-     * rounded inputs and the midpoint, so exact ties round upward. */
+    const UINT count = osvgpu_color_samples(src_desc->flags);
+    /* Fixed-point sums are permutation invariant. Allow the accumulated
+     * rounding error of the inputs and midpoint when breaking exact ties. */
     const double scale = 0x1p48;
     UINT64 decoded[256], midpoints[255];
-    for (UINT i = 0; i < 256; ++i)
+    for (UINT i = 0; srgb && i < 256; ++i)
         decoded[i] = (UINT64)(osvgpu_srgb_to_linear(i / 255.0) * scale + 0.5);
-    for (UINT i = 0; i < 255; ++i)
-        midpoints[i] = (UINT64)(osvgpu_srgb_to_linear((i + 0.5) / 255.0) * 4.0 * scale + 0.5);
+    for (UINT i = 0; srgb && i < 255; ++i)
+        midpoints[i] = (UINT64)(osvgpu_srgb_to_linear((i + 0.5) / 255.0) * count * scale + 0.5);
     for (UINT y = 0; y < dst_desc->height; ++y) {
         for (UINT x = 0; x < dst_desc->width; ++x) {
-            UINT offset = y * dst_desc->pitch + x * 4u;
-            if (dst_desc->flags && osvgpu_mip_texel_offset(&tiled, 0, x, y, &offset))
+            UINT offset;
+            if (osvgpu_color_msaa_resolve_offset(dst_desc, &tiled, x, y, 4, &offset))
                 return -1;
             UINT64 rgb[3] = {0};
             UINT alpha = 0;
-            for (UINT sample = 0; sample < 4; ++sample) {
+            for (UINT sample = 0; sample < count; ++sample) {
                 UINT src_offset;
-                if (osvgpu_rgba8_4x_sample_offset(&samples, x, y, sample, &src_offset))
+                if (osvgpu_color_msaa_sample_offset(&samples, x, y, sample, count, &src_offset))
                     return -1;
                 for (UINT channel = 0; channel < 3; ++channel)
-                    rgb[channel] += decoded[src[src_offset + channel]];
+                    rgb[channel] += srgb ? decoded[src[src_offset + channel]] : src[src_offset + channel];
                 alpha += src[src_offset + 3];
             }
             for (UINT channel = 0; channel < 3; ++channel)
-                dst[offset + (bgra ? 2u - channel : channel)] = osvgpu_srgb_resolve_channel(rgb[channel], midpoints);
-            dst[offset + 3] = (BYTE)((alpha + 2) / 4);
+                dst[offset + (bgra ? 2u - channel : channel)] = srgb ?
+                    osvgpu_srgb_resolve_channel(rgb[channel], midpoints, count / 2 + 1) : (BYTE)((rgb[channel] + count / 2) / count);
+            dst[offset + 3] = (BYTE)((alpha + count / 2) / count);
         }
     }
     return 0;
@@ -489,7 +602,7 @@ static int osvgpu_resolve_rgba8_srgb(const osvgpu_umd_resource_desc *src_desc,
 
 /* Blocking locks order the resolve after rendering and keep the destination
  * locked until the final encoded bytes have been written. */
-static HRESULT osvgpu_resolve_rgba8_mapped(osvgpu_umd_device *device,
+static HRESULT osvgpu_resolve_color_msaa_mapped(osvgpu_umd_device *device,
     osvgpu_umd_resource *src, osvgpu_umd_resource *dst, BOOL srgb, BOOL bgra)
 {
     HRESULT status;
@@ -517,10 +630,10 @@ static HRESULT osvgpu_resolve_rgba8_mapped(osvgpu_umd_device *device,
     const ULONG_PTR a = (ULONG_PTR)read.pData, b = (ULONG_PTR)write.pData;
     if (!b || (a <= b ? b - a < src->desc.allocation_bytes :
                         a - b < dst->desc.allocation_bytes) ||
-        (srgb ? osvgpu_resolve_rgba8_srgb(&src->desc, read.pData, &dst->desc, write.pData, bgra) :
-         osvgpu_rgba8_4x_resolve_linear(src->desc.width, src->desc.height,
-            read.pData, src->desc.allocation_bytes, write.pData,
-            dst->desc.pitch, dst->desc.allocation_bytes)))
+        (src->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ?
+         osvgpu_rgba16f_msaa_resolve(&src->desc, read.pData, &dst->desc, write.pData) :
+         (srgb || dst->desc.flags) ? osvgpu_resolve_rgba8_channels(&src->desc, read.pData, &dst->desc, write.pData, bgra, srgb) :
+         osvgpu_rgba8_msaa_resolve(&src->desc, read.pData, &dst->desc, write.pData)))
         status = E_FAIL;
 release:;
     D3DDDICB_UNLOCK unlock = {0};
@@ -538,6 +651,7 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     UINT src_sub, DXGI_FORMAT format)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(h);
+    if (device && device->predicate_skip) return;
     osvgpu_umd_resource *src = osvgpu_resource_from_handle(src_h);
     osvgpu_umd_resource *dst = osvgpu_resource_from_handle(dst_h);
     HRESULT status = DXGI_ERROR_UNSUPPORTED;
@@ -545,6 +659,8 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     /* The 4x and 1x allocations hold the same channel order, and both
      * reductions work on bytes in place, so none of them swaps channels. */
     const UINT storage = osvgpu_rgba8_storage_format(format);
+    const BOOL fp16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const UINT samples = src ? osvgpu_color_samples(src->desc.flags) : 1;
     const BOOL discard_source = srgb && src && src->presentable;
     const UINT allowed_src_misc = discard_source ? D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT : 0u;
     const UINT tiled_one_mip = OSVGPU_UMD_RESOURCE_TILED_MIPS |
@@ -557,17 +673,18 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
         (src->misc_flags & ~allowed_src_misc) ||
         dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable ||
         (dst->misc_flags & ~D3D10_DDI_RESOURCE_MISC_SHARED) ||
-        src_sub || dst_sub || !osvgpu_4x_color_dxgi_format(format) ||
+        src_sub || dst_sub ||
+        (!osvgpu_4x_color_dxgi_format(format) && !(fp16 && osvgpu_extended_msaa_capable(device))) ||
         src->format != format || dst->format != format ||
         src->desc.format != storage || dst->desc.format != storage ||
-        src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
-        (dst->desc.flags && !(srgb && dst->desc.flags == tiled_one_mip)) ||
+        samples == 1 || (samples == 8 && !osvgpu_extended_msaa_capable(device)) ||
+        (dst->desc.flags && dst->desc.flags != tiled_one_mip) ||
         (srgb && (dst->linear_mip_count || dst->linear_array_size)) ||
         src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
-        !osvgpu_rgba8_4x_backing_matches(src->desc.width, src->desc.height,
-            src->desc.pitch, src->desc.allocation_bytes))
+        !osvgpu_color_msaa_backing_matches(storage, src->desc.width, src->desc.height,
+            src->desc.pitch, src->desc.allocation_bytes, samples))
         goto done;
-    status = osvgpu_resolve_rgba8_mapped(device, src, dst, srgb, FALSE);
+    status = osvgpu_resolve_color_msaa_mapped(device, src, dst, srgb, FALSE);
 done:
     osvgpu_copy_result(device, status);
 }
@@ -613,5 +730,5 @@ static HRESULT osvgpu_dxgi_resolve_present(DXGI_DDI_ARG_BLT *args, osvgpu_umd_de
             src->desc.pitch, src->desc.allocation_bytes))
         return DXGI_ERROR_UNSUPPORTED;
 
-    return osvgpu_resolve_rgba8_mapped(device, src, dst, TRUE, bgra);
+    return osvgpu_resolve_color_msaa_mapped(device, src, dst, TRUE, bgra);
 }

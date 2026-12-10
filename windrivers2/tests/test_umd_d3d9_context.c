@@ -101,7 +101,8 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
         if (args->CommandLength != sizeof(*command) || args->NumAllocations != 1 ||
             list->hAllocation != 3 || list->Value != 1 || command->width != 65 ||
             command->height != 9 ||
-            command->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) {
+            (command->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+             command->format != OSVGPU_DXGI_FORMAT_D16_UNORM)) {
             unexpected_callback = TRUE;
             return E_UNEXPECTED;
         }
@@ -307,7 +308,7 @@ static HRESULT APIENTRY allocate_target(HANDLE device, D3DDDICB_ALLOCATE *args)
         const osvgpu_umd_resource_desc *z = info->pPrivateDriverData;
         struct osvgpu_mip_level level;
         if (z->flags != OSVGPU_UMD_RESOURCE_DEPTH ||
-            z->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            (z->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT && z->format != OSVGPU_DXGI_FORMAT_D16_UNORM) ||
             osvgpu_depth_layout_make(z->format, 65, 9, &level) ||
             z->width != 65 || z->height != 9 || z->pitch != level.row_bytes ||
             z->allocation_bytes < level.bytes || z->allocation_bytes % 4096u ||
@@ -2205,6 +2206,53 @@ static int check_video_surface(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_hand
 #endif
 
 #if OSVGPU_INTERNAL_D3D9_HAL
+/* A V3 declaration, both shader object types, constants, and a clipped
+ * indexed draw through the exported callbacks. The application frame probes
+ * use software vertex processing and cannot verify this vertex DDI path. */
+static int check_shader_pair(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs)
+{
+    const UINT vs_code[] = {
+        0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000, /* dcl_position v0 */
+        0x0200001f, 0x80000005, 0x900f0001, /* dcl_texcoord v1 */
+        0x0200001f, 0x80000000, 0xe00f0000, /* dcl_position o0 */
+        0x0200001f, 0x80000005, 0xe0030001, /* dcl_texcoord o1.xy */
+        0x03000005, 0xe00f0000, 0x90e40000, 0xa0e40001, /* mul o0,v0,c1 */
+        0x03000011, 0xe0030001, 0x90e40001, 0xa0e40001, 0xffff, /* dst o1.xy,v1,c1 */
+    };
+    const UINT ps_code[] = {
+        0xffff0300, 0x0200001f, 0x80000005, 0x90030000, /* dcl_texcoord v0.xy */
+        0x0200001f, 0x90000000, 0xa00f0800, /* dcl_2d s0 */
+        0x03000042, 0x800f0000, 0x90e40000, 0xa0c60800, /* texld r0,v0,s0.zyxw */
+        0x03000005, 0x800f0800, 0x80e40000, 0xa0e40002, 0xffff, /* mul oC0,r0,c2 */
+    };
+    D3DDDIARG_CREATEVERTEXSHADERFUNC vs = {.Size = sizeof(vs_code)};
+    D3DDDIARG_CREATEPIXELSHADER ps = {.CodeSize = sizeof(ps_code)};
+    CHECK(funcs->pfnCreateVertexShaderFunc(device, &vs, vs_code) == S_OK);
+    CHECK(funcs->pfnCreatePixelShader(device, &ps, ps_code) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderFunc(device, vs.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnSetPixelShader(device, ps.ShaderHandle) == S_OK);
+    const float color[4] = {0, 1, 0, 1}, scale[4] = {1, 1, 1, 1};
+    const D3DDDIARG_SETPIXELSHADERCONST tint = {.Register = 2, .Count = 1};
+    const D3DDDIARG_SETVERTEXSHADERCONST transform = {.Register = 1, .Count = 1};
+    CHECK(funcs->pfnSetPixelShaderConst(device, &tint, color) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderConst(device, &transform, scale) == S_OK);
+    const D3DDDIVERTEXELEMENT input[] = {
+        {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITION, 0},
+        {0, 20, D3DDECLTYPE_FLOAT2, 0, D3DDECLUSAGE_TEXCOORD, 0},
+    };
+    D3DDDIARG_CREATEVERTEXSHADERDECL decl = {.NumVertexElements = ARRAYSIZE(input)};
+    CHECK(funcs->pfnCreateVertexShaderDecl(device, &decl, input) == S_OK);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    const WORD indices[] = {2, 1, 0};
+    D3DDDIARG_DRAWINDEXEDPRIMITIVE2 tri = {.PrimitiveType = D3DPT_TRIANGLELIST,
+        .NumVertices = 3, .PrimitiveCount = 1};
+    CHECK(funcs->pfnDrawIndexedPrimitive2(device, &tri, sizeof(WORD), indices, NULL) == S_OK);
+    CHECK(funcs->pfnDeleteVertexShaderDecl(device, decl.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnDeleteVertexShaderFunc(device, vs.ShaderHandle) == S_OK);
+    CHECK(funcs->pfnDeletePixelShader(device, ps.ShaderHandle) == S_OK);
+    return 0;
+}
+
 /* One texture stage: which draws sample, and what is refused. Everything is
  * clipped away, so nothing is compiled or submitted. The caller has set a
  * viewport outside the target. */
@@ -2246,6 +2294,8 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 1};
     CHECK(funcs->pfnSetTexture(device, 0, &runtime_context) == E_INVALIDARG);
     CHECK(funcs->pfnSetTexture(device, 0, texture.hResource) == S_OK);
+    CHECK(check_shader_pair(device, funcs) == 0);
+    CHECK(funcs->pfnSetVertexShaderDecl(device, declaration.ShaderHandle) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* the default stage */
     const struct {
         UINT stage;
@@ -2275,7 +2325,8 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
         {0, D3DDDITSS_ADDRESSV, D3DTADDRESS_BORDER, D3DTADDRESS_WRAP, D3DERR_NOTAVAILABLE},
         {0, D3DDDITSS_TEXCOORDINDEX, 1, 0, D3DERR_NOTAVAILABLE},
         {0, D3DDDITSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT2, 0, D3DERR_NOTAVAILABLE},
-        {1, D3DDDITSS_COLOROP, D3DTOP_MODULATE, D3DTOP_DISABLE, D3DERR_NOTAVAILABLE},
+        {1, D3DDDITSS_COLOROP, D3DTOP_MODULATE, D3DTOP_DISABLE,
+         S_OK},
     };
     for (UINT i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
         D3DDDIARG_TEXTURESTAGESTATE state = {states[i].stage, states[i].state,
@@ -2405,7 +2456,7 @@ static int check_texture_stage(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     /* DrawPrimitiveUP's vertices stay in application memory. */
     CHECK(funcs->pfnSetStreamSourceUm);
     const D3DDDIARG_SETSTREAMSOURCEUM second = {.Stream = 1, .Stride = 28};
-    CHECK(funcs->pfnSetStreamSourceUm(device, &second, vertices) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnSetStreamSourceUm(device, &second, vertices) == S_OK);
     CHECK(funcs->pfnSetStreamSourceUm(device, &second, NULL) == S_OK);
     const D3DDDIARG_SETSTREAMSOURCEUM user = {.Stride = 28};
     CHECK(funcs->pfnSetStreamSourceUm(device, &user, vertices) == S_OK);
@@ -3054,7 +3105,7 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     /* A D24S8 depth surface: for SetDepthStencil and Clear only. */
     D3DDDIARG_CREATERESOURCE zbuffer = {
         .hResource = &runtime_depth, .Pool = D3DDDIPOOL_LOCALVIDMEM,
-        .Format = D3DDDIFMT_D16, .pSurfList = &surface, .SurfCount = 1,
+        .Format = D3DDDIFMT_D32, .pSurfList = &surface, .SurfCount = 1,
         .Flags = {.ZBuffer = 1},
     };
     CHECK(create_resource(funcs, device, &zbuffer) == D3DERR_NOTAVAILABLE);
@@ -3085,6 +3136,14 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     memcpy(stencil_words, &last_depth_clear.rgba[1], sizeof(stencil_words));
     CHECK(stencil_words[0] == 0xa5u &&
           stencil_words[1] == (OSVGPU_CLEAR_STENCIL_ASPECT | OSVGPU_CLEAR_DEPTH_ASPECT));
+    const D3DDDIARG_DEPTHFILL fill_depth = {
+        .hResource = zbuffer.hResource, .DstRect = {0, 0, surface.Width, surface.Height},
+        .Depth = 0xffffff00u,
+    };
+    CHECK(funcs->pfnDepthFill(device, &fill_depth) == S_OK && renders == ++submitted);
+    memcpy(&cleared_to, &last_depth_clear.rgba[0], sizeof(cleared_to));
+    memcpy(stencil_words, &last_depth_clear.rgba[1], sizeof(stencil_words));
+    CHECK(cleared_to == 1.0f && !stencil_words[0] && !stencil_words[1]);
     zclear.FillDepth = 2.0f;
     CHECK(funcs->pfnClear(device, &zclear, 0, NULL) == E_INVALIDARG && renders == submitted);
     zclear.Flags = 0;
@@ -3137,7 +3196,7 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     CHECK(funcs->pfnUnlock(device, &unhinted) == S_OK);
     D3DDDIARG_SETSTREAMSOURCE source = {.hVertexBuffer = stream.hResource, .Stride = 20};
     source.Stream = 1;
-    CHECK(funcs->pfnSetStreamSource(device, &source) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnSetStreamSource(device, &source) == S_OK);
     source.Stream = 0;
     source.hVertexBuffer = &runtime_target;
     CHECK(funcs->pfnSetStreamSource(device, &source) == E_INVALIDARG);
@@ -3310,6 +3369,44 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
           depth_frees == zfreed + 1);
     D3DDDIARG_CLEAR gone = {.Flags = D3DCLEAR_ZBUFFER};
     CHECK(funcs->pfnClear(device, &gone, 0, NULL) == D3DERR_NOTAVAILABLE);
+    for (UINT index = 0; index < 2; ++index) {
+        const D3DDDI_SURFACEINFO data = {.Width = 128, .Height = 1};
+        D3DDDIARG_CREATERESOURCE buf = {
+            .hResource = &runtime_target, .Pool = D3DDDIPOOL_LOCALVIDMEM,
+            .Format = index ? D3DDDIFMT_INDEX16 : D3DDDIFMT_VERTEXDATA,
+            .pSurfList = &data, .SurfCount = 1, .Flags = {.Dynamic = 1, .WriteOnly = 1},
+        };
+        buf.Flags.IndexBuffer = index;
+        buf.Flags.VertexBuffer = !index;
+        CHECK(create_resource(funcs, device, &buf) == S_OK);
+        D3DDDIARG_LOCK write = {.hResource = buf.hResource,
+            .Flags = {.Discard = 1, .RangeValid = 1}, .Range = {.Offset = 16, .Size = 32}};
+        CHECK(funcs->pfnLock(device, &write) == S_OK && write.pSurfData);
+        memset(write.pSurfData, 0x5a, 32);
+        D3DDDIARG_UNLOCK done = {.hResource = buf.hResource};
+        CHECK(funcs->pfnUnlock(device, &done) == S_OK);
+        CHECK(funcs->pfnDestroyResource(device, buf.hResource) == S_OK);
+    }
+    D3DDDIARG_STATESET block = {.Operation = 5, .StateBlockType = D3DSBT_ALL};
+    CHECK(funcs->pfnStateSet(device, &block) == S_OK && block.hStateSet);
+    block.Operation = 4;
+    CHECK(funcs->pfnStateSet(device, &block) == S_OK);
+    zbuffer.hResource = &runtime_depth;
+    zbuffer.Format = D3DDDIFMT_D16;
+    CHECK(create_resource(funcs, device, &zbuffer) == S_OK);
+    depth.hZBuffer = zbuffer.hResource;
+    CHECK(funcs->pfnSetDepthStencil(device, &depth) == S_OK);
+    CHECK(funcs->pfnSetScissorRect(device, &whole) == S_OK);
+    gone.FillDepth = 1.f;
+    CHECK(funcs->pfnClear(device, &gone, 0, NULL) == S_OK && renders == ++submitted &&
+          last_depth_clear.format == OSVGPU_DXGI_FORMAT_D16_UNORM);
+    gone.Flags = D3DCLEAR_STENCIL;
+    CHECK(funcs->pfnClear(device, &gone, 0, NULL) == D3DERR_NOTAVAILABLE);
+    CHECK(funcs->pfnDestroyResource(device, zbuffer.hResource) == S_OK);
+    block.Operation = 3;
+    CHECK(funcs->pfnStateSet(device, &block) == S_OK);
+    block.Operation = 2;
+    CHECK(funcs->pfnStateSet(device, &block) == S_OK);
     /* Indexed: every named vertex has to lie in the three the buffer holds. */
     CHECK(funcs->pfnDrawIndexedPrimitive2);
     const WORD words[] = {9, 9, 9, 0, 1, 2};
@@ -4078,11 +4175,10 @@ static int check_specular_limits(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     D3DDDIARG_DRAWPRIMITIVE2 draw = {.PrimitiveType = D3DPT_TRIANGLELIST};
     /* Without the alpha test and with it: up to 819 (682) vertices fit at 80
      * (96) bytes in one draw. A list takes multiples of three. Past that it is
-     * drawn in several such draws (card #308), up to the 2048 vertices any draw
-     * may have. `last` is the last part's vertex count. */
+     * drawn in several such draws (card #308), including draws beyond 2048 vertices. `last` is the last part's vertex count. */
     const struct { UINT vertices, parts, last; } sizes[2][5] = {
-        {{819, 1, 819}, {822, 2, 3}, {1638, 2, 819}, {2046, 3, 408}, {2049, 0, 0}},
-        {{681, 1, 681}, {684, 2, 3}, {1368, 3, 6}, {2046, 4, 3}, {2049, 0, 0}},
+        {{819, 1, 819}, {822, 2, 3}, {1638, 2, 819}, {2046, 3, 408}, {2049, 3, 411}},
+        {{681, 1, 681}, {684, 2, 3}, {1368, 3, 6}, {2046, 4, 3}, {2049, 4, 6}},
     };
     for (UINT test = 0; test < 2; ++test) {
         CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, test) == 0);
@@ -4252,8 +4348,8 @@ static int check_specular_argument(HANDLE device, const D3DDDI_DEVICEFUNCS *func
     source.Stride = 32;
     CHECK(funcs->pfnSetStreamSourceUm(device, &source, words) == S_OK);
 
-    /* Refused, with the add off and on: stage 1 enabled, a vertex without a
-     * second colour, and a second colour of another type. */
+    /* Stage one terminates on its missing texture. Stage zero still needs
+     * the declared specular colour when its argument references it. */
     const D3DDDIVERTEXELEMENT float_second[] = {
         {0, 0, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_POSITIONT, 0},
         {0, 16, D3DDECLTYPE_FLOAT4, 0, D3DDECLUSAGE_COLOR, 1},
@@ -4263,7 +4359,7 @@ static int check_specular_argument(HANDLE device, const D3DDDI_DEVICEFUNCS *func
     for (UINT on = 0; on < 2; ++on) {
         CHECK(set_render_state(funcs, device, D3DDDIRS_SPECULARENABLE, on) == 0);
         CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
-        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
+        CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
         CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
         CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
         CHECK(funcs->pfnDrawPrimitive2(device, &draw) == D3DERR_NOTAVAILABLE);
@@ -4322,8 +4418,8 @@ static int check_specular_argument(HANDLE device, const D3DDDI_DEVICEFUNCS *func
     CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_DIFFUSE) == 0);
     CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_MODULATE) == 0);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
-    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 2 &&
-          sent->buffers[0].stride == 32);
+    CHECK(sent->operation == OSVGPU_WDDM_COMMAND_DRAW && sent->attribute_count == 5 &&
+          sent->buffers[0].stride == 80);
     CHECK(set_stage_state(funcs, device, 1, D3DDDITSS_COLOROP, D3DTOP_DISABLE) == 0);
     CHECK(funcs->pfnSetVertexShaderDecl(device, plain_decl) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK);
@@ -4545,10 +4641,10 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
     } unbound[] = {
         {D3DTOP_ADD, D3DTA_TEXTURE, D3DTOP_DISABLE, FALSE},
         {D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTOP_MODULATE, FALSE},
-        {D3DTOP_SELECTARG1, D3DTA_SPECULAR, D3DTOP_MODULATE, TRUE},
+        {D3DTOP_SELECTARG1, D3DTA_SPECULAR, D3DTOP_MODULATE, FALSE},
         {D3DTOP_SELECTARG1, D3DTA_TEMP, D3DTOP_DISABLE, TRUE},
         {D3DTOP_PREMODULATE, D3DTA_DIFFUSE, D3DTOP_DISABLE, TRUE},
-        {D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTOP_MODULATE, TRUE},
+        {D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTOP_MODULATE, FALSE},
         {D3DTOP_SELECTARG1, D3DTA_DIFFUSE, D3DTOP_DISABLE, FALSE},
     };
     for (UINT i = 0; i < sizeof(unbound) / sizeof(unbound[0]); ++i) {
@@ -4563,7 +4659,9 @@ static int check_specular(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs,
             CHECK(funcs->pfnSetTextureStageState(device, &states[j]) == S_OK);
         const HRESULT drawn = funcs->pfnDrawPrimitive2(device, &draw);
         if (drawn != (unbound[i].refused ? D3DERR_NOTAVAILABLE : S_OK) ||
-            (!unbound[i].refused && !specular_pixel_shader(sent, D3DTOP_SELECTARG1,
+            (!unbound[i].refused && unbound[i].color1==D3DTA_SPECULAR &&
+             !stage_pixel_shader(sent,TRUE,D3DTOP_SELECTARG1,D3DTA_SPECULAR,0,D3DTOP_DISABLE,0,0,FALSE)) ||
+            (!unbound[i].refused && unbound[i].color1!=D3DTA_SPECULAR && !specular_pixel_shader(sent, D3DTOP_SELECTARG1,
                 D3DTA_DIFFUSE, D3DTA_DIFFUSE, D3DTOP_SELECTARG1, D3DTA_DIFFUSE,
                 D3DTA_DIFFUSE, FALSE))) {
             printf("unbound stage %u: %08lx\n", i, (unsigned long)drawn);
@@ -4795,7 +4893,7 @@ static int check_bound_split_draws(const D3DDDI_DEVICEFUNCS *funcs, HANDLE devic
 
     parts_carry_second = TRUE;
 
-    /* More than 2048 vertices stay refused, with nothing submitted. */
+    /* Reject counts above the advertised limit before touching the stream. */
     CHECK(funcs->pfnSetTexture(device, 0, texture) == S_OK);
     CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLOROP, D3DTOP_ADD) == 0);
     CHECK(set_stage_state(funcs, device, 0, D3DDDITSS_COLORARG1, D3DTA_TEXTURE) == 0);
@@ -4803,7 +4901,7 @@ static int check_bound_split_draws(const D3DDDI_DEVICEFUNCS *funcs, HANDLE devic
     CHECK(set_render_state(funcs, device, D3DDDIRS_ALPHATESTENABLE, 0) == 0);
     unsigned before = plain_draws;
     D3DDDIARG_DRAWPRIMITIVE2 large = {
-        .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 683};
+        .PrimitiveType = D3DPT_TRIANGLELIST, .PrimitiveCount = 65536};
     CHECK(funcs->pfnDrawPrimitive2(device, &large) == D3DERR_NOTAVAILABLE &&
           plain_draws == before);
 
@@ -5970,6 +6068,7 @@ int main(void)
     unsigned char original_funcs[sizeof(funcs)];
     D3DDDIARG_CREATEDEVICE args = {
         .hDevice = &runtime_device, .Interface = 9,
+        .Flags = {.AllowMultithreading = 1, .AllowFlipBatching = 1},
         .pCallbacks = &callbacks, .pDeviceFuncs = &funcs,
     };
     D3DDDIARG_CREATEDEVICE original;
@@ -6125,7 +6224,7 @@ int main(void)
      * removes a draw in these tests changes them: update them here. */
     printf("D3D9 draw packets: the shared validator accepted all %u, %u of them textured, "
            "%u with a tiled backing\n", validated_draws, textured_validated, backed_draws);
-    CHECK(!refused_draws && validated_draws == 12523 && textured_validated == 108 &&
+    CHECK(!refused_draws && validated_draws == 12534 && textured_validated == 108 &&
           backed_draws == 9);
     CHECK(queue_creates && queue_destroys);
 #endif

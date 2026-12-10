@@ -1,0 +1,19 @@
+schema = 1
+name = "gl-dx-interop-687"
+program = "gl_dx_interop_687.exe"
+profile = "nvumd-streaming-readback"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+expected_exit = 0
+legacy_exit_line = true
+timeout_s = 60
+risk = "kernel-submit"
+judged = ['^RESULT step=GL_RENDERER value=OSVGPU hardware ICD ', '^RESULT step=compare-texture rc=0x00000000$', '^RESULT step=compare-buffer rc=0x00000000$', '^RESULT gl-dx-interop PASS$']
+cards = [594]
+cold = false
+steps = []
+collectors = []

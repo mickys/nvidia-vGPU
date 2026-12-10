@@ -51,6 +51,7 @@ typedef enum _D3DDDIFORMAT {
     D3DDDIFMT_UNKNOWN = 0, D3DDDIFMT_R8G8B8 = 20, D3DDDIFMT_A8R8G8B8 = 21,
     D3DDDIFMT_X8R8G8B8 = 22, D3DDDIFMT_R5G6B5 = 23, D3DDDIFMT_A2B10G10R10 = 31,
     D3DDDIFMT_A8B8G8R8 = 32, D3DDDIFMT_X8B8G8R8 = 33, D3DDDIFMT_G32R32F = 115,
+    D3DDDIFMT_A16B16G16R16F = 113,
     D3DDDIFMT_A32B32G32R32F = 116,
     D3DDDIFMT_DXT1 = 0x31545844, D3DDDIFMT_DXT5 = 0x35545844,
     D3DDDIFMT_VERTEXDATA = 100, D3DDDIFMT_INDEX16 = 101, D3DDDIFMT_INDEX32 = 102,
@@ -194,7 +195,11 @@ typedef struct _D3DKMDT_VIDPN_PRESENT_PATH_COPYPROTECTION {
     struct { UINT NoProtection : 1, MacroVisionApsTrigger : 1, MacroVisionFull : 1,
              Reserved : 29; } CopyProtectionSupport;
 } D3DKMDT_VIDPN_PRESENT_PATH_COPYPROTECTION;
-typedef struct _D3DKMDT_GAMMA_RAMP { UINT Type; SIZE_T DataSize; PVOID Data; } D3DKMDT_GAMMA_RAMP;
+enum { D3DDDI_GAMMARAMP_DEFAULT=1, D3DDDI_GAMMARAMP_RGB256x3x16=2 };
+typedef struct { USHORT Red[256],Green[256],Blue[256]; } D3DDDI_GAMMA_RAMP_RGB256x3x16;
+typedef struct _D3DKMDT_GAMMA_RAMP { UINT Type; SIZE_T DataSize; union {
+    PVOID pRaw; D3DDDI_GAMMA_RAMP_RGB256x3x16 *pRgb256x3x16;
+} Data; } D3DKMDT_GAMMA_RAMP;
 typedef struct _D3DKMDT_VIDPN_PRESENT_PATH {
     D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId;
     D3DDDI_VIDEO_PRESENT_TARGET_ID VidPnTargetId;
@@ -582,7 +587,7 @@ typedef struct _DXGK_DRIVERCAPS {
     union { struct { UINT Monochrome : 1, Color : 1, MaskedColor : 1, Reserved : 29; }; UINT Value; }
         PointerCaps;
     UINT InterruptMessageNumber, NumberOfSwizzlingRanges, MaxOverlays;
-    union { UINT GammaRampCaps, ColorTransformCaps; };
+    union { struct { UINT Gamma_Rgb256x3x16:1; } GammaRampCaps; UINT ColorTransformCaps; };
     union {
         struct { UINT NoScreenToScreenBlt : 1, NoOverlapScreenBlt : 1, SupportKernelModeCommandBuffer : 1,
                  NoSameBitmapAlphaBlend : 1, NoSameBitmapStretchBlt : 1, NoSameBitmapTransparentBlt : 1,
@@ -704,17 +709,22 @@ typedef struct _DXGK_ADAPTER_PERFDATACAPS {
 } DXGK_ADAPTER_PERFDATACAPS;
 typedef struct _DXGK_DISPLAY_DRIVERCAPS_EXTENSION {
     union {
-        struct { UINT SupportsIndirectFlip : 1, SupportsVirtualModes : 1, Reserved : 30; };
+        struct { UINT SecureDisplaySupport : 1, VirtualModeSupport : 1,
+                      HdrFP16ScanoutSupport : 1, HdrARGB10ScanoutSupport : 1,
+                      Hdr10MetadataSupport : 1, Reserved : 27; };
         UINT Value;
     };
 } DXGK_DISPLAY_DRIVERCAPS_EXTENSION;
 typedef struct _DXGK_QAITARGETIN { D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId; } DXGK_QAITARGETIN;
 typedef DXGK_QAITARGETIN DXGK_QUERYCOLORIMETRYOVERRIDESIN;
 typedef struct _DXGK_COLORIMETRY {
-    UINT RedPoint[2], GreenPoint[2], BluePoint[2], WhitePoint[2];
+    D3DKMDT_2DREGION RedPoint, GreenPoint, BluePoint, WhitePoint;
     ULONG MinLuminance, MaxLuminance, MaxFullFrameLuminance;
-    UINT FormatBitDepths[4];
-    UINT StandardColorimetryFlags;
+    D3DKMDT_WIRE_FORMAT_AND_PREFERENCE FormatBitDepths;
+    union {
+        struct { UINT BT2020YCC : 1, BT2020RGB : 1, ST2084 : 1, Reserved : 29; };
+        ULONG Value;
+    } StandardColorimetryFlags;
 } DXGK_COLORIMETRY;
 typedef struct _DXGKARG_HISTORYBUFFERPRECISION { UINT PrecisionBits; }
     DXGKARG_HISTORYBUFFERPRECISION;
@@ -1204,6 +1214,21 @@ typedef struct _DXGK_MULTIPLANE_OVERLAY_PLANE3 {
     PVOID pDriverPrivateData;
     DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 PlaneAttributes;
 } DXGK_MULTIPLANE_OVERLAY_PLANE3;
+typedef enum {
+    D3DDDI_HDR_METADATA_TYPE_NONE,
+    D3DDDI_HDR_METADATA_TYPE_HDR10,
+    D3DDDI_HDR_METADATA_TYPE_HDR10PLUS,
+} D3DDDI_HDR_METADATA_TYPE;
+typedef struct {
+    USHORT RedPrimary[2], GreenPrimary[2], BluePrimary[2], WhitePoint[2];
+    ULONG MaxMasteringLuminance, MinMasteringLuminance;
+    USHORT MaxContentLightLevel, MaxFrameAverageLightLevel;
+} D3DDDI_HDR_METADATA_HDR10;
+typedef struct {
+    D3DDDI_HDR_METADATA_TYPE Type;
+    UINT Size;
+    PVOID pMetaData;
+} DXGK_HDR_METADATA;
 typedef struct _DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 {
     D3DDDI_VIDEO_PRESENT_SOURCE_ID VidPnSourceId;
     union { struct { UINT FlipStereo : 1, FlipStereoTemporaryMono : 1, FlipStereoPreferRight : 1,
@@ -1215,7 +1240,7 @@ typedef struct _DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 {
     DXGK_MULTIPLANE_OVERLAY_PLANE3 **ppPlanes;
     PVOID pPostComposition;
     UINT Duration;
-    PVOID pHDRMetaData;
+    DXGK_HDR_METADATA *pHDRMetaData;
     UINT64 TargetFlipTime;
 } DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3,
     *IN_OUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3;
@@ -1357,6 +1382,7 @@ typedef struct _DRIVER_INITIALIZATION_DATA {
         DxgkDdiSetRootPageTable, DxgkDdiGetRootPageTableSize, DxgkDdiCreateProcess,
         DxgkDdiDestroyProcess, DxgkDdiSetStablePowerState,
         DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3, DxgkDdiUpdateMonitorLinkInfo,
+        DxgkDdiSetTargetAdjustedColorimetry,
         DxgkDdiDsiCaps, DxgkDdiDsiTransmission, DxgkDdiDsiReset, DxgkDdiPresentDisplayOnly;
 } DRIVER_INITIALIZATION_DATA;
 NTSTATUS DxgkInitialize(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path,

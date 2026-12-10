@@ -12,6 +12,18 @@ static HRESULT result(const char *step, HRESULT hr)
     return hr;
 }
 
+static POINT capture_texel(DXGI_MODE_ROTATION rotation, UINT width, UINT height, LONG x, LONG y)
+{
+    LONG sx = x, sy = y;
+    switch (rotation) {
+    case DXGI_MODE_ROTATION_ROTATE90: sx = y; sy = (LONG)height-1-x; break;
+    case DXGI_MODE_ROTATION_ROTATE180: sx = (LONG)width-1-x; sy = (LONG)height-1-y; break;
+    case DXGI_MODE_ROTATION_ROTATE270: sx = (LONG)width-1-y; sy = x; break;
+    default: break;
+    }
+    return (POINT){sx, sy};
+}
+
 static int sample(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIResource *frame,
                   const DXGI_OUTPUT_DESC *output, POINT point, COLORREF expected)
 {
@@ -25,13 +37,8 @@ static int sample(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIResource *fr
             &IID_ID3D11Texture2D, (void **)&src)))) goto done;
     ID3D11Texture2D_GetDesc(src, &desc);
     printf("frame size=%ux%u format=%u\n", desc.Width, desc.Height, desc.Format);
-    LONG sx = x, sy = y;
-    switch (output->Rotation) {
-    case DXGI_MODE_ROTATION_ROTATE90: sx = y; sy = (LONG)desc.Height-1-x; break;
-    case DXGI_MODE_ROTATION_ROTATE180: sx = (LONG)desc.Width-1-x; sy = (LONG)desc.Height-1-y; break;
-    case DXGI_MODE_ROTATION_ROTATE270: sx = (LONG)desc.Width-1-y; sy = x; break;
-    default: break;
-    }
+    POINT texel = capture_texel(output->Rotation, desc.Width, desc.Height, x, y);
+    LONG sx = texel.x, sy = texel.y;
     if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
         (UINT)sx >= desc.Width || (UINT)sy >= desc.Height) goto done;
     desc.Usage = D3D11_USAGE_STAGING;

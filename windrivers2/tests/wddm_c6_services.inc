@@ -491,6 +491,8 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *a)
 #define GetExceptionCode() STATUS_UNSUCCESSFUL
 #undef PsGetCurrentProcessId
 #define PsGetCurrentProcessId() ((HANDLE)0)
+#undef PsGetCurrentThreadId
+#define PsGetCurrentThreadId() ((HANDLE)0)
 static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR name, ULONGLONG value)
 {
     (void)sequence;

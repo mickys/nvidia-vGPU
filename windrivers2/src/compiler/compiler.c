@@ -70,8 +70,13 @@ static uint32_t sm50_gradient_operand_length(const uint32_t *operand, uint32_t r
  * admitted to the existing pixel texture lowering. */
 static bool sm50_sample_supported(const uint32_t *insn, uint32_t length, uint32_t opcode)
 {
-    if (length < 11 || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
+    const bool extended = insn[0] & 0x80000000u;
+    if (extended) {
+        if (length < 11 || insn[1] != 0x800000c2u || insn[2] != 0x00155543u)
+            return false;
+    } else if (opcode != 0x45 || length != 9) {
         return false;
+    }
 
     if (opcode == 0x49) { /* sample_d: two independently encoded operands */
         const uint32_t ddx = sm50_gradient_operand_length(insn + 11, length - 11);
@@ -88,21 +93,22 @@ static bool sm50_sample_supported(const uint32_t *insn, uint32_t length, uint32_
         if (lod != 0x00004001u &&
             (lod & ~0x00001030u) != 0x0010000au)
             return false;
-    } else if (length != 11) {
+    } else if (extended && length != 11) {
         return false;
     }
 
-    const uint32_t dst = insn[3], coord = insn[5], resource = insn[7];
+    const uint32_t *operands = insn + (extended ? 3 : 1);
+    const uint32_t dst = operands[0], coord = operands[2], resource = operands[4];
     const uint32_t dst_type = (dst >> 12) & 0xffu;
     const uint32_t coord_type = (coord >> 12) & 0xffu;
     return (dst & ~0xff0f0u) == 0x00100002u && (dst & 0xf0u) &&
            (dst_type == 0 || dst_type == 2) &&
            (coord & ~0xffff0u) == 0x00100006u && coord_type <= 1 &&
-           (resource & ~0xff0u) == 0x00107006u && insn[8] < 128 &&
-           insn[9] == 0x00106000u && insn[10] < 16;
+           (resource & ~0xff0u) == 0x00107006u && operands[5] < 128 &&
+           operands[6] == 0x00106000u && operands[7] < 16;
 }
 
-/* Straight-line VS/PS arithmetic and bound float Texture2D pixel samples. */
+/* VS/PS arithmetic, conditionals and bound float Texture2D pixel samples. */
 static bool sm50_supported(const struct osvgpu_compile_request *in)
 {
     const bool bound_pixel_textures = in->stage == OSVGPU_SHADER_PIXEL &&
@@ -119,6 +125,10 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
             allowed_controls = 0x7800u;
         else if (opcode == 0x6a)
             allowed_controls = 0x0800u;
+        else if (opcode == 0x36) /* mov_sat */
+            allowed_controls = 0x2000u;
+        else if (opcode == 0x1f || opcode == 0x0d) /* zero/nonzero test */
+            allowed_controls = 0x40000u;
         else if (opcode == 0x58) /* dcl_resource dimension */
             allowed_controls = 0xf800u;
         else if (opcode == 0x45 || opcode == 0x48 || opcode == 0x49) /* sample extension chain */
@@ -127,6 +137,24 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
             return false;
         switch (opcode) {
         case 0x00: /* add */
+        case 0x01: /* and */
+        case 0x0e: /* div */
+        case 0x12: /* else */
+        case 0x15: /* endif */
+        case 0x19: /* exp */
+        case 0x1c: /* ftou */
+        case 0x1f: /* if */
+        case 0x20: /* ieq */
+        case 0x26: /* imul */
+        case 0x27: /* ine */
+        case 0x29: /* ishl */
+        case 0x2b: /* itof */
+        case 0x2f: /* log */
+        case 0x37: /* movc */
+        case 0x40: /* round_ne */
+        case 0x4b: /* sqrt */
+        case 0x4d: /* sincos */
+        case 0x4e: /* udiv */
         case 0x0f: /* dp2 */
         case 0x10: /* dp3 */
         case 0x11: /* dp4 */
@@ -138,16 +166,30 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         case 0x3e: /* ret */
         case 0x68: /* dcl_temps */
             break;
+        case 0x31: /* lt */
+            if (length < 7) return false;
+            break;
+        case 0x0d: /* discard on a scalar temporary in a pixel shader */
+            if (in->stage != OSVGPU_SHADER_PIXEL || length != 3 ||
+                (insn[1] & ~0x30u) != 0x0010000au)
+                return false;
+            break;
         case 0x45: /* sample */
         case 0x48: /* sample_l */
         case 0x49: /* sample_d */
-            if (!bound_pixel_textures || !(token & 0x80000000u) ||
+            if (!bound_pixel_textures ||
                 !sm50_sample_supported(insn, length, opcode))
+                return false;
+            break;
+        case 0x59: /* dcl_constantbuffer cb#[N], immediateIndexed */
+            if (!(in->flags & OSVGPU_COMPILE_BOUND_CBUFS) || length != 4 ||
+                (insn[1] >> 12) != 0x208u || insn[2] >= 14 ||
+                (insn[2] >= 4 && insn[1] != 0x00208e46u) || !insn[3] || insn[3] > 4096)
                 return false;
             break;
         case 0x58: /* dcl_resource: Texture2D<float4> */
             if (!bound_pixel_textures || token != 0x04001858u ||
-                insn[1] != 0x00107000u || insn[2] >= 128 || insn[3] != 0x5555u)
+                (insn[1] != 0x00107000u && insn[1] != 0x00107001u) || insn[2] >= 128 || insn[3] != 0x5555u)
                 return false;
             break;
         case 0x5a: /* dcl_sampler: default mode */
@@ -155,10 +197,19 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
                 insn[1] != 0x00106000u || insn[2] >= 16)
                 return false;
             break;
-        case 0x5f: /* dcl_input */
+        case 0x60: /* dcl_input_sgv: SV_VertexID */
+            if (in->stage != OSVGPU_SHADER_VERTEX || length != 4 ||
+                !(in->flags & OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID) ||
+                ((insn[1] >> 12) & 0xffu) != 1u || insn[3] != 6u)
+                return false;
+            break;
         case 0x61: /* dcl_input_siv */
-        case 0x62: /* dcl_input_ps */
         case 0x64: /* dcl_input_ps_siv */
+            if (length != 4 || insn[3] == 5u) /* ViewportArrayIndex */
+                return false;
+            /* fall through */
+        case 0x5f: /* dcl_input */
+        case 0x62: /* dcl_input_ps */
         case 0x65: /* dcl_output */
         case 0x67: /* dcl_output_siv */
             /* Ordinary v# and o# registers only. In particular, coverage
@@ -177,11 +228,18 @@ static bool sm50_supported(const struct osvgpu_compile_request *in)
         }
         offset += length;
     }
+    /* Reflection can retain an unused viewport index in the pixel signature.
+     * Its executable declaration remains excluded above. */
     for (uint32_t i = 0; i < in->input_count; ++i)
-        if (in->inputs[i].system_value > 1u)
+        if (in->inputs[i].system_value > 1u &&
+            !(in->stage == OSVGPU_SHADER_PIXEL && in->inputs[i].system_value == 5u) &&
+            !(in->stage == OSVGPU_SHADER_VERTEX &&
+              (in->flags & OSVGPU_COMPILE_ZERO_BASED_VERTEX_ID) &&
+              in->inputs[i].system_value == 6u))
             return false;
     for (uint32_t i = 0; i < in->output_count; ++i)
-        if (in->outputs[i].system_value > 1u)
+        if (in->outputs[i].system_value > 1u &&
+            !(in->stage == OSVGPU_SHADER_VERTEX && in->outputs[i].system_value == 5u))
             return false;
     return true;
 }
@@ -334,6 +392,54 @@ static bool geometry_passthrough(const struct osvgpu_compile_request *in, bool s
     return in->code[in->dwords - 1] == 0x0100003e; /* ret */
 }
 
+/* The FL11 viewport GS is the position-only triangle pass-through with
+ * one immediate viewport index per output vertex. Check the original
+ * instruction stream after removing only that declaration and those moves. */
+static bool geometry_viewport_passthrough(const struct osvgpu_compile_request *in,
+    bool sm50)
+{
+    if (!sm50 || in->output_count != 2 || in->outputs[0].system_value != 1 ||
+        in->outputs[1].system_value != 5 || in->outputs[1].reg != 1 ||
+        in->outputs[1].mask != 1 || in->dwords > 80)
+        return false;
+    uint32_t code[80] = {in->code[0]};
+    uint32_t used = 2, writes = 0, emits = 0;
+    bool declared = false, pending = false;
+    for (uint32_t at = 2; at < in->dwords;) {
+        const uint32_t *insn = in->code + at;
+        const uint32_t length = (insn[0] >> 24) & 127u;
+        if (!length || length > in->dwords - at)
+            return false;
+        if (insn[0] == 0x04000067u && insn[1] == 0x00102012u &&
+            insn[2] == 1 && insn[3] == 5) {
+            if (declared || writes) return false;
+            declared = true;
+        } else if (insn[0] == 0x05000036u && insn[1] == 0x00102012u &&
+            insn[2] == 1 && insn[3] == 0x00004001u && insn[4] < 16) {
+            if (!declared || pending) return false;
+            pending = true;
+            ++writes;
+        } else {
+            if (insn[0] == 0x03000075u) {
+                if (!pending) return false;
+                pending = false;
+                ++emits;
+            }
+            memcpy(code + used, insn, length * sizeof(*code));
+            used += length;
+        }
+        at += length;
+    }
+    if (!declared || pending || writes != 3 || emits != 3)
+        return false;
+    code[1] = used;
+    struct osvgpu_compile_request base = *in;
+    base.code = code;
+    base.dwords = used;
+    base.output_count = 1;
+    return geometry_passthrough(&base, sm50);
+}
+
 /* This GS profile is limited to the verified InstancingFX11 GSQuadmain
  * instruction stream. The digest covers operand encodings and control flow,
  * including the three-vertex strip and the immediate CB0[9] declaration.
@@ -416,7 +522,8 @@ OSVGPU_COMPILER_API void osvgpu_compiler_free(struct osvgpu_compiled_program *ou
 #include "osvgpu_compute_lower.inc"
 #include "osvgpu_tessellation.h"
 
-static bool tessellation_nir_io(const nir_shader *nir, bool hull)
+static bool tessellation_nir_io(const nir_shader *nir, bool hull,
+    const struct osvgpu_tessellation_pair *pair)
 {
     unsigned inputs = 0, outputs = 0, patch_slots = 0;
     nir_foreach_variable_with_modes(var, nir, nir_var_shader_in | nir_var_shader_out) {
@@ -437,20 +544,21 @@ static bool tessellation_nir_io(const nir_shader *nir, bool hull)
         if (var->data.location != (input || hull ? VARYING_SLOT_VAR0 : VARYING_SLOT_POS))
             return false;
         if (input || hull) {
-            if (glsl_array_size(type) != 3) return false;
+            if (glsl_array_size(type) != (hull && input ? pair->input_control_points :
+                pair->output_control_points)) return false;
             type = glsl_get_array_element(type);
         }
         if (type != glsl_vec4_type()) return false;
         if (input) ++inputs;
         else ++outputs;
     }
-    return inputs == 1 && outputs == 1 && patch_slots == (hull ? 3 : 0);
+    return inputs == 1 && outputs == 1 && patch_slots == (hull ? (pair->inner_factor_count ? 3 : 1) : 0);
 }
 
-static bool tessellation_guard_patch_stores(nir_shader *nir)
+static bool tessellation_guard_patch_stores(nir_shader *nir, unsigned factor_count)
 {
     nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-    nir_instr *stores[4];
+    nir_instr *stores[6];
     unsigned count = 0;
     nir_foreach_block(block, impl) {
         nir_foreach_instr(instr, block) {
@@ -463,7 +571,7 @@ static bool tessellation_guard_patch_stores(nir_shader *nir)
             stores[count++] = instr;
         }
     }
-    if (count != ARRAY_SIZE(stores)) return false;
+    if (count != factor_count) return false;
 
     /* vkd3d inlines the constant fork phases into every control invocation.
      * Per-patch slots have one writer. The per-vertex copy stays unconditional. */
@@ -549,7 +657,8 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     const char **lowering_error, struct osvgpu_spirv_compute *compute, bool physical_store,
     const struct osvgpu_spirv_resources *resources,
     struct osvgpu_spirv_sampled_resources *sampled,
-    const struct osvgpu_spirv_compute_profile *profile)
+    const struct osvgpu_spirv_compute_profile *profile,
+    const struct osvgpu_tessellation_pair *tessellation)
 {
     const bool image_compute = profile && profile->abi == OSVGPU_SPIRV_COMPUTE_IMAGE_PROFILE_ABI;
     const bool general_compute = image_compute || (profile &&
@@ -580,22 +689,31 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
         stage == OSVGPU_SHADER_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
         entry, &options, &singleton_options);
     if (!nir) { status = OSVGPU_COMPILE_FAILED; goto native_done; }
+    unsigned tess_spacing = TESS_SPACING_UNSPECIFIED, nak_spacing = 0, nak_domain = 0;
     if (hull || domain) {
-        if (!tessellation_nir_io(nir, hull) ||
-            nir->info.tess._primitive_mode != TESS_PRIMITIVE_TRIANGLES ||
+        if (!tessellation) goto native_done;
+        const unsigned primitive[] = {TESS_PRIMITIVE_UNSPECIFIED, TESS_PRIMITIVE_ISOLINES,
+            TESS_PRIMITIVE_TRIANGLES, TESS_PRIMITIVE_QUADS};
+        const unsigned spacing[] = {TESS_SPACING_UNSPECIFIED, TESS_SPACING_EQUAL,
+            TESS_SPACING_UNSPECIFIED, TESS_SPACING_FRACTIONAL_ODD, TESS_SPACING_FRACTIONAL_EVEN};
+        const unsigned backend_spacing[] = {0, NAK_TS_SPACING_INTEGER, 0,
+            NAK_TS_SPACING_FRACT_ODD, NAK_TS_SPACING_FRACT_EVEN};
+        tess_spacing = spacing[tessellation->partitioning];
+        nak_spacing = backend_spacing[tessellation->partitioning];
+        nak_domain = tessellation->tessellator_domain - 1;
+        if (!tessellation_nir_io(nir, hull, tessellation) ||
+            nir->info.tess._primitive_mode != primitive[tessellation->tessellator_domain] ||
             nir->info.tess.point_mode || nir->info.tess.ccw ||
-            (hull && (nir->info.tess.tcs_vertices_out != 3 ||
-                      nir->info.tess.spacing != TESS_SPACING_EQUAL)) ||
-            (domain && nir->info.tess.spacing != TESS_SPACING_EQUAL &&
+            (hull && (nir->info.tess.tcs_vertices_out != tessellation->output_control_points ||
+                      nir->info.tess.spacing != tess_spacing)) ||
+            (domain && nir->info.tess.spacing != tess_spacing &&
                        nir->info.tess.spacing != TESS_SPACING_UNSPECIFIED)) {
             *lowering_error = "Unexpected NIR tessellation linkage or execution modes";
             status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
         }
-        /* The validated hull owns the partitioning and output count. This
-         * supplies the linked state that a Vulkan driver normally merges. */
         if (domain) {
-            nir->info.tess.spacing = TESS_SPACING_EQUAL;
-            nir->info.tess.tcs_vertices_out = 3;
+            nir->info.tess.spacing = tess_spacing;
+            nir->info.tess.tcs_vertices_out = tessellation->output_control_points;
         }
     }
     if (pixel_modes && pixel_modes->has_centroid && !restore_pixel_centroid(nir, pixel_modes)) {
@@ -609,7 +727,8 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     nir_inline_functions(nir);
     nir_remove_non_cmat_call_entrypoints(nir);
     nir_lower_variable_initializers(nir, ~0);
-    if (hull && !tessellation_guard_patch_stores(nir)) {
+    if (hull && !tessellation_guard_patch_stores(nir,
+            tessellation->outer_factor_count + tessellation->inner_factor_count)) {
         *lowering_error = "Unexpected hull patch stores";
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
@@ -716,12 +835,12 @@ static int compile_native(const uint32_t *words, size_t word_count, const char *
     if ((hull || domain) &&
         (binary->info.stage != (hull ? MESA_SHADER_TESS_CTRL : MESA_SHADER_TESS_EVAL) ||
          binary->info.sm != 89 || binary->info.slm_size || binary->info.crs_size ||
-         binary->info.ts.spacing != NAK_TS_SPACING_INTEGER ||
+         binary->info.ts.spacing != nak_spacing ||
          binary->info.ts.point_mode || binary->info.ts.ccw ||
-         (domain && binary->info.ts.domain != NAK_TS_DOMAIN_TRIANGLE) ||
+         (domain && binary->info.ts.domain != nak_domain) ||
          ((binary->info.hdr[0] >> 10) & 15) != (hull ? 2 : 3) ||
          (hull && ((binary->info.hdr[1] >> 24) != 6 ||
-                   (binary->info.hdr[2] >> 24) != 3)))) {
+                   (binary->info.hdr[2] >> 24) != tessellation->output_control_points)))) {
         *lowering_error = "Unexpected native tessellation metadata";
         status = OSVGPU_COMPILE_UNSUPPORTED; goto native_done;
     }
@@ -774,6 +893,7 @@ native_done:
 #include "osvgpu_tessellation.inc"
 #include "osvgpu_spirv.inc"
 #include "osvgpu_spirv_compute.inc"
+#include "osvgpu_d3d11_compute.inc"
 
 static int osvgpu_compile(const struct osvgpu_compile_request *in,
     struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask,
@@ -811,7 +931,8 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
             return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED, reason);
     }
     const bool leaf = geometry && !sm50 && geometry_leaf_lighting(in);
-    if (geometry && !leaf && !geometry_passthrough(in, sm50))
+    if (geometry && !leaf && !geometry_passthrough(in, sm50) &&
+        !geometry_viewport_passthrough(in, sm50))
         return fail(error, error_bytes, OSVGPU_COMPILE_UNSUPPORTED,
             "Geometry shader is outside the supported triangle profiles");
     struct vkd3d_shader_code input_sig = {0}, output_sig = {0}, dxbc = {0}, spirv = {0};
@@ -849,13 +970,26 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
             cb_bindings[n].flags|=VKD3D_SHADER_BINDING_FLAG_BUFFER;
         cb_bindings[n].binding=(struct vkd3d_shader_descriptor_binding){i<128?1:2,slot,1};
     }
+    bool viewport_output = false;
+    for (uint32_t i = 0; i < in->output_count; ++i)
+        viewport_output |= in->outputs[i].system_value == 5u;
+    static const enum vkd3d_shader_spirv_extension viewport_extension =
+        VKD3D_SHADER_SPIRV_EXTENSION_EXT_VIEWPORT_INDEX_LAYER;
+    const struct vkd3d_shader_spirv_target_info target_info = {
+        .type = VKD3D_SHADER_STRUCTURE_TYPE_SPIRV_TARGET_INFO,
+        .environment = VKD3D_SHADER_SPIRV_ENVIRONMENT_VULKAN_1_0,
+        .extensions = &viewport_extension,
+        .extension_count = 1,
+    };
     const struct vkd3d_shader_interface_info cb_interface={
         .type=VKD3D_SHADER_STRUCTURE_TYPE_INTERFACE_INFO,
+        .next=viewport_output ? &target_info : NULL,
         .bindings=cb_bindings,.binding_count=leaf ? 1u : (in->flags&OSVGPU_COMPILE_BOUND_TEXTURES)?158:14,
     };
     const struct vkd3d_shader_compile_info info = {
         .type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO, .source = dxbc,
-        .next=(leaf || (in->flags && !geometry)) ? &cb_interface : NULL,
+        .next=(leaf || (in->flags && !geometry)) ? (const void *)&cb_interface :
+            viewport_output ? (const void *)&target_info : NULL,
         .source_type = VKD3D_SHADER_SOURCE_DXBC_TPF,
         .target_type = VKD3D_SHADER_TARGET_SPIRV_BINARY,
         .log_level = VKD3D_SHADER_LOG_ERROR,
@@ -865,7 +999,7 @@ static int osvgpu_compile(const struct osvgpu_compile_request *in,
     spirv_owned = 1;
     status = compile_native(spirv.code, spirv.size / 4, "main", stage, in->flags,
         leaf, &pixel_modes, out, array_mask, cube_mask, texture_1d_mask,
-        &lowering_error, NULL, false, NULL, NULL, NULL);
+        &lowering_error, NULL, false, NULL, NULL, NULL, NULL);
 done:
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
         messages ? messages : "Shader lowering unsupported or compilation failed");

@@ -56,7 +56,7 @@ class PackageInf(unittest.TestCase):
                     regs = sections["OsVgpu.Software"]
                     self.assertIn(r'HKR,,OpenCLDriverName,0x00000000,"%13%\nvopencl64.dll"', regs)
                     self.assertEqual([line for line in regs if "vulkan" in line.lower()],
-                                     [r'HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"'])
+                                     [r'HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-vulkan-x64.json"'])
                     self.assertNotIn("nv-vk64.json", data.decode())
                     self.assertNotIn("nvoglv64.dll", data.decode())
 

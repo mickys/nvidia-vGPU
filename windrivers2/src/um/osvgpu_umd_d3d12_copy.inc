@@ -99,12 +99,12 @@ static void APIENTRY osvgpu_d3d12_copy_buffer_region(D3D12DDI_HCOMMANDLIST handl
     }
     /* Without the copy object a SET_OBJECT would be a channel error. */
     if (InterlockedCompareExchange(&device->copy, 0, 0) != OSVGPU_D3D12_COPY_BOUND) {
-        osvgpu_d3d12_fail_list(list, E_OUTOFMEMORY);
+        osvgpu_d3d12_fail_list(list, E_NOTIMPL);
         return;
     }
     const UINT64 pieces = (bytes + OSVGPU_D3D12_COPY_PIECE - 1u) / OSVGPU_D3D12_COPY_PIECE;
     if (pieces > (OSVGPU_D3D12_LIST_DWORDS - list->count) / OSVGPU_TWOD_COPY_DWORDS) {
-        osvgpu_d3d12_fail_list(list, E_OUTOFMEMORY);
+        osvgpu_d3d12_fail_list(list, E_NOTIMPL);
         return;
     }
     UINT count = list->count;

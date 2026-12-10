@@ -1,0 +1,79 @@
+; SPDX-License-Identifier: MIT
+; One packed vertex stream (xyz and U), with three affine transform rows.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %vertex %position %uv
+OpDecorate %vertex Location 0
+OpDecorate %position BuiltIn Position
+OpDecorate %uv Location 0
+OpDecorate %rows Block
+OpMemberDecorate %rows 0 Offset 0
+OpMemberDecorate %rows 1 Offset 16
+OpMemberDecorate %rows 2 Offset 32
+OpDecorate %ubo DescriptorSet 0
+OpDecorate %ubo Binding 1
+%void = OpTypeVoid
+%func = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%vec2 = OpTypeVector %f32 2
+%vec4 = OpTypeVector %f32 4
+%u32 = OpTypeInt 32 0
+%zero = OpConstant %u32 0
+%one = OpConstant %u32 1
+%two = OpConstant %u32 2
+%w = OpConstant %f32 1
+%v = OpConstant %f32 0.5
+%rows = OpTypeStruct %vec4 %vec4 %vec4
+%p_rows = OpTypePointer Uniform %rows
+%p_row = OpTypePointer Uniform %vec4
+%p_in = OpTypePointer Input %vec4
+%p_position = OpTypePointer Output %vec4
+%p_uv = OpTypePointer Output %vec2
+%vertex = OpVariable %p_in Input
+%position = OpVariable %p_position Output
+%uv = OpVariable %p_uv Output
+%ubo = OpVariable %p_rows Uniform
+%main = OpFunction %void None %func
+%entry = OpLabel
+%vertex_value = OpLoad %vec4 %vertex
+%x = OpCompositeExtract %f32 %vertex_value 0
+%y = OpCompositeExtract %f32 %vertex_value 1
+%z = OpCompositeExtract %f32 %vertex_value 2
+%u = OpCompositeExtract %f32 %vertex_value 3
+%point = OpCompositeConstruct %vec4 %x %y %z %w
+%x_ptr = OpAccessChain %p_row %ubo %zero
+%x_row = OpLoad %vec4 %x_ptr
+%x_terms = OpFMul %vec4 %point %x_row
+%x_0 = OpCompositeExtract %f32 %x_terms 0
+%x_1 = OpCompositeExtract %f32 %x_terms 1
+%x_2 = OpCompositeExtract %f32 %x_terms 2
+%x_3 = OpCompositeExtract %f32 %x_terms 3
+%x_xy = OpFAdd %f32 %x_0 %x_1
+%x_zw = OpFAdd %f32 %x_2 %x_3
+%x_clip = OpFAdd %f32 %x_xy %x_zw
+%y_ptr = OpAccessChain %p_row %ubo %one
+%y_row = OpLoad %vec4 %y_ptr
+%y_terms = OpFMul %vec4 %point %y_row
+%y_0 = OpCompositeExtract %f32 %y_terms 0
+%y_1 = OpCompositeExtract %f32 %y_terms 1
+%y_2 = OpCompositeExtract %f32 %y_terms 2
+%y_3 = OpCompositeExtract %f32 %y_terms 3
+%y_xy = OpFAdd %f32 %y_0 %y_1
+%y_zw = OpFAdd %f32 %y_2 %y_3
+%y_clip = OpFAdd %f32 %y_xy %y_zw
+%z_ptr = OpAccessChain %p_row %ubo %two
+%z_row = OpLoad %vec4 %z_ptr
+%z_terms = OpFMul %vec4 %point %z_row
+%z_0 = OpCompositeExtract %f32 %z_terms 0
+%z_1 = OpCompositeExtract %f32 %z_terms 1
+%z_2 = OpCompositeExtract %f32 %z_terms 2
+%z_3 = OpCompositeExtract %f32 %z_terms 3
+%z_xy = OpFAdd %f32 %z_0 %z_1
+%z_zw = OpFAdd %f32 %z_2 %z_3
+%z_clip = OpFAdd %f32 %z_xy %z_zw
+%clip = OpCompositeConstruct %vec4 %x_clip %y_clip %z_clip %w
+%texcoord = OpCompositeConstruct %vec2 %u %v
+OpStore %position %clip
+OpStore %uv %texcoord
+OpReturn
+OpFunctionEnd

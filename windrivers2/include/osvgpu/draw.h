@@ -66,6 +66,10 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
     uint32_t *push, size_t capacity, size_t *written);
+int osvgpu_encode_c997_typed_depth_clear_msaa(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t samples,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written);
 int osvgpu_encode_c997_depth_clear_4x_rect(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes,
     uint32_t depth_bits, uint32_t stencil, uint32_t aspects, const int32_t bounds[4],
@@ -81,6 +85,13 @@ int osvgpu_encode_c997_depth_clear_4x(uint64_t gpu_va, uint32_t width,
  * An empty API sample mask is handled before submission. */
 #define OSVGPU_DRAW_SAMPLE_MASK_SHIFT 9u
 #define OSVGPU_DRAW_SAMPLE_MASK (0xfu << OSVGPU_DRAW_SAMPLE_MASK_SHIFT)
+#define OSVGPU_DRAW_SAMPLE_MASK_8X_SHIFT 16u
+#define OSVGPU_DRAW_SAMPLE_MASK_8X (0xffu << OSVGPU_DRAW_SAMPLE_MASK_8X_SHIFT)
+static inline uint32_t osvgpu_draw_sample_mask(uint32_t flags)
+{
+    return ((flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT) |
+        ((flags & OSVGPU_DRAW_SAMPLE_MASK_8X) >> OSVGPU_DRAW_SAMPLE_MASK_8X_SHIFT);
+}
 #define OSVGPU_DRAW_ALPHA_COVERAGE 0x8000u
 #define OSVGPU_DRAW_FLAGS_MASK (31u | OSVGPU_DRAW_NO_DEPTH_CLIP | OSVGPU_DRAW_SMOOTH_LINE | OSVGPU_DRAW_DEPTH_ONLY | OSVGPU_DRAW_SAMPLE_MASK)
 /* Render-only selector. Zero is ordinary storage; 1..3 are RG32F slices 0..2. */

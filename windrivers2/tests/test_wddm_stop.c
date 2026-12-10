@@ -812,7 +812,7 @@ static NTSTATUS APIENTRY release_target_set(D3DKMDT_HVIDPN handle,
 
 #define NEW_SOURCE_SET ((D3DKMDT_HVIDPNSOURCEMODESET)(ULONG_PTR)5)
 #define NEW_TARGET_SET ((D3DKMDT_HVIDPNTARGETMODESET)(ULONG_PTR)6)
-#define OFFER_LIMIT 8
+#define OFFER_LIMIT 32
 static D3DKMDT_VIDPN_SOURCE_MODE offered_sources[OFFER_LIMIT];
 static D3DKMDT_VIDPN_TARGET_MODE offered_targets[OFFER_LIMIT];
 static unsigned source_adds, target_adds, source_assigns, target_assigns;
@@ -979,7 +979,7 @@ static void check_vidpn_timing(void)
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
     CHECK(!vidpn_refs);
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
-    CHECK(period == 165792 && due == -158400 && arms == 1);
+    CHECK(period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792) && due == -158400 && arms == 1);
     clock_ticks = 158399;
     CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
     CHECK(!scanline.InVerticalBlank && scanline.ScanLine == 599);
@@ -1024,7 +1024,7 @@ static void check_vidpn_timing(void)
     CHECK(lock_acquires == before_flip && adapter.flip_arm_count == 1);
     CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && reported_address == 0x2345000);
     CHECK(adapter.flip_latch_count == 1 &&
@@ -1081,16 +1081,16 @@ static void check_vidpn_timing(void)
 
     signal->TotalSize.cy++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
-    CHECK(!vidpn_refs && arms == 1 && !cancels && period == 165792);
+    CHECK(!vidpn_refs && arms == 1 + 2 * OSVGPU_INTERNAL_VSYNC_ONESHOT && !cancels && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792));
     CHECK(osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000 &&
           osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 3 && reported_address == 0x1234000);
 
     *signal = nominal;
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
-    CHECK(!vidpn_refs && period == 166667 && arms == 2 && due < 0);
+    CHECK(!vidpn_refs && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 166667) && arms == 2 + 3 * OSVGPU_INTERNAL_VSYNC_ONESHOT && due < 0);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 3);
     clock_ticks += -due;
@@ -1106,12 +1106,12 @@ static void check_vidpn_timing(void)
     CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 4);
     power.Flags.PathPoweredOff = FALSE;
     CHECK(commit(&adapter, &power) == STATUS_SUCCESS);
-    CHECK(!vidpn_refs && period == 166667 && arms == 3);
+    CHECK(!vidpn_refs && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 166667) && arms == 3 + 4 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
     CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primary &&
           osvgpu_wddm_primary_offset(&adapter.primary_binding) == 0x1234000);
     clock_ticks += -due;
@@ -1126,14 +1126,14 @@ static void check_vidpn_timing(void)
     CHECK(!adapter.display_source_visible && !osvgpu_wddm_primary_allocation(&adapter.primary_binding) &&
           !osvgpu_wddm_primary_offset(&adapter.primary_binding));
     CHECK(scan(&adapter, &scanline) == STATUS_DEVICE_NOT_READY);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 5 && dpc_requests == 5);
 
     num_paths = 1;
     *signal = edid_signal;
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
-    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+    CHECK(!vidpn_refs && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792) && arms == 4 + 5 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
     clock_ticks += -due;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 6 && dpc_requests == 6 && reported_address == 0);
@@ -1146,7 +1146,7 @@ static void check_vidpn_timing(void)
     signal->VSyncFreq.Numerator = 625000;
     signal->VSyncFreq.Denominator = 10362;
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
-    CHECK(period == 165792 && arms == 4);
+    CHECK(period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792) && arms == 4 + 6 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
 
     signal->ScanLineOrdering = D3DDDI_VSSLO_INTERLACED_UPPERFIELDFIRST;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
@@ -1159,7 +1159,7 @@ static void check_vidpn_timing(void)
     *signal = edid_signal;
     signal->TotalSize.cx++;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
-    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+    CHECK(!vidpn_refs && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792) && arms == 4 + 6 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
 
     *signal = nominal;
     signal->PixelRate = 40000000;
@@ -1170,7 +1170,7 @@ static void check_vidpn_timing(void)
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
     signal->HSyncFreq.Denominator = 0;
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
-    CHECK(!vidpn_refs && period == 165792 && arms == 4);
+    CHECK(!vidpn_refs && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 165792) && arms == 4 + 6 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
 
     *signal = edid_signal;
     primary.is_primary = TRUE;
@@ -1188,7 +1188,7 @@ static void check_vidpn_timing(void)
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
     visible.Visible = TRUE;
     CHECK(visibility(&adapter, &visible) == STATUS_SUCCESS);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reported_address == 0x1345000);
     puts("CommitVidPn replacement invalidates old offset, legacy bind publishes new offset");
@@ -1234,7 +1234,7 @@ static void check_vsync(void)
     CHECK(commit(&adapter, &functional) == STATUS_SUCCESS);
     CHECK(!vidpn_refs);
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
-    CHECK(period == 166667 && due < 0);
+    CHECK(period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 166667) && due < 0);
     clock_ticks = -due - 1;
     CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
     CHECK(!scanline.InVerticalBlank && scanline.ScanLine == 599);
@@ -1254,7 +1254,7 @@ static void check_vsync(void)
     address.hAllocation = &first;
     address.PrimaryAddress.QuadPart = 0x1234000;
     CHECK(bind(&adapter, &address) == STATUS_SUCCESS);
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 1 && dpc_requests == 1 && reported_address == 0x1234000);
     CHECK(adapter.vsync_report_count == 1 && adapter.vsync_callback_ran);
@@ -1274,22 +1274,27 @@ static void check_vsync(void)
           source_address_event.requested_address == 0xabcdef000LL);
     osvgpu_wddm_informational_etw_enabled = 0;
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
-    CHECK(arms == 1);
-    clock_ticks += 3 * period;
+    CHECK(arms == 1 + OSVGPU_INTERNAL_VSYNC_ONESHOT);
+    /* A late callback coalesces three deadlines. The next one-shot must
+     * target the original raster phase, without inheriting the delay. */
+    clock_ticks += 3 * adapter.display_frame_period + 2500;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && dpc_requests == 2 && reported_address == 0x987000);
+    if (OSVGPU_INTERNAL_VSYNC_ONESHOT)
+        CHECK(due == -(LONGLONG)(adapter.display_frame_period - 2500) &&
+              clock_ticks - due == adapter.vsync_next_report);
 
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, FALSE) == STATUS_SUCCESS);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && cancels == 1);
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
-    CHECK(arms == 2);
+    CHECK(arms == 2 + 2 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2); /* Old expiry before the new deadline. */
 
     fail_synchronize = TRUE;
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && dpc_requests == 2 && adapter.vsync_report_count == 2);
     CHECK(adapter.vsync_notify_status == STATUS_UNSUCCESSFUL && !adapter.vsync_callback_ran);
@@ -1298,7 +1303,7 @@ static void check_vsync(void)
     CHECK(commit(&adapter, &empty) == STATUS_SUCCESS);
     CHECK(!adapter.display_mode_active && !osvgpu_wddm_primary_offset(&adapter.primary_binding) &&
           !osvgpu_wddm_primary_allocation(&adapter.primary_binding));
-    clock_ticks += period;
+    clock_ticks += adapter.display_frame_period;
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
     CHECK(reports == 2 && dpc_requests == 2);
 
@@ -1307,14 +1312,32 @@ static void check_vsync(void)
     CHECK(timers == 1 && !adapter.vsync_timer);
     CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_DEVICE_NOT_READY);
     osvgpu_wddm_vsync_timer((PEX_TIMER)&vsync, &adapter);
-    CHECK(reports == 2 && dpc_requests == 2 && arms == 2);
+    CHECK(reports == 2 && dpc_requests == 2 && arms == 2 + 3 * OSVGPU_INTERNAL_VSYNC_ONESHOT);
     printf("WDDM synthetic vblank phase, rebind, accounting and timer detach passed\n");
 }
 
-static const ULONG expected_modes[][2] = {
-    {800, 600}, {1024, 768}, {1280, 800}, {1920, 1080}
+static const ULONG expected_modes[][3] = {
+    {800, 600, 60}, {1024, 768, 60}, {1280, 800, 60}, {1920, 1080, 60},
+#if OSVGPU_INTERNAL_MODE_LIST
+    {1280, 720, 60},
+    {2560, 1440, 60},
+    {3840, 2160, 60},
+    {1600, 900, 60},
+    {1920, 1200, 60},
+    {2560, 1600, 60},
+    {1920, 1080, 30},
+    {1920, 1080, 120},
+    {1280, 720, 30},
+    {1280, 720, 120},
+    {2560, 1440, 30},
+    {2560, 1440, 120},
+    {3840, 2160, 30},
+    {1600, 900, 30},
+    {1600, 900, 120},
+#endif
 };
 #define EXPECTED_MODES ARRAYSIZE(expected_modes)
+#define EXPECTED_SIZES (OSVGPU_INTERNAL_MODE_LIST ? 10u : 4u)
 
 static void check_signal(const D3DKMDT_VIDEO_SIGNAL_INFO *signal, unsigned mode)
 {
@@ -1322,9 +1345,10 @@ static void check_signal(const D3DKMDT_VIDEO_SIGNAL_INFO *signal, unsigned mode)
           signal->ActiveSize.cy == expected_modes[mode][1]);
     CHECK(signal->TotalSize.cx > signal->ActiveSize.cx &&
           signal->TotalSize.cy > signal->ActiveSize.cy);
-    CHECK(signal->VSyncFreq.Numerator == 60 && signal->VSyncFreq.Denominator == 1);
+    const ULONG hz = expected_modes[mode][2];
+    CHECK(signal->VSyncFreq.Numerator == hz && signal->VSyncFreq.Denominator == 1);
     CHECK(signal->PixelRate ==
-          (ULONGLONG)signal->TotalSize.cx * signal->TotalSize.cy * 60);
+          (ULONGLONG)signal->TotalSize.cx * signal->TotalSize.cy * hz);
     CHECK(signal->HSyncFreq.Denominator == 1 &&
           (ULONGLONG)signal->HSyncFreq.Numerator * signal->TotalSize.cx ==
               signal->PixelRate);
@@ -1339,32 +1363,53 @@ static void check_cofunc(D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE pivot,
     DXGKARG_ENUMVIDPNCOFUNCMODALITY args = {
         .hConstrainingVidPn = VIDPN_HANDLE, .EnumPivotType = pivot
     };
-    const unsigned count = only < 0 ? EXPECTED_MODES : 1;
+    unsigned target_count = 0;
+    for (unsigned i = 0; i < EXPECTED_MODES; ++i)
+        if (only < 0 || (expected_modes[i][0] == expected_modes[only][0] &&
+                         expected_modes[i][1] == expected_modes[only][1]))
+            ++target_count;
 
     source_adds = target_adds = source_assigns = target_assigns = 0;
     CHECK(cofunc(&adapter, &args) == STATUS_SUCCESS);
     CHECK(!vidpn_refs);
-    CHECK(source_adds == (want_sources ? count : 0) && source_assigns == want_sources);
-    CHECK(target_adds == (want_targets ? count : 0) && target_assigns == want_targets);
-    for (unsigned i = 0; i < source_adds; ++i) {
-        const unsigned mode = only < 0 ? i : (unsigned)only;
-        const D3DKMDT_GRAPHICS_RENDERING_FORMAT *format =
-            &offered_sources[i].Format.Graphics;
-        CHECK(offered_sources[i].Type == D3DKMDT_RMT_GRAPHICS);
-        CHECK(format->PrimSurfSize.cx == expected_modes[mode][0] &&
-              format->PrimSurfSize.cy == expected_modes[mode][1]);
-        CHECK(format->VisibleRegionSize.cx == format->PrimSurfSize.cx &&
-              format->VisibleRegionSize.cy == format->PrimSurfSize.cy);
-        CHECK(format->Stride == format->PrimSurfSize.cx * 4);
+    CHECK(source_assigns == want_sources);
+    CHECK(target_adds == (want_targets ? target_count : 0) && target_assigns == want_targets);
+    const D3DDDIFORMAT formats[] = {
+        D3DDDIFMT_A8R8G8B8, D3DDDIFMT_A2B10G10R10, D3DDDIFMT_A16B16G16R16F,
+    };
+    unsigned source_index = 0;
+    for (unsigned mode = 0; want_sources && mode < EXPECTED_SIZES; ++mode) {
+        if (only >= 0 && (expected_modes[mode][0] != expected_modes[only][0] ||
+                         expected_modes[mode][1] != expected_modes[only][1]))
+            continue;
+        for (unsigned f = 0; f < (OSVGPU_INTERNAL_HDR_SCANOUT ? RTL_NUMBER_OF(formats) : 1); ++f) {
+            const unsigned bpp = f == 2 ? 8 : 4;
+            if (f && (ULONGLONG)expected_modes[mode][0] * expected_modes[mode][1] * bpp >
+                     OSVGPU_RESOURCE_MAX_BYTES)
+                continue;
+            CHECK(source_index < source_adds);
+            const D3DKMDT_VIDPN_SOURCE_MODE *offered = &offered_sources[source_index++];
+            const D3DKMDT_GRAPHICS_RENDERING_FORMAT *format = &offered->Format.Graphics;
+            CHECK(offered->Type == D3DKMDT_RMT_GRAPHICS);
+            CHECK(format->PrimSurfSize.cx == expected_modes[mode][0] &&
+                  format->PrimSurfSize.cy == expected_modes[mode][1]);
+            CHECK(format->VisibleRegionSize.cx == format->PrimSurfSize.cx &&
+                  format->VisibleRegionSize.cy == format->PrimSurfSize.cy);
+            CHECK(format->PixelFormat == formats[f] && format->Stride == format->PrimSurfSize.cx * bpp);
+        }
     }
-    for (unsigned i = 0; i < target_adds; ++i) {
-        const unsigned mode = only < 0 ? i : (unsigned)only;
+    CHECK(source_index == source_adds);
+    unsigned i = 0;
+    for (unsigned mode = 0; want_targets && mode < EXPECTED_MODES; ++mode) {
+        if (only >= 0 && (expected_modes[mode][0] != expected_modes[only][0] ||
+                          expected_modes[mode][1] != expected_modes[only][1]))
+            continue;
         check_signal(&offered_targets[i].VideoSignalInfo, mode);
         /* A two-bit enum field: NOTPREFERRED reads back as negative. */
         CHECK((offered_targets[i].Preference & 3) ==
               (mode ? D3DKMDT_MP_NOTPREFERRED : D3DKMDT_MP_PREFERRED));
-        CHECK(offered_targets[i].WireFormatAndPreference.Rgb ==
-              D3DKMDT_BITS_PER_COMPONENT_08);
+        CHECK(offered_targets[i].WireFormatAndPreference.Rgb == osvgpu_wddm_rgb_wire_formats());
+        ++i;
     }
 }
 
@@ -1449,7 +1494,7 @@ static void check_display_modes(void)
     check_cofunc(D3DKMDT_EPT_VIDPNTARGET, TRUE, FALSE, -1);
     CHECK(supported());
     /* A pinned side limits the other one to its size. */
-    for (unsigned i = 0; i < EXPECTED_MODES; ++i) {
+    for (unsigned i = 0; i < EXPECTED_SIZES; ++i) {
         pin_sizes(expected_modes[i][0], expected_modes[i][1],
                   expected_modes[i][0], expected_modes[i][1]);
         source_unpinned = FALSE;
@@ -1467,9 +1512,9 @@ static void check_display_modes(void)
     pin_sizes(1920, 1080, 800, 600);
     CHECK(!supported()); /* no scaling */
     pin_sizes(1280, 720, 1280, 720);
-    CHECK(!supported()); /* not offered */
+    CHECK(supported() == !!OSVGPU_INTERNAL_MODE_LIST);
     target_unpinned = TRUE;
-    CHECK(!supported());
+    CHECK(supported() == !!OSVGPU_INTERNAL_MODE_LIST);
     source_unpinned = target_unpinned = FALSE;
 
     CHECK(recommend(&adapter, &monitor) == STATUS_SUCCESS);
@@ -1483,12 +1528,43 @@ static void check_display_modes(void)
               (i ? D3DKMDT_MP_NOTPREFERRED : D3DKMDT_MP_PREFERRED));
     }
 
-    /* Commit each offered mode, largest last, then go back to the first. The
-     * frame period is the same for all, so only the raster tells them apart. */
+    if (OSVGPU_INTERNAL_MODE_LIST) {
+        static UCHAR edid[384];
+        DXGK_DEVICE_DESCRIPTOR descriptor = {.DescriptorLength = sizeof(edid),
+                                             .DescriptorBuffer = edid};
+        CHECK(osvgpu_wddm_query_device_descriptor(&adapter, 0, &descriptor) == STATUS_SUCCESS);
+        CHECK(edid[126] == 2 && edid[128] == 2 && edid[130] == (OSVGPU_INTERNAL_HDR_SCANOUT ? 15 : 4));
+        for (unsigned block = 0; block < 3; ++block) {
+            UCHAR checksum = 0;
+            for (unsigned i = 0; i < 128; ++i) checksum += edid[block * 128 + i];
+            CHECK(!checksum);
+        }
+        unsigned slot = 0;
+        for (unsigned i = 3; i < EXPECTED_MODES; ++i) {
+            if (expected_modes[i][1] == 1200 || expected_modes[i][1] == 1600)
+                continue;
+            const UCHAR *timing = edid + 72 + slot * 18;
+            if (slot >= 2) {
+                const UCHAR *cta = edid + 128 * (1 + (slot - 2) / 6);
+                timing = cta + cta[2] + ((slot - 2) % 6) * 18;
+            }
+            ++slot;
+            const ULONG width = timing[2] | ((timing[4] & 0xf0) << 4);
+            const ULONG height = timing[5] | ((timing[7] & 0xf0) << 4);
+            const ULONG total_x = width + (timing[3] | ((timing[4] & 0x0f) << 8));
+            const ULONG total_y = height + (timing[6] | ((timing[7] & 0x0f) << 8));
+            CHECK(width == expected_modes[i][0] && height == expected_modes[i][1]);
+            CHECK((timing[0] | (timing[1] << 8)) * 10000u ==
+                  total_x * total_y * expected_modes[i][2]);
+        }
+    }
+
+    /* Commit each offered timing, including refresh-only changes below. */
     for (unsigned i = 0; i <= EXPECTED_MODES; ++i) {
         const unsigned mode = i % EXPECTED_MODES;
         D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target_mode.VideoSignalInfo;
-        const ULONG height = expected_modes[mode][1];
+        const ULONG height = expected_modes[mode][1], hz = expected_modes[mode][2];
+        const ULONG ticks = (10000000u + hz / 2u) / hz;
         const unsigned armed = arms;
         pin_sizes(expected_modes[mode][0], height, expected_modes[mode][0], height);
         RtlZeroMemory(signal, sizeof(*signal));
@@ -1498,11 +1574,11 @@ static void check_display_modes(void)
         CHECK(!vidpn_refs);
         if (i == 0)
             CHECK(control(&adapter, DXGK_INTERRUPT_CRTC_VSYNC, TRUE) == STATUS_SUCCESS);
-        CHECK(arms == armed + 1 && period == 166667);
+        CHECK(arms == armed + 1 && period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : ticks));
         CHECK(adapter.display_active_lines == height &&
               adapter.display_total_lines == signal->TotalSize.cy);
         const ULONG total = signal->TotalSize.cy;
-        CHECK(-due == (166667LL * height + total - 1) / total);
+        CHECK(-due == ((LONGLONG)ticks * height + total - 1) / total);
         clock_ticks = -due - 1;
         CHECK(scan(&adapter, &scanline) == STATUS_SUCCESS);
         CHECK(!scanline.InVerticalBlank && scanline.ScanLine == height - 1);
@@ -1533,6 +1609,46 @@ static void check_display_modes(void)
     CHECK(commit(&adapter, &functional) == STATUS_NOT_SUPPORTED);
     CHECK(!vidpn_refs && arms == armed && adapter.display_active_lines == 600 &&
           adapter.display_total_lines == 628);
+
+    if (OSVGPU_INTERNAL_MODE_LIST) {
+        static osvgpu_wddm_allocation primaries[2];
+        DXGKARG_COMMITVIDPN rebinding = functional;
+        DXGKARG_SETVIDPNSOURCEADDRESS address = {.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID};
+        adapter.dxgk.DxgkCbNotifyInterrupt = notify_interrupt;
+        for (unsigned i = 0; i < 2; ++i) {
+            primaries[i].magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
+            primaries[i].is_primary = TRUE;
+            primaries[i].desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+            primaries[i].desc.allocation_bytes = PAGE_SIZE;
+            primaries[i].backing_system_address = &primaries[i];
+        }
+        pin_sizes(1920,1080,1920,1080);
+        osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[3]);
+        rebinding.hPrimaryAllocation = &primaries[0];
+        CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+        address.hAllocation = &primaries[0];
+        address.PrimaryAddress.QuadPart = PAGE_SIZE;
+        CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &address) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_report_vsync(&adapter) && reported_address == PAGE_SIZE);
+        const unsigned before_refresh = arms;
+        osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[10]);
+        rebinding.hPrimaryAllocation = NULL;
+        CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+        CHECK(period == (OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : 333333) && arms == before_refresh + 1);
+        CHECK(osvgpu_wddm_report_vsync(&adapter) && reported_address == PAGE_SIZE);
+        pin_sizes(2560,1440,2560,1440);
+        osvgpu_wddm_fill_signal(signal, &osvgpu_wddm_display_modes[5]);
+        CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_report_vsync(&adapter) && reported_address == 0);
+        rebinding.hPrimaryAllocation = &primaries[1];
+        CHECK(commit(&adapter, &rebinding) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter.primary_binding) == &primaries[1]);
+        address.hAllocation = &primaries[1];
+        address.PrimaryAddress.QuadPart = 2 * PAGE_SIZE;
+        CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &address) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_report_vsync(&adapter) && reported_address == 2 * PAGE_SIZE);
+        puts("WDDM streaming modes: EDID, refresh-only retime and replacement primary passed");
+    }
 
     osvgpu_wddm_stop_vsync(&adapter);
     timers = 0;
@@ -1684,14 +1800,31 @@ static BOOLEAN post_feature(ULONG feature)
     CHECK(feature == PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
     return post_sse41;
 }
+#if OSVGPU_INTERNAL_HW_CURSOR
+static osvgpu_wddm_cursor replay_cursor;
+static unsigned cursor_mutex_depth;
+#endif
+
 static void post_lock(PFAST_MUTEX mutex)
 {
+#if OSVGPU_INTERNAL_HW_CURSOR
+    if (mutex == &replay_cursor.mutex) {
+        CHECK(cursor_mutex_depth++ == 0);
+        return;
+    }
+#endif
     UNREFERENCED_PARAMETER(mutex);
     CHECK(post_mutex_depth++ == 0);
     ++post_mutex_acquires;
 }
 static void post_unlock(PFAST_MUTEX mutex)
 {
+#if OSVGPU_INTERNAL_HW_CURSOR
+    if (mutex == &replay_cursor.mutex) {
+        CHECK(cursor_mutex_depth-- == 1);
+        return;
+    }
+#endif
     UNREFERENCED_PARAMETER(mutex);
     CHECK(post_mutex_depth-- == 1);
 }
@@ -2442,7 +2575,7 @@ static void check_post_resize(void)
     for (i = 0; i < 128; ++i)
         sum = (UCHAR)(sum + edid[i]);
     const UCHAR *dtd = edid + 54;
-    CHECK(!sum && edid[0] == 0 && edid[1] == 0xff && edid[10] == 2);
+    CHECK(!sum && edid[0] == 0 && edid[1] == 0xff && edid[10] == (OSVGPU_INTERNAL_MODE_LIST ? 4 : 2) + (OSVGPU_INTERNAL_HDR_SCANOUT ? 4 : 0));
     CHECK((dtd[2] | ((dtd[4] & 0xf0) << 4)) == 1280 && (dtd[5] | ((dtd[7] & 0xf0) << 4)) == 800);
     CHECK((dtd[3] | ((dtd[4] & 0xf) << 8)) == 160 && (dtd[6] | ((dtd[7] & 0xf) << 8)) == 23);
     CHECK((dtd[0] | (dtd[1] << 8)) == 7111 && !(dtd[17] & 0x80));
@@ -3040,10 +3173,11 @@ static void check_segment0_primary(void)
     bad.magic = 0;
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
           STATUS_INVALID_PARAMETER);
-    /* The range check also holds: no primary larger than the aperture. */
+    /* The primary extends one page past the end, even on a 4 GiB aperture. */
     bad = a;
-    bad.desc.allocation_bytes = OSVGPU_APERTURE_SIZE + PAGE_SIZE;
-    CHECK(bad.desc.allocation_bytes > OSVGPU_APERTURE_SIZE);
+    bad.desc.allocation_bytes = 2 * PAGE_SIZE;
+    mode.PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID;
+    mode.PrimaryAddress.QuadPart = OSVGPU_APERTURE_BASE + OSVGPU_APERTURE_SIZE - PAGE_SIZE;
     CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &mode) ==
           STATUS_INVALID_PARAMETER);
     CHECK(!osvgpu_wddm_primary_allocation(&adapter.primary_binding) && !lock_depth);
@@ -3192,6 +3326,43 @@ static void check_private_backing_abandon(void)
          "freed and pages kept otherwise passed");
 }
 
+#if OSVGPU_INTERNAL_HW_CURSOR
+static void check_cursor_ddis(void)
+{
+    static osvgpu_wddm_adapter cursor_adapter;
+    ULONG scanout[] = {0xff111111, 0xff222222, 0xff333333, 0xff444444};
+    ULONG argb = 0xff123456;
+    cursor_adapter.pointer = &replay_cursor;
+    cursor_adapter.post.view = (PUCHAR)scanout;
+    cursor_adapter.post.drawn = TRUE;
+    cursor_adapter.post.source_width = cursor_adapter.post.info.Width = 2;
+    cursor_adapter.post.source_height = cursor_adapter.post.info.Height = 2;
+    cursor_adapter.post.info.Pitch = 8;
+    cursor_adapter.display_source_visible = TRUE;
+    DXGKARG_SETPOINTERPOSITION position = {.X = 1, .Y = 1, .Flags.Visible = 1};
+    DXGKARG_SETPOINTERSHAPE shape = {
+        .Width = 1, .Height = 1, .Pitch = 4, .pPixels = &argb, .Flags.Color = 1,
+    };
+    CHECK(osvgpu_wddm_set_pointer_position(&cursor_adapter, &position) == STATUS_SUCCESS &&
+        !replay_cursor.visible && !replay_cursor.generation);
+    cursor_adapter.display_mode_active = TRUE;
+    CHECK(osvgpu_wddm_set_pointer_shape(&cursor_adapter, &shape) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_set_pointer_position(&cursor_adapter, &position) == STATUS_SUCCESS);
+    argb = 0;
+    osvgpu_wddm_post_cursor_only(&cursor_adapter);
+    CHECK(scanout[3] == 0xff123456 && replay_cursor.generation == 2);
+    position.X = 0;
+    CHECK(osvgpu_wddm_set_pointer_position(&cursor_adapter, &position) == STATUS_SUCCESS);
+    osvgpu_wddm_post_cursor_only(&cursor_adapter);
+    CHECK(scanout[2] == 0xff123456 && scanout[3] == 0xff444444);
+    position.Flags.Visible = 0;
+    CHECK(osvgpu_wddm_set_pointer_position(&cursor_adapter, &position) == STATUS_SUCCESS);
+    osvgpu_wddm_post_cursor_only(&cursor_adapter);
+    CHECK(scanout[2] == 0xff333333 && !replay_cursor.under.height && !cursor_mutex_depth);
+    puts("Cursor DDIs: retained shape and position, disabled path, overlay move and hide passed");
+}
+#endif
+
 void mainCRTStartup(void)
 {
     check_admission_identity();
@@ -3215,6 +3386,9 @@ void mainCRTStartup(void)
     check_post_release();
     check_post_resize();
     check_post_cached();
+#if OSVGPU_INTERNAL_HW_CURSOR
+    check_cursor_ddis();
+#endif
     printf("WDDM ordinary stop, POST fallback, RemoveDevice cleanup, and system-display enable rejection passed\n");
     ExitProcess(0);
 }

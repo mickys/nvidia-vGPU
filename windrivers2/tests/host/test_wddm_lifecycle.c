@@ -657,9 +657,34 @@ static void check_failure_before_message_publication(void)
     finish();
 }
 
+static void test_scanout_gamma(void)
+{
+    osvgpu_wddm_post_display post={0};
+    ExInitializeFastMutex(&post.mutex);
+    ULONG target[2]={0};
+    post.view=(PUCHAR)target; post.info.Width=2; post.info.Pitch=sizeof(target);
+    D3DDDI_GAMMA_RAMP_RGB256x3x16 values;
+    for (UINT i=0;i<256;++i) {
+        values.Red[i]=(USHORT)((255-i)*257); values.Green[i]=0; values.Blue[i]=(USHORT)(i*257);
+    }
+    D3DKMDT_GAMMA_RAMP ramp={.Type=D3DDDI_GAMMARAMP_RGB256x3x16,
+        .DataSize=sizeof(values),.Data.pRgb256x3x16=&values};
+    CHECK(osvgpu_wddm_set_path_gamma(&post,&ramp)==STATUS_SUCCESS);
+    ULONG row[]={0xff123456,0x9900abcd};
+    osvgpu_wddm_post_put_row(&post,0,row,NULL);
+    CHECK(target[0]==0xffed0056 && target[1]==0x99ff00cd);
+    --ramp.DataSize;
+    CHECK(osvgpu_wddm_set_path_gamma(&post,&ramp)==STATUS_INVALID_PARAMETER && post.use_gamma);
+    CHECK(osvgpu_wddm_set_path_gamma(&post,NULL)==STATUS_SUCCESS);
+    row[0]=0xff123456;
+    osvgpu_wddm_post_put_row(&post,0,row,NULL);
+    CHECK(target[0]==0xff123456);
+}
+
 int main(int argc, char **argv)
 {
     const ctest_case cases[] = {
+        {"test_scanout_gamma",test_scanout_gamma,0},
         {"test_restart_observation", test_restart_observation, 0},
         {"test_free_unpublished", test_free_unpublished, 0},
         {"test_stop_graphics_completion", test_stop_graphics_completion, 0},

@@ -13,3 +13,4 @@ EXPORTS
     osvgpu_compiler_compile_spirv_compute_profile @11
     osvgpu_compiler_compile_1d @12
     osvgpu_compile_tessellation_pair @13
+    osvgpu_compiler_compile_d3d11_compute @14

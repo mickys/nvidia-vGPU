@@ -70,7 +70,8 @@ libwinpthread-1.dll
 osvgpu-compiler-notices.txt
 
 [OsVgpu.Software]
-HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"
+; The Windows Vulkan loader queries REG_MULTI_SZ first.
+HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-vulkan-x64.json"
 HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd,osvgpu-wddm-umd
 HKR,,UserModeDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll","%13%\osvgpu-wddm-umd.dll"
 HKR,,UserModeDriverNameWoW,%REG_MULTI_SZ%,"%13%\wow64\osvgpu-wddm-umd32.dll","%13%\wow64\osvgpu-wddm-umd32.dll","%13%\wow64\osvgpu-wddm-umd32.dll","%13%\wow64\osvgpu-wddm-umd32.dll"

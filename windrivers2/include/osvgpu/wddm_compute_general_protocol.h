@@ -10,7 +10,7 @@
 
 #define OSVGPU_WDDM_COMMAND_COMPUTE_GENERAL 47u
 #define OSVGPU_COMPUTE_GENERAL_MAX_CODE_BYTES 2048u
-/* An image binding covers the whole allocation and uses a typed TIC. */
+/* Image bindings use typed TICs. Texture2D covers its whole allocation. */
 #define OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT 8u
 #define OSVGPU_COMPUTE_GENERAL_MAX_SHARED_BYTES (48u * 1024u)
 #define OSVGPU_COMPUTE_GENERAL_MAX_GROUPS (256u * 1024u)
@@ -75,8 +75,11 @@ static inline int osvgpu_validate_wddm_compute_general(
             const unsigned format = view->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
 
             const unsigned flags = view->access & 255u;
-            if (view->offset || !osvgpu_storage_image_format(format).bytes ||
-                (flags & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC)) ||
+            const unsigned texel = flags & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER;
+            if ((texel ? format != 33 || (flags & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) :
+                         view->offset != 0) || !osvgpu_storage_image_format(format).bytes ||
+                (flags & ~(rw | OSVGPU_SPIRV_COMPUTE_IMAGE | OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC |
+                           OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER)) ||
                 ((flags & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) &&
                  (!osvgpu_storage_image_atomic_format(format) || (flags & rw) != rw)))
                 return OSVGPU_ERR_RANGE;

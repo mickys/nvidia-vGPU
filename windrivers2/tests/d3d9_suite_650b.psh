@@ -1,0 +1,21 @@
+ps_2_0
+dcl v0
+dcl_2d s15
+def c0,1,0,0,0
+def c1,0,1,0,0
+def c2,0,0,1,0
+def c3,0.25,0.5,0.75,1
+mov r5, v0
+texkill r5
+mov r4, c0
+crs r0.xyz, r4, c1
+mov r6, c3
+mov r1, r6
+m3x3 r1.xyz, r6, c0
+dp2add r2, r1, c1, r6.x
+cmp r3, -r0.z, c0, r1
+mov r3.b, r2.x
+mov r3.a, c3.a
+texld r7, r5, s15
+mul r3, r3, r7
+mov oC0, r3

@@ -1305,6 +1305,22 @@ static void geometry_draw(void)
         args.pPatchLocationListOut == sites && !memcmp(sites, sentinel, sizeof(sites)));
     printf("geometry draw: %zu DMA bytes matched; packet length, reference count, GS index, "
         "shader span, write role, alias and DMA capacity rejections preserved cursors\n", words * 4);
+#if OSVGPU_INTERNAL_D3D11_DDI
+    struct osvgpu_wddm_geometry_viewport_draw extended = {.geometry = packet};
+    extended.geometry.draw.size = sizeof(extended);
+    extended.viewports[1] = (struct osvgpu_draw_viewport){
+        {0x41000000, 0xc1000000, 0x3f800000}, {0x41c00000, 0x41000000, 0},
+        0, 0x3f800000, {16, 0, 32, 16}};
+    CHECK(!osvgpu_encode_c997_geometry_draw(&extended.geometry, sizeof(extended), views, 5, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words));
+    args.pCommand = &extended;
+    args.CommandLength = sizeof(extended);
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == words * 4 && !memcmp(p->dma, p->expected, words * 4));
+    puts("geometry viewport-array draw: DMA matched");
+#endif
 #else
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     printf("geometry draw: default gate rejected packet and preserved cursors\n");
@@ -1880,7 +1896,7 @@ static void counted_draw(void)
         .pAllocationList = refs, .AllocationListSize = 5,
         .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
     };
-#if !OSVGPU_INTERNAL_D3D9_HAL
+#if !OSVGPU_COUNTED_DRAW_ENABLED
     (void)report;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     printf("COUNTED_DRAW_DISABLED=PASS\n");
@@ -4881,10 +4897,12 @@ void mainCRTStartup(void)
             OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET : 0u);
     /* The GPU time packet bit is set in a build with the D3D9 switch too. */
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
+                             (OSVGPU_INTERNAL_RGBA8_4X ? OSVGPU_UMD_FEATURE3_ALPHA_COVERAGE_4X : 0u) |
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                              OSVGPU_UMD_FEATURE3_A8_COLOR_COPY |
+                             (OSVGPU_COUNTED_DRAW_ENABLED ?
+                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
-                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
@@ -4930,6 +4948,19 @@ void mainCRTStartup(void)
             printf("\n");
         }
     }
+#if OSVGPU_INTERNAL_D3D11_COMPUTE && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
+    if (isolated) {
+        osvgpu_umd_adapter_info_extended extended = {0};
+        DXGKARG_QUERYADAPTERINFO extended_query = {
+            .Type = DXGKQAITYPE_UMDRIVERPRIVATE, .pOutputData = &extended,
+            .OutputDataSize = sizeof(extended),
+        };
+        CHECK(osvgpu_wddm_query_adapter_info(NULL, &extended_query) == STATUS_SUCCESS);
+        CHECK(extended.base.size == sizeof(extended) &&
+              extended.base.features3 == info.features3 &&
+              (extended.features4 & OSVGPU_UMD_FEATURE4_D3D11_COMPUTE));
+    }
+#endif
     static const uint32_t unknown_sizes[] = {0u, 20u, 23u, 25u, 27u, 29u, 32u};
     for (size_t i = 0; i < sizeof(unknown_sizes) / sizeof(unknown_sizes[0]); ++i) {
         osvgpu_umd_adapter_info got = info;

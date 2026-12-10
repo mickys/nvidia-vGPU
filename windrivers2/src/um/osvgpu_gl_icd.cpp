@@ -12,7 +12,9 @@
 #include <memory>
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
+#include <optional>
 #include <vector>
 #include <string>
 #include <sstream>
@@ -21,7 +23,12 @@
 #include <utility>
 #include <cstdint>
 #include <climits>
+#include "osvgpu_gl_compute.h"
 #include "osvgpu_gl_icd_abi.h"
+
+#ifndef OSVGPU_INTERNAL_INTEROP_BACKING
+#define OSVGPU_INTERNAL_INTEROP_BACKING 0
+#endif
 
 // Experimental amd64 ICD for immediate-mode fixed-function rendering and swap.
 namespace {
@@ -365,6 +372,7 @@ enum class ListOp { viewport, line_stipple, front_face, depth_range, polygon_off
 struct PixelStoreState {
     GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
     GLint swap_bytes = GL_FALSE, lsb_first = GL_FALSE;
+    GLint image_height = 0, skip_images = 0;
 };
 
 // OpenGL 1.1 pixel transfer state. Supported texture uploads apply RGBA and
@@ -451,12 +459,51 @@ struct TextureUpload {
 enum ArrayAttribute : unsigned { array_vertex = 1, array_color = 2, array_texcoord = 4, array_fog = 8,
                                  array_normal = 16, array_edge = 32, array_index = 64 };
 
+constexpr size_t core_map_alignment = 64;
+
+GLubyte *core_aligned_buffer(GLubyte *bytes)
+{
+    const auto address = reinterpret_cast<uintptr_t>(bytes);
+    return reinterpret_cast<GLubyte *>((address + core_map_alignment - 1) & ~(core_map_alignment - 1));
+}
+
+struct CoreBuffer {
+    std::unique_ptr<GLubyte[]> bytes;
+    size_t byte_count = 0;
+    GLenum usage = GL_STATIC_DRAW;
+    GLbitfield storage_flags = 0, map_access = 0;
+    size_t map_offset = 0, map_length = 0;
+    std::unique_ptr<GLubyte[]> map_staging;
+    GLubyte *mapping = nullptr;
+    bool immutable = false;
+
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    bool dx_registered = false, dx_locked = false;
+#endif
+
+    bool blocks_gpu_access() const
+    {
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+        if (dx_registered && !dx_locked) return true;
+#endif
+        return map_access && !(map_access & GL_MAP_PERSISTENT_BIT);
+    }
+    size_t size() const { return byte_count; }
+    GLubyte *data() const { return core_aligned_buffer(bytes.get()); }
+};
+
+struct BufferBinding {
+    GLuint name = 0;
+    std::shared_ptr<CoreBuffer> object{};
+};
+
 struct ClientArray {
     uintptr_t base = 0;
     size_t stride = 0;
     unsigned components = 4;
     GLenum type = GL_FLOAT;
     GLsizei specified_stride = 0; // Queried stride may be zero for tightly packed arrays.
+    std::shared_ptr<CoreBuffer> buffer{};
 
     size_t size() const
     {
@@ -471,13 +518,22 @@ struct ClientArray {
 
     bool contains_address(uint64_t index) const
     {
+        if (buffer)
+            return !buffer->blocks_gpu_access() && stride && base <= buffer->size() && size() <= buffer->size() - base &&
+                   index <= (buffer->size() - base - size()) / stride;
         return base && stride && UINTPTR_MAX - base >= size() - 1 &&
                index <= (UINTPTR_MAX - base - (size() - 1)) / stride;
     }
 
+    const GLubyte *address(size_t index) const
+    {
+        const auto offset = base + index * stride;
+        return buffer ? buffer->data() + offset : reinterpret_cast<const GLubyte *>(offset);
+    }
+
     void read(size_t index, GLfloat *values, bool normalize = false) const
     {
-        const auto *data = reinterpret_cast<const GLubyte *>(base + index * stride);
+        const auto *data = address(index);
         const auto load = [&](auto tag) {
             using Scalar = decltype(tag);
             for (unsigned i = 0; i < components; ++i) {
@@ -578,7 +634,7 @@ struct ClientArrays {
         if (enabled & array_fog)
             fog.read(index, &value.fog_coord);
         if (enabled & array_index) {
-            const auto *data = reinterpret_cast<const GLubyte *>(index_array.base + index * index_array.stride);
+            const auto *data = index_array.address(index);
             switch (index_array.type) {
             case GL_UNSIGNED_BYTE: value.color_index = read_index_array_value<GLubyte>(data); break;
             case GL_SHORT: value.color_index = read_index_array_value<GLshort>(data); break;
@@ -588,7 +644,7 @@ struct ClientArrays {
             }
         }
         if (enabled & array_normal) {
-            const auto *data = reinterpret_cast<const GLubyte *>(normal.base + index * normal.stride);
+            const auto *data = normal.address(index);
             switch (normal.type) {
             case GL_BYTE: value.normal = read_array_normal<GLbyte>(data); break;
             case GL_SHORT: value.normal = read_array_normal<GLshort>(data); break;
@@ -598,7 +654,7 @@ struct ClientArrays {
             }
         }
         if (enabled & array_edge)
-            value.edge = *reinterpret_cast<const GLboolean *>(edge.base + index * edge.stride) != GL_FALSE;
+            value.edge = *edge.address(index) != GL_FALSE;
         return value;
     }
 };
@@ -653,6 +709,8 @@ constexpr D3D11_STENCIL_OP stencil_operation(GLenum op)
     case GL_INCR: return D3D11_STENCIL_OP_INCR_SAT;
     case GL_DECR: return D3D11_STENCIL_OP_DECR_SAT;
     case GL_INVERT: return D3D11_STENCIL_OP_INVERT;
+    case GL_INCR_WRAP: return D3D11_STENCIL_OP_INCR;
+    case GL_DECR_WRAP: return D3D11_STENCIL_OP_DECR;
     default: return static_cast<D3D11_STENCIL_OP>(0);
     }
 }
@@ -664,7 +722,7 @@ struct AlphaTest {
 };
 
 struct PolygonOffset {
-    GLfloat factor = 0, units = 0;
+    GLfloat factor = 0, units = 0, clamp = 0;
     bool enabled = false;
 };
 
@@ -856,13 +914,24 @@ struct TextureExtent {
     GLenum format = 1;
 };
 
+struct TexturePixels {
+    std::unique_ptr<GLubyte[]> data;
+    LONG64 revision = 0;
+};
+
 struct TextureLevel {
     UINT width = 0, height = 0;
     GLenum format = 1; // Storage layout used by uploads and sampling.
     GLenum requested_format = 1; // Original TexImage2D internal format.
-    GLubyte *rgba = nullptr;
+    std::shared_ptr<TexturePixels> pixels{};
+    UINT depth = 1;
 
-    ~TextureLevel() { delete[] rgba; }
+    GLubyte *rgba() const { return pixels ? pixels->data.get() : nullptr; }
+    void replace(std::unique_ptr<GLubyte[]> bytes)
+    {
+        pixels = std::make_shared<TexturePixels>();
+        pixels->data = std::move(bytes);
+    }
 };
 
 GLenum copy_texture_base_format(GLint internal_format);
@@ -890,6 +959,9 @@ struct Texture {
     GLuint name = 0;
     Texture *next = nullptr;
     unsigned refs = 1;
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    bool dx_registered = false, dx_locked = false;
+#endif
     bool defined = false;
     GLenum target = GL_NONE; // Set on first bind; names cannot change texture dimensionality.
     GLfloat priority = 1.0f;
@@ -897,12 +969,45 @@ struct Texture {
     GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
     GLenum wrap_s = GL_REPEAT, wrap_t = GL_REPEAT, wrap_r = GL_REPEAT;
     LONG64 revision = 0;
+    std::string debug_label{};
+    unsigned immutable_levels = 0, view_min_level = 0;
     TextureLevel levels[max_texture_levels] = {};
+    using CubeLevels = std::array<std::array<TextureLevel, max_texture_levels>, 6>;
+    std::unique_ptr<CubeLevels> cube_levels{};
     void release()
     {
         if (!--refs)
             delete this;
     }
+};
+
+LONG64 texture_level_revision(const Texture &texture, const TextureLevel &image)
+{
+    return image.pixels ? std::max(texture.revision, image.pixels->revision) : texture.revision;
+}
+
+void mark_texture_level(Texture &texture, TextureLevel &image)
+{
+    texture.revision = InterlockedIncrement64(&image_revision);
+    if (image.pixels) image.pixels->revision = texture.revision;
+}
+
+struct Backend;
+
+struct CoreReleaseQuery {
+    void operator()(ID3D11Query *query) const { query->Release(); }
+};
+using CoreQueryPtr = std::unique_ptr<ID3D11Query, CoreReleaseQuery>;
+
+struct CoreReleaseQueue {
+    void operator()(ID3D11DeviceContext *queue) const { queue->Release(); }
+};
+
+struct CoreGpuFence {
+    CoreQueryPtr event;
+    std::unique_ptr<ID3D11DeviceContext, CoreReleaseQueue> queue;
+    Backend *backend;
+    std::string label;
 };
 
 struct ListSpace {
@@ -913,6 +1018,8 @@ struct ListSpace {
     SRWLOCK texture_lock = SRWLOCK_INIT;
     Texture *textures = nullptr;
     GLuint next_texture = 1;
+    SRWLOCK fence_lock = SRWLOCK_INIT;
+    std::map<UINT_PTR, std::shared_ptr<CoreGpuFence>> fences;
 
     void release()
     {
@@ -974,6 +1081,8 @@ struct DrawableStorage {
     UINT stencil_byte = 0;
     bool has_pixels = false;
     osvgpu_gl_context_handle active = 0;
+    ID3D11Device *compute_device = nullptr;
+    ID3D11DeviceContext *compute_queue = nullptr;
     IDXGIFactory1 *factory = nullptr;
     ID3D11Device *device = nullptr;
     ID3D11DeviceContext *immediate = nullptr;
@@ -983,6 +1092,9 @@ struct DrawableStorage {
     ID3D11BlendState *blend_state = nullptr;
     ID3D11DepthStencilState *depth_state = nullptr;
     ID3D11VertexShader *vs = nullptr;
+    std::array<ID3D11PixelShader *, 256> core_output_shaders{};
+    ID3D11Buffer *core_output_buffer = nullptr;
+    ID3D11Buffer *core_integer_texture_buffer = nullptr;
     ID3D11PixelShader *pixel_shaders[3][2][2][2][2][2][2][2][3][2][static_cast<unsigned>(TextureMode::count)] = {};
     ID3D11Buffer *fragment_buffer = nullptr, *logic_buffer = nullptr;
     ID3D11Texture2D *logic_snapshot = nullptr;
@@ -992,23 +1104,28 @@ struct DrawableStorage {
     ID3D11ShaderResourceView *sample_view[2] = {};
     ID3D11SamplerState *samplers[128] = {};
     FLOAT sampler_borders[128][4] = {};
+    unsigned sampler_addresses[128] = {};
+    std::array<GLfloat, 3> sampler_lod[128]{};
     LONG64 sample_revision[2] = {};
     UINT sample_levels[2] = {};
     ID3D11InputLayout *layout = nullptr;
     ID3D11Buffer *vertex_buffer = nullptr;
-    ID3D11RasterizerState *raster[2][2][3] = {};
-    ID3D11RasterizerState *biased_raster[2][2][3] = {};
+    ID3D11RasterizerState *raster[2][2][2][3] = {};
+    ID3D11RasterizerState *biased_raster[2][2][2][3] = {};
     bool tried_draw = false;
+
+    static void discard_raster_states(ID3D11RasterizerState *(&states)[2][2][2][3])
+    {
+        for (auto &depth_mode : states)
+            for (auto &scissored : depth_mode)
+                for (auto &winding : scissored)
+                    for (auto *&state : winding)
+                        if (auto *object = std::exchange(state, nullptr)) object->Release();
+    }
 
     void discard_biased_raster()
     {
-        for (auto &scissored : biased_raster)
-            for (auto &winding : scissored)
-                for (auto *&state : winding) {
-                    if (state)
-                        state->Release();
-                    state = nullptr;
-                }
+        discard_raster_states(biased_raster);
     }
 
     void discard_blend()
@@ -1141,6 +1258,8 @@ struct DrawableStorage {
 
     void release_device_storage()
     {
+        if (auto *object = std::exchange(compute_queue, nullptr)) object->Release();
+        if (auto *object = std::exchange(compute_device, nullptr)) object->Release();
         if (immediate) immediate->ClearState();
         release_buffers();
         if (auto *object = std::exchange(swap, nullptr)) object->Release();
@@ -1149,11 +1268,12 @@ struct DrawableStorage {
         discard_blend();
         discard_biased_raster();
         if (auto *object = std::exchange(vertex_buffer, nullptr)) object->Release();
-        for (auto &scissored : raster)
-            for (auto &winding : scissored)
-                for (auto *&state : winding)
-                    if (auto *object = std::exchange(state, nullptr)) object->Release();
+        discard_raster_states(raster);
         if (auto *object = std::exchange(layout, nullptr)) object->Release();
+        for (auto *&state : core_output_shaders)
+            if (auto *object = std::exchange(state, nullptr)) object->Release();
+        if (auto *object = std::exchange(core_output_buffer, nullptr)) object->Release();
+        if (auto *object = std::exchange(core_integer_texture_buffer, nullptr)) object->Release();
         for (auto &stipple_variants : pixel_shaders)
             for (auto &alpha : stipple_variants)
                 for (auto &facing : alpha)
@@ -1327,35 +1447,269 @@ struct SurfaceSetup {
 
 SurfaceSetup *SurfaceSetup::slots = nullptr;
 
-struct CoreShader {
-    GLenum stage = 0;
-    std::string source, varying;
-    int position = -1, color = -1;
-    bool compiled = false;
-};
-struct CoreProgram {
-    GLuint vertex = 0, fragment = 0;
-    int position = -1, color = -1;
-    bool linked = false;
-};
-struct CoreAttribute {
-    GLuint buffer = 0;
-    int components = 4;
-    size_t stride = 0, offset = 0;
+struct CoreInstanceTransform {
+    GLfloat x_scale = 1, x_bias = 0;
     bool enabled = false;
 };
+
+struct CoreInstanceColor {
+    std::array<float, 4> matched{}, unmatched{};
+    GLint value = 0;
+    bool enabled = false;
+};
+
+enum class CoreSampleMode { none, implicit, lod, texel, size };
+
+struct CoreIntegerComparison {
+    unsigned component;
+    int64_t value;
+};
+
+struct CoreTextureExpression {
+    std::string sampler, direction_uniform;
+    CoreSampleMode mode = CoreSampleMode::none;
+    GLenum target = GL_TEXTURE_2D;
+    bool interpolated = false;
+    GLenum integer_type = GL_NONE;
+    std::array<GLint, 3> texel{};
+    GLint level = 0;
+    std::vector<CoreIntegerComparison> comparisons;
+    std::array<float, 4> matched{}, unmatched{};
+    float s = 0, t = 0, r = 0, lod = 0, divisor = 1;
+};
+
+constexpr unsigned core_color_slots = 8;
+
+struct CoreFragmentOutputs {
+    std::array<std::array<float, 4>, core_color_slots> colors{};
+    unsigned mask = 0;
+};
+
+constexpr GLuint core_vertex_slots = 16;
+
+struct CoreShader {
+    GLenum stage = 0;
+    std::shared_ptr<osvgpu_gl_compute::Module> compute;
+    std::string source, log, varying, fragment_uniform, fragment_block, instance_varying;
+    std::map<std::string, int> active_inputs;
+    std::array<GLenum, core_vertex_slots> input_types{};
+    int position = -1, color = -1, varying_components = 0;
+    bool position_xy_only = false;
+    std::array<float, 2> position_zw{0, 1};
+    CoreInstanceTransform instance_transform;
+    CoreInstanceColor instance_color;
+    CoreTextureExpression texture_expression;
+    CoreFragmentOutputs outputs;
+    std::array<float, 4> fragment_color{};
+    bool compiled = false, delete_pending = false;
+};
+struct CoreProgram {
+    GLuint vertex = 0, fragment = 0, compute_shader = 0;
+    std::shared_ptr<const osvgpu_gl_compute::Module> compute;
+    std::array<GLuint, osvgpu_gl_compute::binding_count> compute_bindings{};
+    std::string feedback_varying;
+    int feedback_attribute = -1, feedback_components = 0;
+    std::string fragment_uniform, fragment_block;
+    std::map<std::string, int> active_inputs;
+    std::array<GLenum, core_vertex_slots> input_types{};
+    GLuint block_binding = 0;
+    int position = -1, color = -1, texcoord = -1;
+    bool position_xy_only = false;
+    std::array<float, 2> position_zw{0, 1};
+    CoreInstanceTransform instance_transform;
+    CoreInstanceColor instance_color;
+    CoreTextureExpression texture_expression;
+    std::shared_ptr<ID3D11PixelShader> integer_texture_shader;
+    CoreFragmentOutputs outputs;
+    std::array<float, 3> texture_direction{};
+    std::array<float, 4> fragment_color{};
+    bool linked = false, link_attempted = false, delete_pending = false;
+};
+constexpr GLuint core_relative_offset_limit = 2047;
+constexpr GLsizei core_vertex_stride_limit = 2048;
+
+struct CoreAttribute {
+    GLint components = 4;
+    GLuint binding = 0, relative_offset = 0;
+    GLenum type = GL_FLOAT;
+    GLsizei pointer_stride = 0;
+    const void *pointer = nullptr;
+    bool enabled = false, normalized = false, integer = false;
+};
+
+struct CoreVertexBinding {
+    BufferBinding buffer;
+    size_t offset = 0, stride = 16;
+    GLuint divisor = 0;
+};
+
+struct CoreVertexArray {
+    std::array<CoreAttribute, core_vertex_slots> attributes{};
+    std::array<CoreVertexBinding, core_vertex_slots> bindings{};
+    BufferBinding elements;
+    bool created = false;
+
+    CoreVertexArray()
+    {
+        for (GLuint i = 0; i < core_vertex_slots; ++i) attributes[i].binding = i;
+    }
+};
+
+constexpr GLuint core_uniform_bindings = 36;
+constexpr GLuint core_uniform_offset_alignment = 16;
+
+struct CoreGpuQuery {
+    GLenum target = 0;
+    CoreQueryPtr result, start, end;
+    ID3D11DeviceContext *queue = nullptr;
+    bool active = false, deleted = false;
+};
+
+struct CoreSampler {
+    GLenum min_filter = GL_NEAREST_MIPMAP_LINEAR, mag_filter = GL_LINEAR;
+    GLenum wrap_s = GL_REPEAT, wrap_t = GL_REPEAT, wrap_r = GL_REPEAT;
+    GLenum compare_mode = GL_NONE, compare_func = GL_LEQUAL;
+    GLfloat min_lod = -1000.0f, max_lod = 1000.0f, lod_bias = 0.0f;
+    GLfloat border_color[4]{};
+    double border_values[4]{};
+    bool integer_border = false;
+};
+
+struct CoreReleaseResource {
+    void operator()(IUnknown *object) const { object->Release(); }
+};
+template<class T> using CoreResource = std::unique_ptr<T, CoreReleaseResource>;
+
+struct CoreColorAttachment {
+    Texture *texture = nullptr;
+    GLint level = 0;
+    LONG64 revision = 0;
+    ID3D11Device *device = nullptr;
+    CoreResource<ID3D11Texture2D> target, staging;
+    CoreResource<ID3D11RenderTargetView> view;
+};
+
+struct CoreRenderbuffer {
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    Texture *dx_color = nullptr; // Owned by its WGL registration.
+#endif
+    UINT width = 0, height = 0;
+    GLenum internal_format = GL_RGBA;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    ID3D11Device *device = nullptr;
+    CoreResource<ID3D11DepthStencilView> depth_view;
+};
+
+struct CoreFramebuffer {
+    std::array<CoreColorAttachment, core_color_slots> colors;
+    GLuint depth = 0;
+    GLint default_width = 0, default_height = 0, default_layers = 0;
+    bool fixed_sample_locations = false;
+    GLenum read = GL_COLOR_ATTACHMENT0;
+    std::array<GLenum, core_color_slots> draw{GL_COLOR_ATTACHMENT0};
+};
+
+struct CoreTransformFeedback {
+    BufferBinding binding;
+    GLenum mode = GL_POINTS;
+    GLuint program = 0;
+    size_t offset = 0;
+    bool created = false, active = false, paused = false;
+};
+
+struct CoreIndexedBufferBinding {
+    BufferBinding buffer;
+    size_t offset = 0, size = 0; // Zero denotes the entire current buffer store.
+};
+
+struct CoreImageBinding {
+    Texture *texture = nullptr;
+    GLuint level = 0;
+    GLenum access = GL_READ_WRITE;
+};
+
 struct CoreState {
-    GLuint next = 1, program = 0, vao = 0, buffer = 0;
+    GLuint next = 1, program = 0, vao = 0;
+    BufferBinding buffer, element_buffer, copy_read_buffer, copy_write_buffer;
+    BufferBinding draw_indirect_buffer, parameter_buffer, dispatch_indirect_buffer;
+    BufferBinding storage_buffer;
+    std::array<CoreIndexedBufferBinding, osvgpu_gl_compute::binding_count> storage_buffers{};
+    std::array<CoreImageBinding, osvgpu_gl_compute::binding_count> images{};
+    BufferBinding feedback_buffer;
+    GLuint feedback_id = 0;
+    CoreTransformFeedback default_feedback;
+    std::map<GLuint, CoreTransformFeedback> feedback_objects;
+    CoreTransformFeedback &feedback() { return feedback_id ? feedback_objects.at(feedback_id) : default_feedback; }
+    const CoreTransformFeedback &feedback() const
+    {
+        return feedback_id ? feedback_objects.at(feedback_id) : default_feedback;
+    }
+    BufferBinding uniform_buffer;
+    std::array<CoreIndexedBufferBinding, core_uniform_bindings> uniform_buffers{};
+    std::map<GLuint, CoreGpuQuery> queries;
+    GLuint active_occlusion = 0, active_timer = 0;
+    GLuint sampler = 0;
+    std::map<GLuint, CoreSampler> samplers;
+    GLuint read_framebuffer = 0, draw_framebuffer = 0, renderbuffer = 0;
+    std::map<GLuint, CoreFramebuffer> framebuffers;
+    std::map<GLuint, CoreRenderbuffer> renderbuffers;
     std::map<GLuint, CoreShader> shaders;
     std::map<GLuint, CoreProgram> programs;
-    std::map<GLuint, std::array<CoreAttribute,16>> arrays;
-    std::map<GLuint, std::vector<unsigned char>> buffers;
+    std::map<GLuint, CoreVertexArray> arrays;
+    bool primitive_restart = false;
+    GLuint restart_index = 0;
+    std::map<GLuint, std::shared_ptr<CoreBuffer>> buffers;
 };
 thread_local bool creating_core = false;
+thread_local bool creating_forward_context = false;
+thread_local bool creating_debug_context = false;
+
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+struct Context;
+void destroy_dx_registrations(Context &context);
+#endif
+
+constexpr GLsizei core_debug_message_length = 1024;
+constexpr GLsizei core_debug_log_limit = 64;
+constexpr GLsizei core_debug_group_limit = 64;
+constexpr GLsizei core_debug_label_length = 256;
+
+struct CoreDebugMessage {
+    GLenum source, type;
+    GLuint id;
+    GLenum severity;
+    std::string text;
+};
+
+struct CoreDebugFilter {
+    GLenum source, type, severity;
+    bool enabled;
+    std::vector<GLuint> ids;
+};
+
+struct CoreDebugGroup {
+    GLenum source = GL_DEBUG_SOURCE_APPLICATION;
+    GLuint id = 0;
+    std::string text;
+    std::vector<CoreDebugFilter> filters;
+};
+
+struct CoreDebugState {
+    bool output = creating_debug_context, synchronous = false;
+    GLDEBUGPROC callback = nullptr;
+    const void *user = nullptr;
+    std::deque<CoreDebugMessage> log, pending;
+    std::vector<CoreDebugGroup> groups{1};
+    std::map<std::pair<GLenum, GLuint>, std::string> labels;
+};
 
 struct Context {
     bool core = creating_core;
+    const bool forward_compatible = creating_forward_context, debug_context = creating_debug_context;
+    bool depth_clamp = false, rasterizer_discard = false;
+    bool multisample = true, dither = true;
     CoreState programmable;
+    CoreDebugState debug;
     GLfloat color_index = 1;
     GLfloat point_size = 1;
     GLuint index_write_mask = ~GLuint(0);
@@ -1413,6 +1767,10 @@ struct Context {
         {false, GL_EYE_LINEAR, {0,1,0,0}, {0,1,0,0}}, {}, {},
     };
     Texture default_texture, default_texture_1d, *bound_texture = nullptr, *bound_texture_1d = nullptr;
+    Texture default_texture_array, *bound_texture_array = nullptr;
+    Texture default_texture_cube, *bound_texture_cube = nullptr;
+    Texture default_texture_3d, *bound_texture_3d = nullptr;
+    bool seamless_cube = false;
     GLfloat uv[4] = {0, 0, 0, 1};
     PixelStoreState pack, unpack;
     PixelTransferState pixel_transfer;
@@ -1428,9 +1786,16 @@ struct Context {
     TextureExtent proxy_texture_1d[max_texture_levels] = {};
 
     Texture &texture() { return bound_texture ? *bound_texture : default_texture; }
-    Texture &texture(GLenum target) { return target == GL_TEXTURE_1D ?
-        (bound_texture_1d ? *bound_texture_1d : default_texture_1d) : texture(); }
-    HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format, GLenum &target);
+    Texture &texture(GLenum target)
+    {
+        if (target == GL_TEXTURE_1D) return bound_texture_1d ? *bound_texture_1d : default_texture_1d;
+        if (target == GL_TEXTURE_2D_ARRAY) return bound_texture_array ? *bound_texture_array : default_texture_array;
+        if (target == GL_TEXTURE_CUBE_MAP) return bound_texture_cube ? *bound_texture_cube : default_texture_cube;
+        if (target == GL_TEXTURE_3D) return bound_texture_3d ? *bound_texture_3d : default_texture_3d;
+        return texture();
+    }
+    HRESULT acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format,
+                            GLenum &target, bool shader_texture, bool texture_locked);
     PolygonOffset polygon_offset;
     bool lighting = false, normalize = false, cull = false;
     GLenum polygon_mode[2] = {GL_FILL, GL_FILL};
@@ -1465,6 +1830,24 @@ struct Context {
 
     bool *capability(GLenum cap)
     {
+        if (core) {
+            switch (cap) {
+            case GL_DEBUG_OUTPUT: return &debug.output;
+            case GL_DEBUG_OUTPUT_SYNCHRONOUS: return &debug.synchronous;
+            case GL_TEXTURE_CUBE_MAP_SEAMLESS: return &seamless_cube;
+            case GL_PRIMITIVE_RESTART: return &programmable.primitive_restart;
+            case GL_DEPTH_CLAMP: return &depth_clamp;
+            case GL_RASTERIZER_DISCARD: return &rasterizer_discard;
+            case GL_DITHER: return &dither;
+            case GL_MULTISAMPLE: return &multisample;
+            case GL_DEPTH_TEST: case GL_SCISSOR_TEST: case GL_FRAMEBUFFER_SRGB: case GL_BLEND:
+            case GL_COLOR_LOGIC_OP: case GL_POLYGON_OFFSET_FILL: case GL_CULL_FACE: case GL_STENCIL_TEST:
+                break;
+            default:
+                return nullptr;
+            }
+        }
+
         if (const int index = map1_index(cap); index >= 0)
             return &maps1[index].enabled;
         if (const int index = map2_index(cap); index >= 0)
@@ -1506,12 +1889,13 @@ struct Context {
         biased_raster_dirty = true;
     }
 
-    void set_polygon_offset(GLfloat factor, GLfloat units)
+    void set_polygon_offset(GLfloat factor, GLfloat units, GLfloat clamp = 0)
     {
-        if (factor == polygon_offset.factor && units == polygon_offset.units)
+        if (factor == polygon_offset.factor && units == polygon_offset.units && clamp == polygon_offset.clamp)
             return;
         polygon_offset.factor = factor;
         polygon_offset.units = units;
+        polygon_offset.clamp = clamp;
         invalidate_biased_raster();
     }
 
@@ -1527,13 +1911,13 @@ struct Context {
             biased_raster_dirty = false;
         }
         auto &states = biased ? drawable->biased_raster : drawable->raster;
-        auto &state = states[scissor.enabled][winding][mode - D3D11_CULL_NONE];
+        auto &state = states[depth_clamp][scissor.enabled][winding][mode - D3D11_CULL_NONE];
         if (!state) {
             D3D11_RASTERIZER_DESC desc = {};
             desc.FillMode = D3D11_FILL_SOLID;
             desc.CullMode = mode;
             desc.FrontCounterClockwise = winding;
-            desc.DepthClipEnable = TRUE;
+            desc.DepthClipEnable = !depth_clamp;
             desc.ScissorEnable = scissor.enabled;
             if (biased) {
                 // D3D exposes constant bias as integer depth-format steps.
@@ -1543,6 +1927,8 @@ struct Context {
                         static_cast<double>(INT_MIN), static_cast<double>(INT_MAX)));
                 if (std::isfinite(polygon_offset.factor))
                     desc.SlopeScaledDepthBias = polygon_offset.factor;
+                if (std::isfinite(polygon_offset.clamp))
+                    desc.DepthBiasClamp = polygon_offset.clamp;
             }
             const HRESULT hr = drawable->device->CreateRasterizerState(&desc, &state);
             if (FAILED(hr))
@@ -1589,27 +1975,49 @@ struct Context {
 
     ~Context()
     {
-        if (bound_texture || bound_texture_1d) {
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+        destroy_dx_registrations(*this);
+#endif
+        if (bound_texture || bound_texture_1d || bound_texture_array || bound_texture_cube || bound_texture_3d ||
+            list_space) {
             ListLock<true> lock(list_space->texture_lock);
             if (bound_texture) bound_texture->release();
             if (bound_texture_1d) bound_texture_1d->release();
+            if (bound_texture_array) bound_texture_array->release();
+            if (bound_texture_cube) bound_texture_cube->release();
+            if (bound_texture_3d) bound_texture_3d->release();
+            for (auto &image : programmable.images)
+                if (image.texture) image.texture->release();
+            for (auto &entry : programmable.framebuffers)
+                for (auto &color : entry.second.colors)
+                    if (color.texture) color.texture->release();
         }
         if (list_space)
             list_space->release();
     }
 
-    bool has_depth() const { return depth_format(pixel_format).bits != 0; }
-
-    bool has_stencil() const { return depth_format(pixel_format).stencil_bits != 0; }
-
-    D3D11_RECT drawable_scissor() const
+    bool has_depth() const
     {
-        const auto clamp_x = [&](INT64 x) { return static_cast<LONG>(std::clamp<INT64>(x, 0, drawable->width)); };
-        const auto clamp_y = [&](INT64 y) { return static_cast<LONG>(std::clamp<INT64>(y, 0, drawable->height)); };
-        const INT64 top = static_cast<INT64>(drawable->height) - scissor.y;
+        if (programmable.draw_framebuffer)
+            return programmable.framebuffers.at(programmable.draw_framebuffer).depth != 0;
+        return depth_format(pixel_format).bits != 0;
+    }
+
+    bool has_stencil() const
+    {
+        return !programmable.draw_framebuffer && depth_format(pixel_format).stencil_bits != 0;
+    }
+
+    D3D11_RECT surface_scissor(UINT width, UINT height) const
+    {
+        const auto clamp_x = [&](INT64 x) { return static_cast<LONG>(std::clamp<INT64>(x, 0, width)); };
+        const auto clamp_y = [&](INT64 y) { return static_cast<LONG>(std::clamp<INT64>(y, 0, height)); };
+        const INT64 top = static_cast<INT64>(height) - scissor.y;
         return {clamp_x(scissor.x), clamp_y(top - scissor.height),
                 clamp_x(static_cast<INT64>(scissor.x) + scissor.width), clamp_y(top)};
     }
+
+    D3D11_RECT drawable_scissor() const { return surface_scissor(drawable->width, drawable->height); }
 
     bool prepare_draw_shaders()
     {
@@ -1620,7 +2028,8 @@ struct Context {
         return drawable->vertex_buffer != nullptr;
     }
 
-    HRESULT draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspects, UINT8 stencil_mask);
+    HRESULT draw_clear(const D3D11_RECT &rect, ID3D11RenderTargetView *color_target,
+                       ID3D11DepthStencilView *depth_target, UINT aspects, UINT8 stencil_mask);
 
     void invalidate_depth_state()
     {
@@ -1807,7 +2216,7 @@ struct Context {
             release_buffers();
             return static_cast<DWORD>(hr);
         }
-        if (has_depth()) {
+        if (depth_format(pixel_format).bits) {
             desc.Format = depth_format(pixel_format).storage;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
@@ -2052,8 +2461,10 @@ struct Context {
     }
 };
 
-HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspects, UINT8 stencil_mask)
+HRESULT Context::draw_clear(const D3D11_RECT &rect, ID3D11RenderTargetView *color_target,
+                            ID3D11DepthStencilView *depth_target, UINT aspects, UINT8 stencil_mask)
 {
+    const bool color_clear = color_target != nullptr;
     if (!prepare_draw_shaders())
         return E_FAIL;
     // Use the untextured, unfogged color shader for a scissored color clear.
@@ -2105,7 +2516,6 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
         const D3D11_VIEWPORT viewport = {static_cast<FLOAT>(rect.left), static_cast<FLOAT>(rect.top),
             static_cast<FLOAT>(rect.right - rect.left), static_cast<FLOAT>(rect.bottom - rect.top), 0, 1};
         const UINT stride = sizeof(Vertex), offset = 0;
-        auto *rtv = color_view();
         drawable->immediate->IASetInputLayout(drawable->layout);
         drawable->immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         drawable->immediate->IASetVertexBuffers(0, 1, &drawable->vertex_buffer, &stride, &offset);
@@ -2115,8 +2525,8 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
         drawable->immediate->RSSetViewports(1, &viewport);
         drawable->immediate->OMSetBlendState(write_mask_state, nullptr, UINT_MAX);
         drawable->immediate->OMSetDepthStencilState(state, static_cast<UINT8>(stencil.clear_value));
-        drawable->immediate->OMSetRenderTargets(color_clear ? 1 : 0, color_clear ? &rtv : nullptr,
-                                      aspects ? drawable->depth_view : nullptr);
+        drawable->immediate->OMSetRenderTargets(color_clear ? 1 : 0, color_clear ? &color_target : nullptr,
+                                      aspects ? depth_target : nullptr);
         drawable->immediate->Draw(ARRAYSIZE(vertices), 0);
     }
     if (write_mask_state) write_mask_state->Release();
@@ -2124,38 +2534,63 @@ HRESULT Context::draw_clear(const D3D11_RECT &rect, bool color_clear, UINT aspec
     return hr;
 }
 
-HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format, GLenum &selected_target)
+D3D11_TEXTURE_ADDRESS_MODE texture_address_mode(GLenum wrap)
 {
-    const GLenum target = texture_enabled ? GL_TEXTURE_2D :
+    switch (wrap) {
+    case GL_CLAMP:
+    case GL_CLAMP_TO_BORDER: return D3D11_TEXTURE_ADDRESS_BORDER;
+    case GL_CLAMP_TO_EDGE: return D3D11_TEXTURE_ADDRESS_CLAMP;
+    case GL_MIRRORED_REPEAT: return D3D11_TEXTURE_ADDRESS_MIRROR;
+    default: return D3D11_TEXTURE_ADDRESS_WRAP;
+    }
+}
+
+bool texture_wrap_mode(GLfloat value)
+{
+    return value == GL_REPEAT || value == GL_CLAMP || value == GL_CLAMP_TO_EDGE ||
+        value == GL_CLAMP_TO_BORDER || value == GL_MIRRORED_REPEAT;
+}
+
+bool core_is_integer_format(GLenum internal);
+
+HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerState **sampler, GLenum &format, GLenum &selected_target, bool shader_texture, bool texture_locked)
+{
+    const GLenum target = shader_texture || texture_enabled ? GL_TEXTURE_2D :
         texture_1d_enabled ? GL_TEXTURE_1D : GL_NONE;
     selected_target = target;
     if (target == GL_NONE) return S_OK;
-    ListLock<false> lock(list_space->texture_lock);
+    std::optional<ListLock<false>> texture_lock;
+    if (!texture_locked) texture_lock.emplace(list_space->texture_lock);
     const Texture &image = texture(target);
     const unsigned target_index = target == GL_TEXTURE_1D ? 1u : 0u;
     auto *&sample_view = drawable->sample_view[target_index];
     const auto &base = image.levels[0];
-    if (!base.rgba)
-        return S_OK;
+    if (!base.rgba() || (shader_texture && core_is_integer_format(base.requested_format))) return S_OK;
 
-    const GLenum filter = image.min_filter;
+    const auto *sampler_object = shader_texture && programmable.sampler ?
+        &programmable.samplers.at(programmable.sampler) : nullptr;
+    const GLenum filter = sampler_object ? sampler_object->min_filter : image.min_filter;
+    const auto *border = sampler_object ? sampler_object->border_color : image.border_color;
     const bool mipmapped = filter != GL_NEAREST && filter != GL_LINEAR;
     D3D11_SUBRESOURCE_DATA data[max_texture_levels] = {};
-    data[0] = {base.rgba, base.width * 4, 0};
+    data[0] = {base.rgba(), base.width * 4, 0};
     UINT levels = 1;
+    LONG64 revision = texture_level_revision(image, base);
     UINT width = base.width, height = base.height;
-    while (mipmapped && (width > 1 || height > 1)) {
+    while (mipmapped && (width > 1 || height > 1) &&
+           (!image.immutable_levels || levels < image.immutable_levels)) {
         width = width > 1 ? width / 2 : 1;
         height = height > 1 ? height / 2 : 1;
         const auto &level = image.levels[levels];
-        if (!level.rgba || level.width != width || level.height != height ||
+        if (!level.rgba() || level.width != width || level.height != height ||
             level.format != base.format || texture_internal_format(level) != texture_internal_format(base))
             return S_OK;
-        data[levels++] = {level.rgba, width * 4, 0};
+        revision = std::max(revision, texture_level_revision(image, level));
+        data[levels++] = {level.rgba(), width * 4, 0};
     }
 
     // A non-mipmapped filter needs a view restricted to level zero.
-    if (drawable->sample_revision[target_index] != image.revision || drawable->sample_levels[target_index] != levels) {
+    if (drawable->sample_revision[target_index] != revision || drawable->sample_levels[target_index] != levels) {
         ID3D11ShaderResourceView *view = nullptr;
         HRESULT hr;
         if (target == GL_TEXTURE_1D) {
@@ -2192,20 +2627,31 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
             return hr;
         if (sample_view) sample_view->Release();
         sample_view = view;
-        drawable->sample_revision[target_index] = image.revision;
+        drawable->sample_revision[target_index] = revision;
         drawable->sample_levels[target_index] = levels;
     }
     const unsigned min_linear = filter == GL_LINEAR || filter == GL_LINEAR_MIPMAP_NEAREST ||
                                 filter == GL_LINEAR_MIPMAP_LINEAR;
     const unsigned mip_linear = filter == GL_NEAREST_MIPMAP_LINEAR ||
                                 filter == GL_LINEAR_MIPMAP_LINEAR;
-    const unsigned mag_linear = image.mag_filter == GL_LINEAR;
-    const unsigned wrap_key = (image.wrap_s == GL_CLAMP ? 1u : 0u) |
-        (image.wrap_t == GL_CLAMP ? 2u : 0u) | (image.wrap_r == GL_CLAMP ? 4u : 0u);
+    const unsigned mag_linear = (sampler_object ? sampler_object->mag_filter : image.mag_filter) == GL_LINEAR;
+    const auto address_u = texture_address_mode(sampler_object ? sampler_object->wrap_s : image.wrap_s);
+    const auto address_v = texture_address_mode(sampler_object ? sampler_object->wrap_t : image.wrap_t);
+    const auto address_w = texture_address_mode(sampler_object ? sampler_object->wrap_r : image.wrap_r);
+    const unsigned wrap_key = (address_u == D3D11_TEXTURE_ADDRESS_BORDER ? 1u : 0u) |
+        (address_v == D3D11_TEXTURE_ADDRESS_BORDER ? 2u : 0u) |
+        (address_w == D3D11_TEXTURE_ADDRESS_BORDER ? 4u : 0u);
+    const unsigned address_key = address_u | (address_v << 3) | (address_w << 6);
     const unsigned sampler_index = 64 * target_index + 8 * wrap_key + 4 * min_linear + 2 * mag_linear + mip_linear;
+    const GLfloat max_lod = sampler_object ? sampler_object->max_lod : D3D11_FLOAT32_MAX;
+    const std::array<GLfloat, 3> lod = sampler_object ?
+        std::array<GLfloat, 3>{std::min(sampler_object->min_lod, max_lod), max_lod,
+            std::clamp(sampler_object->lod_bias, -16.0f, 15.99f)} :
+        std::array<GLfloat, 3>{0.0f, max_lod, 0.0f};
     auto &state = drawable->samplers[sampler_index];
-    const bool has_border_axis = image.wrap_s == GL_CLAMP || image.wrap_t == GL_CLAMP || image.wrap_r == GL_CLAMP;
-    if (state && has_border_axis && memcmp(drawable->sampler_borders[sampler_index], image.border_color, sizeof(image.border_color))) {
+    if (state && (drawable->sampler_addresses[sampler_index] != address_key ||
+        drawable->sampler_lod[sampler_index] != lod ||
+        (wrap_key && memcmp(drawable->sampler_borders[sampler_index], border, sizeof(image.border_color))))) {
         state->Release();
         state = nullptr;
     }
@@ -2213,17 +2659,21 @@ HRESULT Context::acquire_texture(ID3D11ShaderResourceView **srv, ID3D11SamplerSt
         D3D11_SAMPLER_DESC desc = {};
         desc.Filter = D3D11_ENCODE_BASIC_FILTER(min_linear, mag_linear,
             mip_linear, D3D11_FILTER_REDUCTION_TYPE_STANDARD);
-        desc.AddressU = image.wrap_s == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
-        desc.AddressV = image.wrap_t == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
-        desc.AddressW = image.wrap_r == GL_CLAMP ? D3D11_TEXTURE_ADDRESS_BORDER : D3D11_TEXTURE_ADDRESS_WRAP;
-        memcpy(desc.BorderColor, image.border_color, sizeof(desc.BorderColor));
+        desc.AddressU = address_u;
+        desc.AddressV = address_v;
+        desc.AddressW = address_w;
+        memcpy(desc.BorderColor, border, sizeof(desc.BorderColor));
         desc.MaxAnisotropy = 1;
         desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        desc.MaxLOD = D3D11_FLOAT32_MAX;
+        desc.MinLOD = lod[0];
+        desc.MaxLOD = lod[1];
+        desc.MipLODBias = lod[2];
         const HRESULT hr = drawable->device->CreateSamplerState(&desc, &state);
         if (FAILED(hr))
             return hr;
-        memcpy(drawable->sampler_borders[sampler_index], image.border_color, sizeof(image.border_color));
+        drawable->sampler_addresses[sampler_index] = address_key;
+        drawable->sampler_lod[sampler_index] = lod;
+        memcpy(drawable->sampler_borders[sampler_index], border, sizeof(image.border_color));
     }
     format = texture_logical_format(base);
     *srv = sample_view;
@@ -2530,10 +2980,27 @@ void delete_context_storage(Context *context, RetiredDrawables &retired)
     }
 }
 
+void queue_core_debug(Context &context, GLenum source, GLenum type, GLuint id, GLenum severity,
+                      const char *text, size_t length);
+
 void set_error(GLenum error)
 {
-    if (current && current->error == GL_NO_ERROR)
-        current->error = error;
+    if (!current) return;
+    if (current->error == GL_NO_ERROR) current->error = error;
+    if (!current->core || !current->debug.output) return;
+    const char *message;
+    switch (error) {
+    case GL_INVALID_ENUM: message = "GL_INVALID_ENUM"; break;
+    case GL_INVALID_VALUE: message = "GL_INVALID_VALUE"; break;
+    case GL_INVALID_OPERATION: message = "GL_INVALID_OPERATION"; break;
+    case GL_INVALID_FRAMEBUFFER_OPERATION: message = "GL_INVALID_FRAMEBUFFER_OPERATION"; break;
+    case GL_OUT_OF_MEMORY: message = "GL_OUT_OF_MEMORY"; break;
+    case GL_STACK_OVERFLOW: message = "GL_STACK_OVERFLOW"; break;
+    case GL_STACK_UNDERFLOW: message = "GL_STACK_UNDERFLOW"; break;
+    default: return;
+    }
+    queue_core_debug(*current, GL_DEBUG_SOURCE_API, GL_DEBUG_TYPE_ERROR, error,
+                     GL_DEBUG_SEVERITY_HIGH, message, strlen(message));
 }
 
 // D3D11's alpha operands cannot use the color versions of these factors.
@@ -2889,6 +3356,26 @@ GLenum APIENTRY get_error()
     return error;
 }
 
+constexpr const char *core_gl_extensions[] = {
+    "GL_ARB_depth_clamp",
+    "GL_ARB_seamless_cube_map",
+    "GL_KHR_debug",
+};
+
+const GLubyte *APIENTRY get_string_i(GLenum name, GLuint index)
+{
+    if (!outside_primitive()) return nullptr;
+    if (name != GL_EXTENSIONS) {
+        set_error(GL_INVALID_ENUM);
+        return nullptr;
+    }
+    if (index >= std::size(core_gl_extensions)) {
+        set_error(GL_INVALID_VALUE);
+        return nullptr;
+    }
+    return reinterpret_cast<const GLubyte *>(core_gl_extensions[index]);
+}
+
 const GLubyte *APIENTRY get_string(GLenum name)
 {
     if (!outside_primitive())
@@ -2896,9 +3383,9 @@ const GLubyte *APIENTRY get_string(GLenum name)
     switch (name) {
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
-    case GL_VERSION: return reinterpret_cast<const GLubyte *>(current->core ? "3.3 OSVGPU triangle prototype" : "1.1 OSVGPU triangle prototype");
+    case GL_VERSION: return reinterpret_cast<const GLubyte *>(current->core ? "0.0 OSVGPU experimental core subset" : "1.1 OSVGPU triangle prototype");
     case GL_SHADING_LANGUAGE_VERSION:
-        if (current->core) return reinterpret_cast<const GLubyte *>("3.30 OSVGPU triangle subset");
+        if (current->core) return reinterpret_cast<const GLubyte *>("0.00 OSVGPU experimental GLSL subset");
         set_error(GL_INVALID_ENUM); return nullptr;
     case GL_EXTENSIONS:
         if (current->core) { set_error(GL_INVALID_ENUM); return nullptr; }
@@ -2915,6 +3402,14 @@ void APIENTRY get_pointerv(GLenum name, GLvoid **value)
         return;
     if (!value) {
         set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (current->core) {
+        if (name == GL_DEBUG_CALLBACK_FUNCTION)
+            *value = reinterpret_cast<void *>(current->debug.callback);
+        else if (name == GL_DEBUG_CALLBACK_USER_PARAM)
+            *value = const_cast<void *>(current->debug.user);
+        else set_error(GL_INVALID_ENUM);
         return;
     }
     const auto &arrays = current->arrays;
@@ -3050,10 +3545,114 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
     case GL_NUM_EXTENSIONS:
         if (!current->core) { set_error(GL_INVALID_ENUM); return; }
-        store(0, 0); break;
+        store(0, std::size(core_gl_extensions)); break;
+    case GL_PRIMITIVE_RESTART_INDEX:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, current->programmable.restart_index); break;
+    case GL_CURRENT_PROGRAM: case GL_VERTEX_ARRAY_BINDING:
+    case GL_TRANSFORM_FEEDBACK_BINDING: case GL_TRANSFORM_FEEDBACK_ACTIVE: case GL_TRANSFORM_FEEDBACK_PAUSED:
+    case GL_READ_FRAMEBUFFER_BINDING: case GL_DRAW_FRAMEBUFFER_BINDING:
+    case GL_RENDERBUFFER_BINDING: case GL_SAMPLER_BINDING:
+    case GL_MAX_VERTEX_ATTRIBS: case GL_MAX_VERTEX_ATTRIB_BINDINGS:
+    case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: case GL_MAX_VERTEX_ATTRIB_STRIDE:
+    case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS:
+    case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: case GL_MAX_TEXTURE_IMAGE_UNITS:
+    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: case GL_ACTIVE_TEXTURE: {
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        const auto &state = current->programmable;
+        switch (name) {
+        case GL_CURRENT_PROGRAM: store(0, state.program); break;
+        case GL_VERTEX_ARRAY_BINDING: store(0, state.vao); break;
+        case GL_TRANSFORM_FEEDBACK_BINDING: store(0, state.feedback_id); break;
+        case GL_TRANSFORM_FEEDBACK_ACTIVE: store(0, state.feedback().active); break;
+        case GL_TRANSFORM_FEEDBACK_PAUSED: store(0, state.feedback().paused); break;
+        case GL_READ_FRAMEBUFFER_BINDING: store(0, state.read_framebuffer); break;
+        case GL_DRAW_FRAMEBUFFER_BINDING: store(0, state.draw_framebuffer); break;
+        case GL_RENDERBUFFER_BINDING: store(0, state.renderbuffer); break;
+        case GL_SAMPLER_BINDING: store(0, state.sampler); break;
+        case GL_MAX_VERTEX_ATTRIBS: case GL_MAX_VERTEX_ATTRIB_BINDINGS: store(0, core_vertex_slots); break;
+        case GL_MAX_VERTEX_ATTRIB_RELATIVE_OFFSET: store(0, core_relative_offset_limit); break;
+        case GL_MAX_VERTEX_ATTRIB_STRIDE: store(0, core_vertex_stride_limit); break;
+        case GL_MAX_COLOR_ATTACHMENTS: case GL_MAX_DRAW_BUFFERS: store(0, core_color_slots); break;
+        case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: case GL_MAX_TEXTURE_IMAGE_UNITS: store(0, 1); break;
+        case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: store(0, 0); break;
+        case GL_ACTIVE_TEXTURE: store(0, GL_TEXTURE0); break;
+        }
+        break;
+    }
+    case GL_UNIFORM_BUFFER_BINDING:
+    case GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT:
+    case GL_MAX_UNIFORM_BUFFER_BINDINGS:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        if (name == GL_UNIFORM_BUFFER_BINDING) store(0, current->programmable.uniform_buffer.name);
+        else if (name == GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT) store(0, core_uniform_offset_alignment);
+        else store(0, core_uniform_bindings);
+        break;
+    case GL_SHADER_STORAGE_BUFFER_BINDING: case GL_DISPATCH_INDIRECT_BUFFER_BINDING:
+    case GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: case GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS:
+    case GL_MAX_COMPUTE_IMAGE_UNIFORMS: case GL_MAX_IMAGE_UNITS: case GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS:
+    case GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT: {
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        const auto &state = current->programmable;
+        if (name == GL_SHADER_STORAGE_BUFFER_BINDING) store(0, state.storage_buffer.name);
+        else if (name == GL_DISPATCH_INDIRECT_BUFFER_BINDING) store(0, state.dispatch_indirect_buffer.name);
+        else if (name == GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT) store(0, 4);
+        else if (name == GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS) store(0, osvgpu_gl_compute::max_invocations);
+        else store(0, osvgpu_gl_compute::binding_count);
+        break;
+    }
+    case GL_DRAW_INDIRECT_BUFFER_BINDING: case GL_PARAMETER_BUFFER_BINDING: {
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        const auto &state = current->programmable;
+        store(0, name == GL_DRAW_INDIRECT_BUFFER_BINDING ? state.draw_indirect_buffer.name :
+                state.parameter_buffer.name);
+        break;
+    }
+    case GL_ARRAY_BUFFER_BINDING: case GL_ELEMENT_ARRAY_BUFFER_BINDING: {
+        const auto &state = current->programmable;
+        store(0, name == GL_ARRAY_BUFFER_BINDING ? state.buffer.name :
+            current->core && state.vao ? state.arrays.at(state.vao).elements.name : state.element_buffer.name);
+        break;
+    }
+    case GL_MAX_DEBUG_MESSAGE_LENGTH: case GL_MAX_DEBUG_LOGGED_MESSAGES:
+    case GL_DEBUG_LOGGED_MESSAGES: case GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH:
+    case GL_MAX_DEBUG_GROUP_STACK_DEPTH: case GL_DEBUG_GROUP_STACK_DEPTH: case GL_MAX_LABEL_LENGTH: {
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        const auto &debug = current->debug;
+        switch (name) {
+        case GL_MAX_DEBUG_MESSAGE_LENGTH: store(0, core_debug_message_length); break;
+        case GL_MAX_DEBUG_LOGGED_MESSAGES: store(0, core_debug_log_limit); break;
+        case GL_DEBUG_LOGGED_MESSAGES: store(0, debug.log.size()); break;
+        case GL_DEBUG_NEXT_LOGGED_MESSAGE_LENGTH:
+            store(0, debug.log.empty() ? 0 : debug.log.front().text.size() + 1); break;
+        case GL_MAX_DEBUG_GROUP_STACK_DEPTH: store(0, core_debug_group_limit); break;
+        case GL_DEBUG_GROUP_STACK_DEPTH: store(0, debug.groups.size()); break;
+        case GL_MAX_LABEL_LENGTH: store(0, core_debug_label_length); break;
+        }
+        break;
+    }
+    case GL_CONTEXT_FLAGS:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, (current->forward_compatible ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) |
+                 (current->debug_context ? GL_CONTEXT_FLAG_DEBUG_BIT : 0)); break;
     case GL_MAJOR_VERSION: case GL_MINOR_VERSION: case GL_CONTEXT_PROFILE_MASK:
         if (!current->core) { set_error(GL_INVALID_ENUM); return; }
-        store(0, name == GL_CONTEXT_PROFILE_MASK ? GL_CONTEXT_CORE_PROFILE_BIT : 3); break;
+        store(0, name == GL_CONTEXT_PROFILE_MASK ? GL_CONTEXT_CORE_PROFILE_BIT : 0); break;
+    case GL_MAX_FRAMEBUFFER_WIDTH: case GL_MAX_FRAMEBUFFER_HEIGHT:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, max_texture_size); break;
+    case GL_MAX_FRAMEBUFFER_LAYERS:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, 1); break;
+    case GL_MAX_FRAMEBUFFER_SAMPLES:
+    case GL_MAX_SAMPLES: case GL_MAX_COLOR_TEXTURE_SAMPLES: case GL_MAX_DEPTH_TEXTURE_SAMPLES:
+    case GL_MAX_INTEGER_SAMPLES: case GL_SAMPLE_BUFFERS: case GL_SAMPLES:
+    case GL_MAX_SERVER_WAIT_TIMEOUT:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, 0); break;
+    case GL_MIN_MAP_BUFFER_ALIGNMENT:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, core_map_alignment); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
     case GL_ZOOM_X: store(0, current->pixel_transfer.zoom_x); break;
     case GL_ZOOM_Y: store(0, current->pixel_transfer.zoom_y); break;
@@ -3155,6 +3754,9 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_POLYGON_OFFSET_FACTOR:
         store_rounded_scalar(current->polygon_offset.factor);
         break;
+    case GL_POLYGON_OFFSET_CLAMP:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store_rounded_scalar(current->polygon_offset.clamp); break;
     case GL_POLYGON_OFFSET_UNITS:
         store_rounded_scalar(current->polygon_offset.units);
         break;
@@ -3760,6 +4362,10 @@ void APIENTRY line_width(GLfloat width)
 {
     if (!outside_primitive())
         return;
+    if (current->forward_compatible && width > 1) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
     if (std::isnan(width) || width <= 0.0f) {
         set_error(GL_INVALID_VALUE);
         return;
@@ -4576,11 +5182,17 @@ void bind_texture_object(Texture *texture)
     current->bound_texture = texture;
 }
 
+bool supported_texture_target(GLenum target)
+{
+    return target == GL_TEXTURE_1D || target == GL_TEXTURE_2D ||
+           (current->core && (target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D));
+}
+
 void APIENTRY bind_texture(GLenum target, GLuint name)
 {
     if (!outside_primitive())
         return;
-    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
+    if (!supported_texture_target(target)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -4604,11 +5216,15 @@ void APIENTRY bind_texture(GLenum target, GLuint name)
         texture->target = target;
         texture->defined = true;
     }
-    if (target == GL_TEXTURE_1D) {
+    if (target == GL_TEXTURE_2D) bind_texture_object(texture);
+    else {
+        auto &binding = target == GL_TEXTURE_1D ? current->bound_texture_1d :
+            target == GL_TEXTURE_2D_ARRAY ? current->bound_texture_array :
+            target == GL_TEXTURE_3D ? current->bound_texture_3d : current->bound_texture_cube;
         if (texture) ++texture->refs;
-        if (current->bound_texture_1d) current->bound_texture_1d->release();
-        current->bound_texture_1d = texture;
-    } else bind_texture_object(texture);
+        if (binding) binding->release();
+        binding = texture;
+    }
 }
 
 void APIENTRY gen_textures(GLsizei count, GLuint *names)
@@ -4669,6 +5285,18 @@ void APIENTRY delete_textures(GLsizei count, const GLuint *names)
             if (texture == current->bound_texture_1d) {
                 current->bound_texture_1d->release();
                 current->bound_texture_1d = nullptr;
+            }
+            if (texture == current->bound_texture_array) {
+                current->bound_texture_array->release();
+                current->bound_texture_array = nullptr;
+            }
+            if (texture == current->bound_texture_cube) {
+                current->bound_texture_cube->release();
+                current->bound_texture_cube = nullptr;
+            }
+            if (texture == current->bound_texture_3d) {
+                current->bound_texture_3d->release();
+                current->bound_texture_3d = nullptr;
             }
             texture->release();
         }
@@ -4735,7 +5363,7 @@ GLboolean APIENTRY is_texture(GLuint name)
 void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
 {
     if (!outside_primitive()) return;
-    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) { set_error(GL_INVALID_ENUM); return; }
+    if (!supported_texture_target(target)) { set_error(GL_INVALID_ENUM); return; }
     if (parameter == GL_TEXTURE_PRIORITY) {
         if (!std::isfinite(value)) { set_error(GL_INVALID_VALUE); return; }
         value = std::clamp(value, 0.0f, 1.0f);
@@ -4748,9 +5376,9 @@ void APIENTRY tex_parameter_f(GLenum target, GLenum parameter, GLfloat value)
                  value == static_cast<GLint>(value)); break;
         case GL_TEXTURE_MAG_FILTER: valid = value == GL_NEAREST || value == GL_LINEAR; break;
         case GL_TEXTURE_WRAP_S: case GL_TEXTURE_WRAP_T:
-            valid = value == GL_REPEAT || value == GL_CLAMP; break;
+            valid = texture_wrap_mode(value); break;
         case GL_TEXTURE_WRAP_R:
-            valid = target == GL_TEXTURE_2D && (value == GL_REPEAT || value == GL_CLAMP); break;
+            valid = target != GL_TEXTURE_1D && texture_wrap_mode(value); break;
         }
         if (!valid) { set_error(GL_INVALID_ENUM); return; }
     }
@@ -4802,6 +5430,19 @@ void APIENTRY get_tex_parameter_fv(GLenum target, GLenum parameter, GLfloat *val
 {
     if (!outside_primitive())
         return;
+    if (current->core && supported_texture_target(target)) {
+        ListLock<false> lock(current->list_space->texture_lock);
+        const auto &texture = current->texture(target);
+        switch (parameter) {
+        case GL_TEXTURE_IMMUTABLE_FORMAT: *value = texture.immutable_levels != 0; return;
+        case GL_TEXTURE_IMMUTABLE_LEVELS: case GL_TEXTURE_VIEW_NUM_LEVELS:
+            *value = texture.immutable_levels; return;
+        case GL_TEXTURE_VIEW_MIN_LEVEL: *value = texture.view_min_level; return;
+        case GL_TEXTURE_VIEW_MIN_LAYER: *value = 0; return;
+        case GL_TEXTURE_VIEW_NUM_LAYERS:
+            *value = target == GL_TEXTURE_CUBE_MAP ? 6 : texture.levels[0].depth; return;
+        }
+    }
     if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -4837,6 +5478,19 @@ void APIENTRY get_tex_parameter_iv(GLenum target, GLenum parameter, GLint *value
 {
     if (!outside_primitive())
         return;
+    if (current->core && supported_texture_target(target)) {
+        ListLock<false> lock(current->list_space->texture_lock);
+        const auto &texture = current->texture(target);
+        switch (parameter) {
+        case GL_TEXTURE_IMMUTABLE_FORMAT: *value = texture.immutable_levels != 0; return;
+        case GL_TEXTURE_IMMUTABLE_LEVELS: case GL_TEXTURE_VIEW_NUM_LEVELS:
+            *value = texture.immutable_levels; return;
+        case GL_TEXTURE_VIEW_MIN_LEVEL: *value = texture.view_min_level; return;
+        case GL_TEXTURE_VIEW_MIN_LAYER: *value = 0; return;
+        case GL_TEXTURE_VIEW_NUM_LAYERS:
+            *value = target == GL_TEXTURE_CUBE_MAP ? 6 : texture.levels[0].depth; return;
+        }
+    }
     if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -5253,7 +5907,7 @@ void apply_decoded_texture_upload(const TextureUpload &upload, const UploadPixel
         ListLock<false> lock(current->list_space->texture_lock);
         const auto &texture = current->texture(upload.target);
         const auto &image = texture.levels[level];
-        if (!image.rgba) {
+        if (!image.rgba()) {
             set_error(GL_INVALID_OPERATION);
             return;
         }
@@ -5276,14 +5930,15 @@ void apply_decoded_texture_upload(const TextureUpload &upload, const UploadPixel
         if (storage == GL_RGB)
             for (size_t i = 3; i < count * 4; i += 4) rgba[i] = 255;
         ListLock<true> lock(current->list_space->texture_lock);
-        auto &image = current->texture(upload.target).levels[level];
-        delete[] image.rgba;
-        image.rgba = rgba.release();
+        auto &texture = current->texture(upload.target);
+        if (texture.immutable_levels) { set_error(GL_INVALID_OPERATION); return; }
+        auto &image = texture.levels[level];
+        image.replace(std::move(rgba));
         image.width = width;
         image.height = height;
         image.format = storage;
         image.requested_format = upload.requested_format;
-        current->texture(upload.target).revision = InterlockedIncrement64(&image_revision);
+        mark_texture_level(texture, image);
         return;
     }
     if (!count) return;
@@ -5340,18 +5995,24 @@ void apply_decoded_texture_upload(const TextureUpload &upload, const UploadPixel
 
     ListLock<true> lock(current->list_space->texture_lock);
     auto &texture = current->texture(upload.target);
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    if (texture.dx_registered && (defining || !texture.dx_locked)) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+#endif
     auto &image = texture.levels[level];
     if (defining) {
-        delete[] image.rgba;
-        image.rgba = bytes.release();
+        if (texture.immutable_levels) { set_error(GL_INVALID_OPERATION); return; }
+        image.replace(std::move(bytes));
         image.width = width;
         image.height = height;
         image.format = storage;
         image.requested_format = upload.requested_format;
-        texture.revision = InterlockedIncrement64(&image_revision);
+        mark_texture_level(texture, image);
         return;
     }
-    if (!image.rgba) {
+    if (!image.rgba()) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
@@ -5362,9 +6023,9 @@ void apply_decoded_texture_upload(const TextureUpload &upload, const UploadPixel
         return;
     }
     for (GLsizei row = 0; row < height; ++row)
-        memcpy(image.rgba + (y + row) * image.width * 4 + x * 4,
+        memcpy(image.rgba() + (y + row) * image.width * 4 + x * 4,
                bytes.get() + row * width * 4, width * 4);
-    texture.revision = InterlockedIncrement64(&image_revision);
+    mark_texture_level(texture, image);
 }
 
 void apply_texture_upload(const TextureUpload &upload, GLenum format, GLenum type,
@@ -5510,8 +6171,11 @@ void copy_texture_image_target(GLenum target, GLint level, GLint internal_format
     if (!width || !height) {
         ListLock<true> lock(current->list_space->texture_lock);
         auto &texture = current->texture(target);
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    if (texture.dx_registered) { set_error(GL_INVALID_OPERATION); return; }
+#endif
         auto &image = texture.levels[level];
-        delete[] image.rgba; image.rgba = nullptr; image.width = width; image.height = height;
+        image.pixels.reset(); image.width = width; image.height = height;
         image.format = storage; image.requested_format = GLenum(internal_format);
         texture.revision = InterlockedIncrement64(&image_revision);
         return;
@@ -5543,7 +6207,7 @@ void copy_texture_subimage_target(GLenum target, GLint level, GLint xo, GLint yo
         ListLock<false> lock(current->list_space->texture_lock);
         const auto &image = current->texture(target).levels[level];
         internal_format = static_cast<GLenum>(image.requested_format);
-        if (!image.rgba) { set_error(GL_INVALID_OPERATION); return; }
+        if (!image.rgba()) { set_error(GL_INVALID_OPERATION); return; }
         if (xo > static_cast<GLint>(image.width) || yo > static_cast<GLint>(image.height) ||
             width > static_cast<GLint>(image.width) - xo || height > static_cast<GLint>(image.height) - yo) {
             set_error(GL_INVALID_VALUE); return;
@@ -5594,9 +6258,95 @@ void copy_texture_subimage1d(GLenum target, GLint level, GLint xo, GLint x, GLin
     copy_texture_subimage_target(target, level, xo, 0, x, y, width, 1);
 }
 
+struct CoreIntegerFormat {
+    GLenum format, type, sampler_type;
+    DXGI_FORMAT dxgi;
+};
+
+CoreIntegerFormat core_integer_format(GLenum internal)
+{
+    switch (internal) {
+    case GL_R32UI: return {GL_RED_INTEGER, GL_UNSIGNED_INT, GL_UNSIGNED_INT, DXGI_FORMAT_R32_UINT};
+    case GL_R32I: return {GL_RED_INTEGER, GL_INT, GL_INT, DXGI_FORMAT_R32_SINT};
+    case GL_RGBA8UI: return {GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, DXGI_FORMAT_R8G8B8A8_UINT};
+    case GL_RGBA8I: return {GL_RGBA_INTEGER, GL_BYTE, GL_INT, DXGI_FORMAT_R8G8B8A8_SINT};
+    default: return {};
+    }
+}
+
+bool core_is_integer_format(GLenum internal)
+{
+    return core_integer_format(internal).type != GL_NONE;
+}
+
+bool core_upload_rgba8(TextureLevel &image, GLsizei width, GLsizei height, GLsizei depth,
+                       const void *pixels, bool layered);
+
+bool core_upload_integer(TextureLevel &image, GLsizei width, GLsizei height, GLsizei depth,
+                         GLenum internal, const void *pixels, bool layered);
+
+bool core_define_integer_image(GLenum target, GLint level, GLenum internal, GLsizei width,
+                               GLsizei height, GLint border, GLenum format, GLenum type, const void *pixels)
+{
+    const auto typed = core_integer_format(internal);
+    if (!current->core || !typed.type) return false;
+    const bool cube = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+    if (!cube && target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {
+        set_error(GL_INVALID_ENUM);
+        return true;
+    }
+    if (format != typed.format || type != typed.type) {
+        set_error(GL_INVALID_OPERATION);
+        return true;
+    }
+    if (level < 0 || level >= GLint(max_texture_levels) || border || width <= 0 || height <= 0 ||
+        width > GLsizei(max_texture_size >> level) || height > GLsizei(max_texture_size >> level) ||
+        (cube && width != height)) {
+        set_error(GL_INVALID_VALUE);
+        return true;
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &texture = current->texture(cube ? GL_TEXTURE_CUBE_MAP : target);
+    if (texture.immutable_levels) {
+        set_error(GL_INVALID_OPERATION);
+        return true;
+    }
+    if (cube && !texture.cube_levels) {
+        texture.cube_levels.reset(new (std::nothrow) Texture::CubeLevels{});
+        if (!texture.cube_levels) {
+            set_error(GL_OUT_OF_MEMORY);
+            return true;
+        }
+    }
+    auto &image = cube ? (*texture.cube_levels)[target - GL_TEXTURE_CUBE_MAP_POSITIVE_X][level] : texture.levels[level];
+    if (core_upload_integer(image, width, height, 1, internal, pixels, false))
+        mark_texture_level(texture, image);
+    return true;
+}
+
 void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
     if (!outside_primitive()) return;
+    if (target != GL_TEXTURE_1D && core_define_integer_image(target, level, internal_format, width, height, border, format, type, pixels)) return;
+    if (current->core && target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X &&
+        target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) {
+        if (internal_format != GL_RGBA8 || format != GL_RGBA || type != GL_UNSIGNED_BYTE) {
+            set_error(GL_INVALID_ENUM); return;
+        }
+        if (level < 0 || level >= GLint(max_texture_levels) || border != 0 ||
+            width != height || width <= 0 || width > GLsizei(max_texture_size >> level)) {
+            set_error(GL_INVALID_VALUE); return;
+        }
+        ListLock<true> lock(current->list_space->texture_lock);
+        auto &texture = current->texture(GL_TEXTURE_CUBE_MAP);
+        if (texture.immutable_levels) { set_error(GL_INVALID_OPERATION); return; }
+        if (!texture.cube_levels) texture.cube_levels.reset(new (std::nothrow) Texture::CubeLevels{});
+        if (!texture.cube_levels) { set_error(GL_OUT_OF_MEMORY); return; }
+        auto &image = (*texture.cube_levels)[target - GL_TEXTURE_CUBE_MAP_POSITIVE_X][level];
+        if (core_upload_rgba8(image, width, height, 1, pixels, false))
+            mark_texture_level(texture, image);
+        return;
+    }
     bool proxy=target==GL_PROXY_TEXTURE_2D;
     if((target!=GL_TEXTURE_2D&&!proxy)||!upload_components(format)||(!upload_scalar_size(type)&&type!=GL_BITMAP)||(type==GL_BITMAP&&format!=GL_COLOR_INDEX)){set_error(GL_INVALID_ENUM);return;}
     GLenum base=internal_format>=1&&internal_format<=4?(internal_format==1?GL_LUMINANCE:internal_format==2?GL_LUMINANCE_ALPHA:internal_format==3?GL_RGB:GL_RGBA):copy_texture_base_format(internal_format);
@@ -5608,6 +6358,7 @@ void APIENTRY tex_image2d(GLenum target, GLint level, GLint internal_format, GLs
 void APIENTRY tex_image1d(GLenum target, GLint level, GLint internal_format, GLsizei width, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
     if (!outside_primitive()) return;
+    if (target == GL_TEXTURE_1D && core_define_integer_image(target, level, internal_format, width, 1, border, format, type, pixels)) return;
     bool proxy=target==GL_PROXY_TEXTURE_1D;
     if((target!=GL_TEXTURE_1D&&!proxy)||!upload_components(format)||(!upload_scalar_size(type)&&type!=GL_BITMAP)||(type==GL_BITMAP&&format!=GL_COLOR_INDEX)){set_error(GL_INVALID_ENUM);return;}
     GLenum base=internal_format>=1&&internal_format<=4?(internal_format==1?GL_LUMINANCE:internal_format==2?GL_LUMINANCE_ALPHA:internal_format==3?GL_RGB:GL_RGBA):copy_texture_base_format(internal_format);
@@ -5682,12 +6433,62 @@ void APIENTRY get_tex_level_parameter(GLenum target, GLint level, GLenum name, T
         *value = static_cast<T>(result);
 }
 
+bool core_update_integer_image(GLenum target, GLint level, GLint x, GLint y, GLint z,
+                               GLsizei width, GLsizei height, GLsizei depth, GLenum format,
+                               GLenum type, const void *pixels)
+{
+    if (!current->core || (format != GL_RED_INTEGER && format != GL_RGBA_INTEGER)) return false;
+    const bool cube = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+    if (!cube && !supported_texture_target(target)) {
+        set_error(GL_INVALID_ENUM);
+        return true;
+    }
+    if (level < 0 || level >= GLint(max_texture_levels) || x < 0 || y < 0 || z < 0 ||
+        width < 0 || height < 0 || depth < 0) {
+        set_error(GL_INVALID_VALUE);
+        return true;
+    }
+    ListLock<true> lock(current->list_space->texture_lock);
+    auto &texture = current->texture(cube ? GL_TEXTURE_CUBE_MAP : target);
+    if (cube && !texture.cube_levels) {
+        set_error(GL_INVALID_OPERATION);
+        return true;
+    }
+    auto &image = cube ? (*texture.cube_levels)[target - GL_TEXTURE_CUBE_MAP_POSITIVE_X][level] : texture.levels[level];
+    const auto typed = core_integer_format(image.requested_format);
+    if (!image.rgba() || format != typed.format || type != typed.type) {
+        set_error(GL_INVALID_OPERATION);
+        return true;
+    }
+    if (INT64(x) + width > image.width || INT64(y) + height > image.height || INT64(z) + depth > image.depth) {
+        set_error(GL_INVALID_VALUE);
+        return true;
+    }
+    if (!width || !height || !depth) return true;
+    if (!pixels) {
+        set_error(GL_INVALID_VALUE);
+        return true;
+    }
+    TextureLevel upload;
+    const bool layered = target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY;
+    if (!core_upload_integer(upload, width, height, depth, image.requested_format, pixels, layered))
+        return true;
+    for (GLsizei slice = 0; slice < depth; ++slice)
+        for (GLsizei row = 0; row < height; ++row)
+            memcpy(image.rgba() + ((size_t(z + slice) * image.height + y + row) * image.width + x) * 4,
+                   upload.rgba() + (size_t(slice) * height + row) * width * 4, size_t(width) * 4);
+    mark_texture_level(texture, image);
+    return true;
+}
+
 void APIENTRY tex_sub_image2d(GLenum target, GLint level, GLint x, GLint y,
                               GLsizei width, GLsizei height, GLenum format,
                               GLenum type, const GLvoid *pixels)
 {
     if (!outside_primitive())
         return;
+    if (target != GL_TEXTURE_1D && target != GL_TEXTURE_3D && target != GL_TEXTURE_2D_ARRAY &&
+        core_update_integer_image(target, level, x, y, 0, width, height, 1, format, type, pixels)) return;
     if (target != GL_TEXTURE_2D || !upload_components(format) || (!upload_scalar_size(type) && type != GL_BITMAP) || (type == GL_BITMAP && format != GL_COLOR_INDEX)) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -5715,6 +6516,8 @@ void APIENTRY tex_sub_image1d(GLenum target, GLint level, GLint x, GLsizei width
                               GLenum format, GLenum type, const GLvoid *pixels)
 {
     if (!outside_primitive()) return;
+    if (target == GL_TEXTURE_1D &&
+        core_update_integer_image(target, level, x, 0, 0, width, 1, 1, format, type, pixels)) return;
     if (target != GL_TEXTURE_1D ||
         !upload_components(format) || (!upload_scalar_size(type) && type != GL_BITMAP) || (type == GL_BITMAP && format != GL_COLOR_INDEX)) {
         set_error(GL_INVALID_ENUM);
@@ -6956,6 +7759,24 @@ bool screen_aligned_rectangle(const Vertex *corners)
     return aligned(0, 1) || aligned(1, 0);
 }
 
+struct CoreColorSurface {
+    CoreColorAttachment *attachment = nullptr;
+    ID3D11RenderTargetView *view = nullptr;
+    ID3D11Texture2D *target = nullptr, *staging = nullptr;
+};
+
+struct CoreSurface : CoreColorSurface {
+    UINT width = 0, height = 0;
+    ID3D11DepthStencilView *depth = nullptr;
+    std::array<CoreColorSurface, core_color_slots> draw_colors{};
+};
+
+GLenum core_framebuffer_status(const CoreFramebuffer &framebuffer);
+bool prepare_core_surface(GLuint framebuffer, bool reading, CoreSurface &surface);
+bool store_core_color(const CoreColorSurface &surface, UINT width, UINT height);
+bool bind_core_output_shader(const CoreFragmentOutputs &outputs);
+bool bind_core_integer_texture(CoreProgram &program, bool texture_locked);
+
 bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool assembled = false,
                         UINT8 stencil_reference = 0)
 {
@@ -6970,7 +7791,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     const bool polygons = primitive >= GL_TRIANGLES;
     const bool outline = polygons && mode != GL_FILL;
     const auto *source = current->vertices;
-    const bool depth_clip = !bitmap && !outline &&
+    const bool depth_clip = !current->depth_clamp && !bitmap && !outline &&
         std::any_of(source, source + vertices, [](const Vertex &v) {
             const auto *p = v.position;
             return p[2] < -p[3] || p[2] > p[3];
@@ -7029,13 +7850,18 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     // draw_bitmap owns the outer lock and has already prepared its surface.
     if (!bitmap && !prepare_surface())
         return false;
+    const GLuint framebuffer = current->programmable.draw_framebuffer;
+    std::optional<ListLock<true>> framebuffer_lock;
+    if (framebuffer) framebuffer_lock.emplace(current->list_space->texture_lock);
+    CoreSurface surface;
+    if (!prepare_core_surface(framebuffer, false, surface)) return false;
     const bool use_viewport = !bitmap && current->viewport_set;
-    const INT64 width = use_viewport ? current->viewport_width : current->drawable->width;
-    const INT64 height = use_viewport ? current->viewport_height : current->drawable->height;
+    const INT64 width = use_viewport ? current->viewport_width : surface.width;
+    const INT64 height = use_viewport ? current->viewport_height : surface.height;
     const INT64 x = bitmap ? 0 : current->viewport_x;
-    const INT64 y = bitmap ? 0 : static_cast<INT64>(current->drawable->height) - current->viewport_y - height;
+    const INT64 y = bitmap ? 0 : static_cast<INT64>(surface.height) - current->viewport_y - height;
     if (!width || !height || x + width <= 0 || y + height <= 0 ||
-        x >= current->drawable->width || y >= current->drawable->height)
+        x >= surface.width || y >= surface.height)
         return true;
     // Preserve the horizontal-edge tie adjustment for screen-aligned
     // rectangles. A viewport shift also moves oblique edges, which should
@@ -7061,7 +7887,11 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     ID3D11SamplerState *sampler = nullptr;
     GLenum texture_format = GL_RGBA;
     GLenum texture_target = GL_NONE;
-    const HRESULT texture_hr = bitmap ? S_OK : current->acquire_texture(&srv, &sampler, texture_format, texture_target);
+    const auto &state = current->programmable;
+    const bool shader_texture = current->core && state.program &&
+        state.programs.at(state.program).texture_expression.interpolated;
+    const HRESULT texture_hr = bitmap || (framebuffer && !shader_texture) ? S_OK :
+        current->acquire_texture(&srv, &sampler, texture_format, texture_target, shader_texture, framebuffer != 0);
     if (FAILED(texture_hr)) {
         SetLastError(static_cast<DWORD>(texture_hr));
         set_error(texture_hr == E_OUTOFMEMORY ? GL_OUT_OF_MEMORY : GL_INVALID_OPERATION);
@@ -7079,7 +7909,8 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
 
     auto *dc = current->drawable->immediate;
     TextureMode texture_mode = TextureMode::none;
-    if (srv && !bitmap) {
+    if (srv && shader_texture) texture_mode = TextureMode::replace_rgba;
+    else if (srv && !bitmap) {
         switch (current->texture_env) {
         case GL_DECAL: texture_mode = TextureMode::decal; break;
         case GL_REPLACE:
@@ -7101,17 +7932,21 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         ((outline && mode == GL_LINE) || (!polygons && primitive != GL_POINTS));
     const bool stippled = polygon_stippled || line_stippled;
     const unsigned stipple_kind = line_stippled ? 2 : polygon_stippled ? 1 : 0;
-    const bool logic_fallback = !stencil_pixels && current->color_logic_op && current->draw_buffer != GL_NONE &&
+    const bool logic_fallback = !framebuffer && !stencil_pixels && current->color_logic_op && current->draw_buffer != GL_NONE &&
         current->color_write_mask && !(current->framebuffer_srgb && srgb_capable(current->pixel_format)) &&
         !current->drawable->native_logic_op_supported();
     const bool texture_1d = texture_target == GL_TEXTURE_1D;
     const auto &selected_texture = texture_target == GL_NONE ? current->texture(GL_TEXTURE_2D) : current->texture(texture_target);
-    const bool clamp_s = srv && selected_texture.wrap_s == GL_CLAMP;
-    const bool clamp_t = srv && !texture_1d && selected_texture.wrap_t == GL_CLAMP;
+    const auto *sampler_object = shader_texture && state.sampler ? &state.samplers.at(state.sampler) : nullptr;
+    const GLenum min_filter = sampler_object ? sampler_object->min_filter : selected_texture.min_filter;
+    const GLenum mag_filter = sampler_object ? sampler_object->mag_filter : selected_texture.mag_filter;
+    const bool clamp_s = srv && (sampler_object ? sampler_object->wrap_s : selected_texture.wrap_s) == GL_CLAMP;
+    const bool clamp_t = srv && !texture_1d &&
+        (sampler_object ? sampler_object->wrap_t : selected_texture.wrap_t) == GL_CLAMP;
     const unsigned sample_min_linear = !srv ? 0u :
-        (selected_texture.min_filter == GL_LINEAR || selected_texture.min_filter == GL_LINEAR_MIPMAP_NEAREST || selected_texture.min_filter == GL_LINEAR_MIPMAP_LINEAR) ? 1u :
-        (selected_texture.min_filter == GL_NEAREST_MIPMAP_NEAREST || selected_texture.min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 2u : 0u;
-    const bool sample_mag_linear = srv && selected_texture.mag_filter == GL_LINEAR;
+        (min_filter == GL_LINEAR || min_filter == GL_LINEAR_MIPMAP_NEAREST || min_filter == GL_LINEAR_MIPMAP_LINEAR) ? 1u :
+        (min_filter == GL_NEAREST_MIPMAP_NEAREST || min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 2u : 0u;
+    const bool sample_mag_linear = srv && mag_filter == GL_LINEAR;
     const bool alpha_enabled = alpha.enabled && !stencil_pixels;
     const bool fog_enabled = current->fog_enabled && !stencil_pixels;
     auto &shader = current->drawable->pixel_shaders[stipple_kind][alpha_enabled][two_sided][fog_enabled][logic_fallback][texture_1d][clamp_s][clamp_t][sample_min_linear][sample_mag_linear][static_cast<unsigned>(texture_mode)];
@@ -7167,7 +8002,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         constants.explicit_coord = fog.source == GL_FOG_COORDINATE_EXT ? 1.0f : 0.0f;
         constants.alpha_func = static_cast<GLfloat>(alpha.func - GL_NEVER);
         constants.alpha_ref = alpha.ref;
-        constants.drawable_height = current->drawable->height;
+        constants.drawable_height = surface.height;
         if (polygons && current->stipple_enabled)
             std::copy(current->stipple.begin(), current->stipple.end(), constants.stipple_rows);
         // Line stipple mask fields occupy the tail after the polygon pattern and env color.
@@ -7547,7 +8382,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     dc->RSSetState(raster);
     dc->RSSetViewports(1, &draw_viewport);
     if (current->scissor.enabled) {
-        const auto rect = current->drawable_scissor();
+        const auto rect = current->surface_scissor(surface.width, surface.height);
         dc->RSSetScissorRects(1, &rect);
     }
     const bool custom_blend = !stencil_pixels &&
@@ -7597,10 +8432,18 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
         dc->Draw(count, 0);
         return true;
     }
-    auto *view = current->draw_buffer != GL_NONE ? current->color_view() : nullptr;
+    auto *view = surface.view;
+    std::array<ID3D11RenderTargetView *, core_color_slots> render_views{};
+    UINT render_count = view ? 1 : 0;
+    render_views[0] = view;
+    if (framebuffer) {
+        for (unsigned i = 0; i < core_color_slots; ++i) {
+            render_views[i] = surface.draw_colors[i].view;
+            if (render_views[i]) render_count = i + 1;
+        }
+    }
     const bool stencil_active = current->stencil.enabled && current->has_stencil();
-    auto *depth_view = current->drawable->depth_view && (current->depth_test || stencil_active) ?
-        current->drawable->depth_view : nullptr;
+    auto *depth_view = (current->depth_test || stencil_active) ? surface.depth : nullptr;
     if (depth_view) {
         const HRESULT hr = current->acquire_depth_state();
         if (FAILED(hr)) {
@@ -7612,9 +8455,16 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     } else if (current->has_depth()) {
         dc->OMSetDepthStencilState(nullptr, 0);
     }
-    dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, depth_view);
+    dc->OMSetRenderTargets(render_count, render_views.data(), depth_view);
     ID3D11Buffer *logic_buffer = logic_fallback ? current->drawable->logic_buffer : nullptr;
     dc->PSSetConstantBuffers(1, 1, &logic_buffer);
+    if (current->core && current->programmable.program) {
+        auto &program = current->programmable.programs.at(current->programmable.program);
+        if (program.outputs.mask && !bind_core_output_shader(program.outputs)) return false;
+        const auto &sample = program.texture_expression;
+        if (sample.integer_type && sample.mode != CoreSampleMode::size &&
+            !bind_core_integer_texture(program, framebuffer != 0)) return false;
+    }
     if (logic_fallback) {
         const LogicConstants constants = {logic_operation_index(current->logic_op), {0, 0, 0}};
         dc->UpdateSubresource(current->drawable->logic_buffer, 0, nullptr, &constants, 0, 0);
@@ -7655,7 +8505,7 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
             dc->PSSetShaderResources(1, 1, &null_view);
             dc->OMSetRenderTargets(0, nullptr, nullptr);
             dc->CopyResource(current->drawable->logic_snapshot, current->drawable->target);
-            dc->OMSetRenderTargets(view ? 1 : 0, view ? &view : nullptr, depth_view);
+            dc->OMSetRenderTargets(render_count, render_views.data(), depth_view);
             dc->PSSetShaderResources(1, 1, &previous);
             dc->Draw(group, first);
         }
@@ -7663,7 +8513,12 @@ bool submit_vertex_pass(DrawKind kind, GLenum mode, GLenum culled_face, bool ass
     } else {
         dc->Draw(count, 0);
     }
-    current->drawable->has_pixels |= view && current->color_write_mask;
+    if (current->color_write_mask) {
+        if (framebuffer) {
+            for (const auto &color : surface.draw_colors)
+                if (color.attachment && !store_core_color(color, surface.width, surface.height)) return false;
+        } else if (view) current->drawable->has_pixels = true;
+    }
     return true;
 }
 
@@ -8486,6 +9341,11 @@ void APIENTRY line_stipple(GLint factor, GLushort pattern)
     current->line_stipple_pattern = pattern;
 }
 
+void APIENTRY corePolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp)
+{
+    if (outside_primitive()) current->set_polygon_offset(factor, units, clamp);
+}
+
 void APIENTRY polygon_offset(GLfloat factor, GLfloat units)
 {
     if (outside_primitive() && !record_list_command({ListOp::polygon_offset, 0, 0, {factor, units}}))
@@ -8565,8 +9425,9 @@ GLboolean APIENTRY is_enabled(GLenum capability)
         return GL_FALSE;
     if (const auto *state = current->capability(capability))
         return *state ? GL_TRUE : GL_FALSE;
-    if (const auto bit = client_array_bit(capability))
-        return current->arrays.enabled & bit ? GL_TRUE : GL_FALSE;
+    if (!current->core)
+        if (const auto bit = client_array_bit(capability))
+            return current->arrays.enabled & bit ? GL_TRUE : GL_FALSE;
     set_error(GL_INVALID_ENUM);
     return GL_FALSE;
 }
@@ -8764,6 +9625,19 @@ void set_buffer(GLenum mode, bool reading)
 {
     if (!outside_primitive())
         return;
+    auto &state = current->programmable;
+    const GLuint id = reading ? state.read_framebuffer : state.draw_framebuffer;
+    if (id) {
+        if (mode != GL_NONE && (mode < GL_COLOR_ATTACHMENT0 ||
+            mode >= GL_COLOR_ATTACHMENT0 + core_color_slots)) { set_error(GL_INVALID_ENUM); return; }
+        auto &framebuffer = state.framebuffers.at(id);
+        if (reading) framebuffer.read = mode;
+        else {
+            framebuffer.draw.fill(GL_NONE);
+            framebuffer.draw[0] = mode;
+        }
+        return;
+    }
     const bool supported = mode == GL_BACK || mode == GL_BACK_LEFT ||
         (reading && (mode == GL_FRONT || mode == GL_FRONT_LEFT));
     if (!supported && (reading || mode != GL_NONE)) {
@@ -8831,8 +9705,9 @@ void APIENTRY clear(GLbitfield mask)
     }
     if (record_list_command({ListOp::clear, mask}))
         return;
+    const GLuint framebuffer = current->programmable.draw_framebuffer;
     const bool color_clear = (mask & GL_COLOR_BUFFER_BIT) &&
-        current->draw_buffer != GL_NONE && current->color_write_mask;
+        (framebuffer || current->draw_buffer != GL_NONE) && current->color_write_mask;
     const bool depth_clear = (mask & GL_DEPTH_BUFFER_BIT) &&
         current->has_depth() && current->depth_write;
     const UINT8 stencil_mask = static_cast<UINT8>(current->stencil.write_mask);
@@ -8842,27 +9717,43 @@ void APIENTRY clear(GLbitfield mask)
     BackendLock backing(current->backend, current->drawable, current->handle);
     if ((!color_clear && !aspects) || !prepare_surface())
         return;
-    const D3D11_RECT full = {0, 0, static_cast<LONG>(current->drawable->width), static_cast<LONG>(current->drawable->height)};
-    const auto rect = current->scissor.enabled ? current->drawable_scissor() : full;
-    if (rect.left == rect.right || rect.top == rect.bottom)
-        return;
+    std::optional<ListLock<true>> framebuffer_lock;
+    if (framebuffer) framebuffer_lock.emplace(current->list_space->texture_lock);
+    CoreSurface surface;
+    if (!prepare_core_surface(framebuffer, false, surface)) return;
+    if (current->rasterizer_discard) return;
+    const D3D11_RECT full = {0, 0, static_cast<LONG>(surface.width), static_cast<LONG>(surface.height)};
+    const auto rect = current->scissor.enabled ? current->surface_scissor(surface.width, surface.height) : full;
+    if (rect.left == rect.right || rect.top == rect.bottom) return;
     const bool clipped = rect.left || rect.top || rect.right != full.right || rect.bottom != full.bottom;
-    if (clipped || (stencil_clear && stencil_mask != 0xff) ||
-        (color_clear && current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL)) {
-        const HRESULT hr = current->draw_clear(rect, color_clear, aspects, stencil_mask);
-        if (FAILED(hr)) {
-            SetLastError(static_cast<DWORD>(hr));
-            set_error(GL_INVALID_OPERATION);
-            return;
+    auto *queue = current->drawable->immediate;
+    const auto clear_target = [&](ID3D11RenderTargetView *target, UINT depth_aspects) {
+        if (clipped || ((depth_aspects & D3D11_CLEAR_STENCIL) && stencil_mask != 0xff) ||
+            (target && current->color_write_mask != D3D11_COLOR_WRITE_ENABLE_ALL)) {
+            const HRESULT hr = current->draw_clear(rect, target, surface.depth, depth_aspects, stencil_mask);
+            if (FAILED(hr)) {
+                SetLastError(static_cast<DWORD>(hr));
+                set_error(GL_INVALID_OPERATION);
+                return false;
+            }
+        } else {
+            if (depth_aspects)
+                queue->ClearDepthStencilView(surface.depth, depth_aspects,
+                    static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil.clear_value));
+            if (target) queue->ClearRenderTargetView(target, current->color);
         }
-    } else {
-        if (aspects)
-            current->drawable->immediate->ClearDepthStencilView(current->drawable->depth_view, aspects,
-                static_cast<FLOAT>(current->depth_clear_value), static_cast<UINT8>(current->stencil.clear_value));
-        if (color_clear)
-            current->drawable->immediate->ClearRenderTargetView(current->color_view(), current->color);
+        return true;
+    };
+    if (!framebuffer) {
+        auto *target = color_clear ? surface.view : nullptr;
+        if (clear_target(target, aspects) && target) current->drawable->has_pixels = true;
+        return;
     }
-    current->drawable->has_pixels |= color_clear;
+    if (aspects && !clear_target(nullptr, aspects)) return;
+    if (color_clear)
+        for (const auto &channel : surface.draw_colors)
+            if (channel.view && (!clear_target(channel.view, 0) ||
+                !store_core_color(channel, surface.width, surface.height))) return;
 }
 
 void APIENTRY flush()
@@ -8974,6 +9865,11 @@ void APIENTRY pixel_store_i(GLenum name, GLint value)
     case GL_UNPACK_SWAP_BYTES: current->unpack.swap_bytes = (value != 0); return;
     case GL_UNPACK_LSB_FIRST: current->unpack.lsb_first = (value != 0); return;
     case GL_UNPACK_ALIGNMENT: parameter = &current->unpack.alignment; break;
+    case GL_UNPACK_IMAGE_HEIGHT:
+    case GL_UNPACK_SKIP_IMAGES:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        parameter = name == GL_UNPACK_IMAGE_HEIGHT ? &current->unpack.image_height : &current->unpack.skip_images;
+        break;
     case GL_UNPACK_ROW_LENGTH: parameter = &current->unpack.row_length; break;
     case GL_UNPACK_SKIP_ROWS: parameter = &current->unpack.skip_rows; break;
     case GL_UNPACK_SKIP_PIXELS: parameter = &current->unpack.skip_pixels; break;
@@ -9477,7 +10373,8 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     if (!outside_primitive())
         return;
     const bool stencil = format == GL_STENCIL_INDEX;
-    if ((!stencil && format != GL_RGBA && format != GL_RGB) || type != GL_UNSIGNED_BYTE) {
+    const bool reverse_color = format == GL_BGR || format == GL_BGRA;
+    if ((!stencil && !reverse_color && format != GL_RGBA && format != GL_RGB) || type != GL_UNSIGNED_BYTE) {
         set_error(GL_INVALID_ENUM);
         return;
     }
@@ -9497,7 +10394,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     }
     // Validate client-memory addressing before initializing the backend. A bad
     // pack span is an API error even when the drawable cannot be prepared.
-    const SIZE_T components = stencil ? 1 : format == GL_RGBA ? 4 : 3;
+    const SIZE_T components = stencil ? 1 : (format == GL_RGBA || format == GL_BGRA) ? 4 : 3;
     const SIZE_T row_bytes = static_cast<SIZE_T>(w) * components;
     const SIZE_T alignment = current->pack.alignment;
     const SIZE_T row_length = current->pack.row_length ? current->pack.row_length : w;
@@ -9523,23 +10420,29 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
     BackendLock backing(current->backend, current->drawable, current->handle);
     if (!prepare_surface())
         return;
-    const UINT width = current->drawable->width, height = current->drawable->height;
+    const GLuint framebuffer = current->programmable.read_framebuffer;
+    std::optional<ListLock<true>> framebuffer_lock;
+    if (framebuffer) framebuffer_lock.emplace(current->list_space->texture_lock);
+    CoreSurface surface;
+    if (!prepare_core_surface(framebuffer, true, surface)) return;
+    if (framebuffer && (stencil || !surface.target)) { set_error(GL_INVALID_OPERATION); return; }
+    const UINT width = surface.width, height = surface.height;
     if (x > static_cast<GLint>(width) ||
         y > static_cast<GLint>(height) || w > static_cast<GLint>(width) - x ||
         h > static_cast<GLint>(height) - y) {
         set_error(GL_INVALID_VALUE);
         return;
     }
-    const bool front_color = !stencil &&
+    const bool front_color = !framebuffer && !stencil &&
         (current->read_buffer == GL_FRONT || current->read_buffer == GL_FRONT_LEFT);
-    if (!stencil && (front_color ? !current->drawable->has_front_pixels : !current->drawable->has_pixels)) {
+    if (!framebuffer && !stencil && (front_color ? !current->drawable->has_front_pixels : !current->drawable->has_pixels)) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
 
     const auto mapped = stencil ? map_stencil() : front_color ?
         map_readback(current->drawable->front_readback, current->drawable->front, width * 4) :
-        map_readback(current->drawable->readback, current->drawable->target, width * 4);
+        map_readback(surface.staging, surface.target, width * 4);
     if (!mapped.pData)
         return;
     const auto *src = static_cast<const BYTE *>(mapped.pData);
@@ -9563,6 +10466,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
                     destination[col * components + 1], destination[col * components + 2],
                     components == 4 ? destination[col * components + 3] : source[col * 4 + 3]};
                 apply_color_pixel_transfer(rgba, 1, current->pixel_transfer);
+                if (reverse_color) std::swap(rgba[0], rgba[2]);
                 const unsigned channels = components == 4 ? 4 : 3;
                 for (unsigned channel = 0; channel < channels; ++channel)
                     destination[col * components + channel] = rgba[channel];
@@ -9570,7 +10474,7 @@ void APIENTRY read_pixels(GLint x, GLint y, GLsizei w, GLsizei h,
         }
     }
     current->drawable->immediate->Unmap(stencil ? current->drawable->stencil_readback :
-        front_color ? current->drawable->front_readback : current->drawable->readback, 0);
+        front_color ? current->drawable->front_readback : surface.staging, 0);
 }
 
 void copy_pixels_execute(GLint source_x, GLint source_y, GLsizei w, GLsizei h, GLenum type)
@@ -9738,8 +10642,11 @@ void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum ty
     if (!outside_primitive()) return;
     if (target != GL_TEXTURE_1D && target != GL_TEXTURE_2D) {set_error(GL_INVALID_ENUM);return;}
     if (level < 0 || level >= static_cast<GLint>(max_texture_levels)) {set_error(GL_INVALID_VALUE);return;}
+    const bool red_integer = current->core && target == GL_TEXTURE_2D &&
+                             format == GL_RED_INTEGER && type == GL_UNSIGNED_INT;
     unsigned channels[4]={}, components=1;
     switch (format) {
+    case GL_RED_INTEGER: if (!red_integer) { set_error(GL_INVALID_ENUM); return; } break;
     case GL_RED: channels[0]=0;break;
     case GL_GREEN: channels[0]=1;break;
     case GL_BLUE: channels[0]=2;break;
@@ -9759,7 +10666,10 @@ void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum ty
     }
     ListLock<false> lock(current->list_space->texture_lock);
     const auto &image=current->texture(target).levels[level];
-    if (!image.width || !image.height || !image.rgba) return;
+    if (!image.width || !image.height || !image.rgba()) return;
+    if (red_integer != (image.requested_format == GL_R32UI)) {
+        set_error(GL_INVALID_OPERATION); return;
+    }
     if (!pixels) {set_error(GL_INVALID_OPERATION);return;}
     const bool one_dimensional = target == GL_TEXTURE_1D;
     const size_t pixel_bytes=components*bytes;
@@ -9782,9 +10692,20 @@ void APIENTRY get_tex_image(GLenum target, GLint level, GLenum format, GLenum ty
         set_error(GL_INVALID_OPERATION);return;
     }
     auto *output=static_cast<GLubyte*>(pixels)+skip_rows*stride+skip_bytes;
+    if (red_integer) {
+        for (UINT y = 0; y < image.height; ++y) {
+            const auto *source = image.rgba() + size_t(y) * row_bytes;
+            auto *destination = output + size_t(y) * stride;
+            memcpy(destination, source, row_bytes);
+            if (current->pack.swap_bytes)
+                for (UINT x = 0; x < image.width; ++x)
+                    std::reverse(destination + size_t(x) * 4, destination + size_t(x + 1) * 4);
+        }
+        return;
+    }
     // This query is immediate and deliberately bypasses pixel-transfer state.
     for (UINT y=0;y<image.height;++y) for (UINT x=0;x<image.width;++x) {
-        const auto *source=image.rgba+(size_t(y)*image.width+x)*4;
+        const auto *source=image.rgba()+(size_t(y)*image.width+x)*4;
         // GL 1.1 table 6.1 query expansion differs from texture sampling.
         unsigned rgba[5]={source[0],source[1],source[2],source[3],0};
         switch (texture_logical_format(image)) {
@@ -10136,7 +11057,7 @@ void APIENTRY pop_attrib()
     if (saved.mask & GL_POLYGON_BIT) {
         current->cull = saved.cull; current->cull_face = saved.cull_face; current->front_face = saved.front_face;
         current->stipple_enabled = saved.stipple_enabled;
-        current->set_polygon_offset(saved.polygon_offset.factor, saved.polygon_offset.units);
+        current->set_polygon_offset(saved.polygon_offset.factor, saved.polygon_offset.units, saved.polygon_offset.clamp);
         current->polygon_offset.enabled = saved.polygon_offset.enabled;
         std::copy_n(saved.polygon_mode, 2, current->polygon_mode);
     }
@@ -10543,6 +11464,13 @@ void APIENTRY set_client_state(GLenum array)
         current->arrays.enabled &= ~attribute;
 }
 
+
+std::shared_ptr<CoreBuffer> bound_array_buffer()
+{
+    auto &state = current->programmable;
+    return state.buffer.object;
+}
+
 template <ArrayAttribute Attribute>
 void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer)
 {
@@ -10562,7 +11490,7 @@ void APIENTRY array_pointer(GLint size, GLenum type, GLsizei stride, const GLvoi
         return;
     }
     ClientArray array = {reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
-                         static_cast<unsigned>(size), type, stride};
+                         static_cast<unsigned>(size), type, stride, bound_array_buffer()};
     if (!array.stride)
         array.stride = array.size();
     if constexpr (Attribute == array_vertex)
@@ -10580,7 +11508,7 @@ void APIENTRY index_pointer(GLenum type, GLsizei stride, const GLvoid *pointer)
         type != GL_FLOAT && type != GL_DOUBLE) { set_error(GL_INVALID_ENUM); return; }
     if (stride < 0) { set_error(GL_INVALID_VALUE); return; }
     ClientArray array{reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
-                      1, type, stride};
+                      1, type, stride, bound_array_buffer()};
     if (!array.stride) array.stride = array.size();
     current->arrays.index_array = array;
 }
@@ -10594,7 +11522,7 @@ void APIENTRY edge_flag_pointer(GLsizei stride, const GLvoid *pointer)
         return;
     }
     current->arrays.edge = {reinterpret_cast<uintptr_t>(pointer),
-        stride ? static_cast<size_t>(stride) : sizeof(GLboolean), 1, GL_UNSIGNED_BYTE, stride};
+        stride ? static_cast<size_t>(stride) : sizeof(GLboolean), 1, GL_UNSIGNED_BYTE, stride, bound_array_buffer()};
 }
 
 void APIENTRY normal_pointer(GLenum type, GLsizei stride, const GLvoid *pointer)
@@ -10611,7 +11539,7 @@ void APIENTRY normal_pointer(GLenum type, GLsizei stride, const GLvoid *pointer)
         return;
     }
     ClientArray array{reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
-                      3, type, stride};
+                      3, type, stride, bound_array_buffer()};
     if (!array.stride)
         array.stride = array.size();
     current->arrays.normal = array;
@@ -10630,7 +11558,7 @@ void APIENTRY fog_coord_pointer(GLenum type, GLsizei stride, const GLvoid *point
         return;
     }
     ClientArray array{reinterpret_cast<uintptr_t>(pointer), static_cast<size_t>(stride),
-                      1, type, stride};
+                      1, type, stride, bound_array_buffer()};
     if (!array.stride)
         array.stride = array.size();
     current->arrays.fog = array;
@@ -10693,24 +11621,29 @@ void APIENTRY interleaved_arrays(GLenum format, GLsizei stride, const GLvoid *po
     const GLsizei array_stride = stride ? stride : static_cast<GLsizei>(
         vertex_offset + layout.vertices * sizeof(GLfloat));
     const auto base = reinterpret_cast<uintptr_t>(pointer);
+    const auto buffer = bound_array_buffer();
+    if (buffer && UINTPTR_MAX - base < vertex_offset) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
     const auto address = [base](size_t offset) {
         return UINTPTR_MAX - base >= offset ? base + offset : 0;
     };
     const auto pitch = static_cast<size_t>(array_stride);
     auto &arrays = current->arrays;
-    arrays.vertex = {address(vertex_offset), pitch, layout.vertices, GL_FLOAT, array_stride};
+    arrays.vertex = {address(vertex_offset), pitch, layout.vertices, GL_FLOAT, array_stride, buffer};
     arrays.enabled = (arrays.enabled & array_fog) | array_vertex;
     if (layout.colors) {
         arrays.color = {address(color_offset), pitch, layout.colors,
-            static_cast<GLenum>(layout.byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride};
+            static_cast<GLenum>(layout.byte_color ? GL_UNSIGNED_BYTE : GL_FLOAT), array_stride, buffer};
         arrays.enabled |= array_color;
     }
     if (layout.normals) {
-        arrays.normal = {address(normal_offset), pitch, 3, GL_FLOAT, array_stride};
+        arrays.normal = {address(normal_offset), pitch, 3, GL_FLOAT, array_stride, buffer};
         arrays.enabled |= array_normal;
     }
     if (layout.texcoords) {
-        arrays.texcoord = {base, pitch, layout.texcoords, GL_FLOAT, array_stride};
+        arrays.texcoord = {base, pitch, layout.texcoords, GL_FLOAT, array_stride, buffer};
         arrays.enabled |= array_texcoord;
     }
 }
@@ -10747,6 +11680,7 @@ void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch 
 }
 
 #include "osvgpu_gl_core.inc"
+#include "osvgpu_wgl_dx_interop.inc"
 
 void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
 {
@@ -10786,21 +11720,27 @@ void APIENTRY draw_elements(GLenum mode, GLsizei count, GLenum type, const GLvoi
         set_error(GL_INVALID_VALUE);
         return;
     }
+    if (current->core) { draw_core_elements(mode, count, type, indices); return; }
     const auto &arrays = current->arrays;
     if (!count || !(arrays.enabled & array_vertex))
         return;
 
     const size_t index_size = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
-    const auto index_base = reinterpret_cast<uintptr_t>(indices);
-    if (!arrays.contains_address(0) || !index_base ||
-        UINTPTR_MAX - index_base < size_t(count) * index_size - 1) {
+    const auto offset = reinterpret_cast<uintptr_t>(indices);
+    const auto &state = current->programmable;
+    const auto &buffer = state.element_buffer.object;
+    const size_t byte_count = size_t(count) * index_size;
+    const bool indices_valid = buffer ? !buffer->blocks_gpu_access() && offset <= buffer->size() && byte_count <= buffer->size() - offset
+                                      : offset && UINTPTR_MAX - offset >= byte_count - 1;
+    if (!arrays.contains_address(0) || !indices_valid) {
         set_error(GL_INVALID_OPERATION);
         return;
     }
+    const auto *index_base = buffer ? buffer->data() + offset : static_cast<const GLubyte *>(indices);
     const auto index_at = [&](GLsizei i) {
         // Windows is little-endian. Copying also permits unaligned client indices.
         GLuint index = 0;
-        memcpy(&index, reinterpret_cast<const void *>(index_base + size_t(i) * index_size), index_size);
+        memcpy(&index, index_base + size_t(i) * index_size, index_size);
         return index;
     };
     const GLuint type_max = type == GL_UNSIGNED_BYTE ? UINT8_MAX :
@@ -10828,6 +11768,8 @@ GLboolean APIENTRY is_list(GLuint name)
     return list && list->defined ? GL_TRUE : GL_FALSE;
 }
 
+#include "osvgpu_gl_debug.inc"
+
 // DXGI can dispatch a window callback on this thread during surface setup.
 // Reject reentrant GL commands at dispatch, before they can alter the issuing
 // command's vertices, state, list execution or readback parameters. Keep
@@ -10845,7 +11787,15 @@ struct SurfaceGuard<Function> {
             set_error(GL_INVALID_OPERATION);
             return Result{};
         }
-        return Function(args...);
+        const auto entry = binding_serial;
+        if constexpr (std::is_void_v<Result>) {
+            Function(args...);
+            if (entry == binding_serial) deliver_core_debug();
+        } else {
+            auto result = Function(args...);
+            if (entry == binding_serial) deliver_core_debug();
+            return result;
+        }
     }
 };
 
@@ -11355,6 +12305,17 @@ Match pixel_attribute_match(int attribute)
     case WGL_GREEN_SHIFT_ARB:
     case WGL_BLUE_SHIFT_ARB:
     case WGL_ALPHA_SHIFT_ARB:
+    case WGL_TRANSPARENT_ARB:
+    case WGL_TRANSPARENT_VALUE_EXT:
+    case WGL_TRANSPARENT_RED_VALUE_ARB:
+    case WGL_TRANSPARENT_GREEN_VALUE_ARB:
+    case WGL_TRANSPARENT_BLUE_VALUE_ARB:
+    case WGL_TRANSPARENT_ALPHA_VALUE_ARB:
+    case WGL_TRANSPARENT_INDEX_VALUE_ARB:
+    // There are no overlay or underlay planes to constrain.
+    case WGL_SHARE_DEPTH_ARB:
+    case WGL_SHARE_STENCIL_ARB:
+    case WGL_SHARE_ACCUM_ARB:
         return Match::query_only;
     case WGL_NUMBER_OVERLAYS_ARB:
     case WGL_NUMBER_UNDERLAYS_ARB:
@@ -11416,31 +12377,41 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
         !read_pixel_requirements(floats, requirements))
         return invalid_pixel_attribute();
 
+    struct Candidate { int index; double excess; };
+    std::array<Candidate, pixel_format_count> candidates{};
     UINT matches = 0;
-    // Keep the original linear formats first when eligible.
-    for (int index = depth_free_format; index <= pixel_format_count && matches < capacity; ++index) {
+    for (int index = depth_free_format; index <= pixel_format_count; ++index) {
         bool matches_format = true;
+        double excess = 0;
         for (const auto &requirement : requirements) {
-            if (!requirement.attribute)
-                continue;
-            const int actual = pixel_attribute(index, requirement.attribute);
+            if (!requirement.attribute) continue;
+            const double actual = pixel_attribute(index, requirement.attribute);
             if (requirement.match == Match::minimum ? actual < requirement.value
                                                      : actual != requirement.value) {
                 matches_format = false;
                 break;
             }
+            if (requirement.match == Match::minimum)
+                excess += actual - requirement.value;
         }
-        if (matches_format)
-            formats[matches++] = index;
+        if (matches_format) candidates[matches++] = {index, excess};
     }
-    *count = matches;
+    // Existing format order breaks ties so linear formats stay preferred.
+    std::sort(candidates.begin(), candidates.begin() + matches,
+              [](const auto &a, const auto &b) { return a.excess == b.excess ? a.index < b.index : a.excess < b.excess; });
+    *count = std::min(matches, capacity);
+    for (UINT i = 0; i < *count; ++i) formats[i] = candidates[i].index;
     return TRUE;
 }
 
 constexpr char wgl_extension_string[] =
-    "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
+    "WGL_ARB_create_context WGL_OSVGPU_experimental_context WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
     "WGL_EXT_extensions_string WGL_EXT_pixel_format WGL_EXT_framebuffer_sRGB "
-    "WGL_EXT_swap_control";
+    "WGL_EXT_swap_control"
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    " WGL_NV_DX_interop WGL_NV_DX_interop2"
+#endif
+    ;
 
 const char *WINAPI wgl_extensions(HDC dc)
 {
@@ -11453,10 +12424,33 @@ const char *WINAPI wgl_extensions_ext()
 }
 
 constexpr wchar_t interval_property[] = L"OSVGPU.WGL.SwapInterval";
+constexpr UINT max_swap_interval = 4;
 UINT window_swap_interval(HWND window)
 {
     const auto encoded = reinterpret_cast<UINT_PTR>(GetPropW(window, interval_property));
-    return encoded >= 1 && encoded <= 5 ? static_cast<UINT>(encoded - 1) : 1;
+    return encoded >= 1 && encoded <= max_swap_interval + 1 ? static_cast<UINT>(encoded - 1) : 1;
+}
+
+HWND current_swap_window()
+{
+    if (in_surface_setup) {
+        SetLastError(ERROR_BUSY);
+        return nullptr;
+    }
+    if (!current) {
+        SetLastError(ERROR_DC_NOT_FOUND);
+        return nullptr;
+    }
+    const HWND window = WindowFromDC(current->dc);
+    // A context can bind before adapter discovery succeeds. Swap interval is
+    // window state, so it remains usable while that drawable has no generation.
+    if (!window || !IsWindow(window) ||
+        (current->drawable && (window != current->drawable->window ||
+            (current->drawable->generation && !current->drawable->live_window())))) {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+    return window;
 }
 
 BOOL WINAPI wgl_swap_interval(int interval)
@@ -11465,23 +12459,19 @@ BOOL WINAPI wgl_swap_interval(int interval)
         SetLastError(ERROR_INVALID_DATA);
         return FALSE;
     }
-    if (!current || !current->drawable) {
-        SetLastError(ERROR_DC_NOT_FOUND);
-        return FALSE;
-    }
-    BackendLock lock(current->backend, current->drawable, current->handle);
-    const UINT_PTR encoded = static_cast<UINT_PTR>(interval > 4 ? 4 : interval) + 1;
-    return SetPropW(current->drawable->window, interval_property, reinterpret_cast<HANDLE>(encoded));
+    const HWND window = current_swap_window();
+    if (!window) return FALSE;
+    BackendLock lock(current->backend);
+    const UINT_PTR encoded = std::min(static_cast<UINT>(interval), max_swap_interval) + 1;
+    return SetPropW(window, interval_property, reinterpret_cast<HANDLE>(encoded));
 }
 
 int WINAPI wgl_get_swap_interval()
 {
-    if (!current || !current->drawable) {
-        SetLastError(ERROR_DC_NOT_FOUND);
-        return 0;
-    }
-    BackendLock lock(current->backend, current->drawable, current->handle);
-    return static_cast<int>(window_swap_interval(current->drawable->window));
+    const HWND window = current_swap_window();
+    if (!window) return 0;
+    BackendLock lock(current->backend);
+    return static_cast<int>(window_swap_interval(window));
 }
 }
 
@@ -11711,7 +12701,7 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
                 OSVGPU_GL_ENABLE, OSVGPU_GL_FINISH, OSVGPU_GL_FLUSH,
                 OSVGPU_GL_FRONT_FACE, OSVGPU_GL_GET_BOOLEANV, OSVGPU_GL_GET_DOUBLEV,
                 OSVGPU_GL_GET_ERROR, OSVGPU_GL_GET_FLOATV, OSVGPU_GL_GET_INTEGERV,
-                OSVGPU_GL_GET_STRING, OSVGPU_GL_GET_TEX_IMAGE, OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV,
+                OSVGPU_GL_GET_POINTERV, OSVGPU_GL_GET_STRING, OSVGPU_GL_GET_TEX_IMAGE, OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV,
                 OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV, OSVGPU_GL_GET_TEX_PARAMETER_FV, OSVGPU_GL_GET_TEX_PARAMETER_IV,
                 OSVGPU_GL_HINT, OSVGPU_GL_IS_ENABLED, OSVGPU_GL_LINE_WIDTH,
                 OSVGPU_GL_LOGIC_OP, OSVGPU_GL_PIXEL_STORE_F, OSVGPU_GL_PIXEL_STORE_I,
@@ -11736,35 +12726,241 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
 ICD BOOL APIENTRY DrvValidateVersion(ULONG version) { return version == 1; }
 ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
 {
-    if (!name)
-        return nullptr;
-    if (!strcmp(name, "glCreateShader")) return reinterpret_cast<PROC>(CoreGuard<coreCreateShader>::call);
-    if (!strcmp(name, "glShaderSource")) return reinterpret_cast<PROC>(CoreGuard<coreShaderSource>::call);
-    if (!strcmp(name, "glCompileShader")) return reinterpret_cast<PROC>(CoreGuard<coreCompileShader>::call);
-    if (!strcmp(name, "glGetShaderiv")) return reinterpret_cast<PROC>(CoreGuard<coreGetShaderiv>::call);
-    if (!strcmp(name, "glCreateProgram")) return reinterpret_cast<PROC>(CoreGuard<coreCreateProgram>::call);
-    if (!strcmp(name, "glAttachShader")) return reinterpret_cast<PROC>(CoreGuard<coreAttachShader>::call);
-    if (!strcmp(name, "glLinkProgram")) return reinterpret_cast<PROC>(CoreGuard<coreLinkProgram>::call);
-    if (!strcmp(name, "glGetProgramiv")) return reinterpret_cast<PROC>(CoreGuard<coreGetProgramiv>::call);
-    if (!strcmp(name, "glUseProgram")) return reinterpret_cast<PROC>(CoreGuard<coreUseProgram>::call);
-    if (!strcmp(name, "glGenVertexArrays")) return reinterpret_cast<PROC>(CoreGuard<coreGenVertexArrays>::call);
-    if (!strcmp(name, "glBindVertexArray")) return reinterpret_cast<PROC>(CoreGuard<coreBindVertexArray>::call);
-    if (!strcmp(name, "glGenBuffers")) return reinterpret_cast<PROC>(CoreGuard<coreGenBuffers>::call);
-    if (!strcmp(name, "glBindBuffer")) return reinterpret_cast<PROC>(CoreGuard<coreBindBuffer>::call);
-    if (!strcmp(name, "glBufferData")) return reinterpret_cast<PROC>(CoreGuard<coreBufferData>::call);
-    if (!strcmp(name, "glVertexAttribPointer")) return reinterpret_cast<PROC>(CoreGuard<coreVertexAttribPointer>::call);
-    if (!strcmp(name, "glEnableVertexAttribArray")) return reinterpret_cast<PROC>(CoreGuard<coreEnableVertexAttribArray>::call);
+    if (!current) { SetLastError(ERROR_DC_NOT_FOUND); return nullptr; }
+    if (!name || !*name) { SetLastError(ERROR_INVALID_PARAMETER); return nullptr; }
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    if (const auto proc = dx_interop_proc(name)) return proc;
+#endif
+    if (current->core) {
+        struct Entry { const char *name; PROC address; };
+        static const Entry core_procs[] = {
+            {"glActiveTexture", reinterpret_cast<PROC>(CoreGuard<coreActiveTexture>::call)},
+        {"glAttachShader", reinterpret_cast<PROC>(CoreGuard<coreAttachShader>::call)},
+        {"glBeginQuery", reinterpret_cast<PROC>(CoreGuard<coreBeginQuery>::call)},
+        {"glBeginTransformFeedback", reinterpret_cast<PROC>(CoreGuard<coreBeginTransformFeedback>::call)},
+        {"glBindBufferBase", reinterpret_cast<PROC>(CoreGuard<coreBindBufferBase>::call)},
+            {"glBindBufferRange", reinterpret_cast<PROC>(CoreGuard<coreBindBufferRange>::call)},
+        {"glBindFramebuffer", reinterpret_cast<PROC>(CoreGuard<coreBindFramebuffer>::call)},
+            {"glBindImageTexture", reinterpret_cast<PROC>(CoreGuard<coreBindImageTexture>::call)},
+        {"glBindRenderbuffer", reinterpret_cast<PROC>(CoreGuard<coreBindRenderbuffer>::call)},
+        {"glBindSampler", reinterpret_cast<PROC>(CoreGuard<coreBindSampler>::call)},
+            {"glBindSamplers", reinterpret_cast<PROC>(CoreGuard<coreBindSamplers>::call)},
+            {"glBindTextureUnit", reinterpret_cast<PROC>(CoreGuard<coreBindTextureUnit>::call)},
+            {"glBindTextures", reinterpret_cast<PROC>(CoreGuard<coreBindTextures>::call)},
+            {"glBindTransformFeedback", reinterpret_cast<PROC>(CoreGuard<coreBindTransformFeedback>::call)},
+        {"glBindVertexArray", reinterpret_cast<PROC>(CoreGuard<coreBindVertexArray>::call)},
+            {"glBindVertexBuffer", reinterpret_cast<PROC>(CoreGuard<coreBindVertexBuffer>::call)},
+            {"glBindVertexBuffers", reinterpret_cast<PROC>(CoreGuard<coreBindVertexBuffers>::call)},
+        {"glBlitFramebuffer", reinterpret_cast<PROC>(CoreGuard<coreBlitFramebuffer>::call)},
+            {"glBufferStorage", reinterpret_cast<PROC>(CoreGuard<coreBufferStorage>::call)},
+            {"glBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreBufferSubData>::call)},
+        {"glCheckFramebufferStatus", reinterpret_cast<PROC>(CoreGuard<coreCheckFramebufferStatus>::call)},
+        {"glClientWaitSync", reinterpret_cast<PROC>(CoreGuard<coreClientWaitSync>::call)},
+        {"glCompileShader", reinterpret_cast<PROC>(CoreGuard<coreCompileShader>::call)},
+            {"glCopyBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreCopyBufferSubData>::call)},
+            {"glCopyNamedBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreCopyNamedBufferSubData>::call)},
+            {"glCreateBuffers", reinterpret_cast<PROC>(CoreGuard<coreCreateBuffers>::call)},
+        {"glCreateProgram", reinterpret_cast<PROC>(CoreGuard<coreCreateProgram>::call)},
+        {"glCreateShader", reinterpret_cast<PROC>(CoreGuard<coreCreateShader>::call)},
+            {"glCreateTextures", reinterpret_cast<PROC>(CoreGuard<coreCreateTextures>::call)},
+            {"glCreateVertexArrays", reinterpret_cast<PROC>(CoreGuard<coreCreateVertexArrays>::call)},
+            {"glDebugMessageCallback", reinterpret_cast<PROC>(CoreGuard<coreDebugMessageCallback>::call)},
+            {"glDebugMessageControl", reinterpret_cast<PROC>(CoreGuard<coreDebugMessageControl>::call)},
+            {"glDebugMessageInsert", reinterpret_cast<PROC>(CoreGuard<coreDebugMessageInsert>::call)},
+        {"glDeleteFramebuffers", reinterpret_cast<PROC>(CoreGuard<coreDeleteFramebuffers>::call)},
+            {"glDeleteProgram", reinterpret_cast<PROC>(CoreGuard<coreDeleteProgram>::call)},
+        {"glDeleteQueries", reinterpret_cast<PROC>(CoreGuard<coreDeleteQueries>::call)},
+        {"glDeleteRenderbuffers", reinterpret_cast<PROC>(CoreGuard<coreDeleteRenderbuffers>::call)},
+        {"glDeleteSamplers", reinterpret_cast<PROC>(CoreGuard<coreDeleteSamplers>::call)},
+            {"glDeleteShader", reinterpret_cast<PROC>(CoreGuard<coreDeleteShader>::call)},
+        {"glDeleteSync", reinterpret_cast<PROC>(CoreGuard<coreDeleteSync>::call)},
+            {"glDeleteTransformFeedbacks", reinterpret_cast<PROC>(CoreGuard<coreDeleteTransformFeedbacks>::call)},
+            {"glDeleteVertexArrays", reinterpret_cast<PROC>(CoreGuard<coreDeleteVertexArrays>::call)},
+            {"glDetachShader", reinterpret_cast<PROC>(CoreGuard<coreDetachShader>::call)},
+            {"glDisableVertexArrayAttrib", reinterpret_cast<PROC>(CoreGuard<coreDisableVertexArrayAttrib>::call)},
+            {"glDisableVertexAttribArray", reinterpret_cast<PROC>(CoreGuard<coreDisableVertexAttribArray>::call)},
+            {"glDispatchCompute", reinterpret_cast<PROC>(CoreGuard<coreDispatchCompute>::call)},
+            {"glDispatchComputeIndirect", reinterpret_cast<PROC>(CoreGuard<coreDispatchComputeIndirect>::call)},
+            {"glDrawArraysIndirect", reinterpret_cast<PROC>(CoreGuard<coreDrawArraysIndirect>::call)},
+        {"glDrawArraysInstanced", reinterpret_cast<PROC>(CoreGuard<coreDrawArraysInstanced>::call)},
+            {"glDrawArraysInstancedBaseInstance", reinterpret_cast<PROC>(CoreGuard<coreDrawArraysInstancedBaseInstance>::call)},
+        {"glDrawBuffers", reinterpret_cast<PROC>(CoreGuard<coreDrawBuffers>::call)},
+            {"glDrawElementsBaseVertex", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsBaseVertex>::call)},
+            {"glDrawElementsIndirect", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsIndirect>::call)},
+            {"glDrawElementsInstanced", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsInstanced>::call)},
+            {"glDrawElementsInstancedBaseInstance", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsInstancedBaseInstance>::call)},
+            {"glDrawElementsInstancedBaseVertex", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsInstancedBaseVertex>::call)},
+            {"glDrawElementsInstancedBaseVertexBaseInstance", reinterpret_cast<PROC>(CoreGuard<coreDrawElementsInstancedBaseVertexBaseInstance>::call)},
+            {"glDrawRangeElements", reinterpret_cast<PROC>(CoreGuard<coreDrawRangeElements>::call)},
+            {"glDrawRangeElementsBaseVertex", reinterpret_cast<PROC>(CoreGuard<coreDrawRangeElementsBaseVertex>::call)},
+            {"glEnableVertexArrayAttrib", reinterpret_cast<PROC>(CoreGuard<coreEnableVertexArrayAttrib>::call)},
+        {"glEnableVertexAttribArray", reinterpret_cast<PROC>(CoreGuard<coreEnableVertexAttribArray>::call)},
+        {"glEndQuery", reinterpret_cast<PROC>(CoreGuard<coreEndQuery>::call)},
+        {"glEndTransformFeedback", reinterpret_cast<PROC>(CoreGuard<coreEndTransformFeedback>::call)},
+        {"glFenceSync", reinterpret_cast<PROC>(CoreGuard<coreFenceSync>::call)},
+            {"glFlushMappedBufferRange", reinterpret_cast<PROC>(CoreGuard<coreFlushMappedBufferRange>::call)},
+            {"glFlushMappedNamedBufferRange", reinterpret_cast<PROC>(CoreGuard<coreFlushMappedNamedBufferRange>::call)},
+        {"glFramebufferParameteri", reinterpret_cast<PROC>(CoreGuard<coreFramebufferParameteri>::call)},
+        {"glFramebufferRenderbuffer", reinterpret_cast<PROC>(CoreGuard<coreFramebufferRenderbuffer>::call)},
+        {"glFramebufferTexture2D", reinterpret_cast<PROC>(CoreGuard<coreFramebufferTexture2D>::call)},
+        {"glGenFramebuffers", reinterpret_cast<PROC>(CoreGuard<coreGenFramebuffers>::call)},
+        {"glGenQueries", reinterpret_cast<PROC>(CoreGuard<coreGenQueries>::call)},
+        {"glGenRenderbuffers", reinterpret_cast<PROC>(CoreGuard<coreGenRenderbuffers>::call)},
+        {"glGenSamplers", reinterpret_cast<PROC>(CoreGuard<coreGenSamplers>::call)},
+            {"glGenTransformFeedbacks", reinterpret_cast<PROC>(CoreGuard<coreGenTransformFeedbacks>::call)},
+        {"glGenVertexArrays", reinterpret_cast<PROC>(CoreGuard<coreGenVertexArrays>::call)},
+        {"glGenerateMipmap", reinterpret_cast<PROC>(CoreGuard<coreGenerateMipmap>::call)},
+            {"glGetAttribLocation", reinterpret_cast<PROC>(CoreGuard<coreGetAttribLocation>::call)},
+            {"glGetBufferParameteri64v", reinterpret_cast<PROC>(CoreGuard<coreGetBufferParameter<GLint64>>::call)},
+        {"glGetBufferParameteriv", reinterpret_cast<PROC>(CoreGuard<coreGetBufferParameter<GLint>>::call)},
+            {"glGetBufferPointerv", reinterpret_cast<PROC>(CoreGuard<coreGetBufferPointerv>::call)},
+            {"glGetBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreGetBufferSubData>::call)},
+            {"glGetDebugMessageLog", reinterpret_cast<PROC>(CoreGuard<coreGetDebugMessageLog>::call)},
+        {"glGetFramebufferParameteriv", reinterpret_cast<PROC>(CoreGuard<coreGetFramebufferParameteriv>::call)},
+        {"glGetIntegeri_v", reinterpret_cast<PROC>(CoreGuard<coreGetIntegeri_v>::call)},
+        {"glGetInternalformati64v", reinterpret_cast<PROC>(CoreGuard<coreGetInternalformat<GLint64>>::call)},
+            {"glGetInternalformativ", reinterpret_cast<PROC>(CoreGuard<coreGetInternalformat<GLint>>::call)},
+            {"glGetNamedBufferParameteri64v", reinterpret_cast<PROC>(CoreGuard<coreGetNamedBufferParameter<GLint64>>::call)},
+            {"glGetNamedBufferParameteriv", reinterpret_cast<PROC>(CoreGuard<coreGetNamedBufferParameter<GLint>>::call)},
+        {"glGetNamedBufferPointerv", reinterpret_cast<PROC>(CoreGuard<coreGetNamedBufferPointerv>::call)},
+            {"glGetNamedBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreGetNamedBufferSubData>::call)},
+            {"glGetObjectLabel", reinterpret_cast<PROC>(CoreGuard<coreGetObjectLabel>::call)},
+            {"glGetObjectPtrLabel", reinterpret_cast<PROC>(CoreGuard<coreGetObjectPtrLabel>::call)},
+            {"glGetPointerv", reinterpret_cast<PROC>(CoreGuard<get_pointerv>::call)},
+        {"glGetProgramInfoLog", reinterpret_cast<PROC>(CoreGuard<coreGetProgramInfoLog>::call)},
+            {"glGetProgramResourceIndex", reinterpret_cast<PROC>(CoreGuard<coreGetProgramResourceIndex>::call)},
+        {"glGetProgramiv", reinterpret_cast<PROC>(CoreGuard<coreGetProgramiv>::call)},
+        {"glGetQueryObjecti64v", reinterpret_cast<PROC>(CoreGuard<coreGetQueryObjecti64v>::call)},
+        {"glGetQueryObjectiv", reinterpret_cast<PROC>(CoreGuard<coreGetQueryObjectiv>::call)},
+        {"glGetQueryObjectui64v", reinterpret_cast<PROC>(CoreGuard<coreGetQueryObjectui64v>::call)},
+        {"glGetQueryObjectuiv", reinterpret_cast<PROC>(CoreGuard<coreGetQueryObjectuiv>::call)},
+        {"glGetQueryiv", reinterpret_cast<PROC>(CoreGuard<coreGetQueryiv>::call)},
+        {"glGetRenderbufferParameteriv", reinterpret_cast<PROC>(CoreGuard<coreGetRenderbufferParameteriv>::call)},
+        {"glGetSamplerParameterIiv", reinterpret_cast<PROC>(CoreGuard<coreGetSamplerParameterIiv>::call)},
+        {"glGetSamplerParameterIuiv", reinterpret_cast<PROC>(CoreGuard<coreGetSamplerParameterIuiv>::call)},
+        {"glGetSamplerParameterfv", reinterpret_cast<PROC>(CoreGuard<coreGetSamplerParameterfv>::call)},
+        {"glGetSamplerParameteriv", reinterpret_cast<PROC>(CoreGuard<coreGetSamplerParameteriv>::call)},
+        {"glGetShaderInfoLog", reinterpret_cast<PROC>(CoreGuard<coreGetShaderInfoLog>::call)},
+            {"glGetShaderSource", reinterpret_cast<PROC>(CoreGuard<coreGetShaderSource>::call)},
+        {"glGetShaderiv", reinterpret_cast<PROC>(CoreGuard<coreGetShaderiv>::call)},
+        {"glGetStringi", reinterpret_cast<PROC>(CoreGuard<get_string_i>::call)},
+        {"glGetSynciv", reinterpret_cast<PROC>(CoreGuard<coreGetSynciv>::call)},
+        {"glGetUniformBlockIndex", reinterpret_cast<PROC>(CoreGuard<coreGetUniformBlockIndex>::call)},
+        {"glGetUniformLocation", reinterpret_cast<PROC>(CoreGuard<coreGetUniformLocation>::call)},
+            {"glGetUniformfv", reinterpret_cast<PROC>(CoreGuard<coreGetUniformfv>::call)},
+            {"glGetVertexArrayiv", reinterpret_cast<PROC>(CoreGuard<coreGetVertexArrayiv>::call)},
+        {"glGetVertexAttribPointerv", reinterpret_cast<PROC>(CoreGuard<coreGetVertexAttribPointerv>::call)},
+            {"glGetVertexAttribiv", reinterpret_cast<PROC>(CoreGuard<coreGetVertexAttribiv>::call)},
+            {"glInvalidateFramebuffer", reinterpret_cast<PROC>(CoreGuard<coreInvalidateFramebuffer>::call)},
+        {"glInvalidateNamedFramebufferData", reinterpret_cast<PROC>(CoreGuard<coreInvalidateNamedFramebufferData>::call)},
+        {"glInvalidateNamedFramebufferSubData", reinterpret_cast<PROC>(CoreGuard<coreInvalidateNamedFramebufferSubData>::call)},
+        {"glInvalidateSubFramebuffer", reinterpret_cast<PROC>(CoreGuard<coreInvalidateSubFramebuffer>::call)},
+            {"glIsProgram", reinterpret_cast<PROC>(CoreGuard<coreIsProgram>::call)},
+        {"glIsQuery", reinterpret_cast<PROC>(CoreGuard<coreIsQuery>::call)},
+        {"glIsSampler", reinterpret_cast<PROC>(CoreGuard<coreIsSampler>::call)},
+        {"glIsShader", reinterpret_cast<PROC>(CoreGuard<coreIsShader>::call)},
+        {"glIsSync", reinterpret_cast<PROC>(CoreGuard<coreIsSync>::call)},
+            {"glIsTransformFeedback", reinterpret_cast<PROC>(CoreGuard<coreIsTransformFeedback>::call)},
+            {"glIsVertexArray", reinterpret_cast<PROC>(CoreGuard<coreIsVertexArray>::call)},
+        {"glLinkProgram", reinterpret_cast<PROC>(CoreGuard<coreLinkProgram>::call)},
+            {"glMapBuffer", reinterpret_cast<PROC>(CoreGuard<coreMapBuffer>::call)},
+        {"glMapBufferRange", reinterpret_cast<PROC>(CoreGuard<coreMapBufferRange>::call)},
+            {"glMapNamedBufferRange", reinterpret_cast<PROC>(CoreGuard<coreMapNamedBufferRange>::call)},
+            {"glMemoryBarrier", reinterpret_cast<PROC>(CoreGuard<coreMemoryBarrier>::call)},
+            {"glMultiDrawArraysIndirect", reinterpret_cast<PROC>(CoreGuard<coreMultiDrawArraysIndirect>::call)},
+            {"glMultiDrawArraysIndirectCount", reinterpret_cast<PROC>(CoreGuard<coreMultiDrawArraysIndirectCount>::call)},
+        {"glMultiDrawElementsBaseVertex", reinterpret_cast<PROC>(CoreGuard<coreMultiDrawElementsBaseVertex>::call)},
+            {"glMultiDrawElementsIndirect", reinterpret_cast<PROC>(CoreGuard<coreMultiDrawElementsIndirect>::call)},
+            {"glMultiDrawElementsIndirectCount", reinterpret_cast<PROC>(CoreGuard<coreMultiDrawElementsIndirectCount>::call)},
+            {"glNamedBufferData", reinterpret_cast<PROC>(CoreGuard<coreNamedBufferData>::call)},
+            {"glNamedBufferStorage", reinterpret_cast<PROC>(CoreGuard<coreNamedBufferStorage>::call)},
+            {"glNamedBufferSubData", reinterpret_cast<PROC>(CoreGuard<coreNamedBufferSubData>::call)},
+            {"glObjectLabel", reinterpret_cast<PROC>(CoreGuard<coreObjectLabel>::call)},
+            {"glObjectPtrLabel", reinterpret_cast<PROC>(CoreGuard<coreObjectPtrLabel>::call)},
+            {"glPauseTransformFeedback", reinterpret_cast<PROC>(CoreGuard<corePauseTransformFeedback>::call)},
+            {"glPolygonOffsetClamp", reinterpret_cast<PROC>(CoreGuard<corePolygonOffsetClamp>::call)},
+            {"glPopDebugGroup", reinterpret_cast<PROC>(CoreGuard<corePopDebugGroup>::call)},
+        {"glPrimitiveRestartIndex", reinterpret_cast<PROC>(CoreGuard<corePrimitiveRestartIndex>::call)},
+            {"glProgramUniform1i", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform1i>::call)},
+            {"glProgramUniform1iv", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform1iv>::call)},
+            {"glProgramUniform3f", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform3f>::call)},
+            {"glProgramUniform3fv", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform3fv>::call)},
+            {"glProgramUniform4f", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform4f>::call)},
+            {"glProgramUniform4fv", reinterpret_cast<PROC>(CoreGuard<coreProgramUniform4fv>::call)},
+            {"glPushDebugGroup", reinterpret_cast<PROC>(CoreGuard<corePushDebugGroup>::call)},
+        {"glQueryCounter", reinterpret_cast<PROC>(CoreGuard<coreQueryCounter>::call)},
+        {"glRenderbufferStorage", reinterpret_cast<PROC>(CoreGuard<coreRenderbufferStorage>::call)},
+        {"glRenderbufferStorageMultisample", reinterpret_cast<PROC>(CoreGuard<coreRenderbufferStorageMultisample>::call)},
+            {"glResumeTransformFeedback", reinterpret_cast<PROC>(CoreGuard<coreResumeTransformFeedback>::call)},
+        {"glSamplerParameterIiv", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameterIiv>::call)},
+        {"glSamplerParameterIuiv", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameterIuiv>::call)},
+        {"glSamplerParameterf", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameterf>::call)},
+        {"glSamplerParameterfv", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameterfv>::call)},
+        {"glSamplerParameteri", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameteri>::call)},
+        {"glSamplerParameteriv", reinterpret_cast<PROC>(CoreGuard<coreSamplerParameteriv>::call)},
+        {"glShaderSource", reinterpret_cast<PROC>(CoreGuard<coreShaderSource>::call)},
+            {"glShaderStorageBlockBinding", reinterpret_cast<PROC>(CoreGuard<coreShaderStorageBlockBinding>::call)},
+        {"glTexImage3D", reinterpret_cast<PROC>(CoreGuard<coreTexImage3D>::call)},
+            {"glTexStorage2D", reinterpret_cast<PROC>(CoreGuard<coreTexStorage2D>::call)},
+            {"glTexStorage3D", reinterpret_cast<PROC>(CoreGuard<coreTexStorage3D>::call)},
+            {"glTexSubImage3D", reinterpret_cast<PROC>(CoreGuard<coreTexSubImage3D>::call)},
+            {"glTextureStorage2D", reinterpret_cast<PROC>(CoreGuard<coreTextureStorage2D>::call)},
+            {"glTextureStorage3D", reinterpret_cast<PROC>(CoreGuard<coreTextureStorage3D>::call)},
+            {"glTextureView", reinterpret_cast<PROC>(CoreGuard<coreTextureView>::call)},
+        {"glTransformFeedbackVaryings", reinterpret_cast<PROC>(CoreGuard<coreTransformFeedbackVaryings>::call)},
+        {"glUniform1i", reinterpret_cast<PROC>(CoreGuard<coreUniform1i>::call)},
+            {"glUniform1iv", reinterpret_cast<PROC>(CoreGuard<coreUniform1iv>::call)},
+        {"glUniform3f", reinterpret_cast<PROC>(CoreGuard<coreUniform3f>::call)},
+            {"glUniform3fv", reinterpret_cast<PROC>(CoreGuard<coreUniform3fv>::call)},
+        {"glUniform4f", reinterpret_cast<PROC>(CoreGuard<coreUniform4f>::call)},
+            {"glUniform4fv", reinterpret_cast<PROC>(CoreGuard<coreUniform4fv>::call)},
+        {"glUniformBlockBinding", reinterpret_cast<PROC>(CoreGuard<coreUniformBlockBinding>::call)},
+        {"glUnmapBuffer", reinterpret_cast<PROC>(CoreGuard<coreUnmapBuffer>::call)},
+            {"glUnmapNamedBuffer", reinterpret_cast<PROC>(CoreGuard<coreUnmapNamedBuffer>::call)},
+        {"glUseProgram", reinterpret_cast<PROC>(CoreGuard<coreUseProgram>::call)},
+            {"glVertexArrayAttribBinding", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayAttribBinding>::call)},
+            {"glVertexArrayAttribFormat", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayAttribFormat>::call)},
+        {"glVertexArrayAttribIFormat", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayAttribIFormat>::call)},
+            {"glVertexArrayBindingDivisor", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayBindingDivisor>::call)},
+            {"glVertexArrayElementBuffer", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayElementBuffer>::call)},
+            {"glVertexArrayVertexBuffer", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayVertexBuffer>::call)},
+            {"glVertexArrayVertexBuffers", reinterpret_cast<PROC>(CoreGuard<coreVertexArrayVertexBuffers>::call)},
+            {"glVertexAttribBinding", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribBinding>::call)},
+            {"glVertexAttribDivisor", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribDivisor>::call)},
+            {"glVertexAttribFormat", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribFormat>::call)},
+        {"glVertexAttribIFormat", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribIFormat>::call)},
+        {"glVertexAttribIPointer", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribIPointer>::call)},
+        {"glVertexAttribPointer", reinterpret_cast<PROC>(CoreGuard<coreVertexAttribPointer>::call)},
+            {"glVertexBindingDivisor", reinterpret_cast<PROC>(CoreGuard<coreVertexBindingDivisor>::call)},
+        {"glWaitSync", reinterpret_cast<PROC>(CoreGuard<coreWaitSync>::call)},
+        };
+        const auto *entry = std::lower_bound(std::begin(core_procs), std::end(core_procs), name,
+            [](const Entry &item, const char *key) { return strcmp(item.name, key) < 0; });
+        if (entry != std::end(core_procs) && !strcmp(entry->name, name)) return entry->address;
+    }
+#if OSVGPU_INTERNAL_INTEROP_BACKING
+    if (!strcmp(name, "glBufferSubData")) return surface_guarded_proc<coreBufferSubData>();
+    if (!strcmp(name, "glGetBufferSubData")) return surface_guarded_proc<coreGetBufferSubData>();
+#endif
+    if (!strcmp(name, "glDeleteBuffers")) return surface_guarded_proc<coreDeleteBuffers>();
+    if (!strcmp(name, "glIsBuffer")) return surface_guarded_proc<coreIsBuffer>();
+    if (!strcmp(name, "glGenBuffers")) return surface_guarded_proc<coreGenBuffers>();
+    if (!strcmp(name, "glBindBuffer")) return surface_guarded_proc<coreBindBuffer>();
+    if (!strcmp(name, "glBufferData")) return surface_guarded_proc<coreBufferData>();
+    if (!strcmp(name, "wglCreateExperimentalContextOSVGPU")) return reinterpret_cast<PROC>(create_experimental_context);
     if (!strcmp(name, "wglCreateContextAttribsARB")) return reinterpret_cast<PROC>(create_attrib_context);
-    if (!strcmp(name, "glFogCoordfEXT"))
-        return surface_guarded_proc<fog_coord_scalar<GLfloat>>();
-    if (!strcmp(name, "glFogCoordfvEXT"))
-        return surface_guarded_proc<fog_coord_vector<GLfloat>>();
-    if (!strcmp(name, "glFogCoorddEXT"))
-        return surface_guarded_proc<fog_coord_scalar<GLdouble>>();
-    if (!strcmp(name, "glFogCoorddvEXT"))
-        return surface_guarded_proc<fog_coord_vector<GLdouble>>();
-    if (!strcmp(name, "glFogCoordPointerEXT"))
-        return surface_guarded_proc<fog_coord_pointer>();
+    if (!current->core) {
+        if (!strcmp(name, "glFogCoordfEXT"))
+            return surface_guarded_proc<fog_coord_scalar<GLfloat>>();
+        if (!strcmp(name, "glFogCoordfvEXT"))
+            return surface_guarded_proc<fog_coord_vector<GLfloat>>();
+        if (!strcmp(name, "glFogCoorddEXT"))
+            return surface_guarded_proc<fog_coord_scalar<GLdouble>>();
+        if (!strcmp(name, "glFogCoorddvEXT"))
+            return surface_guarded_proc<fog_coord_vector<GLdouble>>();
+        if (!strcmp(name, "glFogCoordPointerEXT"))
+            return surface_guarded_proc<fog_coord_pointer>();
+    }
     if (!strcmp(name, "wglGetExtensionsStringARB"))
         return reinterpret_cast<PROC>(wgl_extensions);
     if (!strcmp(name, "wglGetExtensionsStringEXT"))
@@ -11779,6 +12975,7 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
         return reinterpret_cast<PROC>(get_pixel_format_attributes<int>);
     if (!strcmp(name, "wglGetPixelFormatAttribfvARB") || !strcmp(name, "wglGetPixelFormatAttribfvEXT"))
         return reinterpret_cast<PROC>(get_pixel_format_attributes<FLOAT>);
+    SetLastError(ERROR_INVALID_FUNCTION);
     return nullptr;
 }
 ICD void APIENTRY DrvSetCallbackProcs(INT, PROC *) {}
@@ -11884,7 +13081,8 @@ ICD BOOL APIENTRY DrvShareLists(osvgpu_gl_context_handle source_handle,
     } else if (source->list_space != dest->list_space) {
         if (dest->bound && dest != current) {
             error = ERROR_BUSY;
-        } else if (dest->list_space->shared || dest->list_space->lists || dest->list_space->textures) {
+        } else if (dest->list_space->shared || dest->list_space->lists ||
+                   dest->list_space->textures || !dest->list_space->fences.empty()) {
             // Joining a namespace must not abandon a previous one in use.
             error = ERROR_INVALID_OPERATION;
         } else {

@@ -76,6 +76,13 @@ static inline int osvgpu_rgba8_is_srgb(uint32_t format)
     ((format) == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM || \
      (format) == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM)
 
+/* Formats with a single pitch-linear allocation that DXGI can share. */
+static inline int osvgpu_shared_color_format(uint32_t format)
+{
+    return OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
+        format == OSVGPU_DXGI_FORMAT_BGRX8_UNORM || format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+}
+
 static inline int osvgpu_color_is_offscreen_float(uint32_t format)
 {
     return format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
@@ -90,12 +97,42 @@ static inline int osvgpu_byte_color_format(uint32_t format)
         format == OSVGPU_ESCAPE_FORMAT_R8_UNORM;
 }
 
+#define OSVGPU_DXGI_FORMAT_RGBA8_UINT 30u
+#define OSVGPU_DXGI_FORMAT_R16_FLOAT 54u
+
+#define OSVGPU_DXGI_FORMAT_R32_FLOAT 41u
+
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+#include "plane_views.h"
+#endif
+#define OSVGPU_DXGI_FORMAT_R11G11B10_FLOAT 26u
+#define OSVGPU_DXGI_FORMAT_R9G9B9E5_SHAREDEXP 67u
+#define OSVGPU_DXGI_FORMAT_B5G6R5_UNORM 85u
+#define OSVGPU_DXGI_FORMAT_B5G5R5A1_UNORM 86u
+#define OSVGPU_DXGI_FORMAT_B4G4R4A4_UNORM 115u
+
+static inline uint32_t osvgpu_packed_sample_texel_bytes(uint32_t format)
+{
+    switch (format) {
+    case OSVGPU_DXGI_FORMAT_R11G11B10_FLOAT:
+    case OSVGPU_DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return 4;
+    case OSVGPU_DXGI_FORMAT_B5G6R5_UNORM:
+    case OSVGPU_DXGI_FORMAT_B5G5R5A1_UNORM:
+    case OSVGPU_DXGI_FORMAT_B4G4R4A4_UNORM: return 2;
+    default: return 0;
+    }
+}
+
 /* Native offscreen storage formats. The escape and present paths remain RGBA8. */
 static inline uint32_t osvgpu_color_texel_bytes(uint32_t format)
 {
     if (osvgpu_color_is_offscreen_float(format)) return 8u;
+    if (format == OSVGPU_DXGI_FORMAT_R16_FLOAT) return 2u;
+    if (format == OSVGPU_DXGI_FORMAT_R32_FLOAT) return 4u;
     if (osvgpu_byte_color_format(format)) return 1u;
-    return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) ||
+    const uint32_t packed = osvgpu_packed_sample_texel_bytes(format);
+    if (packed) return packed;
+    return (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) || format == OSVGPU_DXGI_FORMAT_RGBA8_UINT ||
         format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
         osvgpu_bgrx8_format(format)) ? 4u : 0u;
 }
@@ -195,6 +232,8 @@ static inline uint32_t osvgpu_color_target_format(uint32_t format)
 {
     /* NVIDIA clc597.h SET_COLOR_TARGET_FORMAT_V. */
     switch (format) {
+    case OSVGPU_DXGI_FORMAT_R32_FLOAT: return 0xe5u;
+    case OSVGPU_DXGI_FORMAT_R16_FLOAT: return 0xf2u;
     case OSVGPU_DXGI_FORMAT_RGB10A2_UNORM: return 0xd1u; /* A2B10G10R10 */
     case OSVGPU_DXGI_FORMAT_RG32_FLOAT: return 0xcbu; /* RF32_GF32 */
     case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT: return 0xcau; /* RF16_GF16_BF16_AF16 */

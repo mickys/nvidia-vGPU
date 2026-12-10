@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
+#include <time.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../../src/kmd/wddm.c"
@@ -69,8 +71,59 @@ static void test_flip_contract(void)
     CHECK((1u << caps.PresentationCaps.AlignmentShift) == OSVGPU_TWOD_PITCH_ALIGNMENT);
 }
 
+static unsigned notifications;
+static LONGLONG scanout_address;
+
+static VOID APIENTRY record_vblank(HANDLE device, const DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    (void)device;
+    CHECK(data->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC);
+    CHECK(data->CrtcVsync.VidPnTargetId == 0);
+    scanout_address = data->CrtcVsync.PhysicalAddress.QuadPart;
+    ++notifications;
+}
+
+static void test_flip_delivery(void)
+{
+    static osvgpu_wddm_adapter adapter;
+    static const LONGLONG bytes = 1920 * 1080 * 4;
+    osvgpu_wddm_allocation primary = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .backing_system_address = &primary,
+        .desc = { .width = 1920, .height = 1080, .pitch = 1920 * 4,
+                  .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+                  .allocation_bytes = bytes },
+    };
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID, .hAllocation = &primary,
+    };
+    address.Flags.FlipOnNextVSync = 1;
+    adapter.vsync_enabled = adapter.display_mode_active = TRUE;
+    adapter.dxgk.DxgkCbNotifyInterrupt = record_vblank;
+
+    /* Time just the miniport's flip arm and notification with a fake
+     * Dxgkrnl callback. There is deliberately no display clock wait. */
+    enum { flips = 101 };
+    struct timespec begin, end;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &begin) == 0);
+    for (unsigned i = 0; i < flips; ++i) {
+        address.PrimaryAddress.QuadPart = i & 1 ? 2 * bytes : 0;
+        CHECK(osvgpu_wddm_set_vidpn_source_address(&adapter, &address) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_report_vsync(&adapter));
+        CHECK(scanout_address == address.PrimaryAddress.QuadPart);
+    }
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+    CHECK(notifications == flips && adapter.flip_latch_count == flips);
+    double elapsed_us = (end.tv_sec - begin.tv_sec) * 1e6 +
+        (end.tv_nsec - begin.tv_nsec) / 1e3;
+    printf("TIMING 1080p KMD flip_arm_and_report n=%d mean_us=%.4f\n",
+           flips, elapsed_us / flips);
+}
+
 int main(int argc, char **argv)
 {
-    const ctest_case cases[] = {{"test_flip_contract", test_flip_contract, 0}};
+    const ctest_case cases[] = {
+        {"test_flip_contract", test_flip_contract, 0},
+        {"test_flip_delivery", test_flip_delivery, 0},
+    };
     return ctest_main("test_flip_contract", cases, RTL_NUMBER_OF(cases), argc, argv);
 }

@@ -44,6 +44,73 @@ int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     return 0;
 }
 
+/* A triangle GS can use the existing VS/PS packet when every vertex passes
+ * through in order. Only accept declarations, register-identical MOVs, three
+ * EMITs and RET. Component selectors outside a write mask do not matter. */
+int osvgpu_triangle_passthrough(const uint32_t *code, size_t count,
+    const uint8_t expected[32])
+{
+    uint32_t stage, words;
+    uint8_t inputs[32] = {0}, outputs[32] = {0}, written[32] = {0};
+    unsigned vertex = 0, declarations = 0;
+    int position_in = -1, position_out = -1;
+    if (!expected || osvgpu_shader_validate(code, count, &stage, &words) ||
+        stage != OSVGPU_SHADER_GEOMETRY)
+        return 0;
+    for (unsigned i = 2; i < words; i += (code[i] >> 24) & 127) {
+        const uint32_t *p = code + i;
+        switch (*p) {
+        case 0x0100185d: declarations |= 1; break; /* triangle input */
+        case 0x0100285c: declarations |= 2; break; /* triangle strip output */
+        case 0x0200005e: /* max output vertices */
+            if (p[1] != 3) return 0;
+            declarations |= 4;
+            break;
+        case 0x05000061: case 0x0400005f: { /* input SGV or ordinary input */
+            const unsigned reg = p[3], mask = (p[1] >> 4) & 15;
+            if ((p[1] & ~0xf0u) != 0x201002 || p[2] != 3 || reg >= 32 || !mask || inputs[reg]) return 0;
+            if (*p == 0x05000061) {
+                if (position_in >= 0 || p[4] != 1 || mask != 15) return 0;
+                position_in = (int)reg;
+            }
+            inputs[reg] = mask;
+            break;
+        }
+        case 0x04000067: case 0x03000065: { /* output SIV or ordinary output */
+            const unsigned reg = p[2], mask = (p[1] >> 4) & 15;
+            if ((p[1] & ~0xf0u) != 0x102002 || reg >= 32 || !mask || outputs[reg]) return 0;
+            if (*p == 0x04000067) {
+                if (position_out >= 0 || p[3] != 1 || mask != 15) return 0;
+                position_out = (int)reg;
+            }
+            outputs[reg] = mask;
+            break;
+        }
+        case 0x06000036: { /* mov oN.mask, v[vertex][N].swizzle */
+            const unsigned reg = p[2], mask = (p[1] >> 4) & 15;
+            if ((p[1] & ~0xf0u) != 0x102002 || (p[3] & ~0xff0u) != 0x201006 ||
+                vertex >= 3 || p[4] != vertex || p[5] != reg || reg >= 32 ||
+                !mask || mask != outputs[reg] || mask != inputs[reg]) return 0;
+            for (unsigned c = 0; c < 4; ++c)
+                if ((mask & (1u << c)) && ((p[3] >> (4 + 2*c)) & 3) != c) return 0;
+            written[reg] = mask;
+            break;
+        }
+        case 0x01000013: /* emit */
+            if (vertex >= 3 || memcmp(written, expected, 32)) return 0;
+            ++vertex;
+            memset(written, 0, sizeof(written));
+            break;
+        case 0x0100003e: /* ret */
+            return i + 1 == words && vertex == 3 && declarations == 7 &&
+                position_in >= 0 && position_in == position_out &&
+                !memcmp(inputs, expected, 32) && !memcmp(outputs, expected, 32);
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
 int osvgpu_shader_image_size(uint32_t code_bytes, size_t allocation_limit,
     size_t *allocation_bytes)
 {

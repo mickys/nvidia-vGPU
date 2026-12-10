@@ -9,7 +9,7 @@ static unsigned cases, footprints;
 
 /* Decode documented methods independently of the encoder's surface helpers.
  * The CPU byte oracle checks addresses, extents and guards, not GPU execution. */
-static void decode(const uint32_t *push, size_t words, uint32_t *r)
+static void decode_methods(const uint32_t *push, size_t words, uint32_t *r)
 {
     static const unsigned methods[] = {0,0x200,0x290,0x29c,0x2dc,0x2ac,0x230,0x244,0x888,0x88c,0x8b0};
     static const unsigned counts[] = {1,10,1,1,1,1,4,5,1,1,12};
@@ -27,6 +27,11 @@ static void decode(const uint32_t *push, size_t words, uint32_t *r)
         pos += counts[i];
     }
     assert(pos == words && words == 49);
+}
+
+static void decode(const uint32_t *push, size_t words, uint32_t *r)
+{
+    decode_methods(push, words, r);
     assert(r[0] == 0x902d && r[0x200/4] == 0xf3 && r[0x230/4] == 0xf3);
     assert(r[0x204/4] == 1 && r[0x234/4] == 1);
     assert(!r[0x208/4] && !r[0x238/4]);
@@ -152,8 +157,39 @@ static void reject(osvgpu_twod_buffer src, osvgpu_twod_buffer dst,
     assert(!words && !memcmp(push, before, sizeof(push)));
 }
 
+/* Both pitches are independent. The final method launches one rectangle,
+ * including for 1080p where a byte-copy loop would need many commands. */
+static void readback_packets(void)
+{
+    for (unsigned order = 0; order < 2; ++order) {
+        for (unsigned tiled = 0; tiled < 2; ++tiled) {
+            osvgpu_twod_surface src = {.gpu_va=0x1000000, .width=1920, .height=1080,
+                .pitch=7680, .backing_bytes=7680*1080, .rgba_order=order, .tiled=tiled};
+            osvgpu_twod_surface dst = {.gpu_va=0x2000000, .width=1920, .height=1080,
+                .pitch=7808, .backing_bytes=7808*1080, .rgba_order=order};
+            for (unsigned box = 0; box < 2; ++box) {
+                unsigned sx=box*7, sy=box*5, dx=box*13, dy=box*2;
+                unsigned w=box?151:1920, h=box?37:1080;
+                uint32_t push[OSVGPU_TWOD_COPY_DWORDS], r[0x900/4];
+                size_t words;
+                assert(osvgpu_encode_twod_rect(&src,&dst,sx,sy,dx,dy,w,h,0,push,
+                    OSVGPU_TWOD_COPY_DWORDS,&words)==OSVGPU_OK);
+                decode_methods(push,words,r);
+                assert(r[0x200/4]==(order?0xd5u:0xcfu) && r[0x230/4]==r[0x200/4]);
+                assert(r[0x204/4]==1 && r[0x234/4]==!tiled);
+                assert(r[0x214/4]==dst.pitch && r[0x244/4]==src.pitch);
+                assert(r[0x8b0/4]==dx && r[0x8b4/4]==dy && r[0x8b8/4]==w && r[0x8bc/4]==h);
+                assert(r[0x8d4/4]==sx && r[0x8dc/4]==sy);
+                assert(words*4==196);
+            }
+        }
+    }
+    puts("1080p readback encoder: one 196-byte rectangle, 8294400 pixel bytes");
+}
+
 int main(void)
 {
+    readback_packets();
     const osvgpu_twod_buffer src = {0x3200000000ull, sizeof(input)}, dst = {0x3300000000ull, sizeof(actual)};
     static const uint32_t lengths[] = {1,3,63,64,65,4097,OSVGPU_TWOD_BYTE_RECT_MAX,
         OSVGPU_TWOD_BYTE_RECT_MAX + 1,OSVGPU_TWOD_BYTE_COPY_MAX};

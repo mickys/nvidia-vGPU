@@ -8,6 +8,11 @@
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define LOAD(type, name) type name = (type)(void *)wglGetProcAddress(#name); CHECK(name)
 
+#include <stdint.h>
+#include "gl_core_quad.h"
+#include "gl_core_round4.h"
+#include "gl_core_scene.h"
+
 static int run_probe(int piece)
 {
     DISPLAY_DEVICEA display = { .cb = sizeof(display) };
@@ -25,23 +30,30 @@ static int run_probe(int piece)
     HDC dc = GetDC(window);
     PIXELFORMATDESCRIPTOR pfd = { .nSize = sizeof(pfd), .nVersion = 1,
         .dwFlags = PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER, .cColorBits = 32 };
+    if(piece==10) pfd.cDepthBits=24;
     int format = ChoosePixelFormat(dc,&pfd);
     CHECK(format && SetPixelFormat(dc,format,&pfd));
     HGLRC boot = wglCreateContext(dc);
     CHECK(boot && wglMakeCurrent(dc,boot));
     CHECK(strstr((const char *)glGetString(GL_RENDERER),"OSVGPU"));
+    if(piece==18) {
+        CHECK(compat_scene()==0);wglMakeCurrent(NULL,NULL);wglDeleteContext(boot);
+        ReleaseDC(window,dc);DestroyWindow(window);puts("PASS gl-core-18");return 0;
+    }
     LOAD(PFNWGLGETEXTENSIONSSTRINGARBPROC,wglGetExtensionsStringARB);
     const char *extensions = wglGetExtensionsStringARB(dc);
-    CHECK(extensions && strstr(extensions,"WGL_ARB_create_context_profile"));
-    LOAD(PFNWGLCREATECONTEXTATTRIBSARBPROC,wglCreateContextAttribsARB);
-    const int attrs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB,3,WGL_CONTEXT_MINOR_VERSION_ARB,3,
-        WGL_CONTEXT_PROFILE_MASK_ARB,WGL_CONTEXT_CORE_PROFILE_BIT_ARB,0 };
-    HGLRC core = wglCreateContextAttribsARB(dc,NULL,attrs);
+    CHECK(extensions && strstr(extensions,"WGL_OSVGPU_experimental_context"));
+    typedef HGLRC (WINAPI *CreateExperimentalContext)(HDC, HGLRC, UINT);
+    LOAD(CreateExperimentalContext,wglCreateExperimentalContextOSVGPU);
+    HGLRC core = wglCreateExperimentalContextOSVGPU(dc,NULL,0);
     CHECK(core && wglMakeCurrent(dc,core));
     GLint profile = 0;
     glGetIntegerv(GL_CONTEXT_PROFILE_MASK,&profile);
-    CHECK(profile == GL_CONTEXT_CORE_PROFILE_BIT && !strncmp((const char *)glGetString(GL_VERSION),"3.3",3));
-    if (piece >= 2) {
+    CHECK(profile == GL_CONTEXT_CORE_PROFILE_BIT && !strncmp((const char *)glGetString(GL_VERSION),"0.0",3));
+    if(piece==17) CHECK(timer_blit()==0);
+    else if(piece>=10) CHECK(scene_probe(piece)==0);
+    if (piece >= 4 && piece <= 9) CHECK(quad_probe(piece)==0);
+    if (piece >= 2 && piece <= 3) {
         LOAD(PFNGLCREATESHADERPROC,glCreateShader);
         LOAD(PFNGLSHADERSOURCEPROC,glShaderSource);
         LOAD(PFNGLCOMPILESHADERPROC,glCompileShader);

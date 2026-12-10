@@ -24,6 +24,8 @@
     X(test_capture_program_compile)
 
 #define UMD_MODES(X) \
+    X(stream_output, "--stream-output", plain) \
+    X(queries, "--queries", plain) \
     X(shared_format_parity, "--shared-format-parity", plain) \
     X(texture1d, "--texture1d", plain) \
     X(dxgi_flip_table, "--dxgi-flip-table", dll) \

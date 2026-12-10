@@ -1,0 +1,50 @@
+schema = 1
+name = "dxgi-swapchain-d3d10"
+program = "dxgi-swapchain.exe"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = ["d3d10"]
+expected_exit = 0
+legacy_exit_line = false
+judged = [
+    "^RESULT d3d10 discard create PASS$",
+    "^RESULT d3d10 discard present0 PASS$",
+    "^RESULT d3d10 discard present1 PASS$",
+    "^RESULT d3d10 discard present-test PASS$",
+    "^RESULT d3d10 discard resize-buffers PASS$",
+    "^RESULT d3d10 discard resize-target PASS$",
+    "^RESULT d3d10 discard statistics PASS$",
+    "^RESULT d3d10 discard occlusion PASS$",
+    "^RESULT d3d10 discard fullscreen-enter PASS$",
+    "^RESULT d3d10 discard fullscreen-leave PASS$",
+    "^RESULT d3d10 flip-sequential create PASS$",
+    "^RESULT d3d10 flip-sequential present0 PASS$",
+    "^RESULT d3d10 flip-sequential present1 PASS$",
+    "^RESULT d3d10 flip-sequential present-test PASS$",
+    "^RESULT d3d10 flip-sequential resize-buffers PASS$",
+    "^RESULT d3d10 flip-sequential resize-target PASS$",
+    "^RESULT d3d10 flip-sequential statistics PASS$",
+    "^RESULT d3d10 flip-sequential occlusion PASS$",
+    "^RESULT d3d10 flip-sequential fullscreen-enter PASS$",
+    "^RESULT d3d10 flip-sequential fullscreen-leave PASS$",
+    "^RESULT d3d10 flip-discard create PASS$",
+    "^RESULT d3d10 flip-discard present0 PASS$",
+    "^RESULT d3d10 flip-discard present1 PASS$",
+    "^RESULT d3d10 flip-discard present-test PASS$",
+    "^RESULT d3d10 flip-discard resize-buffers PASS$",
+    "^RESULT d3d10 flip-discard resize-target PASS$",
+    "^RESULT d3d10 flip-discard statistics PASS$",
+    "^RESULT d3d10 flip-discard occlusion PASS$",
+    "^RESULT d3d10 flip-discard fullscreen-enter PASS$",
+    "^RESULT d3d10 flip-discard fullscreen-leave PASS$"
+]
+timeout_s = 180
+risk = "user-mode"
+cards = [616]
+cold = false
+steps = []
+collectors = []

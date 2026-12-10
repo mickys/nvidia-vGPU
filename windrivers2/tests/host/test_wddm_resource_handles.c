@@ -20,21 +20,6 @@
 #pragma clang diagnostic ignored "-Wmultichar"
 #endif
 /* Discovery's separate user-pointer escape path is outside this host fixture. */
-#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
-#include <ntifs.h>
-#ifndef wcscmp
-static int fake_wide_compare(PCWSTR a, PCWSTR b)
-{
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a - *b;
-}
-#define wcscmp fake_wide_compare
-#endif
-#define ZwFlushKey(key) STATUS_SUCCESS
-#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xc00000e8)
-#define MM_HIGHEST_USER_ADDRESS 0x7ffffffeffffull
-#define ProbeForRead(address, bytes, alignment) __builtin_trap()
-#endif
 #include "../../src/kmd/wddm.c"
 #if defined(__clang__)
 #pragma clang diagnostic pop

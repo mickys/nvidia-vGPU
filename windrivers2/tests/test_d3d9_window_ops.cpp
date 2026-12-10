@@ -856,6 +856,24 @@ static void step_ex(bool flip, D3DFORMAT format = D3DFMT_X8R8G8B8)
     IDirect3DDevice9Ex *device = nullptr;
     if (!call("CreateDeviceEx", make_device_ex(d3d, pp, D3DCREATE_SOFTWARE_VERTEXPROCESSING, &device)))
         ExitProcess(d3d9_setup_failure("device creation"));
+    D3DDISPLAYMODEEX adapter_mode = {}, device_mode = {};
+    adapter_mode.Size = sizeof(adapter_mode);
+    device_mode.Size = sizeof(device_mode);
+    D3DDISPLAYROTATION adapter_rotation = {}, device_rotation = {};
+    if (call("GetAdapterDisplayModeEx",
+             d3d->GetAdapterDisplayModeEx(ordinal, &adapter_mode, &adapter_rotation)) &&
+        call("GetDisplayModeEx", device->GetDisplayModeEx(0, &device_mode, &device_rotation))) {
+        if (!device_mode.Width || !device_mode.Height ||
+            device_mode.Width != adapter_mode.Width || device_mode.Height != adapter_mode.Height ||
+            device_mode.Format != adapter_mode.Format ||
+            device_mode.RefreshRate != adapter_mode.RefreshRate ||
+            device_mode.ScanLineOrdering != adapter_mode.ScanLineOrdering ||
+            device_rotation != adapter_rotation) {
+            puts("windowed device and adapter display modes differ");
+            ++failures;
+        }
+    }
+    call("WaitForVBlank", device->WaitForVBlank(0));
     const DWORD colours[] = {0x7030a0, 0x30a070};
     for (DWORD colour : colours) {
         for (int frame = 0; frame < 3; ++frame) {

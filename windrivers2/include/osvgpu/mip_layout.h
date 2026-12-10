@@ -45,7 +45,17 @@ static inline uint32_t osvgpu_bc_block_bytes(uint32_t format)
 {
     switch (format) {
     case OSVGPU_DXGI_FORMAT_BC1_UNORM:
-    case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB: return OSVGPU_BC1_BLOCK_BYTES;
+    case OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB:
+    case OSVGPU_DXGI_FORMAT_BC4_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC4_SNORM: return 8;
+    case OSVGPU_DXGI_FORMAT_BC2_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC2_UNORM_SRGB:
+    case OSVGPU_DXGI_FORMAT_BC5_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC5_SNORM:
+    case OSVGPU_DXGI_FORMAT_BC6H_UF16:
+    case OSVGPU_DXGI_FORMAT_BC6H_SF16:
+    case OSVGPU_DXGI_FORMAT_BC7_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC7_UNORM_SRGB:
     case OSVGPU_DXGI_FORMAT_BC3_UNORM:
     case OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB: return OSVGPU_BC3_BLOCK_BYTES;
     default: return 0;
@@ -65,19 +75,19 @@ static inline int osvgpu_bc_layout_make_storage(uint32_t format, uint32_t width,
     uint32_t count, uint32_t storage, struct osvgpu_mip_layout *out)
 {
     struct osvgpu_mip_layout layout = {0, 0, 0, {{0, 0, 0, 0, 0}}, {0}};
-    const int tiled = storage == OSVGPU_UMD_RESOURCE_TILED_BC3 ||
-        storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB;
+    const int tiled = (storage & OSVGPU_UMD_RESOURCE_TILED_BC_MASK) != 0;
     const uint32_t block_bytes = osvgpu_bc_block_bytes(format);
-    /* The linear BC1 backing is identical for both typed interpretations. */
-    const int valid_storage = format == OSVGPU_DXGI_FORMAT_BC1_UNORM ?
-        storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB && count == 1 :
-        format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ?
-        (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
-         (storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB && count >= 2)) :
-        (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 &&
-         (format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB || count == 1)) ||
+    const int valid_storage = storage == OSVGPU_UMD_RESOURCE_TILED_BC ||
+        (format == OSVGPU_DXGI_FORMAT_BC1_UNORM &&
+         storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB && count == 1) ||
+        (format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB &&
+         (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB ||
+          (storage == OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB && count >= 2))) ||
         (format == OSVGPU_DXGI_FORMAT_BC3_UNORM &&
-         storage == OSVGPU_UMD_RESOURCE_TILED_BC3 && count >= 2);
+         (storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 ||
+          (storage == OSVGPU_UMD_RESOURCE_TILED_BC3 && count >= 2))) ||
+        (format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+         storage == OSVGPU_UMD_RESOURCE_LINEAR_BC3 && count == 1);
     if (!valid_storage || !block_bytes || !out || !width || !height || width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION || !count || count > OSVGPU_MAX_MIP_LEVELS)
         return -1;
@@ -347,16 +357,16 @@ static inline uint32_t osvgpu_depth_sample_bytes(uint32_t format)
 #define OSVGPU_C997_ZT_BLOCK_SIZE 0u
 
 static inline int osvgpu_depth_sample_layout_make(uint32_t format, uint32_t width,
-    uint32_t height, uint32_t sample_scale, struct osvgpu_mip_level *level)
+    uint32_t height, uint32_t samples, struct osvgpu_mip_level *level)
 {
     uint32_t sample_bytes = osvgpu_depth_sample_bytes(format);
     if (!sample_bytes || !width || !height ||
         width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
         height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION) return -1;
     const uint32_t block_rows = 8u << ((OSVGPU_C997_ZT_BLOCK_SIZE >> 4) & 15u);
-    uint32_t pitch = (width * sample_scale * sample_bytes + 63u) & ~63u;
+    uint32_t pitch = (width * osvgpu_msaa_width_scale(samples) * sample_bytes + 63u) & ~63u;
     uint64_t bytes = (uint64_t)pitch *
-        ((height * sample_scale + block_rows - 1u) & ~(block_rows - 1u));
+        ((height * osvgpu_msaa_height_scale(samples) + block_rows - 1u) & ~(block_rows - 1u));
     if (bytes > OSVGPU_RESOURCE_MAX_BYTES) return -1;
     *level = (struct osvgpu_mip_level){width, height, pitch, 0, (uint32_t)bytes};
     return 0;
@@ -368,21 +378,42 @@ static inline int osvgpu_depth_layout_make(uint32_t format, uint32_t width,
     return osvgpu_depth_sample_layout_make(format, width, height, 1, level);
 }
 
+static inline int osvgpu_depth_msaa_format(uint32_t format, uint32_t samples)
+{
+    if (samples == 8)
+        return OSVGPU_INTERNAL_D3D_MSAA_EXTENDED &&
+            (format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT || format == OSVGPU_DXGI_FORMAT_D32_FLOAT);
+    return samples == 4 &&
+        (format == OSVGPU_DXGI_FORMAT_D16_UNORM || format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+         (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED && format == OSVGPU_DXGI_FORMAT_D32_FLOAT));
+}
+
+static inline int osvgpu_depth_msaa_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t samples, struct osvgpu_mip_level *level)
+{
+    if (!osvgpu_depth_msaa_format(format, samples))
+        return -1;
+    return osvgpu_depth_sample_layout_make(format, width, height, samples, level);
+}
+
 static inline int osvgpu_depth_4x_layout_make(uint32_t format, uint32_t width,
     uint32_t height, struct osvgpu_mip_level *level)
 {
-    if (format != OSVGPU_DXGI_FORMAT_D16_UNORM &&
-        format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT) return -1;
-    /* C997 AA mode 2X2 doubles both dimensions in sample space. */
-    return osvgpu_depth_sample_layout_make(format, width, height, 2, level);
+    return osvgpu_depth_msaa_layout_make(format, width, height, 4, level);
+}
+
+static inline int osvgpu_depth_msaa_backing_matches(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t samples)
+{
+    struct osvgpu_mip_level level;
+    return !osvgpu_depth_msaa_layout_make(format, width, height, samples, &level) &&
+        pitch == level.row_bytes && bytes == ((level.bytes + 4095u) & ~4095u);
 }
 
 static inline int osvgpu_depth_4x_backing_matches(uint32_t format, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes)
 {
-    struct osvgpu_mip_level level;
-    return !osvgpu_depth_4x_layout_make(format, width, height, &level) &&
-        pitch == level.row_bytes && bytes == ((level.bytes + 4095u) & ~4095u);
+    return osvgpu_depth_msaa_backing_matches(format, width, height, pitch, bytes, 4);
 }
 
 static inline int osvgpu_d24s8_4x_layout_make(uint32_t width, uint32_t height,
@@ -414,6 +445,11 @@ static inline int osvgpu_depth_layout_matches(uint32_t format, uint32_t width,
 static inline int osvgpu_resource_mip_layout_make(uint32_t format, uint32_t width,
     uint32_t height, uint32_t count, struct osvgpu_mip_layout *out)
 {
+#if OSVGPU_INTERNAL_D3D12
+    if (format == OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET || format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
+        return osvgpu_one_gob_mip_layout_make(format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ? 8 : 4,
+            width, height, count, out);
+#endif
     if (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM && count > 1)
         return osvgpu_one_gob_mip_layout_make(1, width, height, count, out);
     return osvgpu_color_mip_layout_make(format, width, height, count, out);
@@ -603,32 +639,183 @@ static inline int osvgpu_array_texel_offset(const struct osvgpu_mip_layout *layo
 
 /* RGBA8 4x uses a 2x2 grid of samples in each logical pixel (Mesa NIL
  * SampleLayout::_2x2). The resulting layout describes sample coordinates. */
+static inline int osvgpu_color_msaa_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, uint32_t samples, struct osvgpu_mip_layout *out)
+{
+    const uint32_t x_scale = osvgpu_msaa_width_scale(samples);
+    const uint32_t y_scale = osvgpu_msaa_height_scale(samples);
+    if ((samples != 4 && samples != 8) ||
+        (!OSVGPU_ESCAPE_FORMAT_IS_RGBA8(format) && format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) ||
+        width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / x_scale ||
+        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / y_scale) return -1;
+    return osvgpu_color_mip_layout_make(format, width * x_scale, height * y_scale, 1, out);
+}
+
+static inline int osvgpu_color_4x_layout_make(uint32_t format, uint32_t width,
+    uint32_t height, struct osvgpu_mip_layout *out)
+{
+    return osvgpu_color_msaa_layout_make(format, width, height, 4, out);
+}
+
 static inline int osvgpu_rgba8_4x_layout_make(uint32_t width, uint32_t height,
     struct osvgpu_mip_layout *out)
 {
-    if (width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / 2 ||
-        height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION / 2) return -1;
-    return osvgpu_mip_layout_make(width * 2, height * 2, 1, out);
+    return osvgpu_color_4x_layout_make(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, width, height, out);
+}
+
+static inline int osvgpu_color_msaa_backing_matches(uint32_t format,
+    uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t samples)
+{
+    struct osvgpu_mip_layout layout;
+    return !osvgpu_color_msaa_layout_make(format, width, height, samples, &layout) &&
+        pitch == layout.levels[0].row_bytes &&
+        bytes == ((layout.bytes + 4095u) & ~4095u);
+}
+
+static inline int osvgpu_color_4x_backing_matches(uint32_t format,
+    uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes)
+{
+    return osvgpu_color_msaa_backing_matches(format, width, height, pitch, bytes, 4);
 }
 
 static inline int osvgpu_rgba8_4x_backing_matches(
     uint32_t width, uint32_t height, uint32_t pitch, uint32_t bytes)
 {
-    struct osvgpu_mip_layout layout;
-    return !osvgpu_rgba8_4x_layout_make(width, height, &layout) &&
-        pitch == layout.levels[0].row_bytes &&
-        bytes == ((layout.bytes + 4095u) & ~4095u);
+    return osvgpu_color_4x_backing_matches(OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM,
+        width, height, pitch, bytes);
+}
+
+static inline int osvgpu_color_msaa_sample_offset(
+    const struct osvgpu_mip_layout *layout, uint32_t x, uint32_t y,
+    uint32_t sample, uint32_t count, uint32_t *out)
+{
+    const uint32_t x_scale = osvgpu_msaa_width_scale(count);
+    if (!layout || (count != 4 && count != 8) || sample >= count ||
+        x >= layout->levels[0].width / x_scale || y >= layout->levels[0].height / 2)
+        return -1;
+    return osvgpu_mip_texel_offset(layout, 0, x * x_scale + sample % x_scale,
+        y * 2 + sample / x_scale, out);
 }
 
 static inline int osvgpu_rgba8_4x_sample_offset(
     const struct osvgpu_mip_layout *layout, uint32_t x, uint32_t y,
     uint32_t sample, uint32_t *out)
 {
-    if (!layout || sample >= 4 || x >= layout->levels[0].width / 2 ||
-        y >= layout->levels[0].height / 2) return -1;
-    return osvgpu_mip_texel_offset(layout, 0, x * 2 + (sample & 1),
-        y * 2 + (sample >> 1), out);
+    return osvgpu_color_msaa_sample_offset(layout, x, y, sample, 4, out);
 }
+/* Accumulate finite binary16 inputs exactly in units of 2^-24. The sum
+ * becomes the average by increasing the unit exponent by log2(sample count).
+ * Round once to the destination, including subnormal results. */
+static inline uint16_t osvgpu_average_fp16_msaa(const uint16_t *samples, uint32_t count)
+{
+    int64_t sum = 0;
+    unsigned infinities = 0;
+    int negative_zero = 1;
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned sign = samples[i] >> 15;
+        const unsigned exponent = (samples[i] >> 10) & 31u;
+        const unsigned fraction = samples[i] & 1023u;
+        negative_zero &= samples[i] == 0x8000u;
+        if (exponent == 31u) {
+            if (fraction) return 0x7e00u;
+            infinities |= 1u << sign;
+        } else {
+            const int64_t units = exponent ? (int64_t)(1024u + fraction) << (exponent - 1u) : fraction;
+            sum += sign ? -units : units;
+        }
+    }
+    if (infinities) return infinities == 3 ? 0x7e00u : infinities == 2 ? 0xfc00u : 0x7c00u;
+    if (!sum) return negative_zero ? 0x8000u : 0;
+    const uint64_t magnitude = (uint64_t)(sum < 0 ? -sum : sum);
+    const unsigned min_shift = count == 8 ? 3 : 2;
+    unsigned shift = min_shift;
+    while ((magnitude >> shift) >= 2048u) ++shift;
+    const uint64_t truncated = magnitude >> shift;
+    const uint64_t remainder = magnitude - (truncated << shift);
+    const uint64_t halfway = UINT64_C(1) << (shift - 1u);
+    const unsigned rounded = (unsigned)truncated +
+        (remainder > halfway || (remainder == halfway && (truncated & 1u)));
+    return (uint16_t)((sum < 0 ? 0x8000u : 0u) | (((shift - min_shift) << 10) + rounded));
+}
+
+static inline int osvgpu_color_msaa_resolve_layout(const osvgpu_umd_resource_desc *src,
+    const osvgpu_umd_resource_desc *dst, struct osvgpu_mip_layout *from,
+    struct osvgpu_mip_layout *to)
+{
+    if (!src || !dst || src->format != dst->format ||
+        src->width != dst->width || src->height != dst->height ||
+        osvgpu_color_msaa_layout_make(src->format, src->width, src->height,
+            osvgpu_color_samples(src->flags), from) ||
+        src->pitch != from->levels[0].row_bytes || from->bytes > src->allocation_bytes)
+        return -1;
+    const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    if (dst->flags)
+        return dst->flags != tiled ||
+            osvgpu_mip_layout_from_resource(dst->format, dst->width, dst->height,
+                dst->pitch, dst->allocation_bytes, tiled, to) ? -1 : 0;
+    return dst->pitch < dst->width * from->texel_bytes ||
+        (uint64_t)dst->pitch * dst->height > dst->allocation_bytes ? -1 : 0;
+}
+
+static inline int osvgpu_color_msaa_resolve_offset(const osvgpu_umd_resource_desc *dst,
+    const struct osvgpu_mip_layout *to, uint32_t x, uint32_t y, uint32_t bytes, uint32_t *offset)
+{
+    if (dst->flags) return osvgpu_mip_texel_offset(to, 0, x, y, offset);
+    *offset = y * dst->pitch + x * bytes;
+    return 0;
+}
+
+static inline int osvgpu_rgba8_msaa_resolve(const osvgpu_umd_resource_desc *src,
+    const uint8_t *input, const osvgpu_umd_resource_desc *dst, uint8_t *output)
+{
+    struct osvgpu_mip_layout from, to;
+    if (!input || !output || !src || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(src->format) ||
+        osvgpu_color_msaa_resolve_layout(src, dst, &from, &to))
+        return -1;
+    const uint32_t count = osvgpu_color_samples(src->flags);
+    for (uint32_t y = 0; y < src->height; ++y)
+        for (uint32_t x = 0; x < src->width; ++x) {
+            uint32_t pixel, sum[4] = {0};
+            if (osvgpu_color_msaa_resolve_offset(dst, &to, x, y, 4, &pixel)) return -1;
+            for (unsigned i = 0; i < count; ++i) {
+                uint32_t offset;
+                if (osvgpu_color_msaa_sample_offset(&from, x, y, i, count, &offset)) return -1;
+                for (unsigned c = 0; c < 4; ++c) sum[c] += input[offset + c];
+            }
+            for (unsigned c = 0; c < 4; ++c)
+                output[pixel + c] = (uint8_t)((sum[c] + count / 2) / count);
+        }
+    return 0;
+}
+
+static inline int osvgpu_rgba16f_msaa_resolve(const osvgpu_umd_resource_desc *src,
+    const uint8_t *input, const osvgpu_umd_resource_desc *dst, uint8_t *output)
+{
+    struct osvgpu_mip_layout from, to;
+    if (!input || !output || !src || src->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+        osvgpu_color_msaa_resolve_layout(src, dst, &from, &to))
+        return -1;
+    const uint32_t count = osvgpu_color_samples(src->flags);
+    for (uint32_t y = 0; y < src->height; ++y)
+        for (uint32_t x = 0; x < src->width; ++x) {
+            uint32_t offsets[8], pixel;
+            for (unsigned i = 0; i < count; ++i)
+                if (osvgpu_color_msaa_sample_offset(&from, x, y, i, count, &offsets[i])) return -1;
+            if (osvgpu_color_msaa_resolve_offset(dst, &to, x, y, 8, &pixel)) return -1;
+            for (unsigned c = 0; c < 8; c += 2) {
+                uint16_t values[8];
+                for (unsigned i = 0; i < count; ++i) {
+                    const uint8_t *v = input + offsets[i] + c;
+                    values[i] = (uint16_t)(v[0] | ((uint16_t)v[1] << 8));
+                }
+                const uint16_t resolved = osvgpu_average_fp16_msaa(values, count);
+                output[pixel + c] = (uint8_t)resolved;
+                output[pixel + c + 1] = (uint8_t)(resolved >> 8);
+            }
+        }
+    return 0;
+}
+
 struct osvgpu_rgba8_resolve_region {
     uint32_t src_x, src_y, dst_x, dst_y, width, height;
 };

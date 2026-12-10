@@ -1,0 +1,19 @@
+schema = 1
+name = "vk-clear-653"
+program = "vk_tri_653.exe"
+profile = "vulkan-present-653"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = ["--step", "clear"]
+expected_exit = 0
+timeout_s = 30
+risk = "kernel-submit"
+judged = ["^RESULT vk653_step=clear PASS$"]
+cards = [653]
+cold = false
+steps = []
+collectors = []

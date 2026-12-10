@@ -719,17 +719,23 @@ static void run_scenario(const char *scenario)
     ULONG push[PAGE_SIZE / sizeof(ULONG)] = {[SEMAPHORE] = OSVGPU_HOST_SEMA_C};
     ULONG userd[PAGE_SIZE / sizeof(ULONG)] = {[GPGET] = 3};
     ULONG *get = &userd[GPGET];
-    osvgpu_wddm_adapter adapter = {
-        .dxgk = {.DxgkCbNotifyInterrupt = notify, .DxgkCbQueueDpc = queue_dpc,
-                 .DxgkCbNotifyDpc = notify_dpc, .DxgkCbSynchronizeExecution = synchronize},
-        .graphics_pending_fence_id = 7,
-        .graphics_submit_active = 1, .graphics_completion_timer = (PEX_TIMER)userd,
-        .graphics_push_page = push, .graphics_userd_page = userd,
-        .graphics_submit_expected_gpget = 3, .graphics_queue_count = 1,
-        .graphics_accepting_submissions = TRUE,
-        .graphics_queue = {{.deadline = OSVGPU_HEAD_TIMEOUT_100NS + 1},
-                           {.deadline = 2 * OSVGPU_HEAD_TIMEOUT_100NS + 1}},
-    };
+    /* The streaming adapter can exceed the host thread's default stack. */
+    static osvgpu_wddm_adapter adapter;
+    memset(&adapter, 0, sizeof(adapter));
+    adapter.dxgk.DxgkCbNotifyInterrupt = notify;
+    adapter.dxgk.DxgkCbQueueDpc = queue_dpc;
+    adapter.dxgk.DxgkCbNotifyDpc = notify_dpc;
+    adapter.dxgk.DxgkCbSynchronizeExecution = synchronize;
+    adapter.graphics_pending_fence_id = 7;
+    adapter.graphics_submit_active = 1;
+    adapter.graphics_completion_timer = (PEX_TIMER)userd;
+    adapter.graphics_push_page = push;
+    adapter.graphics_userd_page = userd;
+    adapter.graphics_submit_expected_gpget = 3;
+    adapter.graphics_queue_count = 1;
+    adapter.graphics_accepting_submissions = TRUE;
+    adapter.graphics_queue[0].deadline = OSVGPU_HEAD_TIMEOUT_100NS + 1;
+    adapter.graphics_queue[1].deadline = 2 * OSVGPU_HEAD_TIMEOUT_100NS + 1;
     QUERY_FENCE query = {0};
     pthread_t timer;
     if (scenario != NULL && !strcmp(scenario, "stop-head-successor-race")) {

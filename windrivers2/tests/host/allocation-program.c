@@ -39,7 +39,12 @@ static int32_t classify(void *data, size_t bytes)
 typedef struct program_allocation osvgpu_umd_shader;
 struct draw_device {
     osvgpu_umd_shader *shaders[3];
+    void *stream_outputs[1];
 };
+
+/* This fixture supplies opaque PROGRAM allocations without any GS bytecode. */
+static int osvgpu_direct_triangle_link(const struct draw_device *d, const osvgpu_umd_shader *s)
+{ (void)d; (void)s; return 0; }
 
 static int public_geometry_gate(const struct draw_device *device)
 {

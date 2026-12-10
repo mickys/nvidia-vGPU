@@ -474,6 +474,9 @@ typedef struct osvgpu_wddm_publication {
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
 #define OSVGPU_COMPUTE_CONTROL_OFFSET 256u
+#ifndef OSVGPU_INTERNAL_D3D11_COMPUTE
+#define OSVGPU_INTERNAL_D3D11_COMPUTE 0
+#endif
 #ifndef OSVGPU_INTERNAL_PROCESS_COMPUTE
 #define OSVGPU_INTERNAL_PROCESS_COMPUTE 0
 #endif
@@ -488,6 +491,10 @@ typedef struct osvgpu_wddm_publication {
 #endif
 #define OSVGPU_COMPUTE_PROGRAM_OFFSET 768u
 #define OSVGPU_COMPUTE_IMAGE_POOL_OFFSET 3072u
+#ifndef OSVGPU_INTERNAL_D3D12
+#define OSVGPU_INTERNAL_D3D12 0
+#endif
+#define OSVGPU_WDDM_REDIRECTED_KIND 9u
 #define OSVGPU_WDDM_COMPUTE_KIND 4u
 #define OSVGPU_WDDM_COMPUTE_GENERAL_KIND 7u
 #define OSVGPU_WDDM_D16_KIND 6u
@@ -626,6 +633,19 @@ typedef struct osvgpu_wddm_resolve_dma {
 
 #include "osvgpu_wddm_primary.inc"
 #include "osvgpu_wddm_post.inc"
+#if OSVGPU_INTERNAL_HW_CURSOR
+#include "osvgpu_wddm_cursor.h"
+
+typedef struct osvgpu_wddm_cursor {
+    FAST_MUTEX mutex;
+    volatile LONG generation;
+    LONG x, y;
+    BOOLEAN visible;
+    struct osvgpu_cursor_image image;
+    /* The POST worker owns the saved pixels. */
+    struct osvgpu_cursor_under under;
+} osvgpu_wddm_cursor;
+#endif
 #ifndef OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 #define OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG 0
 #endif
@@ -1005,9 +1025,19 @@ typedef struct osvgpu_wddm_adapter {
     volatile BOOLEAN rpc_failure_waiting;
     osvgpu_wddm_primary_binding primary_binding;
     osvgpu_wddm_flip_latch flip_latch;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_cursor *pointer;
+#endif
     volatile BOOLEAN display_source_visible;
     volatile LONG display_mode_active;
     ULONG display_frame_period;
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+    /* Passive colorimetry and DIRQL metadata have separate writers. */
+    DXGK_COLORIMETRY adjusted_colorimetry;
+    D3DDDI_HDR_METADATA_HDR10 hdr10_metadata;
+    BOOLEAN hdr10_metadata_valid;
+#endif
+    ULONG display_active_width;
     /* The committed mode's raster, for the software vblank and scan line. */
     ULONG display_active_lines;
     ULONG display_total_lines;
@@ -6060,6 +6090,10 @@ static BOOLEAN osvgpu_wddm_report_vsync(PVOID context)
     return TRUE;
 }
 
+#ifndef OSVGPU_INTERNAL_VSYNC_ONESHOT
+#define OSVGPU_INTERNAL_VSYNC_ONESHOT 0
+#endif
+
 /* Called with vsync_lock held for an active target. */
 static VOID osvgpu_wddm_arm_vsync(osvgpu_wddm_adapter *adapter)
 {
@@ -6074,7 +6108,8 @@ static VOID osvgpu_wddm_arm_vsync(osvgpu_wddm_adapter *adapter)
     if (delay == 0)
         delay = period;
     adapter->vsync_next_report = now + delay;
-    (void)ExSetTimer(adapter->vsync_timer, -(LONG64)delay, period, NULL);
+    (void)ExSetTimer(adapter->vsync_timer, -(LONG64)delay,
+        OSVGPU_INTERNAL_VSYNC_ONESHOT ? 0 : period, NULL);
 }
 
 static VOID osvgpu_wddm_vsync_timer(PEX_TIMER timer, PVOID context)
@@ -6097,6 +6132,11 @@ static VOID osvgpu_wddm_vsync_timer(PEX_TIMER timer, PVOID context)
          * before the newly armed deadline after disable/re-enable. */
         adapter->vsync_next_report = now + adapter->display_frame_period -
             (now - adapter->vsync_next_report) % adapter->display_frame_period;
+#if OSVGPU_INTERNAL_VSYNC_ONESHOT
+        /* Anchor each expiry to the raster so periodic timer jitter cannot
+         * put the next callback on the early side of its report deadline. */
+        (void)ExSetTimer(timer, -(LONG64)(adapter->vsync_next_report - now), 0, NULL);
+#endif
         status = adapter->dxgk.DxgkCbSynchronizeExecution(
             adapter->dxgk.DeviceHandle, osvgpu_wddm_report_vsync, adapter,
             0, &reported);
@@ -6307,6 +6347,47 @@ static VOID osvgpu_wddm_display_log_save(osvgpu_wddm_adapter *adapter, BOOLEAN l
 }
 #endif
 
+#if OSVGPU_INTERNAL_HW_CURSOR
+/* Only the final console sink sees the overlay. The primary and any cached
+ * Present source remain clean for Desktop Duplication. Caller owns post. */
+static VOID osvgpu_wddm_post_restore_cursor(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_cursor *cursor = adapter->pointer;
+    if (cursor && cursor->under.height && adapter->post.view && !adapter->post.bugcheck_owner) {
+        osvgpu_cursor_restore(&cursor->under, adapter->post.view, adapter->post.info.Pitch);
+        KeMemoryBarrier();
+    }
+}
+
+static VOID osvgpu_wddm_post_draw_cursor(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    osvgpu_wddm_cursor *cursor = adapter->pointer;
+    if (!cursor || !post->drawn || !post->source_width || !post->source_height ||
+        !adapter->display_mode_active || !adapter->display_source_visible || post->bugcheck_owner)
+        return;
+    ExAcquireFastMutex(&cursor->mutex);
+    if (cursor->visible)
+        osvgpu_cursor_draw(&cursor->image, &cursor->under, post->view, post->info.Pitch,
+            post->info.Width, post->info.Height,
+            (LONGLONG)cursor->x * post->info.Width / post->source_width,
+            (LONGLONG)cursor->y * post->info.Height / post->source_height);
+    ExReleaseFastMutex(&cursor->mutex);
+    KeMemoryBarrier();
+}
+
+static VOID osvgpu_wddm_post_cursor_only(osvgpu_wddm_adapter *adapter)
+{
+    osvgpu_wddm_post_display *post = &adapter->post;
+    ExAcquireFastMutex(&post->mutex);
+    if (post->view && !post->bugcheck_owner) {
+        osvgpu_wddm_post_restore_cursor(adapter);
+        osvgpu_wddm_post_draw_cursor(adapter);
+    }
+    ExReleaseFastMutex(&post->mutex);
+}
+#endif
+
 /* Bring the framebuffer up to date once. PASSIVE_LEVEL. FALSE when it is
  * known that the picture did not change; only a look with nothing new on the
  * screen can know that. */
@@ -6321,6 +6402,9 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
     if (post->view == NULL || post->bugcheck_owner)
         return altered;
     ExAcquireFastMutex(&post->mutex);
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_post_restore_cursor(adapter);
+#endif
     primary = osvgpu_wddm_primary_allocation(&adapter->primary_binding);
 #if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
     osvgpu_wddm_display_log_look(adapter, primary);
@@ -6400,6 +6484,9 @@ static BOOLEAN osvgpu_wddm_post_refresh(osvgpu_wddm_adapter *adapter)
     }
     post->copied_presents = presents;
     post->copied_flips = flips;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_post_draw_cursor(adapter);
+#endif
     ExReleaseFastMutex(&post->mutex);
     return altered;
 }
@@ -6447,6 +6534,9 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
     ULONG recorded = 0, idle = 0, unrecorded_looks = 0;
     ULONG quiet = OSVGPU_WDDM_POST_IDLE_TICKS;
     LONG seen = 0;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    LONG cursor_seen = 0;
+#endif
 
     period.QuadPart = -pace;
     while (KeWaitForSingleObject(&adapter->post.stop, Executive, KernelMode,
@@ -6460,8 +6550,19 @@ static VOID osvgpu_wddm_post_thread(PVOID context)
             (ULONG)adapter->flip_arm_count + (ULONG)adapter->flip_latch_count);
         const BOOLEAN changed = changes != seen;
         ++unrecorded_looks;
-        if (!changed && ++idle < quiet)
+#if OSVGPU_INTERNAL_HW_CURSOR
+        const LONG cursor_changes = adapter->pointer ?
+            InterlockedCompareExchange(&adapter->pointer->generation, 0, 0) : 0;
+        const BOOLEAN cursor_changed = cursor_changes != cursor_seen;
+        cursor_seen = cursor_changes;
+#endif
+        if (!changed && ++idle < quiet) {
+#if OSVGPU_INTERNAL_HW_CURSOR
+            if (cursor_changed)
+                osvgpu_wddm_post_cursor_only(adapter);
+#endif
             continue;
+        }
         seen = changes;
         idle = 0;
         const ULONG frames = adapter->post.frames;
@@ -6500,6 +6601,9 @@ static VOID osvgpu_wddm_post_stop_copy(osvgpu_wddm_adapter *adapter)
                                 NULL);
     ObDereferenceObject(post->thread);
     post->thread = NULL;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_post_restore_cursor(adapter);
+#endif
     osvgpu_wddm_post_record(post);
 #if OSVGPU_DIAGNOSTIC_DISPLAY_LOG
     osvgpu_wddm_display_log_save(adapter, TRUE);
@@ -6671,6 +6775,15 @@ static VOID osvgpu_wddm_post_stop(osvgpu_wddm_adapter *adapter)
 {
     osvgpu_wddm_post_display *post = &adapter->post;
     osvgpu_wddm_post_stop_copy(adapter);
+#if OSVGPU_INTERNAL_HW_CURSOR
+    if (adapter->pointer) {
+        ExAcquireFastMutex(&adapter->pointer->mutex);
+        adapter->pointer->visible = FALSE;
+        adapter->pointer->image.width = adapter->pointer->image.height = 0;
+        adapter->pointer->under.height = 0;
+        ExReleaseFastMutex(&adapter->pointer->mutex);
+    }
+#endif
     osvgpu_wddm_post_restore(adapter);
     if (post->view != NULL) {
         /* After a restore only a mapping of the firmware's buffer, or the kept
@@ -6886,6 +6999,12 @@ static NTSTATUS NTAPI osvgpu_wddm_add_device(
                                  STATUS_INSUFFICIENT_RESOURCES);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+#if OSVGPU_INTERNAL_HW_CURSOR
+    adapter->pointer = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*adapter->pointer),
+        OSVGPU_WDDM_TAG);
+    if (adapter->pointer)
+        ExInitializeFastMutex(&adapter->pointer->mutex);
+#endif
     adapter->source_address_trace_id =
         (ULONG)InterlockedIncrement(&osvgpu_wddm_adapter_trace_sequence);
     if (osvgpu_wddm_preempt_opt_in()) {
@@ -7465,11 +7584,31 @@ static NTSTATUS NTAPI osvgpu_wddm_remove_device(PVOID miniport_context)
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
     osvgpu_wddm_release_adopt_session_pages(adapter);
 #endif
+#if OSVGPU_INTERNAL_HW_CURSOR
+    if (adapter->pointer)
+        ExFreePoolWithTag(adapter->pointer, OSVGPU_WDDM_TAG);
+#endif
     ExFreePoolWithTag(adapter, OSVGPU_WDDM_TAG);
     osvgpu_wddm_record_teardown_status(L"RemoveDeviceStatusTrace",
         L"RemoveDeviceTime100nsTrace", STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
+
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+static NTSTATUS APIENTRY osvgpu_wddm_set_target_colorimetry(
+    IN_CONST_HANDLE adapter_handle, D3DDDI_VIDEO_PRESENT_TARGET_ID target,
+    DXGK_COLORIMETRY colorimetry)
+{
+    osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
+    KIRQL old_irql;
+    if (adapter == NULL || target != 0)
+        return STATUS_INVALID_PARAMETER;
+    KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
+    adapter->adjusted_colorimetry = colorimetry;
+    KeReleaseSpinLock(&adapter->vsync_lock, old_irql);
+    return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     HANDLE adapter_handle,
@@ -7623,9 +7762,11 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->reserved |= OSVGPU_UMD_FEATURE2_VULKAN_OCCLUSION;
         if (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_SPIRV_RENDER_PASS_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP;
+#if OSVGPU_COUNTED_DRAW_ENABLED
+        info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW;
+#endif
 #if OSVGPU_INTERNAL_D3D9_HAL
-        info->features3 |= OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
-                           OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
+        info->features3 |= OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
                            OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE;
 #endif
 #if OSVGPU_TIMESTAMP_PACKET_ENABLED
@@ -7671,8 +7812,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
         if (OSVGPU_INTERNAL_SPIRV_MIP_CHAINS &&
             (info->reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED))
             info->features3 |= OSVGPU_UMD_FEATURE3_SPIRV_MIP_CHAINS;
+        if (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && OSVGPU_SPIRV_SAMPLED_ENABLED)
+            info->reserved |= OSVGPU_UMD_FEATURE2_SAMPLED_D16;
         if (OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED)
-            info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET;
+            info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET | OSVGPU_UMD_FEATURE3_VERTEX_INDEX_DRAW;
         if (OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED)
             info->features3 |= OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET;
         if (OSVGPU_SPIRV_OPTIMAL_32BIT_TARGET_ENABLED)
@@ -7691,6 +7834,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_BGRA_SRGB_ARRAY_SAMPLE;
         if (OSVGPU_INTERNAL_TILED_RGBA32_1D)
             info->features |= OSVGPU_UMD_FEATURE_TILED_RGBA32_1D;
+        if (OSVGPU_INTERNAL_RGBA8_4X)
+            info->features3 |= OSVGPU_UMD_FEATURE3_ALPHA_COVERAGE_4X;
         if (OSVGPU_INTERNAL_ALPHA_COVERAGE_1X)
             info->features |= OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X;
         if (OSVGPU_INTERNAL_BGRA_SRGB_ARRAY)
@@ -7715,7 +7860,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_SCENE_SAMPLER;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
-        RtlCopyMemory(query->pOutputData, &record, bytes);
+        const BOOLEAN d3d11_compute = OSVGPU_INTERNAL_D3D11_COMPUTE &&
+            OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE &&
+            (info->features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE);
+        if ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC ||
+             OSVGPU_INTERNAL_D3D_MSAA_EXTENDED || d3d11_compute) &&
+            query->OutputDataSize == sizeof(osvgpu_umd_adapter_info_extended)) {
+            osvgpu_umd_adapter_info_extended extended;
+            extended.base = record;
+            extended.base.size = sizeof(extended);
+            extended.features4 = ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F ? OSVGPU_UMD_FEATURE4_SHARED_RGBA16F : 0u) |
+                (OSVGPU_INTERNAL_TYPED_BC ? OSVGPU_UMD_FEATURE4_TYPED_BC : 0u) |
+                (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u) |
+                (d3d11_compute ? OSVGPU_UMD_FEATURE4_D3D11_COMPUTE : 0u));
+            RtlCopyMemory(query->pOutputData, &extended, sizeof(extended));
+        } else {
+            RtlCopyMemory(query->pOutputData, &record, bytes);
+        }
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -7910,10 +8071,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             return STATUS_INVALID_PARAMETER;
         }
 
-        /* This virtual external target has no colorimetry overrides. WDDM
-         * requires a successful query with every field zero in that case. */
         out = query->pOutputData;
         RtlZeroMemory(out, sizeof(*out));
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+        /* BT.2020 with D65, in 10-bit EDID chromaticity coordinates.
+         * This virtual target uses the luminance of the HDR EDID block. */
+        out->RedPoint = (D3DKMDT_2DREGION){725, 299};
+        out->GreenPoint = (D3DKMDT_2DREGION){174, 816};
+        out->BluePoint = (D3DKMDT_2DREGION){134, 47};
+        out->WhitePoint = (D3DKMDT_2DREGION){320, 337};
+        out->MinLuminance = 492;
+        out->MaxLuminance = 8000000;
+        out->MaxFullFrameLuminance = 4000000;
+        out->FormatBitDepths.Rgb = D3DKMDT_BITS_PER_COMPONENT_08 | D3DKMDT_BITS_PER_COMPONENT_10;
+        out->StandardColorimetryFlags.BT2020RGB = 1;
+        out->StandardColorimetryFlags.ST2084 = 1;
+#endif
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -7930,10 +8103,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
                                    STATUS_BUFFER_TOO_SMALL);
             return STATUS_BUFFER_TOO_SMALL;
         }
-        /* This adapter exposes a single fixed-mode virtual target. It has no
-         * secure, virtual-mode, HDR, or USB4 display extensions. */
         display_caps = query->pOutputData;
         RtlZeroMemory(display_caps, sizeof(*display_caps));
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+        display_caps->HdrFP16ScanoutSupport = 1;
+        display_caps->HdrARGB10ScanoutSupport = 1;
+        display_caps->Hdr10MetadataSupport = 1;
+#endif
         osvgpu_wddm_record_qai(qai_sequence, L"Status", STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
@@ -8208,12 +8384,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
     caps->HighestAcceptableAddress.QuadPart = -1;
     /* Present emits distinct patch slots for its source and destination. */
     caps->MaxAllocationListSlotId = DXGK_PRESENT_MAX_INDEX;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    if (adapter_handle && ((const osvgpu_wddm_adapter *)adapter_handle)->pointer) {
+        caps->MaxPointerWidth = OSVGPU_CURSOR_LIMIT;
+        caps->MaxPointerHeight = OSVGPU_CURSOR_LIMIT;
+        caps->PointerCaps.Monochrome = 1;
+        caps->PointerCaps.Color = 1;
+        caps->PointerCaps.MaskedColor = 1;
+    }
+#endif
     /* TRUE only while StartDevice holds a POST framebuffer: it is what makes
      * Windows stop the device through
      * DxgkDdiStopDeviceAndReleasePostDisplayOwnership, which hands the
      * framebuffer back. FALSE beside an emulated VGA card, as before. */
     caps->SupportNonVGA = adapter_handle != NULL && osvgpu_wddm_post_usable(
         &((const osvgpu_wddm_adapter *)adapter_handle)->post.info);
+    caps->GammaRampCaps.Gamma_Rgb256x3x16 = caps->SupportNonVGA;
     /* Expose one scheduler node for the render-only adapter. */
     caps->SchedulingCaps.MultiEngineAware = 1;
     caps->SchedulingCaps.CancelCommandAware = 0;
@@ -8226,6 +8412,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
      * source-address call arms it, and the raster clock latches and
      * reports it at vblank. */
     caps->FlipCaps.FlipOnVSyncMmIo = TRUE;
+    if (OSVGPU_INTERNAL_DESKTOP_DUPLICATION)
+        caps->PresentationCaps.NoOverlapScreenBlt = TRUE;
     caps->PresentationCaps.AlignmentShift = OSVGPU_TWOD_PITCH_SHIFT;
     caps->PresentationCaps.SupportSoftwareDeviceBitmaps = TRUE;
     /* Preemption drains bounded buffers. VidSch can reset the shared node. */
@@ -8373,23 +8561,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_child_status(
  * mode, is 800x600's, or the preferred mode's when a POST framebuffer asks for
  * another size. That is then another monitor (product code 2), so that settings
  * Windows saved for the 800x600 one do not apply to it. */
-static VOID osvgpu_wddm_fill_edid(UCHAR *edid, const UCHAR *base,
-    const osvgpu_wddm_display_mode *mode)
+static VOID osvgpu_wddm_edid_timing(UCHAR *timing, const osvgpu_wddm_display_mode *mode)
 {
-    static const UCHAR name[13] = {
-        'O','S','V','G','P','U',' ','r','a','m','f','b','\n'};
-    UCHAR *timing = edid + 54;
-    ULONG clock, horizontal_blank, vertical_blank, front, i;
-    UCHAR sum = 0;
-
-    RtlCopyMemory(edid, base, 128);
-    if (mode == &osvgpu_wddm_display_modes[0])
-        return;
+    ULONG clock, horizontal_blank, vertical_blank, front;
     clock = (ULONG)(osvgpu_wddm_edid_pixel_rate(mode) / 10000u);
     horizontal_blank = mode->total_width - mode->width;
     vertical_blank = mode->total_height - mode->height;
     front = horizontal_blank / 4u < 48u ? horizontal_blank / 4u : 48u;
-    edid[10] = 2;
     timing[0] = (UCHAR)clock;
     timing[1] = (UCHAR)(clock >> 8);
     timing[2] = (UCHAR)mode->width;
@@ -8402,10 +8580,127 @@ static VOID osvgpu_wddm_fill_edid(UCHAR *edid, const UCHAR *base,
     timing[9] = 32;
     timing[10] = 0x36;        /* vertical front porch 3, sync width 6 */
     timing[11] = 0;
-    RtlCopyMemory(edid + 72 + 5, name, sizeof(name));
-    for (i = 0; i < 127u; ++i)
-        sum = (UCHAR)(sum + edid[i]);
-    edid[127] = (UCHAR)(0u - sum);
+}
+
+static VOID osvgpu_wddm_edid_checksum(UCHAR *block)
+{
+    UCHAR sum = 0;
+    for (ULONG i = 0; i < 127; ++i)
+        sum += block[i];
+    block[127] = (UCHAR)(0u - sum);
+}
+
+#if OSVGPU_INTERNAL_MODE_LIST
+#define OSVGPU_EDID_BYTES 384
+#elif OSVGPU_INTERNAL_HDR_SCANOUT
+#define OSVGPU_EDID_BYTES 256
+#else
+#define OSVGPU_EDID_BYTES 128
+#endif
+
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+static const UCHAR osvgpu_hdr_cta_data[] = {
+    0xe3, 0x05, 0x80, 0,       /* RGB BT.2020. */
+    0xe6, 0x06, 0x05, 0x01, 128, 96, 20 /* SDR and PQ, HDR10, luminance. */
+};
+#endif
+
+static ULONG osvgpu_wddm_primary_format_bytes(D3DDDIFORMAT format)
+{
+    if (format == D3DDDIFMT_X8R8G8B8 || format == D3DDDIFMT_A8R8G8B8)
+        return 4;
+    if (OSVGPU_INTERNAL_HDR_SCANOUT && format == D3DDDIFMT_A2B10G10R10)
+        return 4;
+    if (OSVGPU_INTERNAL_HDR_SCANOUT && format == D3DDDIFMT_A16B16G16R16F)
+        return 8;
+    return 0;
+}
+
+static ULONG osvgpu_wddm_rgb_wire_formats(void)
+{
+    return D3DKMDT_BITS_PER_COMPONENT_08 |
+        (OSVGPU_INTERNAL_HDR_SCANOUT ? D3DKMDT_BITS_PER_COMPONENT_10 : 0);
+}
+
+/* Keep the SDR mode list. Typed HDR primaries have the standard allocation limit. */
+static BOOLEAN osvgpu_wddm_display_format_fits(const osvgpu_wddm_display_mode *mode,
+                                                D3DDDIFORMAT format)
+{
+    const ULONG texel_bytes = osvgpu_wddm_primary_format_bytes(format);
+    if (!texel_bytes)
+        return FALSE;
+    if (format == D3DDDIFMT_A2B10G10R10 || format == D3DDDIFMT_A16B16G16R16F)
+        return (ULONGLONG)mode->width * mode->height * texel_bytes <= OSVGPU_RESOURCE_MAX_BYTES;
+    return TRUE;
+}
+
+static VOID osvgpu_wddm_fill_edid(UCHAR *edid, const UCHAR *base,
+    const osvgpu_wddm_display_mode *preferred)
+{
+    static const UCHAR name[13] = {
+        'O','S','V','G','P','U',' ','r','a','m','f','b','\n'};
+    RtlCopyMemory(edid, base, 128);
+    if (preferred != &osvgpu_wddm_display_modes[0]) {
+        edid[10] = 2;
+        osvgpu_wddm_edid_timing(edid + 54, preferred);
+        RtlCopyMemory(edid + 77, name, sizeof(name));
+    }
+#if OSVGPU_INTERNAL_MODE_LIST || OSVGPU_INTERNAL_HDR_SCANOUT
+    RtlZeroMemory(edid + 128, OSVGPU_EDID_BYTES - 128);
+#endif
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+    static const USHORT chromaticity[] = {725, 299, 174, 816, 134, 47, 320, 337};
+    UCHAR *hdr_cta = edid + 128;
+    edid[10] += 4;
+    edid[20] = (edid[20] & 0x8f) | 0x30;
+    edid[25] = edid[26] = 0;
+    for (ULONG i = 0; i < ARRAYSIZE(chromaticity); ++i) {
+        edid[25 + i / 4] |= (UCHAR)((chromaticity[i] & 3u) << (6 - 2 * (i % 4)));
+        edid[27 + i] = (UCHAR)(chromaticity[i] >> 2);
+    }
+    edid[126] = 1;
+    hdr_cta[0] = 2;
+    hdr_cta[1] = 3;
+    hdr_cta[2] = 4 + sizeof(osvgpu_hdr_cta_data);
+    RtlCopyMemory(hdr_cta + 4, osvgpu_hdr_cta_data, sizeof(osvgpu_hdr_cta_data));
+#endif
+#if OSVGPU_INTERNAL_MODE_LIST
+    /* Change product ID so Windows enumerates this monitor descriptor even
+     * when it has cached the old single-timing monitor. Keep the preferred
+     * DTD and monitor name. Use the other two slots, then six per CTA block. */
+    edid[10] += 2;
+    /* EDID base-block timings precede all display descriptors. */
+    RtlCopyMemory(edid + 108, edid + 72, 18);
+    ULONG count = 0;
+    for (ULONG i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
+        const osvgpu_wddm_display_mode *m = &osvgpu_wddm_display_modes[i];
+        if (m == preferred || !(m->height == 720 || m->height == 900 ||
+            m->height == 1080 || m->height == 1440 || m->height == 2160))
+            continue;
+        UCHAR *timing;
+        if (count < 2) {
+            timing = edid + 72 + count * 18;
+        } else {
+            ULONG block = 1 + (count - 2) / 6;
+            if (block >= OSVGPU_EDID_BYTES / 128)
+                break;
+            UCHAR *cta = edid + block * 128;
+            if (!cta[0]) {
+                cta[0] = 2;
+                cta[1] = 3;
+                cta[2] = 4;
+            }
+            edid[126] = (UCHAR)block;
+            timing = cta + cta[2] + ((count - 2) % 6) * 18;
+        }
+        RtlCopyMemory(timing, edid + 54, 18);
+        osvgpu_wddm_edid_timing(timing, m);
+        ++count;
+    }
+#endif
+    for (ULONG block = 1; block <= edid[126]; ++block)
+        osvgpu_wddm_edid_checksum(edid + block * 128);
+    osvgpu_wddm_edid_checksum(edid);
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(
@@ -8426,7 +8721,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_device_descriptor(
     ULONG copy_bytes;
     ULONG sequence = (ULONG)InterlockedIncrement(
         &osvgpu_wddm_device_descriptor_sequence);
-    UCHAR edid[128];
+    UCHAR edid[OSVGPU_EDID_BYTES];
 
     osvgpu_wddm_fill_edid(edid, base_edid, osvgpu_wddm_preferred_mode(
         (const osvgpu_wddm_adapter *)miniport_context));
@@ -8725,30 +9020,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_recommend_functional_vidpn(
     target_mode_id = target_mode->Id;
     RtlZeroMemory(target_mode, sizeof(*target_mode));
     target_mode->Id = target_mode_id;
-    target_mode->VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
-    target_mode->VideoSignalInfo.TotalSize.cx = 1056;
-    target_mode->VideoSignalInfo.TotalSize.cy = 628;
-    target_mode->VideoSignalInfo.ActiveSize.cx = 800;
-    target_mode->VideoSignalInfo.ActiveSize.cy = 600;
-    /* Keep both scan rates mathematically consistent with 40 MHz and
-     * 1056x628 totals.  The fractional rates are intentional: rounding
-     * either value independently makes the timing tuple contradictory. */
-    /* Use an internally consistent 60 Hz virtual timing so DxgKrnl can
-     * validate the target mode instead of rejecting unspecified rates. */
-    target_mode->VideoSignalInfo.VSyncFreq.Numerator = 60;
-    target_mode->VideoSignalInfo.VSyncFreq.Denominator = 1;
-    /* The V1 target-mode interface requires this extension to remain
-     * uninitialized; a concrete value is valid only through the V2 path. */
+    osvgpu_wddm_fill_signal(&target_mode->VideoSignalInfo, &osvgpu_wddm_display_modes[0]);
+    /* V1 does not accept a concrete minimum refresh. */
     target_mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_UNINITIALIZED;
     target_mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_UNINITIALIZED;
-    target_mode->VideoSignalInfo.HSyncFreq.Numerator = 37680;
-    target_mode->VideoSignalInfo.HSyncFreq.Denominator = 1;
-    target_mode->VideoSignalInfo.PixelRate = 39790080;
-    target_mode->VideoSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
     /* WDDM 2.2+ requires the target mode to advertise supported wire
      * formats. The source is 32-bit RGB, so report 8 bits per RGB channel. */
-    target_mode->WireFormatAndPreference.Rgb =
-        D3DKMDT_BITS_PER_COMPONENT_08;
+    target_mode->WireFormatAndPreference.Rgb = osvgpu_wddm_rgb_wire_formats();
     target_mode->Preference = D3DKMDT_MP_PREFERRED;
     status = target_modes->pfnAddMode(target_set, target_mode);
     target_mode = NULL;
@@ -8879,36 +9157,45 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
                 goto done;
             for (i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
                 const osvgpu_wddm_display_mode *offer = &osvgpu_wddm_display_modes[i];
-                D3DKMDT_VIDPN_SOURCE_MODE *mode = NULL;
-                if (!osvgpu_wddm_mode_fits(offer, &target_size))
+                if (offer->hz != 60 || !osvgpu_wddm_mode_fits(offer, &target_size))
                     continue;
-                status = source_modes->pfnCreateNewModeInfo(source_set, &mode);
-                if (!NT_SUCCESS(status))
-                    goto done;
-                {
-                    /* Preserve the ID allocated by CreateNewModeInfo. */
-                    D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID mode_id = mode->Id;
-                    RtlZeroMemory(mode, sizeof(*mode));
-                    mode->Id = mode_id;
-                }
-                mode->Type = D3DKMDT_RMT_GRAPHICS;
-                mode->Format.Graphics.PrimSurfSize.cx = offer->width;
-                mode->Format.Graphics.PrimSurfSize.cy = offer->height;
-                mode->Format.Graphics.VisibleRegionSize =
-                    mode->Format.Graphics.PrimSurfSize;
-                mode->Format.Graphics.Stride = offer->width * 4u;
-                mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-                mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
-                mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
-                status = source_modes->pfnAddMode(source_set, mode);
-                osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddSourceModeStatusTrace",
-                                         status);
-                if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-                    (void)source_modes->pfnReleaseModeInfo(source_set, mode);
-                    status = STATUS_SUCCESS;
-                } else if (!NT_SUCCESS(status)) {
-                    (void)source_modes->pfnReleaseModeInfo(source_set, mode);
-                    goto done;
+                const D3DDDIFORMAT formats[] = {
+                    D3DDDIFMT_A8R8G8B8, D3DDDIFMT_A2B10G10R10, D3DDDIFMT_A16B16G16R16F,
+                };
+                for (ULONG f = 0; f < (OSVGPU_INTERNAL_HDR_SCANOUT ? ARRAYSIZE(formats) : 1); ++f) {
+                    const D3DDDIFORMAT format = formats[f];
+                    if (!osvgpu_wddm_display_format_fits(offer, format))
+                        continue;
+                    D3DKMDT_VIDPN_SOURCE_MODE *mode = NULL;
+                    status = source_modes->pfnCreateNewModeInfo(source_set, &mode);
+                    if (!NT_SUCCESS(status))
+                        goto done;
+                    {
+                        /* Preserve the ID allocated by CreateNewModeInfo. */
+                        D3DKMDT_VIDEO_PRESENT_SOURCE_MODE_ID mode_id = mode->Id;
+                        RtlZeroMemory(mode, sizeof(*mode));
+                        mode->Id = mode_id;
+                    }
+                    mode->Type = D3DKMDT_RMT_GRAPHICS;
+                    mode->Format.Graphics.PrimSurfSize.cx = offer->width;
+                    mode->Format.Graphics.PrimSurfSize.cy = offer->height;
+                    mode->Format.Graphics.VisibleRegionSize =
+                        mode->Format.Graphics.PrimSurfSize;
+                    mode->Format.Graphics.Stride = offer->width * osvgpu_wddm_primary_format_bytes(format);
+                    mode->Format.Graphics.PixelFormat = format;
+                    mode->Format.Graphics.ColorBasis = format == D3DDDIFMT_A16B16G16R16F ?
+                        D3DKMDT_CB_SCRGB : D3DKMDT_CB_SRGB;
+                    mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
+                    status = source_modes->pfnAddMode(source_set, mode);
+                    osvgpu_wddm_record_qword(L"EnumVidPnCofuncAddSourceModeStatusTrace",
+                                             status);
+                    if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                        (void)source_modes->pfnReleaseModeInfo(source_set, mode);
+                        status = STATUS_SUCCESS;
+                    } else if (!NT_SUCCESS(status)) {
+                        (void)source_modes->pfnReleaseModeInfo(source_set, mode);
+                        goto done;
+                    }
                 }
             }
             status = vidpn->pfnAssignSourceModeSet(
@@ -8965,8 +9252,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_enum_vidpn_cofunc_modality(
                 /* V1 AddMode rejects an initialized MinimumVSyncFreq. */
                 mode->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_UNINITIALIZED;
                 mode->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_UNINITIALIZED;
-                mode->WireFormatAndPreference.Rgb =
-                    D3DKMDT_BITS_PER_COMPONENT_08;
+                mode->WireFormatAndPreference.Rgb = osvgpu_wddm_rgb_wire_formats();
                 mode->Preference = offer == osvgpu_wddm_preferred_mode(
                     (const osvgpu_wddm_adapter *)adapter_handle) ?
                     D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
@@ -9162,7 +9448,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_vidpn_source_address(
           && (args->PrimarySegment != 0 || args->PrimaryAddress.QuadPart != 0)
 #endif
          ) ||
-         allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+         (allocation->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+          !(allocation->is_primary && !allocation->desc.flags &&
+            osvgpu_hdr_scanout_format(allocation->desc.format))) ||
          allocation->backing_system_address == NULL)) {
         status = STATUS_INVALID_PARAMETER;
         goto done;
@@ -9269,6 +9557,29 @@ done:
     return osvgpu_wddm_mode_result(8, status);
 }
 
+/* VidPn stores gamma on the presentation path. Apply it only to scanout. */
+static NTSTATUS osvgpu_wddm_set_path_gamma(osvgpu_wddm_post_display *post,
+                                          const D3DKMDT_GAMMA_RAMP *gamma)
+{
+    const BOOLEAN custom=gamma && gamma->Type==D3DDDI_GAMMARAMP_RGB256x3x16;
+    if (custom && (!gamma->Data.pRgb256x3x16 || gamma->DataSize!=sizeof(*gamma->Data.pRgb256x3x16)))
+        return STATUS_INVALID_PARAMETER;
+    if (!custom && gamma && gamma->Type>D3DDDI_GAMMARAMP_DEFAULT)
+        return STATUS_NOT_SUPPORTED;
+    ExAcquireFastMutex(&post->mutex);
+    if (custom) {
+        const D3DDDI_GAMMA_RAMP_RGB256x3x16 *rgb=gamma->Data.pRgb256x3x16;
+        for (ULONG i=0;i<256;++i) {
+            post->gamma[0][i]=(UCHAR)((rgb->Blue[i]+128u)/257u);
+            post->gamma[1][i]=(UCHAR)((rgb->Green[i]+128u)/257u);
+            post->gamma[2][i]=(UCHAR)((rgb->Red[i]+128u)/257u);
+        }
+    }
+    post->use_gamma=custom;
+    ExReleaseFastMutex(&post->mutex);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     IN_CONST_HANDLE adapter_handle,
     IN_CONST_PDXGKARG_COMMITVIDPN_CONST args)
@@ -9288,9 +9599,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     SIZE_T path_count = 0;
     ULONG stage = 1;
     ULONG frame_period = 0;
-    ULONG previous_period, previous_lines;
+    ULONG previous_period, previous_lines, previous_active_lines;
     const osvgpu_wddm_display_mode *mode = NULL;
-    BOOLEAN was_active;
+    BOOLEAN was_active, resized;
     KIRQL old_irql;
     LONG sequence = InterlockedIncrement(&osvgpu_wddm_display_commit_count);
     NTSTATUS status = STATUS_INVALID_PARAMETER;
@@ -9339,9 +9650,21 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 mode = osvgpu_wddm_find_display_mode(
                     source->Format.Graphics.PrimSurfSize.cx,
                     source->Format.Graphics.PrimSurfSize.cy);
+            if (mode != NULL && target != NULL && OSVGPU_INTERNAL_MODE_LIST) {
+                const D3DKMDT_VIDEO_SIGNAL_INFO *signal = &target->VideoSignalInfo;
+                for (ULONG i = 0; i < ARRAYSIZE(osvgpu_wddm_display_modes); ++i) {
+                    const osvgpu_wddm_display_mode *offer = &osvgpu_wddm_display_modes[i];
+                    if (offer->width == mode->width && offer->height == mode->height &&
+                        signal->TotalSize.cx == offer->total_width &&
+                        signal->TotalSize.cy == offer->total_height &&
+                        signal->PixelRate == osvgpu_wddm_pixel_rate(offer)) {
+                        mode = offer;
+                        break;
+                    }
+                }
+            }
             if (mode == NULL || target == NULL ||
-                (source->Format.Graphics.PixelFormat != D3DDDIFMT_A8R8G8B8 &&
-                 source->Format.Graphics.PixelFormat != D3DDDIFMT_X8R8G8B8) ||
+                !osvgpu_wddm_display_format_fits(mode, source->Format.Graphics.PixelFormat) ||
                 target->VideoSignalInfo.ActiveSize.cx != mode->width ||
                 target->VideoSignalInfo.ActiveSize.cy != mode->height ||
                 target->VideoSignalInfo.TotalSize.cx != mode->total_width ||
@@ -9366,7 +9689,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
                 status = STATUS_NOT_SUPPORTED;
                 goto done;
             }
-            frame_period = !edid_timing ? OSVGPU_VSYNC_PERIOD_100NS :
+            frame_period = !edid_timing ? (10000000u + mode->hz / 2u) / mode->hz :
                 mode == &osvgpu_wddm_display_modes[0] ?
                 OSVGPU_EDID_VSYNC_PERIOD_100NS :
                 (ULONG)((ULONGLONG)mode->total_width * mode->total_height *
@@ -9383,11 +9706,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
     primary = (osvgpu_wddm_allocation *)args->hPrimaryAllocation;
     if (primary != NULL && (primary->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
         !primary->is_primary)) { status = STATUS_INVALID_HANDLE; goto done; }
+    if (primary && (primary->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+                    primary->desc.format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM) &&
+        !osvgpu_hdr_scanout_format(primary->desc.format)) {
+        status = STATUS_NOT_SUPPORTED; goto done;
+    }
+    status=osvgpu_wddm_set_path_gamma(&adapter->post,path ? &path->GammaRamp : NULL);
+    if (!NT_SUCCESS(status)) goto done;
     /* Publish the target and its timer together after validation. */
     KeAcquireSpinLock(&adapter->vsync_lock, &old_irql);
     was_active = adapter->display_mode_active;
     previous_period = adapter->display_frame_period;
     previous_lines = adapter->display_total_lines;
+    previous_active_lines = adapter->display_active_lines;
+    resized = mode != NULL && (adapter->display_active_width != mode->width ||
+        previous_active_lines != mode->height);
+    adapter->display_active_width = mode != NULL ? mode->width : 0;
     adapter->display_frame_period = frame_period;
     adapter->display_active_lines = mode != NULL ? mode->height : 0;
     adapter->display_total_lines = mode != NULL ? mode->total_height : 0;
@@ -9400,12 +9734,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_commit_vidpn(
         /* Commit has no segment offset for a replacement allocation. */
         if (primary != NULL)
             osvgpu_wddm_primary_replace(&adapter->primary_binding, primary);
+        else if (OSVGPU_INTERNAL_MODE_LIST && resized && previous_active_lines)
+            osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
         adapter->display_mode_active = !args->Flags.PathPoweredOff;
     }
     if (adapter->vsync_enabled && adapter->vsync_timer != NULL) {
         if (adapter->display_mode_active) {
             if (!was_active || previous_period != frame_period ||
-                previous_lines != adapter->display_total_lines)
+                previous_lines != adapter->display_total_lines ||
+                (OSVGPU_INTERNAL_MODE_LIST && previous_active_lines != adapter->display_active_lines))
                 osvgpu_wddm_arm_vsync(adapter);
         } else if (was_active) {
             (void)ExCancelTimer(adapter->vsync_timer, NULL);
@@ -9446,9 +9783,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_update_active_vidpn_present_path(
                              sequence);
     osvgpu_wddm_record_qword(L"UpdateActiveVidPnPresentPathAdapterTrace",
         (ULONGLONG)(ULONG_PTR)adapter_handle);
-    if (args == NULL) {
+    if (!args || !adapter_handle || args->VidPnPresentPathInfo.VidPnSourceId ||
+        args->VidPnPresentPathInfo.VidPnTargetId) {
         status = STATUS_INVALID_PARAMETER;
     } else {
+        status=osvgpu_wddm_set_path_gamma(&((osvgpu_wddm_adapter *)adapter_handle)->post,
+                                          &args->VidPnPresentPathInfo.GammaRamp);
         osvgpu_wddm_record_qword(L"UpdateActiveVidPnPresentPathSourceTrace",
             args->VidPnPresentPathInfo.VidPnSourceId);
         osvgpu_wddm_record_qword(L"UpdateActiveVidPnPresentPathTargetTrace",
@@ -9694,6 +10034,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_pointer_position(
     UNREFERENCED_PARAMETER(adapter_handle);
     if (args == NULL || args->VidPnSourceId != 0)
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
+    if (adapter && adapter->pointer) {
+        if (adapter->display_mode_active) {
+            osvgpu_wddm_cursor *cursor = adapter->pointer;
+            ExAcquireFastMutex(&cursor->mutex);
+            cursor->visible = args->Flags.Visible != 0;
+            if (cursor->visible) {
+                cursor->x = args->X;
+                cursor->y = args->Y;
+            }
+            InterlockedIncrement(&cursor->generation);
+            ExReleaseFastMutex(&cursor->mutex);
+        }
+        return STATUS_SUCCESS;
+    }
+#endif
     /* Cursor composition is performed by Windows in the framebuffer. */
     return args->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
 }
@@ -9705,6 +10062,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_pointer_shape(
     UNREFERENCED_PARAMETER(adapter_handle);
     if (args == NULL || args->VidPnSourceId != 0)
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_INTERNAL_HW_CURSOR
+    osvgpu_wddm_adapter *adapter = (osvgpu_wddm_adapter *)adapter_handle;
+    if (adapter && adapter->pointer) {
+        osvgpu_wddm_cursor *cursor = adapter->pointer;
+        ExAcquireFastMutex(&cursor->mutex);
+        const BOOLEAN accepted = osvgpu_cursor_set_image(&cursor->image, args->Flags.Value,
+            args->Width, args->Height, args->Pitch, args->XHot, args->YHot, args->pPixels);
+        if (accepted)
+            InterlockedIncrement(&cursor->generation);
+        ExReleaseFastMutex(&cursor->mutex);
+        return accepted ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    }
+#endif
     /* Advertise no hardware cursor; the OS composes the cursor in software. */
     return STATUS_NOT_SUPPORTED;
 }
@@ -11665,18 +12035,21 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
     ULONG va_alignment = PAGE_SIZE;
     if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
         memory.format = OSVGPU_PTE_KIND_GENERIC_MEMORY;
-    } else if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) {
+    } else if (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC)) {
         struct osvgpu_mip_layout layout;
-        if (!OSVGPU_BC1_MIP_SAMPLE_BUILD ||
+        if (((allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC) ?
+             !OSVGPU_INTERNAL_TYPED_BC : !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
             osvgpu_bc_layout_from_resource(&allocation->desc, &layout)) {
             ExFreePoolWithTag(pfns, OSVGPU_WDDM_ALLOCATION_TAG);
             return STATUS_INVALID_PARAMETER;
         }
         va_alignment = osvgpu_bc3_alignment(&layout);
         memory.format = OSVGPU_PTE_KIND_GENERIC_MEMORY;
-    } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH_4X) {
-        memory.format = allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM ?
-            OSVGPU_PTE_KIND_Z16 : OSVGPU_PTE_KIND_S8Z24;
+    } else if (osvgpu_depth_samples(allocation->desc.flags) > 1) {
+        if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM)
+            memory.format = OSVGPU_PTE_KIND_Z16;
+        else if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT)
+            memory.format = OSVGPU_PTE_KIND_S8Z24;
     } else if (allocation->desc.flags == OSVGPU_UMD_RESOURCE_DEPTH) {
         if (allocation->desc.format == OSVGPU_DXGI_FORMAT_D16_UNORM)
             memory.format = OSVGPU_PTE_KIND_Z16;
@@ -12664,12 +13037,18 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             allocation_info->PrivateDriverDataSize == sizeof(*primary_desc)) {
             ULONG bytes;
             primary_desc = allocation_info->pPrivateDriverData;
+            const BOOLEAN typed_primary = private_magic == OSVGPU_WDDM_PRIMARY_MAGIC &&
+                (osvgpu_hdr_scanout_format(primary_desc->format) ||
+                 (OSVGPU_INTERNAL_DESKTOP_DUPLICATION &&
+                  primary_desc->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT));
+            const ULONG texel_bytes = typed_primary ? osvgpu_color_texel_bytes(primary_desc->format) : 4;
             if (primary_desc->version != OSVGPU_WDDM_PRIMARY_VERSION ||
                 primary_desc->size != sizeof(*primary_desc) ||
                 primary_desc->width == 0 || primary_desc->height == 0 ||
                 primary_desc->pitch <
-                    (ULONGLONG)primary_desc->width * sizeof(ULONG) ||
-                !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(primary_desc->format) ||
+                    (ULONGLONG)primary_desc->width * texel_bytes ||
+                (typed_primary && (primary_desc->pitch % texel_bytes)) ||
+                (!typed_primary && !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(primary_desc->format)) ||
                 primary_desc->gpu_virtual_address != 0 ||
                 primary_desc->height > MAXULONG / primary_desc->pitch)
                 return osvgpu_wddm_allocation_site(kind80, 12340, STATUS_INVALID_PARAMETER);
@@ -12677,6 +13056,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             if (bytes > MAXULONG - (PAGE_SIZE - 1u))
                 return osvgpu_wddm_allocation_site(kind80, 12343, STATUS_INVALID_PARAMETER);
             bytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+            if (typed_primary && primary_desc->allocation_bytes != bytes)
+                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
             normalized_desc.size = sizeof(normalized_desc);
@@ -12763,12 +13144,27 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         normalized_desc.height = 1;
         normalized_desc.pitch = desc->allocation_bytes;
     }
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    struct osvgpu_plane_span plane;
+    const ULONG first_format = osvgpu_plane_view_format(desc->format);
+    const BOOLEAN plane_storage = !desc->flags && !owns_backing_pages &&
+        osvgpu_plane_span(desc->format, first_format, desc->width, desc->height, &plane) &&
+        desc->pitch == plane.pitch && desc->allocation_bytes == plane.total;
+#endif
     if (desc->magic != OSVGPU_UMD_RESOURCE_MAGIC ||
         !osvgpu_umd_resource_version_valid(desc) ||
         desc->size != sizeof(*desc) || desc->width == 0 || desc->height == 0 ||
         desc->pitch == 0 ||
-        !((desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
-           (!owns_backing_pages || (!osvgpu_color_is_offscreen_float(desc->format) &&
+        !(
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+          plane_storage ||
+#endif
+          (desc->flags == 0 && osvgpu_color_texel_bytes(desc->format) &&
+           (!owns_backing_pages ||
+            (primary_desc && primary_desc->magic == OSVGPU_WDDM_PRIMARY_MAGIC &&
+             (osvgpu_hdr_scanout_format(desc->format) ||
+              (OSVGPU_INTERNAL_DESKTOP_DUPLICATION && desc->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT))) ||
+            (!osvgpu_color_is_offscreen_float(desc->format) &&
                                    !osvgpu_bgrx8_format(desc->format) &&
                                    !osvgpu_byte_color_format(desc->format)))) ||
           ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) &&
@@ -12787,15 +13183,17 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
           ((!desc->flags || (OSVGPU_INTERNAL_TILED_RGBA32_1D &&
                             desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D)) &&
            !owns_backing_pages && desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) ||
-          (desc->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X &&
+          (osvgpu_color_samples(desc->flags) > 1 &&
            !owns_backing_pages && osvgpu_4x_color_format(desc->format) &&
-           osvgpu_rgba8_4x_backing_matches(desc->width, desc->height, desc->pitch,
-                                          desc->allocation_bytes)) ||
-          (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X && !owns_backing_pages &&
+           (osvgpu_color_samples(desc->flags) == 4 || OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) &&
+           osvgpu_color_msaa_backing_matches(desc->format, desc->width, desc->height, desc->pitch,
+               desc->allocation_bytes, osvgpu_color_samples(desc->flags))) ||
+          (osvgpu_depth_samples(desc->flags) > 1 && !owns_backing_pages &&
            (desc->format == OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED && desc->format == OSVGPU_DXGI_FORMAT_D32_FLOAT) ||
             (OSVGPU_INTERNAL_D16_MSAA4 && desc->format == OSVGPU_DXGI_FORMAT_D16_UNORM)) &&
-           osvgpu_depth_4x_backing_matches(desc->format, desc->width, desc->height,
-                                         desc->pitch, desc->allocation_bytes)) ||
+           osvgpu_depth_msaa_backing_matches(desc->format, desc->width, desc->height, desc->pitch,
+               desc->allocation_bytes, osvgpu_depth_samples(desc->flags))) ||
           (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH &&
            !owns_backing_pages &&
            osvgpu_depth_layout_matches(desc->format, desc->width, desc->height, desc->pitch,
@@ -12807,7 +13205,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         desc->pitch < (ULONGLONG)desc->width *
             (desc->flags == OSVGPU_UMD_RESOURCE_BUFFER ? 1u :
              (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ||
-              desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X) ?
+              osvgpu_depth_samples(desc->flags) > 1) ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
         return osvgpu_wddm_allocation_site(kind80, 12477, STATUS_INVALID_PARAMETER);
     if (desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
@@ -12824,7 +13222,9 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             return osvgpu_wddm_allocation_site(kind80, 12489, STATUS_INVALID_PARAMETER);
     } else if (osvgpu_bc_block_bytes(desc->format)) {
         struct osvgpu_mip_layout layout;
-        if ((desc->format == OSVGPU_DXGI_FORMAT_BC1_UNORM && !OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) ||
+        const BOOLEAN typed = (desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC) != 0;
+        if ((typed && !OSVGPU_INTERNAL_TYPED_BC) ||
+            (!typed && desc->format == OSVGPU_DXGI_FORMAT_BC1_UNORM && !OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) ||
             ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
             osvgpu_bc_layout_from_resource(desc, &layout))
             return osvgpu_wddm_allocation_site(kind80, 12495, STATUS_INVALID_PARAMETER);
@@ -12850,7 +13250,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     }
     /* A shared surface carries no process address. Other processes open it, so
      * its pages cannot be the creator's: VidMm's section pages back it, as for
-     * standard surfaces. Only the single-level linear RGBA8 layout is shared.
+     * standard surfaces. The section route takes single-level linear color layouts.
      * DxgkDdiCreateAllocation is not told whether a resource will be shared
      * (DXGK_CREATEALLOCATIONFLAGS has only Resource), so that is all there is
      * to check: every shared surface is a resource. A private resource that
@@ -12861,7 +13261,9 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
      * driver has let go of (tests/host/allocation-paging.c). */
     const BOOLEAN section_backed = nvumd || (!owns_backing_pages && args->Flags.Resource &&
         desc->user_address == 0 && desc->flags == 0 &&
-        OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) &&
+        (OSVGPU_ESCAPE_FORMAT_IS_RGBA8(desc->format) ||
+         ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_DESKTOP_DUPLICATION) &&
+          desc->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT && !(desc->pitch % 8u))) &&
         desc->gpu_virtual_address == 0);
     if (!owns_backing_pages && !section_backed &&
         (desc->user_address == 0 || desc->gpu_virtual_address != 0 ||
@@ -13384,6 +13786,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
         case OSVGPU_DXGI_FORMAT_RG32_FLOAT:
             args->Format = D3DDDIFMT_G32R32F;
             break;
+        case OSVGPU_DXGI_FORMAT_RGBA16_FLOAT:
+            args->Format =
+                (((OSVGPU_INTERNAL_DESKTOP_DUPLICATION || OSVGPU_INTERNAL_HDR_SCANOUT) &&
+                  allocation->is_primary) ||
+                 ((OSVGPU_INTERNAL_DESKTOP_DUPLICATION || OSVGPU_INTERNAL_WGC_SHARED_RGBA16F) &&
+                  allocation->section_backed)) ? D3DDDIFMT_A16B16G16R16F : D3DDDIFMT_A8R8G8B8;
+            break;
         case OSVGPU_DXGI_FORMAT_RGBA32_FLOAT:
             args->Format = D3DDDIFMT_A32B32G32R32F;
             break;
@@ -13410,8 +13819,8 @@ static NTSTATUS APIENTRY osvgpu_wddm_describe_allocation(
             break;
         }
     }
-    args->MultisampleMethod.NumSamples =
-        allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 4 : 1;
+    args->MultisampleMethod.NumSamples = max(osvgpu_color_samples(allocation->desc.flags),
+        osvgpu_depth_samples(allocation->desc.flags));
     /* Both layouts use quality index zero. */
     args->MultisampleMethod.NumQualityLevels = 0;
     args->RefreshRate.Numerator = 60;
@@ -13518,8 +13927,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_open_allocation(
         if ((!args->Flags.Create &&
              (allocation->desc.format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB ||
               (allocation->desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X |
+                                         OSVGPU_UMD_RESOURCE_COLOR_8X | OSVGPU_UMD_RESOURCE_DEPTH_8X |
                                          OSVGPU_UMD_RESOURCE_TILED_ARRAY |
                                          OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D |
+                                         OSVGPU_UMD_RESOURCE_TILED_BC |
                                          OSVGPU_UMD_RESOURCE_TILED_BC3 |
                                          OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB |
                                          OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)))) ||
@@ -14150,7 +14561,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
         allocation->desc.format != command.format ||
         (bgrx && (allocation->is_standard || allocation->desc.flags)) ||
         (depth && allocation->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH &&
-         allocation->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X) ||
+         osvgpu_depth_samples(allocation->desc.flags) == 1) ||
         allocation->desc.allocation_bytes <
             (ULONGLONG)command.pitch * command.height)
     {
@@ -14168,31 +14579,34 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear_only(
             return STATUS_INVALID_PARAMETER;
         tiled = TRUE;
     }
-    BOOLEAN msaa = !depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    const UINT samples = depth ? osvgpu_depth_samples(allocation->desc.flags) :
+        osvgpu_color_samples(allocation->desc.flags);
+    const BOOLEAN msaa = !depth && samples > 1;
     if (msaa && (allocation->is_standard ||
         !osvgpu_4x_color_format(command.format) ||
-        !osvgpu_rgba8_4x_backing_matches(command.width, command.height, command.pitch,
-                                       allocation->desc.allocation_bytes)))
+        !osvgpu_color_msaa_backing_matches(command.format, command.width, command.height,
+            command.pitch, allocation->desc.allocation_bytes, samples)))
         return STATUS_INVALID_PARAMETER;
     if (!depth && !tiled && !msaa &&
         (allocation->desc.flags || texel_bytes != sizeof(ULONG)))
         return STATUS_INVALID_PARAMETER;
 
-    const BOOLEAN depth_msaa = depth && allocation->desc.flags == OSVGPU_UMD_RESOURCE_D24S8_4X;
+    const BOOLEAN depth_msaa = depth && samples > 1;
     if (depth_msaa && (allocation->is_standard ||
-        command.format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT))
+        (command.format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+         !(OSVGPU_INTERNAL_D3D_MSAA_EXTENDED && command.format == OSVGPU_DXGI_FORMAT_D32_FLOAT))))
         return STATUS_INVALID_PARAMETER;
-    if ((depth_msaa ? osvgpu_encode_c997_depth_clear_4x(target_address,
-            command.width, command.height, command.pitch, target_bytes,
+    if ((depth_msaa ? osvgpu_encode_c997_typed_depth_clear_msaa(target_address,
+            command.width, command.height, command.pitch, target_bytes, command.format, samples,
             command.rgba[0], command.rgba[1], command.rgba[2],
             push, RTL_NUMBER_OF(push), &clear_dwords) :
          depth ? osvgpu_encode_c997_depth_clear(allocation->gpu_virtual_address,
             command.width, command.height, command.pitch, allocation->desc.allocation_bytes,
             command.format, command.rgba[0], command.rgba[1], command.rgba[2],
             push, RTL_NUMBER_OF(push), &clear_dwords) :
-         msaa ? osvgpu_encode_c997_4x_color_clear(allocation->gpu_virtual_address,
+         msaa ? osvgpu_encode_c997_msaa_color_clear(allocation->gpu_virtual_address,
             command.pitch, command.width, command.height, allocation->desc.allocation_bytes,
-            command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
+            command.format, samples, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
          tiled ? osvgpu_encode_c997_tiled_color_clear(target_address,
             command.pitch, command.width, command.height, target_bytes,
             command.format, command.rgba, push, RTL_NUMBER_OF(push), &clear_dwords) :
@@ -14344,6 +14758,16 @@ static BOOLEAN osvgpu_wddm_mrt_write_access(const struct osvgpu_wddm_mrt_draw *m
     return TRUE;
 }
 
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+static BOOLEAN osvgpu_wddm_draw_plane(struct osvgpu_draw_allocation *view,
+    const struct osvgpu_wddm_draw *draw, UINT index, BOOLEAN write)
+{
+    if (osvgpu_plane_view_format(view->format) == view->format) return TRUE;
+    if (index != draw->target) return !write && osvgpu_planar(view->format);
+    return write && osvgpu_draw_plane_view(view, draw->format);
+}
+#endif
+
 /* Resolve every address through the OS-owned allocation list before encoding
  * an experimental resource-free draw into the scheduler DMA buffer. */
 static BOOLEAN osvgpu_wddm_draw_render_slice(struct osvgpu_draw_allocation *view,
@@ -14414,6 +14838,9 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         struct osvgpu_wddm_draw draw;
         struct osvgpu_wddm_indexed_mrt_draw indexed;
         struct osvgpu_wddm_geometry_draw geometry;
+#if OSVGPU_INTERNAL_D3D11_DDI
+        struct osvgpu_wddm_geometry_viewport_draw geometry_viewports;
+#endif
         struct osvgpu_wddm_tessellation_draw tessellation;
     } packet;
     const BOOLEAN geometry = OSVGPU_INTERNAL_GEOMETRY_DRAW &&
@@ -14426,9 +14853,13 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
     const BOOLEAN indexed_mrt = operation == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW;
     const BOOLEAN mrt = indexed_mrt || operation == OSVGPU_WDDM_COMMAND_MRT_DRAW;
     struct osvgpu_wddm_draw command;
-    const SIZE_T packet_bytes = tessellation ? sizeof(packet.tessellation) :
+    SIZE_T packet_bytes = tessellation ? sizeof(packet.tessellation) :
         geometry ? sizeof(packet.geometry) :
         indexed_mrt ? sizeof(packet.indexed) : mrt ? sizeof(packet.indexed.mrt) : sizeof(command);
+#if OSVGPU_INTERNAL_D3D11_DDI
+    if (geometry && args && args->CommandLength == sizeof(packet.geometry_viewports))
+        packet_bytes = sizeof(packet.geometry_viewports);
+#endif
     struct osvgpu_draw_allocation views[OSVGPU_DRAW_MAX_ALLOCATIONS];
     uint32_t reason = 0;
     int result;
@@ -14503,6 +14934,10 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         views[i].height = allocation->desc.height;
         views[i].pitch = allocation->desc.pitch;
         views[i].format = allocation->desc.format;
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+        if (!osvgpu_wddm_draw_plane(&views[i], &command, i, args->pAllocationList[i].WriteOperation))
+            return STATUS_INVALID_PARAMETER;
+#endif
     }
     result = osvgpu_draw_validate(&command, views, draw_allocations, &reason);
     if (result) {
@@ -14518,7 +14953,7 @@ static NTSTATUS osvgpu_wddm_render_draw(HANDLE context_handle, INOUT_PDXGKARG_RE
         return STATUS_INVALID_PARAMETER;
     }
     const size_t capacity = operation == OSVGPU_WDDM_COMMAND_DRAW &&
-        views[command.target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ?
+        max(osvgpu_color_samples(views[command.target].flags), osvgpu_depth_samples(views[command.target].flags)) > 1 ?
         OSVGPU_C997_4X_DRAW_MAX_DWORDS : OSVGPU_C997_DRAW_MAX_DWORDS;
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
@@ -14603,10 +15038,17 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
 {
     const BOOLEAN indexed = operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
     const BOOLEAN mrt = operation == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
+#if OSVGPU_INTERNAL_D3D11_DDI
+    const BOOLEAN viewports = !indexed && !mrt && args &&
+        args->CommandLength == sizeof(struct osvgpu_wddm_viewport_draw);
+#else
+    const BOOLEAN viewports = FALSE;
+#endif
     struct osvgpu_wddm_textured_draw *packet = storage;
     struct osvgpu_wddm_indexed_draw *index_packet = storage;
     struct osvgpu_wddm_textured_mrt_draw *mrt_packet = storage;
-    SIZE_T packet_bytes = mrt ? sizeof(*mrt_packet) : indexed ? sizeof(*index_packet) : sizeof(*packet);
+    SIZE_T packet_bytes = viewports ? sizeof(struct osvgpu_wddm_viewport_draw) :
+        mrt ? sizeof(*mrt_packet) : indexed ? sizeof(*index_packet) : sizeof(*packet);
     struct osvgpu_wddm_draw *draw = mrt ? &mrt_packet->draw.mrt.draw :
         indexed ? &index_packet->draw : &packet->draw;
     struct osvgpu_draw_textures *textures = mrt ? &mrt_packet->textures :
@@ -14743,6 +15185,14 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             if (!NT_SUCCESS(status))
                 return status;
         }
+        if (allocation->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC) {
+            struct osvgpu_mip_layout layout;
+            if (!OSVGPU_INTERNAL_TYPED_BC || i >= draw_allocations ||
+                args->pAllocationList[i].WriteOperation ||
+                MmGetMdlByteCount(allocation->backing_mdl) != allocation->desc.allocation_bytes ||
+                osvgpu_bc_layout_from_resource(&allocation->desc, &layout))
+                return STATUS_NOT_SUPPORTED;
+        }
         const ULONG bc3_storage = allocation->desc.flags &
             (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3);
         if (bc3_storage) {
@@ -14771,6 +15221,10 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
         views[i].height = allocation->desc.height;
         views[i].pitch = allocation->desc.pitch;
         views[i].format = allocation->desc.format;
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+        if (!osvgpu_wddm_draw_plane(&views[i], draw, i, args->pAllocationList[i].WriteOperation))
+            return STATUS_INVALID_PARAMETER;
+#endif
         if (slice && i == draw->target &&
             !osvgpu_wddm_draw_render_slice(&views[i], allocation, slice))
             return STATUS_INVALID_PARAMETER;
@@ -14778,7 +15232,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
     if (scene) {
         const UINT target = draw->target;
         if (target >= draw_allocations ||
-            (views[target].flags & OSVGPU_UMD_RESOURCE_RGBA8_4X))
+            osvgpu_color_samples(views[target].flags) > 1)
             return STATUS_INVALID_PARAMETER;
         /* Include depth and copy-back destinations, even under another allocation index. */
         const ULONGLONG src = views[shadow].gpu_va;
@@ -14814,7 +15268,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             return STATUS_INVALID_PARAMETER;
     }
     if (has_bc3_srgb_allocation &&
-        (views[draw->target].flags & OSVGPU_UMD_RESOURCE_RGBA8_4X))
+        osvgpu_color_samples(views[draw->target].flags) > 1)
         return STATUS_NOT_SUPPORTED;
     draw->flags &= ~(OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK);
     result = mrt ? osvgpu_textured_mrt_draw_validate(mrt_packet,packet_bytes,views,draw_allocations,&reason) :
@@ -14845,6 +15299,7 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
                      textures->views[stage][slot].format != OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB))
                     continue;
                 if (textures->views[stage][slot].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+                    !(views[textures->allocations[stage][slot]].flags & OSVGPU_UMD_RESOURCE_TILED_BC) &&
                     (stage != 1 || slot != 0 || !(textures->sampler_mask[stage] & 1u)))
                     return STATUS_NOT_SUPPORTED;
                 /* The traces below read the pixel pool only. */
@@ -14856,7 +15311,8 @@ static NTSTATUS osvgpu_wddm_render_textured_private(HANDLE context_handle, INOUT
             }
         }
     }
-    const size_t capacity = !mrt && views[draw->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ?
+    const size_t capacity = !mrt &&
+        max(osvgpu_color_samples(views[draw->target].flags), osvgpu_depth_samples(views[draw->target].flags)) > 1 ?
         OSVGPU_C997_4X_DRAW_MAX_DWORDS : OSVGPU_C997_DRAW_MAX_DWORDS;
     push = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         capacity * sizeof(ULONG), OSVGPU_WDDM_CONTEXT_TAG);
@@ -14923,6 +15379,9 @@ static NTSTATUS osvgpu_wddm_render_textured_draw(HANDLE context_handle, INOUT_PD
 {
     struct texture_render_work {
         union {
+#if OSVGPU_INTERNAL_D3D11_DDI
+            struct osvgpu_wddm_viewport_draw viewports;
+#endif
             struct osvgpu_wddm_textured_draw textured;
             struct osvgpu_wddm_indexed_draw indexed;
             struct osvgpu_wddm_textured_mrt_draw mrt;
@@ -15845,8 +16304,8 @@ static NTSTATUS osvgpu_wddm_render_timestamp(HANDLE context_handle,
 }
 #endif
 
-#if OSVGPU_INTERNAL_D3D9_HAL
-/* A Direct3D 9 occlusion query's draw. The draw behind the header goes through
+#if OSVGPU_COUNTED_DRAW_ENABLED
+/* A Direct3D occlusion query's draw. The draw behind the header goes through
  * its ordinary path, which writes into the DMA buffer past the counter's first
  * methods and within what is left for them at the end. */
 static NTSTATUS osvgpu_wddm_render_counted_draw(HANDLE context_handle,
@@ -15872,14 +16331,20 @@ static NTSTATUS osvgpu_wddm_render_counted_draw(HANDLE context_handle,
     }
     /* The draw path reads the draw again and refuses a changed operation. */
     const ULONG operation = packet.draw[3];
+    const BOOLEAN textured = operation == OSVGPU_WDDM_COMMAND_TEXTURED_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_INDEXED_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
+    const BOOLEAN plain = operation == OSVGPU_WDDM_COMMAND_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_MRT_DRAW ||
+        operation == OSVGPU_WDDM_COMMAND_INDEXED_MRT_DRAW ||
+        (OSVGPU_INTERNAL_GEOMETRY_DRAW && operation == OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW);
     if (packet.counted.magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         packet.counted.version != OSVGPU_WDDM_COMMAND_VERSION ||
         packet.counted.size != args->CommandLength ||
         packet.counted.operation != OSVGPU_WDDM_COMMAND_COUNTED_DRAW ||
         packet.counted.reserved ||
         packet.counted.report_offset % sizeof(struct osvgpu_sample_report) ||
-        (operation != OSVGPU_WDDM_COMMAND_DRAW &&
-         operation != OSVGPU_WDDM_COMMAND_TEXTURED_DRAW))
+        (!plain && !textured))
         return STATUS_INVALID_PARAMETER;
     const UINT draw_allocations = args->AllocationListSize - 1u;
     const DXGK_ALLOCATIONLIST *ref = &args->pAllocationList[draw_allocations];
@@ -15913,9 +16378,9 @@ static NTSTATUS osvgpu_wddm_render_counted_draw(HANDLE context_handle,
     draw.AllocationListSize = draw_allocations;
     draw.pDmaBuffer = (PUCHAR)args->pDmaBuffer + sizeof(begin);
     draw.DmaSize = capacity - (UINT)(sizeof(begin) + sizeof(end));
-    const NTSTATUS status = operation == OSVGPU_WDDM_COMMAND_DRAW ?
-        osvgpu_wddm_render_draw(context_handle, &draw, operation) :
-        osvgpu_wddm_render_textured_draw(context_handle, &draw, operation);
+    const NTSTATUS status = textured ?
+        osvgpu_wddm_render_textured_draw(context_handle, &draw, operation) :
+        osvgpu_wddm_render_draw(context_handle, &draw, operation);
     if (!NT_SUCCESS(status))
         return status;
     /* The draw path advanced its pointer past its methods and filled the
@@ -16215,10 +16680,17 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
                 const unsigned format = binding->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
                 const BOOLEAN atomic_format = OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS &&
                     osvgpu_storage_image_atomic_format(format);
-                if ((!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE && !atomic_format) ||
+                if (binding->access & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER) {
+                    if (!OSVGPU_INTERNAL_D3D11_COMPUTE || !OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ||
+                        allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+                        binding->offset > allocation->desc.width ||
+                        binding->bytes > allocation->desc.width - binding->offset)
+                        goto done;
+                } else if ((!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE && !atomic_format) ||
                     ((binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) && !atomic_format) ||
-                    binding->bytes != allocation->desc.allocation_bytes)
+                    binding->bytes != allocation->desc.allocation_bytes) {
                     goto done;
+                }
             } else if (allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
                 binding->offset > allocation->desc.width ||
                 binding->bytes > allocation->desc.width - binding->offset) {
@@ -16266,8 +16738,13 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
             .width = a->desc.width, .height = a->desc.height, .pitch = a->desc.pitch,
             .format = a->desc.format, .flags = a->desc.flags,
         };
-        if (osvgpu_encode_storage_image_tic(&view, access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT,
-                general->image_tic[i + 1]) != OSVGPU_OK) {
+        const struct osvgpu_wddm_compute_binding *binding = &packet.buffer[i];
+        const int tic_status = access & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER ?
+            osvgpu_buffer_texture_header(&view, OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
+                binding->offset / 4u, binding->bytes / 4u, general->image_tic[i + 1]) :
+            osvgpu_encode_storage_image_tic(&view, access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT,
+                general->image_tic[i + 1]);
+        if (tic_status != OSVGPU_OK) {
             status = STATUS_INVALID_PARAMETER;
             goto done;
         }
@@ -16425,7 +16902,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_render_clear(
     if (header[3] == OSVGPU_WDDM_COMMAND_TIMESTAMP)
         return osvgpu_wddm_render_timestamp(context_handle, args);
 #endif
-#if OSVGPU_INTERNAL_D3D9_HAL
+#if OSVGPU_COUNTED_DRAW_ENABLED
     if (header[3] == OSVGPU_WDDM_COMMAND_COUNTED_DRAW)
         return osvgpu_wddm_render_counted_draw(context_handle, args);
 #endif
@@ -16556,7 +17033,8 @@ enum {
     OSVGPU_ROUTE_SHORT_PRIVATE = 8,
     OSVGPU_ROUTE_ENTRY_GUARD = 1,
     OSVGPU_ROUTE_FLIP_FLAGS = 2,
-    OSVGPU_ROUTE_MMIO_FLIP = 3
+    OSVGPU_ROUTE_MMIO_FLIP = 3,
+    OSVGPU_ROUTE_REDIRECTED_FLIP = 4
 };
 
 /* Present generates GPU 2D DMA. Execution and fence retirement happen on
@@ -16574,11 +17052,60 @@ static NTSTATUS osvgpu_wddm_present_mmio_flip(const DXGKARG_PRESENT *args)
     if (source == NULL)
         return STATUS_SUCCESS;
     if (source->magic != OSVGPU_WDDM_ALLOCATION_MAGIC ||
-        source->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        (source->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+         !(source->is_primary && !source->desc.flags &&
+           osvgpu_hdr_scanout_format(source->desc.format))) ||
         source->backing_system_address == NULL)
         return STATUS_INVALID_HANDLE;
     return STATUS_SUCCESS;
 }
+
+#if OSVGPU_INTERNAL_D3D12
+/* For a composed flip DWM samples the submitted back buffer. The UMD already
+ * resolved it on the application's queue. This packet orders the present
+ * history token without changing the physical display's scanout address. */
+static const ULONG osvgpu_redirected_dma[] = {0x20010000u, 0xc997, 0x20010040u, 0};
+static inline BOOLEAN osvgpu_wddm_is_redirected_virtual_submit(const DXGKARG_SUBMITCOMMANDVIRTUAL *args)
+{
+    /* Only DxgkDdiPresent creates this record. The process channel emits its
+     * normal ordered completion release with no application command fetch. */
+    if (!args->DmaBufferUmdPrivateDataSize && args->pDmaBufferPrivateData &&
+        args->DmaBufferPrivateDataSize >= sizeof(osvgpu_wddm_dma_private) &&
+        (args->Flags.RedirectedPresent || args->Flags.Present || args->Flags.Flip)) {
+        const osvgpu_wddm_dma_private *d = args->pDmaBufferPrivateData;
+        return d->magic == OSVGPU_WDDM_DMA_PRIVATE_MAGIC && d->size == sizeof(*d) &&
+            d->reserved == OSVGPU_WDDM_REDIRECTED_KIND && d->dma_bytes == 4 * sizeof(ULONG) &&
+            d->dma_bytes == args->DmaBufferSize && !d->has_textures;
+    }
+    return FALSE;
+}
+static inline NTSTATUS osvgpu_wddm_redirected_present(DXGKARG_PRESENT *args)
+{
+    DXGK_PRESENTFLAGS allowed = {0};
+    allowed.RedirectedFlip = allowed.Flip = allowed.FlipWithNoWait = 1;
+    if ((args->Flags.Value & ~allowed.Value) || args->NumSrcAllocations != 1 ||
+        args->NumDstAllocations || args->MultipassOffset || !args->pAllocationList)
+        return STATUS_NOT_SUPPORTED;
+    const osvgpu_wddm_allocation *a =
+        args->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+    if (!a || a->magic != OSVGPU_WDDM_ALLOCATION_MAGIC || !a->is_standard ||
+        a->desc.format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM)
+        return STATUS_INVALID_HANDLE;
+    if (!args->pDmaBuffer) return STATUS_SUCCESS;
+    osvgpu_wddm_dma_private *d = args->pDmaBufferPrivateData;
+    if (!d || args->DmaBufferPrivateDataSize < sizeof(*d)) return STATUS_INVALID_PARAMETER;
+    if (args->DmaSize < sizeof(osvgpu_redirected_dma)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    RtlZeroMemory(d, sizeof(*d));
+    d->magic = OSVGPU_WDDM_DMA_PRIVATE_MAGIC;
+    d->size = sizeof(*d);
+    d->reserved = OSVGPU_WDDM_REDIRECTED_KIND;
+    d->dma_bytes = sizeof(osvgpu_redirected_dma);
+    RtlCopyMemory(args->pDmaBuffer, osvgpu_redirected_dma, sizeof(osvgpu_redirected_dma));
+    args->pDmaBuffer = (PUCHAR)args->pDmaBuffer + sizeof(osvgpu_redirected_dma);
+    args->pDmaBufferPrivateData = (PUCHAR)d + sizeof(*d);
+    return STATUS_SUCCESS;
+}
+#endif
 
 static BOOLEAN osvgpu_wddm_present_covers(const RECT *rect,
     const osvgpu_wddm_allocation *surface)
@@ -16662,6 +17189,13 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
                 route.guard_mask |= OSVGPU_ROUTE_SHORT_PRIVATE;
         }
     }
+#if OSVGPU_INTERNAL_D3D12 && OSVGPU_INTERNAL_GPUMMU
+    if (context->virtual_process && args->Flags.RedirectedFlip) {
+        status = osvgpu_wddm_redirected_present(args);
+        if (log_route) route.path = OSVGPU_ROUTE_REDIRECTED_FLIP;
+        goto done;
+    }
+#endif
     if (args->pDmaBuffer == NULL && args->Flags.Flip && !args->Flags.Blt &&
         !args->Flags.ColorFill && !args->Flags.FlipStereo &&
         !args->Flags.FlipStereoTemporaryMono && !args->Flags.FlipStereoPreferRight &&
@@ -16743,6 +17277,17 @@ static NTSTATUS APIENTRY osvgpu_wddm_present(
             (!osvgpu_twod_stretch_valid(&stretch) || src.gpu_va == dst.gpu_va)) {
             status = STATUS_NOT_SUPPORTED; goto done;
         }
+    }
+    /* NV902D protects overlap inside one blit. A clipped in-place move
+     * needs the original source for every rectangle, including later DMA
+     * passes, so an earlier rectangle must never overwrite that source. */
+    if (OSVGPU_INTERNAL_DESKTOP_DUPLICATION && !args->Flags.ColorFill &&
+        src.gpu_va == dst.gpu_va && args->SubRectCnt > 1 &&
+        (args->SrcRect.left != args->DstRect.left || args->SrcRect.top != args->DstRect.top) &&
+        args->SrcRect.left < args->DstRect.right && args->DstRect.left < args->SrcRect.right &&
+        args->SrcRect.top < args->DstRect.bottom && args->DstRect.top < args->SrcRect.bottom) {
+        status = STATUS_NOT_SUPPORTED;
+        goto done;
     }
     /* Opened and shared-primary allocations can have a fixed stride.
      * Reject an incompatible layout before DMA sizing or 2D setup can
@@ -17383,7 +17928,6 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
         context->device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
         context->device->adapter != adapter || args->NodeOrdinal != 0 ||
         args->EngineOrdinal != 0 || args->Flags.Paging ||
-        args->Flags.Flip || args->Flags.FlipWithNoWait ||
         args->DmaBufferSubmissionEndOffset <=
             args->DmaBufferSubmissionStartOffset ||
         args->DmaBufferSubmissionStartOffset % sizeof(ULONG) != 0 ||
@@ -17417,17 +17961,26 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
 #endif
     const BOOLEAN d16 = (OSVGPU_INTERNAL_D16_UPLOAD || OSVGPU_INTERNAL_D16_READBACK) &&
         dma_private->reserved == OSVGPU_WDDM_D16_KIND;
+    const BOOLEAN redirected = OSVGPU_INTERNAL_D3D12 &&
+        dma_private->reserved == OSVGPU_WDDM_REDIRECTED_KIND &&
+        (args->Flags.Present || args->Flags.RedirectedPresent || args->Flags.Flip) &&
+        args->DmaBufferSubmissionStartOffset == 0 &&
+        args->DmaBufferPrivateDataSubmissionStartOffset == 0 &&
+        args->DmaBufferPrivateDataSubmissionEndOffset >= sizeof(*dma_private) &&
+        args->DmaBufferPrivateDataSubmissionEndOffset <= args->DmaBufferPrivateDataSize &&
+        dma_private->dma_bytes == 4 * sizeof(ULONG) && !dma_private->has_textures;
     if (dma_private->magic != OSVGPU_WDDM_DMA_PRIVATE_MAGIC ||
         dma_private->size != sizeof(*dma_private) ||
+        (!redirected && (args->Flags.Flip || args->Flags.FlipWithNoWait)) ||
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
-        (!compute && !buffer_copy && !resolve && !d16 && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
+        (!redirected && !compute && !buffer_copy && !resolve && !d16 && dma_private->reserved > OSVGPU_WDDM_CLEAR_REFERENCE_KIND) ||
 #else
-        (!compute && !buffer_copy && !resolve && !d16 && dma_private->reserved > 1) ||
+        (!redirected && !compute && !buffer_copy && !resolve && !d16 && dma_private->reserved > 1) ||
 #endif
         dma_private->has_textures > 1 ||
         (dma_private->has_textures && (dma_private->reserved || !adapter->texture_backing ||
          !NT_SUCCESS(adapter->texture_backing_status))) ||
-        ((args->Flags.Present || args->Flags.RedirectedPresent) && dma_private->reserved != 1) ||
+        (!redirected && (args->Flags.Present || args->Flags.RedirectedPresent) && dma_private->reserved != 1) ||
         args->DmaBufferSubmissionEndOffset - args->DmaBufferSubmissionStartOffset !=
             dma_private->dma_bytes ||
         dma_private->dma_bytes == 0 ||
@@ -17439,6 +17992,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_submit_command(
     }
 
     const void *dma = dma_private->dma_buffer;
+#if OSVGPU_INTERNAL_D3D12
+    if (redirected) dma = osvgpu_redirected_dma;
+#endif
 #if OSVGPU_SPIRV_RENDER_PASS_ENABLED
     if (resolve) {
         if (args->DmaBufferSubmissionStartOffset != 0 ||
@@ -18517,6 +19073,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
 {
     ULONG width = 0, height = 0, format = D3DDDIFMT_X8R8G8B8;
     UINT *pitch_out = NULL;
+    ULONG texel_bytes = 4, storage_format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
     ULONG magic = OSVGPU_WDDM_STANDARD_MAGIC;
     ULONGLONG pitch, bytes;
     LONG call_number;
@@ -18577,13 +19134,22 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
         break;
     default: status = STATUS_NOT_SUPPORTED; goto done;
     }
-    if (width == 0 || height == 0 || width > MAXULONG / 4u) {
+    if ((OSVGPU_INTERNAL_DESKTOP_DUPLICATION || OSVGPU_INTERNAL_HDR_SCANOUT) &&
+        magic == OSVGPU_WDDM_PRIMARY_MAGIC && format == D3DDDIFMT_A16B16G16R16F) {
+        texel_bytes = 8;
+        storage_format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+    } else if (OSVGPU_INTERNAL_HDR_SCANOUT && magic == OSVGPU_WDDM_PRIMARY_MAGIC &&
+               format == D3DDDIFMT_A2B10G10R10) {
+        storage_format = OSVGPU_DXGI_FORMAT_RGB10A2_UNORM;
+    }
+    if (width == 0 || height == 0 || width > MAXULONG / texel_bytes) {
         status = STATUS_INVALID_PARAMETER; goto done;
     }
-    if (format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8) {
+    if (storage_format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM &&
+        format != D3DDDIFMT_A8R8G8B8 && format != D3DDDIFMT_X8R8G8B8) {
         status = STATUS_NOT_SUPPORTED; goto done;
     }
-    pitch = (ULONGLONG)width * 4u;
+    pitch = (ULONGLONG)width * texel_bytes;
     /* Shadow, staging and GDI surfaces report their pitch to Dxgkrnl.
      * Use the 2D engine's linear pitch alignment for their backing. */
     if (pitch_out != NULL)
@@ -18607,7 +19173,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_get_standard_allocation_driver_data(
         desc->width = width;
         desc->height = height;
         desc->pitch = (ULONG)pitch;
-        desc->format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+        desc->format = storage_format;
         desc->allocation_bytes = (ULONG)bytes;
         if (pitch_out != NULL) *pitch_out = (UINT)pitch;
     }
@@ -19283,6 +19849,9 @@ NTSTATUS NTAPI DriverEntry(
     initialization.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 =
         osvgpu_wddm_set_source_address_mpo3;
     initialization.DxgkDdiCommitVidPn = osvgpu_wddm_commit_vidpn;
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+    initialization.DxgkDdiSetTargetAdjustedColorimetry = osvgpu_wddm_set_target_colorimetry;
+#endif
     initialization.DxgkDdiUpdateActiveVidPnPresentPath =
         osvgpu_wddm_update_active_vidpn_present_path;
     initialization.DxgkDdiRecommendMonitorModes =

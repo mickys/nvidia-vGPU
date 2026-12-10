@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-fl11-u7"
+program = "test_d3d11_compute_square.exe"
+profile = "d3d11-fl11-trial"
+session = "interactive"
+reference = "warp"
+reference_args = ["--warp", "--fl11-u7"]
+compare = ["^compute square mismatches=0/256$"]
+legacy_exit_line = false
+precondition = "desktop"
+args = ["--fl11-u7"]
+expected_exit = 0
+timeout_s = 150
+risk = "kernel-submit"
+judged = ["^compute square mismatches=0/256$"]
+cards = [631]
+cold = false
+steps = []
+collectors = []

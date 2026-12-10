@@ -2,26 +2,29 @@
  * Compilation by itself is not evidence of GPU shader execution. */
 #define OSVGPU_SHADER_HANDLE_MAGIC 0x5347564fu
 #define OSVGPU_SHADER_MAX_SIGNATURES 128u
-#define OSVGPU_SO_MAX_DECLARATIONS 64u
+#define OSVGPU_SO_MAX_DECLARATIONS 128u
 struct osvgpu_umd_shader {
     UINT magic;
     osvgpu_umd_device *device;
     D3D10DDI_HRTSHADER runtime_shader;
     UINT stage;
     UINT dwords;
+    UINT compute_local_x, compute_uav_slot;
     HRESULT native_status;
     struct osvgpu_compiled_program program;
     uint32_t array_mask[4];
     uint32_t cube_mask[4];
     uint32_t texture_1d_mask[4];
     BOOL scene_pairs;
+    BOOL triangle_passthrough;
     osvgpu_umd_resource program_resource;
 #ifdef OSVGPU_TEST_INLINE_GEOMETRY_PROGRAMS
     BOOL driver_owned_program;
 #endif
     osvgpu_umd_shader *next;
     D3D10DDIARG_STAGE_IO_SIGNATURES signatures;
-    UINT so_stride;
+    UINT so_stride[4];
+    BOOL so_no_raster;
     UINT so_count;
     D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY so_entries[OSVGPU_SO_MAX_DECLARATIONS];
 #if OSVGPU_INTERNAL_D3D11_DDI
@@ -30,104 +33,13 @@ struct osvgpu_umd_shader {
     UINT code[];
 };
 
-/* The compiler's Mesa makes a scratch file in the temporary directory for
- * every compile (u_memstream_open: GetTempPathA, GetTempFileNameA, fopen) and
- * fails the compile when it cannot. A sandboxed or low-integrity process, such
- * as a browser's GPU process, cannot write there, so every shader failed and
- * the device was reported removed (card #586). The file only receives debug
- * text that is never read back in this build. When Windows cannot make it,
- * name the null device, which any process may open. */
-static UINT (WINAPI *osvgpu_real_temp_file_name)(LPCSTR, LPCSTR, UINT, LPSTR);
+#include "osvgpu_umd_compiler_loader.inc"
 
-static UINT WINAPI osvgpu_compiler_temp_file_name(LPCSTR directory, LPCSTR prefix,
-    UINT unique, LPSTR name)
-{
-    const UINT made = osvgpu_real_temp_file_name(directory, prefix, unique, name);
-    if (made != 0 || name == NULL)
-        return made;
-    memcpy(name, "NUL", sizeof("NUL"));
-    return 1;
-}
-
-/* Points the compiler module's import of GetTempFileNameA at the function
- * above. Pin the UMD as well as the compiler so the import target and its
- * saved function pointer survive device destruction and UMD release. */
-static void osvgpu_redirect_compiler_scratch(HMODULE module)
-{
-    static SRWLOCK lock = SRWLOCK_INIT;
-    BYTE *base = (BYTE *)module;
-    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
-    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-    FARPROC real = kernel ? GetProcAddress(kernel, "GetTempFileNameA") : NULL;
-    if (real == NULL || dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return;
-    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-    const IMAGE_DATA_DIRECTORY *imports =
-        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (nt->Signature != IMAGE_NT_SIGNATURE || imports->VirtualAddress == 0)
-        return;
-    AcquireSRWLockExclusive(&lock);
-    for (const IMAGE_IMPORT_DESCRIPTOR *entry =
-            (const IMAGE_IMPORT_DESCRIPTOR *)(base + imports->VirtualAddress);
-        entry->Name != 0; ++entry) {
-        if (_stricmp((const char *)(base + entry->Name), "KERNEL32.dll") != 0)
-            continue;
-        for (IMAGE_THUNK_DATA *thunk = (IMAGE_THUNK_DATA *)(base + entry->FirstThunk);
-            thunk->u1.Function != 0; ++thunk) {
-            DWORD protection;
-            HMODULE owner;
-            if ((FARPROC)(ULONG_PTR)thunk->u1.Function != real)
-                continue;
-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                    GET_MODULE_HANDLE_EX_FLAG_PIN,
-                    (LPCWSTR)(ULONG_PTR)&osvgpu_compiler_temp_file_name, &owner) &&
-                VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
-                    PAGE_READWRITE, &protection)) {
-                memcpy(&osvgpu_real_temp_file_name, &real, sizeof(real));
-                thunk->u1.Function = (ULONG_PTR)osvgpu_compiler_temp_file_name;
-                (void)VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
-                    protection, &protection);
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&lock);
-}
-
-/* Resolve only beside this UMD in its installed package. Never search the
- * application directory or PATH for a shader compiler dependency. */
 static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
 {
-    static const WCHAR name[] = L"osvgpu-shader-compiler.dll";
-    const DWORD capacity = 32768;
-    HMODULE owner = NULL;
-    WCHAR *path;
-    DWORD length, directory = 0;
-    HRESULT status = E_FAIL;
     if (device->compiler_attempted) return device->compiler_status;
-    path = HeapAlloc(GetProcessHeap(), 0, capacity * sizeof(WCHAR));
-    if (path == NULL) return E_OUTOFMEMORY;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)(ULONG_PTR)&osvgpu_load_compiler, &owner)) {
-        status = HRESULT_FROM_WIN32(GetLastError()); goto done;
-    }
-    length = GetModuleFileNameW(owner, path, capacity);
-    if (!length) {
-        status = HRESULT_FROM_WIN32(GetLastError()); goto done;
-    }
-    if (length >= capacity) {
-        status = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); goto done;
-    }
-    for (DWORD i = 0; i < length; ++i) if (path[i] == L'\\') directory = i + 1;
-    if (!directory || directory + sizeof(name) / sizeof(name[0]) > capacity) {
-        status = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); goto done;
-    }
-    memcpy(path + directory, name, sizeof(name));
-    device->compiler_module = LoadLibraryExW(path, NULL,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (device->compiler_module == NULL) {
-        status = HRESULT_FROM_WIN32(GetLastError()); goto done;
-    }
+    HRESULT status = osvgpu_open_compiler(&device->compiler_module);
+    if (FAILED(status)) goto done;
     FARPROC proc = GetProcAddress(device->compiler_module, "osvgpu_compiler_compile");
     memcpy(&device->compile_native, &proc, sizeof(device->compile_native));
     proc = GetProcAddress(device->compiler_module, "osvgpu_compiler_free");
@@ -152,7 +64,6 @@ static HRESULT osvgpu_load_compiler(osvgpu_umd_device *device)
         (LPCWSTR)(ULONG_PTR)device->compile_native, &pinned);
     status = S_OK;
 done:
-    HeapFree(GetProcessHeap(), 0, path);
     if (status == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY))
         status = E_OUTOFMEMORY;
     /* Retry memory exhaustion. Cache successful loads and durable package
@@ -295,6 +206,8 @@ static HRESULT osvgpu_release_internal_buffer(osvgpu_umd_resource *resource)
 static HRESULT osvgpu_release_shader_allocation(osvgpu_umd_shader *shader)
 { return osvgpu_release_internal_buffer(&shader->program_resource); }
 
+/* A scheduler-tracked scratch allocation shared by counted draws on this
+ * device. The blocking read lock retires each GPU write before reuse. */
 static HRESULT osvgpu_get_zero_cbuf(osvgpu_umd_device *device,osvgpu_umd_resource **out)
 {
     if(device->zero_cbuf){
@@ -537,27 +450,20 @@ static void osvgpu_shader_error_at(osvgpu_umd_device *device, HRESULT status,
 #define osvgpu_shader_error(device) \
     osvgpu_shader_error_at((device), D3DDDIERR_DEVICEREMOVED, __FILE__, __LINE__)
 
-static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
+static void osvgpu_init_shader(osvgpu_umd_device *device, SIZE_T size, CONST UINT *code,
     D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime_shader,
     CONST D3D10DDIARG_STAGE_IO_SIGNATURES *io, UINT stage)
 {
-    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
     osvgpu_umd_shader *shader = (osvgpu_umd_shader *)shader_handle.pDrvPrivate;
-    SIZE_T size = osvgpu_calc_shader_size(handle, code, io);
     D3D10DDIARG_SIGNATURE_ENTRY *entries;
-    if (device == NULL || shader == NULL || size == (SIZE_T)-1 ||
-        (code[0] >> 16) != stage) {
-        osvgpu_shader_error(device);
-        return;
-    }
     memset(shader, 0, size);
     shader->magic = OSVGPU_SHADER_HANDLE_MAGIC;
     shader->device = device;
     shader->runtime_shader = runtime_shader;
     shader->stage = stage;
-    shader->dwords = code[1];
+    shader->dwords = code ? code[1] : 0;
     shader->native_status = E_PENDING;
-    memcpy(shader->code, code, shader->dwords * sizeof(UINT));
+    if (code) memcpy(shader->code, code, shader->dwords * sizeof(UINT));
     entries = (D3D10DDIARG_SIGNATURE_ENTRY *)(shader->code + shader->dwords);
     if (io != NULL) {
         shader->signatures.NumInputSignatureEntries = io->NumInputSignatureEntries;
@@ -572,7 +478,40 @@ static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
             memcpy(entries, io->pOutputSignature,
                 io->NumOutputSignatureEntries * sizeof(*entries));
     }
-    osvgpu_compile_owned_shader(shader);
+}
+
+static void osvgpu_create_shader(D3D10DDI_HDEVICE handle, CONST UINT *code,
+    D3D10DDI_HSHADER shader_handle, D3D10DDI_HRTSHADER runtime_shader,
+    CONST D3D10DDIARG_STAGE_IO_SIGNATURES *io, UINT stage)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    osvgpu_umd_shader *shader = (osvgpu_umd_shader *)shader_handle.pDrvPrivate;
+    SIZE_T size = osvgpu_calc_shader_size(handle, code, io);
+    if (device == NULL || shader == NULL || size == (SIZE_T)-1 ||
+        (code[0] >> 16) != stage) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    osvgpu_init_shader(device, size, code, shader_handle, runtime_shader, io, stage);
+    if (stage == OSVGPU_SHADER_GEOMETRY &&
+#if OSVGPU_INTERNAL_GEOMETRY_DRAW
+        !device->qualify_geometry_draw &&
+#endif
+        io &&
+        io->NumOutputSignatureEntries && io->NumInputSignatureEntries == io->NumOutputSignatureEntries) {
+        uint8_t masks[32] = {0};
+        BOOL matched = TRUE;
+        for (UINT i = 0; i < io->NumOutputSignatureEntries; ++i) {
+            const D3D10DDIARG_SIGNATURE_ENTRY *in = &io->pInputSignature[i], *out = &io->pOutputSignature[i];
+            if (in->Register != out->Register || in->Mask != out->Mask || in->SystemValue != out->SystemValue ||
+                out->Register >= 32 || masks[out->Register]) { matched = FALSE; break; }
+            masks[out->Register] = out->Mask;
+        }
+        shader->triangle_passthrough = matched && osvgpu_triangle_passthrough(code, shader->dwords, masks);
+    }
+    if (shader->triangle_passthrough) shader->native_status = S_OK;
+    else osvgpu_compile_owned_shader(shader);
+
     if (FAILED(shader->native_status)) {
         const HRESULT cause = shader->native_status;
         /* The DDI can only say out of memory or device removed. */
@@ -668,10 +607,10 @@ static void osvgpu_11_create_tessellation_shader(D3D10DDI_HDEVICE handle, CONST 
     shader->device = device;
     shader->runtime_shader = runtime_shader;
     shader->stage = stage;
-    shader->dwords = code[1];
+    shader->dwords = code ? code[1] : 0;
     /* The eventual draw path compiles the two stages together. */
     shader->native_status = E_PENDING;
-    memcpy(shader->code, code, shader->dwords * sizeof(*code));
+    if (code) memcpy(shader->code, code, shader->dwords * sizeof(*code));
     if (io) {
         D3D10DDIARG_SIGNATURE_ENTRY *next =
             (D3D10DDIARG_SIGNATURE_ENTRY *)(shader->code + shader->dwords);
@@ -707,8 +646,9 @@ static void APIENTRY osvgpu_11_create_domain_shader(D3D10DDI_HDEVICE handle, CON
 }
 #endif
 
-/* Keep these typed callbacks internal until a draw packet can capture shader
- * output. Validation and ownership are prerequisites, not capture support. */
+#if !OSVGPU_INTERNAL_STREAM_OUTPUT
+/* Validate and retain stream-output declarations during shader creation.
+ * Draw admission checks the shader pair and bound stream targets. */
 static BOOL osvgpu_validate_so_decl_10(
     const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
     const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
@@ -718,6 +658,13 @@ static BOOL osvgpu_validate_so_decl_10(
         args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS ||
         !args->StreamOutputStrideInBytes || args->StreamOutputStrideInBytes > 2048 ||
         (args->StreamOutputStrideInBytes & 3))
+        return FALSE;
+    /* The implemented stream-capture path writes one float4 POSITION.
+     * Reject other declarations before any shader allocation or compilation. */
+    if (args->NumEntries != 1 || args->StreamOutputStrideInBytes != 16 ||
+        args->pOutputStreamDecl[0].OutputSlot || args->pOutputStreamDecl[0].RegisterIndex ||
+        args->pOutputStreamDecl[0].RegisterMask != 15 ||
+        io->NumOutputSignatureEntries > OSVGPU_SHADER_MAX_SIGNATURES)
         return FALSE;
     UINT masks[4][32] = {{0}}, bytes[4] = {0};
     for (UINT i = 0; i < args->NumEntries; ++i) {
@@ -767,7 +714,7 @@ static void APIENTRY osvgpu_create_gs_so_10(D3D10DDI_HDEVICE handle,
         OSVGPU_SHADER_GEOMETRY);
     osvgpu_umd_shader *shader = shader_handle.pDrvPrivate;
     if (shader && shader->magic == OSVGPU_SHADER_HANDLE_MAGIC && shader->device == device) {
-        shader->so_stride = args->StreamOutputStrideInBytes;
+        shader->so_stride[0] = args->StreamOutputStrideInBytes;
         shader->so_count = args->NumEntries;
         memcpy(shader->so_entries, args->pOutputStreamDecl,
             args->NumEntries * sizeof(shader->so_entries[0]));
@@ -784,7 +731,7 @@ static BOOL osvgpu_translate_so_decl_11(
     if (!args || !args->pOutputStreamDecl || !args->BufferStridesInBytes ||
         !args->NumEntries || args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS ||
         args->NumStrides != 1 ||
-        (args->RasterizedStream != 0 && args->RasterizedStream != UINT_MAX))
+        args->RasterizedStream != 0)
         return FALSE;
     for (UINT i = 0; i < args->NumEntries; ++i) {
         const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entry =
@@ -823,6 +770,161 @@ static __attribute__((unused)) void APIENTRY osvgpu_create_gs_so_11(D3D10DDI_HDE
     osvgpu_create_gs_so_10(handle, &legacy, shader, runtime, io);
 }
 
+#else
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+#include "osvgpu_umd_so_shader.inc"
+#endif
+
+typedef struct {
+    const UINT *code;
+    UINT count, stride[4];
+    BOOL no_raster;
+    D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY entries[OSVGPU_SO_MAX_DECLARATIONS];
+} osvgpu_so_decl;
+
+static BOOL osvgpu_so_layout(osvgpu_so_decl *decl,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io, BOOL legacy)
+{
+    UINT bytes[4] = {0}, seen[32] = {0};
+    UINT total_bytes = 0;
+    if (!io || !io->pOutputSignature || io->NumOutputSignatureEntries > OSVGPU_SHADER_MAX_SIGNATURES)
+        return FALSE;
+    for (UINT i = 0; i < decl->count; ++i) {
+        const D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entry = &decl->entries[i];
+        if (entry->OutputSlot >= 4 || !entry->RegisterMask || (entry->RegisterMask & ~15u))
+            return FALSE;
+        if (entry->RegisterIndex != UINT_MAX) {
+            UINT mask = 0;
+            if (entry->RegisterIndex >= 32) return FALSE;
+            for (UINT j = 0; j < io->NumOutputSignatureEntries; ++j)
+                if (io->pOutputSignature[j].Register == entry->RegisterIndex)
+                    mask |= io->pOutputSignature[j].Mask;
+            if (entry->RegisterMask & (~mask | seen[entry->RegisterIndex])) return FALSE;
+            seen[entry->RegisterIndex] |= entry->RegisterMask;
+        }
+        for (UINT c = 0; c < 4; ++c)
+            if (entry->RegisterMask & (1u << c)) bytes[entry->OutputSlot] += 4;
+    }
+    for (UINT i = 0; i < 4; ++i) {
+        if (legacy && (!decl->stride[i] || i != 0)) decl->stride[i] = bytes[i];
+        if (!bytes[i]) decl->stride[i] = 0;
+        total_bytes += bytes[i];
+        if (decl->stride[i] > 2048 || (decl->stride[i] & 3) || bytes[i] > decl->stride[i])
+            return FALSE;
+    }
+    return total_bytes <= 128 * sizeof(UINT);
+}
+
+static BOOL osvgpu_so_decl_10(osvgpu_so_decl *decl,
+    const D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (!args || !args->pOutputStreamDecl || !args->NumEntries ||
+        args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS) return FALSE;
+    decl->code = args->pShaderCode;
+    decl->count = args->NumEntries;
+    decl->stride[0] = args->StreamOutputStrideInBytes;
+    memcpy(decl->entries, args->pOutputStreamDecl, decl->count * sizeof(decl->entries[0]));
+    return osvgpu_so_layout(decl, io, TRUE);
+}
+
+static BOOL osvgpu_so_decl_11(osvgpu_so_decl *decl,
+    const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (!args || !args->pOutputStreamDecl || !args->BufferStridesInBytes ||
+        !args->NumEntries || args->NumEntries > OSVGPU_SO_MAX_DECLARATIONS ||
+        !args->NumStrides || args->NumStrides > 4 ||
+        (args->RasterizedStream != 0 && args->RasterizedStream != UINT_MAX))
+        return FALSE;
+    decl->code = args->pShaderCode;
+    decl->count = args->NumEntries;
+    decl->no_raster = args->RasterizedStream == UINT_MAX;
+    memcpy(decl->stride, args->BufferStridesInBytes, args->NumStrides * sizeof(UINT));
+    for (UINT i = 0; i < decl->count; ++i) {
+        const D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY *entry = &args->pOutputStreamDecl[i];
+        if (entry->Stream || entry->OutputSlot >= args->NumStrides) return FALSE;
+        decl->entries[i] = (D3D10DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY){
+            entry->OutputSlot, entry->RegisterIndex, entry->RegisterMask};
+    }
+    return osvgpu_so_layout(decl, io, FALSE);
+}
+
+static SIZE_T osvgpu_so_size(D3D10DDI_HDEVICE handle, const osvgpu_so_decl *decl,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (!decl->code) {
+        if (!osvgpu_device_from_handle(handle) || io->NumInputSignatureEntries ||
+            !OSVGPU_INTERNAL_STREAM_OUTPUT) return OSVGPU_REFUSED_SIZE;
+        return sizeof(osvgpu_umd_shader) +
+            io->NumOutputSignatureEntries * sizeof(D3D10DDIARG_SIGNATURE_ENTRY);
+    }
+    if ((decl->code[0] >> 16) != OSVGPU_SHADER_GEOMETRY) return OSVGPU_REFUSED_SIZE;
+    const SIZE_T size = osvgpu_calc_shader_size(handle, decl->code, io);
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (size != (SIZE_T)-1) {
+        const osvgpu_so_registers input[3] = {0};
+        osvgpu_so_machine machine = {.input = input, .input_vertices = 3};
+        if (!osvgpu_so_execute(decl->code, &machine) ||
+            machine.input_primitive < 1 || machine.input_primitive > 3 ||
+            (machine.output_topology != 1 && machine.output_topology != 3 &&
+             machine.output_topology != 5))
+            return OSVGPU_REFUSED_SIZE;
+    }
+#endif
+    return size;
+}
+
+static void osvgpu_so_create(D3D10DDI_HDEVICE handle, const osvgpu_so_decl *decl,
+    D3D10DDI_HSHADER out, D3D10DDI_HRTSHADER runtime,
+    const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    const SIZE_T size = osvgpu_so_size(handle, decl, io);
+    if (!out.pDrvPrivate || size == (SIZE_T)-1) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    if (OSVGPU_INTERNAL_STREAM_OUTPUT) {
+        osvgpu_init_shader(device, size, decl->code, out, runtime, io, OSVGPU_SHADER_GEOMETRY);
+        osvgpu_umd_shader *shader = out.pDrvPrivate;
+        shader->next = device->shader_list;
+        device->shader_list = shader;
+    } else {
+        osvgpu_create_shader(handle, decl->code, out, runtime, io, OSVGPU_SHADER_GEOMETRY);
+    }
+    osvgpu_umd_shader *shader = out.pDrvPrivate;
+    if (shader->magic != OSVGPU_SHADER_HANDLE_MAGIC) return;
+    memcpy(shader->so_stride, decl->stride, sizeof(shader->so_stride));
+    memcpy(shader->so_entries, decl->entries, decl->count * sizeof(decl->entries[0]));
+    shader->so_no_raster = decl->no_raster;
+    shader->so_count = decl->count;
+}
+
+#define OSVGPU_SO_CALLBACKS(version, arg_type) \
+static __attribute__((unused)) SIZE_T APIENTRY osvgpu_calc_gs_so_##version( \
+    D3D10DDI_HDEVICE handle, const arg_type *args, const D3D10DDIARG_STAGE_IO_SIGNATURES *io) \
+{ \
+    osvgpu_so_decl decl = {0}; \
+    return osvgpu_so_decl_##version(&decl, args, io) ? \
+        osvgpu_so_size(handle, &decl, io) : OSVGPU_REFUSED_SIZE; \
+} \
+static __attribute__((unused)) void APIENTRY osvgpu_create_gs_so_##version( \
+    D3D10DDI_HDEVICE handle, const arg_type *args, D3D10DDI_HSHADER out, \
+    D3D10DDI_HRTSHADER runtime, const D3D10DDIARG_STAGE_IO_SIGNATURES *io) \
+{ \
+    osvgpu_so_decl decl = {0}; \
+    if (osvgpu_so_decl_##version(&decl, args, io)) \
+        osvgpu_so_create(handle, &decl, out, runtime, io); \
+    else \
+        osvgpu_shader_error(osvgpu_device_from_handle(handle)); \
+}
+OSVGPU_SO_CALLBACKS(10, D3D10DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)
+OSVGPU_SO_CALLBACKS(11, D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT)
+#undef OSVGPU_SO_CALLBACKS
+
+#endif
+
 static void osvgpu_bind_shader(D3D10DDI_HDEVICE handle,
     D3D10DDI_HSHADER shader_handle, UINT stage)
 {
@@ -843,6 +945,18 @@ OSVGPU_BIND_SHADER(osvgpu_bind_vs, OSVGPU_SHADER_VERTEX)
 OSVGPU_BIND_SHADER(osvgpu_bind_ps, OSVGPU_SHADER_PIXEL)
 OSVGPU_BIND_SHADER(osvgpu_bind_gs, OSVGPU_SHADER_GEOMETRY)
 #if OSVGPU_INTERNAL_D3D11_DDI
+/* A runtime can use the interface-aware setter for an ordinary shader. */
+#define OSVGPU_BIND_WITH_IFACES(name, stage) \
+static void APIENTRY name(D3D10DDI_HDEVICE device, D3D10DDI_HSHADER shader, UINT count, \
+    CONST UINT *instances, CONST D3D11DDIARG_POINTERDATA *data) \
+{ \
+    (void)instances; (void)data; \
+    if (count) osvgpu_shader_error(osvgpu_device_from_handle(device)); \
+    else osvgpu_bind_shader(device, shader, stage); \
+}
+OSVGPU_BIND_WITH_IFACES(osvgpu_bind_vs_with_ifaces, OSVGPU_SHADER_VERTEX)
+OSVGPU_BIND_WITH_IFACES(osvgpu_bind_ps_with_ifaces, OSVGPU_SHADER_PIXEL)
+#undef OSVGPU_BIND_WITH_IFACES
 OSVGPU_BIND_SHADER(osvgpu_bind_hs, OSVGPU_UMD_STAGE_HULL)
 OSVGPU_BIND_SHADER(osvgpu_bind_ds, OSVGPU_UMD_STAGE_DOMAIN)
 #endif

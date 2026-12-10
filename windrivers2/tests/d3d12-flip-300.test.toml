@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d12-flip-300"
+program = "d3d12_flip_300.exe"
+profile = "d3d12-probe"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+expected_exit = 0
+legacy_exit_line = true
+timeout_s = 90
+risk = "kernel-submit"
+judged = ["^RESULT flip300 PASS presented=300 .* present_errors=0 occluded=0 buffers=2 sync=1$"]
+cards = [594]
+cold = false
+steps = []
+collectors = []

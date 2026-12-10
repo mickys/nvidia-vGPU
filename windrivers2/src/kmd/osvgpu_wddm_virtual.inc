@@ -338,9 +338,12 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
         context->virtual_process == NULL || args->NodeOrdinal != 0 ||
         args->EngineOrdinal != 0)
         return OSVGPU_VIRTUAL_REFUSE_CONTEXT;
-    if (args->Flags.Paging || args->Flags.Present ||
-        args->Flags.RedirectedPresent || args->Flags.Flip ||
-        args->Flags.FlipWithNoWait)
+    BOOLEAN redirected = FALSE;
+#if OSVGPU_INTERNAL_D3D12
+    redirected = osvgpu_wddm_is_redirected_virtual_submit(args);
+#endif
+    if (args->Flags.Paging || (!redirected && (args->Flags.Present ||
+        args->Flags.RedirectedPresent || args->Flags.Flip || args->Flags.FlipWithNoWait)))
         return OSVGPU_VIRTUAL_REFUSE_FLAGS;
     if (!adapter->graphics_accepting_submissions)
         return OSVGPU_VIRTUAL_REFUSE_CLOSED;
@@ -357,7 +360,7 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
         return OSVGPU_VIRTUAL_REFUSE_SPACE;
     osvgpu_nvumd_submit_entry commands[OSVGPU_WDDM_NVUMD_MAX_ENTRIES] = {{
         .address = args->DmaBufferVirtualAddress,
-        .bytes = args->Flags.NullRendering ? 0 : args->DmaBufferSize,
+        .bytes = (redirected || args->Flags.NullRendering) ? 0 : args->DmaBufferSize,
     }};
     ULONG count = 1;
     BOOLEAN nvumd = FALSE;

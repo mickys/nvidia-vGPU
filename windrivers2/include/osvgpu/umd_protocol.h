@@ -19,6 +19,22 @@
 
 #define OSVGPU_UMD_ADAPTER_INFO_MAGIC 0x4147564fu
 #define OSVGPU_UMD_ADAPTER_INFO_VERSION 1u
+
+#ifndef OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+#define OSVGPU_INTERNAL_DESKTOP_DUPLICATION 0
+#endif
+
+#ifndef OSVGPU_INTERNAL_HDR_SCANOUT
+#define OSVGPU_INTERNAL_HDR_SCANOUT 0
+#endif
+
+static inline int osvgpu_hdr_scanout_format(uint32_t format)
+{
+    return OSVGPU_INTERNAL_HDR_SCANOUT &&
+        (format == OSVGPU_DXGI_FORMAT_RGB10A2_UNORM ||
+         format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT);
+}
+
 /* Private single-sample alpha-to-coverage draw commands. */
 #define OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X 0x08000000u
 #ifndef OSVGPU_INTERNAL_ALPHA_COVERAGE_1X
@@ -144,8 +160,35 @@
 #define OSVGPU_UMD_RESOURCE_D24S8_4X OSVGPU_UMD_RESOURCE_DEPTH_4X
 /* Typed RGBA8, one level and layer, 4 samples at quality index zero. */
 #define OSVGPU_UMD_RESOURCE_RGBA8_4X 8u
+#define OSVGPU_UMD_RESOURCE_COLOR_8X 0x00400000u
+#define OSVGPU_UMD_RESOURCE_DEPTH_8X 0x00800000u
+static inline uint32_t osvgpu_color_samples(uint32_t flags)
+{
+    return flags == OSVGPU_UMD_RESOURCE_COLOR_8X ? 8u :
+        flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 4u : 1u;
+}
+static inline uint32_t osvgpu_depth_samples(uint32_t flags)
+{
+    return flags == OSVGPU_UMD_RESOURCE_DEPTH_8X ? 8u :
+        flags == OSVGPU_UMD_RESOURCE_DEPTH_4X ? 4u : 1u;
+}
+static inline uint32_t osvgpu_msaa_width_scale(uint32_t samples)
+{
+    return samples == 8 ? 4u : samples == 4 ? 2u : 1u;
+}
+static inline uint32_t osvgpu_msaa_height_scale(uint32_t samples)
+{
+    return samples > 1 ? 2u : 1u;
+}
+static inline uint32_t osvgpu_c997_msaa_mode(uint32_t samples)
+{
+    return samples == 8 ? 4u : samples == 4 ? 2u : 0u; /* 4X2_D3D, 2X2, 1X1 */
+}
 #ifndef OSVGPU_INTERNAL_RGBA8_4X
 #define OSVGPU_INTERNAL_RGBA8_4X 0
+#endif
+#ifndef OSVGPU_INTERNAL_D3D_MSAA_EXTENDED
+#define OSVGPU_INTERNAL_D3D_MSAA_EXTENDED 0
 #endif
 /* The colour formats a 4x render target may have: RGBA8, and BGRA8 in a build
  * with the 4x qualification switch (card #140). The Vulkan 4x paths and the
@@ -153,7 +196,8 @@
 static inline int osvgpu_4x_color_format(uint32_t format)
 {
     return format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ||
-        (OSVGPU_INTERNAL_RGBA8_4X && format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM);
+        (OSVGPU_INTERNAL_RGBA8_4X && format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM) ||
+        (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED && format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT);
 }
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT_S8X24_UINT 20u
 #define OSVGPU_DXGI_FORMAT_D32_FLOAT 40u
@@ -172,6 +216,15 @@ static inline int osvgpu_4x_color_format(uint32_t format)
 #define OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB 128u
 /* Private Ada block-linear BC1 sRGB storage, two or more mips. */
 #define OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB 0x2000u
+/* Typed, single-layer block-linear BC texture. The mip field gives its levels. */
+#define OSVGPU_UMD_RESOURCE_TILED_BC 0x8000u
+#define OSVGPU_UMD_RESOURCE_TILED_BC_MASK (OSVGPU_UMD_RESOURCE_TILED_BC | \
+    OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC3)
+#define OSVGPU_UMD_RESOURCE_BC_MASK (OSVGPU_UMD_RESOURCE_TILED_BC_MASK | \
+    OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_LINEAR_BC3)
+#ifndef OSVGPU_INTERNAL_TYPED_BC
+#define OSVGPU_INTERNAL_TYPED_BC 0
+#endif
 #define OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D 0x4000u
 #define OSVGPU_UMD_FEATURE_TILED_RGBA32_1D 0x10000000u
 #ifndef OSVGPU_INTERNAL_TILED_RGBA32_1D
@@ -179,8 +232,18 @@ static inline int osvgpu_4x_color_format(uint32_t format)
 #endif
 #define OSVGPU_DXGI_FORMAT_BC1_UNORM 71u
 #define OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB 72u
+#define OSVGPU_DXGI_FORMAT_BC2_UNORM 74u
+#define OSVGPU_DXGI_FORMAT_BC2_UNORM_SRGB 75u
 #define OSVGPU_DXGI_FORMAT_BC3_UNORM 77u
 #define OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB 78u
+#define OSVGPU_DXGI_FORMAT_BC4_UNORM 80u
+#define OSVGPU_DXGI_FORMAT_BC4_SNORM 81u
+#define OSVGPU_DXGI_FORMAT_BC5_UNORM 83u
+#define OSVGPU_DXGI_FORMAT_BC5_SNORM 84u
+#define OSVGPU_DXGI_FORMAT_BC6H_UF16 95u
+#define OSVGPU_DXGI_FORMAT_BC6H_SF16 96u
+#define OSVGPU_DXGI_FORMAT_BC7_UNORM 98u
+#define OSVGPU_DXGI_FORMAT_BC7_UNORM_SRGB 99u
 #define OSVGPU_UMD_RESOURCE_LAYER_SHIFT 16u
 #define OSVGPU_UMD_RESOURCE_LAYER_MASK 0x003f0000u
 #define OSVGPU_UMD_MAX_ARRAY_SUBRESOURCES 32u
@@ -347,6 +410,16 @@ _Static_assert(sizeof(osvgpu_umd_resource_desc) == 56,
                "UMD resource allocation ABI");
 #endif
 
+#define OSVGPU_UMD_FEATURE3_VERTEX_INDEX_DRAW 0x00000100u
+/* Linear, section-backed RGBA16F shared resources. */
+#define OSVGPU_UMD_FEATURE4_TYPED_BC 0x00000002u
+#define OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED 0x00000004u
+#define OSVGPU_UMD_FEATURE4_SHARED_RGBA16F 0x00000001u
+#define OSVGPU_UMD_FEATURE4_D3D11_COMPUTE 0x00000008u
+#ifndef OSVGPU_INTERNAL_WGC_SHARED_RGBA16F
+#define OSVGPU_INTERNAL_WGC_SHARED_RGBA16F 0
+#endif
+
 #define OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET 0x00000200u
 #define OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET 0x00002000u
 #define OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET 0x00004000u
@@ -366,6 +439,12 @@ typedef struct osvgpu_umd_adapter_info {
     uint32_t reserved; /* Second capability word. */
     uint32_t features3; /* Third capability word. */
 } osvgpu_umd_adapter_info;
+
+/* Optional 32-byte reply. Older readers keep requesting the 24/28-byte ABI. */
+typedef struct osvgpu_umd_adapter_info_extended {
+    osvgpu_umd_adapter_info base;
+    uint32_t features4;
+} osvgpu_umd_adapter_info_extended;
 
 /* The record has two forms, both version 1. The base form is the 24 bytes
  * before features3, with size 24: a miniport built before that field writes
@@ -437,6 +516,7 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
 #define OSVGPU_INTERNAL_SPIRV_DEPTH_CLIP_CONTROL 0
 #endif
 /* Fragment textures and samplers (draw operation 43). */
+#define OSVGPU_UMD_FEATURE2_SAMPLED_D16 0x00020000u
 #define OSVGPU_UMD_FEATURE2_SPIRV_SAMPLED 0x00100000u
 
 /* Depth bias on the D16 draw: OSVGPU_WDDM_COMMAND_SPIRV_DEPTH_BIAS_DRAW. */
@@ -471,13 +551,19 @@ static inline int osvgpu_umd_adapter_info_check_size(osvgpu_umd_adapter_info *in
  * is LINEAR_COLOR_COPY on main, so this takes the free bit 0x00010000. */
 #define OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET 0x00010000u
 /* In features3. The miniport accepts OSVGPU_WDDM_COMMAND_COUNTED_DRAW, the
- * draw of a Direct3D 9 occlusion query: set in a build with the D3D9 switch. */
+ * draw of a Direct3D occlusion query. */
 #define OSVGPU_UMD_FEATURE3_COUNTED_DRAW 0x02000000u
+/* The alpha-coverage draw flag also accepts RGBA8 4x render targets. */
+#define OSVGPU_UMD_FEATURE3_ALPHA_COVERAGE_4X 0x00000800u
 #ifndef OSVGPU_INTERNAL_D3D9_HAL
 #define OSVGPU_INTERNAL_D3D9_HAL 0
 #endif
+#ifndef OSVGPU_INTERNAL_D3D_QUERIES
+#define OSVGPU_INTERNAL_D3D_QUERIES 0
+#endif
+#define OSVGPU_COUNTED_DRAW_ENABLED (OSVGPU_INTERNAL_D3D9_HAL || OSVGPU_INTERNAL_D3D_QUERIES)
 /* For #if only: the miniport builds with the packet. */
-#define OSVGPU_TIMESTAMP_PACKET_ENABLED (OSVGPU_INTERNAL_D3D9_HAL || \
+#define OSVGPU_TIMESTAMP_PACKET_ENABLED (OSVGPU_COUNTED_DRAW_ENABLED || \
     (OSVGPU_INTERNAL_VULKAN_TIMESTAMP && OSVGPU_INTERNAL_SPIRV_SUBMIT))
 /* In features3. GPU timestamps for Vulkan: OSVGPU_WDDM_COMMAND_TIMESTAMP. */
 #define OSVGPU_UMD_FEATURE3_VULKAN_TIMESTAMP 0x00000001u

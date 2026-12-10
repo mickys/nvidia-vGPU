@@ -381,7 +381,15 @@ void render_target_case(void)
 {
     const int large_buffer = OSVGPU_INTERNAL_LARGE_IMAGE_BACKING;
     const int large_render = OSVGPU_LARGE_RENDER_TARGET_ENABLED;
-    const enum backing large_target = large_render ? user_pages : rejected;
+#ifdef OSVGPU_SURFACE_MAX_BYTES
+    const int chunked = OSVGPU_INTERNAL_BIG_SURFACE;
+    const UINT chunked_limit = OSVGPU_SURFACE_MAX_BYTES;
+#else
+    const int chunked = 0;
+    const UINT chunked_limit = 64u * 1024u * 1024u;
+#endif
+    const enum backing chunked_target = chunked ? user_pages : rejected;
+    const enum backing large_target = large_render ? user_pages : chunked_target;
     const UINT MiB = 1024u * 1024u;
     osvgpu_umd_resource_desc target = {
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
@@ -399,20 +407,20 @@ void render_target_case(void)
     target.height = 4096;
     target.allocation_bytes = 64 * MiB;
     CHECK(classify(&target, sizeof(target)) == large_target);
-    target.allocation_bytes += PAGE_SIZE;
+    target.allocation_bytes = (chunked ? chunked_limit : 64 * MiB) + PAGE_SIZE;
     CHECK(classify(&target, sizeof(target)) == rejected);
-    /* Past either axis, although under 64 MiB. */
+    /* Only the chunked path accepts these shapes beyond the legacy axis limit. */
     target.width = 4097;
     target.height = 1025;
     target.pitch = 16448;
     target.allocation_bytes = 4117 * PAGE_SIZE;
-    CHECK(classify(&target, sizeof(target)) == rejected);
+    CHECK(classify(&target, sizeof(target)) == chunked_target);
     target.width = 1025;
     target.height = 4097;
     target.pitch = 4160;
     target.allocation_bytes = 4162 * PAGE_SIZE;
-    CHECK(classify(&target, sizeof(target)) == rejected);
-    /* Only RGBA8: the same large shape in another 4-byte format is refused. */
+    CHECK(classify(&target, sizeof(target)) == chunked_target);
+    /* BGRA uses the chunked path for this size. */
     target.width = 4096;
     target.height = 1024;
     target.pitch = 16384;
@@ -421,22 +429,22 @@ void render_target_case(void)
     CHECK(classify(&target, sizeof(target)) == user_pages);
     target.height = 4096;
     target.allocation_bytes = 64 * MiB;
-    CHECK(classify(&target, sizeof(target)) == rejected);
-    /* Pages the miniport would allocate itself keep the ordinary limit. */
+    CHECK(classify(&target, sizeof(target)) == chunked_target);
+    /* Chunked primaries use driver-owned pages. */
     osvgpu_wddm_primary_desc surface = {
         .magic = OSVGPU_WDDM_STANDARD_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
         .size = sizeof(surface), .width = 4096, .height = 4096, .pitch = 16384,
         .format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM
     };
-    CHECK(classify(&surface, sizeof(surface)) == rejected);
-    /* Buffers follow the large backing switch alone. */
+    CHECK(classify(&surface, sizeof(surface)) == (chunked ? driver_pages : rejected));
+    /* D3D12 texture heaps are represented as flat buffers. */
     osvgpu_umd_resource_desc buffer = {
         .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
         .size = sizeof(buffer), .width = 64 * MiB, .height = 1, .pitch = 64 * MiB,
         .flags = OSVGPU_UMD_RESOURCE_BUFFER, .allocation_bytes = 64 * MiB,
         .user_address = PAGE_SIZE
     };
-    CHECK(classify(&buffer, sizeof(buffer)) == (large_buffer ? user_pages : rejected));
+    CHECK(classify(&buffer, sizeof(buffer)) == ((large_buffer || (chunked && OSVGPU_INTERNAL_D3D12)) ? user_pages : rejected));
     /* What the memory registration step after admission can carry. */
     CHECK(!large_render || (OSVGPU_TRANSPORT_MAX_BYTES >= 64 * MiB &&
         OSVGPU_RESOURCE_PFN_TABLES * OSVGPU_PFN_TABLE_ENTRIES >= 64 * MiB / PAGE_SIZE));

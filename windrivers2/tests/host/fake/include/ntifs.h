@@ -161,10 +161,6 @@ typedef struct _PROCESSOR_NUMBER { USHORT Group; UCHAR Number, Reserved; }
 #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034L)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
-/* The native host fixtures do not supply user-mode escape buffers. */
-#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xc00000e8)
-#define MM_HIGHEST_USER_ADDRESS 0x7ffffffeffffull
-#define ProbeForRead(address, bytes, alignment) __builtin_trap()
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184L)
@@ -363,6 +359,13 @@ NTSTATUS ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TY
 #define ObDereferenceObject(o) fake_ob_dereference((PVOID)(o))
 void fake_ob_reference(PVOID object);
 void fake_ob_dereference(PVOID object);
+#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8L)
+#define STATUS_DEVICE_HARDWARE_ERROR ((NTSTATUS)0xC0000483L)
+#define MM_HIGHEST_USER_ADDRESS ((PVOID)(ULONG_PTR)0x7ffffffeffffULL)
+
+void ProbeForRead(volatile VOID *address, SIZE_T bytes, ULONG alignment);
+void ProbeForWrite(volatile VOID *address, SIZE_T bytes, ULONG alignment);
+NTSTATUS ZwFlushKey(HANDLE key);
 NTSTATUS ZwClose(HANDLE handle);
 
 /* ---- Synchronisation: spin locks, mutexes, events, waits ----------------- */

@@ -8,6 +8,11 @@ struct osvgpu_umd_compute_program {
     osvgpu_umd_device *device;
     osvgpu_umd_resource *code_resource;
     struct osvgpu_spirv_compute compute;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    osvgpu_umd_compute_program *next;
+    osvgpu_umd_resource production_code;
+    struct osvgpu_spirv_compute_profile profile;
+#endif
 };
 
 static void APIENTRY osvgpu_cs_set_uav_11(D3D10DDI_HDEVICE handle,
@@ -16,24 +21,28 @@ static void APIENTRY osvgpu_cs_set_uav_11(D3D10DDI_HDEVICE handle,
 {
     (void)initial_counts;
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    if (!device || !device->qualify_compute_prepare) return;
+    if (!device || !(device->public_compute || device->qualify_compute_prepare)) return;
     /* An empty update changes no slots; unbinding uses a NULL view in a nonempty range. */
     if (!count) return;
-    if (first || count > 1 || (count && !views)) {
+    const UINT slots = device->public_compute ? ARRAYSIZE(device->cs_uavs) : 1;
+    if (first >= slots || count > slots - first || (!device->public_compute && !views)) {
         osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
         return;
     }
-    osvgpu_umd_uav *view = count ? views[0].pDrvPrivate : NULL;
-    if (view) {
+    for (UINT i = 0; i < count; ++i) {
+        osvgpu_umd_uav *view = views ? views[i].pDrvPrivate : NULL;
+        if (!view) continue;
         osvgpu_umd_uav *owned = device->uav_list;
         while (owned && owned != view) owned = owned->next;
-        if (!owned || view->device != device || !view->resource ||
-            !view->resource->allocated || view->format != DXGI_FORMAT_R32_UINT) {
+        if (!owned || view->device != device || !view->resource || !view->resource->allocated ||
+            (device->public_compute ? view->format != DXGI_FORMAT_UNKNOWN ||
+                view->resource->structured_stride != 4 : view->format != DXGI_FORMAT_R32_UINT)) {
             osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
             return;
         }
     }
-    device->cs_uav = view;
+    for (UINT i = 0; i < count; ++i)
+        device->cs_uavs[first + i] = views ? views[i].pDrvPrivate : NULL;
 }
 
 static void APIENTRY osvgpu_cs_set_shader_11(D3D10DDI_HDEVICE handle,
@@ -54,9 +63,10 @@ static void APIENTRY osvgpu_cs_dispatch_11(D3D10DDI_HDEVICE handle,
     UINT x, UINT y, UINT z)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    if (!device || !device->qualify_compute_prepare) return;
+    /* A zero-sized grid has no work and must leave pending submissions alone. */
+    if (!device || !device->qualify_compute_prepare || !x || !y || !z) return;
     osvgpu_umd_compute_program *shader = device->cs_program;
-    osvgpu_umd_uav *view = device->cs_uav;
+    osvgpu_umd_uav *view = device->cs_uavs[0];
     osvgpu_umd_resource *code = shader ? shader->code_resource : NULL;
     osvgpu_umd_resource *storage = view ? view->resource : NULL;
     const struct osvgpu_spirv_compute *compute = shader ? &shader->compute : NULL;
@@ -119,9 +129,13 @@ static void APIENTRY osvgpu_cs_dispatch_11(D3D10DDI_HDEVICE handle,
     if (FAILED(status)) osvgpu_shader_error_at(device, status, __FILE__, __LINE__);
 }
 
+static void APIENTRY osvgpu_cs_dispatch_indirect_11(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE arguments, UINT offset);
+
 static inline void osvgpu_set_compute_prepare_callbacks_11(D3D11DDI_DEVICEFUNCS *funcs)
 {
     funcs->pfnCsSetUnorderedAccessViews = osvgpu_cs_set_uav_11;
     funcs->pfnCsSetShader = osvgpu_cs_set_shader_11;
     funcs->pfnDispatch = osvgpu_cs_dispatch_11;
+    funcs->pfnDispatchIndirect = osvgpu_cs_dispatch_indirect_11;
 }

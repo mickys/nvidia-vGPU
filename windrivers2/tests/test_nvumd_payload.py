@@ -95,11 +95,11 @@ class Payload(unittest.TestCase):
                         self.assertEqual(installed["13", name], name)
                         self.assertEqual(installed[directory, dll], dll)
                         self.assertEqual(json.loads((self.pkg / name).read_text())["ICD"]["library_path"], dll)
-                        self.assertIn(rf'HKR,,VulkanDriverName{suffix},0x00000000,"%13%\{name}"',
+                        self.assertIn(rf'HKR,,VulkanDriverName{suffix},%REG_MULTI_SZ%,"%13%\{name}"',
                                       inf["OsVgpu.Software"])
                     self.assertFalse(any("osvgpu-vulkan-x64.json" in line for line in inf["OsVgpu.Software"]))
                 else:
-                    self.assertIn(r'HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"',
+                    self.assertIn(r'HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-vulkan-x64.json"',
                                   inf["OsVgpu.Software"])
                     self.assertFalse(any(line.startswith("HKR,,VulkanDriverNameWow,") for line in regs))
                 self.assertEqual(members, expected)

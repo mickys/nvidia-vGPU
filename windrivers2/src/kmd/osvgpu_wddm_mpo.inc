@@ -49,7 +49,23 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_source_address_mpo3(
     if (adapter == NULL || args == NULL || args->VidPnSourceId != 0 ||
         (args->InputFlags.Value & ~8u) != 0 || args->PlaneCount > 1)
         return STATUS_INVALID_PARAMETER;
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+    /* A null metadata pointer leaves the virtual target's last packet intact.
+     * The OS owns the payload only for this call, so retain it by value. */
+    const DXGK_HDR_METADATA *metadata = args->pHDRMetaData;
+    if (metadata != NULL) {
+        if (metadata->Type != D3DDDI_HDR_METADATA_TYPE_NONE &&
+            metadata->Type != D3DDDI_HDR_METADATA_TYPE_HDR10)
+            return STATUS_NOT_SUPPORTED;
+        if (metadata->Type == D3DDDI_HDR_METADATA_TYPE_HDR10 &&
+            (metadata->Size != sizeof(adapter->hdr10_metadata) || metadata->pMetaData == NULL))
+            return STATUS_INVALID_PARAMETER;
+    }
+#endif
     if (args->PlaneCount == 0) {
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+        adapter->hdr10_metadata_valid = FALSE;
+#endif
         args->OutputFlags.Value = 0;
         return STATUS_SUCCESS;
     }
@@ -63,6 +79,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_source_address_mpo3(
             InterlockedIncrement(&osvgpu_wddm_mpo3_enabled_rejections);
             return status;
         }
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+        if (metadata != NULL) {
+            adapter->hdr10_metadata_valid = metadata->Type == D3DDDI_HDR_METADATA_TYPE_HDR10;
+            if (adapter->hdr10_metadata_valid)
+                RtlCopyMemory(&adapter->hdr10_metadata, metadata->pMetaData,
+                              sizeof(adapter->hdr10_metadata));
+        }
+#endif
         plane->OutputFlags.Value = 0;
         args->OutputFlags.Value = 0;
         return STATUS_SUCCESS;
@@ -76,6 +100,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_set_source_address_mpo3(
     osvgpu_wddm_primary_publish(&adapter->primary_binding, NULL, 0);
     plane->OutputFlags.Value = 0;
     args->OutputFlags.Value = 0;
+#if OSVGPU_INTERNAL_HDR_SCANOUT
+    adapter->hdr10_metadata_valid = FALSE;
+#endif
     InterlockedIncrement(&osvgpu_wddm_mpo3_disables);
     return STATUS_SUCCESS;
 }

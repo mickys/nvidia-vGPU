@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include "osvgpu/texture.h"
 #include "osvgpu/draw.h"
 #include "osvgpu/draw_batch.h"
@@ -51,6 +52,12 @@ static osvgpu_typed_color_target spirv_typed_target(const struct osvgpu_draw_all
 {
     if (a->flags != (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)))
         return (osvgpu_typed_color_target){0, 0, 0};
+#if OSVGPU_INTERNAL_D3D12
+    if (a->format == OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET)
+        return osvgpu_color_target_32bit(a->format);
+    if (a->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
+        return osvgpu_color_target_16bit(a->format);
+#endif
     const osvgpu_typed_color_target typed = OSVGPU_SPIRV_OPTIMAL_16BIT_TARGET_ENABLED ?
         osvgpu_color_target_16bit(a->format) : (osvgpu_typed_color_target){0, 0, 0};
     if (typed.method) return typed;
@@ -70,15 +77,18 @@ static int color_target(const struct osvgpu_draw_allocation *a)
     const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS |
         (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
     const uint32_t typed_bytes = spirv_typed_target(a).texel_bytes;
+
     const uint32_t texel_bytes = typed_bytes ? typed_bytes : osvgpu_color_texel_bytes(
         spirv_optimal_rgba8_target(a) ? osvgpu_rgba8_storage_format(a->format) : a->format);
     if (!mapped(a) || !a->width || !a->height || a->width > 65535 ||
         a->height > 65535 || !texel_bytes)
         return 0;
-    if (a->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
-        return osvgpu_4x_color_format(a->format) &&
-            a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
-            osvgpu_rgba8_4x_backing_matches(a->width, a->height, a->pitch, (uint32_t)a->bytes);
+    const uint32_t samples = osvgpu_color_samples(a->flags);
+    if (samples > 1)
+        return (samples == 4 || OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) &&
+            osvgpu_4x_color_format(a->format) && a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
+            osvgpu_color_msaa_backing_matches(a->format, a->width, a->height, a->pitch,
+                (uint32_t)a->bytes, samples);
     if (a->flags == tiled) {
         struct osvgpu_mip_layout layout;
         return a->bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
@@ -88,6 +98,32 @@ static int color_target(const struct osvgpu_draw_allocation *a)
     return texel_bytes == 4 && !a->flags &&
         !(a->pitch % 128) && a->pitch >= (uint64_t)a->width * texel_bytes &&
         (uint64_t)a->pitch*a->height <= a->bytes;
+}
+
+static uint32_t draw_target_format(uint32_t format)
+{
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    switch (format) {
+    case 49: return 0xeau; /* G8R8 */
+    case 56: return 0xeeu; /* R16 */
+    case 35: return 0xdau; /* R16_G16 */
+    case 57: return 0xf1u; /* R16_UINT */
+    case 30: return 0xd9u; /* RGBA8_UINT */
+    case 25: return 0xd2u; /* RGB10A2_UINT */
+    }
+#endif
+    return osvgpu_color_target_format(format);
+}
+
+static int draw_color_target(const struct osvgpu_draw_allocation *a)
+{
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if (mapped(a) && !a->flags && osvgpu_plane_bpp(a->format))
+        return a->width && a->height && a->width <= 16384 && a->height <= 16384 &&
+            !(a->pitch % 128) && a->pitch >= a->width * osvgpu_plane_bpp(a->format) &&
+            (uint64_t)a->pitch * a->height <= a->bytes;
+#endif
+    return color_target(a);
 }
 
 static int buffer(const struct osvgpu_draw_allocation *a)
@@ -122,7 +158,8 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
         d->magic!=OSVGPU_WDDM_COMMAND_MAGIC || d->version!=OSVGPU_WDDM_COMMAND_VERSION ||
         d->size!=sizeof(*d) || d->operation!=OSVGPU_WDDM_COMMAND_DRAW ||
         (d->depth_control & ~OSVGPU_DRAW_DEPTH_CONTROL_MASK) || (d->flags & ~(OSVGPU_DRAW_FLAGS_MASK |
-            (OSVGPU_INTERNAL_ALPHA_COVERAGE_1X ? OSVGPU_DRAW_ALPHA_COVERAGE : 0u))) || !d->count || !d->instances ||
+            (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_DRAW_SAMPLE_MASK_8X : 0u) |
+            ((OSVGPU_INTERNAL_ALPHA_COVERAGE_1X || OSVGPU_INTERNAL_RGBA8_4X) ? OSVGPU_DRAW_ALPHA_COVERAGE : 0u))) || !d->count || !d->instances ||
         d->buffer_count>32 || d->attribute_count>32)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     if(!osvgpu_blend_valid(&d->blend))return reject(reason,12,OSVGPU_DRAW_INVALID);
@@ -152,24 +189,33 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
         d->pitch!=rt->pitch || (depth_only ? d->format!=rt->format :
         (osvgpu_rgba8_storage_format(d->format) !=
              (spirv_optimal_rgba8_target(rt) ? osvgpu_rgba8_storage_format(rt->format) : rt->format) ||
-         !(osvgpu_color_target_format(d->format) ||
+         !(draw_target_format(d->format) ||
            (d->format == rt->format && spirv_typed_target(rt).method)))))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if (!depth_only && d->blend.enable &&
-        (spirv_typed_target(rt).integer || osvgpu_color_target_32bit(rt->format).method))
+        (spirv_typed_target(rt).integer || osvgpu_color_target_32bit(rt->format).method
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+         || rt->format == 25 || rt->format == 30 || rt->format == 57
+#endif
+        ))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
     if(depth_only && ((d->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK)!=d->target+1 ||
                      !zero(&d->blend,sizeof(d->blend))))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
-    if(!depth_only && !color_target(rt))
+    if(!depth_only && !draw_color_target(rt))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
-    const uint32_t sample_mask = d->flags & OSVGPU_DRAW_SAMPLE_MASK;
-    if (sample_mask && (rt->flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
-                        sample_mask == OSVGPU_DRAW_SAMPLE_MASK))
+    const uint32_t samples = depth_only ? osvgpu_depth_samples(rt->flags) :
+        osvgpu_color_samples(rt->flags);
+    const int msaa = samples > 1;
+    const uint32_t small_mask = d->flags & OSVGPU_DRAW_SAMPLE_MASK;
+    const uint32_t wide_mask = d->flags & OSVGPU_DRAW_SAMPLE_MASK_8X;
+    if ((small_mask && (samples != 4 || small_mask == OSVGPU_DRAW_SAMPLE_MASK)) ||
+        (wide_mask && (samples != 8 || wide_mask == OSVGPU_DRAW_SAMPLE_MASK_8X)) ||
+        ((samples == 8 || (depth_only && msaa)) && !OSVGPU_INTERNAL_D3D_MSAA_EXTENDED))
         return reject(reason,3,OSVGPU_DRAW_INVALID);
-    const int msaa = rt->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
     if ((d->flags & OSVGPU_DRAW_ALPHA_COVERAGE) &&
-        (msaa || depth_only || no_ps || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(d->format) ||
+        ((msaa ? !OSVGPU_INTERNAL_RGBA8_4X : !OSVGPU_INTERNAL_ALPHA_COVERAGE_1X) ||
+         depth_only || no_ps || !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(d->format) ||
          (d->flags & OSVGPU_DRAW_WIREFRAME) || (d->topology != 4 && d->topology != 5)))
         return reject(reason,3,OSVGPU_DRAW_UNSUPPORTED);
     /* 4x stencil: a D3D draw (card #227), or the Vulkan depth packet with D24S8. */
@@ -193,17 +239,19 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
         const struct osvgpu_draw_allocation *zs=&alloc[ref-1];
         if(!mapped(zs) || (zs->gpu_va&511u) || zs->gpu_va>=(UINT64_C(1)<<40) ||
            zs->bytes>(UINT64_C(1)<<40)-zs->gpu_va ||
-           zs->flags!=(msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
+           zs->flags != (samples == 8 ? OSVGPU_UMD_RESOURCE_DEPTH_8X :
+               msaa ? OSVGPU_UMD_RESOURCE_DEPTH_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
            (stencil && !osvgpu_depth_has_stencil(zs->format)) ||
            ((zs->width!=d->width || zs->height!=d->height) &&
             (!depth_packet || zs->format!=OSVGPU_DXGI_FORMAT_D16_UNORM || !(d->flags&OSVGPU_DRAW_SCISSOR) ||
              (uint32_t)d->scissor[2]>zs->width || (uint32_t)d->scissor[3]>zs->height)) ||
            zs->bytes>OSVGPU_RESOURCE_MAX_BYTES ||
            (msaa ? ((zs->format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                     !(OSVGPU_INTERNAL_D3D_MSAA_EXTENDED && zs->format == OSVGPU_DXGI_FORMAT_D32_FLOAT) &&
                      (!OSVGPU_INTERNAL_D16_MSAA4 || !depth_packet ||
                       zs->format != OSVGPU_DXGI_FORMAT_D16_UNORM)) ||
-                    !osvgpu_depth_4x_backing_matches(zs->format, zs->width, zs->height,
-                        zs->pitch, (uint32_t)zs->bytes)) :
+                    !osvgpu_depth_msaa_backing_matches(zs->format, zs->width, zs->height,
+                        zs->pitch, (uint32_t)zs->bytes, samples)) :
                    !osvgpu_depth_layout_matches(zs->format,zs->width,zs->height,zs->pitch,(uint32_t)zs->bytes)))
             return reject(reason,13,OSVGPU_DRAW_INVALID);
         /* Reject pitch-linear color with depth after the G04 class error. */
@@ -222,7 +270,13 @@ static int draw_validate(const struct osvgpu_wddm_draw *d,
             }
             if(cb->allocation>=n)return reject(reason,9,OSVGPU_DRAW_INVALID);
             const struct osvgpu_draw_allocation *a=&alloc[cb->allocation];
-            if(!buffer(a) || a->width>65536 || a->width%16 || cb->offset%256 || cb->offset>=a->width ||
+            if(!buffer(a) ||
+#if OSVGPU_INTERNAL_D3D12
+                (a->width > 65536 && (a->width > 65536 + 4096 || cb->offset >= 4096)) ||
+#else
+                a->width > 65536 ||
+#endif
+                a->width%16 || cb->offset%256 || cb->offset>=a->width ||
                 !cb->bytes || cb->bytes>65536 || cb->bytes%256 ||
                 cb->bytes!=(((a->width-cb->offset)+255u)&~255u) ||
                 (uint64_t)cb->offset+cb->bytes>a->bytes)
@@ -485,18 +539,18 @@ static int spirv_stencil_face_valid(const struct osvgpu_spirv_stencil_face *face
 
 static int encode_depth_state(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t compare,
-    uint32_t write_enable, int msaa, uint32_t *push, size_t capacity, size_t *written)
+    uint32_t write_enable, uint32_t samples, uint32_t *push, size_t capacity, size_t *written)
 {
+    const int msaa = samples > 1;
     struct osvgpu_mip_level level;
     if (written) *written = 0;
     if (!push || !written || capacity < OSVGPU_C997_DEPTH_STATE_DWORDS ||
         !gpu_va || (gpu_va & 511u) || gpu_va >= (UINT64_C(1) << 40) ||
         bytes > (UINT64_C(1) << 40) - gpu_va ||
         compare > 8 || write_enable > 1 || (!compare && write_enable) ||
-        (msaa ? osvgpu_depth_4x_layout_make(format, width, height, &level) :
+        (msaa ? osvgpu_depth_msaa_layout_make(format, width, height, samples, &level) :
                 osvgpu_depth_layout_make(format, width, height, &level)) ||
-        (msaa && ((format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT &&
-                   !OSVGPU_INTERNAL_D16_MSAA4) ||
+        (msaa && ((format == OSVGPU_DXGI_FORMAT_D16_UNORM && !OSVGPU_INTERNAL_D16_MSAA4) ||
                   bytes != ((level.bytes + 4095u) & ~4095u))) ||
         level.row_bytes != pitch || level.bytes > bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES)
@@ -512,7 +566,7 @@ static int encode_depth_state(uint64_t gpu_va, uint32_t width,
         (uint32_t)(gpu_va >> 32), (uint32_t)gpu_va, zt_format, OSVGPU_C997_ZT_BLOCK_SIZE, level.bytes / 4
     };
     const uint32_t extent[] = {
-        pitch / osvgpu_depth_sample_bytes(format), height * (msaa ? 2u : 1u), 1
+        pitch / osvgpu_depth_sample_bytes(format), height * osvgpu_msaa_height_scale(samples), 1
     };
     const uint32_t zero_value = 0, one = 1;
     const uint32_t depth_enable = compare != 0;
@@ -537,16 +591,17 @@ int osvgpu_encode_c997_depth_state(uint64_t gpu_va, uint32_t width,
     uint32_t write_enable, uint32_t *push, size_t capacity, size_t *written)
 {
     return encode_depth_state(gpu_va, width, height, pitch, bytes, format, compare,
-        write_enable, 0, push, capacity, written);
+        write_enable, 1, push, capacity, written);
 }
 
 static int encode_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format,
-    uint32_t depth_bits, uint32_t stencil, uint32_t aspects, int msaa, const int32_t *bounds,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects, uint32_t samples, const int32_t *bounds,
     uint32_t *push, size_t capacity, size_t *written)
 {
     const uint32_t object = 0xc997, zero_value = 0, one = 1, clear_rect = 0x10;
-    const uint32_t aa_mode = msaa ? 2u : 0u; /* 2x2 or 1x1 */
+    const int msaa = samples > 1;
+    const uint32_t aa_mode = osvgpu_c997_msaa_mode(samples);
     const size_t max_words = msaa ? OSVGPU_C997_DEPTH_CLEAR_4X_DWORDS :
         OSVGPU_C997_DEPTH_CLEAR_DWORDS;
     if (written) *written = 0;
@@ -567,7 +622,7 @@ static int encode_depth_clear(uint64_t gpu_va, uint32_t width,
         return OSVGPU_DRAW_INVALID;
     size_t n = 0, state_words = 0;
     int status = encode_depth_state(gpu_va, width, height, pitch,
-        bytes, format, 8, 1, msaa, push + 2, capacity - 2, &state_words);
+        bytes, format, 8, 1, samples, push + 2, capacity - 2, &state_words);
     if (status) return status;
     vertex_method(push, &n, 0, &object, 1);
     n += state_words;
@@ -608,7 +663,16 @@ int osvgpu_encode_c997_depth_clear(uint64_t gpu_va, uint32_t width,
     uint32_t *push, size_t capacity, size_t *written)
 {
     return encode_depth_clear(gpu_va, width, height, pitch, bytes, format,
-        depth_bits, stencil, aspects, 0, NULL, push, capacity, written);
+        depth_bits, stencil, aspects, 1, NULL, push, capacity, written);
+}
+
+int osvgpu_encode_c997_typed_depth_clear_msaa(uint64_t gpu_va, uint32_t width,
+    uint32_t height, uint32_t pitch, uint32_t bytes, uint32_t format, uint32_t samples,
+    uint32_t depth_bits, uint32_t stencil, uint32_t aspects,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    return encode_depth_clear(gpu_va, width, height, pitch, bytes, format,
+        depth_bits, stencil, aspects, samples, NULL, push, capacity, written);
 }
 
 int osvgpu_encode_c997_depth_clear_4x_rect(uint64_t gpu_va, uint32_t width,
@@ -617,7 +681,7 @@ int osvgpu_encode_c997_depth_clear_4x_rect(uint64_t gpu_va, uint32_t width,
     uint32_t *push, size_t capacity, size_t *written)
 {
     return encode_depth_clear(gpu_va, width, height, pitch, bytes,
-        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, depth_bits, stencil, aspects, 1, bounds,
+        OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, depth_bits, stencil, aspects, 4, bounds,
         push, capacity, written);
 }
 
@@ -737,37 +801,70 @@ static uint32_t viewport_clip_axis(uint32_t offset, uint32_t scale, uint32_t siz
 
 static int encode_viewport_state(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc,size_t allocation_count,
-    uint32_t *push,size_t capacity,size_t *written, const struct c997_vulkan *vulkan)
+    uint32_t *push,size_t capacity,size_t *written, const struct c997_vulkan *vulkan,
+    const struct osvgpu_draw_viewport *viewports)
 {
     size_t n=0;uint32_t transform[8],clip[4],v[3];
     if(written)*written=0;
     int status=draw_validate(d,alloc,allocation_count,NULL,vulkan && d && d->depth_control);
     if(status)return status;
-    if(!push || !written || capacity<OSVGPU_C997_VIEWPORT_STATE_DWORDS)
+    uint32_t slots = 1;
+    if (viewports) {
+        slots = 0;
+        for (uint32_t i = 0; i < OSVGPU_DRAW_VIEWPORTS; ++i)
+            slots += !zero(viewports[i].scissor, sizeof(viewports[i].scissor));
+    }
+    const size_t viewport_words = OSVGPU_C997_VIEWPORT_STATE_DWORDS - 14u + slots * 14u;
+    if(!push || !written || capacity < viewport_words)
         return OSVGPU_DRAW_INVALID;
     v[0]=0xc997;vertex_method(push,&n,0,v,1);
-    for(uint32_t i=0;i<3;i++){
-        transform[i]=d->viewport_scale[i];transform[i+3]=d->viewport_offset[i];
-    }
-    if (vulkan) {
-        transform[1] = vulkan->scale_y;
-        transform[2] = vulkan->scale_z;
-    }
     transform[6]=0x6420; /* +X,+Y,+Z,+W swizzle */
     transform[7]=0; /* default snap-grid precision */
-    vertex_method(push,&n,0x0a00,transform,8);
-    clip[0]=d->width<<16;clip[1]=d->height<<16;
-    /* The guard band lets the rasterizer reach past the viewport, so only
-     * this rectangle keeps a primitive inside it. */
-    if (vulkan && vulkan->clip_viewport)
-        for (uint32_t axis = 0; axis < 2; ++axis)
-            clip[axis] = viewport_clip_axis(transform[3 + axis], transform[axis],
-                axis ? d->height : d->width);
-    clip[2]=d->depth_min;clip[3]=d->depth_max;
-    vertex_method(push,&n,0x0c00,clip,4);
+    if (viewports) {
+        /* Empty slots have an empty scissor regardless of prior transforms.
+         * The register-bank strides come from NV9097. */
+        for (uint32_t i = 0; i < OSVGPU_DRAW_VIEWPORTS; ++i) {
+            const struct osvgpu_draw_viewport *vp = &viewports[i];
+            if (zero(vp->scissor, sizeof(vp->scissor)))
+                continue;
+            memcpy(transform, vp->scale, sizeof(vp->scale));
+            memcpy(transform + 3, vp->offset, sizeof(vp->offset));
+            clip[0] = viewport_clip_axis(vp->offset[0], vp->scale[0], d->width);
+            clip[1] = viewport_clip_axis(vp->offset[1], vp->scale[1], d->height);
+            clip[2] = vp->depth_min;
+            clip[3] = vp->depth_max;
+            vertex_method(push, &n, 0x0a00 + i * 32, transform, 8);
+            vertex_method(push, &n, 0x0c00 + i * 16, clip, 4);
+        }
+    } else {
+        for (uint32_t i = 0; i < 3; ++i) {
+            transform[i] = d->viewport_scale[i];
+            transform[i+3] = d->viewport_offset[i];
+        }
+        if (vulkan) {
+            transform[1] = vulkan->scale_y;
+            transform[2] = vulkan->scale_z;
+        }
+        vertex_method(push, &n, 0x0a00, transform, 8);
+        clip[0] = d->width << 16;
+        clip[1] = d->height << 16;
+        /* The viewport clip rectangle bounds the Vulkan guard band. */
+        if (vulkan && vulkan->clip_viewport)
+            for (uint32_t axis = 0; axis < 2; ++axis)
+                clip[axis] = viewport_clip_axis(transform[3 + axis], transform[axis],
+                    axis ? d->height : d->width);
+        clip[2] = d->depth_min;
+        clip[3] = d->depth_max;
+        vertex_method(push, &n, 0x0c00, clip, 4);
+    }
     for(uint32_t i=0;i<16;i++){
         v[0]=i==0;v[1]=v[2]=0;
-        if(i==0){
+        if (viewports) {
+            const int32_t *r = viewports[i].scissor;
+            v[0] = 1;
+            v[1] = (uint32_t)r[0] | ((uint32_t)r[2] << 16);
+            v[2] = (uint32_t)r[1] | ((uint32_t)r[3] << 16);
+        } else if(i==0){
             v[1]=d->width<<16;v[2]=d->height<<16;
             if(d->flags&OSVGPU_DRAW_SCISSOR){
                 v[1]=(uint32_t)d->scissor[0]|((uint32_t)d->scissor[2]<<16);
@@ -807,7 +904,7 @@ int osvgpu_encode_c997_viewport_state(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *alloc, size_t allocation_count,
     uint32_t *push, size_t capacity, size_t *written)
 {
-    return encode_viewport_state(d, alloc, allocation_count, push, capacity, written, NULL);
+    return encode_viewport_state(d, alloc, allocation_count, push, capacity, written, NULL, NULL);
 }
 
 static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
@@ -822,12 +919,12 @@ static void emit_color_target(uint32_t *push, size_t *words, unsigned slot,
     const uint32_t texel_bytes = typed.texel_bytes ? typed.texel_bytes :
         osvgpu_color_texel_bytes(osvgpu_rgba8_storage_format(target->format));
     const uint32_t storage_height =
-        target->flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ? 2 * target->height : target->height;
+        target->height * osvgpu_msaa_height_scale(osvgpu_color_samples(target->flags));
     const uint32_t extent[] = {
         tiled ? target->pitch / texel_bytes : target->pitch, storage_height
     };
     /* C997 A8BL8GL8RL8 / A8RL8GL8BL8 select linear blending and sRGB stores. */
-    const uint32_t layout[] = { typed.method ? typed.method : osvgpu_color_target_format(target->format),
+    const uint32_t layout[] = { typed.method ? typed.method : draw_target_format(target->format),
         tiled ? 0 : 0x1000 };
     const uint32_t surface[] = { 1,tiled ? target->pitch*((storage_height+7u)&~7u)/4 : 0,0 };
     vertex_method(push,words,method,address,2);
@@ -869,8 +966,8 @@ static int validate_color_attachments(const struct osvgpu_draw_allocation *targe
         const struct osvgpu_draw_allocation *a=&targets[i];
         struct osvgpu_draw_allocation storage = *a;
         storage.format = osvgpu_rgba8_storage_format(a->format);
-        if (storage.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X || !color_target(&storage) ||
-            !osvgpu_color_target_format(a->format) ||
+        if (osvgpu_color_samples(storage.flags) != 1 || !color_target(&storage) ||
+            !(osvgpu_color_target_format(a->format) || spirv_typed_target(a).method) ||
             write_masks[i]>15 ||
             a->width!=targets[0].width || a->height!=targets[0].height)
             return OSVGPU_DRAW_INVALID;
@@ -929,8 +1026,11 @@ static int encode_target_state(const struct osvgpu_wddm_draw *d,
     };
     for(size_t i=0;i<sizeof(state)/sizeof(state[0]);i++) {
         uint32_t value=state[i][1];
-        if(state[i][0]==0x15d0 && alloc[d->target].flags==OSVGPU_UMD_RESOURCE_RGBA8_4X)
-            value=2;
+        if (state[i][0] == 0x15d0) {
+            const uint32_t flags = alloc[d->target].flags;
+            value = osvgpu_c997_msaa_mode((d->flags & OSVGPU_DRAW_DEPTH_ONLY) ?
+                osvgpu_depth_samples(flags) : osvgpu_color_samples(flags));
+        }
         if(state[i][0]==0x121c && depth_only)value=0;
         if(state[i][0]==0x1a00)value=color_write_mask(d->blend.write_mask);
         vertex_method(push,&n,state[i][0],&value,1);
@@ -1010,9 +1110,13 @@ static int encode_tessellation_state(const struct tessellation_state *tess,
     const struct osvgpu_draw_allocation *alloc, uint32_t *push, size_t capacity,
     size_t *cursor)
 {
-    /* NVIDIA C997 SET_TESSELLATION_PARAMETERS and SET_PATCH.
-     * NVK's triangle/integer/default-origin CW combination is 0x201. */
-    const uint32_t parameters = 1u | (2u << 8), patch_size = 3;
+    /* C997 uses zero-based domain and primitive encodings. Its spacing
+     * field maps integer, fractional odd and fractional even to 0, 1, 2. */
+    const struct osvgpu_tessellation_pair *pair = tess->pair;
+    const uint32_t spacing = pair->partitioning == 1 ? 0 : pair->partitioning - 2;
+    const uint32_t parameters = (pair->tessellator_domain - 1) | (spacing << 4) |
+        ((pair->output_primitive - 1) << 8);
+    const uint32_t patch_size = pair->input_control_points;
     vertex_method(push, cursor, 0x0320, &parameters, 1);
     vertex_method(push, cursor, 0x0dcc, &patch_size, 1);
     const struct osvgpu_compiled_program *stages[] = {&tess->pair->hull, &tess->pair->domain};
@@ -1125,8 +1229,7 @@ static size_t draw_tail_words(const struct osvgpu_wddm_draw *d, int indexed,
     /* Points of a point topology or of point polygon mode. */
     const int points=d->topology==1 || (vulkan && vulkan->polygon_mode==0x1b00u);
     tail+=points?5u:0u;
-    const uint32_t sample_mask =
-        (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+    const uint32_t sample_mask = osvgpu_draw_sample_mask(d->flags);
     const int msaa_stencil = msaa && (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
     if (msaa) tail += 15u;
     if (msaa_stencil) tail += 2u;
@@ -1145,7 +1248,8 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_index *indexed, uint32_t index_first, uint32_t index_count,
     const uint32_t *mrt_state,size_t mrt_words,
     const struct osvgpu_wddm_geometry_draw *geometry,
-    const struct tessellation_state *tess, const struct c997_vulkan *vulkan)
+    const struct tessellation_state *tess, const struct c997_vulkan *vulkan,
+    const struct osvgpu_draw_viewport *viewports)
 {
     size_t n=0,part=0;uint32_t v[2];
     if(written)*written=0;
@@ -1166,17 +1270,23 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         }
     }
     encode_target_state(d,alloc,allocation_count,push+n,capacity-n,&part,depth_packet);n+=part;
-    encode_viewport_state(d,alloc,allocation_count,push+n,capacity-n,&part,vulkan);n+=part;
+    status = encode_viewport_state(d, alloc, allocation_count, push+n, capacity-n,
+        &part, vulkan, viewports);
+    if (status) return status;
+    n += part;
     const int bias_enabled = draw_bias_enabled(d);
     status = emit_draw_control(d, vulkan, bias_enabled, d->blend.enable, push, capacity, &n);
     if (status) return status;
-    const int msaa = alloc[d->target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    const uint32_t flags = alloc[d->target].flags;
+    const uint32_t samples = d->flags & OSVGPU_DRAW_DEPTH_ONLY ?
+        osvgpu_depth_samples(flags) : osvgpu_color_samples(flags);
+    const int msaa = samples > 1;
     if(d->depth_control){
         const struct osvgpu_draw_allocation *zs=
             &alloc[(d->depth_control & OSVGPU_DRAW_DEPTH_INDEX_MASK)-1];
         status=encode_depth_state(zs->gpu_va,zs->width,zs->height,zs->pitch,
             (uint32_t)zs->bytes,zs->format,(d->depth_control >> OSVGPU_DRAW_DEPTH_COMPARE_SHIFT)&15u,
-            !!(d->depth_control & OSVGPU_DRAW_DEPTH_WRITE),msaa,push+n,capacity-n,&part);
+            !!(d->depth_control & OSVGPU_DRAW_DEPTH_WRITE),samples,push+n,capacity-n,&part);
         if(status)return status;
         n+=part;
     }
@@ -1185,8 +1295,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
         return OSVGPU_DRAW_UNSUPPORTED;
     const int alpha_coverage = !!(d->flags & OSVGPU_DRAW_ALPHA_COVERAGE);
     const int points = d->topology == 1 || (vulkan && vulkan->polygon_mode == 0x1b00u);
-    const uint32_t sample_mask =
-        (d->flags & OSVGPU_DRAW_SAMPLE_MASK) >> OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+    const uint32_t sample_mask = osvgpu_draw_sample_mask(d->flags);
     const int msaa_stencil = msaa && (d->depth_control & OSVGPU_DRAW_STENCIL_ENABLE);
     const uint32_t full_mask[4] = {0xffffu, 0xffffu, 0xffffu, 0xffffu};
     if(points){
@@ -1275,7 +1384,9 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
     if (msaa) {
         /* Four D3D standard positions, in sixteenths of a pixel, repeated
          * for each pixel of the 2x2 sample-location grid. */
-        const uint32_t positions[4] = {0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u, 0xeaa26e26u};
+        const uint32_t first = samples == 8 ? 0x359db759u : 0xeaa26e26u;
+        const uint32_t second = samples == 8 ? 0x1ffb71d3u : first;
+        const uint32_t positions[4] = {first, second, first, second};
         /* Like NVK, use identical low sample bits at all four pixel parities. */
         const uint32_t mask[4] = {sample_mask, sample_mask, sample_mask, sample_mask};
         vertex_method(push, &n, 0x11e0, positions, 4);
@@ -1332,7 +1443,7 @@ static int osvgpu_encode_c997_draw_internal(const struct osvgpu_wddm_draw *d,
 int osvgpu_encode_c997_draw(const struct osvgpu_wddm_draw *d,
     const struct osvgpu_draw_allocation *a,size_t count,
     uint32_t *push,size_t capacity,size_t *written)
-{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,NULL,0);}
+{return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,NULL,NULL,0,0,NULL,0,NULL,NULL,0,NULL);}
 
 static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_graphics *pipeline,
     const struct osvgpu_spirv_draw *state, const struct osvgpu_draw_allocation *alloc,
@@ -1361,7 +1472,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
      * optimal colour render target drawn with the output packet. */
     const int msaa4_color = OSVGPU_INTERNAL_RGBA8_MSAA4 &&
         alloc[0].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
-    if ((!output || depth_control || !spirv_optimal_color_target(&alloc[0])) &&
+    if ((!output || (depth_control && !pool_bind) || !spirv_optimal_color_target(&alloc[0])) &&
         ((!depth_control && alloc[0].flags && !msaa4_color) ||
             alloc[0].format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM))
         return OSVGPU_DRAW_UNSUPPORTED;
@@ -1505,8 +1616,8 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
                 (OSVGPU_SPIRV_RASTER_CULL_FRONT | OSVGPU_SPIRV_RASTER_CULL_BACK) ||
             raster->topology > (OSVGPU_INTERNAL_POINT_LIST ? OSVGPU_SPIRV_TOPOLOGY_POINT_LIST :
                 OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_FAN) ||
-            !draw.buffer_count || raster->vertex_offset % 4 ||
-            raster->vertex_offset >= alloc[3].width)
+            (draw.buffer_count ? raster->vertex_offset % 4 || raster->vertex_offset >= alloc[3].width :
+                raster->vertex_offset != 0))
             return OSVGPU_DRAW_INVALID;
         if (raster->flags & OSVGPU_SPIRV_RASTER_CULL_FRONT) draw.flags |= OSVGPU_DRAW_CULL_FRONT;
         if (raster->flags & OSVGPU_SPIRV_RASTER_CULL_BACK) draw.flags |= OSVGPU_DRAW_CULL_BACK;
@@ -1542,7 +1653,7 @@ static int osvgpu_encode_c997_spirv_draw_internal(const struct osvgpu_spirv_grap
         draw.count = 1;
     }
     return osvgpu_encode_c997_draw_internal(&draw, alloc, allocation_count,
-        push, capacity, written, pool_bind, index, first, count, NULL, 0, NULL, NULL, &vulkan);
+        push, capacity, written, pool_bind, index, first, count, NULL, 0, NULL, NULL, &vulkan,NULL);
 }
 
 int osvgpu_encode_c997_spirv_draw(const struct osvgpu_spirv_graphics *pipeline,
@@ -1718,7 +1829,7 @@ static int osvgpu_encode_c997_spirv_depth_clear(
         return OSVGPU_DRAW_INVALID;
     return encode_depth_clear(depth->gpu_va, depth->width, depth->height,
         depth->pitch, (uint32_t)depth->bytes, depth->format, packet->value, 0,
-        OSVGPU_CLEAR_DEPTH_ASPECT, msaa, bounds, push, capacity, written);
+        OSVGPU_CLEAR_DEPTH_ASPECT, msaa ? 4 : 1, bounds, push, capacity, written);
 }
 
 static int encode_spirv_depth_stencil_clear(
@@ -1737,7 +1848,7 @@ static int encode_spirv_depth_stencil_clear(
         return OSVGPU_DRAW_INVALID;
     return encode_depth_clear(depth->gpu_va, depth->width, depth->height,
         depth->pitch, (uint32_t)depth->bytes, depth->format, packet->rect.clear.value,
-        packet->stencil, packet->aspects, msaa, packet->rect.bounds, push, capacity, written);
+        packet->stencil, packet->aspects, msaa ? 4 : 1, packet->rect.bounds, push, capacity, written);
 }
 
 int osvgpu_prepare_wddm_rgba8_4x_resolve(const void *data, size_t bytes,
@@ -1889,7 +2000,7 @@ int osvgpu_encode_c997_rgba8_4x_resolve_push(const void *packet, size_t bytes,
     const struct c997_vulkan vulkan = {.scale_y = scale_y, .scale_z = 0x3f800000};
     int status = osvgpu_encode_c997_draw_internal(&draw, views, sizeof(views) / sizeof(views[0]),
         push + n, capacity - n - 2, &draw_words, pool_bind, NULL, 0, 0,
-        NULL, 0, NULL, NULL, &vulkan);
+        NULL, 0, NULL, NULL, &vulkan,NULL);
     if (status) return status;
     n += draw_words;
     vertex_method(push, &n, 0x0110, &zero_value, 1); /* Resolve WAIT_FOR_IDLE */
@@ -2010,11 +2121,26 @@ static int spirv_submission(const void *data,
     const struct osvgpu_spirv_output_state *output = NULL;
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW)
         output = &((const struct osvgpu_wddm_spirv_output_draw *)(const void *)packet)->output;
+    /* The no-fetch form has color, VS, FS and a single read-only vertex
+     * parameter buffer. Preserve the existing checks on every other form. */
+    const int generated = OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && output &&
+        !packet->vertex_inputs;
+    if (generated) {
+        const struct osvgpu_wddm_spirv_output_draw *wide = data;
+        const struct osvgpu_wddm_spirv_uniform_draw *params = &wide->draw.draw;
+        if (count != 4 || params->draw_refs != 3 || params->work.pass.instances != 1 ||
+            !zero(&params->work.index, sizeof(params->work.index)) ||
+            params->uniform[0].allocation != 3 || params->uniform[0].slot != OSVGPU_SPIRV_DRAW_CBUF ||
+            params->uniform[0].offset || params->uniform[0].range != OSVGPU_SPIRV_UNIFORM_ALIGNMENT ||
+            !zero(&params->uniform[1], sizeof(params->uniform[1])) ||
+            !buffer(&alloc[3]) || alloc[3].width != OSVGPU_SPIRV_UNIFORM_ALIGNMENT)
+            return OSVGPU_DRAW_INVALID;
+    }
     if (packet->operation == OSVGPU_WDDM_COMMAND_SPIRV_RASTER_DRAW || output) {
         /* The output packet starts with the raster packet. */
         const struct osvgpu_wddm_spirv_raster_draw *wide = (const void *)packet;
         raster = &wide->raster;
-        if (!packet->state.vertex_count || packet->vertex_inputs != 1) return OSVGPU_DRAW_INVALID;
+        if (!packet->state.vertex_count || (!generated && packet->vertex_inputs != 1)) return OSVGPU_DRAW_INVALID;
         if (wide->draw.uniform[0].range || wide->draw.uniform[1].range) {
             uniform = &wide->draw;
         } else {
@@ -2024,9 +2150,9 @@ static int spirv_submission(const void *data,
                 return OSVGPU_DRAW_INVALID;
         }
     }
-    if (uniform && (count > (instance ? OSVGPU_SPIRV_INSTANCE_MAX_REFS : OSVGPU_SPIRV_UNIFORM_MAX_REFS) || uniform->draw_refs < 4 ||
+    if (uniform && (count > (instance ? OSVGPU_SPIRV_INSTANCE_MAX_REFS : OSVGPU_SPIRV_UNIFORM_MAX_REFS) || uniform->draw_refs < (generated ? 3u : 4u) ||
         uniform->draw_refs > 5 || (instance ? uniform->draw_refs > count : uniform->draw_refs >= count) || !packet->state.vertex_count ||
-        packet->vertex_inputs != 1))
+        (!generated && packet->vertex_inputs != 1)))
         return OSVGPU_DRAW_INVALID;
     const size_t draw_refs = uniform ? uniform->draw_refs : count;
     const int attachment_work = uniform || raster ||
@@ -2293,13 +2419,22 @@ static int sampled_texture_header(const struct osvgpu_spirv_texture_binding *t,
     const uint32_t planes = volume ? t->reserved : cube ? 6u : 1u;
     const uint64_t rows_bytes = (uint64_t)t->pitch * t->height;
     const uint64_t plane_bytes = volume || cube ? osvgpu_spirv_texture_plane_bytes(rows_bytes) : rows_bytes;
-    if (!texel ||
-        a->flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+    const int linear_buffer = a->flags == OSVGPU_UMD_RESOURCE_BUFFER && a->width <= a->bytes &&
+        plane_bytes * planes <= a->width;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    // A section-backed D3D11 surface supplies its own pitch-linear layout.
+    const int shared_surface = t->source == OSVGPU_SPIRV_TEXTURE_LINEAR &&
+        !a->flags && t->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM &&
+        a->format == t->format && a->width == t->width && a->height == t->height &&
+        a->pitch == t->pitch && rows_bytes <= a->bytes;
+#else
+    const int shared_surface = 0;
+#endif
+    if (!texel || (!linear_buffer && !shared_surface) ||
         t->pitch % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
         t->pitch < t->width * texel ||
         t->pitch > OSVGPU_SPIRV_TEXTURE_MAX_DIMENSION * 4u + OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
-        a->gpu_va % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT ||
-        plane_bytes * planes > a->width || a->width > a->bytes)
+        a->gpu_va % OSVGPU_SPIRV_TEXTURE_PITCH_ALIGNMENT)
         return OSVGPU_DRAW_INVALID;
     struct osvgpu_draw_allocation view = {
         .gpu_va = a->gpu_va, .bytes = plane_bytes * planes,
@@ -2376,8 +2511,7 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
     *written = 0;
     if (!data || !alloc || !pools || !push || count > OSVGPU_SPIRV_SAMPLED_MAX_REFS ||
         bytes != sizeof(struct osvgpu_wddm_spirv_sampled_draw) ||
-        osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) != bytes ||
-        write_mask != 1)
+        osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) != bytes)
         return OSVGPU_DRAW_INVALID;
     /* `data` is the caller's private, stable, aligned copy. Only the inner
      * draw, whose header is rewritten, is copied again: the miniport runs this
@@ -2388,11 +2522,27 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
     struct osvgpu_wddm_spirv_draw *header = &inner.draw.draw.work.pass.draw;
     struct osvgpu_wddm_spirv_uniform_draw *uniform = &inner.draw.draw;
     const struct osvgpu_spirv_sampled_state *sampled = &packet->sampled;
+    const int depth = !!(sampled->state & OSVGPU_SPIRV_SAMPLED_D16);
+    const uint32_t control = sampled->reserved;
+    if (depth && (!OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED ||
+        sampled->state != (OSVGPU_SPIRV_SAMPLED_D16 | OSVGPU_SPIRV_SAMPLED_RASTER |
+            OSVGPU_SPIRV_SAMPLED_OUTPUT) || count < 6 || uniform->draw_refs != 5 ||
+        uniform->work.pass.instances != 1 || !zero(&uniform->work.index, sizeof(uniform->work.index)) ||
+        (control & OSVGPU_DRAW_DEPTH_INDEX_MASK) != 5 ||
+        (control & ~(OSVGPU_DRAW_DEPTH_INDEX_MASK | (15u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE)) ||
+        !spirv_optimal_rgba8_target(&alloc[0]) ||
+        alloc[0].format != OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM ||
+        alloc[4].format != OSVGPU_DXGI_FORMAT_D16_UNORM ||
+        alloc[4].width != alloc[0].width || alloc[4].height != alloc[0].height ||
+        inner.draw.raster.topology != OSVGPU_SPIRV_TOPOLOGY_TRIANGLE_LIST ||
+        inner.output.blend.enable || inner.output.blend.write_mask != 15))
+        return OSVGPU_DRAW_INVALID;
     if (header->magic != OSVGPU_WDDM_COMMAND_MAGIC ||
         header->version != OSVGPU_WDDM_COMMAND_VERSION || header->size != bytes ||
         header->operation != OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW ||
-        sampled->reserved || (sampled->state & ~(OSVGPU_SPIRV_SAMPLED_RASTER |
-            OSVGPU_SPIRV_SAMPLED_OUTPUT)) ||
+        (!depth && control) || write_mask != (1u |
+            ((depth && (control & OSVGPU_DRAW_DEPTH_WRITE)) ? (1u << 4) : 0u)) ||
+        (sampled->state & ~(OSVGPU_SPIRV_SAMPLED_RASTER | OSVGPU_SPIRV_SAMPLED_OUTPUT | OSVGPU_SPIRV_SAMPLED_D16)) ||
         ((sampled->state & OSVGPU_SPIRV_SAMPLED_OUTPUT) &&
             !(sampled->state & OSVGPU_SPIRV_SAMPLED_RASTER)) ||
         (!(sampled->state & OSVGPU_SPIRV_SAMPLED_RASTER) &&
@@ -2469,8 +2619,31 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
     }
     header->size = (uint32_t)inner_bytes;
     size_t words = 0;
-    const int status = spirv_submission(&inner, inner_bytes, alloc, first,
-        write_mask, bind, push, capacity, &words);
+    int status;
+    if (depth) {
+        const int has_uniforms = uniform->uniform[0].range || uniform->uniform[1].range;
+        if ((!has_uniforms && (first != 5 || !zero(uniform->uniform, sizeof(uniform->uniform)))) ||
+            first > 7 || alloc[1].width != 128ull + header->vertex_bytes ||
+            alloc[2].width != 128ull + header->fragment_bytes)
+            return OSVGPU_DRAW_INVALID;
+        for (size_t i = 1; i <= 3; ++i)
+            if (alloc[i].flags != OSVGPU_UMD_RESOURCE_BUFFER) return OSVGPU_DRAW_INVALID;
+        struct osvgpu_spirv_graphics pipeline = {
+            .vertex = {.stage = OSVGPU_SHADER_VERTEX, .sm = 89,
+                .code_bytes = header->vertex_bytes, .gprs = header->vertex_gprs},
+            .fragment = {.stage = OSVGPU_SHADER_PIXEL, .sm = 89,
+                .code_bytes = header->fragment_bytes, .gprs = header->fragment_gprs},
+            .vertex_inputs = header->vertex_inputs, .vertex_outputs = header->vertex_outputs,
+            .fragment_inputs = header->fragment_inputs,
+        };
+        status = osvgpu_encode_c997_spirv_draw_internal(&pipeline, &header->state,
+            alloc, first, 1, NULL, has_uniforms ? uniform->uniform : NULL, 5,
+            &inner.draw.raster, &inner.output,
+            0, control, NULL, NULL, NULL, bind, push, capacity, &words);
+    } else {
+        status = spirv_submission(&inner, inner_bytes, alloc, first,
+            write_mask, bind, push, capacity, &words);
+    }
     if (status != OSVGPU_OK) return status;
     /* Every binding was validated above, so these cannot fail. */
     memset(pools, 0, sizeof(*pools));
@@ -2489,12 +2662,34 @@ int osvgpu_encode_c997_spirv_sampled_submission(const void *data,
     return OSVGPU_OK;
 }
 
+static bool viewport_array_valid(const struct osvgpu_draw_viewport *viewports,
+    uint32_t width, uint32_t height)
+{
+    for (uint32_t i = 0; i < OSVGPU_DRAW_VIEWPORTS; ++i) {
+        const struct osvgpu_draw_viewport *vp = &viewports[i];
+        for (uint32_t axis = 0; axis < 3; ++axis)
+            if (!finite_bounded(vp->scale[axis]) || !finite_bounded(vp->offset[axis]))
+                return false;
+        if ((vp->scale[0] & 0x80000000u) ||
+            (!(vp->scale[1] & 0x80000000u) && vp->scale[1]) ||
+            !unit(vp->scale[2]) || !unit(vp->offset[2]) ||
+            !unit(vp->depth_min) || !unit(vp->depth_max) ||
+            (vp->depth_min & 0x7fffffffu) > (vp->depth_max & 0x7fffffffu) ||
+            vp->scissor[0] < 0 || vp->scissor[1] < 0 ||
+            vp->scissor[0] > vp->scissor[2] || vp->scissor[1] > vp->scissor[3] ||
+            (uint32_t)vp->scissor[2] > width || (uint32_t)vp->scissor[3] > height)
+            return false;
+    }
+    return true;
+}
+
 int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *packet,
     size_t bytes, const struct osvgpu_draw_allocation *alloc, size_t count,
     uint64_t write_mask, uint32_t *push, size_t capacity, size_t *written)
 {
     if (written) *written = 0;
-    if (!packet || bytes != sizeof(*packet) || packet->draw.size != bytes ||
+    const bool multiple = bytes == sizeof(struct osvgpu_wddm_geometry_viewport_draw);
+    if (!packet || (!multiple && bytes != sizeof(*packet)) || packet->draw.size != bytes ||
         packet->draw.operation != OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW)
         return OSVGPU_DRAW_INVALID;
 
@@ -2533,8 +2728,12 @@ int osvgpu_encode_c997_geometry_draw(const struct osvgpu_wddm_geometry_draw *pac
     }
     if (!program(&alloc[packet->gs], packet->gs_bytes, packet->gs_gprs))
         return OSVGPU_DRAW_INVALID;
+    const struct osvgpu_wddm_geometry_viewport_draw *extended = (const void *)packet;
+    const struct osvgpu_draw_viewport *viewports = multiple ? extended->viewports : NULL;
+    if (viewports && !viewport_array_valid(viewports, base.width, base.height))
+        return OSVGPU_DRAW_INVALID;
     return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
-        NULL, NULL, 0, 0, NULL, 0, packet,NULL,0);
+        NULL, NULL, 0, 0, NULL, 0, packet,NULL,0,viewports);
 }
 
 static int tessellation_program(const struct osvgpu_compiled_program *p,
@@ -2553,7 +2752,7 @@ static int tessellation_program(const struct osvgpu_compiled_program *p,
         a->width == (uint64_t)OSVGPU_SHADER_HEADER_BYTES + p->code_bytes;
 }
 
-int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
+int osvgpu_encode_c997_tessellation_replay(const struct osvgpu_wddm_draw *draw,
     const struct osvgpu_tessellation_pair *pair, uint32_t hull, uint32_t domain,
     const struct osvgpu_draw_allocation *alloc, size_t count, uint64_t write_mask,
     uint32_t *push, size_t capacity, size_t *written)
@@ -2562,7 +2761,8 @@ int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
     *written = 0;
     if (!draw || !pair || !alloc || !push || count != 6 || hull >= count || domain >= count)
         return OSVGPU_DRAW_INVALID;
-    if (draw->topology != OSVGPU_TESS_PATCH_LIST_3 || draw->first || draw->count != 3 ||
+    const uint32_t points = osvgpu_patch_points(draw->topology);
+    if (!points || draw->first || !draw->count || draw->count % points ||
         draw->instances != 1 || draw->first_instance || draw->depth_control ||
         draw->cb_mask[0] || draw->cb_mask[1] || draw->blend.enable || draw->blend.write_mask != 15 ||
         (draw->flags & ~OSVGPU_DRAW_SCISSOR) ||
@@ -2573,22 +2773,27 @@ int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
         draw->attributes[0].format != 2 || draw->attributes[0].per_instance)
         return OSVGPU_DRAW_UNSUPPORTED;
 
-    /* Use the ordinary triangle raster and vertex-fetch validation. Only the
-     * final draw-control topology is replaced with PATCH. */
+    /* Validate the ordinary vertex fetch and select the raster state for
+     * the domain's output primitive. Draw control will still issue PATCH. */
     struct osvgpu_wddm_draw base = *draw;
-    base.topology = 4;
+    base.topology = pair->tessellator_domain == 1 ? 2 : 4;
     int status = osvgpu_draw_validate(&base, alloc, count, NULL);
     if (status) return status;
     if (alloc[base.target].flags || write_mask != (UINT64_C(1) << base.target))
         return OSVGPU_DRAW_INVALID;
 
-    /* These DXBC declarations and SPH fields describe the compiler's
-     * POSITION0 passthrough with three edge factors and one inside factor. */
-    if (pair->input_control_points != 3 || pair->output_control_points != 3 ||
+    /* The three resource-free interpolation profiles use one POSITION
+     * vector and only fixed-function patch constants. */
+    const uint32_t tess_domain = pair->tessellator_domain;
+    const uint32_t outer[] = {2, 3, 4}, inner[] = {0, 1, 2};
+    if (!tess_domain || tess_domain > 3 || pair->input_control_points != points ||
+        pair->output_control_points != points || (tess_domain != 1 && points < outer[tess_domain - 1]) ||
         pair->control_point_register || pair->control_point_mask != 15 ||
-        pair->outer_factor_count != 3 || pair->inner_factor_count != 1 ||
-        pair->tessellator_domain != 2 || pair->partitioning != 1 || pair->output_primitive != 3 ||
-        pair->hull.sph[1] >> 24 != 6 || pair->hull.sph[2] >> 24 != 3 ||
+        pair->outer_factor_count != outer[tess_domain - 1] ||
+        pair->inner_factor_count != inner[tess_domain - 1] ||
+        (pair->partitioning != 1 && pair->partitioning != 3 && pair->partitioning != 4) ||
+        pair->output_primitive != (tess_domain == 1 ? 2u : 3u) ||
+        pair->hull.sph[1] >> 24 != 6 || pair->hull.sph[2] >> 24 != points ||
         !tessellation_program(&pair->hull, OSVGPU_TESS_HULL, 2, &alloc[hull]) ||
         !tessellation_program(&pair->domain, OSVGPU_TESS_DOMAIN, 3, &alloc[domain]))
         return OSVGPU_DRAW_INVALID;
@@ -2605,7 +2810,24 @@ int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
     }
     const struct tessellation_state tess = {pair, hull, domain};
     return osvgpu_encode_c997_draw_internal(&base, alloc, count, push, capacity, written,
-        NULL, NULL, 0, 0, NULL, 0, NULL, &tess, 0);
+        NULL, NULL, 0, 0, NULL, 0, NULL, &tess, 0,NULL);
+}
+
+int osvgpu_encode_c997_tessellation_draw(const struct osvgpu_wddm_draw *draw,
+    const struct osvgpu_tessellation_pair *pair, uint32_t hull, uint32_t domain,
+    const struct osvgpu_draw_allocation *alloc, size_t count, uint64_t write_mask,
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (!written) return OSVGPU_DRAW_INVALID;
+    *written = 0;
+    if (!draw || !pair || !alloc || !push || count != 6 || hull >= count || domain >= count)
+        return OSVGPU_DRAW_INVALID;
+    if (draw->topology != OSVGPU_TESS_PATCH_LIST_3 || draw->count != 3)
+        return OSVGPU_DRAW_UNSUPPORTED;
+    if (pair->tessellator_domain != 2 || pair->partitioning != 1)
+        return OSVGPU_DRAW_INVALID;
+    return osvgpu_encode_c997_tessellation_replay(draw, pair, hull, domain,
+        alloc, count, write_mask, push, capacity, written);
 }
 
 #define MRT_STATE_DWORDS (8+15*OSVGPU_DRAW_COLOR_TARGETS+1+OSVGPU_DRAW_COLOR_TARGETS+ \
@@ -2688,7 +2910,7 @@ static int build_mrt_state(const struct osvgpu_wddm_mrt_draw *packet,
            (packet->target_count>1 && osvgpu_blend_second_source(blend)))
             return OSVGPU_DRAW_INVALID;
         targets[i]=alloc[index];
-        if(targets[i].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X || !color_target(&targets[i]) || (base->depth_control && !targets[i].flags))
+        if(osvgpu_color_samples(targets[i].flags) != 1 || !color_target(&targets[i]) || (base->depth_control && !targets[i].flags))
             return OSVGPU_DRAW_INVALID;
         if (!i) targets[i].format = base->format;
         else if (reference & OSVGPU_DRAW_TARGET_SRGB) {
@@ -2726,7 +2948,7 @@ static int encode_mrt_draw(const struct osvgpu_wddm_mrt_draw *packet,
     int status=build_mrt_state(packet,index,alloc,allocation_count,&base,state,&words,NULL);
     if(status)return status;
     return osvgpu_encode_c997_draw_internal(&base,alloc,allocation_count,
-        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL,NULL,0);
+        push,capacity,written,NULL,index,packet->draw.first,packet->draw.count,state,words,NULL,NULL,0,NULL);
 }
 
 static int textured_mrt_state(const struct osvgpu_wddm_textured_mrt_draw *packet,
@@ -2801,7 +3023,7 @@ int osvgpu_textured_mrt_draw_prepare(const struct osvgpu_wddm_textured_mrt_draw 
     }
 #endif
     status=osvgpu_encode_c997_draw_internal(&base,alloc,count,push,capacity,written,bind,
-        index->format?index:NULL,draw->first,draw->count,state,words,NULL,NULL,viewport);
+        index->format?index:NULL,draw->first,draw->count,state,words,NULL,NULL,viewport,NULL);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,alloc,count,base.target,pools);
 }
@@ -2834,14 +3056,15 @@ int osvgpu_encode_c997_textured_draw(const struct osvgpu_wddm_draw *d,
     if(written)*written=0;
     if(!d || osvgpu_textures_validate(t,a,count,d->target) ||
        osvgpu_texture_pool_bind(pool_va,bind,14))return OSVGPU_DRAW_INVALID;
-    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,NULL,0);
+    return osvgpu_encode_c997_draw_internal(d,a,count,push,capacity,written,bind,NULL,0,0,NULL,0,NULL,NULL,0,NULL);
 }
 
 int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet,
     size_t bytes,const struct osvgpu_draw_allocation *a,size_t count,uint32_t *reason)
 {
     if(reason)*reason=0;
-    if(!packet || bytes!=sizeof(*packet) || packet->draw.size!=sizeof(*packet) ||
+    const bool multiple = bytes == sizeof(struct osvgpu_wddm_viewport_draw);
+    if(!packet || (!multiple && bytes!=sizeof(*packet)) || packet->draw.size!=bytes ||
        packet->draw.operation!=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW)
         return reject(reason,1,OSVGPU_DRAW_INVALID);
     struct osvgpu_wddm_draw base=packet->draw;
@@ -2872,6 +3095,14 @@ int osvgpu_textured_draw_validate(const struct osvgpu_wddm_textured_draw *packet
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;
     int status=osvgpu_draw_validate(&base,a,count,reason);
     if(status)return status;
+    if (multiple) {
+        const struct osvgpu_wddm_viewport_draw *extended = (const void *)packet;
+        if (!viewport_array_valid(extended->viewports, base.width, base.height) ||
+            (packet->draw.flags & (OSVGPU_DRAW_VULKAN_INPUT_VIEWPORT |
+                OSVGPU_DRAW_BATCHED_BACKING | OSVGPU_DRAW_RT_LAYER_MASK)) ||
+            a[base.target].flags == OSVGPU_UMD_RESOURCE_RGBA8_4X)
+            return reject(reason, 7, OSVGPU_DRAW_INVALID);
+    }
     if(osvgpu_textures_validate(&packet->textures,a,count,base.target))
         return reject(reason,11,OSVGPU_DRAW_INVALID);
     return 0;
@@ -2903,8 +3134,11 @@ int osvgpu_textured_draw_prepare(const struct osvgpu_wddm_textured_draw *packet,
         viewport = &input_viewport;
     }
 #endif
+    const struct osvgpu_wddm_viewport_draw *extended = (const void *)packet;
+    const struct osvgpu_draw_viewport *viewports =
+        bytes == sizeof(*extended) ? extended->viewports : NULL;
     status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,NULL,
-        0,0,NULL,0,NULL,NULL,viewport);
+        0,0,NULL,0,NULL,NULL,viewport,viewports);
     if(status)return status;
     /* All pool constraints were checked above; immutable inputs guarantee this succeeds. */
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
@@ -2948,7 +3182,7 @@ int osvgpu_indexed_draw_prepare(const struct osvgpu_wddm_indexed_draw *packet,
     base.size=sizeof(base);base.operation=OSVGPU_WDDM_COMMAND_DRAW;base.first=0;base.count=1;
     const struct osvgpu_draw_index index=legacy_index(packet);
     status=osvgpu_encode_c997_draw_internal(&base,a,count,push,capacity,written,bind,&index,
-        packet->draw.first,packet->draw.count,NULL,0,NULL,NULL,0);
+        packet->draw.first,packet->draw.count,NULL,0,NULL,NULL,0,NULL);
     if(status)return status;
     return osvgpu_texture_pools_build(&packet->textures,a,count,base.target,pools);
 }

@@ -113,7 +113,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
     if (last_adapter_id == ~(UINT_PTR)0) {
         ReleaseSRWLockExclusive(&adapter_lock);
         HeapFree(GetProcessHeap(), 0, adapter);
-        return E_OUTOFMEMORY;
+        return E_UNEXPECTED;
     }
     const UINT_PTR id = ++last_adapter_id;
     adapter->id = id;

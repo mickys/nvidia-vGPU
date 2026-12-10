@@ -642,6 +642,41 @@ static void check_partial_present(osvgpu_wddm_context *context)
     printf("KMD partial Present: two offset rectangles, edge pixel, multipass, padding and bounds passed\n");
 }
 
+#if OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+static void check_clipped_desktop_move(osvgpu_wddm_context *context)
+{
+    MDL mdl = {0};
+    osvgpu_wddm_allocation surface = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .is_primary = TRUE,
+        .gpu_virtual_address = 0x300000, .backing_mdl = &mdl,
+        .desc = {.width = 16, .height = 8, .pitch = 128, .allocation_bytes = 1024,
+                 .format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM},
+    };
+    DXGK_ALLOCATIONLIST allocations[DXGK_PRESENT_DESTINATION_INDEX + 1] = {0};
+    allocations[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &surface;
+    allocations[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation = &surface;
+    const RECT clips[] = {{1, 0, 3, 1}, {3, 0, 5, 1}};
+    ULONG dma[OSVGPU_TWOD_COPY_DWORDS] = {0};
+    D3DDDI_PATCHLOCATIONLIST patches[2] = {0};
+    DXGKARG_PRESENT args = {
+        .pDmaBuffer = dma, .DmaSize = sizeof(dma), .pDmaBufferPrivateData = &private_data,
+        .DmaBufferPrivateDataSize = sizeof(private_data), .pAllocationList = allocations,
+        .pPatchLocationListOut = patches, .PatchLocationListOutSize = RTL_NUMBER_OF(patches),
+        .Flags.Blt = 1, .NumSrcAllocations = 1, .NumDstAllocations = 1,
+        .SrcRect = {0, 0, 4, 1}, .DstRect = {1, 0, 5, 1},
+        .pDstSubRects = clips, .SubRectCnt = RTL_NUMBER_OF(clips),
+    };
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_NOT_SUPPORTED);
+    CHECK(!args.MultipassOffset && args.pDmaBuffer == dma &&
+        args.pPatchLocationListOut == patches && !dma[0]);
+    /* One packet can move overlapping pixels using the engine's safe mode. */
+    args.SubRectCnt = 0;
+    args.pDstSubRects = NULL;
+    CHECK(osvgpu_wddm_present(context, &args) == STATUS_SUCCESS && args.MultipassOffset == 1);
+    puts("Desktop move: overlapping clipped copy refused before DMA; single blit retained");
+}
+#endif
+
 static void check_flip_present(osvgpu_wddm_context *context)
 {
     PDXGKDDI_PRESENT present_cb = osvgpu_wddm_present;
@@ -756,6 +791,7 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
     };
     const DXGK_PRESENTATIONCAPS expected = {
         .AlignmentShift = OSVGPU_TWOD_PITCH_SHIFT, .SupportSoftwareDeviceBitmaps = 1,
+        .NoOverlapScreenBlt = OSVGPU_INTERNAL_DESKTOP_DUPLICATION,
     };
     CHECK(sizes[0] <= sizes[1]);
     for (unsigned i = 0; i < RTL_NUMBER_OF(sizes); ++i) {
@@ -763,6 +799,15 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
         query.OutputDataSize = sizes[i];
         CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
         CHECK(caps.WDDMVersion == DXGKDDI_WDDMv2_9);
+        CHECK(!caps.MaxPointerWidth && !caps.MaxPointerHeight && !caps.PointerCaps.Value);
+#if OSVGPU_INTERNAL_HW_CURSOR
+        static osvgpu_wddm_cursor pointer;
+        adapter->pointer = &pointer;
+        CHECK(query_caps(adapter, &query) == STATUS_SUCCESS &&
+            caps.MaxPointerWidth == 256 && caps.MaxPointerHeight == 256 &&
+            caps.PointerCaps.Monochrome && caps.PointerCaps.Color && caps.PointerCaps.MaskedColor);
+        adapter->pointer = NULL;
+#endif
         const DXGK_FLIPCAPS mmio_flip = {.FlipOnVSyncMmIo = 1};
         CHECK(caps.FlipCaps.Value == mmio_flip.Value && !caps.MaxQueuedFlipOnVSync);
         CHECK(!caps.SupportDirectFlip && !caps.SupportMultiPlaneOverlay && !caps.MaxOverlays);
@@ -808,8 +853,12 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
         .pOutputData = &display, .OutputDataSize = sizeof(display),
     };
     CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
-    for (ULONG offset = 0; offset < sizeof(display); ++offset)
-        CHECK(((const UCHAR *)&display)[offset] == 0);
+    const DXGK_DISPLAY_DRIVERCAPS_EXTENSION expected_display = {
+        .HdrFP16ScanoutSupport = OSVGPU_INTERNAL_HDR_SCANOUT,
+        .HdrARGB10ScanoutSupport = OSVGPU_INTERNAL_HDR_SCANOUT,
+        .Hdr10MetadataSupport = OSVGPU_INTERNAL_HDR_SCANOUT,
+    };
+    CHECK(!memcmp(&display, &expected_display, sizeof(display)));
 
     DXGK_QUERYSEGMENTIN4 segment_in = {0};
     DXGK_QUERYSEGMENTOUT4 segment_out = {0};
@@ -827,8 +876,9 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
     CHECK(query_caps(adapter, &query) == STATUS_SUCCESS);
     CHECK(segments[0].Flags.Aperture && !segments[0].Flags.DirectFlip);
     CHECK(!segments[1].Flags.Aperture && !segments[1].Flags.DirectFlip);
-    printf("WDDM device=%#x, display extensions zero, Segment4 flags=%#x/%#x\n",
-        device_caps.WDDMVersion, segments[0].Flags.Value, segments[1].Flags.Value);
+    printf("WDDM device=%#x, HDR=%u, Segment4 flags=%#x/%#x\n",
+        device_caps.WDDMVersion, display.HdrFP16ScanoutSupport,
+        segments[0].Flags.Value, segments[1].Flags.Value);
 
     osvgpu_umd_adapter_info info;
     query = (DXGKARG_QUERYADAPTERINFO){
@@ -839,6 +889,20 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
     CHECK(info.magic == OSVGPU_UMD_ADAPTER_INFO_MAGIC &&
           info.version == OSVGPU_UMD_ADAPTER_INFO_VERSION &&
           info.size == sizeof(info) && info.device_id == OSVGPU_PCI_DEVICE_W11_04);
+    osvgpu_umd_adapter_info_extended extended = {0};
+    DXGKARG_QUERYADAPTERINFO full_query = query;
+    full_query.pOutputData = &extended;
+    full_query.OutputDataSize = sizeof(extended);
+    CHECK(query_caps(adapter, &full_query) == STATUS_SUCCESS);
+    const UINT features4 =
+        (OSVGPU_INTERNAL_WGC_SHARED_RGBA16F ? OSVGPU_UMD_FEATURE4_SHARED_RGBA16F : 0u) |
+        (OSVGPU_INTERNAL_TYPED_BC ? OSVGPU_UMD_FEATURE4_TYPED_BC : 0u) |
+        (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u) |
+        (OSVGPU_INTERNAL_D3D11_COMPUTE && OSVGPU_INTERNAL_PROCESS_COMPUTE &&
+         OSVGPU_INTERNAL_SPIRV_COMPUTE && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ?
+             OSVGPU_UMD_FEATURE4_D3D11_COMPUTE : 0u);
+    CHECK(extended.base.size == (features4 ? sizeof(extended) : sizeof(info)));
+    CHECK(extended.features4 == features4);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_RG32_FLOAT |
           OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE |
           (OSVGPU_INTERNAL_BC3_SRGB_DRAW ? OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW : 0) |
@@ -862,7 +926,13 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
               OSVGPU_UMD_FEATURE_SCENE_SAMPLER : 0) |
           (OSVGPU_INTERNAL_BC3_MIP_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE : 0) |
           (OSVGPU_INTERNAL_BC3_SAMPLE ? OSVGPU_UMD_FEATURE_BC3_SAMPLE : 0) |
-          (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY : 0)));
+          (OSVGPU_INTERNAL_VULKAN_BUFFER_COPY ? OSVGPU_UMD_FEATURE_VULKAN_BUFFER_COPY : 0) |
+          (OSVGPU_INTERNAL_SPIRV_SUBMIT ? OSVGPU_UMD_FEATURE_SPIRV_SUBMIT : 0) |
+          (OSVGPU_SPIRV_RENDER_PASS_ENABLED ? OSVGPU_UMD_FEATURE_SPIRV_RENDER_PASS : 0)));
+    CHECK(!!(info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_COMPUTE_STORE) ==
+          !!OSVGPU_INTERNAL_SPIRV_COMPUTE);
+    CHECK(!!(info.reserved & OSVGPU_UMD_FEATURE2_SAMPLED_D16) ==
+          !!(OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED && OSVGPU_SPIRV_SAMPLED_ENABLED));
     printf("UMDRIVERPRIVATE features=%#x\n", info.features);
 }
 
@@ -974,14 +1044,25 @@ static void check_source_address(osvgpu_wddm_adapter *adapter,
     CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
     CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
     CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
-    args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE;
-    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
-    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
-    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
-    args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE - primary->desc.allocation_bytes + 1;
-    CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
-    CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
-    CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    /* A large aperture overlaps the numerical range of segment-relative
+     * offsets. In the overlap the DDI uses the absolute address convention. */
+    if (OSVGPU_APERTURE_SIZE < OSVGPU_APERTURE_BASE) {
+        args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE;
+        CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+        CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+        args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE - primary->desc.allocation_bytes + 1;
+        CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
+        CHECK(osvgpu_wddm_primary_offset(&adapter->primary_binding) == mode_address);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == primary);
+    } else {
+        args.PrimaryAddress.QuadPart = OSVGPU_APERTURE_SIZE;
+        CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+        CHECK(osvgpu_wddm_primary_allocation(&adapter->primary_binding) == other);
+        args.PrimaryAddress.QuadPart = mode_address;
+        args.hAllocation = primary;
+        CHECK(callback(adapter, &args) == STATUS_SUCCESS);
+    }
     /* DxgKrnl includes the aperture segment base in PrimaryAddress. */
     args.PrimaryAddress.QuadPart = (LONGLONG)(OSVGPU_APERTURE_BASE + OSVGPU_APERTURE_SIZE);
     CHECK(callback(adapter, &args) == STATUS_INVALID_PARAMETER);
@@ -1284,6 +1365,51 @@ static void check_system_display_offset(void)
         sizeof(pixels[0]), 182, 190);
     CHECK(!memcmp(backing, expected, sizeof(backing)));
     printf("System-display destination offsets, clipping, padding and invalid bounds pass\n");
+}
+
+static void check_fp16_shared_primary(osvgpu_wddm_device *device)
+{
+    osvgpu_wddm_adapter *adapter = device->adapter;
+    D3DKMDT_SHAREDPRIMARYSURFACEDATA primary = {
+        .Width = 184, .Height = 192, .Format = D3DDDIFMT_A16B16G16R16F,
+    };
+    osvgpu_wddm_primary_desc desc = {0};
+    DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA args = {
+        .StandardAllocationType = D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE,
+        .pCreateSharedPrimarySurfaceData = &primary, .pAllocationPrivateDriverData = &desc,
+    };
+    CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) ==
+        ((OSVGPU_INTERNAL_DESKTOP_DUPLICATION || OSVGPU_INTERNAL_HDR_SCANOUT) ?
+            STATUS_SUCCESS : STATUS_NOT_SUPPORTED));
+    if (!OSVGPU_INTERNAL_DESKTOP_DUPLICATION && !OSVGPU_INTERNAL_HDR_SCANOUT)
+        return;
+    CHECK(desc.magic == OSVGPU_WDDM_PRIMARY_MAGIC && desc.pitch == 184 * 8);
+    CHECK(desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT && desc.allocation_bytes == 282624);
+    osvgpu_wddm_primary_desc truncated = desc;
+    truncated.pitch /= 2;
+    DXGK_ALLOCATIONINFO info = {
+        .pPrivateDriverData = &truncated, .PrivateDriverDataSize = sizeof(truncated),
+    };
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    CHECK(osvgpu_wddm_create_allocation(adapter, &create) == STATUS_INVALID_PARAMETER);
+    osvgpu_wddm_allocation *allocation = create_and_open(device, &desc, sizeof(desc), desc.pitch, TRUE);
+    DXGKARG_DESCRIBEALLOCATION describe = {.hAllocation = allocation};
+    CHECK(osvgpu_wddm_describe_allocation(adapter, &describe) == STATUS_SUCCESS);
+    CHECK(describe.Format == D3DDDIFMT_A16B16G16R16F &&
+        describe.Width == primary.Width && describe.Height == primary.Height);
+    DXGKARG_SETVIDPNSOURCEADDRESS address = {
+        .PrimarySegment = OSVGPU_APERTURE_SEGMENT_ID,
+        .hAllocation = allocation, .PrimaryAddress.QuadPart = 0x1000, .Flags.ModeChange = 1,
+    };
+    const osvgpu_wddm_primary_binding saved = adapter->primary_binding;
+    CHECK(osvgpu_wddm_set_vidpn_source_address(adapter, &address) ==
+        (OSVGPU_INTERNAL_HDR_SCANOUT ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
+    adapter->primary_binding = saved;
+    primary.Width = 1920;
+    primary.Height = 1080;
+    CHECK(osvgpu_wddm_get_standard_allocation_driver_data(adapter, &args) == STATUS_SUCCESS);
+    CHECK(desc.pitch == 15360 && desc.allocation_bytes == 16588800);
+    puts("Desktop FP16: shared primary allocation, open, byte pitch, format and switch-gated scanout passed");
 }
 
 static void check_shared_primary(osvgpu_wddm_context *context,
@@ -2054,6 +2180,52 @@ static void check_fp16_cube_allocation(void)
         OSVGPU_INTERNAL_FP16_CUBE_STORAGE);
 }
 
+static void check_shared_rgba16f(void)
+{
+    ULONG message[8] = {0}, send[4] = {0};
+    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    osvgpu_wddm_device consumer = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter};
+    adapter.dxgk.DxgkCbAcquireHandleData = acquire_data;
+    adapter.dxgk.DxgkCbReleaseHandleData = release_data;
+    InitializeListHead(&adapter.allocations);
+    osvgpu_umd_resource_desc desc = {
+        .magic = OSVGPU_UMD_RESOURCE_MAGIC, .version = OSVGPU_UMD_RESOURCE_VERSION,
+        .size = sizeof(desc), .width = 16, .height = 8, .pitch = 64,
+        .format = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT, .allocation_bytes = PAGE_SIZE,
+    };
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION create = {.NumAllocations = 1, .pAllocationInfo = &info};
+    create.Flags.Resource = TRUE;
+    CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+    CHECK(!info.hAllocation && IsListEmpty(&adapter.allocations));
+    desc.pitch = 128;
+    const NTSTATUS status = osvgpu_wddm_create_allocation(&adapter, &create);
+    if (!OSVGPU_INTERNAL_WGC_SHARED_RGBA16F) {
+        CHECK(status == STATUS_INVALID_PARAMETER && !info.hAllocation);
+        return;
+    }
+    CHECK(status == STATUS_SUCCESS && info.hAllocation);
+    osvgpu_wddm_allocation *allocation = info.hAllocation;
+    CHECK(allocation->section_backed && allocation->owns_backing_pages);
+    CHECK(!info.FlagsWddm2.ExistingSysMem && !desc.user_address);
+    DXGKARG_DESCRIBEALLOCATION describe = {.hAllocation = allocation};
+    CHECK(osvgpu_wddm_describe_allocation(&adapter, &describe) == STATUS_SUCCESS);
+    CHECK(describe.Format == D3DDDIFMT_A16B16G16R16F && describe.Width == 16 &&
+          describe.Height == 8 && describe.MultisampleMethod.NumSamples == 1);
+    opening = allocation;
+    DXGK_OPENALLOCATIONINFO opened = {.hAllocation = published};
+    DXGKARG_OPENALLOCATION open = {.NumAllocations = 1, .pOpenAllocation = &opened};
+    CHECK(osvgpu_wddm_open_allocation(&consumer, &open) == STATUS_SUCCESS);
+    CHECK(opened.hDeviceSpecificAllocation == allocation);
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation,
+                                       .hResource = create.hResource};
+    destroy.Flags.DestroyResource = TRUE;
+    retiring = allocation;
+    CHECK(osvgpu_wddm_destroy_allocation(&adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(IsListEmpty(&adapter.allocations));
+    puts("KMD shared RGBA16F: section backing, format, second device open and release passed");
+}
+
 /* A8 and R8 mip chains through CreateAllocation (card #248): the
  * block-linear chain the user-mode driver describes is taken; a descriptor that
  * is not that layout is refused before any page is pinned. */
@@ -2427,7 +2599,9 @@ void mainCRTStartup(void)
     check_bc1_draw_allocation();
     check_bc3_srgb_draw_gate();
     ULONG message[8] = {0}, send[4] = {0};
-    osvgpu_wddm_adapter adapter = {.message_page = message, .send_page = send};
+    static osvgpu_wddm_adapter adapter;
+    adapter.message_page = message;
+    adapter.send_page = send;
     InitializeListHead(&adapter.allocations);
 #if OSVGPU_EXPERIMENTAL_CLEAR_REFERENCE
     InitializeListHead(&adapter.clear_reference_allocations);
@@ -2522,7 +2696,11 @@ void mainCRTStartup(void)
         printf("G01 ordinary KMD alias width=%lu pitch=768 bytes=147456 same backing\n", width);
         check_shared_primary(&context, ordinary);
     }
+    check_fp16_shared_primary(&device);
     check_partial_present(&context);
+#if OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+    check_clipped_desktop_move(&context);
+#endif
     check_bgrx_present(&context);
     check_present_frames(&context);
     check_system_display_offset();
@@ -2536,6 +2714,7 @@ void mainCRTStartup(void)
     check_shared_lifetime(1, OSVGPU_DXGI_FORMAT_BGRA8_SRGB);
     CHECK(owned_page_frees == initial_owned_frees && owned_mdl_frees == initial_owned_frees);
     check_fp16_cube_allocation();
+    check_shared_rgba16f();
     check_byte_chain_allocation();
     check_width_boundary(&context, 737);
     check_width_boundary(&context, 736);

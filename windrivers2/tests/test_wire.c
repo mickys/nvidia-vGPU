@@ -8352,6 +8352,32 @@ static void test_nv9097_clear_encoder(void)
     expect_u32("nv9097 RGBA surface format", push[61], 0xd5u);
 }
 
+static void test_r16_float_render_target(void)
+{
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t color[4] = {0x3e800000u, 0, 0, 0};
+    size_t written;
+    expect_u32("R16_FLOAT storage bytes", osvgpu_color_texel_bytes(OSVGPU_DXGI_FORMAT_R16_FLOAT), 2);
+    expect_int("R16_FLOAT tiled clear", osvgpu_encode_c997_tiled_color_clear(
+        0x1000, 128, 64, 16, 4096, OSVGPU_DXGI_FORMAT_R16_FLOAT, color, push,
+        OSVGPU_NV9097_CLEAR_DWORDS, &written), OSVGPU_OK);
+    expect_u32("R16_FLOAT format selector", push[61], 0xf2u);
+    expect_u32("R16_FLOAT red clear word", push[94], color[0]);
+}
+
+static void test_r32_float_render_target(void)
+{
+    uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
+    const uint32_t color[4] = {0x3e800000u, 0, 0, 0};
+    size_t written;
+    expect_u32("R32_FLOAT storage bytes", osvgpu_color_texel_bytes(OSVGPU_DXGI_FORMAT_R32_FLOAT), 4);
+    expect_int("R32_FLOAT tiled clear", osvgpu_encode_c997_tiled_color_clear(
+        0x1000, 128, 32, 16, 4096, OSVGPU_DXGI_FORMAT_R32_FLOAT, color, push,
+        OSVGPU_NV9097_CLEAR_DWORDS, &written), OSVGPU_OK);
+    expect_u32("R32_FLOAT format selector", push[61], 0xe5u);
+    expect_u32("R32_FLOAT red clear word", push[94], color[0]);
+}
+
 static void test_rgb10a2_clear_encoder(void)
 {
     uint32_t push[OSVGPU_NV9097_CLEAR_DWORDS];
@@ -9610,6 +9636,8 @@ int main(void)
     test_gpfifo_entry();
     test_gpfifo_ring_reserve();
     test_nv9097_clear_encoder();
+    test_r16_float_render_target();
+    test_r32_float_render_target();
     test_rgb10a2_clear_encoder();
     test_bgrx8_clear_encoder();
     test_rgba8_4x_clear_encoder();

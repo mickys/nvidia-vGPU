@@ -169,6 +169,11 @@ static void APIENTRY osvgpu_gs_cbufs(D3D10DDI_HDEVICE h,UINT first,UINT count,CO
 {osvgpu_set_cbufs(h,2,first,count,buffers);}
 
 #if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_cs_cbufs(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HRESOURCE *buffers)
+{
+    osvgpu_set_cbufs(h, OSVGPU_SHADER_COMPUTE, first, count, buffers);
+}
 static void APIENTRY osvgpu_hs_cbufs(D3D10DDI_HDEVICE h, UINT first, UINT count,
     CONST D3D10DDI_HRESOURCE *buffers)
 {
@@ -182,7 +187,7 @@ static void APIENTRY osvgpu_ds_cbufs(D3D10DDI_HDEVICE h, UINT first, UINT count,
 }
 #endif
 
-/* Retain SO bindings atomically; native capture is not yet encoded. */
+/* Publish all validated bindings together. An explicit offset restarts capture. */
 static void APIENTRY osvgpu_so_targets(D3D10DDI_HDEVICE handle,UINT count,
     UINT clear,CONST D3D10DDI_HRESOURCE *buffers,CONST UINT *offsets)
 {
@@ -200,20 +205,54 @@ static void APIENTRY osvgpu_so_targets(D3D10DDI_HDEVICE handle,UINT count,
             (offsets[i]!=UINT_MAX && (offsets[i]%4 || offsets[i]>r->desc.width))))){
             osvgpu_shader_error(device);return;
         }
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+        for (UINT j = 0; r && j < i; ++j) {
+            if (resolved[j] == r) {
+                osvgpu_shader_error(device);
+                return;
+            }
+        }
+#endif
         resolved[i]=r;positions[i]=r?offsets[i]:0;
     }
+    for (UINT i = 0; i < count; ++i)
+        if (resolved[i] && positions[i] != UINT_MAX) {
+            resolved[i]->so_end = positions[i];
+            resolved[i]->so_vertices = 0;
+        }
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    for (UINT i = 0; i < count; ++i)
+        if (resolved[i] && offsets[i] != UINT_MAX) resolved[i]->so_filled = offsets[i];
+#endif
     memcpy(device->stream_outputs,resolved,sizeof(resolved));
     memcpy(device->stream_output_offsets,positions,sizeof(positions));
 }
 
-/* Null predicate disables predication; query execution is not implemented. */
 static void APIENTRY osvgpu_set_predication(D3D10DDI_HDEVICE handle,
-    D3D10DDI_HQUERY query,BOOL value)
+    D3D10DDI_HQUERY query, BOOL value)
 {
-    osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
-    (void)value;
-    if(!device)return;
-    if(query.pDrvPrivate){osvgpu_shader_error(device);return;}
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    if (!query.pDrvPrivate) {
+        device->predicate_skip = FALSE;
+        return;
+    }
+    const osvgpu_umd_event_query *event = query.pDrvPrivate;
+    if (event->owner != device || (event->type != D3D10DDI_QUERY_OCCLUSIONPREDICATE && !osvgpu_query_is_overflow(event->type)) || event->failed || !event->completion) {
+        osvgpu_report_query_status(device, D3DDDIERR_DEVICEREMOVED);
+        return;
+    }
+    /* Every counted draw preceding End has already been read under a lock.
+     * The latched BOOL is therefore available even while GetData is pending. */
+    device->predicate_skip = (event->samples != 0) == (value != FALSE);
+}
+
+static void APIENTRY osvgpu_set_text_filter_size(D3D10DDI_HDEVICE handle, UINT width, UINT height)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    device->text_filter_width = max(1u, min(width, 7u));
+    device->text_filter_height = max(1u, min(height, 7u));
 }
 
 /* Validate the entire update before publishing any stage binding. */
@@ -244,6 +283,11 @@ static void APIENTRY osvgpu_gs_resources(D3D10DDI_HDEVICE h,UINT f,UINT n,CONST 
 {osvgpu_bind_resources(h,2,f,n,v);}
 
 #if OSVGPU_INTERNAL_D3D11_DDI
+static void APIENTRY osvgpu_cs_resources(D3D10DDI_HDEVICE h, UINT first, UINT count,
+    CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
+{
+    osvgpu_bind_resources(h, OSVGPU_SHADER_COMPUTE, first, count, views);
+}
 static void APIENTRY osvgpu_hs_resources(D3D10DDI_HDEVICE h, UINT first, UINT count,
     CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
 {
@@ -343,12 +387,31 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
     osvgpu_umd_resource *r=osvgpu_resource_from_handle(a->hDrvResource);
     if(!r || r->device!=d || !r->allocated ||
        !(r->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))return OSVGPU_REFUSED_SIZE;
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if (r->plane_storage && osvgpu_planar(r->format)) {
+        struct osvgpu_plane_span plane;
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+            !a->Tex2D.MostDetailedMip && a->Tex2D.MipLevels == 1 &&
+            !a->Tex2D.FirstArraySlice && a->Tex2D.ArraySize == 1 &&
+            osvgpu_plane_span(r->format, a->Format, r->desc.width, r->desc.height, &plane) &&
+            r->desc.pitch == plane.pitch && r->desc.allocation_bytes == plane.total ?
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
+    }
+#endif
     if (r->texture_1d)
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE1D &&
             osvgpu_color_view_compatible(r, a->Format, FALSE) &&
             !a->Tex1D.MostDetailedMip && a->Tex1D.MipLevels == 1 &&
             !a->Tex1D.FirstArraySlice && a->Tex1D.ArraySize == 1 ?
             sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
+    if (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC) {
+        const UINT levels = osvgpu_umd_mip_count(r->desc.flags);
+        return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+            a->Format == r->desc.format && !a->Tex2D.FirstArraySlice && a->Tex2D.ArraySize == 1 &&
+            a->Tex2D.MipLevels && a->Tex2D.MostDetailedMip < levels &&
+            a->Tex2D.MipLevels <= levels - a->Tex2D.MostDetailedMip ?
+            sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
+    }
     if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB))
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
             osvgpu_bc1_srgb_srv_supported(r, a->Format, a->Tex2D.MostDetailedMip,
@@ -360,13 +423,16 @@ static SIZE_T osvgpu_calc_srv_impl(D3D10DDI_HDEVICE h,
                 a->Tex2D.MipLevels, a->Tex2D.FirstArraySlice, a->Tex2D.ArraySize) ?
             sizeof(osvgpu_umd_srv) : OSVGPU_REFUSED_SIZE;
     if ((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
-        r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) {
+        (r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+         a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE)) {
+        const BOOL rgba8 = r->desc.format == DXGI_FORMAT_R8G8B8A8_UNORM;
         struct osvgpu_mip_layout layout;
         return a->ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE &&
-            a->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            a->Format == r->desc.format && (rgba8 || a->Format == DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+            r->desc.width == r->desc.height && osvgpu_umd_layer_count(r->desc.flags) == 6 &&
             r->bind_flags == D3D10_DDI_BIND_SHADER_RESOURCE &&
             d->adapter &&
-            (d->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE) &&
+            (d->adapter->adapter_info.features & (rgba8 ? OSVGPU_UMD_FEATURE_TILED_ARRAY : OSVGPU_UMD_FEATURE_FP16_CUBE_STORAGE)) &&
             !osvgpu_array_layout_from_resource(&r->desc, &layout) &&
             a->TexCube.MipLevels && a->TexCube.MostDetailedMip < layout.count &&
             a->TexCube.MipLevels <= layout.count - a->TexCube.MostDetailedMip ?
@@ -457,11 +523,10 @@ static void APIENTRY osvgpu_create_srv(D3D10DDI_HDEVICE h,
     osvgpu_umd_srv *v=handle.pDrvPrivate;(void)runtime;
     if(!d)return;
     osvgpu_umd_resource *r = a ? osvgpu_resource_from_handle(a->hDrvResource) : NULL;
-    if (r && r->device == d && r->allocated &&
+    if (r && r->device == d && r->allocated && a->ResourceDimension != D3D10DDIRESOURCE_TEXTURECUBE &&
         !((r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) &&
           r->desc.format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT) &&
-        !(r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                           OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) &&
+        !(r->desc.flags & OSVGPU_UMD_RESOURCE_BC_MASK) &&
         (r->linear_mip_count || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY))) {
         HRESULT status = osvgpu_array_srv_status(r, a);
         /* RG32F and BGRA sRGB array views have no sampling contract. */
@@ -567,15 +632,26 @@ static SIZE_T APIENTRY osvgpu_calc_uav_11(D3D10DDI_HDEVICE handle,
     const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *args)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    if (!device || !args || args->ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
-        args->Buffer.Flags || !args->Buffer.NumElements)
+    if (!device || !args)
         return OSVGPU_REFUSED_SIZE;
     osvgpu_umd_resource *resource = osvgpu_resource_from_handle(args->hDrvResource);
     if (!resource || resource->device != device || !resource->allocated ||
-        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS))
         return OSVGPU_REFUSED_SIZE;
-    UINT element_bytes = args->Format == DXGI_FORMAT_R16_UINT ? 2u :
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    if (device->compute_bound && args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        args->Format == DXGI_FORMAT_R32_UINT && resource->format == args->Format &&
+        resource->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT)) &&
+        !args->Tex2D.MipSlice && !args->Tex2D.FirstArraySlice && args->Tex2D.ArraySize == 1)
+        return sizeof(osvgpu_umd_uav);
+#endif
+    if (args->ResourceDimension != D3D10DDIRESOURCE_BUFFER ||
+        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+        args->Buffer.Flags || !args->Buffer.NumElements)
+        return OSVGPU_REFUSED_SIZE;
+    if (resource->structured_stride && args->Format != DXGI_FORMAT_UNKNOWN) return OSVGPU_REFUSED_SIZE;
+    UINT element_bytes = args->Format == DXGI_FORMAT_UNKNOWN ? resource->structured_stride :
+        args->Format == DXGI_FORMAT_R16_UINT ? 2u :
         args->Format == DXGI_FORMAT_R16G16_UINT ? 4u :
         (args->Format == DXGI_FORMAT_R32_UINT ||
         args->Format == DXGI_FORMAT_R32_FLOAT) ? 4u :
@@ -604,8 +680,10 @@ static void APIENTRY osvgpu_create_uav_11(D3D10DDI_HDEVICE handle,
     state->device = device;
     state->resource = osvgpu_resource_from_handle(args->hDrvResource);
     state->format = args->Format;
-    state->first_element = args->Buffer.FirstElement;
-    state->element_count = args->Buffer.NumElements;
+    if (args->ResourceDimension == D3D10DDIRESOURCE_BUFFER) {
+        state->first_element = args->Buffer.FirstElement;
+        state->element_count = args->Buffer.NumElements;
+    }
     state->next = device->uav_list;
     device->uav_list = state;
 }
@@ -622,7 +700,12 @@ static void APIENTRY osvgpu_destroy_uav_11(D3D10DDI_HDEVICE handle,
         osvgpu_shader_error_at(device, E_INVALIDARG, __FILE__, __LINE__);
         return;
     }
-    if (device->cs_uav == state) device->cs_uav = NULL;
+    for (UINT i = 0; i < ARRAYSIZE(device->cs_uavs); ++i)
+        if (device->cs_uavs[i] == state) device->cs_uavs[i] = NULL;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    for (UINT i = 0; i < ARRAYSIZE(device->compute_uavs); ++i)
+        if (device->compute_uavs[i] == state) device->compute_uavs[i] = NULL;
+#endif
     *link = state->next;
     memset(state, 0, sizeof(*state));
 }
@@ -646,6 +729,7 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
     D3D11DDI_HUNORDEREDACCESSVIEW view_handle, CONST UINT values[4])
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device && device->predicate_skip) return;
     HRESULT status = E_INVALIDARG;
     osvgpu_umd_uav *view = view_handle.pDrvPrivate;
     osvgpu_umd_resource *resource;
@@ -654,7 +738,7 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
     D3DKMT_HANDLE allocation;
     UINT element_bytes;
     UINT64 offset, bytes;
-    if (!device) return;
+    if (!device || device->predicate_skip) return;
     if (!values || !view) goto failed;
     osvgpu_umd_uav *owned = device->uav_list;
     while (owned && owned != view) owned = owned->next;
@@ -667,14 +751,26 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
     if (resource->magic != OSVGPU_UMD_RESOURCE_HANDLE_MAGIC ||
         resource->device != device || !resource->allocated || !resource->allocation ||
         resource->mapped || resource->usage != D3D10_DDI_USAGE_DEFAULT ||
-        resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
         !(resource->bind_flags & D3D11_DDI_BIND_UNORDERED_ACCESS) ||
-        !view->element_count || offset > resource->desc.width ||
-        bytes > (UINT64)resource->desc.width - offset ||
-        offset > resource->desc.allocation_bytes ||
-        bytes > (UINT64)resource->desc.allocation_bytes - offset ||
         !device->callbacks || !device->callbacks->pfnLockCb ||
         !device->callbacks->pfnUnlockCb) goto failed;
+
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    struct osvgpu_mip_layout layout = {0};
+    const BOOL image = device->compute_bound && view->format == DXGI_FORMAT_R32_UINT &&
+        resource->format == DXGI_FORMAT_R32_UINT &&
+        resource->desc.flags == (OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT));
+    if (image) {
+        if (osvgpu_resource_mip_layout_make(resource->desc.format, resource->desc.width,
+                resource->desc.height, 1, &layout) || layout.bytes > resource->desc.allocation_bytes)
+            goto failed;
+    } else
+#endif
+    if (resource->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER || !view->element_count ||
+        offset > resource->desc.width || bytes > (UINT64)resource->desc.width - offset ||
+        offset > resource->desc.allocation_bytes ||
+        bytes > (UINT64)resource->desc.allocation_bytes - offset)
+        goto failed;
 
     /* Do not lock or touch the resource unless all queued GPU work was accepted. */
     status = osvgpu_submit_pending_render(device);
@@ -686,6 +782,20 @@ static void APIENTRY osvgpu_clear_uav_uint_11(D3D10DDI_HDEVICE handle,
     status = device->callbacks->pfnLockCb(device->runtime_device.handle, &lock);
     if (FAILED(status)) goto failed;
     if (!lock.pData) status = E_FAIL;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    else if (image) {
+        for (UINT y = 0; y < resource->desc.height && SUCCEEDED(status); ++y) {
+            for (UINT x = 0; x < resource->desc.width; ++x) {
+                UINT at;
+                if (osvgpu_mip_texel_offset(&layout, 0, x, y, &at)) {
+                    status = E_INVALIDARG;
+                    break;
+                }
+                memcpy((BYTE *)lock.pData + at, values, sizeof(*values));
+            }
+        }
+    }
+#endif
     else {
         BYTE *dst = (BYTE *)lock.pData + (SIZE_T)offset;
         for (UINT i = 0; i < view->element_count; ++i) {
@@ -734,6 +844,7 @@ static void APIENTRY osvgpu_clear_uav_float_11(D3D10DDI_HDEVICE handle,
     D3D11DDI_HUNORDEREDACCESSVIEW view_handle, CONST FLOAT values[4])
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device && device->predicate_skip) return;
     HRESULT status = E_INVALIDARG;
     osvgpu_umd_uav *view = view_handle.pDrvPrivate;
     osvgpu_umd_resource *resource;
@@ -742,7 +853,7 @@ static void APIENTRY osvgpu_clear_uav_float_11(D3D10DDI_HDEVICE handle,
     D3DKMT_HANDLE allocation;
     UINT element_bytes;
     UINT64 offset, bytes;
-    if (!device) return;
+    if (!device || device->predicate_skip) return;
     if (!values || !view) goto failed;
     osvgpu_umd_uav *owned = device->uav_list;
     while (owned && owned != view) owned = owned->next;

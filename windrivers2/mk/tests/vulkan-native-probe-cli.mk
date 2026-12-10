@@ -9,9 +9,15 @@ pt24_vulkan_exes := $(addprefix $(BUILD)/test_vulkan_,calibrated_timestamps.exe 
 $(pt24_vulkan_exes): tests/vulkan_native_probe.hpp tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 
 # The core offline check loads the ICD directly, with no Vulkan loader or device.
+ifneq ($(strip $(SUNSHINE_COMPILER_RUNTIME_DIR)),)
+$(BUILD)/libwinpthread-1.dll: $(SUNSHINE_COMPILER_RUNTIME_DIR)/libwinpthread-1.dll
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+else
 $(BUILD)/libwinpthread-1.dll:
 	@mkdir -p "$(@D)"
 	cp "$$($(WINCXX) -print-file-name=libwinpthread-1.dll)" "$@"
+endif
 
 .PHONY: test-vulkan-native-probe-cli
 test-vulkan-native-probe-cli: $(pt24_vulkan_exes) $(BUILD)/osvgpu-vulkan-icd.dll $(BUILD)/libwinpthread-1.dll $(BUILD)/test_vulkan_linear_formats_fixture.exe
