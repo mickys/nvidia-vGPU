@@ -2314,6 +2314,11 @@ $(BUILD)/osvgpu-capture-setup-probe.exe: src/um/osvgpu_capture_setup_probe.c inc
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -idirafter $(SDK_SHARED) -municode -Wl,--no-insert-timestamp -o $@ $<
 
+TRACE_CORPUS ?= tests/trace-corpus
+.PHONY: test-trace-corpus
+test-trace-corpus:
+	+@python3 -B tests/tools/trace_corpus.py run "$(TRACE_CORPUS)" "$(abspath $(BUILD))" "$(MAKE)" "$(WINDOWS_TEST_RUNNER)"
+
 .PHONY: d3d10-device
 d3d10-device: $(BUILD)/d3d10-device.exe
 

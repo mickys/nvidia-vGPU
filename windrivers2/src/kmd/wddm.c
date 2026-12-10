@@ -11797,7 +11797,9 @@ static NTSTATUS osvgpu_wddm_nvumd_close_connections(osvgpu_wddm_process *process
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     while (NT_SUCCESS(status) && block->count != 0) {
         osvgpu_wddm_compute_channel *state = &block->extra[block->count - 1u];
-        if (state->stage != 0)
+        /* USERD backing is allocated before the first registration RPC.
+         * Its refusal leaves stage zero with a guest page still owned. */
+        if (state->stage != 0 || state->userd_page != NULL)
             status = osvgpu_wddm_destroy_channel(process, state);
         if (NT_SUCCESS(status))
             --block->count;
