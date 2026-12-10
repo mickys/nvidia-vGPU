@@ -1,3 +1,43 @@
+## CUVID context creation succeeds and decoder caps fail (card #616) (2026-12-10T05:31:12Z)
+
+The rebuilt cuvid_trace_616.exe creates the CUDA context before loading CUVID. cuCtxCreate_v2 returned 0. All three cuvidGetDecoderCaps calls returned 2, so the decode test failed. NVDEC remains Failing.
+
+Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-616b-cuvid/.
+
+## Desktop duplication captures 300 frames at 12.51 fps (card #614) (2026-12-10T05:31:09Z)
+
+The rebuilt capture_encode_614.exe (16160701) and host judge passed on artifact 9b35bea3. The probe captured 300 frames at 12.51 fps, with mean acquire time 23.6 ms and mean copy plus map time 30.7 ms per frame.
+
+Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614b-capture-perf/.
+
+## CUDA group D fails after per-thread context creation (card #615) (2026-12-10T05:28:12Z)
+
+cuda_suite_615 reported one pass, 13 failures, and one skip. ctx-per-thread failed at cuCtxCreate_v2. The following 12 failures occurred immediately in the same cascade. A rerun without ctx-per-thread is queued. The CUDA suite remains Partial.
+
+Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-615-D-run2/.
+
+## OpenCL ICD registration is absent (card #619) (2026-12-10T05:27:41Z)
+
+The environment probe found no OpenCLDriverName on the adapter key, no Khronos OpenCL Vendors key, and no NVIDIA OpenCL libraries in the driver store. These findings explain platform_count=-1001. An INF change to register the ICD is in progress under #619. OpenCL remains Failing.
+
+Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-619-oclenv/.
+
+## Desktop duplication passes the eight-bar capture judge (card #614) (2026-12-10T05:27:38Z)
+
+The rebuilt capture_encode_614.exe (16160701) passed on artifact 9b35bea3. judge614 passed at 1280 × 720, with 5400 of 5400 samples matching in each of eight bars. Desktop capture is a Native pass.
+
+Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614b-capture-only/.
+
 ## CUDA group C reaches 14 of 14 after the stencil retest (card #612) (2026-12-10T05:22:51Z)
 
 CUDA C (cuda_suite_612.exe). PASS (program) / FAIL (judge) (1/0/0 passed/failed/skipped) — stencil — 0 CreateAllocation calls, 0 refused; see trace-summary.txt REFUSED lines. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 02dc14f1d5eba8665d570a25022b40b3a0fe8648dabbcfa46436cf4b2f3c2998. Zero new host Xids.
@@ -8,9 +48,9 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-612-stencil/
 
 ## FFmpeg software encode passes while hardware and capture checks fail (2026-12-10T05:22:04Z)
 
-FFmpeg (ffmpeg.exe). FAIL (judge) — Software decoded 60/60; failed checks: h264_nvenc, hevc_nvenc, cuvid, cuda_decode, dda, gdi, dda_nvenc, gdi_nvenc. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 a5bd30a0a587680d1d442084c8126c8e4d7c4f4a2ac0f0aa40d0e4af7564560a. Zero new host Xids.
+FFmpeg (ffmpeg.exe). Partial after rejudging: software encode and gdigrab passed. Hardware encode, hardware decode, and desktop duplication checks failed. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 a5bd30a0a587680d1d442084c8126c8e4d7c4f4a2ac0f0aa40d0e4af7564560a. Zero new host Xids.
 
-The BtbN build passed software encode with 60 of 60 frames decoded on the host. gdigrab captured, but the host judge decoded only 53 of 60 frames. ddagrab failed at D3D11 device creation with 0x887a0004. H.264 and HEVC NVENC, cuvid, CUDA decode, and the capture-to-NVENC checks failed.
+The corrected judge passed software encode with 60 of 60 frames decoded. It also passed gdigrab with 53 frames over 1.967 seconds from a two-second live grab. The earlier 60-frame expectation for that live grab was incorrect. The BtbN build’s h264_nvenc and hevc_nvenc returned -40 at the API version check: the executable requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. cuvid, cuda_decode, and gdi_nvenc hit CUDA error 700 (CUDA_ERROR_ILLEGAL_ADDRESS) during FFmpeg’s context creation. The logs show its flagged call; flags-0 contexts succeeded in separate probes, and a flags test is queued to isolate the cause. ddagrab and dda_nvenc failed D3D11 device creation with 0x887a0004. The overall status is Partial. The corrected judge and per-step verdicts are in tmp/runs/astra/02/board/judge-ffmpeg.py and ffmpeg-rejudged.txt. The version and context analysis is in tmp/runs/astra/05/ffrepro/README623.md.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-run1/.
 
@@ -40,7 +80,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-616-cuvid-ru
 
 Desktop capture (capture_encode_614.exe). PASS (program) / FAIL (judge) — bar 0 matched 0/5400 samples. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 2a02c97dc5541401ff4f087dc025c6b7beb3c9f96a792e2ce9868aaba11d4ea7. Zero new host Xids.
 
-Every API call again succeeded at 1280 × 720, and the program passed. The host judge again found zero matches out of 5400 samples for pattern bar 0. The program was rebuilt and a rerun is pending.
+Every API call again succeeded at 1280 × 720, and the program passed. The host judge again found zero matches out of 5400 samples for pattern bar 0. The rebuilt executable subsequently passed both the capture-pattern and performance runs.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614-capture-run2/.
 
