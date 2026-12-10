@@ -1,3 +1,89 @@
+## NVIDIA OpenCL group A passes natively on osvgpu (card #629) (2026-12-10T06:21:01Z)
+
+On c01 with nvumd-discover artifact 8c344351, opencl_suite_629 (guest and host SHA-256 c8b549e20c2f777d6aa29e335518326363a1df5df83fc3098e19bbbdb4629bff) reported RESULT opencl suite PASS. Group A recorded 11 passes, zero failures, and zero skips. Enumeration, context and queue creation, 4 KiB, 1 MiB and 64 MiB buffers, source build, vector addition, queue modes, events, map and unmap, and sub-buffers passed. The 1 MiB and 16 MiB pipelines also passed. The host logged zero new Xids.
+
+The run used the NVIDIA ICD registered under Khronos Vendors and set CUDA_DEVICE_MAX_CONNECTIONS=1 only in the probe process environment. The OpenCL row is Native pass for group A with these conditions. Group B is running.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-629-ocl-A/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt).
+
+## CUDA group D2 finds a one-live-context limit (card #615) (2026-12-10T06:17:24Z)
+
+On c04 with nvumd-discover artifact 8c344351, CUDA group D2 recorded zero passes, six failures, and zero skips. Even with strictly serial calls, creating a second context while the first is live returned CUDA error 2. Creating, destroying, and then creating a context works. The host logged zero new Xids.
+
+The tested path supports one live CUDA context and one CUDA connection per process. A KMD change is in progress. The CUDA suite remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-615-D2-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## 609/4 addresses the GPFIFO alias overlap (card #609) (2026-12-10)
+
+The driver worker traced MAP_MEMORY_DMA returning NV_ERR_NO_MEMORY (0x51) at 0x1_0000_0000 to an overlap with the driver’s own host-placed GPFIFO alias from card #175. The refused map was for the kind-0x80 allocation.
+
+Queue 609/4, tree 38d4543d, addresses the overlap and awaits narrow review. NVENC remains Blocked.
+
+The refusal is documented in tmp/runs/astra/03/video2/run11.md using the timed diagnostic trace from tmp/runs/spike594/601/evidence/partd-v3-run11b-nvenc/.
+
+## Segment lint reproduces the 610/2 regression offline (cards #610 and #611) (2026-12-10)
+
+The new segment lint fails on 610/2 for all three GPU-MMU profiles and passes on the parent and on 610/3. It ships in 611/1. This isolates the segment configuration defect offline. Native validation of 610/3 is pending.
+
+## Single-connection limit explains CUDA context failures (card #623) (2026-12-10T06:11:39Z)
+
+On c01 with nvumd-discover artifact 8c344351, partd-v3-c01-623b-ffrepro ran 20 fresh-process trials changing one variable at a time. Every trial with CUDA_DEVICE_MAX_CONNECTIONS=1 that reached context creation succeeded. Unset, 2, 8, inherited-unset, and minimal-unset all returned CUDA error 700. The kernel trace recorded five multi-connection refusals, matching those five failures.
+
+The tested osvgpu path supports one CUDA connection (channel) per process. NVIDIA’s default requests more. This explains the context failures in FFmpeg, OpenCL (clCreateContext=-9999), CUVID v1, and ffrepro. The workaround is CUDA_DEVICE_MAX_CONNECTIONS=1. KMD multi-connection support is in progress. The OpenCL rerun passed group A with the process-scoped variable and the Khronos Vendors registry entry. CUVID and FFmpeg reruns are tracked separately.
+
+The probe reported INCOMPLETE because the unrelated cwd-ffkit trial could not set up its directory. The host logged zero new Xids. Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-623b-ffrepro/ (run-1/probe-stdout.txt and decode/params-norm.reg).
+
+## Corrected CUDA group D passes 13 of 15 listed tests (card #615) (2026-12-10T06:09:15Z)
+
+On c04 with nvumd-discover artifact 8c344351, the corrected group D suite recorded 13 passes, one failure, and one skip. This followed the earlier result of one pass and 13 failures after a context cascade. Of the 14 tests executed in the rerun, only device-uuid failed: the driver returned an all-zero UUID, a known gap. The host logged zero new Xids. The overall CUDA suite remains Partial.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-615-D-run3/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## Accepted-probe run 12 records a clean NVENC session-open failure (card #609) (2026-12-10T06:08:20Z)
+
+Run 12 is the result of record for #609/3 on c02 with artifact f79fb7c3. The guest and host hashes match the accepted probe 284f670f. cuInit, cuCtxCreate, and NvEncodeAPICreateInstance all returned 0. nvEncOpenEncodeSessionEx returned 10 (NV_ENC_ERR_OUT_OF_MEMORY). cuCtxDestroy and EXIT both returned 0, the earlier c0000005 crash did not recur, and the host logged zero new Xids. NVENC remains blocked.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-run12-nvenc/ (pass-criteria.txt, run-12/hashes.txt, and run-12/probe-stdout.txt).
+
+## Application judge confirms ImGui passes and narrows the failures (2026-12-10)
+
+The host judge confirmed the Dear ImGui D3D10 and D3D11 frames on the native c01 run with artifact 8c344351. vkcube selected the osvgpu Vulkan ICD, which reports transfer-only support and lacks swapchain support. GLFW gears could not create a window. Dear ImGui D3D9 and D3D12 exited silently, and probe v2 prints the failing call.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-apps-run1/ (decode/judge-apps.txt and run-1/appres/).
+
+## Known infrastructure issue: guest clones share a static address (2026-12-10)
+
+The current guest base has DHCP disabled and a static address of 192.168.88.210. Every clone boots with that address, so only one guest has network access at a time. The address conflict explains the guest-to-edi TCP timeout in the live H.264 stream run (stream_620).
+
+Until a new base is built, the lane sets a free address inside the test guest for each run. Source: coordinator report.
+
+## Native desktop readback and DWM timing at 1920 × 1080 (2026-12-10T06:06:35Z)
+
+On c01 with nvumd-discover artifact 8c344351, CopyResource to staging took 17.2 ms at p50 from an osvgpu render target and 58.7 ms at p50 from the duplicated desktop (71.4 ms at p95). AcquireNextFrame took 37.2 ms at p50. Map took about 0.02 ms and the client memcpy took about 0.9 ms at p50.
+
+Desktop-surface copies were slow. Observed DWM vblank gaps were 34.57 ms at p50 against a declared 16.67 ms period, or about 29 Hz versus the declared 60 Hz. The 1280 × 720 mode was unavailable in this run (ChangeDisplaySettings CDS_TEST returned -2). The host logged zero new Xids.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-readback-run1/ (run-1/probe-stdout.txt and pass-criteria.txt).
+
+## NVIDIA graphics libraries fail qualification on osvgpu (2026-12-10T06:01:53Z)
+
+The first graphics run on c04 with nvumd-discover artifact 8c344351 failed and logged zero new host Xids. Through NVIDIA’s Vulkan ICD, vkCreateInstance resolved and returned 0, but vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).
+
+NvAPI_Initialize returned -6. OpenGL stayed on Microsoft GDI Generic 1.1.0, and the NVIDIA OpenGL ICD did not load.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-graphics-run1/ (run-1/probe-stdout.txt and post.txt).
+
+## 610/3 tests the aperture budget-group rollback (card #610) (2026-12-10T05:55:31Z)
+
+Queue 610/3, tree 99f76d61, is in gate / review pending. Gate job gate-20261210T055531Z-0fc8285c is tracking the tree. It reverts only the aperture budget-group assignment and retains the 0x01000140 context-destroy reply. The first native lane run will help determine which 610/2 change caused the divide-by-zero bugcheck. The native result is pending.
+
+## Media Foundation finds software decoders and no hardware video device (card #621) (2026-12-10T05:41:10Z)
+
+The mf621 lane report records successful activation of Microsoft’s software H.264, HEVC, and AV1 decoders. It found zero hardware decoder MFTs, and querying ID3D11VideoDevice returned E_NOINTERFACE. Software decoder activation works, and Media Foundation hardware video decode is Failing.
+
+Sources: lane report and tmp/runs/spike594/601/evidence/partd-v3-c04-621-mf-run1/run-1/probe-stdout.txt.
+
 ## Dear ImGui D3D10 and D3D11 pass native application checks (2026-12-10T05:59:57Z)
 
 On c01 with nvumd-discover artifact 8c344351, Dear ImGui on the osvgpu D3D10 and D3D11 UMDs passed with eight frames each. The host frame judge passed both.
@@ -6,11 +92,11 @@ Dear ImGui D3D9, Dear ImGui D3D12, GLFW gears on OpenGL, and vkcube each exited 
 
 Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-apps-run1/ (run-1/probe-stdout.txt and decode/judge-apps.txt).
 
-## NVENC run 11b returns a clean out-of-memory error (card #609) (2026-12-10T05:59:37Z)
+## NVENC run 11b timed probe returns the same error (card #609) (2026-12-10T05:59:37Z)
 
-c02 used 609/3 artifact f79fb7c3 and the accepted probe 284f670f. cuInit, cuCtxCreate, and NvEncodeAPICreateInstance all returned 0. The earlier c0000005 crash in nvcuvid.dll did not recur. nvEncOpenEncodeSessionEx returned 10 (NV_ENC_ERR_OUT_OF_MEMORY), followed by cuCtxDestroy=0 and EXIT 0.
+c02 used 609/3 artifact f79fb7c3 and timed probe 21e50de4 (diagnostic), as verified by the matching guest and host hashes. It had the same outcome as run 12: cuInit, cuCtxCreate, and NvEncodeAPICreateInstance returned 0, session open returned 10, and teardown completed with EXIT 0.
 
-The kind-0x80 traces report descriptor field 0x1000 and actual backing 0x100000 (1 MiB), confirming the backing reached the guest. The clean error is one step beyond the earlier crash. The host logged zero new Xids. NVENC remains blocked, and the next driver change is 609/4.
+The kind-0x80 traces report descriptor field 0x1000 and actual backing 0x100000 (1 MiB), confirming the backing reached the guest. Helper analysis in tmp/runs/astra/03/video2/run11.md found that the host refused MAP_MEMORY_DMA (RPC 14) with NV_ERR_NO_MEMORY (0x51) for the 256-page GPU map at VA 0x100000000. This was the GPU mapping for the kind-0x80 allocation and is the current lead for error 10. The host logged zero new Xids. NVENC remains blocked, and the next driver change is 609/4.
 
 Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-run11b-nvenc/run-11/ (hashes.txt, probe-stdout.txt, params.reg, and xid-live.txt).
 
@@ -26,21 +112,21 @@ Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-613-oclreg/ (pass
 
 On c01 with nvumd-discover artifact 8c344351, the FFmpeg-sequence probe returned CUDA_ERROR_ILLEGAL_ADDRESS (700) from cuCtxCreate_v2 for flags 0, 1, 2, and 4. The failure reproduced across all four flag settings.
 
-Context creation fails in this probe, FFmpeg, OpenCL, and the first CUVID probe. It succeeds in the CUDA suite, the NVENC trace, and the second CUVID probe. The cause of the program-dependent failure is being isolated. The host logged zero new Xids.
+Context creation fails in this probe, FFmpeg, OpenCL, and the first CUVID probe. It succeeds in the CUDA suite, the NVENC trace, and the second CUVID probe. Follow-up trials isolated the difference to the number of requested CUDA connections. The host logged zero new Xids.
 
 Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-623-ffrepro/ (pass-criteria.txt and run-1/probe-stdout.txt).
 
-## NVENC run 11 void after probe fault (card #609) (2026-12-10T05:55:24Z)
+## NVENC run 11 void after loader hook setting (card #609) (2026-12-10T05:55:24Z)
 
-c02 run 11 used artifact f79fb7c3 for 609/3. It ran the timed probe rebuild 21e50de4 instead of the accepted probe 284f670f. The probe stopped at cuInit=100 after four kernel calls, before any NVENC step. Verdict: VOID due to a probe fault. Run 11 did not exercise 609/3.
+c02 run 11 used artifact f79fb7c3 for 609/3. It ran the timed probe rebuild 21e50de4 instead of the accepted probe 284f670f. The worker’s loader hook setting caused cuInit=100 after four kernel calls, before any NVENC step. Verdict: VOID due to the hook setting. Run 11 did not exercise 609/3.
 
-The host logged zero new Xids. Run 12 with the accepted probe 284f670f was dispatched on c02. NVENC remains blocked.
+The host logged zero new Xids. Run 12 with the accepted probe 284f670f subsequently produced the result of record. NVENC remains blocked.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-run11-nvenc/ (pass-criteria.txt, run-11/hashes.txt, and run-11/probe-stdout.txt).
 
 ## c04 minidump identifies the 610/2 bugcheck (card #610) (2026-12-10T05:53:19Z)
 
-The c04 minidump records bugcheck 0x1000007E (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED), exception C0000094 (integer divide by zero), and fault address FFFFF8024BFCCBC8. The faulting module is still being resolved, and fix or revert 610/3 is pending.
+The c04 minidump records bugcheck 0x1000007E (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED), exception C0000094 (integer divide by zero), and fault address FFFFF8024BFCCBC8. The dump analysis resolved the fault to dxgmms2.sys+0xfcbc8 in Windows’ video memory manager (VidMm). The minidump SHA-256 begins 6c3c5a16. This points to the aperture budget-group assignment, which 610/3 reverts. A clean native run on 610/3 is required to validate that explanation.
 
 c01 and c04 returned to the earlier good artifact 8c344351 for other tests. The GPU-MMU lane hold still applies to builds from main 5aad030bf or later. The CUDA suite remains Partial at its prior counts.
 
@@ -52,7 +138,7 @@ Native regression under investigation. The 610/2 CUDA reruns used nvumd-discover
 
 On December 10, c04 group B started cuda_suite_610 at 07:47:16 Bucharest time and c01 group A at 07:48:02. At the first poll, six seconds after each start, the guest was already down. Both stdout files were empty and neither run produced a sub-test result. Both host journal windows recorded zero new Xids.
 
-The c04 minidump was recovered, and the faulting module is being resolved. Driver change 610/3 is in progress as a fix or revert. GPU-MMU builds from main 5aad030bf and later are on hold for the lanes pending that work. The default profile uses the GPU-MMU switch off and is outside this regression hold.
+The c04 minidump was recovered and the divide by zero was resolved to dxgmms2.sys+0xfcbc8 in VidMm. Driver change 610/3 is in progress as a fix or revert. GPU-MMU builds from main 5aad030bf and later are on hold for the lanes pending that work. The default profile uses the GPU-MMU switch off and is outside this regression hold.
 
 The CUDA suite remains Partial at 34 of 39 distinct executed sub-tests passing on artifact 8c344351 across groups A–C. Group D’s separate cascade is recorded in its run entry. The 610/2 reruns add no sub-test results.
 
@@ -76,15 +162,15 @@ Main merged queue 609/3 (commit c3602174, tree 8e939f98a966d2e92c7b93a70c30240fa
 
 In nvumd-discover only, the driver now backs the NVIDIA kind-0x80 allocation with 1 MiB instead of 4 KiB. The 1 MiB backing size is a diagnostic guess. The driver traces the value read from the descriptor field and the actual backing size.
 
-The nvumd-discover artifact is f79fb7c3. Run 11 on c02 was void because a different probe build failed before NVENC. Run 12 with the accepted probe was dispatched. NVENC remains blocked.
+The nvumd-discover artifact is f79fb7c3. Run 11 on c02 was void because of the worker’s loader hook setting. Run 12 with the accepted probe is the result of record. NVENC remains blocked.
 
 Retained evidence includes tmp/state/reviews/8e939f98a966d2e92c7b93a70c30240fa63c3bda/1.json, the f79fb7c3 artifact manifest, and the c02 dispatch in tmp/runs/COORD-PT/LOG.md.
 
-## Software H.264 stream fails at the network connection (card #620) (2026-12-10T05:34:59Z)
+## Live H.264 stream run (stream_620) fails at the network connection (2026-12-10T05:34:59Z)
 
 On c02 with nvumd-discover artifact 9b35bea3, desktop capture and the Microsoft H.264 encoder MFT initialized. Capture returned a first frame, and the setup calls succeeded through Winsock initialization and address resolution.
 
-The guest TCP connect to the receiver on edi timed out (Winsock 10060). The stream verdict is FAIL (network path). The timeout occurred after capture and encoder initialization had succeeded. The host logged zero new Xids.
+The guest TCP connect to the receiver on edi timed out (Winsock 10060). The stream verdict is FAIL (network path). The timeout occurred after capture and encoder initialization had succeeded. The coordinator traced the network issue to clones sharing the base image’s static address. The host logged zero new Xids.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-620-stream/.
 
@@ -118,7 +204,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614b-capture
 
 ## CUDA group D fails after per-thread context creation (card #615) (2026-12-10T05:28:12Z)
 
-cuda_suite_615 reported one pass, 13 failures, and one skip. ctx-per-thread failed at cuCtxCreate_v2. The following 12 failures occurred immediately in the same cascade. A rerun without ctx-per-thread is queued. The CUDA suite remains Partial.
+cuda_suite_615 reported one pass, 13 failures, and one skip. ctx-per-thread failed at cuCtxCreate_v2. The following 12 failures occurred immediately in the same cascade. The corrected group D rerun subsequently passed 13 tests, with one failure and one skip. The CUDA suite remains Partial.
 
 Zero new host Xids.
 
@@ -152,7 +238,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-612-stencil/
 
 FFmpeg (ffmpeg.exe). Partial after rejudging: software encode and gdigrab passed. Hardware encode, hardware decode, and desktop duplication checks failed. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 a5bd30a0a587680d1d442084c8126c8e4d7c4f4a2ac0f0aa40d0e4af7564560a. Zero new host Xids.
 
-The corrected judge passed software encode with 60 of 60 frames decoded. It also passed gdigrab with 53 frames over 1.967 seconds from a two-second live grab. The earlier 60-frame expectation for that live grab was incorrect. The BtbN build’s h264_nvenc and hevc_nvenc returned -40 at the API version check: the executable requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. cuvid, cuda_decode, and gdi_nvenc hit CUDA error 700 (CUDA_ERROR_ILLEGAL_ADDRESS) during FFmpeg’s context creation. The follow-up FFmpeg-sequence probe reproduced error 700 for flags 0, 1, 2, and 4. The cause of the program-dependent context failure is being isolated. ddagrab and dda_nvenc failed D3D11 device creation with 0x887a0004. The overall status is Partial. The corrected judge and per-step verdicts are in tmp/runs/astra/02/board/judge-ffmpeg.py and ffmpeg-rejudged.txt. The version and context analysis is in tmp/runs/astra/05/ffrepro/README623.md.
+The corrected judge passed software encode with 60 of 60 frames decoded. It also passed gdigrab with 53 frames over 1.967 seconds from a two-second live grab. The earlier 60-frame expectation for that live grab was incorrect. The BtbN build’s h264_nvenc and hevc_nvenc returned -40 at the API version check: the executable requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. cuvid, cuda_decode, and gdi_nvenc hit CUDA error 700 (CUDA_ERROR_ILLEGAL_ADDRESS) during FFmpeg’s context creation. The follow-up FFmpeg-sequence probe reproduced error 700 for flags 0, 1, 2, and 4. Follow-up trials identified the one-connection limit. Set CUDA_DEVICE_MAX_CONNECTIONS=1 for the affected CUDA context paths. ddagrab and dda_nvenc failed D3D11 device creation with 0x887a0004. The overall status is Partial. The corrected judge and per-step verdicts are in tmp/runs/astra/02/board/judge-ffmpeg.py and ffmpeg-rejudged.txt. The version and context analysis is in tmp/runs/astra/05/ffrepro/README623.md.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-run1/.
 
