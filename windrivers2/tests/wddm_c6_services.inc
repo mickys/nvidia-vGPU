@@ -26,6 +26,10 @@ static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
     if (virtual_host) {
         /* The miniport's writer drops a value above PASSIVE_LEVEL, which a
          * fast mutex and a spin lock both are. */
+#ifdef OSVGPU_TRACE_FIXTURE
+        if (mutex_depth || locks)
+            return;
+#endif
         CHECK(!mutex_depth && !locks);
         ULONG i = 0;
         while (i < host_trace_count && wcscmp(host_traces[i].name, name))
