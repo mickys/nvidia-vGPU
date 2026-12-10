@@ -1,3 +1,37 @@
+## NVIDIA graphics rerun reproduces Vulkan failure and logs OpenGL loader error 126 (2026-12-10T06:52:24Z)
+
+The c04 rerun on nvumd-discover artifact 8c344351 failed with zero new host Xids. Through NVIDIA’s Vulkan ICD, vkCreateInstance returned 0 and vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).
+
+OpenGL ran on the Microsoft renderer. The NVIDIA ICD failed to load with Windows error 126 (module not found), pointing to a missing DLL dependency. The missing module has yet to be identified.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-graphics-run2/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## Desktop readback and DWM timing repeat on c01 (2026-12-10T06:50:50Z)
+
+The c01 rerun on nvumd-discover artifact 8c344351 logged zero new host Xids.
+
+At 1920 × 1080, the median DWM vblank gap was 34.53 ms against the declared 16.67 ms period. AcquireNextFrame p50 was 34.69 ms, desktop CopyResource p50 was 55.77 ms, and desktop Map p50 was 0.02 ms. The guest did not offer 1280 × 720 at 60 Hz.
+
+The measurements reproduce the slow desktop copy and roughly 29 Hz DWM cadence seen in run 1. This artifact has no fix. The kit marked the aggregate run as failed after the unsupported mode and absence of a final benchmark result. The 1080p measurements were captured.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-readback-run2/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## CUDA group G validates seven workloads before the kit timeout (card #610) (2026-12-10T06:47:44Z)
+
+On c04 with nvumd-discover artifact 8c344351, cuda_suite_g (be55fc43) recorded passing checks for SGEMM, N-body, Mandelbrot, SHA-256, radix, Jacobi, and histogram. These workload kernels ran and produced the expected results. The host logged zero new Xids.
+
+The kit killed the probe at its 360 s cap. The probe did not emit a final RESULT line. Group G is INCOMPLETE.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-g-G-run1/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## D3D11 and D3D12 sample app harness records 18 failures (2026-12-10T06:46:50Z)
+
+The sample app run on c01 with nvumd-discover artifact 8c344351 failed and logged zero new host Xids.
+
+All 18 sample runs produced zero frames, nine each on D3D11 and D3D12. Both metaballs runs exited 2 with a frame-count or scene-selection error. The other 16 exited 3 after errors importing OpenGL functions and reporting a renderer different from the one requested. The cause remains uninvestigated. The harness is a possibility given the separate ImGui D3D11 passes.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-apps2-run1/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/appres/summary.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
 ## NVENC opens zero of 20 session variants on 609/3 (card #630) (2026-12-10T06:41:50Z)
 
 The c02 matrix used nvumd-discover artifact f79fb7c3 (609/3) and probe nvenc_open_630 with matching guest and host SHA-256 1f6deaa7121823e5e2f9ab9f8a855e214b3b5b46a4a34b5066db951ba5dd2f02. None of the 20 variants opened or encoded. The host logged zero new Xids.

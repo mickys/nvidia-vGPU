@@ -8204,17 +8204,17 @@
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A, B, C, D, E, and F",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2 and exercises the known one-live-context limit.",
+      "name": "CUDA suite groups A, B, C, D, E, F, and G",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2 and exercises the known one-live-context limit. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13",
+          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13, G incomplete (7 workload passes)",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bh-cuda-group-f"
+          "./evidence.html#nvos-bj-cuda-group-g"
         ]
       }
     },
@@ -8429,16 +8429,16 @@
     {
       "api": "Vulkan",
       "name": "NVIDIA Vulkan ICD qualification",
-      "description": "vkCreateInstance succeeded through NVIDIA’s ICD, but vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).",
+      "description": "In both runs, vkCreateInstance succeeded through NVIDIA’s ICD and vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).",
       "carry": {
         "after": null,
         "order": 1,
         "fields": [
           "Failing",
-          "nvumd-discover, c04 NVIDIA graphics run 1",
+          "nvumd-discover, c04 NVIDIA graphics run 2",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-be-nvidia-graphics-run1"
+          "./evidence.html#nvos-bj-nvidia-graphics-run2"
         ]
       }
     },
@@ -8461,16 +8461,16 @@
     {
       "api": "OpenGL",
       "name": "NVIDIA OpenGL ICD qualification",
-      "description": "OpenGL remained on Microsoft GDI Generic 1.1.0. The NVIDIA OpenGL ICD did not load.",
+      "description": "OpenGL ran on the Microsoft renderer. The NVIDIA OpenGL ICD failed to load with Windows error 126 (module not found), pointing to a missing DLL dependency.",
       "carry": {
         "after": null,
         "order": 1,
         "fields": [
           "Failing",
-          "nvumd-discover, c04 NVIDIA graphics run 1",
+          "nvumd-discover, c04 NVIDIA graphics run 2",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-be-nvidia-graphics-run1"
+          "./evidence.html#nvos-bj-nvidia-graphics-run2"
         ]
       }
     },
@@ -8493,16 +8493,16 @@
     {
       "api": "DXGI",
       "name": "Desktop readback and DWM latency",
-      "description": "At 1920 × 1080, staging-copy p50 was 17.2 ms from the render target and 58.7 ms from the duplicated desktop (71.4 ms p95). AcquireNextFrame p50 was 37.2 ms, Map about 0.02 ms, and client memcpy about 0.9 ms. DWM observed a 34.57 ms median vblank gap (about 29 Hz) against a declared 16.67 ms period. Desktop-surface copy and DWM cadence are performance gaps. CDS_TEST rejected 1280 × 720 with -2.",
+      "description": "At 1920 × 1080, staging-copy p50 was 17.2 ms from the render target and 58.7 ms from the duplicated desktop (71.4 ms p95). AcquireNextFrame p50 was 37.2 ms, Map about 0.02 ms, and client memcpy about 0.9 ms. DWM observed a 34.57 ms median vblank gap (about 29 Hz) against a declared 16.67 ms period. Desktop-surface copy and DWM cadence are performance gaps. CDS_TEST rejected 1280 × 720 with -2. Run 2 reproduced the gap. At 1920 × 1080, the median DWM vblank gap was 34.53 ms against the declared 16.67 ms period. AcquireNextFrame p50 was 34.69 ms, desktop CopyResource p50 was 55.77 ms, and desktop Map p50 was 0.02 ms. The guest did not offer 1280 × 720 at 60 Hz.",
       "carry": {
         "after": null,
         "order": 1,
         "fields": [
           "Native measurement",
-          "nvumd-discover, c01 readback at 1920 × 1080",
+          "nvumd-discover, c01 readback runs 1 and 2 at 1920 × 1080",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-be-readback-latency"
+          "./evidence.html#nvos-bj-readback-run2"
         ]
       }
     },
@@ -8583,6 +8583,38 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bh-software-encode-bench"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 sample applications",
+      "description": "All nine D3D11 sample launches exited 2 or 3 and produced zero frames. The cause remains uninvestigated.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c01 sample app run 1, 0/9",
+          "Windows application",
+          "Project evidence",
+          "./evidence.html#nvos-bj-sample-apps-run1"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 12",
+      "name": "D3D12 sample applications",
+      "description": "All nine D3D12 sample launches exited 2 or 3 and produced zero frames. The cause remains uninvestigated.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c01 sample app run 1, 0/9",
+          "Windows application",
+          "Project evidence",
+          "./evidence.html#nvos-bj-sample-apps-run1"
         ]
       }
     }
