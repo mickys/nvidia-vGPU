@@ -1,8 +1,24 @@
+## NVENC discovery admits the kind-0x80 allocation (card #609) (`798ece7e0`, 2026-12-10T06:49:51+02:00)
+
+Main merged queue 609/2 (commit 088a37cf, tree 123788891c4df21f58f394ac5e389256f67f40a6) as 798ece7e0 after R609e accepted the change in a narrow independent review.
+
+The nvumd-discover diagnostic build admits the NVIDIA kind-0x80 allocation seen in run 9. It interprets private-data offset 0x30 as the allocation size, yielding one 4 KiB page for that request. The offset interpretation is a guess and awaits native validation. The discovery log now captures up to 16 bytes of RM control parameters. Default and probe profiles still use the existing allocation policy.
+
+The nvumd-discover artifact is 9b35bea3. One native run 10 was dispatched on c02 using queue tree 12378889. The result is pending. NVENC remains blocked.
+
+Retained evidence includes tmp/state/reviews/123788891c4df21f58f394ac5e389256f67f40a6/1.json, the 9b35bea3 artifact manifest, and the c02 dispatch in tmp/runs/COORD-PT/LOG.md.
+
+## CUDA suite starts on c01 and c04 (card #610) (2026-12-10)
+
+The CUDA suite started group A on c01 and group B on c04 using driver tree ea28fda2, artifact 8c344351, probe 76c78c71, and 601-v3 kit 1f69be51. Results are pending. c02 continues NVENC discovery.
+
+At 04:42 UTC (06:42 Bucharest time), the owner directed the team to run kits and probes without a prior review round and retain review for kernel driver trees. The existing native CUDA compute PASS remains scoped to nvumd-probe.
+
 ## NVENC discovery reaches a refused allocation (card #609) (2026-12-10T04:29:26Z)
 
 c02 run 9 ended at 06:29 Bucharest time with an overall FAIL. It used the merged 609/1 queue tree ea28fda2 (main 22f8cae7b), nvumd-discover artifact 8c344351 (driver hash prefix f07237c4), kit 601-v2 0c2d390d, and probe nvenc_trace_609 284f670f. The lane permit lane-c02-609d was minted at 04:15:12 UTC for this one run. The live kit was reverified byte-for-byte against the accepted copy.
 
-Escapes 0x0100000F (size 0x31c) and 0x05000024 (size 0x50) both returned status 0, after returning 0xc000000d in run 8. The library progressed one step further into session open, but nvEncOpenEncodeSessionEx still returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE). Between the two escapes, CreateAllocation #216 (kind 0x80, size 0, private data size 0x24e) returned 0xc000000d. The driver worker is preparing change 609/2 for that refusal.
+Escapes 0x0100000F (size 0x31c) and 0x05000024 (size 0x50) both returned status 0, after returning 0xc000000d in run 8. The library progressed one step further into session open, but nvEncOpenEncodeSessionEx still returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE). Between the two escapes, CreateAllocation #216 (kind 0x80, size 0, private data size 0x24e) returned 0xc000000d. Change 609/2 subsequently merged as 798ece7e0, and a native follow-up was dispatched.
 
 CUDA context creation remained healthy with cuCtxCreate=0 and 23 packets accepted. The host logged zero new Xids. System32 cleanup reported gone for both staged DLLs, and c02 shut off at 04:29:51 UTC after stop job child-20261210T042936Z-49b26929 returned 0. NVENC remains blocked.
 
@@ -14,7 +30,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run9-nvenc/ (pas
 
 Independent reviewer R610p2 accepted cuda_suite_610 (SHA-256 prefix 76c78c71) after all three blockers from the initial review were fixed. In the non-blocking findings, group B’s likely peak is estimated at about 0.9 GiB of the 1 GiB aperture. The four 64 MiB chunks each sit at the driver’s per-allocation limit. Child-timeout reporting can be refined.
 
-The 601-v3 kit with suite support is in progress. After kit review, c01 and c04 will run the CUDA suite while c02 remains on NVENC. c03 is still held pending owner action. The existing native CUDA compute PASS remains scoped to nvumd-probe.
+The CUDA suite subsequently started on c01 and c04 with kit 601-v3. c02 remains on NVENC. c03 is still held pending owner action. The existing native CUDA compute PASS remains scoped to nvumd-probe.
 
 ## NVENC discovery answers the two run-8 escapes (card #609) (`22f8cae7b`, 2026-12-10T06:12:41+02:00)
 
