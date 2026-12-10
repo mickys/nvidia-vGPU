@@ -10,6 +10,7 @@ Direct3D 11	D3D11 DDI R8G8B8A8_UINT UAV clears (created view)
 Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
+NVENC	First NVENC session on osvgpu
 OpenGL	GL 1.1 ClearAccum internal CPU state
 OpenGL	GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification
 OpenGL	GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification
