@@ -7993,7 +7993,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
              * guest within 6 s of the suite starting (partd-v3-c04-6102-B,
              * partd-v3-c01-6102-A), so it is reverted until the cause is
              * known. cuMemAllocHost keeps failing with OUT_OF_MEMORY (the
-             * non-local budget reads 0). */
+             * non-local budget reads 0). Exception: OSVGPU_INTERNAL_NONLOCAL_BUDGET
+             * (card #594, A03 r4) sets both budget groups below, with
+             * non-zero sizes and commit limits, for one isolated trial. */
             aperture->BaseAddress.QuadPart = OSVGPU_APERTURE_BASE;
             aperture->CpuTranslatedAddress.QuadPart = 0;
             aperture->Size = OSVGPU_APERTURE_SIZE;
@@ -8003,10 +8005,21 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             local_memory->Flags.CpuVisible = FALSE;
             local_memory->Flags.CacheCoherent = FALSE;
             local_memory->Flags.DirectFlip = FALSE;
+#if OSVGPU_INTERNAL_NONLOCAL_BUDGET
+            /* Describe both process residency pools together. */
+            aperture->Flags.NonLocalBudgetGroup = TRUE;
+            local_memory->Flags.LocalBudgetGroup = TRUE;
+#endif
             local_memory->BaseAddress.QuadPart = 0;
             local_memory->CpuTranslatedAddress.QuadPart = 0;
             local_memory->Size = framebuffer_bytes;
+#if OSVGPU_INTERNAL_NONLOCAL_BUDGET
+            /* VidMm uses Size for a memory segment. Fill both capacity
+             * fields consistently when advertising explicit budgets. */
+            local_memory->CommitLimit = local_memory->Size;
+#else
             local_memory->CommitLimit = 0;
+#endif
             local_memory->SystemMemoryEndAddress = 0;
             out->NbSegment = 2;
             out->PagingBufferSegmentId = OSVGPU_APERTURE_SEGMENT_ID;

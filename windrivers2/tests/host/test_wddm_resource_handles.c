@@ -19,6 +19,22 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wmultichar"
 #endif
+/* Discovery's separate user-pointer escape path is outside this host fixture. */
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+#include <ntifs.h>
+#ifndef wcscmp
+static int fake_wide_compare(PCWSTR a, PCWSTR b)
+{
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a - *b;
+}
+#define wcscmp fake_wide_compare
+#endif
+#define ZwFlushKey(key) STATUS_SUCCESS
+#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xc00000e8)
+#define MM_HIGHEST_USER_ADDRESS 0x7ffffffeffffull
+#define ProbeForRead(address, bytes, alignment) __builtin_trap()
+#endif
 #include "../../src/kmd/wddm.c"
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -530,7 +546,45 @@ static void test_nvumd_256m_four_chunks(void)
 }
 #endif
 
+static void test_segment_budget_groups(void)
+{
+    DXGK_QUERYSEGMENTIN4 input = {0};
+    DXGK_QUERYSEGMENTOUT4 out = {0};
+    DXGK_SEGMENTDESCRIPTOR4 segments[2];
+    DXGKARG_QUERYADAPTERINFO query = {
+        .Type = DXGKQAITYPE_QUERYSEGMENT4, .pInputData = &input,
+        .InputDataSize = sizeof(input), .pOutputData = &out, .OutputDataSize = sizeof(out)
+    };
+    CHECK(osvgpu_wddm_query_adapter_info(NULL, &query) == STATUS_SUCCESS);
+    CHECK(out.NbSegment == 2 && out.SegmentDescriptorStride == sizeof(segments[0]));
+    memset(segments, 0xff, sizeof(segments));
+    out.pSegmentDescriptor = (BYTE *)segments;
+    CHECK(osvgpu_wddm_query_adapter_info(NULL, &query) == STATUS_SUCCESS);
+    CHECK(out.NbSegment == 2 && out.PagingBufferSegmentId == OSVGPU_APERTURE_SEGMENT_ID);
+    CHECK(out.PagingBufferSize >= PAGE_SIZE && out.PagingBufferPrivateDataSize == 0);
+    for (unsigned i = 0; i < out.NbSegment; ++i) {
+        CHECK(segments[i].Size > 0 && segments[i].Size % PAGE_SIZE == 0);
+        CHECK(!segments[i].Flags.Agp && !segments[i].Flags.CpuVisible);
+        CHECK(segments[i].CpuTranslatedAddress.QuadPart == 0);
+        CHECK(!segments[i].Flags.PopulatedFromSystemMemory);
+        CHECK(segments[i].CommitLimit <= segments[i].Size);
+        if (OSVGPU_INTERNAL_NONLOCAL_BUDGET) {
+            CHECK(segments[i].Flags.LocalBudgetGroup != segments[i].Flags.NonLocalBudgetGroup);
+            CHECK(segments[i].CommitLimit > 0);
+        }
+    }
+    CHECK(segments[0].Size == OSVGPU_APERTURE_SIZE);
+    CHECK(segments[1].Size == OSVGPU_WDDM_FRAMEBUFFER_BYTES);
+    CHECK(segments[1].CommitLimit == (OSVGPU_INTERNAL_NONLOCAL_BUDGET ? segments[1].Size : 0));
+    CHECK(segments[0].Flags.Aperture && !segments[0].Flags.LocalBudgetGroup);
+    CHECK(segments[0].Flags.NonLocalBudgetGroup == OSVGPU_INTERNAL_NONLOCAL_BUDGET);
+    CHECK(segments[0].Size > 0 && segments[0].CommitLimit == segments[0].Size);
+    CHECK(!segments[1].Flags.Aperture && !segments[1].Flags.NonLocalBudgetGroup);
+    CHECK(segments[1].Flags.LocalBudgetGroup == OSVGPU_INTERNAL_NONLOCAL_BUDGET);
+}
+
 static const ctest_case cases[] = {
+    {"test_segment_budget_groups", test_segment_budget_groups, 0},
 #if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
     {"test_nvumd_256m_four_chunks", test_nvumd_256m_four_chunks, 0},
 #endif
