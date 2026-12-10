@@ -7961,14 +7961,12 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             aperture->Flags.CacheCoherent = TRUE;
             aperture->Flags.PreservedDuringStandby = TRUE;
             aperture->Flags.PreservedDuringHibernate = TRUE;
-            /* Card #610: without it the non-local segment group has no
-             * segment and D3DKMTQueryVideoMemoryInfo reports a 0 budget for
-             * it; CUDA's cuMemAllocHost then fails with OUT_OF_MEMORY before
-             * any allocation call (c04 run 1, #199-#202). DXGK_SEGMENTFLAGS:
-             * "counts against the non-local memory segment budget group". */
-#if OSVGPU_INTERNAL_GPUMMU
-            aperture->Flags.NonLocalBudgetGroup = TRUE;
-#endif
+            /* Card #610/3: NonLocalBudgetGroup is NOT set. 610/2 set it under
+             * OSVGPU_INTERNAL_GPUMMU; both CUDA reruns on that build lost the
+             * guest within 6 s of the suite starting (partd-v3-c04-6102-B,
+             * partd-v3-c01-6102-A), so it is reverted until the cause is
+             * known. cuMemAllocHost keeps failing with OUT_OF_MEMORY (the
+             * non-local budget reads 0). */
             aperture->BaseAddress.QuadPart = OSVGPU_APERTURE_BASE;
             aperture->CpuTranslatedAddress.QuadPart = 0;
             aperture->Size = OSVGPU_APERTURE_SIZE;
