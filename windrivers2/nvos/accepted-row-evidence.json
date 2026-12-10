@@ -8205,7 +8205,7 @@
     {
       "api": "WDDM",
       "name": "CUDA suite groups A, B, C, and D",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. Driver change 610/2 merged as 5aad030bf to address host-memory budget and context teardown. The c01 and c04 group A and B reruns were dispatched, and their results are pending.",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. The 610/2 reruns on c01 and c04 shut off within six seconds of starting the probe and yielded no sub-test results. Host Xid count was zero. This regression is under investigation, and GPU-MMU builds from 5aad030bf or later are on lane hold pending a fix or revert in 610/3.",
       "carry": {
         "after": null,
         "order": 19,
@@ -8214,7 +8214,7 @@
           "nvumd-discover, groups A–C 34/39, group D 1 pass and 13 failures",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-5aad030bf"
+          "./evidence.html#nvos-bc-6102-regression"
         ]
       }
     },
