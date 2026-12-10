@@ -15,8 +15,10 @@ Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
 Direct3D 11	D3D11 baseline on osvgpu user-mode driver
+Direct3D 11	D3D11 sample applications
 Direct3D 11	Dear ImGui D3D11 application
 Direct3D 12	D3D12 baseline on osvgpu user-mode driver
+Direct3D 12	D3D12 sample applications
 Direct3D 12	Dear ImGui D3D12 application
 Direct3D 9	D3D9 baseline on osvgpu user-mode driver
 Direct3D 9	Dear ImGui D3D9 application
@@ -79,7 +81,7 @@ WDDM	CUDA compute test with pinned NVIDIA fixture
 WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
 WDDM	CUDA performance benchmark group P
-WDDM	CUDA suite groups A, B, C, D, E, and F
+WDDM	CUDA suite groups A, B, C, D, E, F, and G
 WDDM	FFmpeg software and hardware path qualification
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
