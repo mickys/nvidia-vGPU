@@ -58,6 +58,7 @@ WDDM	C7B5 copy-engine bind on WDDM virtual channels
 WDDM	CUDA compute test with pinned NVIDIA fixture
 WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
+WDDM	CUDA suite groups A and B
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies
