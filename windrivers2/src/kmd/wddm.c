@@ -10645,7 +10645,8 @@ static osvgpu_nvesc_refused_log osvgpu_wddm_nvumd_refused;
 static volatile LONG osvgpu_wddm_nvumd_discover_busy;
 
 static void osvgpu_wddm_nvumd_discover_log(const UCHAR *packet, ULONG bytes,
-                                           BOOLEAN answered)
+                                           BOOLEAN answered, NTSTATUS status,
+                                           ULONG flags)
 {
     union {
         osvgpu_nvesc_discovered_log discovered;
@@ -10661,7 +10662,8 @@ static void osvgpu_wddm_nvumd_discover_log(const UCHAR *packet, ULONG bytes,
         copy.discovered = osvgpu_wddm_nvumd_discovered;
     } else {
         osvgpu_nvesc_log_refused(&osvgpu_wddm_nvumd_refused,
-                                 osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET), bytes);
+                                 osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET), bytes,
+                                 (ULONG)status, flags);
         copy.refused = osvgpu_wddm_nvumd_refused;
     }
     InterlockedExchange(&osvgpu_wddm_nvumd_discover_busy, 0);
@@ -10672,6 +10674,110 @@ static void osvgpu_wddm_nvumd_discover_log(const UCHAR *packet, ULONG bytes,
         osvgpu_wddm_record_binary(L"NvUmdRefusedEscapesTrace", &copy.refused,
                                   sizeof(copy.refused));
 }
+
+#if OSVGPU_NVESC_DISCOVER_609
+#ifndef OSVGPU_WDDM_NVUMD_USER_COPY
+/* Card #609: one copy between the caller's user buffer and a kernel buffer.
+ * The probe raises for a range not wholly in user space; a fault in the
+ * probe or in the copy ends here, with nothing acted on. */
+static NTSTATUS osvgpu_wddm_nvumd_user_copy(VOID *to, const VOID *from,
+                                            SIZE_T bytes, BOOLEAN to_user)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+
+    __try {
+        if (to_user)
+            ProbeForWrite(to, bytes, 1);
+        else
+            ProbeForRead((volatile VOID *)(ULONG_PTR)from, bytes, 1); /* reads only */
+        RtlCopyMemory(to, from, bytes);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = STATUS_INVALID_USER_BUFFER;
+    }
+    return status;
+}
+#define OSVGPU_WDDM_NVUMD_USER_COPY osvgpu_wddm_nvumd_user_copy
+#endif
+
+/* Card #609: RM control 0x05000024 with a parameter pointer
+ * (NVOS54_PARAMETERS, nvumd_escape.h). Admitted only from user mode at
+ * PASSIVE_LEVEL with the caller's own device (a context, if given, a live
+ * virtual one of it): D3DKMTEscape runs this in the calling thread, so the
+ * pointer is resolved in the caller's address space and only there. The
+ * escape buffer is captured once; the pointer and size come from that
+ * capture; the parameters are copied in once, answered on the kernel copy by
+ * the inline form's handlers (or the discovery answer), and copied out once.
+ * RM status goes to +0x4C. */
+static NTSTATUS osvgpu_wddm_nvumd_rm_control_ptr(osvgpu_wddm_adapter *adapter,
+                                                 const DXGKARG_ESCAPE *escape)
+{
+    const osvgpu_wddm_device *device = escape->hDevice;
+    UCHAR captured[OSVGPU_NVESC_RM_PTR_BYTES];
+    UCHAR inline_packet[OSVGPU_NVESC_RM_PARAMS_OFFSET + OSVGPU_NVESC_RM_PTR_PARAMS_MAX];
+    osvgpu_nvesc_rm_ptr rm;
+    osvgpu_nvesc_result result = OSVGPU_NVESC_UNSUPPORTED;
+    BOOLEAN discovered = FALSE;
+    ULONG inline_bytes;
+    NTSTATUS status;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || ExGetPreviousMode() != UserMode ||
+        escape->PrivateDriverDataSize != sizeof(captured) ||
+        device == NULL || device->magic != OSVGPU_WDDM_DEVICE_MAGIC ||
+        device->adapter != adapter ||
+        (escape->hContext != NULL && !osvgpu_wddm_nvumd_live_context(adapter, escape)))
+        return STATUS_INVALID_PARAMETER;
+    RtlCopyMemory(captured, escape->pPrivateDriverData, sizeof(captured));
+    if (!osvgpu_nvesc_rm_ptr_decode(captured, sizeof(captured),
+                                    (ULONGLONG)(ULONG_PTR)MM_HIGHEST_USER_ADDRESS, &rm))
+        return STATUS_INVALID_PARAMETER;
+    inline_bytes = OSVGPU_NVESC_RM_PARAMS_OFFSET + rm.params_bytes;
+    osvgpu_nvesc_rm_ptr_inline(captured, &rm, inline_packet);
+    if (rm.params_bytes != 0) {
+        status = OSVGPU_WDDM_NVUMD_USER_COPY(inline_packet + OSVGPU_NVESC_RM_PARAMS_OFFSET,
+                                             (const VOID *)(ULONG_PTR)rm.params,
+                                             rm.params_bytes, FALSE);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+#if OSVGPU_NVESC_CUDA_LIMIT_607
+    if (osvgpu_nvesc_answer_cuda_limit(inline_packet, inline_bytes))
+        result = OSVGPU_NVESC_REPLIED;
+#endif
+    if (result != OSVGPU_NVESC_REPLIED)
+        result = osvgpu_nvesc_rm_reply(inline_packet, inline_bytes,
+            adapter->nvumd_geometry_valid ? &adapter->nvumd_geometry : NULL);
+    if (result == OSVGPU_NVESC_UNSUPPORTED &&
+        osvgpu_nvesc_discoverable(inline_packet, inline_bytes)) {
+        osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0);
+        discovered = TRUE;
+        result = OSVGPU_NVESC_REPLIED;
+    }
+    if (result != OSVGPU_NVESC_REPLIED)
+        return STATUS_INVALID_PARAMETER;
+    if (rm.params_bytes != 0) {
+        status = OSVGPU_WDDM_NVUMD_USER_COPY((VOID *)(ULONG_PTR)rm.params,
+                                             inline_packet + OSVGPU_NVESC_RM_PARAMS_OFFSET,
+                                             rm.params_bytes, TRUE);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
+    osvgpu_nvesc_put32(escape->pPrivateDriverData, OSVGPU_NVESC_RM_PTR_STATUS_OFFSET,
+                       osvgpu_nvesc_get32(inline_packet, OSVGPU_NVESC_RM_STATUS_OFFSET));
+    if (discovered)
+        osvgpu_wddm_nvumd_discover_log(inline_packet, inline_bytes, TRUE, STATUS_SUCCESS, 0);
+    {
+        /* Trace only: answers so far << 32 | the RM status; command << 32 |
+         * parameter size of the last one. */
+        static volatile LONG64 answered;
+        const ULONGLONG count = (ULONGLONG)InterlockedIncrement64(&answered);
+        osvgpu_wddm_record_qword(L"NvUmdRmControlPtrTrace",
+            count << 32 | osvgpu_nvesc_get32(inline_packet, OSVGPU_NVESC_RM_STATUS_OFFSET));
+        osvgpu_wddm_record_qword(L"NvUmdRmControlPtrCmdTrace",
+            (ULONGLONG)rm.command << 32 | rm.params_bytes);
+    }
+    return STATUS_SUCCESS;
+}
+#endif
 #endif
 
 /* Every NVDA packet: a PROVISIONAL one from a live virtual context (card
@@ -10727,13 +10833,35 @@ static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
             (escape->hContext == NULL || osvgpu_wddm_nvumd_live_context(adapter, escape)) &&
             osvgpu_nvesc_discoverable(packet, bytes)) {
             osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0);
-            osvgpu_wddm_nvumd_discover_log(packet, bytes, TRUE);
+            osvgpu_wddm_nvumd_discover_log(packet, bytes, TRUE, STATUS_SUCCESS, 0);
             return STATUS_SUCCESS;
         }
+#if OSVGPU_NVESC_DISCOVER_609
+        /* Card #609: the RM control with a parameter pointer; refusals are
+         * logged with their status. */
+        if (bytes >= OSVGPU_NVESC_ID_OFFSET + 4u &&
+            osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) == OSVGPU_NVESC_RM_CONTROL_PTR) {
+            status = osvgpu_wddm_nvumd_rm_control_ptr(adapter, escape);
+            if (!NT_SUCCESS(status))
+                osvgpu_wddm_nvumd_discover_log(packet, bytes, FALSE, status, 0);
+            return status;
+        }
+        /* Card #609: 0x0100000F ANSWERED BLIND (nvumd_escape.h), adapter
+         * level: no context, no device or the caller's own, user mode. */
+        if (escape->hContext == NULL &&
+            (device == NULL ||
+             (device->magic == OSVGPU_WDDM_DEVICE_MAGIC && device->adapter == adapter)) &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL && ExGetPreviousMode() == UserMode &&
+            osvgpu_nvesc_answer_blind(packet, bytes)) {
+            osvgpu_wddm_nvumd_discover_log(packet, bytes, FALSE, STATUS_SUCCESS,
+                                           OSVGPU_NVESC_ANSWERED_BLIND);
+            return STATUS_SUCCESS;
+        }
+#endif
         status = osvgpu_wddm_nvumd_escape(adapter, packet, bytes);
         if (!NT_SUCCESS(status) && bytes >= OSVGPU_NVESC_ID_OFFSET + 4u &&
             osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_CONTROL)
-            osvgpu_wddm_nvumd_discover_log(packet, bytes, FALSE);
+            osvgpu_wddm_nvumd_discover_log(packet, bytes, FALSE, status, 0);
         return status;
     }
 #else

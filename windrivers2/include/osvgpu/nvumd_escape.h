@@ -189,13 +189,20 @@ static inline int osvgpu_nvesc_discoverable(const uint8_t *packet, uint32_t byte
            params_bytes <= OSVGPU_NVESC_DISCOVER_PARAMS_MAX;
 }
 
-/* Registry layout (REG_BINARY, little-endian), version 1:
- * NvUmdDiscoveredRmControlsTrace = header + 32 records of 24 bytes, in the
- * order first seen; a control is the triple (command, object, size).
- * NvUmdRefusedEscapesTrace = header + 32 records of 12 bytes for refused NVDA
- * escapes whose id is not RM_CONTROL; an escape is the pair (id, size).
+/* Registry layout (REG_BINARY, little-endian):
+ * NvUmdDiscoveredRmControlsTrace, version 1 = header + 32 records of 24
+ * bytes, in the order first seen; a control is the triple (command, object,
+ * size). Both RM control forms (inline 0x0500002B and, card #609, pointer
+ * 0x05000024) are logged here.
+ * NvUmdRefusedEscapesTrace, version 2 (card #609; version 1 had 12-byte
+ * records without status and flags) = header + 32 records of 20 bytes for
+ * NVDA escapes whose id is not RM_CONTROL and that were refused, or answered
+ * blind: an escape is (id, size, NTSTATUS returned, flags). Flag
+ * OSVGPU_NVESC_ANSWERED_BLIND marks an escape answered success with no known
+ * layout (0x0100000F below); its status is 0.
  * Header: version, record_bytes, total (every escape logged, also those past
  * the 32nd distinct one), used (records filled). */
+#define OSVGPU_NVESC_ANSWERED_BLIND 1u
 typedef struct osvgpu_nvesc_discovered {
     uint32_t command;      /* +0x38 */
     uint32_t object;       /* +0x34 */
@@ -211,6 +218,8 @@ typedef struct osvgpu_nvesc_discovered_log {
 
 typedef struct osvgpu_nvesc_refused {
     uint32_t id, bytes, count;
+    uint32_t status; /* the NTSTATUS the escape returned */
+    uint32_t flags;  /* OSVGPU_NVESC_ANSWERED_BLIND or 0 */
 } osvgpu_nvesc_refused;
 
 typedef struct osvgpu_nvesc_refused_log {
@@ -226,8 +235,8 @@ typedef struct osvgpu_nvesc_refused_log {
 OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 24 &&
                                sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 24,
                            "discovered RM control log layout");
-OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_refused) == 12 &&
-                               sizeof(osvgpu_nvesc_refused_log) == 16 + 32 * 12,
+OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_refused) == 20 &&
+                               sizeof(osvgpu_nvesc_refused_log) == 16 + 32 * 20,
                            "refused escape log layout");
 
 /* Count a packet osvgpu_nvesc_discoverable accepted. */
@@ -260,17 +269,20 @@ static inline void osvgpu_nvesc_log_discovered(osvgpu_nvesc_discovered_log *log,
     ++log->used;
 }
 
-/* Count a refused NVDA escape that is not an RM control. */
+/* Count an NVDA escape that is not an RM control and was refused with
+ * `status`, or answered blind (`flags`). */
 static inline void osvgpu_nvesc_log_refused(osvgpu_nvesc_refused_log *log,
-                                            uint32_t id, uint32_t bytes)
+                                            uint32_t id, uint32_t bytes,
+                                            uint32_t status, uint32_t flags)
 {
     uint32_t i;
 
-    log->version = 1;
+    log->version = 2;
     log->record_bytes = sizeof(log->records[0]);
     ++log->total;
     for (i = 0; i < log->used; ++i)
-        if (log->records[i].id == id && log->records[i].bytes == bytes) {
+        if (log->records[i].id == id && log->records[i].bytes == bytes &&
+            log->records[i].status == status && log->records[i].flags == flags) {
             ++log->records[i].count;
             return;
         }
@@ -279,7 +291,124 @@ static inline void osvgpu_nvesc_log_refused(osvgpu_nvesc_refused_log *log,
     log->records[i].id = id;
     log->records[i].bytes = bytes;
     log->records[i].count = 1;
+    log->records[i].status = status;
+    log->records[i].flags = flags;
     ++log->used;
+}
+
+/* Card #609, discovery build only (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER). Run 8
+ * on c02 (partd-v2-run8-nvenc, escapes #213 and #214): inside
+ * nvEncOpenEncodeSessionEx the library sent the two escapes below, both were
+ * refused with STATUS_INVALID_PARAMETER, and its next call was teardown
+ * (DestroyPagingQueue); the call returned 2. OSVGPU_NVESC_DISCOVER_609 = 0
+ * is the revert control: the discovery build of card #607 for both. */
+#ifndef OSVGPU_NVESC_DISCOVER_609
+#define OSVGPU_NVESC_DISCOVER_609 1 /* 0 only in the revert control */
+#endif
+
+/* 0x05000024, the RM control with a parameter POINTER. Layout from the public
+ * NVIDIA open-gpu-kernel-modules 535.98 header
+ * src/common/sdk/nvidia/inc/nvos.h:2171-2180, NVOS54_PARAMETERS (function
+ * OS54, NV04_CONTROL): {NvHandle hClient; NvHandle hObject; NvV32 cmd;
+ * NvU32 flags; NvP64 params NV_ALIGN_BYTES(8); NvU32 paramsSize; NvV32
+ * status}, 0x20 bytes, here after the 0x30-byte NVDA header (packet 0x50).
+ * The inline form 0x0500002B is NVOS63_PARAMETERS (nvos.h:2182-2199: the same
+ * handles, cmd, paramsSize and status, the parameters following it), whose
+ * offsets OSVGPU_NVESC_RM_* above give. Escape #214 (measured,
+ * 00214-esc-in.bin): hClient 0xFF029000, hObject 0xFF020000, cmd 0x00809908,
+ * flags 0, params = a user stack address right after the escape buffer,
+ * paramsSize 0x10, status 0.
+ * Bounds: flags must be NVOS54_FLAGS_NONE (0; nvos.h:2165, IRQL_RAISED and
+ * LOCK_BYPASS are not for user callers); paramsSize at most
+ * OSVGPU_NVESC_RM_PTR_PARAMS_MAX; size 0 only with a NULL pointer, a
+ * non-zero size only with a non-NULL pointer whose whole range lies at or
+ * below the highest user address. The parameters are copied into a kernel
+ * buffer and answered there as an inline control, so the handlers and the
+ * discovery bound of the inline form apply unchanged. */
+#define OSVGPU_NVESC_RM_CONTROL_PTR 0x05000024u
+#define OSVGPU_NVESC_RM_PTR_BYTES 0x50u
+#define OSVGPU_NVESC_RM_PTR_FLAGS_OFFSET 0x3cu
+#define OSVGPU_NVESC_RM_PTR_PARAMS_OFFSET 0x40u
+#define OSVGPU_NVESC_RM_PTR_SIZE_OFFSET 0x48u
+#define OSVGPU_NVESC_RM_PTR_STATUS_OFFSET 0x4cu
+/* Covers FB info (0x14C) and every smaller control; SM order (0x1818) is
+ * refused in this form. The kernel buffer lives on the stack. */
+#define OSVGPU_NVESC_RM_PTR_PARAMS_MAX 0x200u
+
+typedef struct osvgpu_nvesc_rm_ptr {
+    uint32_t client, object, command, params_bytes;
+    uint64_t params; /* the caller's user address */
+} osvgpu_nvesc_rm_ptr;
+
+/* Decode a pointer-form packet into `out` (each field read once from the
+ * packet); 0 when anything above is out of bounds. `user_highest` is the
+ * highest user-mode address. */
+static inline int osvgpu_nvesc_rm_ptr_decode(const uint8_t *packet, uint32_t bytes,
+                                             uint64_t user_highest,
+                                             osvgpu_nvesc_rm_ptr *out)
+{
+    uint64_t params;
+    uint32_t params_bytes;
+
+    if (bytes != OSVGPU_NVESC_RM_PTR_BYTES || !osvgpu_nvesc_matches(packet, bytes) ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_CONTROL_PTR ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_PTR_FLAGS_OFFSET) != 0)
+        return 0;
+    memcpy(&params, packet + OSVGPU_NVESC_RM_PTR_PARAMS_OFFSET, sizeof(params));
+    params_bytes = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_PTR_SIZE_OFFSET);
+    if (params_bytes > OSVGPU_NVESC_RM_PTR_PARAMS_MAX)
+        return 0;
+    if (params_bytes == 0 ? params != 0
+                          : params == 0 || params > user_highest ||
+                                params_bytes - 1u > user_highest - params)
+        return 0;
+    out->client = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CLIENT_OFFSET);
+    out->object = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_OBJECT_OFFSET);
+    out->command = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET);
+    out->params_bytes = params_bytes;
+    out->params = params;
+    return 1;
+}
+
+/* The inline (NVOS63) packet for a decoded pointer-form control: the NVDA
+ * header of `packet` with size 0x44 + params_bytes and id RM_CONTROL, the
+ * handles, command and size, RM status 0xFFFFFFFF until a handler writes it.
+ * The caller copies the parameters to +0x44. */
+static inline void osvgpu_nvesc_rm_ptr_inline(const uint8_t *packet,
+                                              const osvgpu_nvesc_rm_ptr *rm,
+                                              uint8_t *inline_packet)
+{
+    memcpy(inline_packet, packet, OSVGPU_NVESC_HEADER_BYTES);
+    osvgpu_nvesc_put32(inline_packet, 8, OSVGPU_NVESC_RM_PARAMS_OFFSET + rm->params_bytes);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_ID_OFFSET, OSVGPU_NVESC_RM_CONTROL);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_CLIENT_OFFSET, rm->client);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_OBJECT_OFFSET, rm->object);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_CMD_OFFSET, rm->command);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_SIZE_OFFSET, rm->params_bytes);
+    osvgpu_nvesc_put32(inline_packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0xffffffffu);
+}
+
+/* 0x0100000F, 0x31C bytes, adapter-level (no device, no context): ANSWERED
+ * BLIND. Its layout is unknown: neither our source, our notes nor the public
+ * headers name it, and escape #213 (measured, 00213-esc-in.bin) is all zero
+ * after the id. The discovery build answers exactly that size with NT success
+ * and +0x30..end zeroed (the +0x14..+0x2F header words left as received; they
+ * were zero), and logs it with OSVGPU_NVESC_ANSWERED_BLIND. The zeros are not
+ * a value we know to be right. */
+#define OSVGPU_NVESC_BLIND_0100000F 0x0100000fu
+#define OSVGPU_NVESC_BLIND_0100000F_BYTES 0x31cu
+
+static inline int osvgpu_nvesc_answer_blind(uint8_t *packet, uint32_t bytes)
+{
+    if (bytes != OSVGPU_NVESC_BLIND_0100000F_BYTES || !osvgpu_nvesc_matches(packet, bytes) ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_BLIND_0100000F)
+        return 0;
+    memset(packet + OSVGPU_NVESC_HEADER_BYTES, 0, bytes - OSVGPU_NVESC_HEADER_BYTES);
+    return 1;
 }
 
 /* The PROVISIONAL escape a well-formed packet carries (card #605): its id,
