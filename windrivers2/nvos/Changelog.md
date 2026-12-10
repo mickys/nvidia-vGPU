@@ -1,3 +1,13 @@
+## Graphics and streaming stack merges with offline gate results (card #625) (2026-12-10T14:35:33+02:00)
+
+Main f40e52483 merges #625/1, step 7 r4 (tree 2e1d4382), a 574-file graphics and streaming stack. Narrow reviewer R625a accepted the KMD changes.
+
+The KMD applies the RGB256x3x16 gamma ramp to POST scratch rows, refactors modes and EDID with extra timings under MODE_LIST, adds a hardware cursor, and adds MPO and HDR metadata under HDR_SCANOUT. The INF now declares VulkanDriverName as REG_MULTI_SZ.
+
+The gate runs the sunshine-ddi target under Xvfb. The offline UMD sweep passed 42/42 and Sunshine DDI passed 27/27. Native validation of the merged tree is pending.
+
+Cursor follow-up: the hardware pointer capability check does not verify that a usable POST framebuffer exists. A streaming guest without ramfb could lose its cursor.
+
 ## Budget and Vulkan ICD probes gain EXIT markers (card #594) (2026-12-10T13:38:47+02:00)
 
 #594/6 (tree dc202127) merged as 960315ba3 and changes only tests. vidmem_budget_636 now prints "EXIT <n>" as its final line. vk_icd_692 adds GIPA and GDPA count lines and an EXIT line.
