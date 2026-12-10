@@ -1,3 +1,39 @@
+## CUVID allocation is refused despite matching the kind-0x80 parser (2026-12-10T07:56:25Z)
+
+Spike’s kind80cap run (#594) on c04 used nvumd-discover artifact 8c344351 and logged zero new host Xids. All ten decoder capability attempts captured identical descriptors with +0x30=0x1000, +0xC6=0, and +0x10E=0. The captured descriptor passed the osvgpu kind-0x80 parser and discovery admission checks.
+
+CreateAllocation returned 0xC000000D (STATUS_INVALID_PARAMETER) in all ten attempts. Every cuvidGetDecoderCaps call and cuvidCreateDecoder returned 2. NVDEC remains Failing.
+
+It remains open whether dxgkrnl refuses the call before the osvgpu DDI. The next run will compare the KMD refusal trace before and after the call.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-kind80cap/ (decode/cuvid657.txt, decode/kind80-check.txt, decode/kind80-fields.txt, and run-1/probe-stdout.txt).
+
+## 610/3 reverts the GPU-MMU budget assignment (card #610) (2026-12-10T09:55:04+02:00)
+
+610/3 (6c23c9e8) merged into main as e47a7cc25. It reverts the GPU-MMU aperture’s NonLocalBudgetGroup assignment and retains the 0x01000140 context-destroy reply.
+
+Expected: no bugcheck, since the 610/2 line that crashed is removed, and cuMemAllocHost keeps returning OUT_OF_MEMORY. Native result pending. The host-memory budget fix remains open as 610/4.
+
+The coordinator lifted the GPU-MMU lane hold for artifacts containing 6c23c9e8 (tmp/runs/COORD-PT/LOG.md, 07:55:07Z).
+
+## Rounds tool workflow changes merge (card #620) (2026-12-10T09:54:35+02:00)
+
+Main 377169d52 integrates queue 620/3 (16517bc9). The tool bundle adds a gate step-cache skip for tool builds, a gate admission handoff, and buffered sandbox arguments. It reduces the stop polling interval from 5 s to 2 s.
+
+## FFmpeg kit v3 shared transcode fails on c01 (2026-12-10T07:27:22Z)
+
+Spike’s c01 rerun (#594) used FFmpeg kit v3 and nvumd-discover artifact 8c344351. The shared transcode step returned -40 (AVERROR(ENOSYS)) and failed. The host logged zero new Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-ffv3-run1/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/ffmpeg-results/transcode_shared.log).
+
+## Corrected D3D11 FL10 group A passes 25 of 25 (card #640) (2026-12-10T07:24:45Z)
+
+Spike’s c04 rerun (#594) used suite2 (1161383c) on nvumd-discover artifact 8c344351. The suite corrects ±1 code-value rounding in the WARP reference comparison. At D3D11 feature level 10.0, group A passed all 25 cases with zero failures, zero skips, and zero new host Xids. This supersedes the earlier 13/25 result.
+
+Extended group B remains at 4/16. Its next rerun awaits a build with helper 15’s b-01 through b-12 changes in the next #625 ref. The combined conformance row remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-suite2-A/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt).
+
 ## CUVID trace identifies kind-0x80 allocation refusal (card #657) (2026-12-10T07:18:35Z)
 
 The c01 probe cuvid_trace_657 (685a07d5) used in-process D3DKMT hooks with nvumd-discover artifact 8c344351. cuCtxCreate_v2 and cuvidCreateVideoParser returned 0. cuvidGetDecoderCaps returned 2 for H.264, HEVC, AV1, VP9, and MPEG-2 at both 8 and 10 bit, and cuvidCreateDecoder returned 2. The host logged zero new Xids.
@@ -58,17 +94,17 @@ Main merge 4d6229364 integrates queue 613/1 (commit 0685b4e6, queue tree afc8645
 
 The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures.
 
-Native validation is pending. The GPU-MMU lane hold applies until 610/3 lands. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.
+Native validation is pending. The GPU-MMU lane hold was lifted after 610/3 merged, for artifacts containing the revert. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.
 
-## D3D10 passes all 25 WARP comparisons and D3D11 FL10 passes 13 (card #640) (2026-12-10T07:02:47Z)
+## Initial WARP comparisons give D3D10 25/25 and D3D11 FL10 13/25 (card #640) (2026-12-10T07:02:47Z)
 
 The c04 runs used d3d11_suite_640 (7ce8e218) and nvumd-discover artifact 8c344351. Each case was compared against WARP in a fresh child process. The host logged zero new Xids.
 
 Group A10 used D3D10CreateDevice1 and passed all 25 cases against WARP.
 
-Group A used a D3D11 device at feature level 10.0 and passed 13 of the same 25 cases against WARP. All 12 failing cases passed via D3D10, which points to a gap in the D3D11 path. Triage is in progress.
+Group A initially passed 13 of the same 25 cases against WARP on a D3D11 device at feature level 10.0. The corrected suite2 rerun supersedes that group A result with 25/25 on the same driver artifact.
 
-The group A failures were solid-triangle, indexed-quad, constant-buffers, cull-back, cull-front, depth-less-clear, dynamic-buffer, instancing, scissor, staging-pitch, viewport-offset, and wireframe.
+The initial group A mismatches were solid-triangle, indexed-quad, constant-buffers, cull-back, cull-front, depth-less-clear, dynamic-buffer, instancing, scissor, staging-pitch, viewport-offset, and wireframe.
 
 Extended group B passed four of 16 cases. Seven failures occurred during setup or lacked a reference, four cases mismatched WARP, and the stream-output-drawauto child process crashed with 0xC0000005.
 
@@ -306,7 +342,7 @@ Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-graphics-run1/ (r
 
 ## 610/3 tests the aperture budget-group rollback (card #610) (2026-12-10T05:55:31Z)
 
-Queue 610/3, tree 99f76d61, is in gate / review pending. Gate job gate-20261210T055531Z-0fc8285c is tracking the tree. It reverts only the aperture budget-group assignment and retains the 0x01000140 context-destroy reply. The first native lane run will help determine which 610/2 change caused the divide-by-zero bugcheck. The native result is pending.
+An earlier 610/3 tree (99f76d61) entered gate gate-20261210T055531Z-0fc8285c. The final change later merged as e47a7cc25. It reverts only the aperture budget-group assignment and retains the 0x01000140 context-destroy reply. The native result is pending.
 
 ## Media Foundation finds software decoders and no hardware video device (card #621) (2026-12-10T05:41:10Z)
 
