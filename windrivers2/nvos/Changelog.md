@@ -1,3 +1,19 @@
+## CUDA suite run 1 passes 17 of 22 executed sub-tests (card #610) (2026-12-10T04:56:09Z)
+
+CUDA suite run 1 is Partial. The c01 and c04 lanes ran at about 06:55 Bucharest time with nvumd-discover tree ea28fda2, artifact 8c344351, probe cuda_suite_610 (76c78c71), and kit 601-v3 (1f69be51). Across both lanes, 17 sub-tests passed, five failed, and six were skipped.
+
+c01 group A recorded 12 passes, one failure, and three skips. The run deliberately skipped alloc-chunks. In ctx-recreate, the second cuCtxCreate_v2 returned 999 (CUDA_ERROR_UNKNOWN).
+
+c04 group B recorded five passes, four failures, and three skips. The run deliberately skipped two-contexts and two-processes. The hostmem, hostregister, async, and managed tests each returned CUDA error 2 (out of memory) on host-memory calls. The first failure was cuMemAllocHost_v2=2.
+
+Both lanes logged zero new host Xids. Both guests shut off cleanly with stop jobs returning 0 at 04:56:25 UTC.
+
+Driver change 610/1 is in progress to address the context recreation and host-memory failures. The lanes are working toward isolated runs of the skipped tests, then the 14-test CUDA correctness suite cuda_suite_612 (group C) on c01 and OpenCL trace opencl_trace_613 on c04 through nvopencl64.dll from the NVIDIA 539.72 package.
+
+The existing CUDA compute result remains a Native pass on nvumd-probe. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c01-A-run1/ and tmp/runs/spike594/601/evidence/partd-v2-610-c04-B-run1/ (pass-criteria.txt, run-1/probe-stdout.txt, and child-stop.txt for each lane).
+
 ## NVENC discovery admits the kind-0x80 allocation (card #609) (`798ece7e0`, 2026-12-10T06:49:51+02:00)
 
 Main merged queue 609/2 (commit 088a37cf, tree 123788891c4df21f58f394ac5e389256f67f40a6) as 798ece7e0 after R609e accepted the change in a narrow independent review.
@@ -10,7 +26,7 @@ Retained evidence includes tmp/state/reviews/123788891c4df21f58f394ac5e389256f67
 
 ## CUDA suite starts on c01 and c04 (card #610) (2026-12-10)
 
-The CUDA suite started group A on c01 and group B on c04 using driver tree ea28fda2, artifact 8c344351, probe 76c78c71, and 601-v3 kit 1f69be51. Results are pending. c02 continues NVENC discovery.
+The CUDA suite started group A on c01 and group B on c04 using driver tree ea28fda2, artifact 8c344351, probe 76c78c71, and 601-v3 kit 1f69be51. Run 1 subsequently recorded 17 passes in 22 executed sub-tests across the two lanes. c02 continues NVENC discovery.
 
 At 04:42 UTC (06:42 Bucharest time), the owner directed the team to run kits and probes without a prior review round and retain review for kernel driver trees. The existing native CUDA compute PASS remains scoped to nvumd-probe.
 

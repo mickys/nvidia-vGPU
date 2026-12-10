@@ -8201,6 +8201,22 @@
           "./evidence.html#nvos-798ece7e0"
         ]
       }
+    },
+    {
+      "api": "WDDM",
+      "name": "CUDA suite groups A and B",
+      "description": "Native run 1 passed 17 of 22 executed sub-tests on nvumd-discover. c01 group A had 12 passes and one failure in context recreation. c04 group B had five passes and four host-memory failures. Six sub-tests were skipped across the two lanes. Both lanes logged zero new Xids and shut off cleanly. Driver change 610/1 is in progress.",
+      "carry": {
+        "after": null,
+        "order": 19,
+        "fields": [
+          "Partial",
+          "nvumd-discover, c01 group A and c04 group B, run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-610-cuda-suite-run1"
+        ]
+      }
     }
   ]
 }
