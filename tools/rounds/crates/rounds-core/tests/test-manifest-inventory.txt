@@ -1,6 +1,8 @@
-# Groups 1–2: Windows make goals without a manifest. A manifest is an implicit disposition.
 # Each row is program<TAB>disposition; reason.
+# Windows make goals without a manifest and entry-point sources without a make goal.
+cufft_trace_684.exe	unresolved; #629: manifest held until a pinned CUDA-libraries fixture (cufft64_11, cudart64_12, nvJitLink_120_0) is imported.
 debug-chains/test_vulkan_debug_chains.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. linked ICD fixture with mocked WDDM callbacks and a sibling compiler stub.
+nvml_trace_664.exe	unresolved; #594: manifest held until the 8-file cuda-fixture import provides nvml.dll.
 osvgpu-angle-rgba8-probe.exe	unresolved; PT-21: src/um/osvgpu_angle_rgba8_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-angle-window-test.exe	unresolved; PT-21: src/um/osvgpu_angle_window_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-capture-setup-probe.exe	tool; capture setup utility (src/um/osvgpu_capture_setup_probe.c); no test verdict.
@@ -194,6 +196,7 @@ test_vulkan_validation_cache_fixture.exe	unresolved; PT-12/PT-24: determine the 
 test_vulkan_wddm.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_wddm_spirv_draw.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_wsi_debug.exe	unresolved; PT-21:  select and stage the direct or loader DLL and record native WSI and debug mode verdicts.
+test_wddm_alloc_scope.exe	offline; test-wddm-alloc-scope runs this program. Exercises scoped allocation failures in the Wine miniport replay.
 test_wddm_c6_callbacks.exe	offline; test-wddm-c6-callbacks runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_capture_native.exe	unresolved; PT-21:  record the necessary capture setup, profile and output.
 test_wddm_d16_msaa_native.exe	unresolved; PT-21:  record native depth/MSAA outputs and profile on the current stack.
@@ -223,8 +226,6 @@ test_wddm_virtual_nvumd_revert.exe	offline; test-wddm-virtual-nvumd-revert runs 
 test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_trace_replay.exe	tool; opt-in CPU replay of a generated trace (make test_wddm_virtual_trace_replay TRACE_FIXTURE=...); needs a captured fixture, no test verdict.
 test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path. Microsoft GDI Generic is an RGB control; an equivalent Microsoft RGBA ICD reference is pending.
-wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
-# Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.
 tests/browser/sm41.cpp	source-only; no make goal.
 tests/shaders/tessellation.c	source-only; no make goal.
 tests/spirv/check.c	source-only; no make goal.
@@ -277,6 +278,7 @@ tests/test_opencl_unload_compiler_win.c	source-only; built within the phony open
 tests/test_opencl_vendor_win.c	source-only; no make goal.
 tests/test_rgba8_4x_resolve.c	source-only; no make goal.
 tests/test_spirv_compute_uav_view.c	source-only; no make goal.
+tests/test_uvm_trace.c	host; make test runs the UVM trace decoder.
 tests/test_vulkan_adapter_identity.cpp	source-only; no make goal.
 tests/test_vulkan_compute_storage_bank.c	source-only; no make goal.
 tests/test_vulkan_compute_sync_scopes.cpp	source-only; no make goal.
@@ -319,4 +321,4 @@ tests/test_wgl_tex_env_query.c	source-only; no make goal.
 tests/test_wgl_tex_parameter_query.c	source-only; no make goal.
 tests/test_wgl_texture2d.c	source-only; no make goal.
 tests/test_wgl_vertex_dispatch.c	source-only; no make goal.
-tests/test_uvm_trace.c	host; make test runs the UVM trace decoder.
+wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.

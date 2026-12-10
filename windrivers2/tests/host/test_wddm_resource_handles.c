@@ -517,6 +517,64 @@ static void test_uncertain_reply_poisons_channel(void)
 }
 
 #if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+static void test_cuvid_kind80(void)
+{
+    osvgpu_wddm_adapter *adapter = setup();
+    ExInitializeFastMutex(&adapter->escape_mutex);
+    ExInitializeFastMutex(&adapter->post.mutex);
+    KeInitializeSpinLock(&adapter->vsync_lock);
+    InitializeListHead(&adapter->allocations);
+    /* c04 kind80cap, sequences 9 through 99, identical 590-byte inputs. */
+    unsigned char desc[590] = {
+        [0x000] = 0x41, [0x001] = 0x44, [0x002] = 0x56, [0x003] = 0x4e,
+        [0x004] = 0x04, [0x006] = 0x01, [0x008] = 0x4e, [0x009] = 0x02,
+        [0x00c] = 0x2a, [0x00d] = 0x2a, [0x00e] = 0x56, [0x00f] = 0x4e,
+        [0x010] = 0x80, [0x014] = 0x04, [0x028] = 0x72, [0x031] = 0x10,
+        [0x034] = 0x10, [0x06a] = 0x10, [0x06e] = 0x01, [0x072] = 0x02,
+        [0x076] = 0x02, [0x07a] = 0x02, [0x08e] = 0x01, [0x09a] = 0x01,
+        [0x0a0] = 0xf0, [0x0a1] = 0x7f, [0x0a2] = 0xff, [0x0b2] = 0x03,
+        [0x0bb] = 0x10, [0x0be] = 0x10, [0x0c3] = 0x10, [0x0e6] = 0x01,
+        [0x102] = 0x09, [0x107] = 0x10, [0x10c] = 0x01, [0x11a] = 0x09
+    };
+    ULONGLONG site = 0;
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION args = {.NumAllocations = 1, .pAllocationInfo = &info};
+    CHECK(osvgpu_wddm_create_allocation(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(!fake_registry_value("CreateAllocationKind80SiteTrace", NULL, &site, sizeof(site), NULL));
+    CHECK(site == ((12369ull << 32) | (ULONG)STATUS_INVALID_PARAMETER));
+    args.Flags.Resource = 1;
+    CHECK(osvgpu_wddm_create_allocation(adapter, &args) == STATUS_SUCCESS);
+    CHECK(info.hAllocation && info.Size == 0x100000);
+    CHECK(!fake_registry_value("CreateAllocationKind80SiteTrace", NULL, &site, sizeof(site), NULL));
+    CHECK(site == (12828ull << 32));
+    CHECK(!fake_registry_value("CreateAllocationKind80FailureTrace", NULL, &site, sizeof(site), NULL));
+    CHECK(site == ((12369ull << 32) | (ULONG)STATUS_INVALID_PARAMETER));
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation,
+        .hResource = args.hResource};
+    destroy.Flags.DestroyResource = 1;
+    CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(!held(adapter) && !rm->live_objects);
+    teardown(adapter);
+}
+#endif
+
+static void test_nvdec_kind80(void)
+{
+    unsigned char desc[OSVGPU_NVUMD_ALLOC_DESC_BYTES] = {0};
+    const ULONG header[] = {OSVGPU_NVUMD_SIGNATURE, OSVGPU_NVUMD_ALLOC_VERSION,
+        sizeof(desc), OSVGPU_NVUMD_REQUEST_TAG, OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80};
+    unsigned int kind;
+    unsigned long long bytes;
+    memcpy(desc, header, sizeof(header));
+    desc[0x31] = 0x10; /* +0x30 = 4096, both u64 size fields zero */
+    const BOOLEAN admitted = osvgpu_wddm_nvumd_alloc_admit(desc, &kind, &bytes);
+    CHECK(admitted == ((OSVGPU_INTERNAL_NVDEC_KIND80 || OSVGPU_DIAGNOSTIC_NVESC_DISCOVER)
+                       && OSVGPU_NVUMD_ALLOC_KIND80_609));
+    if (admitted)
+        CHECK(kind == 0x80 && bytes == 0x100000);
+}
+
 static void test_nvumd_256m_four_chunks(void)
 {
     osvgpu_wddm_adapter *adapter = setup();
@@ -583,9 +641,77 @@ static void test_segment_budget_groups(void)
     CHECK(segments[1].Flags.LocalBudgetGroup == OSVGPU_INTERNAL_NONLOCAL_BUDGET);
 }
 
+#if OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
+static void test_scoped_nvumd_failure(void)
+{
+    osvgpu_wddm_adapter *adapter = setup();
+    ExInitializeFastMutex(&adapter->escape_mutex);
+    ExInitializeFastMutex(&adapter->post.mutex);
+    KeInitializeSpinLock(&adapter->vsync_lock);
+    InitializeListHead(&adapter->allocations);
+    osvgpu_wddm_device device = {.magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = adapter,
+        .guard_caller = PsGetCurrentProcess(), .trace_id = 1};
+    adapter->nvumd_devices = &device;
+    UCHAR desc[OSVGPU_NVUMD_ALLOC_DESC_BYTES] = {0};
+    const ULONG header[] = {OSVGPU_NVUMD_SIGNATURE, OSVGPU_NVUMD_ALLOC_VERSION,
+        sizeof(desc), OSVGPU_NVUMD_REQUEST_TAG, OSVGPU_NVUMD_ALLOC_KIND_DEVICE};
+    memcpy(desc, header, sizeof(header));
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION args = {.NumAllocations = 1, .pAllocationInfo = &info};
+    args.Flags.Resource = 1;
+    wr64(desc + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, 2ull << 30);
+    CHECK(osvgpu_wddm_create_allocation(adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(!device.allocation_refused && !rm->rpcs);
+    wr64(desc + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, 64ull << 20);
+    rm->fail_at = STAGE_MEMORY;
+    CHECK(!NT_SUCCESS(osvgpu_wddm_create_allocation(adapter, &args)) && !device.allocation_refused);
+    CHECK(osvgpu_wddm_create_allocation(adapter, &args) == STATUS_SUCCESS && info.Size == (64ull << 20));
+    static osvgpu_wddm_process process;
+    process.gpuva.ops = &osvgpu_wddm_gpuva_ops;
+    process.virtual_channel = (osvgpu_wddm_compute_channel){
+        .stage = OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE, .graphics_handle = 1, .work_token = 1,
+#if OSVGPU_INTERNAL_COMPUTE_BIND
+        .compute_bind = OSVGPU_VIRTUAL_COMPUTE_BOUND,
+#endif
+        .userd_page = desc, .push_page = desc, .gpfifo_page = desc};
+    osvgpu_wddm_context context = {.magic = OSVGPU_WDDM_CONTEXT_MAGIC,
+        .device = &device, .virtual_process = &process};
+    ULONG packet[0x184 / 4 + 2] = {[0] = OSVGPU_NVUMD_SUBMIT_MAGIC,
+        [1] = OSVGPU_NVUMD_SUBMIT_VERSION, [3] = 0x184, [0x184/4] = 0x1000,
+        [0x184/4+1] = 1u << OSVGPU_GPFIFO_LENGTH_SHIFT};
+    DXGKARG_SUBMITCOMMANDVIRTUAL submit = {.hContext = &context,
+        .pDmaBufferPrivateData = packet, .DmaBufferPrivateDataSize = sizeof(packet),
+        .DmaBufferUmdPrivateDataSize = sizeof(packet), .SubmissionFenceId = 2};
+    submit.Flags.NullRendering = 1;
+    adapter->graphics_accepting_submissions = TRUE;
+    adapter->graphics_queue_count = 1; /* queue behind a busy head; Wine checks actual execution */
+    CHECK(osvgpu_wddm_submit_command_virtual(adapter, &submit) == STATUS_SUCCESS &&
+          adapter->graphics_queue_count == 2);
+    adapter->graphics_queue_count = 0;
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation};
+    destroy.hResource = args.hResource;
+    destroy.Flags.DestroyResource = 1;
+    CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+    args.hResource = NULL;
+    rm->fail_at = STAGE_VIRTUAL;
+    CHECK(!NT_SUCCESS(osvgpu_wddm_create_allocation(adapter, &args)) && device.allocation_refused);
+    CHECK(osvgpu_wddm_submit_command_virtual(adapter, &submit) == STATUS_INVALID_PARAMETER &&
+          adapter->gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_GUARD);
+    CHECK(!held(adapter) && !rm->live_objects);
+    teardown(adapter);
+}
+#endif
+
 static const ctest_case cases[] = {
     {"test_segment_budget_groups", test_segment_budget_groups, 0},
+#if OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
+    {"test_scoped_nvumd_failure", test_scoped_nvumd_failure, 0},
+#endif
 #if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    {"test_cuvid_kind80", test_cuvid_kind80, 0},
+#endif
+    {"test_nvdec_kind80", test_nvdec_kind80, 0},
     {"test_nvumd_256m_four_chunks", test_nvumd_256m_four_chunks, 0},
 #endif
     {"test_fixed_handles_asserted", test_fixed_handles_asserted, 0},

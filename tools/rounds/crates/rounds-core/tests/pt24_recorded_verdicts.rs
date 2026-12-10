@@ -82,6 +82,11 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "d3d11-dcomp-device",
     // Nonlocal budget probe awaiting its first isolated native run on card #610.
     "vidmem-budget-636",
+    // nvumd-discover user-mode probes awaiting their first native run on card #594.
+    "d3d-umd-691",
+    "d3d-umd-691-d3d9ex",
+    "gl-probe-690",
+    "vk_icd_692",
 ];
 
 const RECORDINGS: &[Recording] = &[

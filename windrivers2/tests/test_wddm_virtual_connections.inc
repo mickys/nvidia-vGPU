@@ -151,21 +151,40 @@ static void connections_route(osvgpu_wddm_process *p, osvgpu_wddm_context *c,
     const ULONG *ring = (const ULONG *)zero->gpfifo_page;
     CHECK(ring[put0 * 2] == (ULONG)VIRTUAL_VA &&
           ring[put0 * 2 + 1] == (4u << 10));
+    gpu_run(zero);
+    ran(4, CONNECTIONS_VALUE);
     for (ULONG k = 0; k + 1u < n; ++k) {
         osvgpu_wddm_compute_channel *other = other_channel(c, k);
         const ULONG *other_ring = (const ULONG *)other->gpfifo_page;
         CHECK(other->work_token != zero->work_token &&
               rung_log[(rung + k) % RTL_NUMBER_OF(rung_log)] ==
                   other->work_token &&
-              gp_put_of(other) == (put[k] + 1u) % OSVGPU_CHANNEL_ENTRIES &&
+              gp_put_of(other) == (put[k] + 2u) % OSVGPU_CHANNEL_ENTRIES &&
               other_ring[put[k] * 2] ==
                   (ULONG)(VIRTUAL_VA + 0x100u * (k + 1u)) &&
               other_ring[put[k] * 2 + 1] == (4u << 10));
+        /* Channel zero and every earlier channel have already finished. */
+        tick();
+        CHECK(adapter.graphics_completed_fence_id != fence &&
+              !adapter.graphics_publication.matched);
         gpu_run(other);
         ran(4, CONNECTIONS_VALUE + 0x10u * (k + 1u));
+        if (k + 2u == n) {
+            /* The last channel needs both an idle release and its final GET. */
+            ULONG *release = (ULONG *)((PUCHAR)other->push_page + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET);
+            ULONG *get = (ULONG *)((PUCHAR)other->userd_page + OSVGPU_USERD_GPGET_OFF);
+            const ULONG done = *get;
+            CHECK(*release == OSVGPU_HOST_SEMA_C);
+            *release = 0;
+            tick();
+            CHECK(adapter.graphics_completed_fence_id != fence && !adapter.graphics_publication.matched);
+            *release = OSVGPU_HOST_SEMA_C;
+            *get = put[k];
+            tick();
+            CHECK(adapter.graphics_completed_fence_id != fence && !adapter.graphics_publication.matched);
+            *get = done;
+        }
     }
-    gpu_run(zero);
-    ran(4, CONNECTIONS_VALUE);
     tick();
     fences_are(fence, fence);
 }
@@ -259,7 +278,15 @@ static void virtual_connections(void)
     connections_blob(0);
     CHECK(open_connections_context(device, &spare) == STATUS_SUCCESS);
     CHECK(host_count(HOST_CHANNEL) == 8);
+#if OSVGPU_INTERNAL_VIRTUAL_FAULTS
+    /* Reset invalidated the process channel shared by both contexts. */
+    refused(connections_args(two, 2, 0), OSVGPU_VIRTUAL_REFUSE_LOST, 17);
+    CHECK(osvgpu_wddm_destroy_context(eight) == STATUS_SUCCESS);
+    connections_blob(7);
+    CHECK(open_connections_context(device, &eight) == STATUS_SUCCESS);
+#else
     refused(connections_args(two, 2, 0), OSVGPU_VIRTUAL_REFUSE_CHANNEL, 17);
+#endif
     connections_route(p, eight, 8, 18);
     puts("nvumd connections: a reset takes the packet's other channels; "
          "they are not made again");
@@ -375,9 +402,32 @@ static void virtual_connections(void)
 
     CHECK(osvgpu_wddm_destroy_context(two) == STATUS_SUCCESS);
     CHECK(osvgpu_wddm_destroy_context(one) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_CTX_RECREATE
+    CHECK(host_count(HOST_CHANNEL) == 0);
+    connections_blob(0);
+    CHECK(open_connections_context(device, &one) == STATUS_SUCCESS);
+    CHECK(host_count(HOST_CHANNEL) == 1);
+    connections_route(p, one, 1, 31);
+    CHECK(osvgpu_wddm_destroy_context(one) == STATUS_SUCCESS);
+#endif
     osvgpu_wddm_release_process(device->process);
     CHECK(osvgpu_wddm_destroy_process(&adapter, p) == STATUS_SUCCESS);
     CHECK(objects_live() == 0 && pages_used() == 0 && !adapter.gpuva_handles);
+#if OSVGPU_INTERNAL_CTX_RECREATE
+    virtual_adapter();
+    virtual_device_count = 0;
+    p = new_process(0xd01, FALSE);
+    device = new_device(p);
+    connections_blob(0);
+    CHECK(open_connections_context(device, &one) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(one) == STATUS_SUCCESS);
+    CHECK(objects_live() == 0 && pages_used() == 0 && !adapter.gpuva_handles);
+    CHECK(open_connections_context(device, &two) == STATUS_SUCCESS);
+    CHECK(osvgpu_wddm_destroy_context(two) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(device->process);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, p) == STATUS_SUCCESS);
+    CHECK(objects_live() == 0 && pages_used() == 0 && !adapter.gpuva_handles);
+#endif
     printf("nvumd connections cases passed\n");
 }
 #endif

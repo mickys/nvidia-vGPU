@@ -9,6 +9,9 @@ static struct {
     BYTE *pages;
     int pages_committed_at_dealloc;
     UINT allocation_version;
+    HANDLE created_resource, released_resource;
+    UINT released_allocations;
+    osvgpu_umd_resource_desc private_layout, allocation_layout;
 } resource_mock;
 static BOOL pages_committed(const void *p)
 {
@@ -85,6 +88,10 @@ static HRESULT APIENTRY c_alloc(D3D12DDI_HRTDEVICE d, D3D12DDICB_ALLOCATE_0022 *
 {
     (void)d;
     const osvgpu_umd_resource_desc *desc = a->pAllocationInfo->pPrivateDriverData;
+    resource_mock.created_resource = a->hResource;
+    if (a->pPrivateDriverData && a->PrivateDriverDataSize == sizeof(*desc))
+        memcpy(&resource_mock.private_layout, a->pPrivateDriverData, sizeof(*desc));
+    resource_mock.allocation_layout = *desc;
     resource_mock.pages = (BYTE *)(ULONG_PTR)desc->user_address;
     resource_mock.allocation_version = desc->version;
     if (resource_mock.fail == F_ALLOC)
@@ -98,7 +105,8 @@ static HRESULT APIENTRY c_alloc(D3D12DDI_HRTDEVICE d, D3D12DDICB_ALLOCATE_0022 *
 static HRESULT APIENTRY c_dealloc(D3D12DDI_HRTDEVICE d, const D3D12DDICB_DEALLOCATE_0022 *a)
 {
     (void)d;
-    (void)a;
+    resource_mock.released_resource = a->hResource;
+    resource_mock.released_allocations = a->NumAllocations;
     resource_mock.pages_committed_at_dealloc = pages_committed(resource_mock.pages);
     if (resource_mock.fail == F_DEALLOC)
         return E_FAIL;
@@ -155,6 +163,51 @@ static void destroy_resource(struct osvgpu_d3d12_heap *heap, struct osvgpu_d3d12
 {
     osvgpu_d3d12_destroy_heap_resource(resource_handle, (D3D12DDI_HHEAP){heap}, (D3D12DDI_HRESOURCE){res});
 }
+static int check_shared_bgra(void)
+{
+    reset_resource_mock(F_NONE);
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    osvgpu_d3d12_fill_core(&table);
+    D3D12DDIARG_CREATERESOURCE_0003 texture = tex_args(65, 17, NULL);
+    texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture.Flags = D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
+        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE;
+    D3D12DDIARG_CREATEHEAP_0001 desc = heap_args(UINT64_MAX, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    struct osvgpu_d3d12_heap heap = {0}, other_heap = {0};
+    struct osvgpu_d3d12_resource res = {0}, other = {0};
+    const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session = {0};
+    D3D12DDI_HRTRESOURCE creator = {(HANDLE)0x111}, opener = {(HANDLE)0x222};
+    HRESULT status = table.pfnCreateHeapAndResource(resource_handle, &desc,
+        (D3D12DDI_HHEAP){&heap}, creator, &texture, NULL, session, (D3D12DDI_HRESOURCE){&res});
+    if (!OSVGPU_INTERNAL_INTEROP_BACKING) {
+        CHECK(FAILED(status) && !resource_mock.allocs);
+        return 0;
+    }
+    CHECK(status == S_OK && resource_mock.created_resource == creator.handle);
+    const osvgpu_umd_resource_desc *priv = &resource_mock.private_layout;
+    CHECK(!resource_mock.pages && !memcmp(priv, &resource_mock.allocation_layout, sizeof(*priv)) &&
+        priv->width == 65 && priv->height == 17 && priv->pitch == 512 &&
+        priv->format == DXGI_FORMAT_B8G8R8A8_UNORM && priv->allocation_bytes == 65536);
+    D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 0x701,
+        .pPrivateDriverData = &resource_mock.allocation_layout, .PrivateDriverDataSize = sizeof(*priv)};
+    D3D12DDIARG_OPENHEAP_0003 open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation,
+        .hKMResource = {0x601}, .pPrivateDriverData = &resource_mock.private_layout,
+        .PrivateDriverDataSize = sizeof(*priv)};
+    D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = table.pfnCalcPrivateOpenedHeapAndResourceSizes(
+        resource_handle, &open, session);
+    CHECK(sizes.Heap == sizeof(heap) && sizes.Resource == sizeof(res));
+    CHECK(table.pfnOpenHeapAndResource(resource_handle, &open, (D3D12DDI_HHEAP){&other_heap},
+        opener, session, (D3D12DDI_HRESOURCE){&other}) == S_OK);
+    CHECK(other.width == 65 && other.pitch == 512 && other.backing->allocation == 0x701 &&
+        other.backing != res.backing && resource_mock.allocs == 1 && resource_mock.maps == 2);
+    destroy_resource(&heap, &res);
+    CHECK(resource_mock.released_resource == creator.handle && !resource_mock.released_allocations);
+    destroy_resource(&other_heap, &other);
+    CHECK(resource_mock.released_resource == opener.handle && !resource_mock.released_allocations &&
+        resource_mock.deallocs == 2 && resource_mock.frees == 2);
+    return 0;
+}
+
 static int retained_count(void)
 {
     int count = 0;

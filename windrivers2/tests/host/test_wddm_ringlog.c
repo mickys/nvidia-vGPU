@@ -309,6 +309,7 @@ static void test_fault_before_worker(void)
     DEVICE_OBJECT pdo = {0};
     adapter.graphics_timeout_work_item = IoAllocateWorkItem(&pdo);
     CHECK(adapter.graphics_timeout_work_item != NULL);
+    ExInitializeFastMutex(&adapter.escape_mutex);
     adapter.graphics_pending_fence_id = 55;
 
     KIRQL old;

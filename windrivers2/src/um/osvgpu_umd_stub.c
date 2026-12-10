@@ -9,6 +9,7 @@
  * packets; hardware execution and general pipeline support remain unverified.
  */
 #define WIN32_LEAN_AND_MEAN
+#include "osvgpu/interop_backing.h"
 #include <windows.h>
 #include <evntprov.h>
 #include <wchar.h>
@@ -3565,7 +3566,13 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
      * which cannot reach this process's pages (such an open fails). Pass no
      * pSystemMem and a zero user_address: the miniport then backs the surface
      * with VidMm's section pages, and CPU access goes through LockCb. */
-    section_backed = (args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
+    section_backed = ((args->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
+        (runtime_resource.handle != NULL && osvgpu_interop_section_candidate(
+            args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+            args->Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            args->BindFlags == D3D10_DDI_BIND_SHADER_RESOURCE,
+            args->MiscFlags, args->MipLevels, args->ArraySize, args->SampleDesc.Count,
+            args->pPrimaryDesc != NULL))) &&
         args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D && !resource->desc.flags &&
         OSVGPU_ESCAPE_FORMAT_IS_RGBA8(resource->desc.format);
     if (section_backed) {
@@ -3649,7 +3656,17 @@ static HRESULT osvgpu_prepare_or_create_resource(osvgpu_umd_device *device,
     allocation_info.pSystemMem = resource->pixels;
     allocation_info.pPrivateDriverData = &resource->desc;
     allocation_info.PrivateDriverDataSize = sizeof(resource->desc);
-allocate_backing:
+allocate_backing:;
+    /* The allocation record is in/out (the KMD may fill its GPU VA).
+     * Keep an independent process-neutral copy as resource private data.
+     * hResource and allocation slot zero establish the linkage in VidMm. */
+    osvgpu_umd_resource_desc shared_layout;
+    if (OSVGPU_INTERNAL_INTEROP_BACKING && section_backed && runtime_resource.handle &&
+        resource->format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        shared_layout = resource->desc;
+        allocate.pPrivateDriverData = &shared_layout;
+        allocate.PrivateDriverDataSize = sizeof(shared_layout);
+    }
     allocate.hResource = runtime_resource.handle;
     allocate.NumAllocations = 1;
     allocate.pAllocationInfo2 = &allocation_info;
@@ -3986,6 +4003,16 @@ static void APIENTRY osvgpu_open_resource(
         desc.gpu_virtual_address = standard.gpu_virtual_address;
     } else {
         goto invalid;
+    }
+    if (OSVGPU_INTERNAL_INTEROP_BACKING && args->pPrivateDriverData &&
+        args->PrivateDriverDataSize == sizeof(desc)) {
+        osvgpu_umd_resource_desc shared_layout;
+        UINT magic;
+        memcpy(&magic, args->pPrivateDriverData, sizeof(magic));
+        if (magic == OSVGPU_UMD_RESOURCE_MAGIC &&
+            (!args->hKMResource.handle || !osvgpu_interop_open_layout(args->pPrivateDriverData,
+                args->PrivateDriverDataSize, info->pPrivateDriverData, info->PrivateDriverDataSize, &shared_layout)))
+            goto invalid;
     }
     if (desc.width == 0 || desc.height == 0 ||
         (desc.flags & (OSVGPU_UMD_RESOURCE_RGBA8_4X | OSVGPU_UMD_RESOURCE_TILED_ARRAY)) ||

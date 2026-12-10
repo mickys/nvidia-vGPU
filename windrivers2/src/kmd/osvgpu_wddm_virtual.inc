@@ -139,6 +139,7 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
     ULONG others = 0;
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
     osvgpu_wddm_nvumd_connections *block = packet->connections;
+    uint32_t other_fence[OSVGPU_NVUMD_CONTEXT_MAX_OTHERS][2];
     uint32_t other_put[OSVGPU_NVUMD_CONTEXT_MAX_OTHERS];
     if (block != NULL) {
         if (count != 1u + block->count || block->count != block->others)
@@ -199,15 +200,19 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
 #if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
     /* Room on every channel before any of them is written. */
     for (ULONG k = 0; k < others; ++k) {
-        const PUCHAR other_userd = block->extra[k].userd_page;
+        const osvgpu_wddm_compute_channel *other = &block->extra[k];
+        const PUCHAR other_userd = other->userd_page;
+        if (((other->push_gpu_va + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET) >> 32) > 0xffu ||
+            osvgpu_encode_gpfifo_entry(other->push_gpu_va + OSVGPU_WDDM_VIRTUAL_FENCE_PUSH_OFFSET,
+                OSVGPU_HOST_SEMA_DWORDS, other_fence[k]) != OSVGPU_OK)
+            return STATUS_DEVICE_PROTOCOL_ERROR;
         if (osvgpu_gpfifo_ring_reserve(
                 *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPPUT_OFF),
                 *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPGET_OFF),
-                OSVGPU_CHANNEL_ENTRIES, 1u, &other_put[k]) != OSVGPU_OK)
+                OSVGPU_CHANNEL_ENTRIES, 2u, &other_put[k]) != OSVGPU_OK)
             return STATUS_DEVICE_BUSY;
     }
-    /* Each other connection's entry ends with its release, which entry 0
-     * acquires; so channel 0's fence follows all of them. */
+    /* Append an independent engine-idle release on every routed channel. */
     for (ULONG k = 0; k < others; ++k) {
         osvgpu_wddm_compute_channel *other = &block->extra[k];
         PUCHAR other_userd = other->userd_page;
@@ -216,6 +221,18 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
         RtlCopyMemory((PUCHAR)other->gpfifo_page +
             (SIZE_T)put * sizeof(ULONGLONG), command_entries[1u + k],
             sizeof(command_entries[0]));
+        const ULONGLONG other_va = other->push_gpu_va + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET;
+        uint32_t release[OSVGPU_HOST_SEMA_DWORDS];
+        RtlCopyMemory(release, fence_push, sizeof(release));
+        release[1] = (ULONG)(other_va >> 32);
+        release[2] = (ULONG)other_va;
+        PUCHAR other_push = other->push_page;
+        *(volatile ULONG *)(other_push + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET) = 0;
+        RtlCopyMemory(other_push + OSVGPU_WDDM_VIRTUAL_FENCE_PUSH_OFFSET, release, sizeof(release));
+        RtlCopyMemory((PUCHAR)other->gpfifo_page +
+            (SIZE_T)((put + 1u) % OSVGPU_CHANNEL_ENTRIES) * sizeof(ULONGLONG),
+            other_fence[k], sizeof(other_fence[k]));
+        block->expected_get[k] = other_put[k];
         KeMemoryBarrier();
         *(volatile ULONG *)(other_userd + OSVGPU_USERD_GPPUT_OFF) = other_put[k];
         KeMemoryBarrier();

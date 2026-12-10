@@ -964,6 +964,15 @@ NTSTATUS ZwCreateKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attribu
         *disposition = 2;
     return ZwOpenKey(key, access, attributes);
 }
+NTSTATUS ZwFlushKey(HANDLE key)
+{
+    if (key != &the_key)
+        fake_fatal("ZwFlushKey on a handle that is not an open key");
+    if (irql != PASSIVE_LEVEL)
+        fake_fatal("ZwFlushKey above PASSIVE_LEVEL");
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data,
                        ULONG size)
 {

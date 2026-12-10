@@ -2367,7 +2367,8 @@ static void test_d3d9_shared_view(void)
 
 struct shared_lifetime {
     BYTE backing[4096];
-    osvgpu_umd_resource_desc exported;
+    osvgpu_umd_resource_desc exported, resource_data;
+    UINT resource_size;
     unsigned live, pins, unpins;
 };
 
@@ -2390,6 +2391,13 @@ static HRESULT APIENTRY allocate_shared_lifetime(HANDLE handle, D3DDDICB_ALLOCAT
      * of the creator: the miniport and VidMm supply the backing. */
     assert(!info->pSystemMem && !desc->user_address &&
            desc->allocation_bytes == sizeof(shared->backing));
+    if (args->PrivateDriverDataSize) {
+        assert(args->PrivateDriverDataSize == sizeof(shared->resource_data));
+        assert(args->pPrivateDriverData != desc);
+        assert(!memcmp(args->pPrivateDriverData, desc, sizeof(*desc)));
+        shared->resource_data = *desc;
+        shared->resource_size = args->PrivateDriverDataSize;
+    }
     memset(shared->backing, 0xcd, sizeof(shared->backing));
     shared->live = 1;
     ++shared->pins;
@@ -2584,12 +2592,15 @@ static void test_shared_lifetime(BOOL producer_first, DXGI_FORMAT format,
         OSVGPU_UMD_RESOURCE_SHARED_FORMAT_VERSION : OSVGPU_UMD_RESOURCE_VERSION;
     assert(resources[0].desc.version == version);
     assert(resources[0].desc.shared_format == (format != storage ? format : 0));
+    if (open_adapter == OpenAdapter10)
+        assert(!!shared.resource_size == (OSVGPU_INTERNAL_INTEROP_BACKING && format == storage));
     assert(!memcmp(&shared.exported, &resources[0].desc, sizeof(shared.exported)));
     osvgpu_umd_resource_desc desc = shared.exported;
     D3DDDI_OPENALLOCATIONINFO info = {.hAllocation = 42, .pPrivateDriverData = &desc,
         .PrivateDriverDataSize = sizeof(desc)};
     const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info,
-        .hKMResource = {52}};
+        .hKMResource = {52}, .pPrivateDriverData = shared.resource_size ? &shared.resource_data : NULL,
+        .PrivateDriverDataSize = shared.resource_size};
     assert(funcs[1].pfnCalcPrivateOpenedResourceSize(handles[1], &open) == sizeof(resources[1]));
     for (unsigned invalid = 0; invalid < 5; ++invalid) {
         desc = shared.exported;
@@ -6131,6 +6142,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--shared-format-parity")) {
         setvbuf(stdout, NULL, _IONBF, 0);
         puts("SharedHandoff=simulated-runtime CallbackSource=linked-umd");
+        test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM, OpenAdapter10, FALSE);
         test_shared_lifetime(TRUE, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, OpenAdapter10, FALSE);
         return 0;
     }

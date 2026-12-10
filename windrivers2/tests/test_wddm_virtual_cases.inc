@@ -493,11 +493,10 @@ static void virtual_refused_unmap_teardown(BOOLEAN with_context,
     virtual_device_count = 0;
     osvgpu_wddm_process *a = new_process(0x600, FALSE);
     osvgpu_wddm_device *device = NULL;
+    osvgpu_wddm_context *context = NULL;
     if (with_context) {
-        osvgpu_wddm_context *context;
         device = new_device(a);
         CHECK(open_context(device, TRUE, &context) == STATUS_SUCCESS);
-        CHECK(osvgpu_wddm_destroy_context(context) == STATUS_SUCCESS);
     }
     vidmm_maps(a, VIRTUAL_VA, 0, 1, FALSE);
     CHECK(NT_SUCCESS(a->gpuva.failure));
@@ -509,6 +508,8 @@ static void virtual_refused_unmap_teardown(BOOLEAN with_context,
     const PVOID push_page = a->virtual_channel.push_page;
     CHECK(maps_through(range) == 1 && a->virtual_channel.stage ==
         (with_context ? OSVGPU_WDDM_VIRTUAL_CHANNEL_STAGE : 0u));
+    if (with_context)
+        CHECK(osvgpu_wddm_destroy_context(context) == STATUS_SUCCESS);
     host_refuse_function = OSVGPU_FN_UNMAP_MEMORY_DMA;
     if (in_update) {
         /* A 64 KiB update fails the space without a host call of its own. */
@@ -969,6 +970,58 @@ static void virtual_watched_mapping_boundaries(void)
 }
 #endif
 
+#ifdef OSVGPU_TEST_NVUMD_4G
+static void nvumd_map_one_mib(void)
+{
+    static DXGK_PTE ptes[256];
+    const ULONGLONG va = 0x100000000ull;
+    virtual_adapter();
+    host_overlap_rules = TRUE;
+    host_next_va = va;
+    osvgpu_wddm_process *p = new_process(0x630, FALSE);
+    osvgpu_wddm_device *d = new_device(p);
+    osvgpu_wddm_context *c;
+    CHECK(open_context(d, TRUE, &c) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_FIXED_ALIAS_609
+    CHECK(p->virtual_channel.gpfifo_gpu_va ==
+          osvgpu_nvumd_fixed_alias_va(p->virtual_channel.gpfifo_virtual_handle));
+    CHECK(p->virtual_channel.push_gpu_va ==
+          osvgpu_nvumd_fixed_alias_va(p->virtual_channel.push_virtual_handle));
+#endif
+    for (ULONG i = 0; i < RTL_NUMBER_OF(ptes); ++i) {
+        ptes[i].Valid = 1;
+        ptes[i].PageAddress = HOST_RAM_FRAME + i;
+    }
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update = {0};
+    update.hProcess = p;
+    update.FirstPteVirtualAddress = va;
+    update.pPageTableEntries = ptes;
+    update.NumPageTableEntries = RTL_NUMBER_OF(ptes);
+    osvgpu_wddm_gpuva_leaf(&adapter, &update);
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    CHECK(p->gpuva.failure == STATUS_SUCCESS);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(ptes); ++i)
+        CHECK(host_translate(p->virtual_channel.vas_handle, va + i * PAGE_SIZE) ==
+              host_ram[i]);
+#else
+    CHECK(p->gpuva.failure == STATUS_UNSUCCESSFUL &&
+          adapter.gpuva_refused_function == OSVGPU_FN_MAP_MEMORY_DMA &&
+          adapter.gpuva_refused_result == 0x51);
+#endif
+    CHECK(osvgpu_wddm_destroy_context(c) == STATUS_SUCCESS);
+    osvgpu_wddm_release_process(d->process);
+    CHECK(osvgpu_wddm_destroy_process(&adapter, p) == STATUS_SUCCESS);
+    CHECK(!adapter.gpuva_handles);
+    for (ULONG i = 0; i < HOST_OBJECTS; ++i)
+        CHECK(host_objects[i].kind == HOST_NONE);
+    for (ULONG i = 0; i < HOST_PAGES; ++i)
+        CHECK(!host_page_used[i]);
+    puts(OSVGPU_INTERNAL_NVUMD_4G_RESERVATION ?
+        "1 MiB at 4 GiB: all 256 translations and teardown passed" :
+        "1 MiB at 4 GiB control: reproduced MAP_MEMORY_DMA result 0x51");
+}
+#endif
+
 static void virtual_submission(void)
 {
     osvgpu_wddm_context *context_a, *context_b, *ordinary_a, *context_s, *other;
@@ -1387,7 +1440,39 @@ static void virtual_submission(void)
         create.NumAllocations = 1;
         create.pAllocationInfo = &info;
         create.Flags.Resource = 1;
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+        UCHAR descriptor[OSVGPU_NVUMD_ALLOC_DESC_BYTES] = {0};
+        const ULONG allocation_header[] = {OSVGPU_NVUMD_SIGNATURE, OSVGPU_NVUMD_ALLOC_VERSION,
+            sizeof(descriptor), OSVGPU_NVUMD_REQUEST_TAG, OSVGPU_NVUMD_ALLOC_KIND_DEVICE};
+        memcpy(descriptor, allocation_header, sizeof(allocation_header));
+        info.pPrivateDriverData = descriptor;
+        info.PrivateDriverDataSize = sizeof(descriptor);
+        ULONGLONG bytes = 2ull << 30;
+        memcpy(descriptor + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, &bytes, sizeof(bytes));
         CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+        CHECK(!device_a->allocation_refused);
+        bytes = 64ull << 20;
+        memcpy(descriptor + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, &bytes, sizeof(bytes));
+        static ULONG indices[4];
+        adapter.send_page = indices;
+        host_add(HOST_VAS, OSVGPU_VAS_H_OBJECT, 0);
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_SUCCESS &&
+              info.Size == bytes && info.hAllocation);
+        CHECK(submit_args(&bad) == STATUS_SUCCESS);
+        gpu_run(&a->virtual_channel);
+        ran(8, 0xc0de0100u);
+        tick();
+        put = gp_put_of(&a->virtual_channel);
+        create.hResource = NULL;
+        host_refuse_function = OSVGPU_FN_ALLOC_VIRTMEM;
+        CHECK(!NT_SUCCESS(osvgpu_wddm_create_allocation(&adapter, &create)));
+        puts("alloc scope: 2 GiB refused, 64 MiB created, NVDA submit executed");
+#else
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+#endif
+#if OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED && !defined(OSVGPU_TEST_ALLOC_SCOPE)
+        CHECK(!device_a->allocation_refused && !device_b->allocation_refused);
+#else
         CHECK(device_a->allocation_refused && !device_b->allocation_refused);
         const ULONG calls_before_guard = host_calls;
         CHECK(submit_args(&bad) == STATUS_INVALID_PARAMETER &&
@@ -1396,6 +1481,11 @@ static void virtual_submission(void)
               gp_put_of(&a->virtual_channel) == put &&
               host_calls == calls_before_guard);
         printf("NVUMD refused allocation: matching device blocked, host calls and GP_PUT unchanged\n");
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+        puts("alloc scope PASS: partial publication still blocks the caller");
+        ExitProcess(0);
+#endif
+#endif
 #endif
         printf("nvumd switch-on cases passed\n");
     }
@@ -1555,7 +1645,7 @@ static void virtual_submission(void)
           adapter.gpuva_virtual_refusals ==
               (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u) +
               (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ? 1u : 0u) +
-              (OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD ? 1u : 0u));
+              (OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && !OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED ? 1u : 0u));
 
     /* A channel with queued work is not torn down. */
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);
@@ -1570,6 +1660,7 @@ static void virtual_submission(void)
 
     /* The last reference takes the channel first, then what VidMm had mapped,
      * then the channel's own pages and its address space. */
+    const ULONG teardown_start = host_calls;
     const ULONG a_vas = a->virtual_channel.vas_handle;
     const ULONG a_channel = a->virtual_channel.channel_handle;
     const ULONG a_range = a->gpuva_virtual;
@@ -1578,18 +1669,17 @@ static void virtual_submission(void)
     const ULONG old_maps = mapping_exports, old_fences = fence_exports;
     expected_export_adapter = &adapter;
     const ULONG old_watched = watched_exports, old_bindings = binding_exports;
-    const ULONG before_export = host_calls;
 #endif
     CHECK(osvgpu_wddm_destroy_context(context_a) == STATUS_SUCCESS);
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
     CHECK(mapping_exports == old_maps + 1 && fence_exports == old_fences + 1);
     expected_export_adapter = NULL;
     CHECK(watched_exports == old_watched + 1 && binding_exports == old_bindings + 1);
-    CHECK(host_calls == before_export);
+    CHECK(host_calls == teardown_start + (OSVGPU_INTERNAL_CTX_RECREATE ? 1u : 0u));
 #endif
     CHECK(osvgpu_wddm_destroy_context(ordinary_a) == STATUS_SUCCESS);
     osvgpu_wddm_release_process(device_a->process); /* DestroyDevice */
-    const ULONG start = host_calls;
+    const ULONG start = teardown_start;
     CHECK(host_maps_in(a_vas) == 3);
     CHECK(osvgpu_wddm_destroy_process(&adapter, a) == STATUS_SUCCESS);
     CHECK(host_log[start].function == OSVGPU_FN_FREE &&
@@ -1621,6 +1711,10 @@ static void virtual_submission(void)
     osvgpu_wddm_device *device_e = new_device(e);
     osvgpu_wddm_context *context_e;
     CHECK(open_context(device_e, TRUE, &context_e) == STATUS_SUCCESS);
+#if OSVGPU_INTERNAL_CTX_RECREATE
+    /* Keep the channel alive for the process-teardown refusal below. */
+    host_refuse_function = OSVGPU_FN_FREE;
+#endif
     CHECK(osvgpu_wddm_destroy_context(context_e) == STATUS_SUCCESS);
     osvgpu_wddm_release_process(device_e->process);
     const UINT freed = frees;

@@ -553,7 +553,7 @@ static NTSTATUS nvumd_tpc_info(osvgpu_wddm_adapter *a, ULONG gpc)
 }
 static void test_wddm_same_boot_adopt(void)
 {
-    osvgpu_wddm_adapter old, n, m;
+    static osvgpu_wddm_adapter old, n, m;
     osvgpu_wddm_adopt_record r;
 
     /* Cold start: no descriptors, no record, no session work. */
