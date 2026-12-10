@@ -1,3 +1,9 @@
+## B20 merges with the budget-group flag scoped to nvumd-discover (card #594) (2026-12-10T13:22:53+02:00)
+
+Main merge 20acc515c integrates the accepted #594/5 B20 osvgpu change set (tree aa82b21c). Removing the LocalBudgetGroup assignment under plain OSVGPU_INTERNAL_GPUMMU addresses R594d. LocalBudgetGroup is set only in 610/5’s OSVGPU_INTERNAL_NONLOCAL_BUDGET block, enabled in nvumd-discover.
+
+Native validation is pending for tree aa82b21c.
+
 ## 610/5 merges after isolated c01 run reports non-zero budgets (card #610) (2026-12-10T12:14:57+02:00)
 
 610/5 (a9f5799c) merged as bbfba51e4. OSVGPU_INTERNAL_NONLOCAL_BUDGET pairs the local and non-local budget groups in nvumd-discover only. 610/4 was closed as superseded.
