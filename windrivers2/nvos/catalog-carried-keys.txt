@@ -1,6 +1,7 @@
 CUDA	CUDA large copies up to 2 GiB
 CUDA	CUDA pinned host memory
 CUDA	NVIDIA CUDA 12.2.2 redistributable libraries
+CUDA	osvgpu-uvm service and CUDA discovery trace inventory
 DXGI	Desktop duplication capture pattern qualification
 DXGI	Desktop readback and DWM latency
 Direct3D 10	D3D10 CheckCounter capability-query offline profile

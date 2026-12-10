@@ -8269,16 +8269,16 @@
     {
       "api": "DXGI",
       "name": "Desktop duplication capture pattern qualification",
-      "description": "The rebuilt 16160701 executable and host judge passed at 1280 × 720 with 5400/5400 samples matching in all eight bars. The performance run passed 300 frames at 12.51 fps, with 23.6 ms mean acquire and 30.7 ms mean copy plus map.",
+      "description": "The rebuilt 16160701 executable and host judge passed at 1280 × 720 with 5400/5400 samples matching in all eight bars. The performance run passed 300 frames at 12.51 fps, with 23.6 ms mean acquire and 30.7 ms mean copy plus map. Two c02 runs on older nvumd-discover artifact 8c344351 recorded AcquireNextFrame p50 of 454 ms and 445 ms and CopyResource p50 of about 63 ms and 66 ms, respectively. Desktop Duplication delivered a new frame about every 450 ms. End-to-end throughput was about 1.9 fps in both runs, well below the earlier 12.5 fps capture measurement. Both runs missed their throughput targets and logged zero new host Xids. Present and vsync behavior is under investigation. The cause remains unconfirmed.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Native pass",
-          "nvumd-discover, c02 capture at 1280 × 720, 12.5 fps",
+          "nvumd-discover, c02 pattern pass; later throughput about 1.9 fps",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-az-desktop-capture-perf"
+          "./evidence.html#nvos-bq-desktop-duplication-cadence"
         ]
       }
     },
@@ -8701,7 +8701,7 @@
     {
       "api": "CUDA",
       "name": "CUDA pinned host memory",
-      "description": "On c01 with nvumd-discover artifact 8c344351, pintrace662 recorded two D3DKMTQueryVideoMemoryInfo calls in each of the 4 KiB cuMemAllocHost_v2 and cuMemHostRegister_v2 (flags 0) windows. All four queries succeeded and reported zero budget, usage, and reservation for the non-local segment group. Neither window contained an escape. Both CUDA calls returned 2 (out of memory). The host logged zero new Xids. The non-local segment group reports a zero budget. The fix candidate pairs the local and non-local budget groups behind a switch. It is unmerged and has yet to run on a guest.",
+      "description": "On c01 with nvumd-discover artifact 8c344351, pintrace662 recorded two D3DKMTQueryVideoMemoryInfo calls in each of the 4 KiB cuMemAllocHost_v2 and cuMemHostRegister_v2 (flags 0) windows. All four queries succeeded and reported zero budget, usage, and reservation for the non-local segment group. Neither window contained an escape. Both CUDA calls returned 2 (out of memory). The host logged zero new Xids. The non-local segment group reports a zero budget. 610/4 (0e0e7543) pairs the non-local and local budget groups behind OSVGPU_INTERNAL_NONLOCAL_BUDGET, enabled only in nvumd-discover. R610h and R610i accepted the candidate. The merge is held until an isolated guest run shows no bugcheck. The candidate remains unmerged and the native result is pending.",
       "carry": {
         "after": null,
         "order": 1,
@@ -8727,6 +8727,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bp-cuda-bigcopy-xid"
+        ]
+      }
+    },
+    {
+      "api": "CUDA",
+      "name": "osvgpu-uvm service and CUDA discovery trace inventory",
+      "description": "618/2 (97d06538) merged into main as 93e1d26f5 after acceptance by R618a and R618b. It adds the auto-start osvgpu-uvm service driver and a UVM trace inventory for CUDA discovery. Only nvumd-probe and nvumd-discover build and package the service driver. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 3,
+        "fields": [
+          "Unassessed",
+          "nvumd-probe and nvumd-discover only, native pending",
+          "Windows kernel service",
+          "Project evidence",
+          "./evidence.html#nvos-93e1d26f5"
         ]
       }
     }
