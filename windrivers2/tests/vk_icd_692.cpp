@@ -3,12 +3,99 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdio>
+#include <iterator>
 #include <vector>
 
 static bool fail(const char *step, long result = 0)
 {
     std::printf("FAIL %s (%ld)\n", step, result);
     return false;
+}
+
+// Vulkan-Docs vk.xml v1.3.296, VK_VERSION_1_0 and VK_VERSION_1_1.
+// Device commands take VkDevice, VkQueue or VkCommandBuffer as the first argument.
+static constexpr const char *core10_instance[] = {
+    "vkCreateInstance", "vkDestroyInstance", "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceImageFormatProperties", "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties",
+    "vkGetInstanceProcAddr", "vkCreateDevice", "vkEnumerateInstanceExtensionProperties",
+    "vkEnumerateDeviceExtensionProperties", "vkEnumerateInstanceLayerProperties",
+    "vkEnumerateDeviceLayerProperties", "vkGetPhysicalDeviceSparseImageFormatProperties",
+};
+
+static constexpr const char *core10_device[] = {
+    "vkGetDeviceProcAddr", "vkDestroyDevice", "vkGetDeviceQueue", "vkQueueSubmit",
+    "vkQueueWaitIdle", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
+    "vkUnmapMemory", "vkFlushMappedMemoryRanges", "vkInvalidateMappedMemoryRanges",
+    "vkGetDeviceMemoryCommitment", "vkBindBufferMemory", "vkBindImageMemory",
+    "vkGetBufferMemoryRequirements", "vkGetImageMemoryRequirements",
+    "vkGetImageSparseMemoryRequirements", "vkQueueBindSparse", "vkCreateFence", "vkDestroyFence",
+    "vkResetFences", "vkGetFenceStatus", "vkWaitForFences", "vkCreateSemaphore",
+    "vkDestroySemaphore", "vkCreateEvent", "vkDestroyEvent", "vkGetEventStatus", "vkSetEvent",
+    "vkResetEvent", "vkCreateQueryPool", "vkDestroyQueryPool", "vkGetQueryPoolResults",
+    "vkCreateBuffer", "vkDestroyBuffer", "vkCreateBufferView", "vkDestroyBufferView",
+    "vkCreateImage", "vkDestroyImage", "vkGetImageSubresourceLayout", "vkCreateImageView",
+    "vkDestroyImageView", "vkCreateShaderModule", "vkDestroyShaderModule", "vkCreatePipelineCache",
+    "vkDestroyPipelineCache", "vkGetPipelineCacheData", "vkMergePipelineCaches",
+    "vkCreateGraphicsPipelines", "vkCreateComputePipelines", "vkDestroyPipeline",
+    "vkCreatePipelineLayout", "vkDestroyPipelineLayout", "vkCreateSampler", "vkDestroySampler",
+    "vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout", "vkCreateDescriptorPool",
+    "vkDestroyDescriptorPool", "vkResetDescriptorPool", "vkAllocateDescriptorSets",
+    "vkFreeDescriptorSets", "vkUpdateDescriptorSets", "vkCreateFramebuffer", "vkDestroyFramebuffer",
+    "vkCreateRenderPass", "vkDestroyRenderPass", "vkGetRenderAreaGranularity",
+    "vkCreateCommandPool", "vkDestroyCommandPool", "vkResetCommandPool", "vkAllocateCommandBuffers",
+    "vkFreeCommandBuffers", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkResetCommandBuffer",
+    "vkCmdBindPipeline", "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdSetLineWidth",
+    "vkCmdSetDepthBias", "vkCmdSetBlendConstants", "vkCmdSetDepthBounds",
+    "vkCmdSetStencilCompareMask", "vkCmdSetStencilWriteMask", "vkCmdSetStencilReference",
+    "vkCmdBindDescriptorSets", "vkCmdBindIndexBuffer", "vkCmdBindVertexBuffers", "vkCmdDraw",
+    "vkCmdDrawIndexed", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect", "vkCmdDispatch",
+    "vkCmdDispatchIndirect", "vkCmdCopyBuffer", "vkCmdCopyImage", "vkCmdBlitImage",
+    "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdUpdateBuffer", "vkCmdFillBuffer",
+    "vkCmdClearColorImage", "vkCmdClearDepthStencilImage", "vkCmdClearAttachments",
+    "vkCmdResolveImage", "vkCmdSetEvent", "vkCmdResetEvent", "vkCmdWaitEvents",
+    "vkCmdPipelineBarrier", "vkCmdBeginQuery", "vkCmdEndQuery", "vkCmdResetQueryPool",
+    "vkCmdWriteTimestamp", "vkCmdCopyQueryPoolResults", "vkCmdPushConstants",
+    "vkCmdBeginRenderPass", "vkCmdNextSubpass", "vkCmdEndRenderPass", "vkCmdExecuteCommands",
+};
+
+static constexpr const char *core11_instance[] = {
+    "vkEnumerateInstanceVersion", "vkEnumeratePhysicalDeviceGroups", "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceFormatProperties2",
+    "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceQueueFamilyProperties2",
+    "vkGetPhysicalDeviceMemoryProperties2", "vkGetPhysicalDeviceSparseImageFormatProperties2",
+    "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalFenceProperties",
+    "vkGetPhysicalDeviceExternalSemaphoreProperties",
+};
+
+static constexpr const char *core11_device[] = {
+    "vkBindBufferMemory2", "vkBindImageMemory2", "vkGetDeviceGroupPeerMemoryFeatures",
+    "vkCmdSetDeviceMask", "vkCmdDispatchBase", "vkGetImageMemoryRequirements2",
+    "vkGetBufferMemoryRequirements2", "vkGetImageSparseMemoryRequirements2", "vkTrimCommandPool",
+    "vkGetDeviceQueue2", "vkCreateSamplerYcbcrConversion", "vkDestroySamplerYcbcrConversion",
+    "vkCreateDescriptorUpdateTemplate", "vkDestroyDescriptorUpdateTemplate",
+    "vkUpdateDescriptorSetWithTemplate", "vkGetDescriptorSetLayoutSupport",
+};
+
+static void print_resolution(PFN_vkGetInstanceProcAddr gipa, VkInstance instance,
+    PFN_vkGetDeviceProcAddr gdpa, VkDevice device)
+{
+    const auto instance_resolves = [=](const char *name) { return gipa(instance, name) != nullptr; };
+    const auto device_resolves = [=](const char *name) { return gdpa(device, name) != nullptr; };
+    const auto count = [](const auto &names, auto resolves) {
+        size_t found = 0;
+        for (const char *name : names) found += resolves(name);
+        return found;
+    };
+    std::printf("Vulkan core resolution (loader, NVIDIA device) "
+                "1.0 GIPA=%zu/%zu GDPA=%zu/%zu 1.1 GIPA=%zu/%zu GDPA=%zu/%zu\n",
+        count(core10_instance, instance_resolves) + count(core10_device, instance_resolves),
+        std::size(core10_instance) + std::size(core10_device),
+        count(core10_device, device_resolves), std::size(core10_device),
+        count(core11_instance, instance_resolves) + count(core11_device, instance_resolves),
+        std::size(core11_instance) + std::size(core11_device),
+        count(core11_device, device_resolves), std::size(core11_device));
 }
 
 static bool check_devices(PFN_vkGetInstanceProcAddr get_proc, VkInstance instance)
@@ -65,7 +152,9 @@ static bool check_devices(PFN_vkGetInstanceProcAddr get_proc, VkInstance instanc
     const auto create = reinterpret_cast<PFN_vkCreateDevice>(get_proc(instance, "vkCreateDevice"));
     const auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(get_proc(instance, "vkDestroyDevice"));
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(get_proc(instance, "vkGetDeviceQueue"));
-    if (!families || !create || !destroy || !get_queue)
+    const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        get_proc(instance, "vkGetDeviceProcAddr"));
+    if (!families || !create || !destroy || !get_queue || !gdpa)
         return fail("resolve device entry points");
 
     count = 0;
@@ -97,6 +186,7 @@ static bool check_devices(PFN_vkGetInstanceProcAddr get_proc, VkInstance instanc
 
     VkQueue queue = VK_NULL_HANDLE;
     get_queue(device, family, 0, &queue);
+    print_resolution(get_proc, instance, gdpa, device);
     destroy(device, nullptr);
     if (!queue)
         return fail("vkGetDeviceQueue returned a null handle");
@@ -147,9 +237,11 @@ int main()
         LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!loader) {
         fail("load vulkan-1.dll", GetLastError());
+        std::printf("EXIT 1\n");
         return 1;
     }
     const bool success = probe(loader);
     FreeLibrary(loader);
+    std::printf("EXIT %d\n", success ? 0 : 1);
     return success ? 0 : 1;
 }

@@ -49,5 +49,6 @@ int main(void)
     if (!found)
         puts("osvgpu adapter unavailable");
     puts(ok && found ? "RESULT vidmem_budget_636 PASS" : "RESULT vidmem_budget_636 FAIL");
+    printf("EXIT %d\n", !(ok && found));
     return !(ok && found);
 }
