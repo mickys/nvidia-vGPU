@@ -1,3 +1,4 @@
+CUDA	CUDA pinned host memory
 CUDA	NVIDIA CUDA 12.2.2 redistributable libraries
 DXGI	Desktop duplication capture pattern qualification
 DXGI	Desktop readback and DWM latency
