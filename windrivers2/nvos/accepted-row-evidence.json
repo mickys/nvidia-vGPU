@@ -8761,6 +8761,22 @@
           "./evidence.html#nvos-f40e52483"
         ]
       }
+    },
+    {
+      "api": "WDDM",
+      "name": "Experimental GL path and D3D11 compute texel buffers",
+      "description": "Main deca1b698 merges #625/2, step 9 r3 (tree 574f2541), the GL delta on step 7. It adds a general integer-sampler path covering integer formats, textureSize, and GL_INT and GL_UNSIGNED_INT types. The miniport adds D3D11 compute texel-buffer support behind OSVGPU_INTERNAL_D3D11_COMPUTE, enabled only in the d3d11-gl-compute profile. R625b accepted the KMD changes. The experimental core context now advertises WGL_OSVGPU_experimental_context in place of WGL_ARB_create_context_profile. Its GL_VERSION string is \"0.0 OSVGPU experimental core subset\". The offline gate passed. Native validation is pending.",
+      "carry": {
+        "after": null,
+        "order": 25,
+        "fields": [
+          "Offline pass",
+          "experimental GL, d3d11-gl-compute miniport, native pending",
+          "Windows graphics",
+          "Project evidence",
+          "./evidence.html#nvos-deca1b698"
+        ]
+      }
     }
   ]
 }
