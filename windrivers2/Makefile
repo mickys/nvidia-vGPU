@@ -625,7 +625,15 @@ release_shell_quote = '$(subst ','"'"',$(1))'
 WDDM_INF_SOURCE := src/kmd/osvgpu-wddm.inf
 ifneq ($(filter nvumd-probe nvumd-discover,$(OSVGPU_PACKAGE_PROFILE)),)
 NVUMD_FILES := $(strip $(file <src/kmd/nvumd-files.txt))
-WDDM_INF_SOURCE := $(BUILD)/nvumd-base.inf
+UVM_SYS := osvgpu-uvm.sys
+WDDM_INF_SOURCE := $(BUILD)/nvumd-companion.inf
+$(WDDM_INF_SOURCE): $(BUILD)/nvumd-base.inf src/kmd/uvm-service.inf.inc
+	mkdir -p $(BUILD)
+	sed -e '/^\[SourceDisksFiles\]/a osvgpu-uvm.sys=1' \
+	    -e '/^\[OsVgpu.Files\]/a osvgpu-uvm.sys' \
+	    -e '/^\[OsVgpu_Install.Services\]/a AddService=osvgpu-uvm,0x800,OsVgpu_UvmService' $< > $@
+	cat src/kmd/uvm-service.inf.inc >> $@
+
 $(BUILD)/nvumd-base.inf: src/kmd/osvgpu-wddm.inf src/kmd/nvumd-files.txt tools/nvumd_inf.py
 	@mkdir -p "$(@D)"
 	python3 tools/nvumd_inf.py $< src/kmd/nvumd-files.txt "$@"
@@ -639,6 +647,12 @@ stage-nvumd-files:
 	done
 wddm-package: stage-nvumd-files
 endif
+
+$(BUILD)/osvgpu-uvm.sys: src/kmd/uvm.c include/osvgpu/uvm_trace.h
+	mkdir -p $(BUILD)
+	$(CLANG) $(WDDM_CFLAGS) -O2 -c -o $(BUILD)/uvm.obj $<
+	$(LLD_LINK) /driver /subsystem:native /entry:DriverEntry /nodefaultlib /out:$@ $(BUILD)/uvm.obj \
+	  "$(WDK_KM_LIB)/wdmsec.lib" "$(WDK_KM_LIB)/ntoskrnl.lib" "$(WDK_KM_LIB)/BufferOverflowK.lib"
 
 $(BUILD)/wddm-version.inf: $(WDDM_INF_SOURCE) FORCE
 	$(WDDM_PACKAGE_TOOL) windows-version inf "$<" "$@" $(if $(strip $(WDDM_DRIVER_VER)),$(call release_shell_quote,$(WDDM_DRIVER_VER)))
@@ -804,7 +818,7 @@ else
 	rm -f "$(OSVGPU_PACKAGE_DIR)/nvumd-cuda-env.inf"
 endif
 
-wddm-package: stage-wddm-installer vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf
+wddm-package: stage-wddm-installer $(addprefix $(BUILD)/,$(UVM_SYS)) vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wddm-umd.dll $(BUILD)/osvgpu-wddm-status.exe $(BUILD)/osvgpu-copy-escape.exe $(BUILD)/osvgpu-ringlog.exe $(BUILD)/osvgpu-graphics-clear-test.exe $(BUILD)/osvgpu-d3d10-clear-test.exe $(BUILD)/osvgpu-d3d10-present-test.exe verify-package-certs $(BUILD)/wddm-version.inf
 	$(WDDM_PACKAGE_TOOL) check-miniport-sections "$(BUILD)/osvgpu-wddm.sys"
 	$(WDDM_PACKAGE_TOOL) verify-vulkan-argv $(BUILD)/vulkan-icd-argv.record
 	$(WDDM_PACKAGE_TOOL) check-umd-exports "$(BUILD)/osvgpu-wddm-umd.dll"
@@ -839,6 +853,11 @@ wddm-package: stage-wddm-installer vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wd
 	  mv "$(OSVGPU_PACKAGE_DIR)/$$dll.signed" "$(OSVGPU_PACKAGE_DIR)/$$dll" || exit 1; \
 	done
 	$(WDDM_PACKAGE_TOOL) check-wddm-version "$(firstword $(WINRC))" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.inf" "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys"
+	rm -f "$(OSVGPU_PACKAGE_DIR)/osvgpu-uvm.sys"
+ifneq ($(UVM_SYS),)
+	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu UVM diagnostic controller" -in "$(BUILD)/$(UVM_SYS)" -out "$(OSVGPU_PACKAGE_DIR)/$(UVM_SYS)"
+	printf '%s\n' "$(UVM_SYS)" >> "$(BUILD)/nvumd-catalog.list"
+endif
 	members=$$(cat "$(BUILD)/nvumd-catalog.list") && cd "$(OSVGPU_PACKAGE_DIR)" && "$(abspath $(OSVGPU_CATGEN))" -o osvgpu-wddm.cat.unsigned -h '$(OSVGPU_HARDWARE_ID)' -O '$(OSVGPU_CAT_OS)' -A '$(OSVGPU_CAT_OS_ATTR)' osvgpu-wddm.inf osvgpu-wddm.sys osvgpu-wddm-umd.dll osvgpu-vulkan-icd.dll osvgpu-vulkan-x64.json $(OSVGPU_COMPILER_DLLS) osvgpu-compiler-notices.txt osvgpu-graphics-clear-test.exe $(OSVGPU_D3D10_PACKAGE_HELPERS) $(NVUMD_FILES) $$members
 	$(OSVGPU_SIGN) sign -certs "$(OSVGPU_CERT)" -key "$(OSVGPU_KEY)" -ac "$(OSVGPU_CA_CERT)" -h sha256 -n "osvgpu experimental WDDM catalog" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned" -out "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	rm "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat.unsigned"
@@ -846,7 +865,7 @@ wddm-package: stage-wddm-installer vulkan-icd $(WDDM_OUTPUTS) $(BUILD)/osvgpu-wd
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.sys" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
 	$(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm-umd.dll" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat"
-	for member in osvgpu-vulkan-icd.dll $(OSVGPU_COMPILER_DLLS) $(OSVGPU_D3D10_PACKAGE_HELPERS); do \
+	for member in $(UVM_SYS) osvgpu-vulkan-icd.dll $(OSVGPU_COMPILER_DLLS) $(OSVGPU_D3D10_PACKAGE_HELPERS); do \
 	  $(OSVGPU_SIGN) verify -CAfile "$(OSVGPU_CA_CERT)" -in "$(OSVGPU_PACKAGE_DIR)/$$member" -catalog "$(OSVGPU_PACKAGE_DIR)/osvgpu-wddm.cat" || exit 1; \
 	done
 ifeq ($(strip $(OSVGPU_KMD_SYMBOLS)),1)
