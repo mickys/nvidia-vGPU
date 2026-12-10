@@ -1,3 +1,21 @@
+## NVENC discovery reaches the driver and hits two refused escapes (card #609) (2026-12-10T03:44:17Z)
+
+c02 run 8 used nvumd-discover tree 373bb8b2, artifact 8b4fc24a, probe 284f670f, and kit 0c2d390d accepted by R609k4. The overall discovery verdict was FAIL.
+
+The kit staged System32\nvcuvid.dll (e134ad94) and System32\nvcuda.dll (6ef37da6). The module lists show one CUDA module at load, session open, and exit. The encoder DLL’s LoadLibraryExW for nvcuvid.dll with flag 0x800 succeeded, and CreateEncoderInterface and NvToolSetInterface resolved.
+
+CUDA initialization through cuCtxCreate, NVENC library load, GetMaxSupportedVersion (12.1), and CreateInstance returned 0. nvEncOpenEncodeSessionEx returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE), after returning 1 in runs 6 and 7. cuCtxDestroy and the probe exit both returned 0.
+
+During session open the driver saw 13 kernel calls, up from five in run 7. Six QueryAdapterInfo calls, two 0x01000021 escapes, and CreatePagingQueue succeeded. Escape 0x0100000f (size 0x31c) and pointer-parameter RM-control form 0x05000024 (size 0x50) both returned 0xc000000d. DestroyPagingQueue and SubmitCommand followed. The discovery log also lists the known teardown escape 0x01000140. No unknown inline RM control was logged.
+
+Criteria (a) through (d) passed: 27 allocation calls with zero refusals, probe exit 0 with cuCtxCreate=0 and 23 packets accepted, zero host Xids, and a complete export with the refused-bytes trace absent. Criterion (e), NVENC encode, failed. Criterion (f), bitstream decode, was not applicable.
+
+System32 cleanup verified both staged files gone at 03:44:07 UTC, so c02 needs no reset for this cleanup. Stop job child-20261210T034431Z-821e31bc returned 0 and c02 was off at 03:44:46 UTC. c03 was untouched.
+
+Spike assigned diagnostic driver work to the #607 driver worker in worktree 609-1. The planned change handles pointer-parameter RM control 0x05000024 with safe user-buffer handling and discovery logging, and answers and logs 0x0100000f. Queue 609/1 will undergo independent review before a planned c02 run 9. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run8-nvenc/ (pass-criteria.txt, run-8/probe-stdout.txt, run-8/trace.log, decode/discovery.txt, run-8/system32.txt, and child-stop.txt). X01 checked the criteria, probe output, discovery decode, and stop line.
+
 ## c02 NVENC discovery run 8 admitted with shared CUDA DLL (card #609) (2026-12-10T03:31:46Z)
 
 Kit aa5d3bef added the proven nvcuda64.dll (SHA-256 prefix 6ef37da6) as C:\Windows\System32\nvcuda.dll alongside nvcuvid.dll, with the NVENC probe loading CUDA from the same path. Independent reviewer R609k3 returned the kit because it did not clearly require a c02 reset before a plain start if System32 cleanup reported FAILED, NOT-DONE, or MISSING.
@@ -6,7 +24,7 @@ R609k3 verified the cleanup logic offline for a set -u abort, SIGTERM mid-push, 
 
 Kit 0c2d390d clarifies the reset requirement and addresses three non-blocking items. Independent reviewer R609k4 accepted it after 22 offline exit-path cases. The reset line appeared exactly for FAILED, NOT-DONE, and MISSING. Remaining non-blocking findings cover the loss of CRLF endings in partd-v2.cmd and cosmetic output.
 
-The c02 lane permit lane-c02-609c was minted at 03:31:46 UTC (05:31 Bucharest time) for one run 8, using nvumd-discover tree 373bb8b2, artifact 8b4fc24a, and probe 284f670f. Spike received GO. NVENC remains blocked pending discovery.
+The c02 lane permit lane-c02-609c was minted at 03:31:46 UTC (05:31 Bucharest time) for one run 8, using nvumd-discover tree 373bb8b2, artifact 8b4fc24a, and probe 284f670f. Spike received GO. Run 8 subsequently reached the driver and recorded two refused escapes during session open.
 
 The accepted kit manifest is retained in tmp/runs/spike594/601-v2/partd-v2.sha256. The c02 admission is recorded in tmp/runs/COORD-PT/LOG.md.
 
