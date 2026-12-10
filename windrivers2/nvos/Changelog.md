@@ -1,3 +1,23 @@
+## NVENC opens zero of 20 session variants on 609/3 (card #630) (2026-12-10T06:41:50Z)
+
+The c02 matrix used nvumd-discover artifact f79fb7c3 (609/3) and probe nvenc_open_630 with matching guest and host SHA-256 1f6deaa7121823e5e2f9ab9f8a855e214b3b5b46a4a34b5066db951ba5dd2f02. None of the 20 variants opened or encoded. The host logged zero new Xids.
+
+All eight CUDA-device variants returned 10 (NV_ENC_ERR_OUT_OF_MEMORY) from nvEncOpenEncodeSessionEx across default and blocking synchronization and NVENC API versions 12.1, 12.0, 11.1, and 10.0. Changing the requested API version did not change the result.
+
+All four D3D11-device variants returned 1 (NV_ENC_ERR_NO_ENCODE_DEVICE) at session open. All four D3D11 variants with the video-support flag returned 0x887A0004 (DXGI_ERROR_UNSUPPORTED) at D3D11CreateDevice. All four D3D9Ex variants returned 0x8876086C (D3DERR_INVALIDCALL) at CreateDeviceEx with the D3D9 HAL disabled in the lane profile.
+
+NVENC remains Blocked. The 609/4 mapping fix is the next lead.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-630-nvenc-open/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt).
+
+## ImGui D3D10 and D3D11 pass again in the application rerun (2026-12-10T06:40:23Z)
+
+On c01 with nvumd-discover artifact 8c344351, Dear ImGui D3D10 and D3D11 each rendered eight frames. Both frame signatures passed the host judge again. The host logged zero new Xids.
+
+Dear ImGui D3D12 failed at CreateDescriptorHeap(RTV) with 0x8007000E (E_OUTOFMEMORY), matching the Direct3D baseline. GLFW gears, vkcube, and Dear ImGui D3D9 produced no frame.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-apps-run2/ (pass-criteria.txt, run-1/probe-stdout.txt, and decode/judge-apps.txt).
+
 ## CUDA group F passes 12 of 13 execution tests (card #610) (2026-12-10T06:37:14Z)
 
 The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and one failure. Only two-contexts failed, with CUDA error 999 at cuMemFree_v2. It exercises the known one-live-context-per-process limit. The host logged zero new Xids, and the CUDA suite remains Partial.
