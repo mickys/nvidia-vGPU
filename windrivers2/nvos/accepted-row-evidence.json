@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "The rebuilt NVENC probe and partd-v2 kit passed independent review. One c02 discovery run was admitted on nvumd-discover tree 373bb8b2 with artifact 8b4fc24a. An offline bitstream decode is required, and hardware qualification also needs patterned input with a PSNR check and kernel-side encoder-submit evidence. NVENC remains blocked.",
+      "description": "c02 nvumd-discover run 6 failed at nvEncOpenEncodeSessionEx with NV_ENC_ERR_NO_ENCODE_DEVICE. The encoder DLL could not load nvcuvid.dll from System32 and reported error 126. The export had no discovered RM controls, the host logged zero new Xids, and no bitstream was produced. One run 7 is planned with the missing DLL staged, pending a new kit hash and independent review. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover only, c02 run 6 admitted",
+          "nvumd-discover, c02 run 6 failed, guest DLL missing",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-609-discovery-admission"
+          "./evidence.html#nvos-609-discovery-run6"
         ]
       }
     }
