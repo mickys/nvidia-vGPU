@@ -8189,48 +8189,48 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 run 11 was void due to a probe fault. Run 11b used the accepted probe on 609/3 and avoided the earlier nvcuvid.dll crash. Session open returned NV_ENC_ERR_OUT_OF_MEMORY (10), followed by clean teardown and zero new host Xids. The kind-0x80 allocation was backed by 1 MiB. Driver change 609/4 is next, and NVENC remains blocked.",
+      "description": "c02 run 12 is the result of record for 609/3 with accepted probe 284f670f. CUDA initialization and context creation succeeded, then NVENC session open returned NV_ENC_ERR_OUT_OF_MEMORY (10). The probe exited cleanly with zero new host Xids. A diagnostic run with timed probe 21e50de4 had the same outcome and showed a host MAP_MEMORY_DMA refusal on the kind-0x80 GPU mapping. The driver worker traced the refusal to an overlap with the host-placed GPFIFO alias. 609/4 was submitted for narrow review. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 11b, session open returned 10",
+          "nvumd-discover, c02 accepted-probe run 12, session open returned 10",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-bd-609-run11b"
+          "./evidence.html#nvos-be-609-run12"
         ]
       }
     },
     {
       "api": "WDDM",
       "name": "CUDA suite groups A, B, C, and D",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. The 610/2 reruns on c01 and c04 shut off within six seconds of starting the probe and yielded no sub-test results. Host Xid count was zero. This regression is under investigation, and GPU-MMU builds from 5aad030bf or later are on lane hold pending a fix or revert in 610/3. The c04 dump showed bugcheck 0x1000007E and exception C0000094. The faulting module is being resolved. c01 and c04 returned to artifact 8c344351 for other tests.",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, groups A–C 34/39, group D 1 pass and 13 failures",
+          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bd-6102-minidump"
+          "./evidence.html#nvos-be-cuda-d2"
         ]
       }
     },
     {
       "api": "OpenCL",
       "name": "NVIDIA OpenCL platform enumeration",
-      "description": "With the Khronos Vendors registry entry, the NVIDIA ICD reported NVIDIA CUDA OpenCL 3.0 CUDA 12.2.149 and one NVIDIA RTX 6000 Ada-6Q on driver 539.72. Platform, device, and information queries succeeded. clCreateContext returned -9999, so OpenCL remains Failing.",
+      "description": "NVIDIA OpenCL group A passed 11/11 on c01 with nvumd-discover artifact 8c344351, including source build, vector-add and buffer tests. The 1 MiB and 16 MiB pipelines also passed. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only. Zero new host Xids. Group B is running.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
-          "Failing",
-          "nvumd-discover, c04, platform and device found, context creation fails",
+          "Native pass",
+          "nvumd-discover, c01, group A 11/11",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bd-opencl-context"
+          "./evidence.html#nvos-be-opencl-group-a"
         ]
       }
     },
@@ -8285,7 +8285,7 @@
     {
       "api": "WDDM",
       "name": "FFmpeg software and hardware path qualification",
-      "description": "Software encode and gdigrab passed. NVENC fails the API 13.0 requirement against library 12.1. cuvid, CUDA decode, and gdi_nvenc hit context creation error 700. A follow-up reproduced error 700 for flags 0, 1, 2, and 4. ddagrab and dda_nvenc hit D3D11 device creation error 0x887a0004.",
+      "description": "Software encode and gdigrab passed. NVENC fails the API 13.0 requirement against library 12.1. cuvid, CUDA decode, and gdi_nvenc hit context creation error 700, reproduced when requesting more than one CUDA connection. A rerun with CUDA_DEVICE_MAX_CONNECTIONS=1 is in progress. ddagrab and dda_nvenc hit D3D11 device creation error 0x887a0004.",
       "carry": {
         "after": null,
         "order": 20,
@@ -8317,7 +8317,7 @@
     {
       "api": "Media Foundation",
       "name": "Live H.264 streaming with software encoder",
-      "description": "c02 initialized desktop capture and the Microsoft H.264 encoder MFT, and captured a first frame. The guest TCP connection to the receiver on edi timed out with Winsock 10060. The end-to-end stream failed at the network path.",
+      "description": "c02 initialized desktop capture and the Microsoft H.264 encoder MFT, and captured a first frame. The guest TCP connection to the receiver on edi timed out with Winsock 10060. The end-to-end stream failed at the network path. The coordinator traced the timeout to guest clones sharing a static IP address.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8333,7 +8333,7 @@
     {
       "api": "Direct3D 9",
       "name": "Dear ImGui D3D9 application",
-      "description": "The native application exited 1 without rendering a frame. Profile packaging is under investigation.",
+      "description": "The application exited 1 silently without rendering a frame. Probe v2 prints the failing call.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8342,7 +8342,7 @@
           "nvumd-discover, c01 application run 1",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-be-application-judge"
         ]
       }
     },
@@ -8381,7 +8381,7 @@
     {
       "api": "Direct3D 12",
       "name": "Dear ImGui D3D12 application",
-      "description": "The native application exited 1 without rendering a frame. Profile packaging is under investigation.",
+      "description": "The application exited 1 silently without rendering a frame. Probe v2 prints the failing call.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8390,14 +8390,14 @@
           "nvumd-discover, c01 application run 1",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-be-application-judge"
         ]
       }
     },
     {
       "api": "OpenGL",
       "name": "GLFW gears application",
-      "description": "The native application exited 1 without rendering a frame. Profile packaging is under investigation.",
+      "description": "GLFW failed to create a window. The application exited 1 without rendering a frame.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8406,14 +8406,14 @@
           "nvumd-discover, c01 application run 1",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-be-application-judge"
         ]
       }
     },
     {
       "api": "Vulkan",
       "name": "vkcube application",
-      "description": "The native application exited 1 without rendering a frame. Profile packaging is under investigation.",
+      "description": "vkcube selected the osvgpu transfer-only Vulkan ICD, which lacks swapchain support. It exited 1 without rendering a frame.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8422,7 +8422,87 @@
           "nvumd-discover, c01 application run 1",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-be-application-judge"
+        ]
+      }
+    },
+    {
+      "api": "Vulkan",
+      "name": "NVIDIA Vulkan ICD qualification",
+      "description": "vkCreateInstance succeeded through NVIDIA’s ICD, but vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 NVIDIA graphics run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-be-nvidia-graphics-run1"
+        ]
+      }
+    },
+    {
+      "api": "NVAPI",
+      "name": "NVIDIA NvAPI initialization qualification",
+      "description": "NvAPI_Initialize returned -6.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 NVIDIA graphics run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-be-nvidia-graphics-run1"
+        ]
+      }
+    },
+    {
+      "api": "OpenGL",
+      "name": "NVIDIA OpenGL ICD qualification",
+      "description": "OpenGL remained on Microsoft GDI Generic 1.1.0. The NVIDIA OpenGL ICD did not load.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 NVIDIA graphics run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-be-nvidia-graphics-run1"
+        ]
+      }
+    },
+    {
+      "api": "Media Foundation",
+      "name": "Media Foundation hardware video decode",
+      "description": "The mf621 lane report and probe output show software H.264, HEVC, and AV1 decoders activate, zero hardware decoder MFTs, and E_NOINTERFACE from ID3D11VideoDevice.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Failing",
+          "c04 mf621, no D3D11 video device",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-be-mf621-hardware-decode"
+        ]
+      }
+    },
+    {
+      "api": "DXGI",
+      "name": "Desktop readback and DWM latency",
+      "description": "At 1920 × 1080, staging-copy p50 was 17.2 ms from the render target and 58.7 ms from the duplicated desktop (71.4 ms p95). AcquireNextFrame p50 was 37.2 ms, Map about 0.02 ms, and client memcpy about 0.9 ms. DWM observed a 34.57 ms median vblank gap (about 29 Hz) against a declared 16.67 ms period. Desktop-surface copy and DWM cadence are performance gaps. CDS_TEST rejected 1280 × 720 with -2.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Native measurement",
+          "nvumd-discover, c01 readback at 1920 × 1080",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-be-readback-latency"
         ]
       }
     }

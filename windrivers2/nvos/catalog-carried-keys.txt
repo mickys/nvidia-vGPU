@@ -15,7 +15,10 @@ Direct3D 11	Dear ImGui D3D11 application
 Direct3D 12	Dear ImGui D3D12 application
 Direct3D 9	Dear ImGui D3D9 application
 DXGI	Desktop duplication capture pattern qualification
+DXGI	Desktop readback and DWM latency
 Media Foundation	Live H.264 streaming with software encoder
+Media Foundation	Media Foundation hardware video decode
+NVAPI	NVIDIA NvAPI initialization qualification
 NVDEC	NVIDIA cuvid hardware decode qualification
 NVENC	First NVENC session on osvgpu
 OpenCL	NVIDIA OpenCL platform enumeration
@@ -31,6 +34,7 @@ OpenGL	GL 1.1 point size internal D3D11 pixels
 OpenGL	GL 1.1 selection internal CPU behavior
 OpenGL	GL logic-operation fallback pixel qualification
 OpenGL	GLFW gears application
+OpenGL	NVIDIA OpenGL ICD qualification
 OpenGL	OpenGL TexGen planes and generated coordinates offline profile
 OpenGL	OpenGL advisory hint state offline profile
 OpenGL	OpenGL atomic DrawPixels/CopyPixels resource-pixel offline profile
@@ -41,6 +45,7 @@ OpenGL	OpenGL viewport and attribute group offline profile
 OpenGL	ReadPixels core (native Windows internal context)
 OpenGL	Typed OpenGL texture upload offline profile
 vGPU SDK	NVIDIA NVML initialization
+Vulkan	NVIDIA Vulkan ICD qualification
 Vulkan	Private Ada QMD completion encoder
 Vulkan	VK_ARM_cooperative_matrix_layouts
 Vulkan	VK_EXT_vertex_address_binding_unrestricted
