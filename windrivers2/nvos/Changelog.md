@@ -1,10 +1,28 @@
+## CUVID trace locates the kind-0x80 refusal in the old osvgpu KMD (2026-12-10T08:06:00Z)
+
+The c01 kind80-kmd run on nvumd-discover artifact 8c344351 logged zero new host Xids. ModeFailureCountTrace rose from 0 to 11 across the ten decoder capability calls. The last failure had tag 1 and status 0xC000000D. The trace places the CreateAllocation refusal in the osvgpu KMD.
+
+The old lane build (tree ea28fda2) admits kinds 0x800 and 0x01000000 and predates the #609 kind-0x80 parser. The nvumd-discover profile on main admits the captured descriptor. The observed NVDEC failure belongs to the old lane build. A lane build from current main is next.
+
+The same allocation also appears in the NVENC trace, making this a likely explanation for NVENC status 2 on the old build. NVDEC remains Failing pending a rerun.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-kind80-kmd/decode/trace-before-after.tsv.
+
+## CUDA pinned host memory hits a zero non-local budget (cards #594 and #610) (2026-12-10T07:56:43Z)
+
+On c01 with nvumd-discover artifact 8c344351, pintrace662 recorded two D3DKMTQueryVideoMemoryInfo calls in each of the 4 KiB cuMemAllocHost_v2 and cuMemHostRegister_v2 (flags 0) windows. All four queries succeeded and reported zero budget, usage, and reservation for the non-local segment group. Neither window contained an escape. Both CUDA calls returned 2 (out of memory). The host logged zero new Xids.
+
+The non-local segment group reports a zero budget. The fix candidate pairs the local and non-local budget groups behind a switch. It is unmerged and has yet to run on a guest.
+
+The call decode is in tmp/runs/wave2/A03/r2/pin-decode.txt. The native run record is in tmp/runs/spike594/601/evidence/partd-v3-c01-pin662-run1/.
+
 ## CUVID allocation is refused despite matching the kind-0x80 parser (2026-12-10T07:56:25Z)
 
 Spike’s kind80cap run (#594) on c04 used nvumd-discover artifact 8c344351 and logged zero new host Xids. All ten decoder capability attempts captured identical descriptors with +0x30=0x1000, +0xC6=0, and +0x10E=0. The captured descriptor passed the osvgpu kind-0x80 parser and discovery admission checks.
 
 CreateAllocation returned 0xC000000D (STATUS_INVALID_PARAMETER) in all ten attempts. Every cuvidGetDecoderCaps call and cuvidCreateDecoder returned 2. NVDEC remains Failing.
 
-It remains open whether dxgkrnl refuses the call before the osvgpu DDI. The next run will compare the KMD refusal trace before and after the call.
+The follow-up kind80-kmd trace located the refusal in the osvgpu KMD on this lane artifact.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-kind80cap/ (decode/cuvid657.txt, decode/kind80-check.txt, decode/kind80-fields.txt, and run-1/probe-stdout.txt).
 

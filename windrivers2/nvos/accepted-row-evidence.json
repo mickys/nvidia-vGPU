@@ -8237,16 +8237,16 @@
     {
       "api": "NVDEC",
       "name": "NVIDIA cuvid hardware decode qualification",
-      "description": "On c04 with 8c344351, CreateAllocation returned STATUS_INVALID_PARAMETER (0xC000000D) in all ten decoder capability attempts. The captured kind-0x80 descriptor passed the osvgpu parser and discovery admission checks. It remains open whether the call reached the osvgpu DDI. Every caps query and decoder creation returned 2. Zero new host Xids.",
+      "description": "The c01 kind80-kmd run on nvumd-discover artifact 8c344351 logged zero new host Xids. ModeFailureCountTrace rose from 0 to 11 across the ten decoder capability calls. The last failure had tag 1 and status 0xC000000D. The trace places the CreateAllocation refusal in the osvgpu KMD. The old lane build (tree ea28fda2) admits kinds 0x800 and 0x01000000 and predates the #609 kind-0x80 parser. The nvumd-discover profile on main admits the captured descriptor. The observed NVDEC failure belongs to the old lane build. A lane build from current main is next.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c04, CreateAllocation refused 10/10",
+          "nvumd-discover, c01, old artifact 8c344351 KMD refusal",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bm-cuvid-kind80cap"
+          "./evidence.html#nvos-bn-cuvid-kind80-kmd"
         ]
       }
     },
@@ -8695,6 +8695,22 @@
           "Windows graphics UMD",
           "Project evidence",
           "./evidence.html#nvos-49fbc478c"
+        ]
+      }
+    },
+    {
+      "api": "CUDA",
+      "name": "CUDA pinned host memory",
+      "description": "On c01 with nvumd-discover artifact 8c344351, pintrace662 recorded two D3DKMTQueryVideoMemoryInfo calls in each of the 4 KiB cuMemAllocHost_v2 and cuMemHostRegister_v2 (flags 0) windows. All four queries succeeded and reported zero budget, usage, and reservation for the non-local segment group. Neither window contained an escape. Both CUDA calls returned 2 (out of memory). The host logged zero new Xids. The non-local segment group reports a zero budget. The fix candidate pairs the local and non-local budget groups behind a switch. It is unmerged and has yet to run on a guest.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c01, non-local budget zero",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bn-cuda-pinned-host-memory"
         ]
       }
     }
