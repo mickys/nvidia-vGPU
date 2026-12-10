@@ -8205,7 +8205,7 @@
     {
       "api": "WDDM",
       "name": "CUDA suite groups A, B, C, D, E, F, and G",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. The D2 multi-context workloads returned error 2, including in serial trials. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line. The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999.",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. 610/3 (6c23c9e8) merged into main as e47a7cc25. It reverts the GPU-MMU aperture’s NonLocalBudgetGroup assignment and retains the 0x01000140 context-destroy reply. X01 reports that the guest no longer bugchecks after the revert, and cuMemAllocHost still returns OUT_OF_MEMORY. The GPU-MMU lane hold is lifted for builds containing 610/3. Group D2 passed 0/6 on the same artifact. The D2 multi-context workloads returned error 2, including in serial trials. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line. The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999.",
       "carry": {
         "after": null,
         "order": 19,
@@ -8214,7 +8214,7 @@
           "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13, G incomplete (7 workload passes)",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bl-cuda-context-lifetime"
+          "./evidence.html#nvos-e47a7cc25"
         ]
       }
     },
@@ -8237,16 +8237,16 @@
     {
       "api": "NVDEC",
       "name": "NVIDIA cuvid hardware decode qualification",
-      "description": "On c01 with artifact 8c344351, CUDA context and parser creation succeeded, and all ten capability queries and decoder creation returned 2. Each capability window showed one failure: D3DKMTCreateAllocation returned 0xC000000D on a 590-byte kind-0x80 descriptor. The related escapes succeeded. A repeat on 609/3 artifact f79fb7c3 is next. Zero new host Xids.",
+      "description": "On c04 with 8c344351, CreateAllocation returned STATUS_INVALID_PARAMETER (0xC000000D) in all ten decoder capability attempts. The captured kind-0x80 descriptor passed the osvgpu parser and discovery admission checks. It remains open whether the call reached the osvgpu DDI. Every caps query and decoder creation returned 2. Zero new host Xids.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01, kind-0x80 allocation refused",
+          "nvumd-discover, c04, CreateAllocation refused 10/10",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bl-cuvid-kind80"
+          "./evidence.html#nvos-bm-cuvid-kind80cap"
         ]
       }
     },
@@ -8285,16 +8285,16 @@
     {
       "api": "WDDM",
       "name": "FFmpeg software and hardware path qualification",
-      "description": "FFmpeg 7.1.5 with NVENC API 11.1 and CUDA_DEVICE_MAX_CONNECTIONS=1 cleared the API mismatch. On artifact 8c344351, which predates #609 fixes, h264_nvenc reached OpenEncodeSessionEx and returned unsupported device (2). CUVID decoder capabilities still returned 2. Software encode and gdigrab passed. Zero new host Xids.",
+      "description": "FFmpeg 7.1.5 with NVENC API 11.1 and CUDA_DEVICE_MAX_CONNECTIONS=1 cleared the API mismatch. On artifact 8c344351, which predates #609 fixes, h264_nvenc reached OpenEncodeSessionEx and returned unsupported device (2). CUVID decoder capabilities still returned 2. Software encode and gdigrab passed. Zero new host Xids. The c01 FFmpeg kit v3 shared transcode run on 8c344351 failed with -40 (AVERROR(ENOSYS)) and zero new host Xids.",
       "carry": {
         "after": null,
         "order": 20,
         "fields": [
           "Partial",
-          "nvumd-discover, software encode and gdigrab pass, hardware fails",
+          "nvumd-discover, software paths pass, shared transcode fails",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bh-ffmpeg-715-maxconn"
+          "./evidence.html#nvos-bm-ffmpeg-v3-shared-transcode"
         ]
       }
     },
@@ -8621,7 +8621,7 @@
     {
       "api": "WDDM",
       "name": "NVUMD submit guard and 1 GiB allocations",
-      "description": "The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures. R613a accepted queue 613/1, merged as 4d6229364. Native validation is pending. The GPU-MMU lane hold applies until 610/3 lands. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.",
+      "description": "The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures. R613a accepted queue 613/1, merged as 4d6229364. Native validation is pending. The GPU-MMU lane hold was lifted after 610/3 merged, for artifacts containing the revert. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.",
       "carry": {
         "after": null,
         "order": 22,
@@ -8653,16 +8653,16 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 FL10 conformance against WARP",
-      "description": "Group A used a D3D11 device at feature level 10.0 and passed 13 of the same 25 cases against WARP. All 12 failing cases passed via D3D10, which points to a gap in the D3D11 path. Triage is in progress. Extended group B passed four of 16 cases. Seven failures occurred during setup or lacked a reference, four cases mismatched WARP, and the stream-output-drawauto child process crashed with 0xC0000005.",
+      "description": "Spike’s c04 rerun (#594) used suite2 (1161383c) on nvumd-discover artifact 8c344351. The suite corrects ±1 code-value rounding in the WARP reference comparison. At D3D11 feature level 10.0, group A passed all 25 cases with zero failures, zero skips, and zero new host Xids. This supersedes the earlier 13/25 result. Extended group B remains at 4/16. Its next rerun awaits a build with helper 15’s b-01 through b-12 changes in the next #625 ref. The combined conformance row remains Partial. Group B previously recorded seven setup or reference failures, four WARP mismatches, and a stream-output-drawauto child crash (0xC0000005).",
       "carry": {
         "after": null,
         "order": 3,
         "fields": [
           "Partial",
-          "nvumd-discover, c04, group A 13/25, extended group B 4/16",
+          "nvumd-discover, c04, group A 25/25 (suite2), extended group B 4/16",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bk-d3d-conformance-640"
+          "./evidence.html#nvos-bm-d3d11-fl10-suite2"
         ]
       }
     },
