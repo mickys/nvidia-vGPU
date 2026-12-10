@@ -1,3 +1,35 @@
+## CUDA paging replays and faster GPU VA invalidation merge (card #613) (2026-12-10T10:47:30+02:00)
+
+Main merge ff6b99259 integrates 613/3 (862bcda4, queue tree b79af80b), accepted by R613b.
+
+The change adds captured CUDA paging trace replays and faster GPU VA invalidation behind OSVGPU_INTERNAL_FAST_FREE, enabled only in nvumd-probe and nvumd-discover.
+
+It releases the USERD control page when channel registration fails, closing the leak on that path. Native validation is pending.
+
+## 609/4 moves the GPFIFO and push aliases (card #609) (2026-12-10T10:46:58+02:00)
+
+Main merge 1e0b176af integrates 609/4 (319ba3e9, queue tree 91249ab9), accepted by R609g. The change moves per-process GPFIFO and push aliases to fixed, 256 KiB-aligned slots from 0xFF_8000_0000 up to 2^40. It applies only in discover builds with OSVGPU_NVUMD_FIXED_ALIAS_609.
+
+The prior NVENC session-open failure returned 10 after the host refused MAP_MEMORY_DMA at 0x1_0000_0000. Native validation of 609/4 is pending. NVENC remains Blocked.
+
+## Large CUDA copy probe records host Xid 31 on the old build (card #610) (2026-12-10T08:41:50Z)
+
+The c04 bigcopy654 probe tested CUDA copies up to 2 GiB with nvumd-discover artifact 8c344351 (tree ea28fda2) and CUDA_DEVICE_MAX_CONNECTIONS=1. At 08:41:50Z, 13 seconds after probe start, the host logged Xid 31 on an RTX6000-Ada-6Q vGPU. Channel 0x22 reported a GRAPHICS GPCCLIENT_PROP_0 FAULT_PDE on a VIRT_READ at 0x1_0ca40000.
+
+The host stayed stable. The coordinator held c04 for a cold stop and kept the evidence.
+
+The earlier c01 copy654 run failed at cuCtxSynchronize with error 2, including at 1536 and 2048 MiB.
+
+Large copies are Failing on the old build. The fault VA lies in the old alias range moved by 609/4. The cause of this Xid remains unconfirmed.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-bigcopy654/ (run-1/xid-live.txt, run-1/probe-poll.txt, and journal-run.txt). The earlier c01 result is in tmp/runs/spike594/601/evidence/partd-v3-c01-copy654-run1/run-1/probe-stdout.txt. The coordinator disposition is in tmp/runs/COORD-PT/LOG.md.
+
+## NVIDIA runtime package and OpenCL registration merge (card #619) (2026-12-10T10:33:16+02:00)
+
+Main merge 97a6094a5 integrates 619/1 (ef939f5b, queue tree 5063dd76). It packages NVIDIA runtime files in the NVUMD payload, registers the OpenCL ICD through the INF, and adds separate CUDA environment setup for the one-connection workaround.
+
+The existing OpenCL group A+B qualification used manual ICD registration and a process-scoped connection setting. Native validation of the merged packaging is pending.
+
 ## CUDA group H passes 16 of 16 and the G2 retry fails (card #610) (2026-12-10T08:20:58Z)
 
 Group H’s result of record is PASS, 16/16. On c01 with nvumd-discover artifact 8c344351 and cuda_suite_h (1758b0f4), all 16 TEST lines reported PASS rc=0. The probe printed RESULT cuda suite group=H pass=16 fail=0 skip=0, exited 0, and the host logged zero new Xids. The kit marked the aggregate FAIL because partd-post.sh requires RESULT cuCtxCreate=0 for criterion (b) and RESULT cuda suite PASS for criterion (e). This probe build emits neither marker. The kit judge fix is in progress.

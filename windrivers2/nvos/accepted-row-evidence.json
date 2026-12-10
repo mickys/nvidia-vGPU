@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "On f79fb7c3 (609/3), none of 20 session variants opened. Across default and blocking synchronization and API 12.1, 12.0, 11.1, and 10.0, all eight CUDA-device variants returned 10. D3D11-device sessions returned 1. D3D11 with video support and D3D9Ex stopped at device creation. Zero new host Xids. The 609/4 mapping fix is the next lead. A desktop capture run on older artifact 8c344351 returned 1 at session open and encoded zero frames.",
+      "description": "On f79fb7c3 (609/3), none of 20 session variants opened. Across default and blocking synchronization and API 12.1, 12.0, 11.1, and 10.0, all eight CUDA-device variants returned 10. D3D11-device sessions returned 1. D3D11 with video support and D3D9Ex stopped at device creation. Zero new host Xids. Main merge 1e0b176af integrates 609/4 (319ba3e9, queue tree 91249ab9), accepted by R609g. The change moves per-process GPFIFO and push aliases to fixed, 256 KiB-aligned slots from 0xFF_8000_0000 up to 2^40. It applies only in discover builds with OSVGPU_NVUMD_FIXED_ALIAS_609. The prior NVENC session-open failure returned 10 after the host refused MAP_MEMORY_DMA at 0x1_0000_0000. Native validation of 609/4 is pending. NVENC remains Blocked. A desktop capture run on older artifact 8c344351 returned 1 at session open and encoded zero frames.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02, 609/3, 0/20 sessions opened",
+          "nvumd-discover, 609/4 merged, native pending",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-bi-nvenc-open-matrix"
+          "./evidence.html#nvos-1e0b176af"
         ]
       }
     },
@@ -8221,7 +8221,7 @@
     {
       "api": "OpenCL",
       "name": "NVIDIA OpenCL platform enumeration",
-      "description": "NVIDIA OpenCL group A passed 11/11 and group B passed 10 of 11 on c01 with nvumd-discover artifact 8c344351. The suite skipped near-max-alloc. Both groups had zero failures and zero new host Xids. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only.",
+      "description": "NVIDIA OpenCL group A passed 11/11 and group B passed 10 of 11 on c01 with nvumd-discover artifact 8c344351. The suite skipped near-max-alloc. Both groups had zero failures and zero new host Xids. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only. The 619/1 package INF is merged as 97a6094a5. Native validation of the packaged setup is pending.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8621,7 +8621,7 @@
     {
       "api": "WDDM",
       "name": "NVUMD submit guard and 1 GiB allocations",
-      "description": "The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures. R613a accepted queue 613/1, merged as 4d6229364. Native validation is pending. The GPU-MMU lane hold was lifted after 610/3 merged, for artifacts containing the revert. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.",
+      "description": "The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures. R613a accepted queue 613/1, merged as 4d6229364. Native validation is pending. The GPU-MMU lane hold was lifted after 610/3 merged, for artifacts containing the revert. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits. Main merge ff6b99259 integrates 613/3 (862bcda4, queue tree b79af80b), accepted by R613b. The change adds captured CUDA paging trace replays and faster GPU VA invalidation behind OSVGPU_INTERNAL_FAST_FREE, enabled only in nvumd-probe and nvumd-discover. It releases the USERD control page when channel registration fails, closing the leak on that path. Native validation is pending.",
       "carry": {
         "after": null,
         "order": 22,
@@ -8630,7 +8630,7 @@
           "nvumd-probe and nvumd-discover only, native pending",
           "WDDM miniport",
           "Project evidence",
-          "./evidence.html#nvos-4d6229364"
+          "./evidence.html#nvos-ff6b99259"
         ]
       }
     },
@@ -8711,6 +8711,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bn-cuda-pinned-host-memory"
+        ]
+      }
+    },
+    {
+      "api": "CUDA",
+      "name": "CUDA large copies up to 2 GiB",
+      "description": "The c04 bigcopy654 probe tested CUDA copies up to 2 GiB with nvumd-discover artifact 8c344351 (tree ea28fda2) and CUDA_DEVICE_MAX_CONNECTIONS=1. At 08:41:50Z, 13 seconds after probe start, the host logged Xid 31 on an RTX6000-Ada-6Q vGPU. Channel 0x22 reported a GRAPHICS GPCCLIENT_PROP_0 FAULT_PDE on a VIRT_READ at 0x1_0ca40000. The earlier c01 copy654 run failed at cuCtxSynchronize with error 2, including at 1536 and 2048 MiB. Large copies are Failing on the old build. The fault VA lies in the old alias range moved by 609/4. The cause of this Xid remains unconfirmed.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Failing",
+          "nvumd-discover, old artifact 8c344351, host Xid 31 on c04",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bp-cuda-bigcopy-xid"
         ]
       }
     }
