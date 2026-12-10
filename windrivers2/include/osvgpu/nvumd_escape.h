@@ -36,6 +36,12 @@
 #define OSVGPU_NVESC_PROVISIONAL_0200001E 0x0200001eu
 #define OSVGPU_NVESC_PROVISIONAL_01000021 0x01000021u
 #define OSVGPU_NVESC_PROVISIONAL_BYTES 0x38u
+/* Card #610, same rule: every cuCtxDestroy sends 0x01000140, 0x36 bytes, with
+ * its context handle set and +0x30 = 1, the rest zero after the id (c01 run 1
+ * #749, c04 run 1 #259, measured). It was refused, and the next cuCtxCreate
+ * returned 999 without a kernel call. */
+#define OSVGPU_NVESC_PROVISIONAL_01000140 0x01000140u
+#define OSVGPU_NVESC_PROVISIONAL_01000140_BYTES 0x36u
 #ifndef OSVGPU_NVESC_PROVISIONAL_605
 #define OSVGPU_NVESC_PROVISIONAL_605 1 /* 0 only in the revert control */
 #endif
@@ -422,12 +428,15 @@ static inline uint32_t osvgpu_nvesc_provisional(const uint8_t *packet,
 {
     uint32_t id;
 
-    if (!osvgpu_nvesc_matches(packet, bytes) ||
-        bytes != OSVGPU_NVESC_PROVISIONAL_BYTES ||
+    if ((bytes != OSVGPU_NVESC_PROVISIONAL_01000140_BYTES &&
+         bytes != OSVGPU_NVESC_PROVISIONAL_BYTES) ||
+        !osvgpu_nvesc_matches(packet, bytes) ||
         osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
         osvgpu_nvesc_get32(packet, 8) != bytes)
         return 0;
     id = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET);
+    if (bytes == OSVGPU_NVESC_PROVISIONAL_01000140_BYTES)
+        return id == OSVGPU_NVESC_PROVISIONAL_01000140 ? id : 0;
     return id == OSVGPU_NVESC_PROVISIONAL_0200001E ||
                    id == OSVGPU_NVESC_PROVISIONAL_01000021
                ? id

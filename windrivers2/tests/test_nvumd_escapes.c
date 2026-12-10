@@ -369,6 +369,34 @@ int main(void)
         if (osvgpu_nvesc_provisional(form, 0x38) != 0)
             return 1;
     }
+    {
+        /* Card #610: cuCtxDestroy's 0x01000140, 0x36 bytes, +0x30 = 1 (c01
+         * run 1 #749). Accepted at 0x36 only; 0x01000021 not at 0x36. */
+        uint8_t form[0x38];
+        memset(form, 0, sizeof(form));
+        osvgpu_nvesc_put32(form, 0, 0x4e564441);
+        osvgpu_nvesc_put32(form, 4, 0x00010002);
+        osvgpu_nvesc_put32(form, 8, 0x36);
+        osvgpu_nvesc_put32(form, 0x0c, 0x4e562a2a);
+        osvgpu_nvesc_put32(form, 0x10, 0x01000140);
+        form[0x30] = 1;
+        if (osvgpu_nvesc_provisional(form, 0x36) != 0x01000140u ||
+            osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 8, 0x38);
+        if (osvgpu_nvesc_provisional(form, 0x38) != 0)
+            return 1;
+        osvgpu_nvesc_put32(form, 8, 0x36);
+        osvgpu_nvesc_put32(form, 0x10, 0x01000021);
+        if (osvgpu_nvesc_provisional(form, 0x36) != 0)
+            return 1;
+        /* Short packet: a valid 0x10-byte header, no id word. */
+        osvgpu_nvesc_put32(form, 8, 0x10);
+        if (osvgpu_nvesc_provisional(form, 0x10) != 0 ||
+            osvgpu_nvesc_provisional(form, 0x13) != 0)
+            return 1;
+        printf("case nvumd provisional 0x01000140 PASS\n");
+    }
 
     uint8_t debugger[0x54] = {0};
     osvgpu_nvesc_put32(debugger, 0, OSVGPU_NVESC_MAGIC);
