@@ -12107,6 +12107,13 @@ static BOOLEAN osvgpu_wddm_nvumd_alloc_admit(const unsigned char *copy,
          * from the u32 at 0x30 (nvumd_alloc.h); driver pages as kind 0x800. */
         if (osvgpu_nvumd_alloc_parse_kind80(copy, OSVGPU_NVUMD_ALLOC_DESC_BYTES, bytes) == 0) {
             *kind = OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80;
+            /* 609/3: back it with 1 MiB (guess, nvumd_alloc.h); trace the
+             * u32 at 0x30 and the backing actually given. */
+            osvgpu_wddm_record_qword(L"CreateAllocationNvumdKind80FieldTrace", *bytes);
+            if ((*bytes & (PAGE_SIZE - 1u)) != 0)
+                return FALSE;
+            *bytes = OSVGPU_NVUMD_ALLOC_KIND80_BACKING_BYTES;
+            osvgpu_wddm_record_qword(L"CreateAllocationNvumdKind80BytesTrace", *bytes);
         } else
 #endif
         {

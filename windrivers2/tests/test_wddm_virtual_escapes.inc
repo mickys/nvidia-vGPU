@@ -334,7 +334,7 @@ static BOOLEAN kind80_admit(const UCHAR *desc, unsigned int *kind, unsigned long
 
 /* Card #609 609/2: c02 run 9 call #216, the kind-0x80 descriptor (its
  * nonzero bytes past the header; nvumd_alloc.h). Discovery build: admitted
- * as one page (size GUESSED from the u32 at 0x30); malformed variants and
+ * with 1 MiB of driver pages since 609/3 (a guess); malformed variants and
  * the measured kinds as before. */
 static void virtual_kind80_allocation(void)
 {
@@ -362,7 +362,9 @@ static void virtual_kind80_allocation(void)
            admitted, kind, bytes, traced_value(L"CreateAllocationNvumdRefusedKindTrace"));
     CHECK(admitted == on);
     if (on)
-        CHECK(kind == 0x80 && bytes == 0x1000);
+        CHECK(kind == 0x80 && bytes == OSVGPU_NVUMD_ALLOC_KIND80_BACKING_BYTES &&
+              traced_value(L"CreateAllocationNvumdKind80FieldTrace") == 0x1000 &&
+              traced_value(L"CreateAllocationNvumdKind80BytesTrace") == 0x100000);
     else
         CHECK(traced_value(L"CreateAllocationNvumdRefusedKindTrace") == 0x80);
     /* Refused in every build: a measured size field set (a sized
