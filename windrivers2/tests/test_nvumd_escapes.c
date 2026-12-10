@@ -521,20 +521,123 @@ int main(void)
             return 1;
 
         static osvgpu_nvesc_refused_log refused;
-        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40);
-        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40);
-        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x44);
-        if (refused.version != 1 || refused.record_bytes != 12 || refused.total != 3 ||
-            refused.used != 2 || refused.records[0].id != 0x01000140 ||
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40, 0xc000000du, 0);
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40, 0xc000000du, 0);
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x44, 0xc000000du, 0);
+        /* Card #609: status and the blind flag are part of the key. */
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40, 0xc0000206u, 0);
+        osvgpu_nvesc_log_refused(&refused, 0x0100000f, 0x31c, 0, OSVGPU_NVESC_ANSWERED_BLIND);
+        if (refused.version != 2 || refused.record_bytes != 20 || refused.total != 5 ||
+            refused.used != 4 || refused.records[0].id != 0x01000140 ||
             refused.records[0].bytes != 0x40 || refused.records[0].count != 2 ||
-            refused.records[1].bytes != 0x44 || refused.records[1].count != 1)
+            refused.records[0].status != 0xc000000du || refused.records[0].flags != 0 ||
+            refused.records[1].bytes != 0x44 || refused.records[1].count != 1 ||
+            refused.records[2].status != 0xc0000206u || refused.records[2].count != 1 ||
+            refused.records[3].id != 0x0100000f || refused.records[3].status != 0 ||
+            refused.records[3].flags != OSVGPU_NVESC_ANSWERED_BLIND)
             return 1;
         for (uint32_t i = 0; i < 40; ++i)
-            osvgpu_nvesc_log_refused(&refused, 0x02000000 + i, 0x38);
-        if (refused.used != 32 || refused.total != 43 ||
-            refused.records[31].id != 0x02000000 + 29)
+            osvgpu_nvesc_log_refused(&refused, 0x02000000 + i, 0x38, 0xc000000du, 0);
+        if (refused.used != 32 || refused.total != 45 ||
+            refused.records[31].id != 0x02000000 + 27)
             return 1;
         puts("case nvumd discovery bounds and logs PASS");
+    }
+
+    {
+        /* Card #609: the NVOS54 pointer form (0x05000024) as escape #214 of
+         * c02 run 8 sent it, and every bound of the decoder. */
+        static const uint8_t esc214[0x50] = {
+            0x41, 0x44, 0x56, 0x4e, 0x02, 0x00, 0x01, 0x00, 0x50, 0x00, 0x00, 0x00,
+            0x2a, 0x2a, 0x56, 0x4e, 0x24, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x90, 0x02, 0xff, 0x00, 0x00, 0x02, 0xff, 0x08, 0x99, 0x80, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xb0, 0xdb, 0x3f, 0x90, 0x0b, 0x00, 0x00, 0x00,
+            0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        const uint64_t top = 0x7ffffffeffffull;
+        uint8_t p[0x50], in[0x44 + 0x10];
+        osvgpu_nvesc_rm_ptr rm;
+        uint64_t ptr;
+
+        memcpy(p, esc214, sizeof(p));
+        if (!osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm) || rm.client != 0xff029000u ||
+            rm.object != 0xff020000u || rm.command != 0x00809908u || rm.params_bytes != 0x10 ||
+            rm.params != 0x0b903fdbb0ull)
+            return 1;
+        osvgpu_nvesc_rm_ptr_inline(p, &rm, in);
+        if (osvgpu_nvesc_get32(in, 8) != 0x54 || osvgpu_nvesc_get32(in, 0x10) != 0x0500002bu ||
+            osvgpu_nvesc_get32(in, 0x30) != 0xff029000u || osvgpu_nvesc_get32(in, 0x34) != 0xff020000u ||
+            osvgpu_nvesc_get32(in, 0x38) != 0x00809908u || osvgpu_nvesc_get32(in, 0x3c) != 0x10 ||
+            osvgpu_nvesc_get32(in, 0x40) != 0xffffffffu || memcmp(in, p, 8) ||
+            !osvgpu_nvesc_discoverable(in, 0x54))
+            return 1;
+        /* Refused: another packet size, a bad header, flags, size over 0x200,
+         * size 0 with a pointer, a pointer of 0 with a size, a kernel
+         * address, a range past the top; accepted: size 0 with NULL, the
+         * last user byte, exactly 0x200 bytes. */
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x4c, top, &rm))
+            return 1;
+        p[0] ^= 1;
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        p[0] ^= 1;
+        osvgpu_nvesc_put32(p, 0x3c, 2);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        osvgpu_nvesc_put32(p, 0x3c, 0);
+        osvgpu_nvesc_put32(p, 0x48, 0x201);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        osvgpu_nvesc_put32(p, 0x48, 0x200);
+        if (!osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm) || rm.params_bytes != 0x200)
+            return 1;
+        osvgpu_nvesc_put32(p, 0x48, 0);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        ptr = 0;
+        memcpy(p + 0x40, &ptr, 8);
+        if (!osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm) || rm.params_bytes != 0)
+            return 1;
+        osvgpu_nvesc_put32(p, 0x48, 0x10);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        ptr = 0xffff800000001000ull;
+        memcpy(p + 0x40, &ptr, 8);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        ptr = top - 0xe;
+        memcpy(p + 0x40, &ptr, 8);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        ptr = top - 0xf;
+        memcpy(p + 0x40, &ptr, 8);
+        if (!osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        ptr = ~0ull - 7;
+        memcpy(p + 0x40, &ptr, 8);
+        if (osvgpu_nvesc_rm_ptr_decode(p, 0x50, top, &rm))
+            return 1;
+        puts("case nvumd pointer-form decode PASS");
+
+        /* 0x0100000F answered blind: exactly #213's form, payload zeroed. */
+        static uint8_t blind[0x31c];
+        memset(blind, 0xa5, sizeof(blind));
+        osvgpu_nvesc_put32(blind, 0, OSVGPU_NVESC_MAGIC);
+        osvgpu_nvesc_put32(blind, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(blind, 8, 0x31c);
+        osvgpu_nvesc_put32(blind, 0x0c, OSVGPU_NVESC_TAG);
+        osvgpu_nvesc_put32(blind, 0x10, 0x0100000f);
+        if (osvgpu_nvesc_answer_blind(blind, 0x318) || blind[0x30] != 0xa5)
+            return 1;
+        osvgpu_nvesc_put32(blind, 0x10, 0x01000010);
+        if (osvgpu_nvesc_answer_blind(blind, 0x31c) || blind[0x30] != 0xa5)
+            return 1;
+        osvgpu_nvesc_put32(blind, 0x10, 0x0100000f);
+        if (!osvgpu_nvesc_answer_blind(blind, 0x31c) || blind[0x14] != 0xa5 ||
+            blind[0x30] != 0 || blind[0x31b] != 0)
+            return 1;
+        puts("case nvumd blind 0x0100000f PASS");
     }
 
     puts("RESULT nvumd-escape builders PASS");

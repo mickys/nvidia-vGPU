@@ -494,6 +494,40 @@ static VOID osvgpu_wddm_release_resource_handle(
 #undef RtlCompareMemory
 #define RtlCompareMemory(a, b, size) (memcmp((a), (b), (size)) ? 0u : (size))
 #endif
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+/* Card #609: the caller's mode, the highest user address of x64 Windows
+ * (0x7FFFFFFEFFFF), and the user copy. The replay has no exceptions, so the
+ * miniport's probe-and-copy helper is replaced at its boundary: the fake
+ * checks the exact user range the test registered, copies, and can fail a
+ * read or a write the way a faulting probe or copy would. */
+#ifndef ExGetPreviousMode
+#define OSVGPU_TEST_NVUMD_CALLER_MODE 1
+static KPROCESSOR_MODE nvumd_caller_mode = UserMode;
+#define ExGetPreviousMode() nvumd_caller_mode
+#endif
+#undef MM_HIGHEST_USER_ADDRESS
+#define MM_HIGHEST_USER_ADDRESS ((PVOID)(ULONG_PTR)0x7ffffffeffffull)
+static UCHAR *nvumd_user;          /* the registered user buffer */
+static SIZE_T nvumd_user_bytes;
+static ULONG nvumd_user_fault;     /* 1: the read faults, 2: the write */
+static ULONG nvumd_user_reads, nvumd_user_writes;
+static NTSTATUS replay_nvumd_user_copy(VOID *to, const VOID *from, SIZE_T bytes,
+                                       BOOLEAN to_user)
+{
+    const UCHAR *user = to_user ? (const UCHAR *)to : (const UCHAR *)from;
+    CHECK(!locks && !mutex_depth && bytes != 0 && bytes <= OSVGPU_NVESC_RM_PTR_PARAMS_MAX);
+    CHECK(nvumd_user != NULL && user == nvumd_user && bytes == nvumd_user_bytes);
+    if (to_user)
+        ++nvumd_user_writes;
+    else
+        ++nvumd_user_reads;
+    if (nvumd_user_fault == (to_user ? 2u : 1u))
+        return STATUS_INVALID_USER_BUFFER;
+    memcpy(to, from, bytes);
+    return STATUS_SUCCESS;
+}
+#define OSVGPU_WDDM_NVUMD_USER_COPY replay_nvumd_user_copy
+#endif
 static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 #if OSVGPU_INTERNAL_GPUMMU
 #define MmFreeContiguousMemory host_free_page

@@ -540,6 +540,26 @@ $(BUILD)/test_wddm_virtual_discover_revert.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_
 	  $(BUILD)/c6-virtual-discover-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Card #609's revert control: the discovery build without the pointer-form RM
+# control and the blind 0x0100000F answer (OSVGPU_NVESC_DISCOVER_609=0) and
+# the cases expecting them. It must fail at the pointer form.
+.PHONY: test-wddm-virtual-discover-609-revert
+test-wddm-virtual-discover-609-revert: $(BUILD)/test_wddm_virtual_discover_609_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_discover_609_revert.log 2>&1; then \
+	  echo "revert control passed: the #609 cases do not detect the change"; exit 1; fi
+	grep -q '^nvumd discovery passed' $(BUILD)/test_wddm_virtual_discover_609_revert.log
+	grep -q '^nvumd 609: pointer form' $(BUILD)/test_wddm_virtual_discover_609_revert.log
+	if grep -q '^nvumd 609: pointer form refusals' $(BUILD)/test_wddm_virtual_discover_609_revert.log; then exit 1; fi
+	if grep -q '^nvumd 609 passed' $(BUILD)/test_wddm_virtual_discover_609_revert.log; then exit 1; fi
+	echo "#609 revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_discover_609_revert.log)"
+
+C6_VIRTUAL_DISCOVER_609_REVERT_CFLAGS = $(C6_VIRTUAL_DISCOVER_CFLAGS) -DOSVGPU_NVESC_DISCOVER_609=0 -DOSVGPU_TEST_EXPECT_DISCOVER_609=1
+$(BUILD)/test_wddm_virtual_discover_609_revert.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_services.inc $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_609_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover-609-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-discover-609-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

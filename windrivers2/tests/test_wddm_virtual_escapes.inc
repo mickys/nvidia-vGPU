@@ -226,15 +226,260 @@ static void virtual_discover_escapes(osvgpu_wddm_device *da, osvgpu_wddm_device 
         printf("nvumd discovery: refused log total=%u used=%u 0x01000140 count=%u\n",
                exported_refused.total, exported_refused.used,
                i < exported_refused.used ? exported_refused.records[i].count : 0);
-        CHECK(exported_refused.version == 1 && exported_refused.record_bytes == 12 &&
+        CHECK(exported_refused.version == 2 && exported_refused.record_bytes == 20 &&
               exported_refused.total == before + 2 && i < exported_refused.used &&
               exported_refused.records[i].bytes == 0x40 &&
-              exported_refused.records[i].count == 2);
+              exported_refused.records[i].count == 2 &&
+              exported_refused.records[i].status == (ULONG)STATUS_INVALID_PARAMETER &&
+              exported_refused.records[i].flags == 0);
         for (ULONG j = 0; j < exported_refused.used; ++j)
             CHECK(exported_refused.records[j].id != 0x0500002b);
     }
 #endif
     puts("nvumd discovery passed");
+}
+
+#ifndef OSVGPU_TEST_EXPECT_DISCOVER_609
+#define OSVGPU_TEST_EXPECT_DISCOVER_609 OSVGPU_NVESC_DISCOVER_609
+#endif
+
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+/* Card #609: c02 run 8 escape #214 (00214-esc-in.bin) byte for byte, with
+ * `command`, `size` and `pointer` at +0x38/+0x48/+0x40 and a poison RM
+ * status at +0x4C so that writing it is seen. */
+static void rm_ptr_packet(UCHAR *packet, ULONG command, ULONG size, ULONGLONG pointer)
+{
+    static const UCHAR esc214[0x40] = {
+        0x41, 0x44, 0x56, 0x4e, 0x02, 0x00, 0x01, 0x00, 0x50, 0x00, 0x00, 0x00,
+        0x2a, 0x2a, 0x56, 0x4e, 0x24, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x90, 0x02, 0xff, 0x00, 0x00, 0x02, 0xff, 0x08, 0x99, 0x80, 0x00,
+        0x00, 0x00, 0x00, 0x00};
+    memset(packet, 0, 0x58);
+    memcpy(packet, esc214, sizeof(esc214));
+    osvgpu_nvesc_put32(packet, 0x38, command);
+    memcpy(packet + 0x40, &pointer, sizeof(pointer));
+    osvgpu_nvesc_put32(packet, 0x48, size);
+    osvgpu_nvesc_put32(packet, 0x4c, 0xdeadbeefu);
+}
+
+static UCHAR nvumd_user_params[OSVGPU_NVESC_SM_ORDER_BYTES];
+
+/* One pointer-form escape from `device`/`context` over the user buffer
+ * (`size` bytes registered at the pointer the packet carries). Checks the NT
+ * status, the packet (only +0x4C may change, to `rm_status`), the user
+ * buffer (no handler used here writes parameters back, so it must come back
+ * as sent), the copies made and that the host is asked nothing. */
+static void run_rm_ptr(osvgpu_wddm_device *device, osvgpu_wddm_context *context,
+    UCHAR *packet, ULONG bytes, NTSTATUS expected, ULONG rm_status, ULONG reads,
+    ULONG writes)
+{
+    UCHAR before[0x58], user_before[sizeof(nvumd_user_params)];
+    DXGKARG_ESCAPE args = {0};
+    const ULONG r = nvumd_user_reads, w = nvumd_user_writes, calls = host_calls;
+    ULONGLONG pointer;
+    memcpy(&pointer, packet + 0x40, sizeof(pointer));
+    nvumd_user = (UCHAR *)(ULONG_PTR)pointer;
+    nvumd_user_bytes = osvgpu_nvesc_get32(packet, 0x48);
+    memcpy(before, packet, sizeof(before));
+    memcpy(user_before, nvumd_user_params, sizeof(user_before));
+    args.hDevice = device;
+    args.hContext = context;
+    args.pPrivateDriverData = packet;
+    args.PrivateDriverDataSize = bytes;
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == expected);
+    if (expected == STATUS_SUCCESS)
+        osvgpu_nvesc_put32(before, 0x4c, rm_status);
+    CHECK(!memcmp(before, packet, sizeof(before)));
+    CHECK(!memcmp(user_before, nvumd_user_params, sizeof(user_before)));
+    CHECK(nvumd_user_reads - r == reads && nvumd_user_writes - w == writes);
+    CHECK(host_calls == calls && !locks && !mutex_depth);
+    nvumd_user = NULL;
+    nvumd_user_fault = 0;
+}
+
+/* The refused-escape record for (id, bytes, status, flags): its count. */
+static uint32_t refused_count(uint32_t id, uint32_t bytes, NTSTATUS status, uint32_t flags)
+{
+    for (uint32_t i = 0; i < exported_refused.used; ++i)
+        if (exported_refused.records[i].id == id && exported_refused.records[i].bytes == bytes &&
+            exported_refused.records[i].status == (ULONG)status &&
+            exported_refused.records[i].flags == flags)
+            return exported_refused.records[i].count;
+    return 0;
+}
+#endif
+
+/* Card #609: 0x05000024 (RM control, NVOS54 parameter pointer) and
+ * 0x0100000F (answered blind) in the discovery build. */
+static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
+    osvgpu_wddm_context *ca, osvgpu_wddm_context *plain)
+{
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    const BOOLEAN on = OSVGPU_TEST_EXPECT_NVUMD_SUBMIT && OSVGPU_TEST_EXPECT_DISCOVER_609;
+    const NTSTATUS answered = on ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+    const NTSTATUS bad = STATUS_INVALID_PARAMETER;
+    const ULONGLONG user = (ULONGLONG)(ULONG_PTR)nvumd_user_params;
+    const ULONG found = exported_discovered.total;
+    UCHAR packet[0x58];
+
+    for (ULONG i = 0; i < sizeof(nvumd_user_params); ++i)
+        nvumd_user_params[i] = (UCHAR)(0x21 + i);
+    puts("nvumd 609: pointer form");
+    /* #214 as sent: unknown 0x00809908, 0x10 bytes, the caller's device with
+     * and without its live virtual context. Discovery answer: RM status 0,
+     * parameters copied in once and out once. */
+    rm_ptr_packet(packet, 0x00809908, 0x10, user);
+    run_rm_ptr(da, NULL, packet, 0x50, answered, 0, on, on);
+    rm_ptr_packet(packet, 0x00809908, 0x10, user);
+    run_rm_ptr(da, ca, packet, 0x50, answered, 0, on, on);
+    /* Known commands go to the inline handlers: the CUDA limit (status 0)
+     * and FB info (status NOT_SUPPORTED, 0x56). */
+    rm_ptr_packet(packet, 0x00809909, 1, user);
+    run_rm_ptr(da, NULL, packet, 0x50, answered, 0, on, on);
+    rm_ptr_packet(packet, 0x20808159, 0x14c, user);
+    run_rm_ptr(da, NULL, packet, 0x50, answered, 0x56, on, on);
+    /* Size 0 with a NULL pointer: no copy at all. */
+    rm_ptr_packet(packet, 0x20800102, 0, 0);
+    run_rm_ptr(da, NULL, packet, 0x50, answered, 0, 0, 0);
+    if (on) {
+        printf("nvumd 609: pointer trace 0x%llx command 0x%llx\n",
+               traced_value(L"NvUmdRmControlPtrTrace"),
+               traced_value(L"NvUmdRmControlPtrCmdTrace"));
+        CHECK(traced_value(L"NvUmdRmControlPtrTrace") == 5ull << 32 &&
+              traced_value(L"NvUmdRmControlPtrCmdTrace") == 0x20800102ull << 32);
+        /* The log: 0x00809908 on object 0xFF020000 twice with the first 8
+         * parameter bytes; the size-0 control once; nothing for the known. */
+        CHECK(exported_discovered.total == found + 3);
+        ULONG i = 0;
+        while (i < exported_discovered.used &&
+               !(exported_discovered.records[i].command == 0x00809908 &&
+                 exported_discovered.records[i].object == 0xff020000))
+            ++i;
+        CHECK(i < exported_discovered.used && exported_discovered.records[i].count == 2 &&
+              exported_discovered.records[i].params_bytes == 0x10 &&
+              exported_discovered.records[i].first[0] == 0x21 &&
+              exported_discovered.records[i].first[7] == 0x28);
+    }
+
+    puts("nvumd 609: pointer form refusals");
+    {
+        const uint32_t refused = refused_count(0x05000024, 0x50, bad, 0);
+        /* Refused before any copy: size 0 with a pointer, a NULL pointer with
+         * a size, a kernel address, a range ending past user space, over the
+         * bound (0x201, SM order 0x1818), a flag set, another packet size, no
+         * device, another process's context, an ordinary context. */
+        rm_ptr_packet(packet, 0x00809908, 0, user);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, 0);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, 0xffff800000001000ull);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, 0x7ffffffefff8ull);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x201, user);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x2080121b, 0x1818, user);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, user);
+        osvgpu_nvesc_put32(packet, 0x3c, 1);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, user);
+        osvgpu_nvesc_put32(packet, 8, 0x58);
+        run_rm_ptr(da, NULL, packet, 0x58, bad, 0, 0, 0);
+        rm_ptr_packet(packet, 0x00809908, 0x10, user);
+        run_rm_ptr(NULL, NULL, packet, 0x50, bad, 0, 0, 0);
+        run_rm_ptr(db, ca, packet, 0x50, bad, 0, 0, 0);
+        run_rm_ptr(da, plain, packet, 0x50, bad, 0, 0, 0);
+#ifdef OSVGPU_TEST_NVUMD_CALLER_MODE
+        /* A kernel-mode caller. */
+        nvumd_caller_mode = KernelMode;
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, 0, 0);
+        nvumd_caller_mode = UserMode;
+#endif
+        /* Copied in, then refused on the kernel copy: an unknown command
+         * over the discovery bound (0x41), and GPC info of the wrong size. */
+        rm_ptr_packet(packet, 0x00809908, 0x41, user);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, on, 0);
+        rm_ptr_packet(packet, 0x20800137, 8, user);
+        run_rm_ptr(da, NULL, packet, 0x50, bad, 0, on, 0);
+        if (on) {
+            /* A faulting read or write: STATUS_INVALID_USER_BUFFER, RM status
+             * not written, nothing logged as answered. */
+            const ULONG found_before = exported_discovered.total;
+            rm_ptr_packet(packet, 0x00809908, 0x10, user);
+            nvumd_user_fault = 1;
+            run_rm_ptr(da, NULL, packet, 0x50, STATUS_INVALID_USER_BUFFER, 0, 1, 0);
+            rm_ptr_packet(packet, 0x00809908, 0x10, user);
+            nvumd_user_fault = 2;
+            run_rm_ptr(da, NULL, packet, 0x50, STATUS_INVALID_USER_BUFFER, 0, 1, 1);
+            CHECK(exported_discovered.total == found_before);
+            CHECK(refused_count(0x05000024, 0x50, STATUS_INVALID_USER_BUFFER, 0) == 2);
+        }
+        /* Each refusal is in the escape log with its status: the 12 above
+         * (13 with the kernel-mode case; the 0x58 packet is its own record),
+         * and with the switch off also the 5 answered ones. */
+        printf("nvumd 609: refused 0x05000024 count=%u (was %u)\n",
+               refused_count(0x05000024, 0x50, bad, 0), refused);
+#ifdef OSVGPU_TEST_NVUMD_CALLER_MODE
+        const uint32_t kernel_case = 1;
+#else
+        const uint32_t kernel_case = 0;
+#endif
+        CHECK(refused_count(0x05000024, 0x50, bad, 0) - refused ==
+              (on ? 12u : 17u) + kernel_case);
+        CHECK(refused_count(0x05000024, 0x58, bad, 0) == 1);
+    }
+
+    puts("nvumd 609: 0x0100000f answered blind");
+    {
+        static UCHAR blind[0x31c];
+        DXGKARG_ESCAPE args = {0};
+        const uint32_t blind_before = refused_count(0x0100000f, 0x31c, STATUS_SUCCESS, 1);
+        /* #213: all zero after the id; poison +0x14 and the payload so that
+         * the header words are seen kept and the payload zeroed. */
+        memset(blind, 0, sizeof(blind));
+        osvgpu_nvesc_put32(blind, 0, OSVGPU_NVESC_MAGIC);
+        osvgpu_nvesc_put32(blind, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(blind, 8, sizeof(blind));
+        osvgpu_nvesc_put32(blind, 0x0c, OSVGPU_NVESC_TAG);
+        osvgpu_nvesc_put32(blind, 0x10, 0x0100000f);
+        osvgpu_nvesc_put32(blind, 0x14, 0x5a5a5a5au);
+        memset(blind + 0x30, 0xa5, sizeof(blind) - 0x30);
+        args.pPrivateDriverData = blind;
+        args.PrivateDriverDataSize = sizeof(blind);
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == answered);
+        CHECK(osvgpu_nvesc_get32(blind, 0x14) == 0x5a5a5a5au);
+        CHECK(blind[0x30] == (on ? 0 : 0xa5) && blind[0x31b] == (on ? 0 : 0xa5));
+        /* With the caller's own device: answered too. */
+        args.hDevice = da;
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == answered);
+        /* Refused: a context, another size, a kernel-mode caller. */
+        args.hContext = ca;
+        memset(blind + 0x30, 0xa5, sizeof(blind) - 0x30);
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == bad && blind[0x30] == 0xa5);
+        args.hContext = NULL;
+        osvgpu_nvesc_put32(blind, 8, 0x318);
+        args.PrivateDriverDataSize = 0x318;
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == bad && blind[0x30] == 0xa5);
+        osvgpu_nvesc_put32(blind, 8, sizeof(blind));
+        args.PrivateDriverDataSize = sizeof(blind);
+#ifdef OSVGPU_TEST_NVUMD_CALLER_MODE
+        nvumd_caller_mode = KernelMode;
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == bad && blind[0x30] == 0xa5);
+        nvumd_caller_mode = UserMode;
+#endif
+        printf("nvumd 609: blind 0x0100000f count=%u\n",
+               refused_count(0x0100000f, 0x31c, STATUS_SUCCESS, 1));
+        CHECK(refused_count(0x0100000f, 0x31c, STATUS_SUCCESS, 1) - blind_before ==
+              (on ? 2u : 0u));
+        CHECK(refused_count(0x0100000f, 0x318, bad, 0) >= 1);
+    }
+    puts("nvumd 609 passed");
+#else
+    (void)da; (void)db; (void)ca; (void)plain;
+#endif
 }
 
 static void virtual_provisional_escapes(void)
@@ -339,6 +584,7 @@ static void virtual_provisional_escapes(void)
               (limit ? (3ull << 32 | 1u) : ~0ull));
     }
     virtual_discover_escapes(da, db, ca, plain);
+    virtual_discover_609(da, db, ca, plain);
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and
      * the first +0x30 | +0x34 << 32. */
