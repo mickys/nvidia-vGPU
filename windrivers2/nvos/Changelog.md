@@ -1,3 +1,25 @@
+## GPU-MMU aperture budget and CUDA context teardown fix merged (card #610) (`5aad030bf`, 2026-12-10T07:40:08+02:00)
+
+Main merged queue 610/2 (commit 3927bd68, tree 1098e67a4195ce685605e3ba82b0aaeb03d64339) as 5aad030bf. Independent reviewer R610f accepted the narrow re-check after R610e returned 610/1 for an out-of-bounds read and a default-build change.
+
+In GPU-MMU builds, the aperture now joins Windows’ non-local memory budget group. This targets the CUDA host-memory out-of-memory failures observed when that budget was zero. The driver also answers the NVIDIA context-destroy escape 0x01000140 to address the context recreation failure with CUDA rc 999. The default profile retains its existing aperture budget behavior.
+
+The prior offline replay predicts that five refusals become successes and all other statuses stay the same. R610f confirmed that prediction still applies after the two fixes. The replay was not rerun as part of the narrow re-check.
+
+The nvumd-discover artifact is 53b0f835. CUDA group A and B reruns were dispatched on c01 and c04, respectively. Native confirmation of the fixes is pending, and the CUDA suite remains Partial.
+
+Retained evidence includes tmp/state/reviews/1098e67a4195ce685605e3ba82b0aaeb03d64339/1.json and the 53b0f835 artifact manifest.
+
+## NVENC discovery tries 1 MiB backing for the kind-0x80 allocation (card #609) (`a40e04c71`, 2026-12-10T07:38:08+02:00)
+
+Main merged queue 609/3 (commit c3602174, tree 8e939f98a966d2e92c7b93a70c30240fa63c3bda) as a40e04c71 after independent reviewer R609f accepted the change in a narrow review.
+
+In nvumd-discover only, the driver now backs the NVIDIA kind-0x80 allocation with 1 MiB instead of 4 KiB. The 1 MiB backing size is a diagnostic guess. The driver traces the value read from the descriptor field and the actual backing size.
+
+The nvumd-discover artifact is f79fb7c3. One native run 11 was dispatched on c02 using queue tree 8e939f98. Its result is pending. NVENC remains blocked.
+
+Retained evidence includes tmp/state/reviews/8e939f98a966d2e92c7b93a70c30240fa63c3bda/1.json, the f79fb7c3 artifact manifest, and the c02 dispatch in tmp/runs/COORD-PT/LOG.md.
+
 ## Software H.264 stream fails at the network connection (card #620) (2026-12-10T05:34:59Z)
 
 On c02 with nvumd-discover artifact 9b35bea3, desktop capture and the Microsoft H.264 encoder MFT initialized. Capture returned a first frame, and the setup calls succeeded through Winsock initialization and address resolution.
@@ -62,7 +84,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614b-capture
 
 CUDA C (cuda_suite_612.exe). PASS (program) / FAIL (judge) (1/0/0 passed/failed/skipped) — stencil — 0 CreateAllocation calls, 0 refused; see trace-summary.txt REFUSED lines. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 02dc14f1d5eba8665d570a25022b40b3a0fe8648dabbcfa46436cf4b2f3c2998. Zero new host Xids.
 
-The rebuilt executable reported RESULT cuda suite PASS. The kit’s overall FAIL comes solely from criterion (a), which treats zero CreateAllocation calls as a failure even though zero were refused. The stencil test passed natively, bringing group C to 14 of 14. With isolated retests, groups A, B, and C total 34 of 39 executed distinct sub-tests passing (13/14, 7/11, and 14/14). The suite remains Partial. Independent reviewer R610e returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 is pending.
+The rebuilt executable reported RESULT cuda suite PASS. The kit’s overall FAIL comes solely from criterion (a), which treats zero CreateAllocation calls as a failure even though zero were refused. The stencil test passed natively, bringing group C to 14 of 14. With isolated retests, groups A, B, and C total 34 of 39 executed distinct sub-tests passing (13/14, 7/11, and 14/14). The suite remains Partial. Independent reviewer R610e returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 subsequently merged as 5aad030bf, and the group A and B reruns were dispatched.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-612-stencil/.
 
@@ -146,7 +168,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c01-only-all
 
 NVENC (nvenc_trace_609.exe). FAIL — Access violation during session open. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 284f670f158c92a5352ad6e7328aa6fff6098021d893a8ad3e677e5caf0b2908. Zero new host Xids.
 
-Driver change 609/2 got past the kind-0x80 allocation, MakeResident, MapGpuVirtualAddress, and Lock2. The process then died during session open with exception c0000005 in nvcuvid.dll, confirmed by run-10/crash-wer.txt. Driver change 609/3 is in progress. NVENC remains blocked.
+Driver change 609/2 got past the kind-0x80 allocation, MakeResident, MapGpuVirtualAddress, and Lock2. The process then died during session open with exception c0000005 in nvcuvid.dll, confirmed by run-10/crash-wer.txt. Driver change 609/3 subsequently merged as a40e04c71 and run 11 was dispatched. NVENC remains blocked.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-run10-nvenc/.
 
@@ -174,7 +196,7 @@ c04 group B recorded five passes, four failures, and three skips. The run delibe
 
 Both lanes logged zero new host Xids. Both guests shut off cleanly with stop jobs returning 0 at 04:56:25 UTC.
 
-R610e subsequently returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 is pending. The lanes are working toward isolated runs of the skipped tests, then the 14-test CUDA correctness suite cuda_suite_612 (group C) on c01 and OpenCL trace opencl_trace_613 on c04 through nvopencl64.dll from the NVIDIA 539.72 package.
+R610e subsequently returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 subsequently merged as 5aad030bf, and the group A and B reruns were dispatched. The lanes are working toward isolated runs of the skipped tests, then the 14-test CUDA correctness suite cuda_suite_612 (group C) on c01 and OpenCL trace opencl_trace_613 on c04 through nvopencl64.dll from the NVIDIA 539.72 package.
 
 The existing CUDA compute result remains a Native pass on nvumd-probe. NVENC remains blocked.
 

@@ -8189,23 +8189,23 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "Run 10 on nvumd-discover passed the kind-0x80 allocation and reached residency, mapping, and Lock2. The process then crashed with c0000005 in nvcuvid.dll during session open. Zero new host Xids were reported. Driver change 609/3 is in progress. NVENC remains blocked.",
+      "description": "c02 discovery run 10 passed the kind-0x80 allocation and then crashed during NVENC session open. Queue 609/3 merged as a40e04c71 and tries 1 MiB backing for that allocation in nvumd-discover only. Run 11 was dispatched on c02 with tree 8e939f98 and artifact f79fb7c3. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 10 failed during session open",
+          "nvumd-discover, c02 run 11 dispatched",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-ay-run10-nvenc"
+          "./evidence.html#nvos-a40e04c71"
         ]
       }
     },
     {
       "api": "WDDM",
       "name": "CUDA suite groups A, B, C, and D",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. Driver change 610/2 is pending.",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. Driver change 610/2 merged as 5aad030bf to address host-memory budget and context teardown. The c01 and c04 group A and B reruns were dispatched, and their results are pending.",
       "carry": {
         "after": null,
         "order": 19,
@@ -8214,7 +8214,7 @@
           "nvumd-discover, groups A–C 34/39, group D 1 pass and 13 failures",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-az-cuda-suite-d"
+          "./evidence.html#nvos-5aad030bf"
         ]
       }
     },
