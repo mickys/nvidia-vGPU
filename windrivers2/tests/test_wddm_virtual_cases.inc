@@ -1190,12 +1190,42 @@ static void virtual_submission(void)
           notified_fence == 105);
     CHECK(query_current_fence() == 106 && notifications == notified + 2);
 
+#if OSVGPU_INTERNAL_D3D12
+    /* DxgkDdiPresent supplies a private record for a one-source composed
+     * flip. Submit its Flip-only record without an application DMA address. */
+    static osvgpu_wddm_dma_private present_private;
+    osvgpu_wddm_allocation surface = {
+        .magic = OSVGPU_WDDM_ALLOCATION_MAGIC, .is_standard = TRUE,
+        .desc.format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM,
+    };
+    DXGK_ALLOCATIONLIST surface_list[DXGK_PRESENT_SOURCE_INDEX + 1] = {0};
+    surface_list[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation = &surface;
+    ULONG present_dma[4] = {0};
+    DXGKARG_PRESENT present = {
+        .NumSrcAllocations = 1, .pAllocationList = surface_list,
+        .pDmaBuffer = present_dma, .DmaSize = sizeof(present_dma),
+        .pDmaBufferPrivateData = &present_private, .DmaBufferPrivateDataSize = sizeof(present_private),
+    };
+    present.Flags.RedirectedFlip = 1;
+    CHECK(osvgpu_wddm_present(context_a, &present) == STATUS_SUCCESS);
+    DXGKARG_SUBMITCOMMANDVIRTUAL flip = virtual_args(context_a, 0, sizeof(present_dma), 107);
+    flip.Flags.Flip = 1;
+    flip.pDmaBufferPrivateData = &present_private;
+    flip.DmaBufferPrivateDataSize = sizeof(present_private);
+    CHECK(submit_args(&flip) == STATUS_SUCCESS);
+    gpu_run(&a->virtual_channel);
+    ran(0, 0);
+    tick();
+    fences_are(107, 107);
+    puts("D3D12 redirected flip: exact ordered completion with no command fetch passed");
+#endif
+
     /* A completion not yet reported is not dropped by a later refusal: the
      * next notification carries the refused fence, which covers it. */
     adapter.graphics_completed_fence_id = 108;
     notified = notifications;
     CHECK(submit(ordinary_a, VIRTUAL_VA, 32, 109) == STATUS_INVALID_PARAMETER);
-    fences_are(109, 106);
+    fences_are(109, OSVGPU_INTERNAL_D3D12 ? 107 : 106);
     CHECK(query_current_fence() == 109 && notifications == notified + 1 &&
           notified_fence == 109);
     fences_are(109, 109);
@@ -1641,7 +1671,8 @@ static void virtual_submission(void)
           traced_value(L"GpuVaNvumdMultiConnectionTrace") ==
               adapter.gpuva_nvumd_multi_refusals &&
           adapter.gpuva_virtual_submits ==
-              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 15u : 14u) &&
+              (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 15u : 14u) +
+              (OSVGPU_INTERNAL_D3D12 ? 1u : 0u) &&
           adapter.gpuva_virtual_refusals ==
               (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u) +
               (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ? 1u : 0u) +

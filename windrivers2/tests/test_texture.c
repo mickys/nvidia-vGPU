@@ -297,6 +297,85 @@ static void rgb10a2_views(void)
     rejected(a);
 }
 
+static void rgba16f_4x_resolve(void)
+{
+    /* Channel data range includes signed HDR and a subnormal midpoint. */
+    const uint16_t samples[4][4] = {
+        {0x3c00, 0xc000, 0x0001, 0x3c00},
+        {0x4000, 0x4000, 0x0001, 0x3c00},
+        {0x4400, 0xc400, 0x0002, 0x3c00},
+        {0x4800, 0x0000, 0x0002, 0x3c00},
+    };
+    const uint16_t expected[4] = {0x4380, 0xbc00, 0x0002, 0x3c00}; /* 3.75, -1, 2 ulps, 1 */
+    struct osvgpu_mip_layout from, to;
+    const uint32_t fp16 = OSVGPU_DXGI_FORMAT_RGBA16_FLOAT;
+    const uint32_t tiled = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    assert(!osvgpu_color_4x_layout_make(fp16, 5, 3, &from));
+    assert(!osvgpu_color_mip_layout_make(fp16, 5, 3, 1, &to));
+    uint8_t input[4096] = {0}, output[4096] = {0};
+    const osvgpu_umd_resource_desc src = {.width = 5, .height = 3, .format = fp16,
+        .pitch = from.levels[0].row_bytes, .flags = OSVGPU_UMD_RESOURCE_RGBA8_4X,
+        .allocation_bytes = sizeof(input)};
+    const osvgpu_umd_resource_desc dst = {.width = 5, .height = 3, .format = fp16,
+        .pitch = to.levels[0].row_bytes, .flags = tiled, .allocation_bytes = sizeof(output)};
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t offset;
+        assert(!osvgpu_rgba8_4x_sample_offset(&from, 4, 2, i, &offset));
+        memcpy(input + offset, samples[i], sizeof(samples[i]));
+    }
+    assert(!osvgpu_rgba16f_msaa_resolve(&src, input, &dst, output));
+    uint32_t pixel;
+    assert(!osvgpu_mip_texel_offset(&to, 0, 4, 2, &pixel));
+    assert(!memcmp(output + pixel, expected, sizeof(expected)));
+    puts("RGBA16F 4x resolve: distinct HDR samples, signed channels and ties PASS");
+}
+
+static void rgba8_8x_resolve(void)
+{
+    struct osvgpu_mip_layout from;
+    const uint32_t format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    assert(!osvgpu_color_msaa_layout_make(format, 5, 3, 8, &from));
+    assert(from.levels[0].width == 20 && from.levels[0].height == 6);
+    uint8_t input[4096] = {0}, output[4096] = {0};
+    const osvgpu_umd_resource_desc src = {.width = 5, .height = 3, .format = format,
+        .pitch = from.levels[0].row_bytes, .flags = OSVGPU_UMD_RESOURCE_COLOR_8X,
+        .allocation_bytes = sizeof(input)};
+    const osvgpu_umd_resource_desc dst = {.width = 5, .height = 3, .format = format,
+        .pitch = 128, .allocation_bytes = sizeof(output)};
+    for (unsigned i = 0; i < 8; ++i) {
+        uint32_t offset;
+        assert(!osvgpu_color_msaa_sample_offset(&from, 4, 2, i, 8, &offset));
+        /* Write by independently specified 4x2 sample coordinates. */
+        const uint32_t sx = 16 + i % 4, sy = 4 + i / 4;
+        const uint32_t tile_offset = 512 + osvgpu_color_gob_offset((sx * 4) % 64, sy);
+        assert(offset == tile_offset);
+        input[tile_offset] = (uint8_t)(20 * i);
+        input[tile_offset + 1] = (uint8_t)(i * 3);
+        input[tile_offset + 3] = 255;
+    }
+    assert(!osvgpu_rgba8_msaa_resolve(&src, input, &dst, output));
+    const uint8_t expected[] = {70, 11, 0, 255};
+    assert(!memcmp(output + 2 * dst.pitch + 16, expected, sizeof(expected)));
+    assert(output[0] == 0);
+    puts("RGBA8 8x resolve: 4x2 layout, 8 distinct samples and rounded average PASS");
+}
+
+static void packed_sample_views(void)
+{
+    static const struct { uint32_t format, bytes, word; } cases[] = {
+        {24, 4, 0x58d24909}, {26, 4, 0x78d7ffa1}, {67, 4, 0x78d7ffa0},
+        {85, 2, 0x74e24915}, {86, 2, 0x54e24914}, {115, 2, 0x54e24912},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const struct osvgpu_draw_allocation a = {0x10000u, 4096, 0, 64, 16,
+            64 * cases[i].bytes, cases[i].format};
+        uint32_t header[8];
+        assert(osvgpu_color_texel_bytes(a.format) == cases[i].bytes);
+        assert(!osvgpu_texture_header(&a, header) && header[0] == cases[i].word);
+    }
+    puts("packed sampled texture storage and channel selectors PASS");
+}
+
 static void float_views(uint32_t format, uint32_t components)
 {
     struct osvgpu_draw_allocation a = {
@@ -522,6 +601,16 @@ static void fp16_cube_view_off(void)
             (6u << OSVGPU_UMD_RESOURCE_LAYER_SHIFT) | (5u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
         64, 64, layout.levels[0].row_bytes, OSVGPU_DXGI_FORMAT_RGBA16_FLOAT};
     const struct osvgpu_buffer_view whole = {OSVGPU_TEXTURE_FP16_CUBE_VIEW, 0, 5};
+    struct osvgpu_draw_allocation rgba = cube;
+    rgba.format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    assert(!osvgpu_color_array_layout_make(rgba.format, 64, 64, 5, 6, &layout, &bytes));
+    rgba.bytes = bytes;
+    rgba.pitch = layout.levels[0].row_bytes;
+    const struct osvgpu_buffer_view view = {OSVGPU_TEXTURE_RGBA8_CUBE_VIEW, 1, 2};
+    assert(!osvgpu_resource_view_header(&rgba, &view, header));
+    assert(header[0] == osvgpu_color_texture_word(rgba.format) && header[7] == 0x21);
+    assert(((header[4] >> 23) & 15u) == 3);
+    assert(osvgpu_resource_view_header(&cube, &view, header) < 0);
     assert(!osvgpu_fp16_cube_texture_header(&cube, 0, 5, header));
 #if !OSVGPU_INTERNAL_FP16_CUBE_STORAGE
     assert(osvgpu_resource_view_header(&cube, &whole, header) == -1);
@@ -623,6 +712,40 @@ static void bc_chain_extent(uint32_t format, uint32_t width, uint32_t height,
     }
 }
 
+static void typed_bc_views(void)
+{
+    static const struct { uint32_t format, block, word, srgb; } cases[] = {
+        {71, 8, 0x58d24924, 0}, {72, 8, 0x58d24924, 1},
+        {74, 16, 0x58d24925, 0}, {75, 16, 0x58d24925, 1},
+        {77, 16, 0x58d24926, 0}, {78, 16, 0x58d24926, 1},
+        {80, 8, 0x70124927, 0}, {81, 8, 0x701124a7, 0},
+        {83, 16, 0x70d24928, 0}, {84, 16, 0x70d124a8, 0},
+        {95, 16, 0x78d7ff91, 0}, {96, 16, 0x78d7ff90, 0},
+        {98, 16, 0x58d24917, 0}, {99, 16, 0x58d24917, 1},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const uint32_t format = cases[i].format;
+        const uint32_t storage = OSVGPU_UMD_RESOURCE_TILED_BC;
+        struct osvgpu_mip_layout layout;
+        assert(osvgpu_bc_block_bytes(format) == cases[i].block);
+        assert(!osvgpu_bc_layout_make_storage(format, 13, 9, 3, storage, &layout));
+        const struct osvgpu_draw_allocation a = {0x140000000ull,
+            osvgpu_bc3_allocation_bytes(&layout), storage | (3u << OSVGPU_UMD_RESOURCE_MIP_SHIFT),
+            13, 9, layout.levels[0].row_bytes, format};
+        struct osvgpu_buffer_view view = {format, 1, 2};
+        uint32_t header[8];
+        assert(!osvgpu_resource_view_header(&a, &view, header));
+        assert(header[0] == cases[i].word && ((header[4] >> 22) & 1u) == cases[i].srgb);
+        struct bc_header_reads reads;
+        assert(!bc_header_decode(header, cases[i].block, &reads));
+        assert(reads.view_first == 1 && reads.view_last == 2);
+        assert(reads.offset[2] == layout.levels[2].offset && reads.end <= a.bytes);
+        ++view.count;
+        assert(osvgpu_resource_view_header(&a, &view, header) < 0);
+    }
+    puts("typed BC views: component selectors, signed channels, sRGB, and mip spans PASS");
+}
+
 static void bc_chain_extents(void)
 {
     static const uint32_t formats[] = {OSVGPU_DXGI_FORMAT_BC3_UNORM,
@@ -665,8 +788,16 @@ static void bgrx_view_follows_switch(void)
 
 int main(void)
 {
+    const struct osvgpu_draw_allocation uint_rgba = {0x10000, 4096, 0, 2, 2, 128, OSVGPU_DXGI_FORMAT_RGBA8_UINT};
+    uint32_t uint_header[8];
+    assert(!osvgpu_texture_header(&uint_rgba, uint_header));
+    assert((uint_header[0] & 127) == 8);
+    for (unsigned channel = 0; channel < 4; ++channel)
+        assert(((uint_header[0] >> (7 + 3 * channel)) & 7) == 4);
+
  fp16_cube_view_off();
  bc_chain_extents();
+ typed_bc_views();
  bgrx_view_follows_switch();
  rgba8_4x_header();
  bc1_bindings();
@@ -676,6 +807,9 @@ int main(void)
  mip_views();
  srgb_views();
  rgb10a2_views();
+ packed_sample_views();
+ rgba16f_4x_resolve();
+ rgba8_8x_resolve();
  a8_texture();r8_texture();aniso_views();buffer_views();buffer_views_r16_sint();buffer_views_rg16_uint();buffer_views_format_table();
  buffer_view_transport();
  struct osvgpu_draw_allocation a={.gpu_va=UINT64_C(0x1234567800),.bytes=8192,

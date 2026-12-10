@@ -1,0 +1,19 @@
+schema = 1
+name = "cube-sampling-625"
+program = "test_cube_sampling.exe"
+profile = "d3d11-ddi"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 60
+risk = "user-mode"
+judged = ["^CUBE_SAMPLING=PASS cases=18$"]
+cards = [625]
+cold = false
+steps = []
+collectors = []

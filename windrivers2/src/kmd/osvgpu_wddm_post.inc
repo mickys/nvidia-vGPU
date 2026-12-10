@@ -73,6 +73,8 @@ typedef struct osvgpu_wddm_post_display {
     /* Held while a primary is read. Whoever releases the backing of an
      * allocation that may be the primary takes it too. */
     FAST_MUTEX mutex;
+    BOOLEAN use_gamma;
+    UCHAR gamma[3][256]; /* B, G, R in scanout order. */
     volatile LONG presents;       /* Presents to a primary the GPU finished */
     /* The last of them: graphics_submit_lock. */
     osvgpu_wddm_post_frame latest;
@@ -247,9 +249,17 @@ static VOID osvgpu_wddm_post_diff_row(osvgpu_wddm_post_diff *diff, ULONG row,
  * count), and adds what differs to it. Only for a buffer of ours, which is
  * cached: reading the firmware's write-combined mapping back would be slow. */
 static __forceinline BOOLEAN osvgpu_wddm_post_put_row(
-    const osvgpu_wddm_post_display *post, ULONG row, const ULONG *pixels,
+    const osvgpu_wddm_post_display *post, ULONG row, ULONG *pixels,
     osvgpu_wddm_post_diff *diff)
 {
+    if (post->use_gamma) {
+        for (ULONG x=0;x<post->info.Width;++x) {
+            ULONG pixel=pixels[x];
+            pixels[x]=(pixel&0xff000000u) | post->gamma[0][pixel&255u] |
+                ((ULONG)post->gamma[1][(pixel>>8)&255u]<<8) |
+                ((ULONG)post->gamma[2][(pixel>>16)&255u]<<16);
+        }
+    }
     PUCHAR target = post->view + (SIZE_T)row * post->info.Pitch;
     const BOOLEAN differs = diff != NULL &&
         osvgpu_wddm_rows_differ((const unsigned int *)target,

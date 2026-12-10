@@ -334,10 +334,12 @@ static void test_upload_ring(D3D10DDI_HADAPTER adapter,
         UINT first_texel;
         memcpy(&first_texel, texture_pages + 640 * 4 + 4, sizeof(first_texel));
         assert(first_texel == 0xf00000u + (i << 12));
-        /* Control: nothing but its origin keeps it off the ring, once a draw
-         * has named it again. */
+        /* Control: model a local, non-scanout texture with the same backing
+         * shape, once a draw has named it again. */
         opened.gpu_referenced = TRUE;
         opened.pitch_origin = OSVGPU_PITCH_CREATE;
+        opened.scanout_primary = FALSE;
+        opened.misc_flags = 0;
         discard_gpu_run(discard_submitted);
         update(handle, opened_handle, 0, &small, texels, 8 * 4, 0);
         assert(device->last_error == S_OK && !resource11_errors &&

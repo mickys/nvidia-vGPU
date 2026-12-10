@@ -1125,10 +1125,14 @@ static void test_event_query(void)
     device.context_created = TRUE;
     device.context = (HANDLE)1;
     D3D10DDI_HDEVICE handle = {&device};
-    osvgpu_umd_event_query storage = {(HANDLE)1, FALSE};
+    osvgpu_umd_event_query storage = {.completion = (HANDLE)1};
     D3D10DDI_HQUERY query = {&storage};
     D3D10DDI_HRTQUERY runtime = {0};
     D3D10DDIARG_CREATEQUERY args = {D3D10DDI_QUERY_OCCLUSION, 0};
+    osvgpu_create_query(handle, &args, query, runtime);
+    assert(present_allocation_error == E_OUTOFMEMORY && storage.completion == NULL);
+    /* A miniport with no sample counter refuses both query types. */
+    args.Query = D3D10DDI_QUERY_OCCLUSIONPREDICATE;
     osvgpu_create_query(handle, &args, query, runtime);
     assert(present_allocation_error == E_OUTOFMEMORY && storage.completion == NULL);
     args.Query = D3D10DDI_QUERY_EVENT;
@@ -1164,6 +1168,257 @@ static void test_event_query(void)
     osvgpu_query_get_data(handle, query, &complete, sizeof(complete), 0);
     assert(complete && device.last_error == S_OK);
     osvgpu_destroy_query(handle, query);
+}
+
+struct query_mock {
+    osvgpu_umd_device *device;
+    union {
+        struct osvgpu_sample_report samples;
+        struct osvgpu_timestamp_report timestamp;
+    } report;
+    UINT64 next_samples, next_time;
+    UINT renders;
+};
+
+static HRESULT APIENTRY render_query(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    struct query_mock *mock = handle;
+    const UINT *header = mock->device->command_buffer;
+    const D3DDDI_ALLOCATIONLIST *refs = mock->device->allocation_list;
+    assert(header[2] == render->CommandLength);
+    assert(refs[render->NumAllocations - 1].hAllocation == 900 &&
+           refs[render->NumAllocations - 1].WriteOperation);
+    if (header[3] == OSVGPU_WDDM_COMMAND_COUNTED_DRAW) {
+        const struct osvgpu_wddm_counted_draw *packet = (const void *)header;
+        const struct osvgpu_wddm_draw *draw = (const void *)(packet + 1);
+        assert(render->NumAllocations == 2 && !packet->report_offset &&
+               refs[0].hAllocation == 901 && draw->operation == OSVGPU_WDDM_COMMAND_DRAW);
+        assert(mock->report.samples.samples == UINT64_MAX);
+        mock->report.samples.samples = mock->next_samples;
+    } else {
+        const struct osvgpu_wddm_timestamp *packet = (const void *)header;
+        assert(packet->operation == OSVGPU_WDDM_COMMAND_TIMESTAMP &&
+               render->NumAllocations == 1 && packet->marker &&
+               mock->report.timestamp.marker == ~packet->marker);
+        mock->report.timestamp.marker = packet->marker;
+        mock->report.timestamp.nanoseconds = mock->next_time;
+    }
+    ++mock->renders;
+    return S_OK;
+}
+
+static HRESULT APIENTRY lock_query(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    struct query_mock *mock = handle;
+    assert(lock->hAllocation == 900 && lock->Flags.ReadOnly && lock->Flags.LockEntire);
+    lock->pData = &mock->report;
+    return S_OK;
+}
+
+static HRESULT APIENTRY unlock_query(HANDLE handle, const D3DDDICB_UNLOCK *unlock)
+{
+    (void)handle;
+    assert(unlock->NumAllocations == 1 && *unlock->phAllocations == 900);
+    return S_OK;
+}
+
+static void begin_test_query(osvgpu_umd_device *device, osvgpu_umd_event_query *storage,
+                             D3D10DDI_QUERY type)
+{
+    D3D10DDI_HDEVICE h = {device};
+    D3D10DDI_HQUERY query = {storage};
+    const D3D10DDIARG_CREATEQUERY args = {type, 0};
+    osvgpu_create_query(h, &args, query, (D3D10DDI_HRTQUERY){0});
+    assert(device->last_error == S_OK);
+    osvgpu_query_begin(h, query);
+}
+
+static void end_test_query(osvgpu_umd_device *device, osvgpu_umd_event_query *storage,
+                           void *data, UINT size)
+{
+    D3D10DDI_HDEVICE h = {device};
+    D3D10DDI_HQUERY query = {storage};
+    osvgpu_query_end(h, query);
+    assert(device->last_error == S_OK && storage->completion == query_completion);
+    osvgpu_query_get_data(h, query, NULL, 0, D3D10_DDI_GET_DATA_DO_NOT_FLUSH);
+    assert(device->last_error == DXGI_DDI_ERR_WASSTILLDRAWING);
+    assert(SetEvent(query_completion));
+    osvgpu_query_get_data(h, query, data, size, 0);
+    assert(device->last_error == S_OK);
+}
+
+static void issue_mock_counted_draw(struct query_mock *mock, UINT64 samples)
+{
+    osvgpu_umd_device *device = mock->device;
+    const struct osvgpu_wddm_draw draw = {
+        .operation = OSVGPU_WDDM_COMMAND_DRAW, .size = sizeof(draw),
+        .topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST, .count = 6, .instances = 2,
+    };
+    UINT bytes = sizeof(draw), refs = 1;
+    memcpy(device->command_buffer, &draw, bytes);
+    device->allocation_list[0].hAllocation = 901;
+    mock->next_samples = samples;
+    assert(osvgpu_has_sample_query(device));
+    osvgpu_wrap_counted_draw(device, &bytes, &refs);
+    device->pending_command_bytes = bytes;
+    device->pending_allocations = refs;
+    device->render_pending = TRUE;
+    const HRESULT status = osvgpu_submit_pending_render(device);
+    assert(SUCCEEDED(osvgpu_record_query_draw(device, &draw, TRUE, FALSE, status)));
+}
+
+static void test_extended_format_admission(void)
+{
+    osvgpu_umd_adapter adapter = {0};
+    osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC,
+        .adapter = &adapter, .qualify_rgba8_4x = TRUE};
+    const D3D10DDI_HDEVICE h = {&device};
+    D3D10DDI_MIPINFO mips[] = {{16, 8, 1, 16, 8, 1}, {8, 4, 1, 8, 4, 1}, {4, 2, 1, 4, 4, 1}};
+    D3D10DDIARG_CREATERESOURCE a = {.pMipInfoList = mips, .MipLevels = 3, .ArraySize = 1,
+        .ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D, .Usage = D3D10_DDI_USAGE_DEFAULT,
+        .BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE, .SampleDesc = {1, 0}};
+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB,
+        DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM,
+        DXGI_FORMAT_BC3_UNORM_SRGB, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC4_SNORM,
+        DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC6H_SF16,
+        DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_R11G11B10_FLOAT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_B5G6R5_UNORM,
+        DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_B4G4R4A4_UNORM};
+    for (unsigned i = 0; i < ARRAYSIZE(formats); ++i) {
+        UINT flags = 0;
+        a.Format = formats[i];
+        if (osvgpu_bc_block_bytes(a.Format)) {
+            adapter.features4 = 0;
+            osvgpu_check_format_support(h, a.Format, &flags);
+            assert(!(flags & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE));
+            adapter.features4 = OSVGPU_UMD_FEATURE4_TYPED_BC;
+        }
+        osvgpu_check_format_support(h, a.Format, &flags);
+        assert(flags & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
+        assert(osvgpu_calc_private_resource_size(h, &a) == sizeof(osvgpu_umd_resource));
+    }
+    const DXGI_FORMAT ms_formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT};
+    if (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) {
+        adapter.features4 = OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED;
+        a.MipLevels = 1;
+        for (unsigned i = 0; i < ARRAYSIZE(ms_formats); ++i)
+            for (UINT samples = 4; samples <= 8; samples *= 2) {
+                UINT quality;
+                a.Format = ms_formats[i];
+                a.SampleDesc.Count = samples;
+                a.BindFlags = i < 2 ? D3D10_DDI_BIND_RENDER_TARGET : D3D10_DDI_BIND_DEPTH_STENCIL;
+                osvgpu_check_multisample(h, a.Format, samples, &quality);
+                assert(quality == 1);
+                assert(osvgpu_calc_private_resource_size(h, &a) == sizeof(osvgpu_umd_resource));
+            }
+        adapter.features4 = 0;
+        UINT quality;
+        osvgpu_check_multisample(h, DXGI_FORMAT_R8G8B8A8_UNORM, 8, &quality);
+        assert(!quality);
+    }
+    puts("EXTENDED_FORMAT_ADMISSION=PASS");
+}
+
+static void test_counted_queries(void)
+{
+    osvgpu_umd_device device = {0};
+    struct query_mock mock = {.device = &device};
+    osvgpu_umd_adapter adapter = {0};
+    osvgpu_umd_resource report = {.device = &device, .allocation = 900,
+        .resident = TRUE, .pixels = &mock.report};
+    BYTE command[sizeof(struct osvgpu_wddm_counted_draw) + sizeof(struct osvgpu_wddm_draw)];
+    D3DDDI_ALLOCATIONLIST refs[2] = {0};
+    const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnRenderCb = render_query, .pfnLockCb = lock_query, .pfnUnlockCb = unlock_query,
+        .pfnSignalSynchronizationObject2Cb = enqueue_query_completion,
+    };
+    device.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC;
+    device.context_created = TRUE;
+    device.context = (HANDLE)1;
+    device.runtime_device.handle = &mock;
+    device.adapter = &adapter;
+    adapter.adapter_info.features3 = OSVGPU_UMD_FEATURE3_COUNTED_DRAW | OSVGPU_UMD_FEATURE3_TIMESTAMP_PACKET;
+    device.callbacks = &callbacks;
+    device.query_report = &report;
+    device.command_buffer = command;
+    device.command_buffer_size = sizeof(command);
+    device.allocation_list = refs;
+    device.allocation_list_size = ARRAYSIZE(refs);
+    const D3D10DDI_HDEVICE h = {&device};
+    osvgpu_umd_event_query occlusion, predicate, so, pipeline10, pipeline11, time, interval;
+
+    begin_test_query(&device, &occlusion, D3D10DDI_QUERY_OCCLUSION);
+    begin_test_query(&device, &predicate, D3D10DDI_QUERY_OCCLUSIONPREDICATE);
+    begin_test_query(&device, &so, D3D11DDI_QUERY_STREAMOUTPUTSTATS_STREAM2);
+    begin_test_query(&device, &pipeline10, D3D10DDI_QUERY_PIPELINESTATS);
+    begin_test_query(&device, &pipeline11, D3D11DDI_QUERY_PIPELINESTATS);
+    issue_mock_counted_draw(&mock, UINT64_C(0x100000011));
+    issue_mock_counted_draw(&mock, 7);
+    UINT64 samples = 0;
+    end_test_query(&device, &occlusion, &samples, sizeof(samples));
+    assert(samples == UINT64_C(0x100000018));
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&occlusion});
+
+    D3D10_DDI_QUERY_DATA_SO_STATISTICS so_stats = {1, 1};
+    end_test_query(&device, &so, &so_stats, sizeof(so_stats));
+    assert(!so_stats.NumPrimitivesWritten && !so_stats.PrimitivesStorageNeeded);
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&so});
+
+    D3D10_DDI_QUERY_DATA_PIPELINE_STATISTICS stats10 = {0};
+    D3D11_DDI_QUERY_DATA_PIPELINE_STATISTICS stats11 = {0};
+    end_test_query(&device, &pipeline10, &stats10, sizeof(stats10));
+    end_test_query(&device, &pipeline11, &stats11, sizeof(stats11));
+    assert(stats10.IAVertices == 24 && stats10.IAPrimitives == 8 &&
+           stats10.VSInvocations == 24 && stats10.CInvocations == 8 &&
+           stats10.CPrimitives == 8 && !stats10.PSInvocations && !stats10.GSInvocations);
+    assert(!memcmp(&stats10, &stats11, sizeof(stats10)) &&
+           !stats11.HSInvocations && !stats11.DSInvocations && !stats11.CSInvocations);
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&pipeline10});
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&pipeline11});
+
+    const D3D10DDI_HQUERY pred = {&predicate};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        BOOL visible = FALSE;
+        end_test_query(&device, &predicate, &visible, sizeof(visible));
+        assert(visible == !pass);
+        osvgpu_set_predication(h, pred, visible);
+        const UINT renders = mock.renders;
+        osvgpu_draw(h, 3, 0);
+        osvgpu_copy_resource(h, (D3D10DDI_HRESOURCE){0}, (D3D10DDI_HRESOURCE){0});
+        assert(device.predicate_skip && device.last_error == S_OK && mock.renders == renders);
+        osvgpu_set_predication(h, pred, !visible);
+        assert(!device.predicate_skip);
+        osvgpu_set_predication(h, pred, visible);
+        osvgpu_set_predication(h, (D3D10DDI_HQUERY){0}, FALSE);
+        assert(!device.predicate_skip);
+        if (!pass) {
+            osvgpu_query_begin(h, pred);
+            issue_mock_counted_draw(&mock, 0);
+        }
+    }
+    osvgpu_destroy_query(h, pred);
+
+    mock.next_time = 100;
+    begin_test_query(&device, &interval, D3D10DDI_QUERY_TIMESTAMPDISJOINT);
+    begin_test_query(&device, &time, D3D10DDI_QUERY_TIMESTAMP);
+    mock.next_time = UINT64_C(0x100000050);
+    UINT64 timestamp = 0;
+    end_test_query(&device, &time, &timestamp, sizeof(timestamp));
+    assert(timestamp == mock.next_time);
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&time});
+
+    ++mock.next_time;
+    D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = {0};
+    end_test_query(&device, &interval, &disjoint, sizeof(disjoint));
+    assert(disjoint.Frequency == UINT64_C(1000000000) && !disjoint.Disjoint);
+    osvgpu_query_begin(h, (D3D10DDI_HQUERY){&interval});
+    mock.next_time = 1;
+    end_test_query(&device, &interval, &disjoint, sizeof(disjoint));
+    assert(disjoint.Disjoint);
+    osvgpu_destroy_query(h, (D3D10DDI_HQUERY){&interval});
+    assert(!device.active_queries && mock.renders == 8);
+    puts("D3D_QUERY_TYPES=PASS occlusion predicate so pipeline10 pipeline11 timestamp disjoint");
 }
 
 static BOOL last_present_primary, expect_section_backed_present;
@@ -3197,7 +3452,7 @@ static WCHAR present_event[512];
 
 static BOOL upload_provider_enabled;
 static unsigned upload_event_count;
-static WCHAR upload_event[320];
+static WCHAR upload_event[384];
 
 static BOOLEAN WINAPI test_present_provider_enabled(REGHANDLE handle, UCHAR level,
                                                    ULONGLONG keyword)
@@ -3245,20 +3500,25 @@ static void test_upload_event(void)
     upload_provider_enabled = TRUE;
     const LONGLONG begin = osvgpu_upload_begin();
     assert(begin);
-    osvgpu_upload_end(begin, "copy", &target, TRUE, &source, FALSE, 16, 8, S_OK);
+    LARGE_INTEGER frequency;
+    assert(QueryPerformanceFrequency(&frequency));
+    osvgpu_upload_end_timed(begin, "copy", &target, TRUE, &source, FALSE, 16, 8, S_OK,
+        frequency.QuadPart / 500, frequency.QuadPart / 1000);
     upload_provider_enabled = FALSE;
     assert(upload_event_count == 1);
     WCHAR op[16], exe[65];
-    unsigned long long us;
+    unsigned long long us, lock_wait_us, copy_us;
     unsigned w, h, bytes, format, usage, bind, used, source_used;
     unsigned flags, source_flags, primary, source_primary;
     int source_usage;
     unsigned long status;
     assert(swscanf(upload_event, L"osvgpu-upload-v1 op=%15ls us=%llu w=%u h=%u bytes=%u fmt=%u "
         L"dst_usage=%u dst_bind=0x%x dst_gpu=%u src_usage=%d src_gpu=%u status=0x%lx "
-        L"dst_flags=0x%x src_flags=0x%x dst_primary=%u src_primary=%u exe=%64ls",
+        L"dst_flags=0x%x src_flags=0x%x dst_primary=%u src_primary=%u exe=%64ls "
+        L"lock_wait_us=%llu copy_us=%llu",
         op, &us, &w, &h, &bytes, &format, &usage, &bind, &used, &source_usage, &source_used,
-        &status, &flags, &source_flags, &primary, &source_primary, exe) == 17);
+        &status, &flags, &source_flags, &primary, &source_primary, exe, &lock_wait_us, &copy_us) == 19);
+    assert(lock_wait_us >= 1999 && lock_wait_us <= 2000 && copy_us >= 999 && copy_us <= 1000);
     assert(!wcscmp(op, L"copy") && w == 16 && h == 8 && bytes == 65536 &&
         format == DXGI_FORMAT_B8G8R8A8_UNORM && usage == D3D10_DDI_USAGE_DEFAULT &&
         bind == 0x8 && used == 1 && source_usage == D3D10_DDI_USAGE_STAGING &&
@@ -4187,7 +4447,7 @@ static void test_d3d11_shared_slots(const D3D10_1DDI_DEVICEFUNCS *source,
 #undef OSVGPU_DDI_QUALIFIED
 #undef OSVGPU_DDI_10_1
 #undef OSVGPU_DDI_COMMON
-    assert(slots == 90 && !table.pfnResourceResolveSubresource);
+    assert(slots == 91 && !table.pfnResourceResolveSubresource);
     UINT support = 0;
     table.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
     assert(support & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE);
@@ -4256,6 +4516,7 @@ static void test_d3d11_compute_prepare_callbacks(void)
     assert(table.pfnCsSetUnorderedAccessViews == osvgpu_cs_set_uav_11 &&
         table.pfnCsSetShader == osvgpu_cs_set_shader_11 &&
         table.pfnDispatch == osvgpu_cs_dispatch_11 &&
+        table.pfnDispatchIndirect == osvgpu_cs_dispatch_indirect_11 &&
         !table.pfnCreateComputeShader);
     D3D10DDI_HDEVICE handle = {&device};
     osvgpu_umd_resource code = {.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,
@@ -4282,7 +4543,8 @@ static void test_d3d11_compute_prepare_callbacks(void)
     struct osvgpu_wddm_compute_prepare packet = {0};
     D3DDDI_ALLOCATIONLIST allocations[2] = {{0}};
     struct compute_prepare_fixture fixture = {.device = &device};
-    const D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = render_compute_prepare};
+    const D3DDDI_DEVICECALLBACKS callbacks = {.pfnRenderCb = render_compute_prepare,
+        .pfnLockCb = lock_indirect, .pfnUnlockCb = unlock_indirect};
     device.command_buffer = &packet;
     device.command_buffer_size = sizeof(packet);
     device.allocation_list = allocations;
@@ -4292,34 +4554,39 @@ static void test_d3d11_compute_prepare_callbacks(void)
     const D3D11DDI_HUNORDEREDACCESSVIEW uav_handle = {&view};
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
     table.pfnCsSetShader(handle, (D3D10DDI_HSHADER){&shader});
-    assert(device.cs_uav == &view && device.cs_program == &shader);
+    assert(device.cs_uavs[0] == &view && device.cs_program == &shader);
     table.pfnCsSetUnorderedAccessViews(handle, 0, 0, NULL, NULL);
     table.pfnCsSetUnorderedAccessViews(handle, 1, 0, NULL, NULL);
-    if (device.cs_uav != &view) {
+    if (device.cs_uavs[0] != &view) {
         fputs("FAIL zero-view UAV update changed an existing binding\n", stderr);
         exit(91);
     }
     const D3D11DDI_HUNORDEREDACCESSVIEW null_uav_handle = {NULL};
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &null_uav_handle, NULL);
-    assert(device.cs_uav == NULL);
+    assert(device.cs_uavs[0] == NULL);
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, NULL);
-    assert(device.cs_uav == &view);
+    assert(device.cs_uavs[0] == &view);
     /* A dispatch hands both allocations to the GPU, so the CPU may no longer
      * write the storage buffer without a lock. */
     device.direct_upload = TRUE;
     code.resident = storage.resident = TRUE;
     assert(osvgpu_cpu_owned(&storage));
     table.pfnDispatch(handle, 1, 1, 1);
+    device.last_error = S_OK;
+    table.pfnDispatch(handle, 0, 1, 1);
+    table.pfnDispatch(handle, 1, 0, 1);
+    table.pfnDispatch(handle, 1, 1, 0);
+    assert(device.last_error == S_OK && fixture.submits == 1);
     assert(fixture.submits == 1 && !device.render_pending &&
         !device.pending_command_bytes && !device.pending_allocations);
     assert(code.gpu_referenced && storage.gpu_referenced && !osvgpu_cpu_owned(&storage));
     for (UINT i = 0; i < sizeof(mapped); ++i) assert(mapped[i] == 0xa5);
     UINT first_count = 0, later_count = 7;
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, &first_count);
-    assert(device.cs_uav == &view);
+    assert(device.cs_uavs[0] == &view);
     table.pfnDispatch(handle, 1, 1, 1);
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &uav_handle, &later_count);
-    assert(device.cs_uav == &view);
+    assert(device.cs_uavs[0] == &view);
     table.pfnDispatch(handle, 1, 1, 1);
     assert(fixture.submits == 3);
     shader.compute.program.code_bytes = 32;
@@ -4343,7 +4610,7 @@ static void test_d3d11_compute_prepare_callbacks(void)
     table.pfnDispatch(handle, 2, 1, 1);
     assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
     table.pfnCsSetUnorderedAccessViews(handle, 0, 1, &null_uav_handle, NULL);
-    assert(!device.cs_uav);
+    assert(!device.cs_uavs[0]);
     table.pfnDispatch(handle, 1, 1, 1);
     assert(fixture.submits == 3 && device.last_error == E_INVALIDARG);
     /* A pending flush may rotate both buffers. The post-flush validation
@@ -4398,6 +4665,30 @@ static void test_d3d11_compute_prepare_callbacks(void)
         device.pending_allocations == 1);
     device.render_pending = FALSE;
     device.pending_command_bytes = device.pending_allocations = 0;
+    /* The argument pointer must name runtime storage, with a byte offset.
+     * The private shadow intentionally contains different group counts. */
+    const UINT shadow[4] = {0, 9, 9, 9};
+    osvgpu_umd_resource argument_buffer = {.magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC,
+        .device = &device, .allocated = TRUE, .allocation = 112,
+        .usage = D3D10_DDI_USAGE_DEFAULT, .misc_flags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS,
+        .desc = {.flags = OSVGPU_UMD_RESOURCE_BUFFER, .width = sizeof(shadow)},
+        .pixels = (void *)shadow};
+    const D3D10DDI_HRESOURCE argument_handle = {&argument_buffer};
+    const UINT groups[3] = {1, 1, 1};
+    memcpy(indirect_bytes + 4, groups, sizeof(groups));
+    indirect_locks = indirect_unlocks = 0;
+    device.last_error = S_OK;
+    table.pfnDispatchIndirect(handle, argument_handle, 4);
+    assert(device.last_error == S_OK && fixture.submits == 5 &&
+        indirect_locks == 1 && indirect_unlocks == 1);
+    memset(indirect_bytes + 4, 0, sizeof(groups));
+    table.pfnDispatchIndirect(handle, argument_handle, 4);
+    assert(device.last_error == S_OK && fixture.submits == 5 &&
+        indirect_locks == 2 && indirect_unlocks == 2);
+    table.pfnDispatchIndirect(handle, argument_handle, 8);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED && fixture.submits == 5 &&
+        indirect_locks == 2 && indirect_unlocks == 2);
+    indirect_locks = indirect_unlocks = 0;
     puts("PASS opt-in typed compute bind/packet callbacks; mapped bytes unchanged offline");
 }
 
@@ -4434,7 +4725,7 @@ static void test_d3d11_constructed_table(void)
     _Static_assert(sizeof(slots) == sizeof(guarded.funcs), "slot extent");
     memcpy(slots, &guarded.funcs, sizeof(slots));
     for (size_t i = 0; i < 150; ++i) installed += slots[i] != 0;
-    assert(installed == 106);
+    assert(installed == 106 + (OSVGPU_INTERNAL_STREAM_OUTPUT ? 3 : 0));
     for (size_t i = 146; i < 150; ++i) assert(slots[i] == 0);
     printf("Constructed 11.0 table: %zu/150 callbacks; build-2 recycle tail empty\n", installed);
     UINT support = 0;
@@ -4456,7 +4747,7 @@ static void test_so_shader_declarations(void)
 {
     osvgpu_umd_device device = {.magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC};
     const D3D10DDI_HDEVICE handle = {&device};
-    const UINT code[] = {0x00020040, 3, 0x01000000};
+    const UINT code[] = {0x00020040, 5, 0x0100185d, 0x0100285c, 0x0100003e};
     D3D10DDIARG_SIGNATURE_ENTRY output = {
         .SystemValue = D3D10_SB_NAME_POSITION, .Register = 0, .Mask = 15};
     const D3D10DDIARG_STAGE_IO_SIGNATURES io = {
@@ -4497,9 +4788,62 @@ static void test_so_shader_declarations(void)
     create11(handle, &desc11, (D3D10DDI_HSHADER){0}, (D3D10DDI_HRTSHADER){0}, &io);
     assert(device.last_error == D3DDDIERR_DEVICEREMOVED);
     entry11.Stream = 0;
-    desc11.NumStrides = 2;
+    desc11.NumStrides = 5;
     assert(size11(handle, &desc11, &io) == (SIZE_T)-1);
+    D3D11DDIARG_STREAM_OUTPUT_DECLARATION_ENTRY two[] = {{0,0,0,7},{0,0,1,15}};
+    desc11.pOutputStreamDecl = two;
+    desc11.NumEntries = 2;
+    desc11.NumStrides = 1;
+    stride = 28;
+    assert(size11(handle, &desc11, &io) == OSVGPU_REFUSED_SIZE);
+    create11(handle,&desc11,(D3D10DDI_HSHADER){0},(D3D10DDI_HRTSHADER){0},&io);
+    assert(device.last_error == D3DDDIERR_DEVICEREMOVED);
     puts("typed SO declaration validation: 10.x and 11.0 callbacks passed");
+}
+
+/* A default-profile capture with no raster target. The bytes come through
+ * the ordinary resource-copy path and drive the subsequent DrawAuto count. */
+static void test_default_stream_capture(void)
+{
+    static const UINT vs_code[] = {0x10040,15,0x0300005f,0x001010f2,0,
+        0x04000067,0x001020f2,0,1,0x05000036,0x001020f2,0,0x00101e46,0,0x0100003e};
+    static const UINT gs_code[] = {0x20040,37,0x05000061,0x002010f2,3,0,1,
+        0x0100185d,0x0100285c,0x04000067,0x001020f2,0,1,0x0200005e,3,
+        0x06000036,0x001020f2,0,0x00201e46,0,0,0x01000013,
+        0x06000036,0x001020f2,0,0x00201e46,1,0,0x01000013,
+        0x06000036,0x001020f2,0,0x00201e46,2,0,0x01000013,0x0100003e};
+    osvgpu_umd_device d={.magic=OSVGPU_UMD_DEVICE_HANDLE_MAGIC,.direct_upload=TRUE,
+        .topology=D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST, .sample_mask=UINT_MAX};
+    osvgpu_umd_shader *vs=calloc(1,sizeof(*vs)+sizeof(vs_code));
+    osvgpu_umd_shader *gs=calloc(1,sizeof(*gs)+sizeof(gs_code));
+    assert(vs && gs);
+    memcpy(vs->code,vs_code,sizeof(vs_code)); vs->dwords=ARRAYSIZE(vs_code);
+    memcpy(gs->code,gs_code,sizeof(gs_code)); gs->dwords=ARRAYSIZE(gs_code);
+    gs->so_count=1; gs->so_stride[0]=16; gs->so_entries[0].RegisterMask=15;
+    gs->stage=OSVGPU_SHADER_GEOMETRY;
+    d.shaders[OSVGPU_SHADER_VERTEX]=vs; d.shaders[OSVGPU_SHADER_GEOMETRY]=gs;
+    osvgpu_umd_layout layout={.count=1};
+    layout.elements[0].Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    d.input_layout=&layout;
+    UINT input[12],out[12]={0};
+    for (UINT i=0;i<12;i++) input[i]=i+1;
+    osvgpu_umd_resource src={.device=&d,.allocation=1,.allocated=TRUE,.pixels=input};
+    src.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;
+    src.desc.width=src.desc.pitch=src.desc.allocation_bytes=sizeof(input);
+    src.desc.height=1;
+    osvgpu_umd_resource dst=src;
+    dst.allocation=2; dst.pixels=out;
+    d.vertex_buffers[0]=&src; d.vertex_strides[0]=16; d.stream_outputs[0]=&dst;
+    osvgpu_umd_event_query stats={.owner=&d,.type=D3D10DDI_QUERY_STREAMOUTPUTSTATS};
+    d.active_queries=&stats;
+    assert(osvgpu_build_draw_internal(&d,3,0,FALSE,0,1,0)==S_OK);
+    assert(!memcmp(input,out,sizeof(out)) && dst.so_vertices==3);
+    osvgpu_umd_event_query pred={.owner=&d,.type=D3D10DDI_QUERY_STREAMOVERFLOWPREDICATE,.next=&stats};
+    d.active_queries=&pred;
+    assert(osvgpu_build_draw_internal(&d,3,0,FALSE,0,1,0)==S_OK);
+    assert(dst.so_vertices==3 && pred.samples==1);
+    assert(stats.primitives.NumPrimitivesWritten==1 && stats.primitives.PrimitivesStorageNeeded==2);
+    free(gs); free(vs);
 }
 
 static unsigned resource11_allocs, resource11_frees, resource11_errors;
@@ -5163,6 +5507,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     const D3D11DDIARG_CREATERESOURCE uav_buffer = {
         .pMipInfoList = &uav_mip, .ResourceDimension = D3D10DDIRESOURCE_BUFFER,
         .BindFlags = D3D11_DDI_BIND_UNORDERED_ACCESS,
+        .MiscFlags = D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS,
         .Usage = D3D10_DDI_USAGE_DEFAULT, .MipLevels = 1, .ArraySize = 1,
     };
     const D3D10DDIARG_CREATERESOURCE legacy_uav = {
@@ -5182,13 +5527,14 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     assert(table.pfnCalcPrivateResourceSize(handle, &mixed_uav) == (SIZE_T)-1);
     table.pfnCreateResource(handle, &mixed_uav, out, runtime);
     assert(!memcmp(&guarded.resource, rejected_legacy, sizeof(rejected_legacy)) &&
-        resource11_allocs == 3 && resource11_errors == 1 && resource11_error == E_INVALIDARG);
+        resource11_allocs == 3 && resource11_errors == 1 && resource11_error == D3DDDIERR_DEVICEREMOVED);
     resource11_errors = 0;
     device->last_error = S_OK;
     assert(table.pfnCalcPrivateResourceSize(handle, &uav_buffer) == sizeof(guarded.resource));
     table.pfnCreateResource(handle, &uav_buffer, out, runtime);
     assert(created->allocated && created->desc.flags == OSVGPU_UMD_RESOURCE_BUFFER &&
-        created->bind_flags == D3D11_DDI_BIND_UNORDERED_ACCESS && !resource11_errors);
+        created->bind_flags == D3D11_DDI_BIND_UNORDERED_ACCESS &&
+        created->misc_flags == D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS && !resource11_errors);
     osvgpu_umd_uav state = {0};
     const D3D11DDI_HUNORDEREDACCESSVIEW view = {&state};
     D3D11DDIARG_CREATEUNORDEREDACCESSVIEW uav = {
@@ -5305,7 +5651,8 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     stream.BindFlags |= D3D10_DDI_BIND_STREAM_OUTPUT;
     D3D11DDIARG_CREATERESOURCE invalid_stream = stream;
     invalid_stream.BindFlags = D3D10_DDI_BIND_STREAM_OUTPUT;
-    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
+    assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) ==
+        (OSVGPU_INTERNAL_STREAM_OUTPUT ? sizeof(osvgpu_umd_resource) : (SIZE_T)-1));
     invalid_stream.BindFlags = stream.BindFlags | D3D10_DDI_BIND_INDEX_BUFFER;
     assert(table.pfnCalcPrivateResourceSize(handle, &invalid_stream) == (SIZE_T)-1);
     invalid_stream.BindFlags = stream.BindFlags | D3D11_DDI_BIND_UNORDERED_ACCESS;
@@ -5315,7 +5662,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     memcpy(rejected_stream, &guarded.resource, sizeof(rejected_stream));
     table.pfnCreateResource(handle, &invalid_stream, out, runtime);
     assert(!memcmp(&guarded.resource, rejected_stream, sizeof(rejected_stream)) &&
-        resource11_allocs == 4 && resource11_errors == 1 && resource11_error == E_INVALIDARG);
+        resource11_allocs == 4 && resource11_errors == 1 && resource11_error == D3DDDIERR_DEVICEREMOVED);
     resource11_errors = 0;
     device->last_error = S_OK;
     invalid_stream = stream;
@@ -5378,7 +5725,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
         assert(resource11_errors == i && device->last_error == (i ? resource11_error : S_OK));
         table.pfnCreateResource(handle, invalid, out, runtime);
         assert(resource11_errors == i + 1 &&
-            resource11_error == (i == 10 ? E_OUTOFMEMORY : E_INVALIDARG));
+            resource11_error == (i == 10 ? E_OUTOFMEMORY : D3DDDIERR_DEVICEREMOVED));
         assert(!memcmp(&guarded.resource, sentinel, sizeof(sentinel)));
         assert(primary.DriverFlags == 0x80 && resource11_allocs == 5 && resource11_frees == 5);
     }
@@ -5386,7 +5733,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     resource11_allocate_result = E_FAIL;
     table.pfnCreateResource(handle, &desc, out, runtime);
     assert(resource11_allocs == 6 && resource11_errors == ARRAYSIZE(bad) + 2 &&
-        resource11_error == E_FAIL && device->last_error == E_FAIL);
+        resource11_error == D3DDDIERR_DEVICEREMOVED && device->last_error == D3DDDIERR_DEVICEREMOVED);
     assert(primary.DriverFlags == 0x80 && !created->magic && !created->allocated && !created->pixels);
     table.pfnDestroyResource(handle, out);
     assert(resource11_frees == 5);
@@ -5400,6 +5747,7 @@ static void test_d3d11_resource_slots(D3D10DDI_HDEVICE handle,
     };
     D3D11DDIARG_CREATERESOURCE ordinary_cb11 = uav_buffer;
     ordinary_cb11.BindFlags = D3D10_DDI_BIND_CONSTANT_BUFFER;
+    ordinary_cb11.MiscFlags = 0;
     assert(size10(handle, &ordinary_cb) == sizeof(guarded.resource));
     assert(table.pfnCalcPrivateResourceSize(handle, &ordinary_cb11) == sizeof(guarded.resource));
     create10(handle, &ordinary_cb, out, runtime);
@@ -5806,8 +6154,10 @@ static void test_d3d11_dsv_slots(D3D10DDI_HDEVICE handle,
     bad[19].hDrvResource.pDrvPrivate = &texture1d;
     bad[20].hDrvResource.pDrvPrivate = NULL;
     osvgpu_umd_resource invalid_4x = depth;
-    invalid_4x.desc.flags = OSVGPU_UMD_RESOURCE_D24S8_4X;
-    invalid_4x.desc.format = DXGI_FORMAT_D32_FLOAT;
+    invalid_4x.desc.flags = OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ?
+        OSVGPU_UMD_RESOURCE_DEPTH_8X : OSVGPU_UMD_RESOURCE_DEPTH_4X;
+    invalid_4x.desc.format = OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ?
+        DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_D32_FLOAT;
     bad[21].hDrvResource.pDrvPrivate = &invalid_4x;
     bad[21].Format = invalid_4x.desc.format;
 
@@ -6103,10 +6453,29 @@ static void test_typeless_depth_buffer(void)
     assert(active && !references && device.refusal_line);
 }
 
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+#include "test_umd_so.inc"
+#endif
+
 int main(int argc, char **argv)
 {
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (argc == 2 && !strcmp(argv[1], "--queries")) {
+        test_event_query();
+        test_counted_queries();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--stream-output")) {
+        test_so_capture_and_draw_auto();
+        return 0;
+    }
+#endif
     /* First: it registers the provider, whose handle later tests replace. */
     test_upload_event();
+#if OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+    test_desktop_frame_copy();
+    test_desktop_fp16_open_copy();
+#endif
     test_typeless_depth_buffer();
     test_empty_texture_slot();
     test_refused_render_residency_retry();
@@ -6248,6 +6617,7 @@ int main(int argc, char **argv)
     test_mip_resource_creation();
     test_d3d11_constructed_table();
     test_so_shader_declarations();
+    test_default_stream_capture();
     test_d3d11_compute_prepare_callbacks();
     test_d3d11_clear_uav_uint();
     test_d3d11_clear_uav_float();
@@ -6299,6 +6669,8 @@ int main(int argc, char **argv)
     test_dxgi_blt_rejects_non_linear_color();
     test_dxgi_present_blt_pitch();
     test_event_query();
+    test_counted_queries();
+    test_extended_format_admission();
     test_present_resource();test_buffer_srv();test_bc_unorm_admission();test_index_binding();
     osvgpu_umd_device device={0};D3D10DDI_HDEVICE h={&device};
     D3DDDI_DEVICECALLBACKS callbacks={0};callbacks.pfnRenderCb=capture_render;
@@ -6388,12 +6760,12 @@ int main(int argc, char **argv)
     osvgpu_umd_resource so={0};so.magic=OSVGPU_UMD_RESOURCE_HANDLE_MAGIC;
     so.device=&device;so.allocated=TRUE;so.desc.flags=OSVGPU_UMD_RESOURCE_BUFFER;
     so.desc.width=256;so.bind_flags=D3D10_DDI_BIND_STREAM_OUTPUT;
-    D3D10DDI_HRESOURCE sh[4]={{&so},{NULL},{&so},{&so}};
+    D3D10DDI_HRESOURCE sh[4]={{NULL},{NULL},{NULL},{&so}};
     UINT offsets[4]={0,0,16,UINT_MAX};
     osvgpu_so_targets(h,4,0,sh,offsets);
     assert(device.stream_outputs[3]==&so && device.stream_output_offsets[3]==UINT_MAX);
     assert(!osvgpu_draw_profile(&device));
-    offsets[0]=3;device.last_error=S_OK;osvgpu_so_targets(h,1,3,sh,offsets);
+    sh[0].pDrvPrivate=&so; offsets[0]=3;device.last_error=S_OK;osvgpu_so_targets(h,1,3,sh,offsets);
     assert(FAILED(device.last_error) && device.stream_outputs[3]==&so);
     offsets[0]=4;osvgpu_so_targets(h,1,3,sh,offsets);
     assert(device.stream_outputs[0]==&so && device.stream_output_offsets[0]==4);
@@ -6405,6 +6777,16 @@ int main(int argc, char **argv)
     D3D10DDI_HQUERY empty_query={NULL},unsupported_query={&so};
     osvgpu_set_predication(h,empty_query,TRUE);assert(device.last_error==S_OK);
     osvgpu_set_predication(h,empty_query,FALSE);assert(device.last_error==S_OK);
+    osvgpu_umd_event_query pred = {.owner=&device,.type=D3D10DDI_QUERY_OCCLUSIONPREDICATE,.completion=(HANDLE)1,.samples=1};
+    D3D10DDI_HQUERY ph = {&pred};
+    osvgpu_set_predication(h,ph,TRUE);
+    assert(device.predicate_skip);
+    osvgpu_draw(h,3,0);
+    assert(device.last_error==S_OK);
+    osvgpu_set_predication(h,ph,FALSE);
+    assert(!device.predicate_skip);
+    osvgpu_set_text_filter_size(h,0,9);
+    assert(device.text_filter_width==1 && device.text_filter_height==7);
     osvgpu_set_predication(h,unsupported_query,TRUE);assert(FAILED(device.last_error));
     device.last_error=S_OK;
     D3D10DDI_HSHADERRESOURCEVIEW empty_views[128]={{0}};

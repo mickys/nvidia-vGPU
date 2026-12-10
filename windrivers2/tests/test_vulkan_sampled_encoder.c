@@ -629,6 +629,96 @@ static void test_texel_buffers(void)
     REJECTED(r);
 }
 
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+static void test_sampled_shared_surface(void)
+{
+    struct request r = base_request();
+    struct osvgpu_spirv_texture_binding *texture = &r.packet.sampled.textures[0];
+    struct osvgpu_draw_allocation *source = &r.alloc[texture->allocation];
+    texture->width = 32;
+    texture->height = 16;
+    texture->pitch = 256;
+    texture->format = OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM;
+    source->flags = 0;
+    source->width = texture->width;
+    source->height = texture->height;
+    source->pitch = texture->pitch;
+    source->format = texture->format;
+    source->bytes = 4096;
+    ACCEPTED(r);
+    source->pitch = 128;
+    REJECTED(r);
+    source->pitch = 256;
+    source->format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    REJECTED(r);
+    puts("PASS sampled D3D11 shared surface layout and metadata validation");
+}
+#endif
+
+#if OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED
+static void test_sampled_d16(void)
+{
+    struct request r = base_request();
+    struct osvgpu_mip_level level;
+    CHECK(!osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D16_UNORM, 64, 64, &level));
+    r.alloc[5] = r.alloc[4];
+    r.alloc[4] = (struct osvgpu_draw_allocation){.gpu_va = UINT64_C(0x100700000),
+        .bytes = (level.bytes + 4095u) & ~4095u, .flags = OSVGPU_UMD_RESOURCE_DEPTH,
+        .width = 64, .height = 64, .pitch = level.row_bytes, .format = OSVGPU_DXGI_FORMAT_D16_UNORM};
+    r.alloc[0].flags = OSVGPU_UMD_RESOURCE_TILED_MIPS | (1u << OSVGPU_UMD_RESOURCE_MIP_SHIFT);
+    r.alloc[0].format = OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM;
+    r.count = 6;
+    draw_of(&r)->state.vertex_count = 6;
+    draw_of(&r)->state.first_vertex = 6;
+    r.write_mask = 1u | (1u << 4);
+    uniform_of(&r)->draw_refs = 5;
+    r.packet.sampled.textures[0].allocation = 5;
+    r.packet.sampled.state = OSVGPU_SPIRV_SAMPLED_OUTPUT | OSVGPU_SPIRV_SAMPLED_RASTER |
+        OSVGPU_SPIRV_SAMPLED_D16;
+    r.packet.sampled.reserved = 5u | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+    r.packet.draw.draw.raster.depth_max = float_bits(1);
+    r.packet.draw.output.blend.write_mask = 15;
+    struct encoded e = encode(&r);
+    CHECK(e.status == OSVGPU_OK && e.words);
+    uint32_t values[8];
+    CHECK(method(e.push, e.words, 0x1288, values) == 1); /* texture data invalidate */
+    CHECK(method(e.push, e.words, 0x0fe8, values) == 1 && values[0] == 0x13); /* D16 */
+    CHECK(method(e.push, e.words, 0x130c, values) == 1 && values[0] == 0x201); /* LESS */
+    CHECK(method(e.push, e.words, 0x12e8, values) == 1 && values[0] == 1);
+    /* The cube combines the existing texture and depth state with a VS UBO. */
+    struct request cube = r;
+    cube.count = 7;
+    cube.alloc[6] = cube.alloc[5];
+    cube.alloc[5] = (struct osvgpu_draw_allocation){.gpu_va = UINT64_C(0x100800000),
+        .bytes = 4096, .flags = OSVGPU_UMD_RESOURCE_BUFFER,
+        .width = 64, .height = 1, .pitch = 64};
+    cube.packet.sampled.textures[0].allocation = 6;
+    uniform_of(&cube)->uniform[0] = (struct osvgpu_spirv_uniform_binding){5, 0, 0, 48};
+    e = encode(&cube);
+    CHECK(e.status == OSVGPU_OK && e.words);
+    CHECK(method(e.push, e.words, 0x2380, values) == 1 && values[0] == 256);
+    CHECK(method(e.push, e.words, 0x2384, values) == 1 &&
+          values[0] == (uint32_t)(cube.alloc[5].gpu_va >> 32));
+    CHECK(method(e.push, e.words, 0x2388, values) == 1 &&
+          values[0] == (uint32_t)cube.alloc[5].gpu_va);
+    CHECK(method(e.push, e.words, 0x1288, values) == 1);
+    CHECK(method(e.push, e.words, 0x0fe8, values) == 1 && values[0] == 0x13);
+    uniform_of(&cube)->uniform[0].allocation = 4;
+    REJECTED(cube);
+    puts("PASS cube sampled D16 draw with vertex transform UBO");
+    r.write_mask = 1; REJECTED(r);
+    r.packet.sampled.reserved &= ~OSVGPU_DRAW_DEPTH_WRITE; ACCEPTED(r);
+    r.write_mask |= 1u << 5; REJECTED(r);
+    r.write_mask = 1;
+    struct request invalid = r;
+    invalid.alloc[5].gpu_va = invalid.alloc[4].gpu_va; REJECTED(invalid);
+    invalid = r; invalid.alloc[4].height /= 2; REJECTED(invalid);
+    invalid = r; invalid.packet.sampled.reserved |= OSVGPU_DRAW_STENCIL_ENABLE; REJECTED(invalid);
+    invalid = r; uniform_of(&invalid)->work.pass.instances = 2; REJECTED(invalid);
+    invalid = r; invalid.alloc[0].flags = 0; REJECTED(invalid);
+}
+#endif
+
 static void test_validation(void)
 {
     struct request r = base_request();
@@ -765,6 +855,12 @@ int main(void)
     CHECK(OSVGPU_SPIRV_SAMPLED_TEXTURES == 16 && OSVGPU_SPIRV_SAMPLED_SAMPLERS == 16);
     CHECK(sizeof(r.packet) == sizeof(struct osvgpu_wddm_spirv_output_draw) + 16 + 16 * 72);
     CHECK(osvgpu_spirv_packet_size(OSVGPU_WDDM_COMMAND_SPIRV_SAMPLED_DRAW) == sizeof(r.packet));
+#if OSVGPU_SPIRV_OPTIMAL_RGBA8_TARGET_ENABLED
+    test_sampled_d16();
+#endif
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    test_sampled_shared_surface();
+#endif
     test_texture_headers();
     test_expanded_texture();
     test_sampler_headers();

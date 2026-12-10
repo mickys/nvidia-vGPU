@@ -1,0 +1,19 @@
+schema = 1
+name = "swapchain-661-11"
+program = "swapchain_661.exe"
+profile = "nvumd-discover"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["--api", "11"]
+expected_exit = 0
+timeout_s = 300
+risk = "kernel-submit"
+judged = ["^RESULT swap661 api=11 pass=23 fail=0$"]
+cards = [661]
+cold = false
+steps = []
+collectors = []

@@ -16,6 +16,7 @@
 // resource. Neither process copies the surface to the other, so B can only
 // reach the producer through one shared backing.
 #include <windows.h>
+#include <wrl/client.h>
 #include "d3d11_resource_probe.hpp"
 #include <string>
 #include <vector>
@@ -207,7 +208,7 @@ struct sampler_pass {
 };
 
 struct kind {
-    bool keyed, nt;
+    bool keyed, nt, inherited, fp16;
 };
 
 bool acquire(IDXGIKeyedMutex *mutex, UINT64 key)
@@ -245,7 +246,12 @@ int consume(const kind &k, const wchar_t *handle_text, const wchar_t *ready_name
             status = g.device->QueryInterface(__uuidof(ID3D11Device1),
                 reinterpret_cast<void **>(&device1));
             if (SUCCEEDED(status)) {
-                status = device1->OpenSharedResourceByName(handle_text,
+                if (k.inherited) {
+                    const HANDLE handle = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(
+                        wcstoull(handle_text, nullptr, 16)));
+                    status = device1->OpenSharedResource1(handle, __uuidof(ID3D11Texture2D),
+                        reinterpret_cast<void **>(&shared));
+                } else status = device1->OpenSharedResourceByName(handle_text,
                     DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
                     __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&shared));
                 device1->Release();
@@ -269,7 +275,7 @@ int consume(const kind &k, const wchar_t *handle_text, const wchar_t *ready_name
         use_us[i] = elapsed_us(opened, used);
         if (!g.exact(pass.target, kColourA, "ConsumerSampledPixels")) return 1;
         const bool last = i + 1 == opens;
-        if (last && !g.clear(shared, kColourB)) return 1;
+        if (last && !k.inherited && !g.clear(shared, kColourB)) return 1;
         if (!release(mutex, last ? 0 : 1)) return 1;
         if (mutex) mutex->Release();
     }
@@ -281,6 +287,23 @@ int consume(const kind &k, const wchar_t *handle_text, const wchar_t *ready_name
     return 0;
 }
 
+// The encoder opens a READ handle on its own D3D11 device in the same process.
+bool read_peer(HANDLE handle, UINT width, UINT height, probe_adapter adapter)
+{
+    using Microsoft::WRL::ComPtr;
+    gpu peer;
+    sampler_pass pass;
+    if (!peer.create(adapter) || !pass.create(peer, width, height)) return false;
+    ComPtr<ID3D11Device1> device;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<IDXGIKeyedMutex> mutex;
+    if (!check("PeerDevice1", peer.device->QueryInterface(IID_PPV_ARGS(&device))) ||
+        !check("PeerOpenSharedResource1", device->OpenSharedResource1(handle, IID_PPV_ARGS(&texture))) ||
+        !check("PeerKeyedMutex", texture.As(&mutex)) || !acquire(mutex.Get(), 1)) return false;
+    const bool exact = pass.draw(peer, texture.Get()) && peer.exact(pass.target, kColourA, "PeerPixels");
+    return release(mutex.Get(), 1) && exact;
+}
+
 int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UINT opens, probe_adapter adapter)
 {
     gpu g;
@@ -289,7 +312,7 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = k.fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = k.nt ? D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
@@ -316,10 +339,14 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
         if (!check("QueryResource1", texture->QueryInterface(__uuidof(IDXGIResource1),
                 reinterpret_cast<void **>(&resource))))
             return 1;
-        const HRESULT status = resource->CreateSharedHandle(nullptr,
-            DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, handle_text, &nt_handle);
+        SECURITY_ATTRIBUTES inherit = {sizeof(inherit), nullptr, TRUE};
+        const HRESULT status = resource->CreateSharedHandle(k.inherited ? &inherit : nullptr,
+            k.inherited ? DXGI_SHARED_RESOURCE_READ : DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+            k.inherited ? nullptr : handle_text, &nt_handle);
         resource->Release();
         if (!check("CreateSharedHandle", status)) return 1;
+        if (k.inherited) swprintf(handle_text, 96, L"%llx",
+            static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(nt_handle)));
     } else {
         IDXGIResource *resource = nullptr;
         HANDLE handle = nullptr;
@@ -333,6 +360,7 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
             static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(handle)));
     }
     if (!acquire(mutex, 0) || !g.clear(texture, kColourA) || !release(mutex, 1)) return 1;
+    if (k.inherited && !read_peer(nt_handle, width, height, adapter)) return 1;
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, ready_name);
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, done_name);
     if (!ready || !done) return 1;
@@ -364,10 +392,10 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
         printf("Consumer failed exit=%lu exited=%u\n", code, exited);
         return 1;
     }
-    if (!acquire(mutex, 0) || !g.exact(texture, kColourB, "ProducerPixelsAfterConsumerWrite") ||
+    if (!acquire(mutex, 0) || (!k.inherited && !g.exact(texture, kColourB, "ProducerPixelsAfterConsumerWrite")) ||
         !release(mutex, 0))
         return 1;
-    printf("ProducerSeesConsumerWrite=exact\n");
+    puts(k.inherited ? "RESULT shared peer-and-child pixels=exact" : "ProducerSeesConsumerWrite=exact");
     if (mutex) mutex->Release();
     texture->Release();
     if (nt_handle) CloseHandle(nt_handle);
@@ -376,7 +404,9 @@ int produce(const kind &k, const wchar_t *kind_text, UINT width, UINT height, UI
 
 bool parse_kind(const wchar_t *text, kind &k)
 {
-    k.nt = !wcscmp(text, L"nt");
+    k.fp16 = !wcscmp(text, L"nt-handle-fp16");
+    k.inherited = k.fp16 || !wcscmp(text, L"nt-handle");
+    k.nt = k.inherited || !wcscmp(text, L"nt");
     k.keyed = k.nt || !wcscmp(text, L"keyed");
     return k.keyed || !wcscmp(text, L"legacy");
 }

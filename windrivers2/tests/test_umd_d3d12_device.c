@@ -158,9 +158,36 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 root_args = {0};
     CHECK(core.pfnCreateRootSignature(device, &root_args, root) == S_OK && root_storage);
     core.pfnDestroyRootSignature(device, root);
+    const D3D12DDI_ROOT_SIGNATURE_0013 bad_root = {.NumParameters = 1};
+    D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 bad_args = {
+        .Version = D3D12DDI_ROOT_SIGNATURE_VERSION_1_1, .pRootSignature_1_1 = &bad_root,
+    };
+    CHECK(core.pfnCreateRootSignature(device, &bad_args, root) == E_INVALIDARG);
+    bad_args.Version = D3D12DDI_ROOT_SIGNATURE_VERSION_1_2;
+    CHECK(core.pfnCreateRootSignature(device, &bad_args, root) == E_NOTIMPL);
+    D3D12DDI_ROOT_PARAMETER_0013 parameters[] = {
+        {.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+         .Constants = {.Num32BitValues = 62}},
+        {.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_CBV},
+    };
+    const D3D12DDI_ROOT_SIGNATURE_0013 signature = {
+        .NumParameters = ARRAYSIZE(parameters), .pRootParameters = parameters,
+    };
+    bad_args.Version = D3D12DDI_ROOT_SIGNATURE_VERSION_1_1;
+    bad_args.pRootSignature_1_1 = &signature;
+    D3D12DDI_HROOTSIGNATURE combined = {
+        calloc(1, core.pfnCalcPrivateRootSignatureSize(device, &bad_args)),
+    };
+    CHECK(combined.pDrvPrivate && core.pfnCreateRootSignature(device, &bad_args, combined) == S_OK);
+    parameters[0].Constants.Num32BitValues++;
+    CHECK(core.pfnCreateRootSignature(device, &bad_args, combined) == E_INVALIDARG);
+    const struct osvgpu_d3d12_root *saved = combined.pDrvPrivate;
+    CHECK(saved->desc.pRootParameters[0].Constants.Num32BitValues == 62);
+    core.pfnDestroyRootSignature(device, combined);
+    free(combined.pDrvPrivate);
     CHECK(core.pfnCreateCommandPool(device, NULL, (D3D12DDI_HCOMMANDPOOL_0040){0}) == S_OK);
     CHECK(core.pfnCreateFence(device, (D3D12DDI_HFENCE){0}, NULL) == S_OK);
-    CHECK(core.pfnCalcPrivateShaderSize(device, NULL) == sizeof(void *));
+    CHECK(core.pfnCalcPrivateShaderSize(device, NULL) == sizeof(struct osvgpu_d3d12_shader));
     CHECK(core.pfnCalcPrivateRootSignatureSize(device, NULL) == sizeof(void *));
     CHECK(core.pfnGetDescriptorSizeInBytes(device, D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV) == 32);
     /* ...a queue or list asked for with no arguments is refused, as is what is
@@ -168,11 +195,11 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     CHECK(core.pfnCreateCommandQueue(device, NULL, (D3D12DDI_HCOMMANDQUEUE){0},
         (D3D12DDI_HRTCOMMANDQUEUE){0}) == E_INVALIDARG);
     CHECK(core.pfnCreateCommandList(device, NULL, (D3D12DDI_HCOMMANDLIST){0},
-        (D3D12DDI_HRTCOMMANDLIST){0}) == E_OUTOFMEMORY);
-    CHECK(core.pfnCreateDescriptorHeap(device, NULL, (D3D12DDI_HDESCRIPTORHEAP){0}) == E_OUTOFMEMORY);
+        (D3D12DDI_HRTCOMMANDLIST){0}) == E_INVALIDARG);
+    CHECK(core.pfnCreateDescriptorHeap(device, NULL, (D3D12DDI_HDESCRIPTORHEAP){0}) == E_INVALIDARG);
     CHECK(core.pfnCreateHeapAndResource(device, NULL, (D3D12DDI_HHEAP){0},
         (D3D12DDI_HRTRESOURCE){0}, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0},
-        (D3D12DDI_HRESOURCE){0}) == E_OUTOFMEMORY);
+        (D3D12DDI_HRESOURCE){0}) == E_INVALIDARG);
     CHECK(core.pfnMapHeap(device, (D3D12DDI_HHEAP){0}, NULL) == E_INVALIDARG);
     const D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = core.pfnCalcPrivateHeapAndResourceSizes(
         device, NULL, NULL, (D3D12DDI_HPROTECTEDRESOURCESESSION_0030){0});
@@ -180,7 +207,8 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
 
     UINT support = 123, levels = 123, nodes[2] = {7, 7};
     core.pfnCheckFormatSupport(device, DXGI_FORMAT_R8G8B8A8_UNORM, &support);
-    CHECK(support == D3D12DDI_FORMAT_SUPPORT_RENDERTARGET);
+    CHECK(support == (D3D12DDI_FORMAT_SUPPORT_RENDERTARGET | D3D12DDI_FORMAT_SUPPORT_SHADER_SAMPLE | D3D12DDI_FORMAT_SUPPORT_BLENDABLE |
+        D3D12DDI_FORMAT_SUPPORT_DISPLAY | D3D12DDI_FORMAT_SUPPORT_VERTEX_BUFFER));
     core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, &levels);
     CHECK(levels == 1);
     core.pfnCheckMultisampleQualityLevels(device, DXGI_FORMAT_R8G8B8A8_UNORM, 4, 0, &levels);
@@ -224,8 +252,156 @@ static int check_device(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
 #include "test_umd_d3d12_queue.inc"
 #include "test_umd_d3d12_resource.inc"
 
-int main(void)
+static int check_query_fallback(void)
 {
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 core;
+    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 commands;
+    osvgpu_d3d12_fill_core(&core);
+    CHECK(osvgpu_d3d12_init_table((D3D12DDI_HADAPTER){0}, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+        &commands, sizeof(commands), (D3D12DDI_HRTTABLE){0}) == S_OK);
+    reset_resource_mock(F_NONE);
+    resource_core.pfnSetCommandListErrorCb = mock_set_list_error;
+
+    struct osvgpu_d3d12_heap_backing backing = {
+        .device = &resource_device, .address = 0x200000000ull, .bytes = 65536,
+    };
+    struct osvgpu_d3d12_resource resource = {
+        .type = D3D12DDI_RT_BUFFER, .backing = &backing, .bytes = 30000,
+    };
+    const D3D12DDI_HRESOURCE destination = {&resource};
+    struct osvgpu_d3d12_list list = {
+        .magic = OSVGPU_D3D12_LIST_MAGIC, .device = &resource_device, .runtime = {MOCK_RT_LIST},
+        .recording = TRUE,
+    };
+    const D3D12DDI_HCOMMANDLIST command = {&list};
+    struct osvgpu_d3d12_query_heap storage;
+    const D3D12DDI_HQUERYHEAP heap = {&storage};
+    D3D12DDIARG_CREATE_QUERY_HEAP_0001 args = {
+        .Type = D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, .NodeMask = 1,
+    };
+    CHECK(core.pfnCalcPrivateQueryHeapSize(resource_handle, &args) == sizeof(storage));
+    CHECK(core.pfnCreateQueryHeap(resource_handle, &args, heap) == E_INVALIDARG);
+    args.Count = 256;
+    args.Type = D3D12DDI_QUERY_HEAP_TYPE_0032_COPY_QUEUE_TIMESTAMP;
+    CHECK(core.pfnCreateQueryHeap(resource_handle, &args, heap) == E_NOTIMPL);
+
+    const struct {
+        D3D12DDI_QUERY_HEAP_TYPE heap_type;
+        D3D12DDI_QUERY_TYPE type;
+        UINT bytes;
+    } cases[] = {
+        {D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION, D3D12DDI_QUERY_TYPE_OCCLUSION, 8},
+        {D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION, D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION, 8},
+        {D3D12DDI_QUERY_HEAP_TYPE_TIMESTAMP, D3D12DDI_QUERY_TYPE_TIMESTAMP, 8},
+        {D3D12DDI_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS, 88},
+        {D3D12DDI_QUERY_HEAP_TYPE_SO_STATISTICS, D3D12DDI_QUERY_TYPE_SO_STATISTICS_STREAM3, 16},
+    };
+    for (UINT i = 0; i < ARRAYSIZE(cases); ++i) {
+        const D3D12DDI_QUERY_TYPE type = cases[i].type;
+        args.Type = cases[i].heap_type;
+        CHECK(core.pfnCreateQueryHeap(resource_handle, &args, heap) == S_OK);
+        commands.pfnBeginQuery(command, heap, type, 255);
+        if (type == D3D12DDI_QUERY_TYPE_TIMESTAMP) {
+            CHECK(list.recording_error == E_INVALIDARG);
+            list.recording_error = S_OK;
+        }
+        commands.pfnEndQuery(command, heap, type, 255);
+        CHECK(!list.count && list.recording_error == S_OK);
+
+        resource_device.copy = 0;
+        commands.pfnResolveQueryData(command, heap, type, 255, 1, destination, 8);
+        CHECK(list.count == cases[i].bytes / 4 * OSVGPU_HOST_SEMA_DWORDS);
+        for (UINT n = 0; n < cases[i].bytes / 4; ++n) {
+            const UINT32 *word = list.words + n * OSVGPU_HOST_SEMA_DWORDS;
+            CHECK(word[0] == OSVGPU_HOST_SEMA_HDR && word[1] == 2 &&
+                  word[2] == 8 + 4 * n && word[3] == 0);
+        }
+        list.count = 0;
+        if (type == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS) {
+            resource_device.copy = OSVGPU_D3D12_COPY_BOUND;
+            commands.pfnResolveQueryData(command, heap, type, 0, 256, destination, 8);
+            const UINT32 *second = list.words + OSVGPU_TWOD_FILL_DWORDS;
+            CHECK(list.count == 2 * OSVGPU_TWOD_FILL_DWORDS &&
+                  list.words[12] == 0 && list.words[22] == 0 &&
+                  list.words[27] == 2 && list.words[29] == 4096 &&
+                  second[12] == 16384 && second[22] == 0 &&
+                  second[27] == 0 && second[29] == (8 + 256 * 88 - 16384) / 4);
+            list.count = 0;
+        }
+        commands.pfnResolveQueryData(command, heap, type, 255, 2, destination, 8);
+        CHECK(list.recording_error == E_INVALIDARG && !list.count);
+        list.recording_error = S_OK;
+        commands.pfnResolveQueryData(command, heap, type, 255, 1, destination, resource.bytes);
+        CHECK(list.recording_error == E_INVALIDARG && !list.count);
+        list.recording_error = S_OK;
+        core.pfnDestroyQueryHeap(resource_handle, heap);
+        CHECK(!storage.device);
+    }
+    puts("D3D12 query heaps, ordered zero resolve packets and range checks passed");
+    return 0;
+}
+
+static int check_r4_query_fallback(void)
+{
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 dev;
+    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 cmd;
+    osvgpu_d3d12_fill_core(&dev);
+    CHECK(osvgpu_d3d12_init_table((D3D12DDI_HADAPTER){0},D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+        &cmd,sizeof(cmd),(D3D12DDI_HRTTABLE){0})==S_OK);
+    reset_resource_mock(F_NONE);
+    resource_core.pfnSetCommandListErrorCb=mock_set_list_error;
+    struct osvgpu_d3d12_heap_backing backing={.device=&resource_device,.address=0x200000000ull,.bytes=65536};
+    struct osvgpu_d3d12_resource resource={.type=D3D12DDI_RT_BUFFER,.backing=&backing,.bytes=30000};
+    D3D12DDI_HRESOURCE dst={&resource};
+    struct osvgpu_d3d12_list list={.magic=OSVGPU_D3D12_LIST_MAGIC,.device=&resource_device,.recording=TRUE};
+    D3D12DDI_HCOMMANDLIST command={&list};
+    const D3D12DDI_QUERY_TYPE types[]={D3D12DDI_QUERY_TYPE_OCCLUSION,D3D12DDI_QUERY_TYPE_TIMESTAMP,
+        D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS,D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION};
+    for (UINT i=0;i<ARRAYSIZE(types);++i) {
+        D3D12DDIARG_CREATE_QUERY_HEAP_0001 args={i==3?D3D12DDI_QUERY_HEAP_TYPE_OCCLUSION:(D3D12DDI_QUERY_HEAP_TYPE)i,256,1};
+        D3D12DDI_HQUERYHEAP heap={calloc(1,dev.pfnCalcPrivateQueryHeapSize(resource_handle,&args))};
+        CHECK(heap.pDrvPrivate && dev.pfnCreateQueryHeap(resource_handle,&args,heap)==S_OK);
+        if(i!=1) cmd.pfnBeginQuery(command,heap,types[i],255);
+        cmd.pfnEndQuery(command,heap,types[i],255);
+        CHECK(!list.count && list.recording_error==S_OK);
+        UINT bytes=i==2?88:8;
+        resource_device.copy=OSVGPU_D3D12_COPY_BOUND;
+        cmd.pfnResolveQueryData(command,heap,types[i],255,1,dst,8);
+        CHECK(list.count==OSVGPU_TWOD_FILL_DWORDS && list.words[11]==2 && !list.words[12] &&
+            !list.words[22] && list.words[27]==2 && list.words[29]==2+bytes/4);
+        list.count=0;
+        if(i==2) {
+            cmd.pfnResolveQueryData(command,heap,types[i],0,256,dst,8);
+            CHECK(list.count==2*OSVGPU_TWOD_FILL_DWORDS && list.words[29]==4096 &&
+                list.words[OSVGPU_TWOD_FILL_DWORDS+12]==16384 &&
+                list.words[OSVGPU_TWOD_FILL_DWORDS+29]==(8+256*88-16384)/4);
+            list.count=0;
+        }
+        resource_device.copy=0;
+        cmd.pfnResolveQueryData(command,heap,types[i],255,1,dst,8);
+        CHECK(list.count==bytes/4*OSVGPU_HOST_SEMA_DWORDS);
+        for (UINT n=0;n<bytes/4;++n) {
+            const UINT *w=list.words+n*OSVGPU_HOST_SEMA_DWORDS;
+            CHECK(w[0]==OSVGPU_HOST_SEMA_HDR && w[1]==2 && w[2]==8+4*n && !w[3]);
+        }
+        list.count=0;
+        cmd.pfnResolveQueryData(command,heap,types[i],255,2,dst,8);
+        CHECK(list.recording_error==E_INVALIDARG && !list.count);
+        list.recording_error=S_OK;
+        cmd.pfnResolveQueryData(command,heap,types[i],255,1,dst,resource.bytes);
+        CHECK(list.recording_error==E_INVALIDARG && !list.count);
+        list.recording_error=S_OK;
+        dev.pfnDestroyQueryHeap(resource_handle,heap);
+        free(heap.pDrvPrivate);
+    }
+    puts("RESULT query heap creation, ordered zero ranges and guards PASS");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (check_query_fallback()) return 1;
+    if (argc==2 && !strcmp(argv[1],"--queries")) return 0;
     D3DDDI_ADAPTERCALLBACKS callbacks = {0};
     D3D12DDI_ADAPTERFUNCS funcs;
     D3D12DDIARG_OPENADAPTER args = {
@@ -247,7 +423,10 @@ int main(void)
           entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
 
     if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter) ||
-        check_shared_bgra() || check_committed_buffers() || check_resources() || check_empty_list_dispatch(&funcs, args.hAdapter) ||
+        check_shared_bgra() || check_imgui_heaps_and_constants() || check_committed_buffers() || check_swap_resources() || check_resources() || check_r4_query_fallback() || check_empty_list_dispatch(&funcs, args.hAdapter) ||
+#if OSVGPU_INTERNAL_D3D12_COMPUTE_STATE
+        check_compute_state(&funcs, args.hAdapter) ||
+#endif
         check_queue_creation(&funcs, args.hAdapter) ||
         check_submission(&funcs, args.hAdapter) ||
         check_submissions_ahead(&funcs, args.hAdapter) ||

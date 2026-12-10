@@ -37,9 +37,13 @@ static bool osvgpu_empty_slot_read(const struct osvgpu_texture_usage *usage,
 static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex,
                                         bool allow_gradients)
 {
+    /* NAK preprocess lowers cube SampleGrad to a size query and SampleLevel
+     * using the projected gradients. The cube instruction retains XYZ for
+     * hardware face selection. */
+    const bool cube_level = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->op == nir_texop_txl;
     const bool explicit_gradients = allow_gradients && tex->op == nir_texop_txd;
     if (b->shader->info.stage != MESA_SHADER_FRAGMENT ||
-        (tex->op != nir_texop_tex && !explicit_gradients) ||
+        (tex->op != nir_texop_tex && !explicit_gradients && !cube_level) ||
         tex->coord_components != 3 ||
         nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
         return false;
@@ -65,6 +69,11 @@ static bool osvgpu_sample_xyz_supported(nir_builder *b, const nir_tex_instr *tex
         case nir_tex_src_coord:
         case nir_tex_src_texture_deref:
         case nir_tex_src_sampler_deref:
+            break;
+        case nir_tex_src_lod:
+            if (!cube_level || tex->src[i].src.ssa->num_components != 1 ||
+                tex->src[i].src.ssa->bit_size != 32)
+                return false;
             break;
         case nir_tex_src_ddx:
         case nir_tex_src_ddy: {

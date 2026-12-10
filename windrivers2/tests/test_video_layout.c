@@ -67,6 +67,10 @@ static void test_decoded_nv12(void)
                                    width, height, source, 2, height, &error));
 }
 
+#include <stdlib.h>
+#include <string.h>
+#include "video_processor_pixels.inc"
+
 int main(void)
 {
     struct osvgpu_video_layout layout;
@@ -106,6 +110,7 @@ int main(void)
     assert(!osvgpu_video_layout_init(&layout, OSVGPU_VIDEO_NV12, 2, 2, SIZE_MAX));
     assert(!osvgpu_video_layout_init(&layout, (enum osvgpu_video_format)-1, 2, 2, 0));
 
+    test_processor_pixels();
     test_output_buffer();
     test_decoded_nv12();
     puts("video layout fixtures passed");

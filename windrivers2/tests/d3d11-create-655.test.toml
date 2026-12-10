@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-create-655"
+program = "d3d11_create_655.exe"
+profile = "d3d11-fl11-trial"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 150
+risk = "kernel-submit"
+judged = ["^RESULT create655 rows=60 ok=[0-9]+$"]
+cards = [655]
+cold = false
+steps = []
+collectors = []

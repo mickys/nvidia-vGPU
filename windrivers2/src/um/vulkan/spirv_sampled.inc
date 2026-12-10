@@ -173,7 +173,11 @@ static bool resolve_sampled_image(VkImage image, VkImageViewType type, osvgpu_sp
     const uint32_t typed = image->optimal_color_layout.count ?
         typed_sample_selector(image->owner, image->format) : 0;
     const uint32_t format = typed ? typed : sampled_dxgi_format(image->format);
-    if (!format || image->graphics_id ||
+    bool attachment = image->graphics_id != 0;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    attachment &= !image->win32_shared;
+#endif
+    if (!format || attachment ||
         image->samples != VK_SAMPLE_COUNT_1_BIT ||
         !(image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
         !image->extent.width || !image->extent.height ||

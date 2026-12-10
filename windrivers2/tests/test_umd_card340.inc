@@ -125,7 +125,7 @@ static void test_card340_probe_shapes(void)
      * own answer is 0 (the runtime adds the feature level's bits). */
     const DXGI_FORMAT no_storage[] = {DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_SNORM,
         DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8_UINT,
-        DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_SINT,
         DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_SNORM,
         DXGI_FORMAT_R16_SINT};
     for (UINT f = 0; f < ARRAYSIZE(no_storage); ++f) {
@@ -141,6 +141,18 @@ static void test_card340_probe_shapes(void)
         osvgpu_check_format_support(dh, no_storage[f], &support);
         assert(support == 0 && d.last_error == S_OK);
         ++refused;
+    }
+    const DXGI_FORMAT scalar_formats[] = {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    for (UINT f = 0; f < ARRAYSIZE(scalar_formats); ++f) {
+        D3D10DDIARG_CREATERESOURCE a = single;
+        a.Format = scalar_formats[f];
+        assert(osvgpu_calc_private_resource_size(dh, &a) == OSVGPU_REFUSED_SIZE);
+        a.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+        assert(osvgpu_calc_private_resource_size(dh, &a) == sizeof(osvgpu_umd_resource));
+        a.BindFlags = 0;
+        a.Usage = D3D10_DDI_USAGE_STAGING;
+        a.MapFlags = D3D10_DDI_CPU_ACCESS_READ;
+        assert(osvgpu_calc_private_resource_size(dh, &a) == sizeof(osvgpu_umd_resource));
     }
     /* A8 and R8: the driver says sample, render target and blend. */
     for (UINT f = 0; f < 2; ++f) {

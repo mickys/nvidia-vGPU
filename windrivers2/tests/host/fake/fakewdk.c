@@ -964,6 +964,19 @@ NTSTATUS ZwCreateKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attribu
         *disposition = 2;
     return ZwOpenKey(key, access, attributes);
 }
+void ProbeForRead(volatile VOID *address, SIZE_T bytes, ULONG alignment)
+{
+    ULONG_PTR start = (ULONG_PTR)address;
+    if (bytes && (!start || start % alignment || start > (ULONG_PTR)MM_HIGHEST_USER_ADDRESS ||
+                  bytes - 1 > (ULONG_PTR)MM_HIGHEST_USER_ADDRESS - start))
+        fake_fatal("invalid host user buffer");
+}
+
+void ProbeForWrite(volatile VOID *address, SIZE_T bytes, ULONG alignment)
+{
+    ProbeForRead(address, bytes, alignment);
+}
+
 NTSTATUS ZwFlushKey(HANDLE key)
 {
     if (key != &the_key)

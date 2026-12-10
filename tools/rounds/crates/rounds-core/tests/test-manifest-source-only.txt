@@ -1,4 +1,5 @@
 tests/browser/sm41.cpp
+tests/host/test_tessellation_reference.cpp
 tests/shaders/tessellation.c
 tests/spirv/check.c
 tests/spirv/compute-resources.c
@@ -8,6 +9,7 @@ tests/spirv/graphics-sampled.c
 tests/spirv/physical_probe.c
 tests/spirv/pipeline.c
 tests/spirv/pixels.c
+tests/suite640/bake.cpp
 tests/test_d3d11_centroid.cpp
 tests/test_d3d11_interpolation.cpp
 tests/test_d3d11_mixed_interpolation.cpp
@@ -83,6 +85,7 @@ tests/test_vulkan_subgroup.c
 tests/test_vulkan_swapchain_readback.cpp
 tests/test_wddm_compute_general.cpp
 tests/test_wddm_compute_native.cpp
+tests/test_wddm_cursor.c
 tests/test_wddm_stretch.c
 tests/test_wgl_boundary.c
 tests/test_wgl_color_slots.c

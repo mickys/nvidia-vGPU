@@ -554,3 +554,177 @@ static void test_copy_only_textures(void)
     }
     puts("Copy-only RGBA8/BGRA8 variants: create, whole/region copy, staging and lifetime pass");
 }
+
+#if OSVGPU_INTERNAL_DESKTOP_DUPLICATION
+static BOOL desktop_copy_refused;
+static unsigned desktop_copy_renders;
+
+static HRESULT APIENTRY copy_desktop_frame_render(HANDLE handle, D3DDDICB_RENDER *render)
+{
+    (void)handle;
+    osvgpu_wddm_color_copy command;
+    assert(render->CommandLength == sizeof(command) && render->NumAllocations == 2);
+    assert(copy_allocations[0].hAllocation == 101 && !copy_allocations[0].WriteOperation &&
+        copy_allocations[1].hAllocation == 102 && copy_allocations[1].WriteOperation);
+    memcpy(&command, copy_command, sizeof(command));
+    assert(command.operation == OSVGPU_WDDM_COMMAND_COPY_COLOR);
+    assert(!command.source_y && !command.destination_y && command.height == 1);
+    assert(command.source_x + command.width <= 8 && command.destination_x + command.width <= 8);
+    assert(!copy_locks && !copy_unlocks);
+    ++desktop_copy_renders;
+    if (desktop_copy_refused)
+        return DXGI_ERROR_UNSUPPORTED;
+    memcpy(copy_dst + command.destination_x * 4u, copy_src + command.source_x * 4u,
+        command.width * 4u);
+    return S_OK;
+}
+
+static HRESULT APIENTRY copy_fp16_lock(HANDLE handle, D3DDDICB_LOCK *lock)
+{
+    if (lock->hAllocation == 102 && lock->Flags.ReadOnly) {
+        assert(lock->Flags.LockEntire && !lock->Flags.DonotWait && !copy_outstanding);
+        lock->pData = copy_dst;
+        copy_locked[copy_outstanding++] = lock->hAllocation;
+        ++copy_locks;
+        return S_OK;
+    }
+    return copy_test_lock(handle, lock);
+}
+
+static void test_desktop_fp16_open_copy(void)
+{
+    const D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnRenderCb = copy_test_render, .pfnLockCb = copy_fp16_lock,
+        .pfnUnlockCb = copy_test_unlock,
+    };
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks,
+        .gpu_color_copy = TRUE, .context_created = TRUE,
+    };
+    const D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource source;
+    const D3D10DDI_HRESOURCE src = {&source};
+    osvgpu_umd_standard_desc primary = {
+        .magic = OSVGPU_WDDM_PRIMARY_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION,
+        .size = sizeof(primary), .width = 4, .height = 3, .pitch = 48,
+        .format = DXGI_FORMAT_R16G16B16A16_FLOAT, .allocation_bytes = 4096,
+    };
+    D3DDDI_OPENALLOCATIONINFO info = {
+        .hAllocation = 101, .pPrivateDriverData = &primary, .PrivateDriverDataSize = sizeof(primary),
+    };
+    const D3D10DDIARG_OPENRESOURCE open = {.NumAllocations = 1, .pOpenAllocationInfo = &info};
+    primary.pitch = 16;
+    osvgpu_open_resource(handle, &open, src, (D3D10DDI_HRTRESOURCE){0});
+    assert(!source.allocated && device.last_error == D3DDDIERR_DEVICEREMOVED);
+    device.last_error = S_OK;
+    primary.pitch = 48;
+    osvgpu_open_resource(handle, &open, src, (D3D10DDI_HRTRESOURCE){0});
+    assert(source.allocated && device.last_error == S_OK &&
+        source.pitch_origin == OSVGPU_PITCH_OPEN_PRIMARY &&
+        source.format == DXGI_FORMAT_R16G16B16A16_FLOAT && !source.pixels);
+
+    osvgpu_umd_resource staging = source;
+    staging.pitch_origin = OSVGPU_PITCH_CREATE;
+    staging.allocation = 102;
+    staging.usage = D3D10_DDI_USAGE_STAGING;
+    staging.bind_flags = 0;
+    staging.map_flags = D3D10_DDI_CPU_ACCESS_READ;
+    staging.desc.pitch = 64;
+    const D3D10DDI_HRESOURCE dst = {&staging};
+    const UINT16 texels[4][4] = {
+        {0x3c00, 0x4000, 0x4200, 0x3c00}, {0xbc00, 0x0001, 0x0000, 0x3c00},
+        {0x4820, 0x5000, 0x5234, 0x3c00}, {0x3555, 0x3800, 0x3c00, 0x3c00},
+    };
+    copy_reset();
+    for (UINT y = 0; y < 3; ++y)
+        for (UINT x = 0; x < 4; ++x)
+            memcpy(copy_src + y * primary.pitch + x * 8, texels[(y+x)%4], 8);
+    osvgpu_copy_resource(handle, dst, src);
+    assert(device.last_error == S_OK && copy_locks == 2 && copy_unlocks == 1);
+    for (UINT y = 0; y < 3; ++y)
+        assert(!memcmp(copy_dst + y * staging.desc.pitch, copy_src + y * primary.pitch, 32));
+    memset(copy_dst, 0xa5, sizeof(copy_dst));
+
+    DXGI_DDI_ARG_RESOLVESHAREDRESOURCE resolve = {
+        .hDevice = (DXGI_DDI_HDEVICE)&device, .hResource = (DXGI_DDI_HRESOURCE)&source,
+    };
+    assert(osvgpu_dxgi_resolve(&resolve) == S_OK);
+    DXGI_DDI_ARG_BLT blt = {
+        .hDevice = resolve.hDevice, .hSrcResource = resolve.hResource,
+        .hDstResource = (DXGI_DDI_HRESOURCE)&staging, .DstRight = 4, .DstBottom = 3,
+        .Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY,
+    };
+    assert(osvgpu_dxgi_blt(&blt) == S_OK && copy_locks == 4 && copy_unlocks == 3);
+    blt.DstRight = 3;
+    blt.Flags.Stretch = 1;
+    assert(osvgpu_dxgi_blt(&blt) == DXGI_ERROR_UNSUPPORTED && copy_locks == 4);
+    memset(copy_src, 0, sizeof(copy_src)); /* Capture allocation may be reused after release. */
+    D3D10DDI_MAPPED_SUBRESOURCE map = {0};
+    osvgpu_resource_map(handle, dst, 0, D3D10_DDI_MAP_READ, 0, &map);
+    assert(device.last_error == S_OK && map.pData == copy_dst && map.RowPitch == 64);
+    for (UINT y = 0; y < 3; ++y) {
+        const BYTE *row = (const BYTE *)map.pData + y * map.RowPitch;
+        for (UINT x = 0; x < 4; ++x)
+            assert(!memcmp(row + x * 8, texels[(y+x)%4], 8));
+        for (UINT i = 32; i < map.RowPitch; ++i)
+            assert(row[i] == 0xa5);
+    }
+    osvgpu_resource_unmap(handle, dst, 0);
+    assert(device.last_error == S_OK && !copy_outstanding && copy_unlocks == 4);
+    puts("Desktop FP16: UMD open, resolve, copy, blit and map preserved half floats and padding");
+}
+
+static void test_desktop_frame_copy(void)
+{
+    osvgpu_umd_adapter adapter = {0};
+    adapter.adapter_info.features3 = OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY;
+    D3DDDI_DEVICECALLBACKS callbacks = {
+        .pfnRenderCb = copy_desktop_frame_render, .pfnLockCb = copy_test_lock,
+        .pfnUnlockCb = copy_test_unlock,
+    };
+    osvgpu_umd_device device = {
+        .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .callbacks = &callbacks,
+        .adapter = &adapter, .gpu_color_copy = TRUE, .context_created = TRUE,
+        .context = (HANDLE)1, .command_buffer = copy_command,
+        .command_buffer_size = sizeof(copy_command), .allocation_list = copy_allocations,
+        .allocation_list_size = ARRAYSIZE(copy_allocations),
+    };
+    const D3D10DDI_HDEVICE handle = {&device};
+    osvgpu_umd_resource source = {
+        .magic = OSVGPU_UMD_RESOURCE_HANDLE_MAGIC, .device = &device, .allocated = TRUE,
+        .resident = TRUE, .pitch_origin = OSVGPU_PITCH_OPEN_PRIMARY,
+        .allocation = 101, .usage = D3D10_DDI_USAGE_DEFAULT,
+        .desc = {.width = 8, .height = 1, .pitch = 128, .allocation_bytes = 128,
+                 .format = DXGI_FORMAT_B8G8R8A8_UNORM},
+    };
+    osvgpu_umd_resource destination = source;
+    destination.allocation = 102;
+    destination.pitch_origin = OSVGPU_PITCH_CREATE;
+    destination.pixels = copy_dst;
+    destination.desc.pitch = destination.desc.allocation_bytes = sizeof(copy_dst);
+    const D3D10DDI_HRESOURCE src = {&source}, dst = {&destination};
+    const D3D10_DDI_BOX box = {1, 0, 0, 4, 1, 1};
+
+    for (unsigned trial = 0; trial < 4; ++trial) {
+        copy_reset();
+        desktop_copy_renders = 0;
+        desktop_copy_refused = trial == 2;
+        if (trial == 3)
+            adapter.adapter_info.features3 = 0;
+        if (trial)
+            osvgpu_copy_region(handle, dst, 0, 2, 0, 0, src, 0, &box);
+        else
+            osvgpu_copy_resource(handle, dst, src);
+        assert(device.last_error == S_OK && !device.render_pending);
+        assert(desktop_copy_renders == (trial != 3));
+        assert(copy_locks == (trial < 2 ? 0u : 2u));
+        for (unsigned byte = 0; byte < sizeof(copy_dst); ++byte) {
+            const BYTE expected = trial ?
+                (byte >= 8 && byte < 20 ? copy_src[byte - 4] : 0xa5) :
+                (byte < 32 ? copy_src[byte] : 0xa5);
+            assert(copy_dst[byte] == expected);
+        }
+    }
+    puts("Desktop texture: whole and boxed GPU copies, padding, refusal and capability fallback passed");
+}
+#endif

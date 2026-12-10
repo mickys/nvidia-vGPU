@@ -2218,6 +2218,48 @@ int main(void)
         0xa00000,&prepared_pools,draw,768,&words,&reason)==-1 && words==0);
     assert(!memcmp(&old_pools,&prepared_pools,sizeof(old_pools)) && !memcmp(saved_draw,draw,sizeof(draw)));
 
+    struct osvgpu_wddm_viewport_draw viewport_packet = {0};
+    viewport_packet.textured = packet;
+    viewport_packet.textured.draw = fixture();
+    viewport_packet.textured.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+    viewport_packet.textured.draw.size = sizeof(viewport_packet);
+    viewport_packet.viewports[0] = (struct osvgpu_draw_viewport){
+        {0x41000000, 0xc1000000, 0x3f800000}, {0x41000000, 0x41000000, 0},
+        0, 0x3f800000, {0, 0, 16, 16}};
+    viewport_packet.viewports[1] = viewport_packet.viewports[0];
+    viewport_packet.viewports[1].offset[0] = 0x41c00000; /* x = 24 */
+    viewport_packet.viewports[1].scissor[0] = 16;
+    viewport_packet.viewports[1].scissor[2] = 32;
+    assert(!osvgpu_textured_draw_prepare(&viewport_packet.textured, sizeof(viewport_packet),
+        texture_alloc, 6, 0xa00000, &prepared_pools, draw, 768, &words, &reason));
+    unsigned viewport_methods = 0;
+    for (size_t pos = 0; pos < words;) {
+        const uint32_t header = draw[pos++], method = (header & 0x1fff) * 4;
+        if (immediate_binding(header)) continue;
+        const uint32_t n = (header >> 16) & 0x1fff;
+        if (method == 0x0a20) {
+            assert(n == 8 && draw[pos + 3] == 0x41c00000);
+            viewport_methods |= 1;
+        }
+        if (method == 0x0c10) {
+            assert(n == 4 && draw[pos] == (16u << 16 | 16u));
+            viewport_methods |= 2;
+        }
+        if (method == 0x0e10) {
+            assert(n == 3 && draw[pos] == 1 && draw[pos + 1] == (32u << 16 | 16u));
+            viewport_methods |= 4;
+        }
+        if (method == 0x0e20) {
+            assert(n == 3 && draw[pos] == 1 && !draw[pos + 1] && !draw[pos + 2]);
+            viewport_methods |= 8;
+        }
+        pos += n;
+    }
+    assert(viewport_methods == 15);
+    viewport_packet.viewports[1].scissor[2] = 33;
+    assert(osvgpu_textured_draw_validate(&viewport_packet.textured, sizeof(viewport_packet),
+        texture_alloc, 6, &reason) == OSVGPU_DRAW_INVALID && reason == 7);
+
     struct osvgpu_wddm_textured_draw one_d_packet = packet;
     struct osvgpu_draw_allocation one_d_alloc[6];
     memcpy(one_d_alloc, texture_alloc, sizeof(one_d_alloc));

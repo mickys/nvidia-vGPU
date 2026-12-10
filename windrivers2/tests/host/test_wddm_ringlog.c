@@ -311,6 +311,7 @@ static void test_fault_before_worker(void)
     CHECK(adapter.graphics_timeout_work_item != NULL);
     ExInitializeFastMutex(&adapter.escape_mutex);
     adapter.graphics_pending_fence_id = 55;
+    ExInitializeFastMutex(&adapter.escape_mutex);
 
     KIRQL old;
     KeInitializeSpinLock(&adapter.graphics_submit_lock);

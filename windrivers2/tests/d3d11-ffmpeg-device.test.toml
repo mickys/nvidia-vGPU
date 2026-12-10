@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-ffmpeg-device"
+program = "test_d3d11_ffmpeg_device.exe"
+profile = "d3d11-ddi"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 150
+risk = "kernel-submit"
+judged = ["^RESULT frames acquired=30 released=30 hr=0x00000000$", "^RESULT staging copies=30$", "^RESULT row-pitch maps=30 digest=", "^PASS FFmpeg D3D11VA device$"]
+cards = [601]
+cold = false
+steps = []
+collectors = []

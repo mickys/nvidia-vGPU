@@ -68,8 +68,8 @@ def register_d3d(base):
     obsolete = (
         "DelReg=OsVgpu.ObsoleteSoftware\n",
         "; This package provides an amd64 UMD only. Do not retain the previous\n"
-        "; NVIDIA package's incompatible 32-bit UMD registration on the same device.\n"
-        "[OsVgpu.ObsoleteSoftware]\nHKR,,UserModeDriverNameWoW\n\n",
+        "; NVIDIA package's incompatible 32-bit registrations on the same device.\n"
+        "[OsVgpu.ObsoleteSoftware]\nHKR,,UserModeDriverNameWoW\nHKR,,VulkanDriverNameWow\n\n",
     )
     for block in obsolete:
         if base.count(block) != 1:
@@ -126,13 +126,13 @@ HKR,,OpenGLFlagsWow,0x00010001,1
 
 # https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md#driver-discovery-on-windows
 def register_vulkan(inf):
-    anchor = r'HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"'
+    anchor = r'HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-vulkan-x64.json"'
     if inf.splitlines().count(anchor) != 1:
         raise ValueError("expected exactly one stock Vulkan adapter registration")
     native, wow = VULKAN_MANIFESTS
     return inf.replace(anchor, "\n".join((
-        rf'HKR,,VulkanDriverName,0x00000000,"%13%\{native}"',
-        rf'HKR,,VulkanDriverNameWow,0x00000000,"%13%\{wow}"',
+        rf'HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\{native}"',
+        rf'HKR,,VulkanDriverNameWow,%REG_MULTI_SZ%,"%13%\{wow}"',
     )), 1)
 
 

@@ -86,6 +86,12 @@ static void test_draw(void)
     assert(bgra_words == rgba_words);
     expect_only_format(rgba, bgra, rgba_words);
 
+    d.flags |= OSVGPU_DRAW_ALPHA_COVERAGE;
+    size_t coverage_words;
+    assert(!osvgpu_encode_c997_draw(&d, a, 4, rgba, OSVGPU_C997_DRAW_MAX_DWORDS, &coverage_words));
+    assert(coverage_words == bgra_words + 8);
+    d.flags &= ~OSVGPU_DRAW_ALPHA_COVERAGE;
+
     /* The sample storage is the same, so a single-sample sized one is short. */
     a[0].bytes = 4096;
     assert(osvgpu_draw_validate(&d, a, 4, NULL) == OSVGPU_DRAW_INVALID);
@@ -391,6 +397,59 @@ static void test_size_predicate(void)
         fitted, previously_oversized);
 }
 
+static void test_extended_msaa(void)
+{
+    if (!OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) return;
+    const uint32_t formats[] = {OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, OSVGPU_DXGI_FORMAT_RGBA16_FLOAT};
+    const uint32_t depths[] = {OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT, OSVGPU_DXGI_FORMAT_D32_FLOAT};
+    for (unsigned i = 0; i < 2; ++i)
+        for (uint32_t count = 4; count <= 8; count *= 2) {
+            struct osvgpu_mip_layout color;
+            struct osvgpu_mip_level depth;
+            assert(!osvgpu_color_msaa_layout_make(formats[i], 32, 16, count, &color));
+            assert(!osvgpu_depth_msaa_layout_make(depths[i], 32, 16, count, &depth));
+            const struct osvgpu_draw_allocation a[] = {
+                {0x100000, (color.bytes + 4095u) & ~4095u,
+                    count == 8 ? OSVGPU_UMD_RESOURCE_COLOR_8X : OSVGPU_UMD_RESOURCE_RGBA8_4X,
+                    32, 16, color.levels[0].row_bytes, formats[i]},
+                {0x110000, 4096, 1, 240, 1, 240, 0},
+                {0x120000, 4096, 1, 384, 1, 384, 0},
+                {0x130000, 4096, 1, 96, 1, 96, 0},
+                {0x140000, (depth.bytes + 4095u) & ~4095u,
+                    count == 8 ? OSVGPU_UMD_RESOURCE_DEPTH_8X : OSVGPU_UMD_RESOURCE_DEPTH_4X,
+                    32, 16, depth.row_bytes, depths[i]},
+            };
+            struct osvgpu_wddm_draw d = fixture(formats[i]);
+            d.pitch = a[0].pitch;
+            d.flags |= count == 8 ? 0x85u << OSVGPU_DRAW_SAMPLE_MASK_8X_SHIFT :
+                0x5u << OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+            d.depth_control = 5u | (2u << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) | OSVGPU_DRAW_DEPTH_WRITE;
+            uint32_t push[OSVGPU_C997_DRAW_MAX_DWORDS], value;
+            size_t words;
+            assert(!osvgpu_encode_c997_draw(&d, a, 5, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+            assert(methods_of(push, words, 0x15d0, &value) && value == (count == 8 ? 4u : 2u));
+            assert(methods_of(push, words, 0xfe8, &value) && value == (i ? 0xau : 0x16u));
+            if (count == 8) {
+                unsigned positions = 0, masks = 0;
+                for (size_t w = 0; w + 4 < words; ++w) {
+                    if (push[w] == 0x20040478u && push[w + 1] == 0x359db759u &&
+                        push[w + 2] == 0x1ffb71d3u) ++positions;
+                    if (push[w] == 0x200403efu && push[w + 1] == 0x85u) ++masks;
+                }
+                assert(positions == 1 && masks == 1);
+            }
+            const uint32_t rgba[4] = {0, 0, 0, 0x3f800000u};
+            assert(!osvgpu_encode_c997_msaa_color_clear(a[0].gpu_va, a[0].pitch, 32, 16,
+                (uint32_t)a[0].bytes, formats[i], count, rgba, push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+            assert(methods_of(push, words, 0x15d0, &value) && value == (count == 8 ? 4u : 2u));
+            assert(!osvgpu_encode_c997_typed_depth_clear_msaa(a[4].gpu_va, 32, 16, a[4].pitch,
+                (uint32_t)a[4].bytes, depths[i], count, 0x3f800000u, 0, OSVGPU_CLEAR_DEPTH_ASPECT,
+                push, OSVGPU_C997_DRAW_MAX_DWORDS, &words));
+            assert(methods_of(push, words, 0x15d0, &value) && value == (count == 8 ? 4u : 2u));
+        }
+    puts("4x and 8x RGBA8/RGBA16F and D24S8/D32F draw and clear methods PASS");
+}
+
 int main(void)
 {
     _Static_assert(OSVGPU_INTERNAL_RGBA8_4X, "built with the 4x switch");
@@ -400,6 +459,7 @@ int main(void)
     test_stencil();
     test_stencil_size();
     test_size_predicate();
+    test_extended_msaa();
     puts("4x D24S8 stencil draw: accepted, packet, refusals and size limit checked PASS");
     puts("BGRA8 4x draw, draw with 4x D24S8 and clear packets: only the render target format differs PASS");
     return 0;

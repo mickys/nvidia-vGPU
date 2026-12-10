@@ -20,6 +20,10 @@ struct osvgpu_device_extension_dependency {
 };
 
 static const osvgpu_device_extension_dependency osvgpu_device_extension_dependencies[] = {
+    {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, &VkInstance_T::external_memory_capabilities_enabled},
+    {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, &VkInstance_T::external_memory_capabilities_enabled},
+    {VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, &VkInstance_T::external_semaphore_capabilities_enabled},
+    {VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, &VkInstance_T::external_semaphore_capabilities_enabled},
     {VK_KHR_DEVICE_GROUP_EXTENSION_NAME, &VkInstance_T::device_group_creation_enabled},
     {VK_EXT_PRIVATE_DATA_EXTENSION_NAME, &VkInstance_T::properties2_enabled},
     {VK_EXT_PCI_BUS_INFO_EXTENSION_NAME, &VkInstance_T::properties2_enabled},

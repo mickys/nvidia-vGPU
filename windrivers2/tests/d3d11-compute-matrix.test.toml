@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-compute-matrix"
+program = "d3d11_compute_matrix.exe"
+profile = "d3d11-ddi"
+session = "system"
+reference = "warp"
+reference_args = ["--warp"]
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 120
+risk = "user-mode"
+judged = ["^RESULT compute cases pass=14 fail=0 unavailable=0$"]
+cards = [594]
+cold = true
+steps = []
+collectors = []

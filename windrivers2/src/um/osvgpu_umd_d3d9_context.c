@@ -6,6 +6,7 @@
 #include <string.h>
 #include "osvgpu_umd_d3d9_context.h"
 #include "osvgpu/umd_protocol.h"
+#include "osvgpu_umd_d3d9_limits.h"
 #include "osvgpu/wire.h"
 #include <dxgiformat.h>
 #include "osvgpu/compiler.h"
@@ -42,10 +43,10 @@ typedef struct osvgpu_d3d9_resource {
     D3DKMT_HANDLE allocation;
     void *backing;
     UINT width, height, depth;
-    UINT pitch, slice_pitch, bytes_per_element;
+    UINT pitch, slice_pitch, bytes_per_element, volume_atlas_width;
     D3DDDIFORMAT format;
     UINT wddm_format; /* Of a render target's allocation. */
-    BOOL buffer, volume, locked;
+    BOOL buffer, volume, locked, cube, primary;
     BOOL video; /* A lockable video-memory surface: the CPU reaches it by LockCb. */
     BOOL submitted; /* A submission has named the allocation. */
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -72,7 +73,7 @@ typedef struct osvgpu_d3d9_resource {
 #endif
     /* A mip chain: this is level 0, and levels 1 and up are views in mips[].
      * A view shares the allocation, `offset` bytes in, and owns nothing. */
-    struct osvgpu_d3d9_resource *mips;
+    struct osvgpu_d3d9_resource *mips, *cube_faces;
     UINT levels, offset;
 } osvgpu_d3d9_resource;
 
@@ -112,6 +113,27 @@ typedef struct osvgpu_d3d9_query {
 } osvgpu_d3d9_query;
 #endif
 
+typedef struct osvgpu_d3d9_shader {
+    struct osvgpu_d3d9_shader *next;
+    BOOL pixel;
+    INT constant;
+#if OSVGPU_D3D9_RESIDENCY
+    BOOL translated, samples, cube;
+    UINT cube_size, alpha_func, alpha_ref, input_slots;
+    BOOL opaque;
+    UINT words, targets, sample_mask, cube_mask, volume_mask;
+    UINT64 generation;
+    osvgpu_d3d9_program native;
+    UINT code[];
+#endif
+} osvgpu_d3d9_shader;
+
+typedef struct osvgpu_d3d9_stream {
+    HANDLE buffer;
+    const BYTE *user;
+    UINT offset, stride;
+} osvgpu_d3d9_stream;
+
 typedef struct osvgpu_d3d9_device {
     HANDLE runtime_device;
     HANDLE context;
@@ -121,6 +143,7 @@ typedef struct osvgpu_d3d9_device {
     UINT allocation_list_size;
     PFND3DDDI_RENDERCB render;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    PFND3DDDI_SETDISPLAYMODECB set_mode;
     PFND3DDDI_PRESENTCB present;
     PFND3DDDI_SIGNALSYNCHRONIZATIONOBJECT2CB signal;
     osvgpu_d3d9_query *queries;
@@ -140,18 +163,34 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_d3d9_resource *resources;
     osvgpu_d3d9_resource *render_target;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    struct osvgpu_d3d9_block *blocks;
     BOOL scissor_test;
     RECT scissor;
     osvgpu_d3d9_resource *depth_stencil;
+    osvgpu_d3d9_resource *extra_targets[3];
     struct osvgpu_d3d9_decl *decls, *decl;
     DWORD states[256]; /* D3DDDIRENDERSTATETYPE */
     D3DDDIARG_VIEWPORTINFO viewport;
-    HANDLE texture; /* stage 0 */
+    HANDLE texture, extra_textures[15];
+    DWORD extra_stage[15][D3DDDITSS_TEXTURECOLORKEYVAL + 1];
     DWORD stage[D3DDDITSS_TEXTURECOLORKEYVAL + 1]; /* stage 0's states */
     DWORD second_stage_operation; /* stage 1's colour operation */
     osvgpu_d3d9_resource *index_buffer;
     const BYTE *user_indices;
     UINT index_size;
+    osvgpu_d3d9_shader *shaders, *vertex_shader, *pixel_shader;
+    float vs_constants[256][4], ps_constants[224][4];
+    INT int_constants[2][16][4];
+    BOOL bool_constants[2][16];
+    UINT64 shader_generation[2];
+    D3DMATRIX world,view,projection;
+    D3DDDIARG_SETMATERIAL material;
+    struct { BOOL live,enabled; D3DDDI_LIGHT data; } lights[32];
+    osvgpu_d3d9_shader *fixed_vs,*fixed_ps;
+    BOOL fixed_color;
+    D3DDDIARG_ZRANGE z_range;
+    osvgpu_d3d9_stream extra_streams[7];
+    UINT frequency[8];
     HANDLE stream;
     const BYTE *user_stream; /* or stream 0 in application memory */
     UINT stream_offset, stream_stride;
@@ -167,6 +206,7 @@ typedef struct osvgpu_d3d9_device {
     osvgpu_d3d9_program vs, ps, textured_vs, textured_ps;
     osvgpu_d3d9_program alpha_ps, alpha_textured_vs, alpha_textured_ps;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    osvgpu_d3d9_program pass_vs[12];
     osvgpu_d3d9_program combiner_vs[3]; /* passing 4, 5 and 6 attributes */
     osvgpu_d3d9_combiner_program combiners[OSVGPU_D3D9_COMBINER_PROGRAMS];
     UINT next_combiner;
@@ -189,6 +229,10 @@ typedef struct osvgpu_d3d9_decl {
 } osvgpu_d3d9_decl;
 #endif
 
+#if OSVGPU_D3D9_RESIDENCY
+#include "osvgpu_umd_d3d9_stateblock.inc"
+#endif
+
 static osvgpu_d3d9_resource **resource_slot(osvgpu_d3d9_device *device, HANDLE handle)
 {
     if (device == NULL || handle == NULL)
@@ -209,6 +253,8 @@ static osvgpu_d3d9_resource *find_resource(HANDLE device, HANDLE handle)
 /* The surface a runtime sub-resource index names. */
 static osvgpu_d3d9_resource *level_of(osvgpu_d3d9_resource *resource, UINT index)
 {
+    if (resource && resource->cube)
+        return index<6u*resource->levels ? &resource->cube_faces[index] : NULL;
     if (!resource || !index)
         return resource;
     return index < resource->levels ? &resource->mips[index - 1] : NULL;
@@ -220,6 +266,7 @@ static void free_resource(osvgpu_d3d9_resource *resource)
     if (resource->shadow)
         HeapFree(GetProcessHeap(), 0, resource->shadow);
 #endif
+    if (resource->cube_faces) HeapFree(GetProcessHeap(),0,resource->cube_faces);
     if (resource->mips)
         HeapFree(GetProcessHeap(), 0, resource->mips);
     HeapFree(GetProcessHeap(), 0, resource);
@@ -326,17 +373,25 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     if (FAILED(status))
         return status;
 #if OSVGPU_D3D9_RESIDENCY
+    forget_block_binding(device, resource);
     release_internal(device, &resource->tiled);
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
+    if (device->stream == resource) device->stream=NULL;
+    for (UINT i=0;i<ARRAYSIZE(device->extra_streams);++i)
+        if (device->extra_streams[i].buffer==resource) device->extra_streams[i].buffer=NULL;
     if (device->index_buffer == resource)
         device->index_buffer = NULL;
+    for (UINT i = 0; i < ARRAYSIZE(device->extra_targets); ++i)
+        if (device->extra_targets[i] == resource) device->extra_targets[i] = NULL;
     if (device->depth_stencil == resource)
         device->depth_stencil = NULL;
 #endif
     if (device->render_target == resource)
         device->render_target = NULL;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    for (UINT i=0;i<ARRAYSIZE(device->extra_textures);++i)
+        if (device->extra_textures[i]==resource) device->extra_textures[i]=NULL;
     if (device->texture == resource)
         device->texture = NULL;
 #endif
@@ -572,8 +627,21 @@ static HRESULT APIENTRY destroy_device(HANDLE handle)
         free_query(device, query);
     }
 #if OSVGPU_D3D9_RESIDENCY
+    while (device->blocks) {
+        osvgpu_d3d9_block *block=device->blocks;
+        device->blocks=block->next;
+        HeapFree(GetProcessHeap(),0,block);
+    }
     release_internal(device, &device->sample_ring);
 #endif
+    while (device->shaders) {
+        osvgpu_d3d9_shader *shader = device->shaders;
+        device->shaders = shader->next;
+#if OSVGPU_D3D9_RESIDENCY
+        release_internal(device, &shader->native.buffer);
+#endif
+        HeapFree(GetProcessHeap(), 0, shader);
+    }
     while (device->decls) {
         osvgpu_d3d9_decl *decl = device->decls;
         device->decls = decl->next;
@@ -603,6 +671,7 @@ static BOOL plain_surface_flags(D3DDDI_RESOURCEFLAGS flags)
         flags.Texture = 0;
         flags.NotLockable = 0;
         flags.Dynamic = 0;
+        flags.AutogenMipmap = 0;
     }
     return !flags.Value;
 }
@@ -790,7 +859,7 @@ static UINT row_pitch(UINT width)
 static BOOL supported_surface_count(const D3DDDIARG_CREATERESOURCE *args)
 {
     if (args->SurfCount == 1)
-        return args->MipLevels <= 1;
+        return args->MipLevels <= 1 || (OSVGPU_D3D9_RESIDENCY && args->Flags.AutogenMipmap);
 #if OSVGPU_INTERNAL_D3D9_HAL
     if (!args->SurfCount || args->MipLevels != args->SurfCount ||
         args->SurfCount > OSVGPU_D3D9_MAX_LEVELS || !args->Flags.Texture ||
@@ -908,11 +977,19 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     const D3DDDI_RESOURCEFLAGS supported = {.RenderTarget = 1, .NotLockable = 1};
     const D3DDDI_SURFACEINFO *surface = args->pSurfList;
     D3DDDI_RESOURCEFLAGS flags = args->Flags;
+    BOOL primary=FALSE;
     BOOL video_pool = args->Pool == D3DDDIPOOL_VIDEOMEMORY;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime's swap chain asks for local video memory and a target whose
      * contents Present may discard, which keeping them satisfies. */
     video_pool = video_pool || args->Pool == D3DDDIPOOL_LOCALVIDMEM;
+    primary=flags.Primary;
+    if (primary) {
+        if (args->VidPnSourceId || !flags.RenderTarget || args->SurfCount!=1) return D3DERR_NOTAVAILABLE;
+        flags.Primary=0;
+        flags.MatchGdiPrimary=0;
+        flags.NotLockable=1;
+    }
     flags.DiscardRenderTarget = 0;
     /* A render target that is also a texture (D3DUSAGE_RENDERTARGET): the same
      * linear allocation, which a draw can sample. Nobody locks it. */
@@ -940,7 +1017,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
          (block_bytes(args->Format) &&
           !(args->Flags.Dynamic && args->Flags.NotLockable))) &&
         args->Flags.Texture && !args->Flags.RenderTarget;
-    if (!video_pool || (depth ? args->Format != D3DDDIFMT_D24S8 :
+    if (!video_pool || (depth ? (args->Format != D3DDDIFMT_D24S8 && args->Format != D3DDDIFMT_D16) :
         args->Format != D3DDDIFMT_X8R8G8B8 && args->Format != D3DDDIFMT_A8R8G8B8 &&
         !widened) ||
 #if OSVGPU_INTERNAL_D3D9_HAL
@@ -957,7 +1034,14 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
         return E_INVALIDARG;
 
     UINT pitch = row_pitch(surface->Width);
-    const UINT levels = args->SurfCount;
+    UINT levels = args->SurfCount;
+#if OSVGPU_D3D9_RESIDENCY
+    if (args->Flags.AutogenMipmap) {
+        if (!plain || !args->Flags.Texture || widened) return D3DERR_NOTAVAILABLE;
+        levels = 1;
+        for (UINT size = max(surface->Width, surface->Height); size > 1; size >>= 1) ++levels;
+    }
+#endif
     UINT64 used = (UINT64)pitch * surface->Height;
     for (UINT i = 1; i < levels; ++i)
         used += (UINT64)row_pitch(mip_extent(surface->Width, i)) *
@@ -965,14 +1049,14 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 #if OSVGPU_D3D9_RESIDENCY
     if (depth) {
         struct osvgpu_mip_level level;
-        if (osvgpu_depth_layout_make(OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
+        if (osvgpu_depth_layout_make(args->Format == D3DDDIFMT_D16 ? OSVGPU_DXGI_FORMAT_D16_UNORM : OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT,
                 surface->Width, surface->Height, &level))
             return D3DERR_NOTAVAILABLE;
         pitch = level.row_bytes;
         used = level.bytes;
     }
 #endif
-    if (used > OSVGPU_RESOURCE_MAX_BYTES - OSVGPU_PAGE_BYTES)
+    if (used > OSVGPU_RESOURCE_MAX_BYTES)
         return E_OUTOFMEMORY;
     const UINT bytes = ((UINT)used + OSVGPU_PAGE_BYTES - 1u) & ~(OSVGPU_PAGE_BYTES - 1u);
 
@@ -982,7 +1066,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     /* A shared surface is opened by other processes, which cannot reach this
      * one's pages: no system memory and no address in the description, as the
      * D3D10/11 driver passes for its shared surfaces. */
-    if (!shared) {
+    if (!shared && !primary) {
         resource->backing = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!resource->backing) {
             HeapFree(GetProcessHeap(), 0, resource);
@@ -1014,7 +1098,7 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
 #endif
 #if OSVGPU_D3D9_RESIDENCY
     if (depth) {
-        desc.format = OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.format = args->Format == D3DDDIFMT_D16 ? OSVGPU_DXGI_FORMAT_D16_UNORM : OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT;
         desc.flags = OSVGPU_UMD_RESOURCE_DEPTH;
     }
 #endif
@@ -1032,6 +1116,14 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     info.pSystemMem = resource->backing;
     info.pPrivateDriverData = &desc;
     info.PrivateDriverDataSize = sizeof(desc);
+    osvgpu_umd_standard_desc scanout={0};
+    if (primary) {
+        scanout=(osvgpu_umd_standard_desc){.magic=OSVGPU_WDDM_PRIMARY_MAGIC,
+            .version=OSVGPU_WDDM_PRIMARY_VERSION,.size=sizeof(scanout),.width=desc.width,
+            .height=desc.height,.pitch=desc.pitch,.format=desc.format,.allocation_bytes=bytes};
+        info.Flags.Primary=TRUE; info.VidPnSourceId=args->VidPnSourceId;
+        info.pPrivateDriverData=&scanout; info.PrivateDriverDataSize=sizeof(scanout);
+    }
     HRESULT status = device->allocate(device->runtime_device, &allocate);
     if (FAILED(status)) {
         if (resource->backing)
@@ -1041,7 +1133,8 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     }
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* From here a rollback has an allocation to release, with or without pages. */
-    resource->section_backed = shared;
+    resource->section_backed = shared || primary;
+    resource->primary=primary;
 #endif
     if (!info.hAllocation) {
         /*
@@ -1113,6 +1206,8 @@ static HRESULT create_render_target(osvgpu_d3d9_device *device, D3DDDIARG_CREATE
     return S_OK;
 }
 
+#include "osvgpu_umd_d3d9_buffer.inc"
+
 static HRESULT create_resource_as(HANDLE handle, D3DDDIARG_CREATERESOURCE *args, BOOL shared)
 {
     osvgpu_d3d9_device *device = handle;
@@ -1123,6 +1218,80 @@ static HRESULT create_resource_as(HANDLE handle, D3DDDIARG_CREATERESOURCE *args,
     if (device == NULL || args == NULL || args->hResource == NULL ||
         args->pSurfList == NULL || args->Flags.CaptureBuffer)
         return E_INVALIDARG;
+#if OSVGPU_D3D9_RESIDENCY
+    /* Four L8 voxels occupy one BGRA texel. The texture's CPU pitches describe
+     * contiguous voxels; the generated shader addresses the same bytes via a 2D view. */
+    if (args->Flags.Volume && args->Pool!=D3DDDIPOOL_SYSTEMMEM) {
+        const D3DDDI_SURFACEINFO *top=args->pSurfList;
+        UINT width,height;
+        if (args->Format!=D3DDDIFMT_L8 || !args->Flags.Texture || args->SurfCount!=1 ||
+            args->MipLevels>1 || shared || args->Flags.RenderTarget || args->Flags.CubeMap ||
+            args->Flags.AutogenMipmap || top->pSysMem ||
+            !d3d9_l8_volume_layout(top->Width,top->Height,top->Depth,&width,&height)) return D3DERR_NOTAVAILABLE;
+        D3DDDI_SURFACEINFO atlas={.Width=width,.Height=height,.Depth=1};
+        D3DDDIARG_CREATERESOURCE flat=*args;
+        flat.pSurfList=&atlas; flat.Flags.Volume=0; flat.Format=D3DDDIFMT_A8R8G8B8;
+        HRESULT hr=create_resource_as(device,&flat,FALSE);
+        if (FAILED(hr)) return hr;
+        osvgpu_d3d9_resource *vol=flat.hResource;
+        vol->volume=TRUE; vol->volume_atlas_width=width;
+        vol->width=vol->pitch=top->Width; vol->height=top->Height; vol->depth=top->Depth;
+        vol->slice_pitch=vol->width*vol->height; vol->bytes_per_element=1; vol->format=args->Format;
+        args->hResource=vol;
+        return S_OK;
+    }
+    if (args->Flags.CubeMap) {
+        const D3DDDI_SURFACEINFO *faces=args->pSurfList;
+        if (!faces || !args->SurfCount || args->SurfCount%6) return E_INVALIDARG;
+        UINT levels=args->SurfCount/6, edge=faces[0].Width;
+        BOOL system=args->Pool==D3DDDIPOOL_SYSTEMMEM;
+        if (!edge || edge>OSVGPU_UMD_MAX_TEXTURE_DIMENSION/6 ||
+            levels>OSVGPU_D3D9_MAX_LEVELS || (levels>1 && (edge&(edge-1))) ||
+            (levels>1u && (!(edge>>(levels-1)) || args->MipLevels!=levels)) ||
+            args->Flags.RenderTarget || args->Flags.Volume || args->Flags.AutogenMipmap ||
+            args->Flags.ZBuffer || shared || (args->Format!=D3DDDIFMT_A8R8G8B8 &&
+            args->Format!=D3DDDIFMT_X8R8G8B8)) return D3DERR_NOTAVAILABLE;
+        D3DDDI_SURFACEINFO flat[OSVGPU_D3D9_MAX_LEVELS];
+        for (UINT i=0;i<args->SurfCount;++i) {
+            UINT level=i%levels, size=mip_extent(edge,level);
+            if (faces[i].Width!=size || faces[i].Height!=size || faces[i].Depth>1 ||
+                (!!faces[i].pSysMem!=system) || (system && (faces[i].SysMemPitch<size*4 ||
+                faces[i].SysMemPitch>UINT_MAX/size || (UINT_PTR)faces[i].pSysMem>
+                UINTPTR_MAX-(SIZE_T)faces[i].SysMemPitch*size))) return E_INVALIDARG;
+            if (i<levels) {
+                flat[i]=faces[i];
+                if (!system) flat[i].Height*=6;
+            }
+        }
+        osvgpu_d3d9_resource *views=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,
+                                              args->SurfCount*sizeof(*views));
+        if (!views) return E_OUTOFMEMORY;
+        D3DDDIARG_CREATERESOURCE single=*args;
+        single.Flags.CubeMap=0;
+        single.Flags.Texture=1;
+        single.MipLevels=single.SurfCount=levels;
+        single.pSurfList=flat;
+        HRESULT hr=create_resource_as(device,&single,FALSE);
+        if (FAILED(hr)) { HeapFree(GetProcessHeap(),0,views); return hr; }
+        osvgpu_d3d9_resource *cube=single.hResource;
+        for (UINT i=0;i<args->SurfCount;++i) {
+            const osvgpu_d3d9_resource *atlas=level_of(cube,i%levels);
+            UINT size=faces[i].Width, pitch=system?faces[i].SysMemPitch:atlas->pitch;
+            views[i]=(osvgpu_d3d9_resource){
+                .width=size,.height=size,.depth=1,.format=cube->format,.wddm_format=cube->wddm_format,
+                .pitch=pitch,.slice_pitch=pitch*size,.bytes_per_element=4,
+                .pixels=(BYTE *)faces[i].pSysMem,.allocation=cube->allocation,
+                .offset=system?0:atlas->offset+(i/levels)*pitch*size,
+                .dynamic=cube->dynamic,.video=cube->video,
+            };
+        }
+        cube->cube=TRUE;
+        cube->levels=levels;
+        cube->cube_faces=views;
+        args->hResource=cube;
+        return S_OK;
+    }
+#endif
     if (!supported_surface_count(args) ||
         args->MultisampleType != D3DDDIMULTISAMPLE_NONE ||
         args->MultisampleQuality ||
@@ -1150,7 +1319,13 @@ static HRESULT create_resource_as(HANDLE handle, D3DDDIARG_CREATERESOURCE *args,
         requested.MightDrawFromLocked = 0;
     }
 #endif
-    if (args->Pool != D3DDDIPOOL_SYSTEMMEM || (requested.Value & ~supported.Value))
+    BOOL local_buffer = FALSE;
+#if OSVGPU_INTERNAL_D3D9_HAL
+    local_buffer = (requested.VertexBuffer || requested.IndexBuffer) && args->Flags.Dynamic &&
+        (args->Pool == D3DDDIPOOL_VIDEOMEMORY || args->Pool == D3DDDIPOOL_LOCALVIDMEM ||
+         args->Pool == D3DDDIPOOL_NONLOCALVIDMEM);
+#endif
+    if ((!local_buffer && args->Pool != D3DDDIPOOL_SYSTEMMEM) || (requested.Value & ~supported.Value))
         return D3DERR_NOTAVAILABLE;
 
     const BOOL buffer = args->Flags.VertexBuffer || args->Flags.IndexBuffer;
@@ -1166,10 +1341,18 @@ static HRESULT create_resource_as(HANDLE handle, D3DDDIARG_CREATERESOURCE *args,
             return D3DERR_NOTAVAILABLE;
     } else if (args->Format != D3DDDIFMT_A8R8G8B8 &&
                args->Format != D3DDDIFMT_X8R8G8B8 &&
-               ((!widened_texel_bytes(args->Format) && !block_bytes(args->Format)) || volume)) {
+               ((!widened_texel_bytes(args->Format) && !block_bytes(args->Format)) || (volume && args->Format!=D3DDDIFMT_L8))) {
         return D3DERR_NOTAVAILABLE;
     }
 
+    /* The draw path expands indexed vertices into its own GPU allocation before
+     * returning. Dynamic application buffers can therefore live in CPU memory. */
+    if (local_buffer) {
+        if (shared || args->SurfCount!=1 || surface->pSysMem || !surface->Width ||
+            surface->Height>1 || surface->Depth>1 || surface->Width>OSVGPU_RESOURCE_MAX_BYTES)
+            return E_INVALIDARG;
+        return create_dynamic_buffer(device,args,surface->Width);
+    }
     const UINT narrow = widened_texel_bytes(args->Format);
     const UINT block = buffer ? 0 : block_bytes(args->Format);
     const UINT element = buffer ? 1 : block ? 0 : narrow ? narrow : 4;
@@ -1270,7 +1453,7 @@ static HRESULT APIENTRY create_resource2(HANDLE device, D3DDDIARG_CREATERESOURCE
 #if OSVGPU_INTERNAL_D3D9_HAL
     shared = flip_buffer_request(args);
 #endif
-    if (args->Flags2.Value && !shared)
+    if (args->Flags2.Value && !shared && !(args->Flags.Primary && args->Flags2.Value==0x8u))
         return D3DERR_NOTAVAILABLE;
     D3DDDIARG_CREATERESOURCE legacy = {
         .Format = args->Format, .Pool = args->Pool,
@@ -1856,31 +2039,37 @@ static HRESULT copy_larger_chain(osvgpu_d3d9_device *device, osvgpu_d3d9_resourc
 
 static HRESULT APIENTRY tex_blt1(HANDLE device, const D3DDDIARG_TEXBLT1 *args)
 {
-    if (!args || args->CubeMapFace)
-        return E_INVALIDARG;
+    if (!args || (UINT)args->CubeMapFace >= 6) return E_INVALIDARG;
     if (!supported_copy_flags(args->CopyFlags))
         return D3DERR_NOTAVAILABLE;
     osvgpu_d3d9_resource *dst = find_resource(device, args->hDstResource);
     osvgpu_d3d9_resource *src = find_resource(device, args->hSrcResource);
+    UINT face_start_src=0, face_start_dst=0;
+    if ((src && src->cube) || (dst && dst->cube) || args->CubeMapFace) {
+        if (!src || !dst || !src->cube || !dst->cube) return E_INVALIDARG;
+        if (src->width!=dst->width || src->levels<dst->levels) return D3DERR_NOTAVAILABLE;
+        face_start_dst=args->CubeMapFace*dst->levels;
+        face_start_src=args->CubeMapFace*src->levels;
+    }
     const D3DDDIBOX box = rect_box(&args->SrcRect);
-    if (!dst || !src || (dst->levels <= 1 && src->levels <= 1))
+    if (!dst || !src || (!dst->cube && dst->levels <= 1 && src->levels <= 1))
         return copy_box(device, dst, src, args->DstPoint.x, args->DstPoint.y, 0, &box, FALSE);
     /* The rectangle is level 0's; each lower level covers the same area at half
      * the size, rounded outwards. Chains that start at different sizes are
      * handled only as copy_larger_chain does, and a destination with more levels
      * than the source not at all. */
 #if OSVGPU_INTERNAL_D3D9_HAL
-    if (dst->width != src->width || dst->height != src->height)
+    if (!dst->cube && (dst->width != src->width || dst->height != src->height))
         return copy_larger_chain(device, dst, src, args);
 #endif
-    if (dst->width != src->width || dst->height != src->height || dst->levels > src->levels)
+    if (dst->width != src->width || (!dst->cube && dst->height != src->height) || dst->levels > src->levels)
         return D3DERR_NOTAVAILABLE;
-    if (!box_fits(src, &box) || args->DstPoint.x < 0 || args->DstPoint.y < 0)
+    if (!box_fits(level_of(src,face_start_src), &box) || args->DstPoint.x < 0 || args->DstPoint.y < 0)
         return E_INVALIDARG;
     HRESULT status = S_OK;
     for (UINT i = 0; i < (dst->levels ? dst->levels : 1) && SUCCEEDED(status); ++i) {
-        osvgpu_d3d9_resource *to = level_of(dst, i);
-        const osvgpu_d3d9_resource *from = level_of(src, i);
+        osvgpu_d3d9_resource *to = level_of(dst, face_start_dst+i);
+        const osvgpu_d3d9_resource *from = level_of(src, face_start_src+i);
         const UINT x = (UINT)args->DstPoint.x >> i, y = (UINT)args->DstPoint.y >> i;
         D3DDDIBOX part = {
             .Left = box.Left >> i, .Top = box.Top >> i,
@@ -1928,21 +2117,34 @@ static HRESULT APIENTRY buf_blt1(HANDLE device, const D3DDDIARG_BUFFERBLT1 *args
 static HRESULT APIENTRY set_render_target(HANDLE handle, const D3DDDIARG_SETRENDERTARGET *args)
 {
     osvgpu_d3d9_device *device = handle;
-    if (!device || !args || args->RenderTargetIndex || args->SubResourceIndex)
+    if (!device || !args || args->SubResourceIndex ||
+        args->RenderTargetIndex >= (OSVGPU_D3D9_RESIDENCY ? 4u : 1u))
         return E_INVALIDARG;
 
     osvgpu_d3d9_resource *target = find_resource(device, args->hRenderTarget);
     if (args->hRenderTarget && (!target || !target->allocation))
         return E_INVALIDARG;
 #if OSVGPU_INTERNAL_D3D9_HAL
-    if (target && target->depth_surface)
+    if (target && (target->depth_surface || target->volume))
         return E_INVALIDARG;
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     if (target && target->opened)
         return D3DERR_NOTAVAILABLE;
 #endif
-    device->render_target = target;
+#if OSVGPU_D3D9_RESIDENCY
+    if (target) {
+        if (target->cube || (args->RenderTargetIndex && target == device->render_target))
+            return E_INVALIDARG;
+        for (UINT i=0; i<ARRAYSIZE(device->extra_targets); ++i)
+            if (args->RenderTargetIndex != i+1 && device->extra_targets[i] == target)
+                return E_INVALIDARG;
+    }
+    if (args->RenderTargetIndex)
+        device->extra_targets[args->RenderTargetIndex-1] = target;
+    else
+#endif
+        device->render_target = target;
     return S_OK;
 }
 
@@ -1994,6 +2196,43 @@ static HRESULT submit_color_clear(osvgpu_d3d9_device *device,
     return submit_clear(device, target, OSVGPU_WDDM_COMMAND_CLEAR_TARGET, rgba);
 }
 
+#if OSVGPU_D3D9_RESIDENCY
+static HRESULT APIENTRY depth_fill(HANDLE handle, const D3DDDIARG_DEPTHFILL *args)
+{
+    if (!handle || !args || args->SubResourceIndex) return E_INVALIDARG;
+    osvgpu_d3d9_resource *dst = find_resource(handle, args->hResource);
+    if (!dst || !dst->depth_surface || dst->format != D3DDDIFMT_D24S8) return E_INVALIDARG;
+    const RECT *r = &args->DstRect;
+    if (r->left || r->top || r->right != (LONG)dst->width || r->bottom != (LONG)dst->height)
+        return D3DERR_NOTAVAILABLE;
+    const FLOAT depth[4] = {(float)(args->Depth >> 8) / 16777215.f};
+    return submit_clear(handle, dst, OSVGPU_WDDM_COMMAND_CLEAR_DEPTH, depth);
+}
+
+static HRESULT APIENTRY generate_mips(HANDLE handle, const D3DDDIARG_GENERATEMIPSUBLEVELS *args)
+{
+    if (!handle || !args) return E_INVALIDARG;
+    osvgpu_d3d9_resource *tex = find_resource(handle, args->hResource);
+    if (!tex || tex->buffer || tex->volume || tex->depth_surface || tex->opened) return E_INVALIDARG;
+    if (tex->cube) return D3DERR_NOTAVAILABLE;
+    if ((tex->format != D3DDDIFMT_A8R8G8B8 && tex->format != D3DDDIFMT_X8R8G8B8) ||
+        (args->Filter != D3DDDITEXF_POINT && args->Filter != D3DDDITEXF_LINEAR))
+        return D3DERR_NOTAVAILABLE;
+    for (UINT i = 1; i < tex->levels; ++i) {
+        osvgpu_d3d9_resource *src = level_of(tex,i-1), *dst = level_of(tex,i);
+        const D3DDDIARG_BLT copy = {
+            .hSrcResource=tex, .hDstResource=tex, .SrcSubResourceIndex=i-1, .DstSubResourceIndex=i,
+            .SrcRect={0,0,(LONG)src->width,(LONG)src->height},
+            .DstRect={0,0,(LONG)dst->width,(LONG)dst->height},
+            .Flags = {.Linear = args->Filter == D3DDDITEXF_LINEAR},
+        };
+        HRESULT hr = blt(handle,&copy);
+        if (FAILED(hr)) return hr;
+    }
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
                                      UINT rect_count, const RECT *rects)
 {
@@ -2005,7 +2244,8 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
     osvgpu_d3d9_resource *depth = NULL;
 #if OSVGPU_INTERNAL_D3D9_HAL
     depth = device->depth_stencil;
-    if (depth) clearable |= D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL;
+    if (depth) clearable |= D3DCLEAR_ZBUFFER;
+    if (depth && depth->format == D3DDDIFMT_D24S8) clearable |= D3DCLEAR_STENCIL;
 #endif
     const BOOL clear_depth = (args->Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) != 0;
     if (!args->Flags || (args->Flags & ~clearable) || rect_count > 1 ||
@@ -2030,6 +2270,12 @@ static HRESULT APIENTRY clear_target(HANDLE handle, const D3DDDIARG_CLEAR *args,
     HRESULT status = S_OK;
     if (args->Flags & D3DCLEAR_TARGET)
         status = submit_color_clear(device, target, args->FillColor);
+#if OSVGPU_D3D9_RESIDENCY
+    for (UINT i=0; SUCCEEDED(status) && (args->Flags & D3DCLEAR_TARGET) &&
+            i<ARRAYSIZE(device->extra_targets); ++i) {
+        if (device->extra_targets[i]) status = submit_color_clear(device, device->extra_targets[i], args->FillColor);
+    }
+#endif
     if (SUCCEEDED(status) && clear_depth) {
         FLOAT value[4] = {0};
         if (args->Flags & D3DCLEAR_ZBUFFER)
@@ -2119,14 +2365,15 @@ static HRESULT APIENTRY set_texture(HANDLE handle, UINT stage, HANDLE texture)
 {
     osvgpu_d3d9_device *device = handle;
     if (!device) return E_INVALIDARG;
-    /* Only stage 0 is sampled; a draw refuses an enabled stage 1. */
-    if (stage) return S_OK;
+    /* The programmable pixel path has sixteen sampler slots. */
+    if (stage>ARRAYSIZE(device->extra_textures)) return S_OK;
     const osvgpu_d3d9_resource *resource = texture ? find_resource(handle, texture) : NULL;
     if (texture && !resource) return E_INVALIDARG;
     OSVGPU_D3D9_TRACE("D3D9Tex alloc w h levels", resource ? resource->allocation : 0,
         resource ? resource->width : 0, resource ? resource->height : 0,
         resource ? resource->levels : 0);
-    device->texture = texture;
+    HANDLE *slot=stage ? &device->extra_textures[stage-1] : &device->texture;
+    if (*slot!=texture) { *slot=texture; ++device->shader_generation[1]; }
     return S_OK;
 }
 
@@ -2139,8 +2386,14 @@ static HRESULT APIENTRY set_texture_stage_state(HANDLE handle,
     if (!args->Stage && args->State == D3DDDITSS_MAXMIPLEVEL)
         OSVGPU_D3D9_TRACE("D3D9Tex MAXMIPLEVEL", args->Value);
 #endif
+    if (args->Stage<16 && (args->State==D3DDDITSS_ADDRESSU || args->State==D3DDDITSS_ADDRESSV ||
+        args->State==D3DDDITSS_ADDRESSW || args->State==D3DDDITSS_MINFILTER || args->State==D3DDDITSS_MAGFILTER))
+        ++device->shader_generation[1];
     if (!args->Stage && (UINT)args->State < ARRAYSIZE(device->stage))
         device->stage[args->State] = args->Value;
+    if (args->Stage && args->Stage<=ARRAYSIZE(device->extra_stage) &&
+        (UINT)args->State<ARRAYSIZE(device->stage))
+        device->extra_stage[args->Stage-1][args->State]=args->Value;
     if (args->Stage == 1 && args->State == D3DDDITSS_COLOROP)
         device->second_stage_operation = args->Value;
     return S_OK;
@@ -2150,6 +2403,11 @@ static HRESULT APIENTRY set_render_state(HANDLE handle, const D3DDDIARG_RENDERST
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
+    if ((args->State==D3DDDIRS_FOGENABLE || args->State==D3DDDIRS_FOGCOLOR ||
+         args->State==D3DDDIRS_SPECULARENABLE) && device->states[args->State]!=args->Value)
+        ++device->shader_generation[1];
+    if ((UINT)args->State < ARRAYSIZE(device->states) && device->states[args->State]!=args->Value)
+        ++device->shader_generation[0];
     if ((UINT)args->State < ARRAYSIZE(device->states))
         device->states[args->State] = args->Value;
     if (args->State == D3DDDIRS_SCISSORTESTENABLE)
@@ -2209,6 +2467,9 @@ static HRESULT APIENTRY delete_vertex_decl(HANDLE handle, HANDLE decl)
     if (!slot) return E_INVALIDARG;
     osvgpu_d3d9_decl *gone = *slot;
     *slot = gone->next;
+#if OSVGPU_D3D9_RESIDENCY
+    forget_block_binding(device, gone);
+#endif
     if (device->decl == gone) device->decl = NULL;
     HeapFree(GetProcessHeap(), 0, gone);
     return S_OK;
@@ -2331,6 +2592,9 @@ static HRESULT APIENTRY set_depth_stencil(HANDLE handle,
 #endif
 
 #if OSVGPU_D3D9_RESIDENCY
+#include "osvgpu_umd_d3d9_translate.inc"
+#include "osvgpu_umd_d3d9_shader.inc"
+#include "osvgpu_umd_d3d9_fixed.inc"
 #include "osvgpu_umd_d3d9_draw.inc"
 #include "osvgpu_umd_d3d9_unsupported.inc"
 
@@ -2384,8 +2648,9 @@ static HRESULT APIENTRY set_marker_mode(HANDLE device, D3DDDI_MARKERTYPE type, U
  * the chain's shared back buffer alone, as the D3D10/11 driver gives it a
  * flip-model back buffer. Another process may read the buffer, so the work that
  * draws into it must have run first: a lock of it waits for that. */
-static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *source)
+static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *source, D3DDDI_FLIPINTERVAL_TYPE interval)
 {
+    (void)interval;
     BYTE *unread;
     HRESULT status = map_surface(device, source, FALSE, FALSE, &unread);
     if (SUCCEEDED(status))
@@ -2396,6 +2661,9 @@ static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resou
     D3DDDICB_PRESENT present = {
         .hSrcAllocation = source->allocation,
         .hContext = device->context,
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_2_2
+        .SyncIntervalOverrideValid=TRUE,.SyncIntervalOverride=interval,
+#endif
     };
     source->submitted = TRUE; /* Even if the call fails. */
     return device->present(device->runtime_device, &present);
@@ -2403,21 +2671,21 @@ static HRESULT present_flip_buffer(osvgpu_d3d9_device *device, osvgpu_d3d9_resou
 
 /* A windowed copy present: the kernel blits the back buffer into the opened
  * redirection surface, after the work already queued on this context. The
- * miniport refuses a stretch. The flip interval is not honoured. Without a
- * destination only a FLIPEX back buffer is presented (above). Flips and other
- * presents without a destination (full screen) are not implemented. */
+ * scheduler receives the requested interval. Destinationless flips use a
+ * section-backed FLIPEX buffer or the allocated scanout primary. */
 static HRESULT present_copy(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1 *args)
 {
     const D3DDDI_PRESENTFLAGS blt_only = {.Blt = 1};
     if (!args->phSrcResources || args->SrcResources != 1 ||
-        args->Flags.Value != blt_only.Value ||
+        (args->Flags.Value!=blt_only.Value && !(args->Flags.Value==4 && !args->hDstResource)) ||
         args->phSrcResources[0].SubResourceIndex || args->DstSubResourceIndex)
         return D3DERR_NOTAVAILABLE;
     osvgpu_d3d9_resource *source = find_resource(device, args->phSrcResources[0].hResource);
     if (!args->hDstResource) {
         if (!source || !source->section_backed || !source->allocation || !device->present)
             return D3DERR_NOTAVAILABLE;
-        return present_flip_buffer(device, source);
+        if (args->Flags.Flip && !source->primary) return D3DERR_NOTAVAILABLE;
+        return present_flip_buffer(device, source,args->FlipInterval);
     }
     const osvgpu_d3d9_resource *destination = find_resource(device, args->hDstResource);
     if (!source || !destination || !destination->opened ||
@@ -2429,6 +2697,9 @@ static HRESULT present_copy(osvgpu_d3d9_device *device, const D3DDDIARG_PRESENT1
         .hSrcAllocation = source->allocation,
         .hDstAllocation = destination->allocation,
         .hContext = device->context,
+#if D3D_UMD_INTERFACE_VERSION >= D3D_UMD_INTERFACE_VERSION_WDDM2_2_2
+        .SyncIntervalOverrideValid=TRUE,.SyncIntervalOverride=args->FlipInterval,
+#endif
     };
     source->submitted = TRUE; /* Even if the call fails. */
     return device->present(device->runtime_device, &present);
@@ -2460,6 +2731,18 @@ static void trace_present_args(osvgpu_d3d9_device *device, const D3DDDIARG_PRESE
 #endif
 
 /* A WDDM 2.0 device must fill this slot. Without the HAL switch it refuses. */
+#if OSVGPU_D3D9_RESIDENCY
+static HRESULT APIENTRY set_display_mode(HANDLE handle,const D3DDDIARG_SETDISPLAYMODE *args)
+{
+    osvgpu_d3d9_device *dev=handle;
+    if (!dev || !args || args->SubResourceIndex) return E_INVALIDARG;
+    const osvgpu_d3d9_resource *res=find_resource(dev,args->hResource);
+    if (!res || !res->primary || !dev->set_mode) return D3DERR_NOTAVAILABLE;
+    D3DDDICB_SETDISPLAYMODE mode={.hPrimaryAllocation=res->allocation};
+    return dev->set_mode(dev->runtime_device,&mode);
+}
+#endif
+
 static HRESULT APIENTRY present1(HANDLE device, D3DDDIARG_PRESENT1 *args)
 {
     if (!device || !args)
@@ -2506,42 +2789,42 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
 #if OSVGPU_D3D9_RESIDENCY
         /* Beside pfnFlush1 the runtime requires pfnFlush to be null. */
         .pfnValidateDevice = unsupported_ValidateDevice,
-        .pfnSetPixelShader = unsupported_SetPixelShader,
-        .pfnSetPixelShaderConst = unsupported_SetPixelShaderConst,
+        .pfnSetPixelShader = set_ps,
+        .pfnSetPixelShaderConst = ps_const,
         .pfnSetIndices = set_indices,
         .pfnSetIndicesUm = set_indices_um,
         .pfnDrawIndexedPrimitive = draw_indexed_primitive,
         .pfnDrawRectPatch = unsupported_DrawRectPatch,
         .pfnDrawTriPatch = unsupported_DrawTriPatch,
-        .pfnStateSet = unsupported_StateSet,
+        .pfnStateSet = state_set,
         .pfnSetPriority = unsupported_SetPriority,
         .pfnUpdatePalette = unsupported_UpdatePalette,
         .pfnSetPalette = unsupported_SetPalette,
-        .pfnSetVertexShaderConst = unsupported_SetVertexShaderConst,
-        .pfnMultiplyTransform = unsupported_MultiplyTransform,
-        .pfnSetTransform = unsupported_SetTransform,
-        .pfnSetZRange = unsupported_SetZRange,
-        .pfnSetMaterial = unsupported_SetMaterial,
-        .pfnSetLight = unsupported_SetLight,
-        .pfnCreateLight = unsupported_CreateLight,
-        .pfnDestroyLight = unsupported_DestroyLight,
+        .pfnSetVertexShaderConst = vs_const,
+        .pfnMultiplyTransform = multiply_transform,
+        .pfnSetTransform = set_transform,
+        .pfnSetZRange = set_z_range,
+        .pfnSetMaterial = set_material,
+        .pfnSetLight = set_light,
+        .pfnCreateLight = create_light,
+        .pfnDestroyLight = destroy_light,
         .pfnSetClipPlane = unsupported_SetClipPlane,
         .pfnGetInfo = unsupported_GetInfo,
-        .pfnSetDisplayMode = unsupported_SetDisplayMode,
-        .pfnCreateVertexShaderFunc = unsupported_CreateVertexShaderFunc,
-        .pfnDeleteVertexShaderFunc = unsupported_DeleteVertexShaderFunc,
-        .pfnSetVertexShaderFunc = unsupported_SetVertexShaderFunc,
-        .pfnSetVertexShaderConstI = unsupported_SetVertexShaderConstI,
-        .pfnSetVertexShaderConstB = unsupported_SetVertexShaderConstB,
-        .pfnSetStreamSourceFreq = unsupported_SetStreamSourceFreq,
+        .pfnSetDisplayMode = set_display_mode,
+        .pfnCreateVertexShaderFunc = create_vs,
+        .pfnDeleteVertexShaderFunc = delete_vs,
+        .pfnSetVertexShaderFunc = set_vs,
+        .pfnSetVertexShaderConstI = vs_const_i,
+        .pfnSetVertexShaderConstB = vs_const_b,
+        .pfnSetStreamSourceFreq = set_stream_freq,
         .pfnSetConvolutionKernelMono = unsupported_SetConvolutionKernelMono,
         .pfnComposeRects = unsupported_ComposeRects,
-        .pfnDepthFill = unsupported_DepthFill,
-        .pfnGenerateMipSubLevels = unsupported_GenerateMipSubLevels,
-        .pfnSetPixelShaderConstI = unsupported_SetPixelShaderConstI,
-        .pfnSetPixelShaderConstB = unsupported_SetPixelShaderConstB,
-        .pfnCreatePixelShader = unsupported_CreatePixelShader,
-        .pfnDeletePixelShader = unsupported_DeletePixelShader,
+        .pfnDepthFill = depth_fill,
+        .pfnGenerateMipSubLevels = generate_mips,
+        .pfnSetPixelShaderConstI = ps_const_i,
+        .pfnSetPixelShaderConstB = ps_const_b,
+        .pfnCreatePixelShader = create_ps,
+        .pfnDeletePixelShader = delete_ps,
         .pfnCreateDecodeDevice = unsupported_CreateDecodeDevice,
         .pfnDestroyDecodeDevice = unsupported_DestroyDecodeDevice,
         .pfnSetDecodeRenderTarget = unsupported_SetDecodeRenderTarget,
@@ -2636,11 +2919,21 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->runtime_device = args->hDevice;
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* The runtime sets every state; these hold until it does. */
+    device->z_range.MaxZ = 1.f;
+    for (UINT i=0;i<4;++i)
+        device->world.m[i][i]=device->view.m[i][i]=device->projection.m[i][i]=1.f;
+    device->material.Diffuse=(D3DCOLORVALUE){1,1,1,1};
+    device->states[D3DDDIRS_LIGHTING]=device->states[D3DDDIRS_COLORVERTEX]=TRUE;
+    device->states[D3DDDIRS_DIFFUSEMATERIALSOURCE]=D3DMCS_COLOR1;
     device->states[D3DDDIRS_FILLMODE] = D3DFILL_SOLID;
+    device->states[D3DDDIRS_FOGEND]=device->states[D3DDDIRS_FOGDENSITY]=0x3f800000u;
     device->states[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
     device->states[D3DDDIRS_POINTSIZE] = OSVGPU_D3D9_POINT_SIZE_ONE;
     device->states[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
     device->states[D3DDDIRS_COLORWRITEENABLE] = 0xf;
+    device->states[D3DDDIRS_COLORWRITEENABLE1] = device->states[D3DDDIRS_COLORWRITEENABLE2] =
+        device->states[D3DDDIRS_COLORWRITEENABLE3] = 0xf;
+    device->stage[D3DDDITSS_MAXANISOTROPY] = 1;
     device->states[D3DDDIRS_SRCBLEND] = device->states[D3DDDIRS_SRCBLENDALPHA] =
         D3DBLEND_ONE;
     device->states[D3DDDIRS_DESTBLEND] = device->states[D3DDDIRS_DESTBLENDALPHA] =
@@ -2657,9 +2950,17 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->stage[D3DDDITSS_COLORARG2] = device->stage[D3DDDITSS_ALPHAARG2] = D3DTA_CURRENT;
     device->stage[D3DDDITSS_COLORARG0] = device->stage[D3DDDITSS_ALPHAARG0] = D3DTA_CURRENT;
     device->states[D3DDDIRS_TEXTUREFACTOR] = 0xffffffffu;
-    device->stage[D3DDDITSS_ADDRESSU] = device->stage[D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
+    device->stage[D3DDDITSS_ADDRESSW] = device->stage[D3DDDITSS_ADDRESSU] = device->stage[D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
     device->stage[D3DDDITSS_MINFILTER] = device->stage[D3DDDITSS_MAGFILTER] = D3DTEXF_POINT;
+    for (UINT i=0;i<ARRAYSIZE(device->extra_stage);++i) {
+        DWORD *stage=device->extra_stage[i];
+        memcpy(stage,device->stage,sizeof(device->stage));
+        stage[D3DDDITSS_COLOROP]=stage[D3DDDITSS_ALPHAOP]=D3DTOP_DISABLE;
+        stage[D3DDDITSS_TEXCOORDINDEX]=i+1;
+    }
     device->second_stage_operation = D3DTOP_DISABLE;
+    device->states[D3DDDIRS_LOCALVIEWER]=TRUE;
+    device->states[D3DDDIRS_SPECULARMATERIALSOURCE]=D3DMCS_COLOR2;
     device->states[D3DDDIRS_STENCILFAIL] = device->states[D3DDDIRS_STENCILZFAIL] =
         device->states[D3DDDIRS_STENCILPASS] = D3DSTENCILOP_KEEP;
     device->states[D3DDDIRS_CCW_STENCILFAIL] =
@@ -2686,6 +2987,7 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
     device->context = create.hContext;
     device->render = args->pCallbacks->pfnRenderCb;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    device->set_mode = args->pCallbacks->pfnSetDisplayModeCb;
     device->present = args->pCallbacks->pfnPresentCb;
     device->signal = args->pCallbacks->pfnSignalSynchronizationObject2Cb;
     device->timestamps = OSVGPU_D3D9_RESIDENCY && timestamps;

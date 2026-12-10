@@ -15,22 +15,27 @@
  * With the HAL switch, X8R8G8B8 is also the 3D-accelerated display format; the
  * runtime reports no HAL without one (notes/d3d9-hal-caps.md). */
 static const FORMATOP osvgpu_d3d9_formats[] = {
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+#define D3D9_PROGRAMMABLE_FORMATS (FORMATOP_AUTOGENMIPMAP | FORMATOP_CUBETEXTURE | FORMATOP_SRGBWRITE)
+#else
+#define D3D9_PROGRAMMABLE_FORMATS 0
+#endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     /* OFFSCREENPLAIN lets the application create the system-memory surface it
      * reads the back buffer into. */
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
         FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION | FORMATOP_OFFSCREENPLAIN |
-        FORMATOP_TEXTURE},
+        FORMATOP_TEXTURE | D3D9_PROGRAMMABLE_FORMATS},
 #else
     {.Format = D3DDDIFMT_X8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET |
-        FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE},
+        FORMATOP_OFFSCREENPLAIN | FORMATOP_TEXTURE | D3D9_PROGRAMMABLE_FORMATS},
     {.Format = D3DDDIFMT_D24S8, .Operations = FORMATOP_ZSTENCIL |
         FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH},
     /* Textures only. In video memory their texels are stored as B8G8R8A8. */
-    {.Format = D3DDDIFMT_L8, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_L8, .Operations = FORMATOP_TEXTURE | (OSVGPU_INTERNAL_D3D9_SHADER_FRAME ? FORMATOP_VOLUMETEXTURE : 0)},
     {.Format = D3DDDIFMT_A8, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_R5G6B5, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_DXT1, .Operations = FORMATOP_TEXTURE},
@@ -40,6 +45,7 @@ static const FORMATOP osvgpu_d3d9_formats[] = {
     {.Format = D3DDDIFMT_X1R5G5B5, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_A4R4G4B4, .Operations = FORMATOP_TEXTURE},
     {.Format = D3DDDIFMT_A8L8, .Operations = FORMATOP_TEXTURE},
+    {.Format = D3DDDIFMT_D16, .Operations = FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH},
 #else
     {.Format = D3DDDIFMT_A8R8G8B8, .Operations = FORMATOP_OFFSCREEN_RENDERTARGET},
 #endif
@@ -65,20 +71,50 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
      * buffer, and Present crashes locking it (notes/d3d9-windowed-present.md). */
     .Caps = 0x00000040,
     /* Default-pool textures the application may lock, with D3DUSAGE_DYNAMIC. */
-    .Caps2 = D3DCAPS2_DYNAMICTEXTURES,
-    .DevCaps = D3DDEVCAPS_HWRASTERIZATION,
+    .Caps2 = D3DCAPS2_DYNAMICTEXTURES
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+        | D3DCAPS2_FULLSCREENGAMMA | D3DCAPS2_CANAUTOGENMIPMAP
+#endif
+        ,
+    .DevCaps = D3DDEVCAPS_HWRASTERIZATION
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+        | D3DDEVCAPS_HWTRANSFORMANDLIGHT,
+    .VertexProcessingCaps = D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_MATERIALSOURCE7,
+    .MaxActiveLights = 1,
+    .MaxVolumeExtent = 256,
+    .VolumeTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+        D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
+    .VolumeTextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
+        D3DPTADDRESSCAPS_CLAMP | D3DPTADDRESSCAPS_INDEPENDENTUV,
+    .MaxStreams = 8, .MaxStreamStride = 2048,
+    .MaxPrimitiveCount = 65535, .MaxPointSize = 1.f,
+    /* The runtime checks the private 0x2000 bit for a shader-model HAL. */
+    .PrimitiveMiscCaps = 0x2000 | D3DPMISCCAPS_INDEPENDENTWRITEMASKS |
+        D3DPMISCCAPS_BLENDOP | D3DPMISCCAPS_SEPARATEALPHABLEND | D3DPMISCCAPS_CULLNONE |
+        D3DPMISCCAPS_CULLCW | D3DPMISCCAPS_CULLCCW | D3DPMISCCAPS_COLORWRITEENABLE,
+    .RasterCaps = D3DPRASTERCAPS_SCISSORTEST | D3DPRASTERCAPS_DEPTHBIAS | D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS,
+    .ShadeCaps = D3DPSHADECAPS_ALPHAGOURAUDBLEND | D3DPSHADECAPS_COLORGOURAUDRGB | D3DPSHADECAPS_SPECULARGOURAUDRGB | D3DPSHADECAPS_FOGGOURAUD,
+    .PresentationIntervals = D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_IMMEDIATE,
+    .MaxVertexBlendMatrices = 1,
+#else
+        ,
+#endif
     /* StretchRect reads textures, and a draw samples one of them. */
     .DevCaps2 = D3DDEVCAPS2_STREAMOFFSET | D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES,
     /* StretchRect stretches by point sampling, on the CPU. */
     .StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT |
         D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR,
-    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP,
+    .TextureCaps = D3DPTEXTURECAPS_PERSPECTIVE | D3DPTEXTURECAPS_MIPMAP
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+        | D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_ALPHA | D3DPTEXTURECAPS_CUBEMAP | D3DPTEXTURECAPS_MIPCUBEMAP | D3DPTEXTURECAPS_CUBEMAP_POW2
+#endif
+        ,
     .MaxTextureWidth = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureHeight = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
     .MaxTextureAspectRatio = OSVGPU_UMD_MAX_TEXTURE_DIMENSION,
-    /* One fixed-function texture stage. */
-    .MaxTextureBlendStages = 1,
-    .MaxSimultaneousTextures = 1,
+    /* The shader-frame profile compiles the complete stage cascade. */
+    .MaxTextureBlendStages = (OSVGPU_INTERNAL_D3D9_SHADER_FRAME ? 8 : 1),
+    .MaxSimultaneousTextures = (OSVGPU_INTERNAL_D3D9_SHADER_FRAME ? 8 : 1),
     /* Not PREMODULATE and the two bump mapping operations. */
     .TextureOpCaps = D3DTEXOPCAPS_DISABLE | D3DTEXOPCAPS_SELECTARG1 |
         D3DTEXOPCAPS_SELECTARG2 | D3DTEXOPCAPS_MODULATE | D3DTEXOPCAPS_MODULATE2X |
@@ -90,10 +126,14 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
         D3DTEXOPCAPS_MODULATECOLOR_ADDALPHA | D3DTEXOPCAPS_MODULATEINVALPHA_ADDCOLOR |
         D3DTEXOPCAPS_MODULATEINVCOLOR_ADDALPHA | D3DTEXOPCAPS_DOTPRODUCT3 |
         D3DTEXOPCAPS_MULTIPLYADD | D3DTEXOPCAPS_LERP,
-    .TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
+    .TextureFilterCaps =
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+        D3DPTFILTERCAPS_MINFANISOTROPIC |
+#endif
+        D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MINFLINEAR |
         D3DPTFILTERCAPS_MAGFPOINT | D3DPTFILTERCAPS_MAGFLINEAR,
     .TextureAddressCaps = D3DPTADDRESSCAPS_WRAP | D3DPTADDRESSCAPS_MIRROR |
-        D3DPTADDRESSCAPS_CLAMP,
+        D3DPTADDRESSCAPS_CLAMP | (OSVGPU_INTERNAL_D3D9_SHADER_FRAME ? D3DPTADDRESSCAPS_INDEPENDENTUV : 0),
     /* The alpha test of those draws. */
     .AlphaCmpCaps = D3DPCMPCAPS_NEVER | D3DPCMPCAPS_LESS | D3DPCMPCAPS_EQUAL |
         D3DPCMPCAPS_LESSEQUAL | D3DPCMPCAPS_GREATER | D3DPCMPCAPS_NOTEQUAL |
@@ -110,11 +150,32 @@ static const D3DCAPS9 osvgpu_d3d9_caps = {
     .SrcBlendCaps = OSVGPU_D3D9_BLEND_CAPS,
     .DestBlendCaps = OSVGPU_D3D9_BLEND_CAPS,
     /* Without it SetRenderTarget fails with D3DERR_NOTAVAILABLE. */
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+    .NumSimultaneousRTs = 4,
+    .MaxAnisotropy = 16,
+    .CubeTextureFilterCaps = D3DPTFILTERCAPS_MIPFPOINT | D3DPTFILTERCAPS_MIPFLINEAR | D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT |
+        D3DPTFILTERCAPS_MINFLINEAR | D3DPTFILTERCAPS_MAGFLINEAR,
+#else
     .NumSimultaneousRTs = 1,
-    .FVFCaps = 1,
+#endif
+    .FVFCaps = (OSVGPU_INTERNAL_D3D9_SHADER_FRAME ? 8 : 1),
     .MaxVertexIndex = 0xffff,
+#if !OSVGPU_INTERNAL_D3D9_SHADER_FRAME
     .VertexShaderVersion = D3DVS_VERSION(0, 0),
+#endif
+#if OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+    .VertexShaderVersion = D3DVS_VERSION(3, 0),
+    .MaxVertexShaderConst = 256,
+    .MaxVertexShader30InstructionSlots = D3DMIN30SHADERINSTRUCTIONS,
+    .VS20Caps = {.NumTemps=32,.StaticFlowControlDepth=4},
+    /* Opt-in frame probe. Ordinary HAL devices retain fixed-function caps. */
+    .PixelShaderVersion = D3DPS_VERSION(3, 0),
+    .MaxPixelShader30InstructionSlots = D3DMIN30SHADERINSTRUCTIONS,
+    .PS20Caps = {.NumTemps = 32, .StaticFlowControlDepth = 4,
+                 .NumInstructionSlots = D3DMIN30SHADERINSTRUCTIONS},
+#else
     .PixelShaderVersion = D3DPS_VERSION(0, 0),
+#endif
 #endif
 };
 
@@ -166,6 +227,31 @@ static UINT osvgpu_d3d9_query_types(HANDLE adapter,
 }
 #endif
 
+#if OSVGPU_INTERNAL_D3D9_HAL
+static HRESULT osvgpu_d3d9_multisample_quality(const D3DDDIARG_GETCAPS *args)
+{
+    DDIMULTISAMPLEQUALITYLEVELSDATA query;
+    if (args->pInfo != NULL || args->pData == NULL || args->DataSize < sizeof(query))
+        return E_INVALIDARG;
+
+    memcpy(&query, args->pData, sizeof(query));
+    query.QualityLevels = 0;
+    for (UINT i = 0; i < osvgpu_d3d9_format_count; ++i) {
+        const FORMATOP *format = &osvgpu_d3d9_formats[i];
+        const UINT operations = query.Flip ? FORMATOP_DISPLAYMODE :
+            FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_ZSTENCIL;
+        if (format->Format == query.Format && (format->Operations & operations) &&
+            query.MsType == D3DDDIMULTISAMPLE_NONE) {
+            query.QualityLevels = 1;
+            break;
+        }
+    }
+
+    memcpy(args->pData, &query, sizeof(query));
+    return S_OK;
+}
+#endif
+
 static HRESULT osvgpu_d3d9_answer_caps(
     HANDLE adapter, const D3DDDIARG_GETCAPS *args)
 {
@@ -189,6 +275,14 @@ static HRESULT osvgpu_d3d9_answer_caps(
         data = osvgpu_d3d9_formats;
         size = osvgpu_d3d9_format_count * sizeof(FORMATOP);
         break;
+#if OSVGPU_INTERNAL_D3D9_HAL && OSVGPU_INTERNAL_D3D9_SHADER_FRAME
+    case D3DDDICAPS_GETGAMMARAMPCAPS: {
+        static const DDIGAMMACAPS gamma = {.GammaCaps = GAMMA_CAP_RGB256x3x16};
+        data = &gamma;
+        size = sizeof(gamma);
+        break;
+    }
+#endif
     case D3DDDICAPS_GETD3D9CAPS:
         data = &osvgpu_d3d9_caps;
         size = sizeof(osvgpu_d3d9_caps);
@@ -202,6 +296,8 @@ static HRESULT osvgpu_d3d9_answer_caps(
 #endif
         break;
 #if OSVGPU_INTERNAL_D3D9_HAL
+    case D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS:
+        return osvgpu_d3d9_multisample_quality(args);
     case D3DDDICAPS_GETD3DQUERYCOUNT:
         data = &query_count;
         size = sizeof(UINT);

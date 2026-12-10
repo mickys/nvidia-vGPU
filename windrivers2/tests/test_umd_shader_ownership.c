@@ -10,6 +10,7 @@ struct archive {
     UINT input_count, output_count;
     BYTE sph[128], code[512];
     size_t code_bytes;
+    UINT gprs;
 };
 
 enum { REPLACEMENT_PIXEL = 3, FIRST_UPLOAD_HANDLE = 100 };
@@ -47,7 +48,11 @@ static void check_private(const osvgpu_umd_shader *shader, UINT image_index)
                    image->input_count * sizeof(image->inputs[0])));
     assert(!memcmp(shader->signatures.pOutputSignature, image->outputs,
                    image->output_count * sizeof(image->outputs[0])));
-    assert(shader->program.code_bytes == image->code_bytes && shader->program.gprs == 24);
+    if (!OSVGPU_INTERNAL_GEOMETRY_DRAW && image_index == OSVGPU_SHADER_GEOMETRY) {
+        assert(shader->triangle_passthrough && !shader->program.code && !shader->program_resource.allocation);
+        return;
+    }
+    assert(shader->program.code_bytes == image->code_bytes && image->gprs && shader->program.gprs == image->gprs);
     assert(shader->program.stage == shader->stage && shader->program.sm == 89);
     assert(!memcmp(shader->program.sph, image->sph, sizeof(image->sph)));
     assert(!memcmp(shader->program.code, image->code, image->code_bytes));
@@ -59,6 +64,12 @@ static int compile_image(const struct osvgpu_compile_request *request,
     if (fail_compile) return OSVGPU_COMPILE_NOMEM;
     int result = real_compile(request, program, error, bytes);
     if (result) fprintf(stderr, "Compiler stage %u: %s (%d)\n", request->stage, error, result);
+    if (!result) {
+        struct archive *image = &images[creating_image];
+        assert(program->gprs && program->gprs <= 255);
+        if (!image->gprs) image->gprs = program->gprs;
+        assert(image->gprs == program->gprs);
+    }
     if (!result && creating_image == REPLACEMENT_PIXEL && !images[REPLACEMENT_PIXEL].code_bytes) {
         struct archive *image = &images[REPLACEMENT_PIXEL];
         const struct archive *original = &images[OSVGPU_SHADER_PIXEL];
@@ -342,7 +353,7 @@ static HRESULT APIENTRY render(HANDLE device, D3DDDICB_RENDER *args)
         UINT gs_slot = refs[packet.gs].hAllocation - FIRST_UPLOAD_HANDLE;
         assert(gs_slot < ARRAYSIZE(uploads) && uploads[gs_slot].residency_reference);
         assert(!refs[packet.gs].WriteOperation);
-        assert(packet.gs_bytes == images[OSVGPU_SHADER_GEOMETRY].code_bytes && packet.gs_gprs == 24);
+        assert(packet.gs_bytes == images[OSVGPU_SHADER_GEOMETRY].code_bytes && packet.gs_gprs == images[OSVGPU_SHADER_GEOMETRY].gprs);
     } else
 #endif
     {
@@ -692,7 +703,8 @@ int main(int argc, char **argv)
     assert(device.shaders[OSVGPU_SHADER_GEOMETRY] == gs.pDrvPrivate);
     funcs.pfnGsSetShader(handle, (D3D10DDI_HSHADER){0});
     assert(!device.shaders[OSVGPU_SHADER_GEOMETRY] && frees == 5 && deallocates == 4);
-    check_live_image(gs.pDrvPrivate);
+    if (OSVGPU_INTERNAL_GEOMETRY_DRAW)
+        check_live_image(gs.pDrvPrivate);
     funcs.pfnDraw(handle, 3, 0);
     assert(renders == 10 && errors == 4);
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
@@ -728,15 +740,13 @@ int main(int argc, char **argv)
     funcs.pfnGsSetShader(handle, gs);
     UINT old_renders = renders;
     UINT old_errors = errors;
-    const UINT old_refused = device.refused_draws;
     funcs.pfnDraw(handle, 3, 0);
-    /* A draw the driver cannot express is dropped and counted; the device
-     * stays (card #15). */
-    assert(renders == old_renders && errors == old_errors &&
-        device.refused_draws == old_refused + 1 && device.last_error == DXGI_ERROR_UNSUPPORTED);
+    /* Public triangle-passthrough GS uses the VS/PS submission and never
+     * owns a native geometry backing. */
+    assert(renders == old_renders + 1 && errors == old_errors);
 #endif
 
-    const void *gs_backing = shader_backing(gs);
+    const void *gs_backing = OSVGPU_INTERNAL_GEOMETRY_DRAW ? shader_backing(gs) : NULL;
     teardown_backings[0] = shader_backing(vs);
     teardown_backings[1] = shader_backing(ps);
     funcs.pfnDestroyShader(handle, gs);
@@ -746,7 +756,7 @@ int main(int argc, char **argv)
     assert(device.shaders[OSVGPU_SHADER_PIXEL] == ps.pDrvPrivate);
     check_live_image(vs.pDrvPrivate);
     check_live_image(ps.pDrvPrivate);
-    check_released(gs_backing);
+    if (gs_backing) check_released(gs_backing);
     free(gs.pDrvPrivate);
     bound_uploads[OSVGPU_SHADER_GEOMETRY] = 0;
     const UINT before_unbound = renders, errors_before_unbound = errors;
@@ -761,7 +771,9 @@ int main(int argc, char **argv)
         assert(!uploads[i].handle && !uploads[i].residency_reference && !uploads[i].backing);
     assert(!((osvgpu_umd_shader *)vs.pDrvPrivate)->magic && !((osvgpu_umd_shader *)ps.pDrvPrivate)->magic);
     const UINT replacements = OSVGPU_INTERNAL_GEOMETRY_DRAW ? 1 : 2;
-    assert(queues_destroyed == 1 && allocates == 8 + replacements && evicts == 5 + replacements);
+    const UINT native_gs = OSVGPU_INTERNAL_GEOMETRY_DRAW ? 1 : 0;
+    assert(queues_destroyed == 1 && allocates == 7 + native_gs + replacements &&
+        evicts == 4 + native_gs + replacements);
     assert(make_residents == allocates - 1 && deallocates == make_residents && frees == allocates);
     memset(teardown_backings, 0, sizeof(teardown_backings));
     memset(bound_uploads, 0, sizeof(bound_uploads));
@@ -771,7 +783,7 @@ int main(int argc, char **argv)
     printf("PASS: gated %s replacement, draw references and cleanup\n",
            sm5 ? "gs_5_0" : "GS");
 #else
-    puts("PASS: public VS/PS replacement, draw references, GS rejection and cleanup");
+    puts("PASS: public VS/PS replacement, draw references, GS passthrough and cleanup");
 #endif
     /* A failed wait is terminal. Exercise it on a fresh device. */
     assert(osvgpu_create_device(open.hAdapter, &args) == S_OK);
@@ -785,10 +797,12 @@ int main(int argc, char **argv)
 #endif
     const UINT errors_before_wait = errors;
     fail_wait = TRUE;
-    create_image(&funcs, handle, OSVGPU_SHADER_GEOMETRY, D3DDDIERR_DEVICEREMOVED);
-    assert(errors == errors_before_wait + 1 && !device.shader_list && !device.shaders[OSVGPU_SHADER_GEOMETRY]);
-    assert(waits == 1 && allocates == 9 + replacements && evicts == 6 + replacements);
-    assert(make_residents == 8 + replacements && deallocates == make_residents && frees == allocates);
+    create_image(&funcs, handle, OSVGPU_INTERNAL_GEOMETRY_DRAW ? OSVGPU_SHADER_GEOMETRY :
+        OSVGPU_SHADER_VERTEX, D3DDDIERR_DEVICEREMOVED);
+    assert(errors == errors_before_wait + 1 && !device.shader_list &&
+        !device.shaders[OSVGPU_SHADER_GEOMETRY] && !device.shaders[OSVGPU_SHADER_VERTEX]);
+    assert(waits == 1 && allocates == 8 + native_gs + replacements && evicts == 5 + native_gs + replacements);
+    assert(make_residents == allocates - 1 && deallocates == make_residents && frees == allocates);
     teardown_backings[0] = last_deallocated_backing;
     check_released(teardown_backings[0]);
     funcs.pfnDestroyDevice(handle);

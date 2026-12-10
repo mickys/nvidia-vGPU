@@ -155,9 +155,29 @@ static bool same_code(const struct result *a, const struct result *b)
 static const char zero_shader[] =
     "float4 main(float4 p : SV_Position) : SV_Target { return float4(0, 0, 0, 0); }";
 
+#define CUBE "TextureCube<float4> t : register(t3); SamplerState s : register(s2);\n" \
+    "float4 main(float4 p : SV_Position) : SV_Target { float3 c = p.xyz / 64; "
+static void check_cube_sampling(void)
+{
+    const uint32_t flags = OSVGPU_COMPILE_CUBE_SAMPLE | OSVGPU_COMPILE_NULL_MULTISAMPLE |
+        OSVGPU_COMPILE_NULL_VOLUME;
+    const struct { const char *name, *source; } cases[] = {
+        {"cube-sample", CUBE "return t.Sample(s, c); }"},
+        {"cube-level-zero", CUBE "return t.SampleLevel(s, c, 0); }"},
+        {"cube-level", CUBE "return t.SampleLevel(s, c, p.x / 64); }"},
+        {"cube-grad", CUBE "return t.SampleGrad(s, c, c.yzx, c.zxy); }"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const struct result compiled = run(cases[i].name, cases[i].source, "ps_4_0", flags);
+        CHECK(!compiled.status && compiled.program.code_bytes && compiled.program.srv_mask[0] == 8u &&
+              compiled.cube_mask[0] == 8u && compiled.program.sampler_mask == 4u);
+    }
+    puts("COMPILER_CUBE_SAMPLING=PASS cases=4");
+}
+
 int main(int argc, char **argv)
 {
-    CHECK(argc == 2);
+    CHECK(argc == 2 || (argc == 3 && !strcmp(argv[2], "--cube-only")));
     HMODULE dll = LoadLibraryA(argv[1]);
     CHECK(dll != NULL);
     compile = (osvgpu_compiler_compile_fn)(void *)GetProcAddress(dll, "osvgpu_compiler_compile");
@@ -167,6 +187,17 @@ int main(int argc, char **argv)
     compile_1d = (osvgpu_compiler_compile_1d_fn)(void *)GetProcAddress(dll,
         "osvgpu_compiler_compile_1d");
     CHECK(compile && release && compile_cube && compile_1d);
+    if (argc == 3) {
+        check_cube_sampling();
+        FreeLibrary(dll);
+        return 0;
+    }
+
+
+    const struct result uint_load = run("uint-load", "Texture2D<uint4> tex : register(t0);"
+        "float4 main(float4 p : SV_Position) : SV_Target { return tex.Load(int3(uint2(p.xy)%2,0))/255.0; }",
+        "ps_4_0", 0);
+    CHECK(!uint_load.status && uint_load.program.srv_mask[0] == 1 && !uint_load.program.sampler_mask);
 
     /* The two cases of the card, then the other shapes. Each returns only what
      * the empty slot gives. */
@@ -295,8 +326,6 @@ int main(int argc, char **argv)
      * The result depends on the query, so it is not the zero shader's. */
     const uint32_t cube_flags = OSVGPU_COMPILE_CUBE_SAMPLE | OSVGPU_COMPILE_NULL_MULTISAMPLE |
         OSVGPU_COMPILE_NULL_VOLUME;
-#define CUBE "TextureCube<float4> t : register(t3); SamplerState s : register(s2);\n" \
-    "float4 main(float4 p : SV_Position) : SV_Target { float3 c = p.xyz / 64; "
     const struct { const char *name, *profile, *source; } cube_queries[] = {
         {"cube-size", "ps_4_0",
          CUBE "uint w, h; t.GetDimensions(w, h); return float4(w, h, 0, 0) + 0 * c.x; }"},
@@ -347,17 +376,12 @@ int main(int argc, char **argv)
     const struct result queried = run("cube-size-beside-2d", with_sample, "ps_4_0", cube_flags);
     CHECK(!queried.status && queried.program.srv_mask[0] == 3u && queried.cube_mask[0] == 1u &&
           queried.program.sampler_mask == 1u);
-    /* A plain cube sample, which the entry point took before, still compiles. */
-    const struct result sampled = run("cube-sample", CUBE "return t.Sample(s, c); }", "ps_4_0",
-        cube_flags);
-    CHECK(!sampled.status && sampled.cube_mask[0] == 8u && sampled.program.sampler_mask == 4u);
+    check_cube_sampling();
 
-    /* Still refused through the cube entry point: every other cube read, the
+    /* Still refused through the cube entry point: the other cube sampling variants, the
      * size query of a cube array, and a cube's size in a vertex shader. */
     const struct { const char *name, *profile, *source; } cube_refused[] = {
-        {"cube-level", "ps_4_0", CUBE "return t.SampleLevel(s, c, p.x / 64); }"},
         {"cube-bias", "ps_4_0", CUBE "return t.SampleBias(s, c, p.x / 64); }"},
-        {"cube-grad", "ps_4_0", CUBE "return t.SampleGrad(s, c, c.yzx, c.zxy); }"},
         {"cube-compare", "ps_4_0",
          "TextureCube<float> t : register(t3); SamplerComparisonState s : register(s2);\n"
          "float4 main(float4 p : SV_Position) : SV_Target {\n"

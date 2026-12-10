@@ -56,7 +56,11 @@ static osvgpu_umd_resource_desc msaa_descs[7];
 
 static HRESULT APIENTRY query_msaa(HANDLE handle, const D3DDDICB_QUERYADAPTERINFO *args)
 {
-    assert(handle == (HANDLE)1 && args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info));
+    assert(handle == (HANDLE)1);
+    /* This fixture models an adapter that implements the basic query only. */
+    if (args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info_extended))
+        return E_INVALIDARG;
+    assert(args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info));
     *(osvgpu_umd_adapter_info *)args->pPrivateDriverData = (osvgpu_umd_adapter_info){
         .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC, .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(osvgpu_umd_adapter_info), .device_id = 0x26b1,

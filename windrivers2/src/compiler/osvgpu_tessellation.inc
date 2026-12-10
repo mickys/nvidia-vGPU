@@ -46,33 +46,154 @@ static const uint32_t triangle_domain_tokens[] = {
     0x0100003e,
 };
 
-static int tessellation_tokens(const struct vkd3d_shader_code *code, bool hull)
-{
-    const uint32_t *profile = hull ? triangle_hull_tokens : triangle_domain_tokens;
-    const size_t profile_size = hull ? sizeof(triangle_hull_tokens) : sizeof(triangle_domain_tokens);
-    uint32_t words[ARRAY_SIZE(triangle_hull_tokens)];
+static const uint32_t quad_hull_tokens[] = {
+    0x00030050, 0x0000004e, 0x01000071, 0x01002093, 0x01002094, 0x01001895,
+    0x01002096, 0x01001897, 0x0100086a, 0x01000073, 0x02000099, 0x00000004,
+    0x0200005f, 0x00017000, 0x04000067, 0x00102012, 0x00000000, 0x0000000b,
+    0x04000067, 0x00102012, 0x00000001, 0x0000000c, 0x04000067, 0x00102012,
+    0x00000002, 0x0000000d, 0x04000067, 0x00102012, 0x00000003, 0x0000000e,
+    0x02000068, 0x00000001, 0x0400005b, 0x00102012, 0x00000000, 0x00000004,
+    0x04000036, 0x00100012, 0x00000000, 0x0001700a, 0x06000036, 0x00902012,
+    0x0010000a, 0x00000000, 0x00004001, 0x00000000, 0x0100003e, 0x01000073,
+    0x02000099, 0x00000002, 0x0200005f, 0x00017000, 0x04000067, 0x00102012,
+    0x00000004, 0x0000000f, 0x04000067, 0x00102012, 0x00000005, 0x00000010,
+    0x02000068, 0x00000001, 0x0400005b, 0x00102012, 0x00000004, 0x00000002,
+    0x04000036, 0x00100012, 0x00000000, 0x0001700a, 0x07000036, 0x00d02012,
+    0x00000004, 0x0010000a, 0x00000000, 0x00004001, 0x00000000, 0x0100003e,
+};
 
-    if (code->size < 8 || code->size % 4) return OSVGPU_COMPILE_INVALID;
-    memcpy(words, code->code, 8);
+static const uint32_t quad_domain_tokens[] = {
+    0x00040050, 0x00000048, 0x01002093, 0x01001895, 0x0100086a, 0x0200005f,
+    0x0001c032, 0x0400005f, 0x002190f2, 0x00000004, 0x00000000, 0x04000067,
+    0x001020f2, 0x00000000, 0x00000001, 0x02000068, 0x00000002, 0x0a000000,
+    0x001000f2, 0x00000000, 0x80219e46, 0x00000041, 0x00000002, 0x00000000,
+    0x00219e46, 0x00000003, 0x00000000, 0x09000032, 0x001000f2, 0x00000000,
+    0x0001c006, 0x00100e46, 0x00000000, 0x00219e46, 0x00000002, 0x00000000,
+    0x0a000000, 0x001000f2, 0x00000001, 0x80219e46, 0x00000041, 0x00000000,
+    0x00000000, 0x00219e46, 0x00000001, 0x00000000, 0x09000032, 0x001000f2,
+    0x00000001, 0x0001c006, 0x00100e46, 0x00000001, 0x00219e46, 0x00000000,
+    0x00000000, 0x08000000, 0x001000f2, 0x00000000, 0x00100e46, 0x00000000,
+    0x80100e46, 0x00000041, 0x00000001, 0x08000032, 0x001020f2, 0x00000000,
+    0x0001c556, 0x00100e46, 0x00000000, 0x00100e46, 0x00000001, 0x0100003e,
+};
+
+static const uint32_t isoline_hull_tokens[] = {
+    0x00030050, 0x00000032, 0x01000071, 0x01001093, 0x01001094, 0x01000895,
+    0x01001896, 0x01001097, 0x0100086a, 0x00001835, 0x0000000a, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x01000073, 0x02000099, 0x00000002, 0x0200005f, 0x00017000,
+    0x04000067, 0x00102012, 0x00000000, 0x00000016, 0x04000067, 0x00102012,
+    0x00000001, 0x00000015, 0x02000068, 0x00000001, 0x0400005b, 0x00102012,
+    0x00000000, 0x00000002, 0x04000036, 0x00100012, 0x00000000, 0x0001700a,
+    0x07000036, 0x00902012, 0x0010000a, 0x00000000, 0x0090900a, 0x0010000a,
+    0x00000000, 0x0100003e,
+};
+
+static const uint32_t isoline_domain_tokens[] = {
+    0x00040050, 0x00000030, 0x01001093, 0x01000895, 0x0100086a, 0x0200005f,
+    0x0001c032, 0x0400005f, 0x002190f2, 0x00000002, 0x00000000, 0x04000067,
+    0x001020f2, 0x00000000, 0x00000001, 0x02000068, 0x00000001, 0x0a000000,
+    0x001000f2, 0x00000000, 0x80219e46, 0x00000041, 0x00000000, 0x00000000,
+    0x00219e46, 0x00000001, 0x00000000, 0x09000032, 0x001000f2, 0x00000000,
+    0x0001c006, 0x00100e46, 0x00000000, 0x00219e46, 0x00000000, 0x00000000,
+    0x06000000, 0x00102022, 0x00000000, 0x0010001a, 0x00000000, 0x0001c01a,
+    0x05000036, 0x001020d2, 0x00000000, 0x00100e06, 0x00000000, 0x0100003e,
+};
+
+static const uint32_t single_point_isoline_hull_tokens[] = {
+    0x00030050, 0x00000041, 0x01000071, 0x01000893, 0x01000894, 0x01000895,
+    0x01001896, 0x01001097, 0x0100086a, 0x00001835, 0x0000000a, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x01000072, 0x0400005f, 0x002010f2, 0x00000001, 0x00000000,
+    0x03000065, 0x001020f2, 0x00000000, 0x06000036, 0x001020f2, 0x00000000,
+    0x00201e46, 0x00000000, 0x00000000, 0x0100003e, 0x01000073, 0x02000099,
+    0x00000002, 0x0200005f, 0x00017000, 0x04000067, 0x00102012, 0x00000000,
+    0x00000016, 0x04000067, 0x00102012, 0x00000001, 0x00000015, 0x02000068,
+    0x00000001, 0x0400005b, 0x00102012, 0x00000000, 0x00000002, 0x04000036,
+    0x00100012, 0x00000000, 0x0001700a, 0x07000036, 0x00902012, 0x0010000a,
+    0x00000000, 0x0090900a, 0x0010000a, 0x00000000, 0x0100003e,
+};
+
+static const uint32_t single_point_isoline_domain_tokens[] = {
+    0x00040050, 0x00000026, 0x01000893, 0x01000895, 0x0100086a, 0x0200005f,
+    0x0001c032, 0x0400005f, 0x002190f2, 0x00000001, 0x00000000, 0x04000067,
+    0x001020f2, 0x00000000, 0x00000001, 0x02000068, 0x00000001, 0x04000036,
+    0x00100032, 0x00000000, 0x0001c046, 0x08000036, 0x001000c2, 0x00000000,
+    0x00004002, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x08000000,
+    0x001020f2, 0x00000000, 0x00100e46, 0x00000000, 0x00219e46, 0x00000000,
+    0x00000000, 0x0100003e,
+};
+
+/* The templates come from tests/shaders/tessellation-*.hlsl. Only the
+ * control-point declarations, partitioning and bounded factor literals vary.
+ * Match every other token before handing code to the translator. */
+static int tessellation_tokens(const struct vkd3d_shader_code *code, bool hull,
+    struct osvgpu_tessellation_pair *pair)
+{
+    static const struct {
+        const uint32_t *hs, *ds;
+        size_t hs_bytes, ds_bytes;
+        unsigned min_points, outer, inner, literals[3];
+    } profiles[] = {
+        {isoline_hull_tokens, isoline_domain_tokens,
+         sizeof(isoline_hull_tokens), sizeof(isoline_domain_tokens), 2, 2, 0, {11, 15}},
+        {triangle_hull_tokens, triangle_domain_tokens,
+         sizeof(triangle_hull_tokens), sizeof(triangle_domain_tokens), 3, 3, 1, {41, 52}},
+        {quad_hull_tokens, quad_domain_tokens,
+         sizeof(quad_hull_tokens), sizeof(quad_domain_tokens), 4, 4, 2, {45, 76}},
+        {single_point_isoline_hull_tokens, single_point_isoline_domain_tokens,
+         sizeof(single_point_isoline_hull_tokens), sizeof(single_point_isoline_domain_tokens),
+         1, 2, 0, {11, 15}},
+    };
+    uint32_t words[ARRAY_SIZE(quad_hull_tokens)];
+    if (code->size < 16 || code->size % 4) return OSVGPU_COMPILE_INVALID;
+    if (code->size > sizeof(words)) return OSVGPU_COMPILE_UNSUPPORTED;
+    memcpy(words, code->code, code->size);
     if (words[1] != code->size / 4) return OSVGPU_COMPILE_INVALID;
-    if (words[0] != profile[0] || code->size != profile_size)
-        return OSVGPU_COMPILE_UNSUPPORTED;
-    memcpy(words, code->code, profile_size);
-    for (size_t i = 2; i < code->size / 4;) {
-        unsigned length = (words[i] >> 24) & 0x7f;
-        if (!length || length > code->size / 4 - i) return OSVGPU_COMPILE_INVALID;
-        i += length;
-    }
+    const unsigned domain = ((words[hull ? 5 : 3] >> 11) & 0x7u);
+    if (!domain || domain > 3) return OSVGPU_COMPILE_UNSUPPORTED;
+    const unsigned points = (words[hull ? 3 : 2] >> 11) & 0xffu;
+    const unsigned index = domain == 1 && points == 1 ? 3 : domain - 1;
+    const uint32_t *profile = hull ? profiles[index].hs : profiles[index].ds;
+    const size_t bytes = hull ? profiles[index].hs_bytes : profiles[index].ds_bytes;
+    if (code->size != bytes) return OSVGPU_COMPILE_UNSUPPORTED;
+
+    if (points < profiles[index].min_points || points > 32) return OSVGPU_COMPILE_UNSUPPORTED;
+    const uint32_t points_mask = 0xffu << 11;
+    const unsigned point_decl = hull ? 3 : 2;
+    words[point_decl] = (words[point_decl] & ~points_mask) | (profile[point_decl] & points_mask);
     if (hull) {
-        /* Positive, normal floats in the integer tessellation range [1,64]. */
-        const size_t literals[] = {41, 52}; /* Outer and inner MOV sources. */
-        for (size_t i = 0; i < ARRAY_SIZE(literals); ++i) {
-            uint32_t *word = &words[literals[i]];
-            if (*word < 0x3f800000 || *word > 0x42800000) return OSVGPU_COMPILE_UNSUPPORTED;
+        const unsigned partition = (words[6] >> 11) & 0x7u;
+        if (((words[4] >> 11) & 0xffu) != points ||
+            (partition != VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER &&
+             partition != VKD3D_SHADER_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD &&
+             partition != VKD3D_SHADER_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN))
+            return OSVGPU_COMPILE_UNSUPPORTED;
+        words[4] = (words[4] & ~points_mask) | (profile[4] & points_mask);
+        words[6] = (words[6] & ~(0x7u << 11)) | (profile[6] & (0x7u << 11));
+        for (size_t i = 0; profiles[index].literals[i]; ++i) {
+            uint32_t *word = &words[profiles[index].literals[i]];
+            const bool density = domain == 1 && i == 0;
+            const uint32_t min = !density && partition == 4 ? 0x40000000 : 0x3f800000;
+            const uint32_t max = !density && partition == 3 ? 0x427c0000 : 0x42800000;
+            if (*word < min || *word > max) return OSVGPU_COMPILE_UNSUPPORTED;
             *word = 0;
         }
+        pair->input_control_points = pair->output_control_points = points;
+        pair->control_point_mask = 15;
+        pair->outer_factor_count = profiles[index].outer;
+        pair->inner_factor_count = profiles[index].inner;
+        pair->tessellator_domain = domain;
+        pair->partitioning = partition;
+        pair->output_primitive = domain == 1 ? VKD3D_SHADER_TESSELLATOR_OUTPUT_LINE :
+            VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CW;
+    } else {
+        /* dcl_input vicp[points][0] carries a second copy of the input count. */
+        if (domain != pair->tessellator_domain || points != pair->output_control_points ||
+            words[9] != points) return OSVGPU_COMPILE_UNSUPPORTED;
+        words[9] = profile[9];
     }
-    return memcmp(words, profile, profile_size) ? OSVGPU_COMPILE_UNSUPPORTED : 0;
+    return memcmp(words, profile, bytes) ? OSVGPU_COMPILE_UNSUPPORTED : 0;
 }
 
 static bool tessellation_element(const struct vkd3d_shader_signature_element *e,
@@ -85,7 +206,8 @@ static bool tessellation_element(const struct vkd3d_shader_signature_element *e,
         e->min_precision == VKD3D_SHADER_MINIMUM_PRECISION_NONE;
 }
 
-static int tessellation_validate(const struct vkd3d_shader_code *dxbc, bool hull)
+static int tessellation_validate(const struct vkd3d_shader_code *dxbc, bool hull,
+    struct osvgpu_tessellation_pair *pair)
 {
     /* The profile uses small, resource-free DXBC containers. */
     if (dxbc->size > 4096) return OSVGPU_COMPILE_UNSUPPORTED;
@@ -117,7 +239,7 @@ static int tessellation_validate(const struct vkd3d_shader_code *dxbc, bool hull
         signatures |= signature;
     }
     if (!code || signatures != 7) goto done;
-    status = tessellation_tokens(code, hull);
+    status = tessellation_tokens(code, hull, pair);
     if (status) goto done;
 
     struct vkd3d_shader_scan_signature_info sig = {
@@ -137,17 +259,21 @@ static int tessellation_validate(const struct vkd3d_shader_code *dxbc, bool hull
     }
     status = OSVGPU_COMPILE_UNSUPPORTED;
     if (sig.input.element_count == 1 && sig.output.element_count == 1 &&
-        sig.patch_constant.element_count == 4 &&
+        sig.patch_constant.element_count == pair->outer_factor_count + pair->inner_factor_count &&
         tessellation_element(sig.input.elements, "POSITION", 0, VKD3D_SHADER_SV_NONE, 0, 15, 15) &&
         tessellation_element(sig.output.elements, hull ? "POSITION" : "SV_Position", 0,
             hull ? VKD3D_SHADER_SV_NONE : VKD3D_SHADER_SV_POSITION, 0, 15, 15)) {
         status = 0;
-        for (unsigned i = 0; i < 4; ++i) {
-            const bool inside = i == 3;
+        for (unsigned i = 0; i < sig.patch_constant.element_count; ++i) {
+            const bool inside = i >= pair->outer_factor_count;
+            const unsigned semantic = pair->tessellator_domain == 1 ?
+                (i ? VKD3D_SHADER_SV_TESS_FACTOR_LINEDET : VKD3D_SHADER_SV_TESS_FACTOR_LINEDEN) :
+                pair->tessellator_domain == 2 ?
+                (inside ? VKD3D_SHADER_SV_TESS_FACTOR_TRIINT : VKD3D_SHADER_SV_TESS_FACTOR_TRIEDGE) :
+                (inside ? VKD3D_SHADER_SV_TESS_FACTOR_QUADINT : VKD3D_SHADER_SV_TESS_FACTOR_QUADEDGE);
             if (!tessellation_element(&sig.patch_constant.elements[i],
-                    inside ? "SV_InsideTessFactor" : "SV_TessFactor", inside ? 0 : i,
-                    inside ? VKD3D_SHADER_SV_TESS_FACTOR_TRIINT :
-                             VKD3D_SHADER_SV_TESS_FACTOR_TRIEDGE, i, 1, hull ? 1 : 0)) {
+                    inside ? "SV_InsideTessFactor" : "SV_TessFactor",
+                    inside ? i - pair->outer_factor_count : i, semantic, i, 1, hull ? 1 : 0)) {
                 status = OSVGPU_COMPILE_UNSUPPORTED;
                 break;
             }
@@ -160,7 +286,8 @@ done:
 }
 
 static int tessellation_compile(const struct vkd3d_shader_code *dxbc, unsigned stage,
-    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes)
+    struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes,
+    const struct osvgpu_tessellation_pair *pair)
 {
     const struct vkd3d_shader_compile_info info = {
         .type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO,
@@ -177,7 +304,7 @@ static int tessellation_compile(const struct vkd3d_shader_code *dxbc, unsigned s
         status = OSVGPU_COMPILE_FAILED;
     } else {
         status = compile_native(spirv.code, spirv.size / 4, "main", stage, 0,
-            false, NULL, out, NULL, NULL, NULL, &lowering_error, NULL, false, NULL, NULL, NULL);
+            false, NULL, out, NULL, NULL, NULL, &lowering_error, NULL, false, NULL, NULL, NULL, pair);
         vkd3d_shader_free_shader_code(&spirv);
     }
     if (status) fail(error, error_bytes, status, lowering_error ? lowering_error :
@@ -197,32 +324,24 @@ int osvgpu_compile_tessellation_pair(const void *hull, size_t hull_bytes,
         return fail(error, error_bytes, OSVGPU_COMPILE_INVALID, "Invalid tessellation pair request");
 
     const struct vkd3d_shader_code hs = {hull, hull_bytes}, ds = {domain, domain_bytes};
-    int status = tessellation_validate(&hs, true);
-    if (status) return fail(error, error_bytes, status, "Hull DXBC is outside the triangle profile");
-    status = tessellation_validate(&ds, false);
-    if (status) return fail(error, error_bytes, status, "Domain DXBC is outside the triangle profile");
-
     const struct osvgpu_compiled_program empty = {
         .size = sizeof(empty), .abi = OSVGPU_COMPILER_ABI,
     };
     struct osvgpu_tessellation_pair pair = {.hull = empty, .domain = empty};
-    status = tessellation_compile(&hs, OSVGPU_TESS_HULL, &pair.hull, error, error_bytes);
+    int status = tessellation_validate(&hs, true, &pair);
+    if (status) return fail(error, error_bytes, status, "Unsupported hull DXBC or linkage");
+    status = tessellation_validate(&ds, false, &pair);
+    if (status) return fail(error, error_bytes, status, "Unsupported domain DXBC or linkage");
+
+    status = tessellation_compile(&hs, OSVGPU_TESS_HULL, &pair.hull, error, error_bytes, &pair);
     if (!status)
-        status = tessellation_compile(&ds, OSVGPU_TESS_DOMAIN, &pair.domain, error, error_bytes);
+        status = tessellation_compile(&ds, OSVGPU_TESS_DOMAIN, &pair.domain, error, error_bytes, &pair);
     if (status) {
         osvgpu_compiler_free(&pair.hull);
         osvgpu_compiler_free(&pair.domain);
         return status;
     }
 
-    pair.input_control_points = pair.output_control_points = 3;
-    pair.control_point_register = 0;
-    pair.control_point_mask = 15;
-    pair.outer_factor_count = 3;
-    pair.inner_factor_count = 1;
-    pair.tessellator_domain = 2; /* triangle */
-    pair.partitioning = VKD3D_SHADER_TESSELLATOR_PARTITIONING_INTEGER;
-    pair.output_primitive = VKD3D_SHADER_TESSELLATOR_OUTPUT_TRIANGLE_CW;
     *out = pair;
     if (error && error_bytes) error[0] = 0;
     return 0;

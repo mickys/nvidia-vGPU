@@ -1,0 +1,19 @@
+schema = 1
+name = "gl-suite-a"
+program = "gl_suite.exe"
+profile = "nvumd-discover"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["A"]
+expected_exit = 0
+timeout_s = 1200
+risk = "kernel-submit"
+judged = ["^RESULT gl suite group=A pass=32 fail=0 skip=0$"]
+cards = [624]
+cold = false
+steps = []
+collectors = []

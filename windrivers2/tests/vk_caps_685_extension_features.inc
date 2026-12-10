@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+// Feature structures of the ICD extension catalog, using canonical types.
+CAPS_FEATURE(colorWriteEnable, VkPhysicalDeviceColorWriteEnableFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_color_write_enable"))
+CAPS_BOOL(colorWriteEnable, colorWriteEnable)
+CAPS_FEATURE(conditionalRendering, VkPhysicalDeviceConditionalRenderingFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_conditional_rendering"))
+CAPS_BOOL(conditionalRendering, conditionalRendering)
+CAPS_BOOL(conditionalRendering, inheritedConditionalRendering)
+CAPS_FEATURE(depthClipControl, VkPhysicalDeviceDepthClipControlFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_depth_clip_control"))
+CAPS_BOOL(depthClipControl, depthClipControl)
+CAPS_FEATURE(depthClipEnable, VkPhysicalDeviceDepthClipEnableFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_depth_clip_enable"))
+CAPS_BOOL(depthClipEnable, depthClipEnable)
+CAPS_FEATURE(dynamicRendering, VkPhysicalDeviceDynamicRenderingFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+    has_extension(extensions, "VK_KHR_dynamic_rendering"))
+CAPS_BOOL(dynamicRendering, dynamicRendering)
+CAPS_FEATURE(extendedDynamicState2, VkPhysicalDeviceExtendedDynamicState2FeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_extended_dynamic_state2"))
+CAPS_BOOL(extendedDynamicState2, extendedDynamicState2)
+CAPS_BOOL(extendedDynamicState2, extendedDynamicState2LogicOp)
+CAPS_BOOL(extendedDynamicState2, extendedDynamicState2PatchControlPoints)
+CAPS_FEATURE(extendedDynamicState3TessellationDomainOrigin, VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_extended_dynamic_state3"))
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3TessellationDomainOrigin)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3DepthClampEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3PolygonMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3RasterizationSamples)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3SampleMask)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3AlphaToCoverageEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3AlphaToOneEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3LogicOpEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ColorBlendEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ColorBlendEquation)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ColorWriteMask)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3RasterizationStream)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ConservativeRasterizationMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ExtraPrimitiveOverestimationSize)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3DepthClipEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3SampleLocationsEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ColorBlendAdvanced)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ProvokingVertexMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3LineRasterizationMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3LineStippleEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3DepthClipNegativeOneToOne)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ViewportWScalingEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ViewportSwizzle)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageToColorEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageToColorLocation)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageModulationMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageModulationTableEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageModulationTable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3CoverageReductionMode)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3RepresentativeFragmentTestEnable)
+CAPS_BOOL(extendedDynamicState3TessellationDomainOrigin, extendedDynamicState3ShadingRateImageEnable)
+CAPS_FEATURE(extendedDynamicState, VkPhysicalDeviceExtendedDynamicStateFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_extended_dynamic_state"))
+CAPS_BOOL(extendedDynamicState, extendedDynamicState)
+CAPS_FEATURE(globalPriorityQuery, VkPhysicalDeviceGlobalPriorityQueryFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES,
+    has_extension(extensions, "VK_EXT_global_priority_query") || has_extension(extensions, "VK_KHR_global_priority"))
+CAPS_BOOL(globalPriorityQuery, globalPriorityQuery)
+CAPS_FEATURE(hostImageCopy, VkPhysicalDeviceHostImageCopyFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES,
+    has_extension(extensions, "VK_EXT_host_image_copy"))
+CAPS_BOOL(hostImageCopy, hostImageCopy)
+CAPS_FEATURE(indexTypeUint8, VkPhysicalDeviceIndexTypeUint8Features,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES,
+    has_extension(extensions, "VK_EXT_index_type_uint8") || has_extension(extensions, "VK_KHR_index_type_uint8"))
+CAPS_BOOL(indexTypeUint8, indexTypeUint8)
+CAPS_FEATURE(memoryPriority, VkPhysicalDeviceMemoryPriorityFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_memory_priority"))
+CAPS_BOOL(memoryPriority, memoryPriority)
+CAPS_FEATURE(multiDraw, VkPhysicalDeviceMultiDrawFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_multi_draw"))
+CAPS_BOOL(multiDraw, multiDraw)
+CAPS_FEATURE(multiview, VkPhysicalDeviceMultiviewFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
+    has_extension(extensions, "VK_KHR_multiview"))
+CAPS_BOOL(multiview, multiview)
+CAPS_BOOL(multiview, multiviewGeometryShader)
+CAPS_BOOL(multiview, multiviewTessellationShader)
+CAPS_FEATURE(pageableDeviceLocalMemory, VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_pageable_device_local_memory"))
+CAPS_BOOL(pageableDeviceLocalMemory, pageableDeviceLocalMemory)
+CAPS_FEATURE(pipelineCreationCacheControl, VkPhysicalDevicePipelineCreationCacheControlFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
+    has_extension(extensions, "VK_EXT_pipeline_creation_cache_control"))
+CAPS_BOOL(pipelineCreationCacheControl, pipelineCreationCacheControl)
+CAPS_FEATURE(pipelineExecutableInfo, VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+    has_extension(extensions, "VK_KHR_pipeline_executable_properties"))
+CAPS_BOOL(pipelineExecutableInfo, pipelineExecutableInfo)
+CAPS_FEATURE(pipelinePropertiesIdentifier, VkPhysicalDevicePipelinePropertiesFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROPERTIES_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_pipeline_properties"))
+CAPS_BOOL(pipelinePropertiesIdentifier, pipelinePropertiesIdentifier)
+CAPS_FEATURE(primitiveTopologyListRestart, VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_primitive_topology_list_restart"))
+CAPS_BOOL(primitiveTopologyListRestart, primitiveTopologyListRestart)
+CAPS_BOOL(primitiveTopologyListRestart, primitiveTopologyPatchListRestart)
+CAPS_FEATURE(privateData, VkPhysicalDevicePrivateDataFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES,
+    has_extension(extensions, "VK_EXT_private_data"))
+CAPS_BOOL(privateData, privateData)
+CAPS_FEATURE(shaderDrawParameters, VkPhysicalDeviceShaderDrawParametersFeatures,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
+    has_extension(extensions, "VK_KHR_shader_draw_parameters"))
+CAPS_BOOL(shaderDrawParameters, shaderDrawParameters)
+CAPS_FEATURE(shaderModuleIdentifier, VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT,
+    has_extension(extensions, "VK_EXT_shader_module_identifier"))
+CAPS_BOOL(shaderModuleIdentifier, shaderModuleIdentifier)
+CAPS_FEATURE(synchronization2, VkPhysicalDeviceSynchronization2Features,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+    has_extension(extensions, "VK_KHR_synchronization2"))
+CAPS_BOOL(synchronization2, synchronization2)

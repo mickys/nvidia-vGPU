@@ -5,7 +5,7 @@
 #include <wrl/client.h>
 using Microsoft::WRL::ComPtr;
 
-static int run_probe(int argc, char **argv, const char *name, HRESULT (*check)(ID3D12Device *))
+static inline int run_probe(int argc, char **argv, const char *name, HRESULT (*check)(ID3D12Device *))
 {
     const int identity = probe_reference_identity(argc, argv);
     if (identity >= 0)
@@ -28,6 +28,7 @@ static inline HRESULT make_root(ID3D12Device *device, ID3D12RootSignature **root
     param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     param.Constants.Num32BitValues = 1;
     D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     desc.NumParameters = 1;
     desc.pParameters = &param;
     ComPtr<ID3DBlob> blob;
