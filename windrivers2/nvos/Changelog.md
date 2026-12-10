@@ -1,3 +1,19 @@
+## NVENC discovery stops at a missing guest DLL (card #609) (2026-12-10T02:02:17Z)
+
+c02 run 6 used queue tree 373bb8b21eefd71397be179487065e890f7a35b7, merged as 512fb6f42, nvumd-discover artifact 8b4fc24a, nvenc_trace_609 probe 284f670f, and kit 14874495. Install job run-20261210T015050Z-c3df4db0 passed. The scheduler’s first child start failed on infrastructure and its retry passed.
+
+CUDA initialization through cuCtxCreate returned 0. LoadLibrary for nvEncodeAPI64, NvEncodeAPIGetMaxSupportedVersion (12.1), and NvEncodeAPICreateInstance succeeded. nvEncOpenEncodeSessionEx returned 1 (NV_ENC_ERR_NO_ENCODE_DEVICE), and the probe skipped the next 14 steps. cuCtxDestroy returned 0 and the probe exited 0 without reaching its time cap. The discovery verdict was FAIL.
+
+The import log shows the NVIDIA 539.72 encoder DLL loaded its other System32 dependencies. Both LoadLibraryExW and LoadLibraryExA returned NULL with error 126 (module not found) for nvcuvid.dll with flag 0x800, which limits the search to System32. The export had no NvUmdDiscoveredRmControlsTrace, so no unknown RM control was observed reaching the driver. The only refused escape was the known teardown escape 0x01000140. The evidence points to a missing user-mode DLL as the immediate blocker.
+
+Criteria (a) through (d) passed: 27 CreateAllocation calls with zero refusals, cuCtxCreate=0 with 23 packets accepted, zero host Xids, and a complete export with the refused-bytes trace absent. Criterion (e), NVENC encode, failed. Criterion (f), bitstream decode, was not applicable because the probe produced no bitstream. The journal window was 01:50:48–02:02:16 UTC, and the final check at 02:03:08 UTC still showed zero Xids.
+
+Stop job child-20261210T020234Z-ae9c53e8 returned 0. virsh confirmed c02 was off at 02:02:54 UTC. c03 was untouched.
+
+Spike plans to add NVIDIA 539.72 nvcuvid64.dll from the same package as an nvenc support file (SHA-256 prefix e134ad94, 12069608 bytes), staged in the guest as C:\Windows\System32\nvcuvid.dll. One run 7 is planned on the same tree and artifact after a new kit hash and independent review. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run6-nvenc/ (pass-criteria.txt, run-6/probe-stdout.txt, run-6/probe-exit.txt, decode/discovery.txt, post.txt, child-stop.txt, and final-state.txt). X01 checked the criteria, probe output, and final state. The install receipt is tmp/runs/run-20261210T015050Z-c3df4db0/result.json.
+
 ## c02 NVENC discovery run admitted (card #609) (2026-12-10T01:49:51Z)
 
 Independent reviewer R609p2 accepted rebuilt probe nvenc_trace_609 (SHA-256 prefix 284f670f). Its PASS check requires SPS, PPS, and IDR NALs with payload, and it dumps the bitstream. It logs the encoder DLL’s LoadLibrary, GetProcAddress, registry, and CreateFile calls and captures module lists.
@@ -8,7 +24,7 @@ Independent reviewer R609k accepted partd-v2 kit 14874495. It adds an nvenc prob
 
 R609k noted that a user-mode library could generate a zero-residual gray IDR. Hardware NVENC qualification still needs patterned input with a PSNR check and kernel-side encoder-submit evidence. Frame dimensions require separate verification from the decoded byte count. R609k accepted ffmpeg running as root on edi without remote resource limits for run 6 only and reran the step-0 push-stop case missing from the dry-run log.
 
-The c02 lane permit lane-c02-609a was minted at 01:49:51 UTC (03:49 Bucharest time) for one #609 run 6, using tree 373bb8b2 (merged as 512fb6f42), nvumd-discover artifact 8b4fc24a, and probe 284f670f. Spike received GO. This diagnostic profile answers eligible unknown RM controls. A failure at an NVENC call with the needed RM controls logged is the expected discovery outcome. NVENC remains blocked.
+The c02 lane permit lane-c02-609a was minted at 01:49:51 UTC (03:49 Bucharest time) for one #609 run 6, using tree 373bb8b2 (merged as 512fb6f42), nvumd-discover artifact 8b4fc24a, and probe 284f670f. Spike received GO. This diagnostic profile answers eligible unknown RM controls. Run 6 ended at nvEncOpenEncodeSessionEx when the encoder DLL could not load nvcuvid.dll. NVENC remains blocked.
 
 Retained inputs are tmp/runs/spike594/609-probe/nvenc_trace_609.exe and tmp/runs/spike594/601-v2/partd-v2.sha256. The admission is recorded in tmp/runs/COORD-PT/LOG.md.
 
