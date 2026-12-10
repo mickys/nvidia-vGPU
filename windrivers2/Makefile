@@ -306,7 +306,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_escapes.inc include/osvgpu/nvumd_escape.h tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
+C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_escapes.inc tests/run9_nvenc_packets.inc include/osvgpu/nvumd_escape.h tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -369,7 +369,7 @@ $(BUILD)/test_wddm_virtual_ce_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wdd
 test-wddm-virtual-nvumd: $(BUILD)/test_wddm_virtual_nvumd.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-C6_VIRTUAL_NVUMD_CFLAGS = $(C6_VIRTUAL_BIND_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_SUBMIT -DOSVGPU_INTERNAL_NVUMD_SUBMIT=1
+C6_VIRTUAL_NVUMD_CFLAGS = $(C6_VIRTUAL_BIND_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD -DOSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD=1 -UOSVGPU_INTERNAL_NVUMD_SUBMIT -DOSVGPU_INTERNAL_NVUMD_SUBMIT=1
 $(BUILD)/test_wddm_virtual_nvumd.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
 	$(CLANG) $(C6_VIRTUAL_NVUMD_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-nvumd.obj tests/test_wddm_c6_callbacks.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
@@ -400,7 +400,7 @@ test-wddm-virtual-aperture-revert: $(BUILD)/test_wddm_virtual_aperture_revert.ex
 	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_aperture_revert.log 2>&1; then \
 	  echo "revert control passed: the 1 GiB aperture check does not detect a 256 MiB aperture"; exit 1; fi
 	grep -q '^GPU-MMU aperture segment: size=0x10000000 commit=0x10000000' $(BUILD)/test_wddm_virtual_aperture_revert.log
-	grep -q 'Size == 0x40000000ull' $(BUILD)/test_wddm_virtual_aperture_revert.log
+	grep -qF 'segments[0].Size == expected' $(BUILD)/test_wddm_virtual_aperture_revert.log
 	echo "aperture revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_aperture_revert.log)"
 
 C6_VIRTUAL_APERTURE_REVERT_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -DOSVGPU_APERTURE_PAGE_COUNT=65536u
@@ -521,6 +521,19 @@ $(BUILD)/test_wddm_virtual_discover.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_serv
 	$(CLANG) $(C6_VIRTUAL_DISCOVER_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover.obj tests/test_wddm_c6_callbacks.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
 	  $(BUILD)/c6-virtual-discover.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Generate TRACE_FIXTURE with tests/tools/trace2replay.py. FORCE also rebuilds
+# when the caller switches between existing fixtures with older timestamps.
+.PHONY: test_wddm_virtual_trace_replay
+test_wddm_virtual_trace_replay: $(BUILD)/test_wddm_virtual_trace_replay.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/test_wddm_virtual_trace_replay.exe: tests/test_wddm_virtual_trace_replay.c $(TRACE_FIXTURE) $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe FORCE
+	@test -f "$(TRACE_FIXTURE)" || { echo "set TRACE_FIXTURE to a generated .inc file"; exit 1; }
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_CFLAGS) -DOSVGPU_TRACE_FIXTURE='"$(abspath $(TRACE_FIXTURE))"' -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/trace-replay.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/trace-replay.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
 # Its revert control: the same kernel with the switch off and the cases

@@ -1300,7 +1300,7 @@ static int encode_alloc_virtmem_range(uint8_t *dst, size_t dst_bytes,
         return OSVGPU_ERR_ARGUMENT;
     if (mem->flags != OSVGPU_VIRT_FLAGS || mem->attr != OSVGPU_VIRT_ATTR ||
         mem->size == 0 || (mem->size & (OSVGPU_PAGE_BYTES - 1u)) != 0 ||
-        mem->size > OSVGPU_TRANSPORT_MAX_BYTES)
+        mem->size > (OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? OSVGPU_NVUMD_MAX_TOTAL_PAGES * OSVGPU_PAGE_BYTES : OSVGPU_TRANSPORT_MAX_BYTES))
         return OSVGPU_ERR_RANGE;
     if (dst_bytes < OSVGPU_VIRTMEM_MESSAGE)
         return OSVGPU_ERR_RANGE;

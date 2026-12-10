@@ -251,5 +251,6 @@ test_wddm_virtual_native.exe
 test_wddm_virtual_nvumd.exe
 test_wddm_virtual_nvumd_revert.exe
 test_wddm_virtual_probe.exe
+test_wddm_virtual_trace_replay.exe
 test_wgl_resize_exit.exe
 wow64/osvgpu-wow64-probe.exe

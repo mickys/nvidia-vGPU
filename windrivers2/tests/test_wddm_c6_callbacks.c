@@ -4829,8 +4829,9 @@ void mainCRTStartup(void)
         CHECK(osvgpu_wddm_query_adapter_info(NULL, &segment_query) == STATUS_SUCCESS);
         printf("GPU-MMU aperture segment: size=%#llx commit=%#llx\n",
             (unsigned long long)segments[0].Size, (unsigned long long)segments[0].CommitLimit);
-        CHECK(segments[0].Flags.Aperture && segments[0].Size == 0x40000000ull &&
-              segments[0].CommitLimit == 0x40000000ull);
+        const ULONGLONG expected = OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 0x100000000ull : 0x40000000ull;
+        CHECK(segments[0].Flags.Aperture && segments[0].Size == expected &&
+              segments[0].CommitLimit == expected);
     }
 #endif
     osvgpu_umd_adapter_info info;

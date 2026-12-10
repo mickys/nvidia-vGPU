@@ -451,8 +451,10 @@ static NTSTATUS osvgpu_wddm_mode_result(ULONG op, NTSTATUS status)
 static NTSTATUS twod_status;
 static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *a)
 { CHECK(a && !locks); return twod_status; }
+#if !OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
 #define __try
 #define __except(x) if (0)
+#endif
 #undef GetExceptionCode
 #define GetExceptionCode() STATUS_UNSUCCESSFUL
 #undef PsGetCurrentProcessId
@@ -463,7 +465,7 @@ static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR name, ULONGLONG value)
     (void)name;
     (void)value;
 }
-#if OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE
+#if (OSVGPU_INTERNAL_PROCESS_COMPUTE && OSVGPU_INTERNAL_SPIRV_COMPUTE) || OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
 static PEPROCESS binding_caller;
 static KPROCESSOR_MODE binding_mode = UserMode;
 static UINT binding_references;
@@ -495,11 +497,7 @@ static VOID osvgpu_wddm_release_resource_handle(
 #define RtlCompareMemory(a, b, size) (memcmp((a), (b), (size)) ? 0u : (size))
 #endif
 #if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
-/* Card #609: the caller's mode, the highest user address of x64 Windows
- * (0x7FFFFFFEFFFF), and the user copy. The replay has no exceptions, so the
- * miniport's probe-and-copy helper is replaced at its boundary: the fake
- * checks the exact user range the test registered, copies, and can fail a
- * read or a write the way a faulting probe or copy would. */
+/* Probe the registered user range and inject faults into the real SEH handler. */
 #ifndef ExGetPreviousMode
 #define OSVGPU_TEST_NVUMD_CALLER_MODE 1
 static KPROCESSOR_MODE nvumd_caller_mode = UserMode;
@@ -511,22 +509,32 @@ static UCHAR *nvumd_user;          /* the registered user buffer */
 static SIZE_T nvumd_user_bytes;
 static ULONG nvumd_user_fault;     /* 1: the read faults, 2: the write */
 static ULONG nvumd_user_reads, nvumd_user_writes;
-static NTSTATUS replay_nvumd_user_copy(VOID *to, const VOID *from, SIZE_T bytes,
-                                       BOOLEAN to_user)
+__declspec(dllimport) void __stdcall RaiseException(ULONG, ULONG, ULONG, const ULONG_PTR *);
+static void replay_nvumd_probe(const volatile VOID *user, SIZE_T bytes, ULONG alignment,
+                               BOOLEAN to_user)
 {
-    const UCHAR *user = to_user ? (const UCHAR *)to : (const UCHAR *)from;
     CHECK(!locks && !mutex_depth && bytes != 0 && bytes <= OSVGPU_NVESC_RM_PTR_PARAMS_MAX);
-    CHECK(nvumd_user != NULL && user == nvumd_user && bytes == nvumd_user_bytes);
+    CHECK(alignment == 1 && nvumd_user && user == nvumd_user && bytes == nvumd_user_bytes);
     if (to_user)
         ++nvumd_user_writes;
     else
         ++nvumd_user_reads;
     if (nvumd_user_fault == (to_user ? 2u : 1u))
-        return STATUS_INVALID_USER_BUFFER;
-    memcpy(to, from, bytes);
-    return STATUS_SUCCESS;
+        RaiseException(STATUS_ACCESS_VIOLATION, 0, 0, NULL);
 }
-#define OSVGPU_WDDM_NVUMD_USER_COPY replay_nvumd_user_copy
+#define ProbeForRead(p,n,a) replay_nvumd_probe(p,n,a,FALSE)
+static MDL nvumd_mdl;
+static PMDL replay_nvumd_mdl(VOID *user, ULONG bytes)
+{
+    CHECK(user == nvumd_user && bytes == nvumd_user_bytes);
+    return &nvumd_mdl;
+}
+#define IoAllocateMdl(p,n,s,q,i) replay_nvumd_mdl(p,n)
+#define MmProbeAndLockPages(m,mde,op) do { CHECK((m) == &nvumd_mdl && (mde) == UserMode && (op) == IoWriteAccess); replay_nvumd_probe(nvumd_user,nvumd_user_bytes,1,TRUE); } while (0)
+#undef MmGetSystemAddressForMdlSafe
+#define MmGetSystemAddressForMdlSafe(m,p) ((m) == &nvumd_mdl ? nvumd_user : NULL)
+#define MmUnlockPages(m) CHECK((m) == &nvumd_mdl)
+#define IoFreeMdl(m) CHECK((m) == &nvumd_mdl)
 #endif
 static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 #if OSVGPU_INTERNAL_GPUMMU

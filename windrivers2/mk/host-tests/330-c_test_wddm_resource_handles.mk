@@ -40,3 +40,17 @@ test-c: $(BUILD)/c_test_wddm_resource_handles
 HOST_TEST_CASES += c_test_wddm_resource_handles
 C_HOST_TEST_CASES += c_test_wddm_resource_handles
 host-test-c_test_wddm_resource_handles = $(BUILD)/c_test_wddm_resource_handles
+
+# Exercise the opt-in allocator through CreateAllocation and the fake RM doorbell.
+nvumd-big-flags = -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1 \
+    -UOSVGPU_INTERNAL_NVUMD_BIG_ALLOC -DOSVGPU_INTERNAL_NVUMD_BIG_ALLOC=1
+$(BUILD)/fake-wdk/nvumd-big-handles.o: tests/host/test_wddm_resource_handles.c $(BUILD)/fake-wdk/switch.config
+	$(CC) $(FAKE_WDK_CFLAGS) $(nvumd-big-flags) -MMD -MP -c -o $@ $<
+$(BUILD)/fake-wdk/nvumd-big-wire.o: src/wire.c $(BUILD)/fake-wdk/switch.config
+	$(CC) $(FAKE_WDK_CFLAGS) $(nvumd-big-flags) -MMD -MP -c -o $@ $<
+$(BUILD)/c_test_nvumd_big: $(BUILD)/fake-wdk/nvumd-big-handles.o $(BUILD)/fake-wdk/nvumd-big-wire.o \
+    $(filter-out $(BUILD)/fake-wdk/wire.o,$(FAKE_WDK_OBJECTS)) $(CTEST_OBJECT)
+	$(CC) $(CTEST_LSAN_FLAGS) -o $@ $^
+test: $(BUILD)/c_test_nvumd_big
+HOST_TEST_CASES += c_test_nvumd_big
+host-test-c_test_nvumd_big = $(BUILD)/c_test_nvumd_big --case test_nvumd_256m_four_chunks

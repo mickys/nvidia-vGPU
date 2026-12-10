@@ -219,6 +219,11 @@ static osvgpu_wddm_device *new_device(osvgpu_wddm_process *process)
     d->magic = OSVGPU_WDDM_DEVICE_MAGIC;
     d->adapter = &adapter;
     d->process = process;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    d->trace_id = virtual_device_count;
+    d->guard_next = adapter.nvumd_devices;
+    adapter.nvumd_devices = d;
+#endif
     InterlockedIncrement(&process->references);
     return d;
 }
@@ -1370,6 +1375,28 @@ static void virtual_submission(void)
               adapter.gpuva_virtual_submits == submits + 1u);
         adapter.gpuva_nvumd_parsed_entries = 0;
         write_commands(0x10, 8, 0xc0de0100u); /* the words later cases run */
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+        binding_caller = (PEPROCESS)(ULONG_PTR)2;
+        device_a->guard_caller = binding_caller;
+        device_b->guard_caller = (PEPROCESS)(ULONG_PTR)3;
+        ULONG signature = OSVGPU_NVUMD_SIGNATURE;
+        DXGK_ALLOCATIONINFO info = {0};
+        info.pPrivateDriverData = &signature;
+        info.PrivateDriverDataSize = sizeof(signature);
+        DXGKARG_CREATEALLOCATION create = {0};
+        create.NumAllocations = 1;
+        create.pAllocationInfo = &info;
+        create.Flags.Resource = 1;
+        CHECK(osvgpu_wddm_create_allocation(&adapter, &create) == STATUS_INVALID_PARAMETER);
+        CHECK(device_a->allocation_refused && !device_b->allocation_refused);
+        const ULONG calls_before_guard = host_calls;
+        CHECK(submit_args(&bad) == STATUS_INVALID_PARAMETER &&
+              adapter.gpuva_virtual_refusal == OSVGPU_VIRTUAL_REFUSE_GUARD &&
+              context_a->device->nvumd_guard_refusals == 1 &&
+              gp_put_of(&a->virtual_channel) == put &&
+              host_calls == calls_before_guard);
+        printf("NVUMD refused allocation: matching device blocked, host calls and GP_PUT unchanged\n");
+#endif
         printf("nvumd switch-on cases passed\n");
     }
 #endif
@@ -1527,7 +1554,8 @@ static void virtual_submission(void)
               (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 15u : 14u) &&
           adapter.gpuva_virtual_refusals ==
               (OSVGPU_TEST_EXPECT_NVUMD_SUBMIT ? 24u : 25u) +
-              (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ? 1u : 0u));
+              (OSVGPU_TEST_EXPECT_VIRTUAL_FAULTS ? 1u : 0u) +
+              (OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD ? 1u : 0u));
 
     /* A channel with queued work is not torn down. */
     CHECK(submit(context_a, VIRTUAL_VA + 0x10, 32, 170) == STATUS_SUCCESS);

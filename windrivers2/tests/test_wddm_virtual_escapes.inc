@@ -193,7 +193,7 @@ static void virtual_discover_escapes(osvgpu_wddm_device *da, osvgpu_wddm_device 
         printf("nvumd discovery: log total=%u used=%u first=0x%08x/0x%x/%u count=%u\n",
                log->total, log->used, log->records[0].command,
                log->records[0].params_bytes, log->records[0].object, log->records[0].count);
-        CHECK(log->version == 2 && log->record_bytes == 32 && log->total == 4 &&
+        CHECK(log->version == 3 && log->record_bytes == 48 && log->total == 4 &&
               log->used == 3 && discovered_exports == 4);
         CHECK(log->records[0].command == 0x00809908 && log->records[0].object == 0xff020010 &&
               log->records[0].params_bytes == 1 && log->records[0].count == 2 &&
@@ -389,6 +389,42 @@ static void virtual_kind80_allocation(void)
     desc[0xc8] = 0x20;
     CHECK(kind80_admit(desc, &kind, &bytes) && kind == 0x800 && bytes == 0x200000);
     puts("nvumd 609: kind 0x80 passed");
+}
+#endif
+
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVESC_DISCOVER_609
+#include "run9_nvenc_packets.inc"
+
+static void replay_run9_nvenc(osvgpu_wddm_device *device)
+{
+    UCHAR blind[sizeof(run9_blind)], descriptor[sizeof(run9_descriptor)];
+    UCHAR control[sizeof(run9_control)], params[16] = {0};
+    DXGKARG_ESCAPE escape = {0};
+    unsigned int kind = 0;
+    unsigned long long bytes = 0;
+    memcpy(blind, run9_blind, sizeof(blind));
+    escape.pPrivateDriverData = blind;
+    escape.PrivateDriverDataSize = sizeof(blind);
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &escape) == STATUS_SUCCESS);
+
+    memcpy(descriptor, run9_descriptor, sizeof(descriptor));
+    /* #216 (kind 0x80) is admitted since the #609 kind-0x80 change (798ece7e0).
+     * The admission decision only, as in virtual_kind80_allocation: this
+     * replay host has no page or MDL services for a full CreateAllocation. */
+    CHECK(kind80_admit(descriptor, &kind, &bytes) == (BOOLEAN)OSVGPU_NVUMD_ALLOC_KIND80_609);
+    printf("run 9 NVENC: #216 kind 0x%x bytes 0x%llx\n", kind, bytes);
+
+    memcpy(control, run9_control, sizeof(control));
+    /* Only the packet was captured. Relocate its guest VA to local parameters. */
+    nvumd_user = params;
+    nvumd_user_bytes = sizeof(params);
+    memcpy(control + 0x40, &nvumd_user, sizeof(nvumd_user));
+    escape.hDevice = device;
+    escape.pPrivateDriverData = control;
+    escape.PrivateDriverDataSize = sizeof(control);
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &escape) == STATUS_SUCCESS);
+    nvumd_user = NULL;
+    puts("run 9 NVENC: #215 success, #216 success (kind 0x80), #217 success");
 }
 #endif
 
@@ -674,6 +710,9 @@ static void virtual_provisional_escapes(void)
     }
     virtual_discover_escapes(da, db, ca, plain);
     virtual_discover_609(da, db, ca, plain);
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVESC_DISCOVER_609
+    replay_run9_nvenc(da);
+#endif
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and
      * the first +0x30 | +0x34 << 32. */
