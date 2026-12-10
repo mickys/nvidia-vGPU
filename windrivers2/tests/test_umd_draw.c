@@ -938,6 +938,49 @@ static void test_dxgi_blt_shared(void)
         assert(f.held == cases[i].held && !memcmp(read_view, original, sizeof(original)));
     }
 
+    args.Rotate = DXGI_DDI_MODE_ROTATION_ROTATE180;
+    f = (struct pitch_blt_fixture){.shared_source = read_view, .shared_destination = write_view};
+    device.render_pending = TRUE;
+    assert(osvgpu_dxgi_blt(&args) == S_OK);
+    for (UINT y = 0; y < BLT_ROWS; ++y) {
+        for (UINT x = 0; x < BLT_WIDTH; ++x)
+            assert(!memcmp(read_view + y * BLT_PADDED + x * 4,
+                original + (BLT_ROWS - 1 - y) * BLT_PADDED + (BLT_WIDTH - 1 - x) * 4, 4));
+    }
+    args.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
+
+    /* A 2x3 source with values 10,20 / 30,40 / 50,60.
+     * Each rotated result starts at a nonzero destination offset. */
+    source.desc.width = 2;
+    source.desc.height = 3;
+    args.DstLeft = args.DstTop = 1;
+    args.DstRight = 4;
+    args.DstBottom = 3;
+    const BYTE rotations[][6] = {{20,40,60,10,30,50}, {50,30,10,60,40,20}};
+    for (UINT which = 0; which < 3; ++which) {
+        f = (struct pitch_blt_fixture){0};
+        for (UINT pixel = 0; pixel < 6; ++pixel)
+            memset(f.source + (pixel / 2) * BLT_PADDED + (pixel % 2) * 4, 10 * (pixel + 1), 4);
+        args.Rotate = which == 1 ? DXGI_DDI_MODE_ROTATION_ROTATE270 : DXGI_DDI_MODE_ROTATION_ROTATE90;
+        if (which == 2) {
+            args.Flags.Stretch = TRUE;
+            args.DstRight = args.DstBottom = 2;
+        }
+        device.render_pending = TRUE;
+        assert(osvgpu_dxgi_blt(&args) == S_OK);
+        for (UINT y = 0; y < args.DstBottom - 1; ++y)
+            for (UINT x = 0; x < args.DstRight - 1; ++x)
+                for (UINT channel = 0; channel < 4; ++channel)
+                    assert(f.destination[(1 + y) * BLT_PADDED + (1 + x) * 4 + channel] ==
+                           (which == 2 ? 35 : rotations[which][3 * y + x]));
+        assert(f.destination[BLT_PADDED] == 0);
+    }
+    source.desc.width = BLT_WIDTH;
+    source.desc.height = BLT_ROWS;
+    args.DstRight = BLT_WIDTH;
+    args.Rotate = DXGI_DDI_MODE_ROTATION_IDENTITY;
+    args.Flags.Stretch = FALSE;
+
     /* Synthetic overlapping views stress the copy independently of which
      * descriptors Windows will expose for a single shared allocation. */
     source.desc.width -= 2;

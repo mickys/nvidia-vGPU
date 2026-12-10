@@ -13,6 +13,32 @@ struct Recording {
 const LARGE_FRAMEBUFFER: &str = "vulkan-large-framebuffer-installed";
 
 const OTHER_DISPOSITIONS: &[&str] = &[
+    // Pending native qualification on card #615.
+    "d3d10-device",
+    "d3d11-alpha-modes",
+    "d3d11-constant-updates",
+    "d3d11-cube-faces",
+    "d3d11-depth-functions",
+    "d3d11-generated-mips",
+    "d3d11-index-widths",
+    "d3d11-instance-stream",
+    "d3d11-msaa-capture-region",
+    "d3d11-msaa-capture-shared",
+    "d3d11-msaa-capture-whole",
+    "d3d11-stencil-ops",
+    "d3d11-typed-targets",
+    "d3d11-viewport-rtt",
+    "d3d12-barrier",
+    "d3d12-pipeline",
+    "d3d12-root",
+    "d3d9-draw-indexed-primitive",
+    "d3d9-set-indices",
+    "d3d9-set-indices-um",
+    "dxgi-dup",
+    "gl-core-context",
+    "gl-core-shader",
+    "gl-core-triangle",
+    "wgc-capture",
     // Judged by pt24_large_framebuffer_judges_trial_14026_summary below.
     LARGE_FRAMEBUFFER,
     // Judged by fullscreen_present_manifest_judges_recorded_windows.

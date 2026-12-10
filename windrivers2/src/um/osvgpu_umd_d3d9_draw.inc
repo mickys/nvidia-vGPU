@@ -1600,3 +1600,58 @@ static HRESULT APIENTRY draw_indexed_primitive2(
                          args->BaseVertexOffset,
                          (const BYTE *)indices + args->StartIndexOffset, index_size);
 }
+
+static HRESULT APIENTRY set_indices(HANDLE handle, const D3DDDIARG_SETINDICES *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args) return E_INVALIDARG;
+    osvgpu_d3d9_resource *buffer = NULL;
+    if (args->hIndexBuffer) {
+        buffer = find_resource(device, args->hIndexBuffer);
+        if (!buffer || !buffer->buffer || !buffer->pixels ||
+            !((args->Stride == 2 && buffer->format == D3DDDIFMT_INDEX16) ||
+              (args->Stride == 4 && buffer->format == D3DDDIFMT_INDEX32)))
+            return E_INVALIDARG;
+    }
+    device->index_buffer = buffer;
+    device->user_indices = NULL;
+    device->index_size = args->Stride;
+    return S_OK;
+}
+
+static HRESULT APIENTRY set_indices_um(HANDLE handle, UINT size, const void *indices)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || (size != 2 && size != 4)) return E_INVALIDARG;
+    device->index_buffer = NULL;
+    device->user_indices = indices;
+    device->index_size = size;
+    return S_OK;
+}
+
+static HRESULT APIENTRY draw_indexed_primitive(HANDLE handle,
+    const D3DDDIARG_DRAWINDEXEDPRIMITIVE *args)
+{
+    osvgpu_d3d9_device *device = handle;
+    if (!device || !args) return E_INVALIDARG;
+    const osvgpu_d3d9_resource *buffer = device->index_buffer;
+    const BYTE *indices = buffer ? buffer->pixels : device->user_indices;
+    if (!indices) return E_INVALIDARG;
+    if (!args->PrimitiveCount) return S_OK;
+    UINT64 count = args->PrimitiveCount;
+    switch (args->PrimitiveType) {
+    case D3DPT_POINTLIST: break;
+    case D3DPT_LINELIST: count *= 2; break;
+    case D3DPT_LINESTRIP: count++; break;
+    case D3DPT_TRIANGLELIST: count *= 3; break;
+    case D3DPT_TRIANGLESTRIP:
+    case D3DPT_TRIANGLEFAN: count += 2; break;
+    default: return D3DERR_NOTAVAILABLE;
+    }
+    const UINT64 end = ((UINT64)args->StartIndex + count) * device->index_size;
+    if ((buffer && end > buffer->width) || end > UINTPTR_MAX - (uintptr_t)indices)
+        return E_INVALIDARG;
+    return draw_vertices(device, args->PrimitiveType, args->PrimitiveCount,
+        (INT64)args->BaseVertexIndex * device->stream_stride,
+        indices + (UINT64)args->StartIndex * device->index_size, device->index_size);
+}

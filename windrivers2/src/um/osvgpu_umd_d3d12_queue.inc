@@ -95,6 +95,9 @@ struct osvgpu_d3d12_list {
     BOOL executable; /* closed after a recording */
     HRESULT recording_error; /* first error, until the next Reset */
     SIZE_T unsupported_offset; /* zero unless an unsupported slot caused it */
+    D3D12DDI_HPIPELINESTATE pipeline;
+    D3D12DDI_HROOTSIGNATURE graphics_root;
+    D3D12DDI_PRIMITIVE_TOPOLOGY topology;
     BOOL predication;
     BOOL protected_session;
     UINT count;
@@ -839,6 +842,9 @@ static void APIENTRY osvgpu_d3d12_reset_list(D3D12DDI_HCOMMANDLIST handle,
     list->unsupported_offset = 0;
     list->predication = FALSE;
     list->protected_session = FALSE;
+    list->pipeline = (D3D12DDI_HPIPELINESTATE){0};
+    list->graphics_root = (D3D12DDI_HROOTSIGNATURE){0};
+    list->topology = 0;
     list->count = 0;
     OSVGPU_D3D12_TRACE("D3D12 list Reset", S_OK);
 }
@@ -958,8 +964,9 @@ static void APIENTRY osvgpu_d3d12_list_SetProtectedResourceSession(D3D12DDI_HCOM
 static void APIENTRY osvgpu_d3d12_list_SetPipelineState(D3D12DDI_HCOMMANDLIST list,
     D3D12DDI_HPIPELINESTATE pipeline)
 {
-    (void)list;
-    (void)pipeline;
+    struct osvgpu_d3d12_list *state = osvgpu_d3d12_list_from(list);
+    if (state && state->recording)
+        state->pipeline = pipeline;
 #if OSVGPU_D3D12_TRACE_ENABLED
     char label[70];
     snprintf(label, sizeof(label), "D3D12 list SetPipelineState handle=%p", pipeline.pDrvPrivate);
@@ -971,8 +978,9 @@ static void APIENTRY osvgpu_d3d12_list_SetPipelineState(D3D12DDI_HCOMMANDLIST li
 static void APIENTRY osvgpu_d3d12_list_IaSetTopology(D3D12DDI_HCOMMANDLIST list,
     D3D12DDI_PRIMITIVE_TOPOLOGY topology)
 {
-    (void)list;
-    (void)topology;
+    struct osvgpu_d3d12_list *state = osvgpu_d3d12_list_from(list);
+    if (state && state->recording)
+        state->topology = topology;
     OSVGPU_D3D12_TRACE("D3D12 list IaSetTopology", S_OK);
 }
 
@@ -1030,8 +1038,9 @@ static void APIENTRY osvgpu_d3d12_list_SetComputeRootSignature(D3D12DDI_HCOMMAND
 static void APIENTRY osvgpu_d3d12_list_SetGraphicsRootSignature(D3D12DDI_HCOMMANDLIST list,
     D3D12DDI_HROOTSIGNATURE value)
 {
-    (void)list;
-    (void)value;
+    struct osvgpu_d3d12_list *state = osvgpu_d3d12_list_from(list);
+    if (state && state->recording)
+        state->graphics_root = value;
     OSVGPU_D3D12_TRACE("D3D12 list SetGraphicsRootSignature", S_OK);
 }
 
@@ -1282,11 +1291,51 @@ static void osvgpu_d3d12_fill_queue_slots(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
 
 #include "osvgpu_umd_d3d12_copy.inc"
 
+/* Pitch-linear copies need no layout conversion. Drain the process 2D
+ * engine before the next copy reads a previous destination. */
+static void APIENTRY osvgpu_d3d12_resource_barrier(D3D12DDI_HCOMMANDLIST handle,
+    UINT count, const D3D12DDIARG_RESOURCE_BARRIER_0022 *barriers)
+{
+    struct osvgpu_d3d12_list *list = osvgpu_d3d12_list_from(handle);
+    if (!list || FAILED(list->recording_error))
+        return;
+    if (!list->recording || (count && !barriers)) {
+        osvgpu_d3d12_fail_list(list, E_INVALIDARG);
+        return;
+    }
+    if (!count)
+        return;
+    for (UINT i = 0; i < count; ++i) {
+        const D3D12DDI_RESOURCE_TRANSITION_BARRIER_0003 *t = &barriers[i].Transition;
+        if (barriers[i].Type != D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION ||
+            barriers[i].Flags || !t->hResource.pDrvPrivate ||
+            (t->StateBefore != D3D12DDI_RESOURCE_STATE_COPY_DEST &&
+             t->StateBefore != D3D12DDI_RESOURCE_STATE_COPY_SOURCE) ||
+            (t->StateAfter != D3D12DDI_RESOURCE_STATE_COPY_DEST &&
+             t->StateAfter != D3D12DDI_RESOURCE_STATE_COPY_SOURCE)) {
+            osvgpu_d3d12_unsupported_command(handle,
+                offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnResourceBarrier));
+            return;
+        }
+    }
+    if (InterlockedCompareExchange(&list->device->copy, 0, 0) != OSVGPU_D3D12_COPY_BOUND ||
+        OSVGPU_D3D12_LIST_DWORDS - list->count < 4) {
+        osvgpu_d3d12_fail_list(list, E_OUTOFMEMORY);
+        return;
+    }
+    list->words[list->count++] = 0x20016000u; /* SET_OBJECT, subchannel 3 */
+    list->words[list->count++] = OSVGPU_TWOD_CLASS;
+    list->words[list->count++] = 0x20016044u; /* WAIT_FOR_IDLE */
+    list->words[list->count++] = 0;
+}
+
+
 static void osvgpu_d3d12_fill_list_table(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 *funcs)
 {
     funcs->pfnCloseCommandList = osvgpu_d3d12_close_list;
     funcs->pfnResetCommandList = osvgpu_d3d12_reset_list;
     funcs->pfnWriteBufferImmediate = osvgpu_d3d12_write_buffer_immediate;
+    funcs->pfnResourceBarrier = osvgpu_d3d12_resource_barrier;
     funcs->pfnCopyBufferRegion = osvgpu_d3d12_copy_buffer_region;
     funcs->pfnSetPredication = osvgpu_d3d12_list_SetPredication;
     funcs->pfnIaSetTopology = osvgpu_d3d12_list_IaSetTopology;
