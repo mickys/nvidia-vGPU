@@ -1,3 +1,15 @@
+## c02 NVENC discovery run 8 admitted with shared CUDA DLL (card #609) (2026-12-10T03:31:46Z)
+
+Kit aa5d3bef added the proven nvcuda64.dll (SHA-256 prefix 6ef37da6) as C:\Windows\System32\nvcuda.dll alongside nvcuvid.dll, with the NVENC probe loading CUDA from the same path. Independent reviewer R609k3 returned the kit because it did not clearly require a c02 reset before a plain start if System32 cleanup reported FAILED, NOT-DONE, or MISSING.
+
+R609k3 verified the cleanup logic offline for a set -u abort, SIGTERM mid-push, a cap kill with the file in use, and an Xid-mode abort that made no guest calls. The reviewer also verified that the probe and nvcuvid resolve to one CUDA module and that the destination allow-list refused 16 path tricks.
+
+Kit 0c2d390d clarifies the reset requirement and addresses three non-blocking items. Independent reviewer R609k4 accepted it after 22 offline exit-path cases. The reset line appeared exactly for FAILED, NOT-DONE, and MISSING. Remaining non-blocking findings cover the loss of CRLF endings in partd-v2.cmd and cosmetic output.
+
+The c02 lane permit lane-c02-609c was minted at 03:31:46 UTC (05:31 Bucharest time) for one run 8, using nvumd-discover tree 373bb8b2, artifact 8b4fc24a, and probe 284f670f. Spike received GO. NVENC remains blocked pending discovery.
+
+The accepted kit manifest is retained in tmp/runs/spike594/601-v2/partd-v2.sha256. The c02 admission is recorded in tmp/runs/COORD-PT/LOG.md.
+
 ## NVENC discovery stops at a missing CUDA dependency (card #609) (2026-12-10T02:41:53Z)
 
 c02 run 7 used nvumd-discover tree 373bb8b2, artifact 8b4fc24a, probe 284f670f, and kit 74fdf5e6 accepted by R609k2. The overall discovery verdict was FAIL.
@@ -10,7 +22,7 @@ Criteria (a) through (d) passed: 27 allocation calls with zero refusals, cuCtxCr
 
 SYSTEM32_CLEANUP=gone confirms that the kit deleted nvcuvid.dll and checked that it was absent at 02:41:45 UTC. c02 needs no reset for this cleanup. Stop job child-20261210T024208Z-809987c2 returned 0 and c02 was off at 02:42:28 UTC. c03 was untouched.
 
-Spike plans to stage the proven nvcuda64.dll (SHA-256 prefix 6ef37da6) as C:\Windows\System32\nvcuda.dll in run 8 and have the probe load CUDA from that path. The probe and encoder can then share one CUDA module. The kit will also address R609k2 findings 1, 2, 3, and 6, with a new hash and independent review. NVENC remains blocked.
+Spike plans to stage the proven nvcuda64.dll (SHA-256 prefix 6ef37da6) as C:\Windows\System32\nvcuda.dll in run 8 and have the probe load CUDA from that path. The probe and encoder can then share one CUDA module. R609k4 subsequently accepted kit 0c2d390d, and one c02 run 8 was admitted. NVENC remains blocked.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run7-nvenc/ (pass-criteria.txt, run-7/probe-stdout.txt, run-7/system32.txt, decode/discovery.txt, child-stop.txt, and final-state.txt). The dependency is listed by objdump -p on tmp/runs/spike594/609-probe/stage/nvcuvid64.dll.
 

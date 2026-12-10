@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 nvumd-discover run 7 failed at nvEncOpenEncodeSessionEx with NV_ENC_ERR_NO_ENCODE_DEVICE. The kit verified nvcuvid.dll was present, but its nvcuda.dll dependency was missing from System32. The host logged zero new Xids, and the kit verified removal of the staged nvcuvid.dll. Run 8 plans to stage the CUDA dependency and awaits a new kit hash and independent review. NVENC remains blocked.",
+      "description": "c02 discovery run 7 failed after nvcuvid.dll could not resolve its nvcuda.dll dependency. R609k4 accepted kit 0c2d390d with a shared System32 CUDA module and a reset requirement for FAILED, NOT-DONE, or MISSING cleanup. One c02 nvumd-discover run 8 was admitted on tree 373bb8b2 and artifact 8b4fc24a. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 7 failed, CUDA dependency missing",
+          "nvumd-discover, c02 run 8 admitted",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-609-discovery-run7"
+          "./evidence.html#nvos-609-run8-admission"
         ]
       }
     }
