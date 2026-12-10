@@ -1541,6 +1541,38 @@ static void osvgpu_trace_bgra_read(const WCHAR *operation,
 
 static HRESULT osvgpu_dxgi_resolve_present(DXGI_DDI_ARG_BLT *args, osvgpu_umd_device *device);
 
+/* Sample a packed, already rotated UNORM image at destination pixel centres. */
+struct osvgpu_blt_axis {
+    UINT first, second;
+    double fraction;
+};
+
+static struct osvgpu_blt_axis osvgpu_blt_axis(UINT dst, UINT src_extent, UINT dst_extent)
+{
+    double position = ((double)dst + 0.5) * src_extent / dst_extent - 0.5;
+    if (position < 0) position = 0;
+    if (position > src_extent - 1) position = src_extent - 1;
+    UINT first = (UINT)position;
+    return (struct osvgpu_blt_axis){first, first + (first + 1 < src_extent), position - first};
+}
+
+static void osvgpu_blt_scaled_row(BYTE *dst, UINT width, const BYTE *snapshot,
+    UINT src_width, struct osvgpu_blt_axis sy, BOOL swap_rb)
+{
+    const BYTE *top = snapshot + (SIZE_T)sy.first * src_width * 4;
+    const BYTE *bottom = snapshot + (SIZE_T)sy.second * src_width * 4;
+    for (UINT x = 0; x < width; ++x) {
+        struct osvgpu_blt_axis sx = osvgpu_blt_axis(x, src_width, width);
+        for (UINT c = 0; c < 4; ++c) {
+            SIZE_T a = (SIZE_T)sx.first * 4 + c, b = (SIZE_T)sx.second * 4 + c;
+            double upper = top[a] + (top[b] - top[a]) * sx.fraction;
+            double lower = bottom[a] + (bottom[b] - bottom[a]) * sx.fraction;
+            UINT channel = swap_rb && (c == 0 || c == 2) ? 2 - c : c;
+            dst[4 * (SIZE_T)x + channel] = (BYTE)(upper + (lower - upper) * sy.fraction + 0.5);
+        }
+    }
+}
+
 static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
 {
     osvgpu_umd_device *device;
@@ -1571,17 +1603,24 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
     if ((source = osvgpu_dxgi_resource(args->hSrcResource, device)) == NULL ||
         (destination = osvgpu_dxgi_resource(args->hDstResource, device)) == NULL)
         return E_INVALIDARG;
+    BOOL quarter_turn = args->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE90 ||
+                        args->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE270;
+    UINT width = quarter_turn ? source->desc.height : source->desc.width;
+    UINT height = quarter_turn ? source->desc.width : source->desc.height;
+    UINT dst_width = args->DstRight - args->DstLeft;
+    UINT dst_height = args->DstBottom - args->DstTop;
+    BOOL scale = dst_width != width || dst_height != height;
     if (source == destination || source->mapped || destination->mapped ||
         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(source->desc.format) ||
         !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(destination->desc.format) ||
         source->desc.flags != 0 || destination->desc.flags != 0 ||
         args->SrcSubresource != 0 || args->DstSubresource != 0 ||
-        args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY ||
+        (args->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY &&
+         args->Rotate != DXGI_DDI_MODE_ROTATION_ROTATE180 && !quarter_turn) ||
         (args->Flags.Value & ~0x0eu) != 0 ||
         args->DstRight <= args->DstLeft || args->DstBottom <= args->DstTop ||
         args->DstRight > destination->desc.width || args->DstBottom > destination->desc.height ||
-        args->DstRight - args->DstLeft != source->desc.width ||
-        args->DstBottom - args->DstTop != source->desc.height)
+        (scale && !args->Flags.Stretch))
         return DXGI_ERROR_UNSUPPORTED;
     if (!source->allocation || !destination->allocation ||
         source->allocation == destination->allocation ||
@@ -1614,9 +1653,24 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
         osvgpu_trace_bgra_read(L"blt-cpu", source, destination, source_lock.hAllocation,
             args->SrcSubresource, NULL, 0, 0);
 #endif
-        for (y = 0; y < source->desc.height; ++y)
-            memcpy(snapshot + y * row_bytes, (const BYTE *)source_lock.pData +
-                (SIZE_T)y * source->desc.pitch, row_bytes);
+        for (y = 0; y < source->desc.height; ++y) {
+            const BYTE *row = (const BYTE *)source_lock.pData + (SIZE_T)y * source->desc.pitch;
+            if (args->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE180) {
+                BYTE *target = snapshot + (source->desc.height - 1 - y) * row_bytes;
+                for (x = 0; x < source->desc.width; ++x)
+                    memcpy(target + (source->desc.width - 1 - x) * sizeof(ULONG),
+                           row + x * sizeof(ULONG), sizeof(ULONG));
+            } else if (quarter_turn) {
+                for (x = 0; x < source->desc.width; ++x) {
+                    BOOL ccw = args->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE90;
+                    UINT dx = ccw ? y : width - 1 - y;
+                    UINT dy = ccw ? height - 1 - x : x;
+                    memcpy(snapshot + ((SIZE_T)dy * width + dx) * 4, row + (SIZE_T)x * 4, 4);
+                }
+            } else {
+                memcpy(snapshot + y * row_bytes, row, row_bytes);
+            }
+        }
     }
     unlock.NumAllocations = 1;
     unlock.phAllocations = &source_lock.hAllocation;
@@ -1635,15 +1689,20 @@ static HRESULT osvgpu_dxgi_blt_impl(DXGI_DDI_ARG_BLT *args)
     if (!destination_lock.pData) {
         status = E_FAIL;
     } else {
-        for (y = 0; y < source->desc.height; ++y) {
-            const BYTE *src = snapshot + y * row_bytes;
+        for (y = 0; y < dst_height; ++y) {
             BYTE *dst = (BYTE *)destination_lock.pData +
                 (SIZE_T)(args->DstTop + y) * destination->desc.pitch +
                 (SIZE_T)args->DstLeft * sizeof(ULONG);
+            if (scale) {
+                osvgpu_blt_scaled_row(dst, dst_width, snapshot, width,
+                    osvgpu_blt_axis(y, height, dst_height), source->desc.format != destination->desc.format);
+                continue;
+            }
+            const BYTE *src = snapshot + (SIZE_T)y * width * 4;
             if (source->desc.format == destination->desc.format)
-                memcpy(dst, src, row_bytes);
+                memcpy(dst, src, (SIZE_T)width * 4);
             else {
-                for (x = 0; x < source->desc.width; ++x, src += 4, dst += 4) {
+                for (x = 0; x < width; ++x, src += 4, dst += 4) {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];

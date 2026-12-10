@@ -111,7 +111,7 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     D3DDDICB_UNLOCK unlock = {0};
     D3DKMT_HANDLE locked[2];
     UINT locks = 0, left = 0, top = 0, right, bottom, width = 0, height = 0;
-    struct osvgpu_copy_view sv,dv;
+    struct osvgpu_copy_view sv = {0}, dv = {0};
     const BOOL stencil_stage = dst && dst->device == device &&
         dst->format == DXGI_FORMAT_R24G8_TYPELESS;
     HRESULT status, released;
@@ -121,7 +121,7 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
         !src->allocated || !dst->allocated || src->mapped || dst->mapped ||
         src->texture_1d != dst->texture_1d ||
         ((src->desc.flags | dst->desc.flags) &
-         (OSVGPU_UMD_RESOURCE_RGBA8_4X | OSVGPU_UMD_RESOURCE_D24S8_4X)) ||
+         OSVGPU_UMD_RESOURCE_D24S8_4X) ||
         z ||
         (!stencil_stage && (src->format == DXGI_FORMAT_R24G8_TYPELESS ||
                             src->desc.format != dst->desc.format)) ||
@@ -133,7 +133,20 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
     struct osvgpu_mip_level depth_layout;
     struct osvgpu_mip_layout linear_layout;
     UINT linear_texel = 0;
-    if (stencil_stage) {
+    const BOOL color_4x = (src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_RGBA8_4X;
+    if (color_4x) {
+        /* MSAA CopySubresourceRegion copies the entire subresource with a
+         * null box. Both private allocations use the same sample layout. */
+        if (!device->qualify_rgba8_4x || box || x || y || src_sub || dst_sub ||
+            src->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+            dst->desc.flags != OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+            src->desc.width != dst->desc.width || src->desc.height != dst->desc.height ||
+            src->desc.pitch != dst->desc.pitch ||
+            src->desc.allocation_bytes != dst->desc.allocation_bytes ||
+            !osvgpu_rgba8_4x_backing_matches(src->desc.width, src->desc.height,
+                src->desc.pitch, src->desc.allocation_bytes))
+            return E_INVALIDARG;
+    } else if (stencil_stage) {
         if (linear_chain || whole_chain || box || x || y ||
             src_sub || dst_sub || src->desc.flags != OSVGPU_UMD_RESOURCE_DEPTH ||
             src->desc.format != OSVGPU_DXGI_FORMAT_D24_UNORM_S8_UINT ||
@@ -289,6 +302,8 @@ static HRESULT osvgpu_copy_untimed(osvgpu_umd_device *device,
                 }
             }
         }
+    } else if (color_4x) {
+        memcpy(dst_lock.pData, src_lock.pData, src->desc.allocation_bytes);
     } else if (depth && !stencil_stage) {
         memcpy(dst_lock.pData,src_lock.pData,depth_layout.bytes);
     } else if (whole_chain) {
@@ -537,10 +552,11 @@ static void APIENTRY osvgpu_resolve_subresource(D3D10DDI_HDEVICE h,
     if (!device || !device->qualify_rgba8_4x || !src || !dst ||
         src->device != device || dst->device != device ||
         !src->allocated || !dst->allocated || src->allocation == dst->allocation ||
-        src->mapped || dst->mapped || !src->pixels || !dst->pixels ||
+        src->mapped || dst->mapped || !src->allocation || !dst->allocation ||
         src->usage != D3D10_DDI_USAGE_DEFAULT || (src->presentable && !discard_source) ||
         (src->misc_flags & ~allowed_src_misc) ||
-        dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable || dst->misc_flags ||
+        dst->usage != D3D10_DDI_USAGE_DEFAULT || dst->presentable ||
+        (dst->misc_flags & ~D3D10_DDI_RESOURCE_MISC_SHARED) ||
         src_sub || dst_sub || !osvgpu_4x_color_dxgi_format(format) ||
         src->format != format || dst->format != format ||
         src->desc.format != storage || dst->desc.format != storage ||

@@ -178,6 +178,10 @@ static HRESULT APIENTRY render_target(HANDLE device, D3DDDICB_RENDER *args)
 
 /* As a HAL the table has no pfnCreateResource: the same request goes through
  * pfnCreateResource2. */
+#ifdef OSVGPU_INDEX_PROBE
+int check_index_callback(HANDLE device, const D3DDDI_DEVICEFUNCS *funcs);
+#endif
+
 static HRESULT create_resource(const D3DDDI_DEVICEFUNCS *funcs, HANDLE device,
                                D3DDDIARG_CREATERESOURCE *args)
 {
@@ -3164,6 +3168,9 @@ static int check_hal_device(D3DDDI_ADAPTERFUNCS *adapter, HANDLE adapter_handle,
     const D3DDDIARG_VIEWPORTINFO outside = {.X = 65, .Width = 8, .Height = 8};
     CHECK(funcs->pfnSetViewport(device, &outside) == S_OK);
     CHECK(funcs->pfnDrawPrimitive2(device, &draw) == S_OK); /* nothing inside */
+#ifdef OSVGPU_INDEX_PROBE
+    CHECK(check_index_callback(device, funcs) == 0);
+#endif
     /* Every compare function is accepted with the test on. */
     testing.Value = 1;
     CHECK(funcs->pfnSetRenderState(device, &testing) == S_OK);
@@ -6003,7 +6010,7 @@ int main(void)
           funcs.pfnUpdateWInfo && funcs.pfnSetViewport && funcs.pfnSetScissorRect &&
           funcs.pfnSetDepthStencil && funcs.pfnDrawPrimitive2 && funcs.pfnDrawPrimitive &&
           funcs.pfnDrawIndexedPrimitive2 &&
-          !funcs.pfnDrawIndexedPrimitive && !funcs.pfnAcquireResource &&
+          funcs.pfnDrawIndexedPrimitive && funcs.pfnSetIndices && funcs.pfnSetIndicesUm && !funcs.pfnAcquireResource &&
           !funcs.pfnReleaseResource);
 #else
     CHECK(funcs.pfnCreateResource && funcs.pfnFlush && !funcs.pfnSetRenderState &&
@@ -6104,6 +6111,11 @@ int main(void)
 #endif
     CHECK(check_video_surface(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_hal_device(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
+#ifdef OSVGPU_INDEX_PROBE
+    CHECK(adapter_funcs.pfnCloseAdapter(adapter.hAdapter) == S_OK);
+    CHECK(FreeLibrary(dll));
+    return 0;
+#endif
     CHECK(check_occlusion(&adapter_funcs, adapter.hAdapter, &args, &callbacks, &funcs) == 0);
     CHECK(check_level_views(open, &args, &callbacks, &funcs) == 0);
     CHECK(check_mip_filter(open, &args, &callbacks, &funcs) == 0);

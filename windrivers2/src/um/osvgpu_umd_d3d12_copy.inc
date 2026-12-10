@@ -24,8 +24,7 @@
  * That is the measured sequence of the shared channel, not yet of this one.
  *
  * A copy that reads what an earlier copy in the list wrote needs a barrier in
- * D3D12, and ResourceBarrier still fails its list; within a list the copies
- * are not ordered against each other by anything here. */
+ * D3D12. The copy-state transition handler emits a 2D wait for idle. */
 
 struct osvgpu_d3d12_span {
     UINT64 address; /* the buffer's GPU virtual address */

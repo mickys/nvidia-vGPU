@@ -559,13 +559,28 @@ static void close_test_device(const D3D12DDI_ADAPTERFUNCS *funcs)
 
 static int create_dummy_pipelines(void)
 {
-    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 root_args = {0};
+    D3D12DDI_DESCRIPTOR_RANGE_0013 range = {.NumDescriptors = 3};
+    D3D12DDI_ROOT_PARAMETER_0013 param = {
+        .ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        .DescriptorTable = {.NumDescriptorRanges = 1, .pDescriptorRanges = &range},
+    };
+    const D3D12DDI_ROOT_SIGNATURE_0013 signature = {.NumParameters = 1, .pRootParameters = &param};
+    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 root_args = {
+        .Version = D3D12DDI_ROOT_SIGNATURE_VERSION_1_1, .pRootSignature_1_1 = &signature,
+    };
     dummy_root.pDrvPrivate = calloc(1, device_funcs.pfnCalcPrivateRootSignatureSize(
         test_device, &root_args));
     CHECK(dummy_root.pDrvPrivate &&
         device_funcs.pfnCreateRootSignature(test_device, &root_args, dummy_root) == S_OK);
+    range.NumDescriptors = 0;
+    const struct osvgpu_d3d12_root *root = dummy_root.pDrvPrivate;
+    CHECK(root->desc.pRootParameters != &param &&
+        root->desc.pRootParameters[0].DescriptorTable.pDescriptorRanges[0].NumDescriptors == 3);
 
-    const D3D12DDIARG_CREATE_SHADER_0026 shader_args = {.hRootSignature = dummy_root};
+    UINT tokens[] = {0x10050, 3, 0x0100003e};
+    const D3D12DDIARG_CREATE_SHADER_0026 shader_args = {
+        .hRootSignature = dummy_root, .pShaderCode = tokens,
+    };
     const SIZE_T shader_size = device_funcs.pfnCalcPrivateShaderSize(test_device, &shader_args);
     dummy_vs.pDrvPrivate = calloc(1, shader_size);
     dummy_cs.pDrvPrivate = calloc(1, shader_size);
@@ -600,6 +615,9 @@ static int create_dummy_pipelines(void)
         (D3D12DDI_HRTPIPELINESTATE){(void *)0x4430}) == S_OK);
     CHECK(device_funcs.pfnCreatePipelineState(test_device, &compute, dummy_compute,
         (D3D12DDI_HRTPIPELINESTATE){(void *)0x4431}) == S_OK);
+    const struct osvgpu_d3d12_pipeline *saved = dummy_graphics.pDrvPrivate;
+    memset(dummy_vs.pDrvPrivate, 0, shader_size);
+    CHECK(saved->vertex_bytes == sizeof(tokens) && !memcmp(saved->shaders, tokens, sizeof(tokens)));
     return 0;
 }
 

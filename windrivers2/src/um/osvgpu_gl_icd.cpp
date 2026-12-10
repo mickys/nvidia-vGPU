@@ -12,6 +12,10 @@
 #include <memory>
 #include <algorithm>
 #include <array>
+#include <map>
+#include <vector>
+#include <string>
+#include <sstream>
 #include <string.h>
 #include <type_traits>
 #include <utility>
@@ -1323,7 +1327,35 @@ struct SurfaceSetup {
 
 SurfaceSetup *SurfaceSetup::slots = nullptr;
 
+struct CoreShader {
+    GLenum stage = 0;
+    std::string source, varying;
+    int position = -1, color = -1;
+    bool compiled = false;
+};
+struct CoreProgram {
+    GLuint vertex = 0, fragment = 0;
+    int position = -1, color = -1;
+    bool linked = false;
+};
+struct CoreAttribute {
+    GLuint buffer = 0;
+    int components = 4;
+    size_t stride = 0, offset = 0;
+    bool enabled = false;
+};
+struct CoreState {
+    GLuint next = 1, program = 0, vao = 0, buffer = 0;
+    std::map<GLuint, CoreShader> shaders;
+    std::map<GLuint, CoreProgram> programs;
+    std::map<GLuint, std::array<CoreAttribute,16>> arrays;
+    std::map<GLuint, std::vector<unsigned char>> buffers;
+};
+thread_local bool creating_core = false;
+
 struct Context {
+    bool core = creating_core;
+    CoreState programmable;
     GLfloat color_index = 1;
     GLfloat point_size = 1;
     GLuint index_write_mask = ~GLuint(0);
@@ -2864,8 +2896,13 @@ const GLubyte *APIENTRY get_string(GLenum name)
     switch (name) {
     case GL_VENDOR: return reinterpret_cast<const GLubyte *>("Open Source vGPU Project");
     case GL_RENDERER: return reinterpret_cast<const GLubyte *>("OSVGPU hardware ICD (D3D11 triangle)");
-    case GL_VERSION: return reinterpret_cast<const GLubyte *>("1.1 OSVGPU triangle prototype");
-    case GL_EXTENSIONS: return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB GL_EXT_fog_coord GL_EXT_SWAP_CONTROL");
+    case GL_VERSION: return reinterpret_cast<const GLubyte *>(current->core ? "3.3 OSVGPU triangle prototype" : "1.1 OSVGPU triangle prototype");
+    case GL_SHADING_LANGUAGE_VERSION:
+        if (current->core) return reinterpret_cast<const GLubyte *>("3.30 OSVGPU triangle subset");
+        set_error(GL_INVALID_ENUM); return nullptr;
+    case GL_EXTENSIONS:
+        if (current->core) { set_error(GL_INVALID_ENUM); return nullptr; }
+        return reinterpret_cast<const GLubyte *>("GL_EXT_framebuffer_sRGB GL_EXT_fog_coord GL_EXT_SWAP_CONTROL");
     default:
         set_error(GL_INVALID_ENUM);
         return nullptr;
@@ -3011,6 +3048,12 @@ void APIENTRY get_state(GLenum name, Scalar *values)
     case GL_FRAMEBUFFER_SRGB_CAPABLE_EXT: store(0, srgb_capable(current->pixel_format)); break;
     // The FL10_0 rasterizer uses this many fractional bits for screen-space vertex positions.
     case GL_SUBPIXEL_BITS: store(0, D3D10_SUBPIXEL_FRACTIONAL_BIT_COUNT); break;
+    case GL_NUM_EXTENSIONS:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, 0); break;
+    case GL_MAJOR_VERSION: case GL_MINOR_VERSION: case GL_CONTEXT_PROFILE_MASK:
+        if (!current->core) { set_error(GL_INVALID_ENUM); return; }
+        store(0, name == GL_CONTEXT_PROFILE_MASK ? GL_CONTEXT_CORE_PROFILE_BIT : 3); break;
     case GL_MAX_TEXTURE_SIZE: store(0, max_texture_size); break;
     case GL_ZOOM_X: store(0, current->pixel_transfer.zoom_x); break;
     case GL_ZOOM_Y: store(0, current->pixel_transfer.zoom_y); break;
@@ -10703,6 +10746,8 @@ void draw_client_records(GLenum mode, GLsizei count, unsigned attributes, Fetch 
                          {}, std::move(snapshot), attributes});
 }
 
+#include "osvgpu_gl_core.inc"
+
 void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
 {
     if (!outside_primitive())
@@ -10715,6 +10760,7 @@ void APIENTRY draw_arrays(GLenum mode, GLint first, GLsizei count)
         set_error(GL_INVALID_VALUE);
         return;
     }
+    if (current->core) { draw_core(mode, first, count); return; }
     const auto &arrays = current->arrays;
     if (!count || !(arrays.enabled & array_vertex))
         return;
@@ -10803,6 +10849,18 @@ struct SurfaceGuard<Function> {
     }
 };
 
+template<auto Function> struct CoreGuard;
+template<typename Result, typename... Args, Result (APIENTRY *Function)(Args...)>
+struct CoreGuard<Function> {
+    static Result APIENTRY call(Args... args)
+    {
+        if (!current || !current->core) {
+            set_error(GL_INVALID_OPERATION);
+            return Result{};
+        }
+        return SurfaceGuard<Function>::call(args...);
+    }
+};
 template<auto Function>
 PROC surface_guarded_proc()
 {
@@ -11380,7 +11438,7 @@ BOOL WINAPI choose_pixel_format(HDC dc, const int *integers, const FLOAT *floats
 }
 
 constexpr char wgl_extension_string[] =
-    "WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
+    "WGL_ARB_create_context WGL_ARB_create_context_profile WGL_ARB_extensions_string WGL_ARB_pixel_format WGL_ARB_framebuffer_sRGB "
     "WGL_EXT_extensions_string WGL_EXT_pixel_format WGL_EXT_framebuffer_sRGB "
     "WGL_EXT_swap_control";
 
@@ -11639,6 +11697,39 @@ ICD const osvgpu_gl_dispatch *APIENTRY DrvSetContext(HDC dc, osvgpu_gl_context_h
     // this commit is drained by a later entry, never by this return path.
     defer_retirement(retired);
     ReleaseSRWLockExclusive(&contexts_lock);
+    if (context->core) {
+        static const osvgpu_gl_dispatch table = [] {
+            osvgpu_gl_dispatch result = {OSVGPU_GL_DISPATCH_COUNT, {}};
+            for (auto &slot : result.slots)
+                slot = surface_guarded_proc<unsupported>();
+            // OpenGL 1.0/1.1 functions retained in the 3.3 core profile.
+            for (auto slot : {
+                OSVGPU_GL_BLEND_FUNC, OSVGPU_GL_CLEAR, OSVGPU_GL_CLEAR_COLOR,
+                OSVGPU_GL_CLEAR_DEPTH, OSVGPU_GL_CLEAR_STENCIL, OSVGPU_GL_COLOR_MASK,
+                OSVGPU_GL_CULL_FACE, OSVGPU_GL_DEPTH_FUNC, OSVGPU_GL_DEPTH_MASK,
+                OSVGPU_GL_DEPTH_RANGE, OSVGPU_GL_DISABLE, OSVGPU_GL_DRAW_BUFFER,
+                OSVGPU_GL_ENABLE, OSVGPU_GL_FINISH, OSVGPU_GL_FLUSH,
+                OSVGPU_GL_FRONT_FACE, OSVGPU_GL_GET_BOOLEANV, OSVGPU_GL_GET_DOUBLEV,
+                OSVGPU_GL_GET_ERROR, OSVGPU_GL_GET_FLOATV, OSVGPU_GL_GET_INTEGERV,
+                OSVGPU_GL_GET_STRING, OSVGPU_GL_GET_TEX_IMAGE, OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_FV,
+                OSVGPU_GL_GET_TEX_LEVEL_PARAMETER_IV, OSVGPU_GL_GET_TEX_PARAMETER_FV, OSVGPU_GL_GET_TEX_PARAMETER_IV,
+                OSVGPU_GL_HINT, OSVGPU_GL_IS_ENABLED, OSVGPU_GL_LINE_WIDTH,
+                OSVGPU_GL_LOGIC_OP, OSVGPU_GL_PIXEL_STORE_F, OSVGPU_GL_PIXEL_STORE_I,
+                OSVGPU_GL_POINT_SIZE, OSVGPU_GL_POLYGON_MODE, OSVGPU_GL_READ_BUFFER,
+                OSVGPU_GL_READ_PIXELS, OSVGPU_GL_SCISSOR, OSVGPU_GL_STENCIL_FUNC,
+                OSVGPU_GL_STENCIL_MASK, OSVGPU_GL_STENCIL_OP, OSVGPU_GL_TEX_IMAGE1D,
+                OSVGPU_GL_TEX_IMAGE2D, OSVGPU_GL_TEX_PARAMETER_F, OSVGPU_GL_TEX_PARAMETER_FV,
+                OSVGPU_GL_TEX_PARAMETER_I, OSVGPU_GL_TEX_PARAMETER_IV, OSVGPU_GL_VIEWPORT,
+                OSVGPU_GL_BIND_TEXTURE, OSVGPU_GL_COPY_TEX_IMAGE1D, OSVGPU_GL_COPY_TEX_IMAGE2D,
+                OSVGPU_GL_COPY_TEX_SUB_IMAGE1D, OSVGPU_GL_COPY_TEX_SUB_IMAGE2D, OSVGPU_GL_DELETE_TEXTURES,
+                OSVGPU_GL_DRAW_ARRAYS, OSVGPU_GL_DRAW_ELEMENTS, OSVGPU_GL_GEN_TEXTURES,
+                OSVGPU_GL_IS_TEXTURE, OSVGPU_GL_POLYGON_OFFSET, OSVGPU_GL_TEX_SUB_IMAGE1D,
+                OSVGPU_GL_TEX_SUB_IMAGE2D,
+            }) result.slots[slot] = dispatch().slots[slot];
+            return result;
+        }();
+        return &table;
+    }
     return &dispatch();
 }
 
@@ -11647,6 +11738,23 @@ ICD PROC APIENTRY DrvGetProcAddress(LPCSTR name)
 {
     if (!name)
         return nullptr;
+    if (!strcmp(name, "glCreateShader")) return reinterpret_cast<PROC>(CoreGuard<coreCreateShader>::call);
+    if (!strcmp(name, "glShaderSource")) return reinterpret_cast<PROC>(CoreGuard<coreShaderSource>::call);
+    if (!strcmp(name, "glCompileShader")) return reinterpret_cast<PROC>(CoreGuard<coreCompileShader>::call);
+    if (!strcmp(name, "glGetShaderiv")) return reinterpret_cast<PROC>(CoreGuard<coreGetShaderiv>::call);
+    if (!strcmp(name, "glCreateProgram")) return reinterpret_cast<PROC>(CoreGuard<coreCreateProgram>::call);
+    if (!strcmp(name, "glAttachShader")) return reinterpret_cast<PROC>(CoreGuard<coreAttachShader>::call);
+    if (!strcmp(name, "glLinkProgram")) return reinterpret_cast<PROC>(CoreGuard<coreLinkProgram>::call);
+    if (!strcmp(name, "glGetProgramiv")) return reinterpret_cast<PROC>(CoreGuard<coreGetProgramiv>::call);
+    if (!strcmp(name, "glUseProgram")) return reinterpret_cast<PROC>(CoreGuard<coreUseProgram>::call);
+    if (!strcmp(name, "glGenVertexArrays")) return reinterpret_cast<PROC>(CoreGuard<coreGenVertexArrays>::call);
+    if (!strcmp(name, "glBindVertexArray")) return reinterpret_cast<PROC>(CoreGuard<coreBindVertexArray>::call);
+    if (!strcmp(name, "glGenBuffers")) return reinterpret_cast<PROC>(CoreGuard<coreGenBuffers>::call);
+    if (!strcmp(name, "glBindBuffer")) return reinterpret_cast<PROC>(CoreGuard<coreBindBuffer>::call);
+    if (!strcmp(name, "glBufferData")) return reinterpret_cast<PROC>(CoreGuard<coreBufferData>::call);
+    if (!strcmp(name, "glVertexAttribPointer")) return reinterpret_cast<PROC>(CoreGuard<coreVertexAttribPointer>::call);
+    if (!strcmp(name, "glEnableVertexAttribArray")) return reinterpret_cast<PROC>(CoreGuard<coreEnableVertexAttribArray>::call);
+    if (!strcmp(name, "wglCreateContextAttribsARB")) return reinterpret_cast<PROC>(create_attrib_context);
     if (!strcmp(name, "glFogCoordfEXT"))
         return surface_guarded_proc<fog_coord_scalar<GLfloat>>();
     if (!strcmp(name, "glFogCoordfvEXT"))

@@ -57,15 +57,15 @@ test-gl-client-array-types: $(BUILD)/test_gl_client_array_types.exe $(BUILD)/tes
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_client_array_types.exe
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_client_array_pixels.exe
 
-$(BUILD)/test_gl_client_array_pixels.exe: tests/test_gl_client_array_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_client_array_pixels.exe: tests/test_gl_client_array_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
-$(BUILD)/test_gl_client_array_types.exe: tests/test_gl_client_array_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_client_array_types.exe: tests/test_gl_client_array_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
-$(BUILD)/test_gl_selection.exe: tests/test_gl_selection.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_selection.exe: tests/test_gl_selection.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
@@ -816,7 +816,7 @@ $(BUILD)/umd-trace.config: FORCE
 UMD_SOURCES := src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_d3d9.c src/um/osvgpu_umd_d3d9_context.c src/shader.c src/draw.c src/wire.c
 UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context.h \
   src/um/osvgpu_umd_d3d11_stubs.inc \
-  src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_d3d9_combiner.h \
+  src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_umd_d3d9_unsupported.inc src/um/osvgpu_d3d9_combiner.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
 	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
 	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \
@@ -899,6 +899,12 @@ $(BUILD)/osvgpu-d3d11-format-query.exe: src/um/osvgpu_d3d11_format_query.cpp src
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi
 
+functional_d3d11_cases := alpha_modes depth_functions stencil_ops instance_stream index_widths \
+    generated_mips typed_targets cube_faces constant_updates viewport_rtt
+$(addprefix $(BUILD)/test_d3d11_,$(addsuffix .exe,$(functional_d3d11_cases))): $(BUILD)/test_d3d11_%.exe: tests/test_d3d11_%.cpp tests/functional.hpp tests/functional_shaders.hpp tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid
+
 $(BUILD)/test_d3d11_array_sample.exe: tests/test_d3d11_array_sample.cpp tests/array_sample_pattern.h tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
@@ -941,6 +947,10 @@ $(BUILD)/osvgpu-angle-rgba8-probe.exe: src/um/osvgpu_angle_rgba8_probe.cpp
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type \
 	  -I"$(ANGLE_INCLUDE)" -static -o $@ $<
 
+$(BUILD)/test_d3d11_msaa_capture.exe: tests/test_d3d11_msaa_capture.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o $@ $< -ld3d11 -ldxgi
+
 $(BUILD)/osvgpu-d3d11-rgba8-4x-test.exe: src/um/osvgpu_d3d11_rgba8_4x_test.cpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_rgba8_4x_shader.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
@@ -954,6 +964,14 @@ $(BUILD)/test_d3d11_fp16_hdr.exe: tests/test_d3d11_fp16_hdr.cpp tests/native_har
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -Wl,--no-insert-timestamp -o $@ $< "$(BUILD)/libnative-harness.a" -ld3d9 -ld3d10 -ld3d11 -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
+
+$(BUILD)/wgc-capture.exe: tests/wgc-capture.c tests/capture-pixel.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -ld3d11 -ldxgi -ldxguid -ldwmapi -lgdi32 -lruntimeobject
+
+$(BUILD)/dxgi-dup.exe: tests/dxgi-dup.c tests/capture-pixel.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -ld3d11 -ldxgi -ldxguid -ldwmapi -lgdi32
 
 $(BUILD)/test_d3d11_dcomp_device.exe: tests/test_d3d11_dcomp_device.cpp tests/native_harness/d3d.h tests/native_harness/harness.h $(BUILD)/libnative-harness.a
 	mkdir -p $(BUILD)
@@ -1155,6 +1173,18 @@ $(BUILD)/test_umd_d3d9_context.exe: tests/test_umd_d3d9_context.c include/osvgpu
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
 	  -o $@ $< src/draw.c src/wire.c
 
+D3D9_INDEX_TESTS := test_d3d9_set_indices test_d3d9_set_indices_um test_d3d9_draw_indexed_primitive
+.PHONY: d3d9-index-tests
+d3d9-index-tests: $(addprefix $(BUILD)/,$(addsuffix .exe,$(D3D9_INDEX_TESTS)))
+
+$(addprefix $(BUILD)/,$(addsuffix .exe,$(D3D9_INDEX_TESTS))): $(BUILD)/%.exe: tests/%.c tests/test_umd_d3d9_context.c src/draw.c src/wire.c $(DRAW_INTERNAL_HEADERS) Makefile
+	@mkdir -p "$(@D)"
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -DOSVGPU_INDEX_PROBE=1 \
+	  $(call feature_defines,$(filter-out OSVGPU_INTERNAL_D3D9_HAL,$(SYS_FEATURE_SWITCHES))) \
+	  -DOSVGPU_INTERNAL_D3D9_HAL=1 -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
+	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
+	  -o "$@" $< tests/test_umd_d3d9_context.c src/draw.c src/wire.c
+
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_retire.inc tests/test_umd_upload_ring.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/test_umd_uav_clear.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_card340.inc tests/test_umd_present_order.inc tests/test_umd_blend.inc tests/test_umd_dwm_resources.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
@@ -1212,7 +1242,7 @@ $(BUILD)/osvgpu-d3d10-buffer-test.exe: src/um/osvgpu_d3d10_buffer_test.cpp src/u
 	$(CLANGXX) --target=x86_64-w64-windows-gnu -std=c++17 -Wall -Wextra -Werror \
 	  -fno-exceptions -fno-rtti -nostdlib++ -o $@ $< -ld3d10 -ldxgi
 
-$(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/wgl-version.obj
+$(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h $(BUILD)/wgl-version.obj
 	mkdir -p $(BUILD)
 	# Pin the PE timestamp and preferred base independently of the output path.
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
@@ -2149,34 +2179,34 @@ opencl-unload-windows: opencl-discovery-windows
 $(BUILD)/production_gl_fragment.h: src/um/osvgpu_gl_icd.cpp
 	$(WDDM_PACKAGE_TOOL) gl-fragment --source "$<" --output "$@"
 
-$(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texlevel_components.exe: tests/test_gl_texlevel_components.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
-$(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
+$(BUILD)/test_gl_fragment_compile.exe: tests/test_gl_fragment_compile.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h $(BUILD)/production_gl_fragment.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -I$(BUILD) -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
-$(BUILD)/test_gl_line_width_state.exe: tests/test_gl_line_width_state.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_line_width_state.exe: tests/test_gl_line_width_state.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
-$(BUILD)/test_gl_line_width_pixels.exe: tests/test_gl_line_width_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_line_width_pixels.exe: tests/test_gl_line_width_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -lgdi32 -ldxguid
 
 # OpenGL 1.1 scalar and component texture upload fixture.
-$(BUILD)/test_gl_texture_upload_types.exe: tests/test_gl_texture_upload_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texture_upload_types.exe: tests/test_gl_texture_upload_types.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
 # Source-included OpenGL 1.1 texture target and pixel qualification fixture.
-$(BUILD)/test_gl_texture1d.exe: tests/test_gl_texture1d.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texture1d.exe: tests/test_gl_texture1d.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -ldxgi -ld3dcompiler_47 -lgdi32 -luser32
 
-$(BUILD)/test_gl_texture1d_pixels.exe: tests/test_gl_texture1d_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texture1d_pixels.exe: tests/test_gl_texture1d_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
-$(BUILD)/test_gl_copytex_formats.exe: tests/test_gl_copytex_formats.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_copytex_formats.exe: tests/test_gl_copytex_formats.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p "$(BUILD)"
 	$(WINCXX) -std=c++17 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -static -o "$@" "$<" -ld3d11 -lgdi32 -ldxgi -ldxguid -luser32
 
@@ -2185,12 +2215,12 @@ test-gl-texgen: $(BUILD)/test_gl_texgen_state.exe $(BUILD)/test_gl_texgen_pixels
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_texgen_state.exe
 	$(WINDOWS_TEST_RUNNER) $(BUILD)/test_gl_texgen_pixels.exe
 
-$(BUILD)/test_gl_texgen_state.exe: tests/test_gl_texgen_state.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texgen_state.exe: tests/test_gl_texgen_state.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
 
-$(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_icd_abi.h
+$(BUILD)/test_gl_texgen_pixels.exe: tests/test_gl_texgen_pixels.cpp src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc src/um/osvgpu_gl_icd_abi.h
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static -fno-exceptions -fno-rtti -o $@ $< -ld3d11 -ldxgi -ldxguid -ld3dcompiler_47 -lgdi32 -luser32
 
@@ -2230,3 +2260,13 @@ $(BUILD)/test_vulkan_query_marker_priority_fixture.exe: tests/test_vulkan_query_
 $(BUILD)/osvgpu-capture-setup-probe.exe: src/um/osvgpu_capture_setup_probe.c include/osvgpu/escape.h include/osvgpu/wire.h
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude -idirafter $(SDK_SHARED) -municode -Wl,--no-insert-timestamp -o $@ $<
+
+.PHONY: d3d10-device
+d3d10-device: $(BUILD)/d3d10-device.exe
+
+$(BUILD)/d3d10-device.exe: tests/d3d10-device.cpp tests/native_harness/harness.h $(BUILD)/libnative-harness.a
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -O2 -static -o "$@" "$<" "$(BUILD)/libnative-harness.a" -ldxgi -ldxguid -ld3dcompiler_47
+
+$(addprefix $(BUILD)/test_gl_core_,$(addsuffix .exe,context shader triangle)): $(BUILD)/test_gl_core_%.exe: tests/test_gl_core_%.c tests/gl_core_probe.h
+	mkdir -p $(BUILD)
+	$(WINCC) -std=c11 -Wall -Wextra -Werror -o $@ $< -lopengl32 -lgdi32 -luser32

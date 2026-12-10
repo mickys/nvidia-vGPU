@@ -326,13 +326,105 @@ static UINT64 osvgpu_d3d12_pipeline_tag(const D3D12DDIARG_CREATE_PIPELINE_STATE_
         OSVGPU_D3D12_COMPUTE_PSO : OSVGPU_D3D12_GRAPHICS_PSO;
 }
 
+struct osvgpu_d3d12_shader {
+    SIZE_T bytes;
+    BYTE code[];
+};
+
+static SIZE_T APIENTRY osvgpu_d3d12_shader_size(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_SHADER_0026 *args)
+{
+    (void)device;
+    const UINT *code = args ? args->pShaderCode : NULL;
+    /* DXBC containers carry a byte count. Bare tokenized shaders carry a
+     * DWORD count in their second token. The runtime validates bytecode. */
+    SIZE_T bytes = !code ? 0 : code[0] == 0x43425844u ? code[6] : (SIZE_T)code[1] * 4;
+    return sizeof(struct osvgpu_d3d12_shader) + bytes;
+}
+
+static void APIENTRY osvgpu_d3d12_create_shader(D3D12DDI_HDEVICE device,
+    const D3D12DDIARG_CREATE_SHADER_0026 *args, D3D12DDI_HSHADER handle)
+{
+    struct osvgpu_d3d12_shader *shader = handle.pDrvPrivate;
+    if (shader) {
+        shader->bytes = osvgpu_d3d12_shader_size(device, args) - sizeof(*shader);
+        if (shader->bytes)
+            memcpy(shader->code, args->pShaderCode, shader->bytes);
+    }
+}
+
+static SIZE_T APIENTRY osvgpu_d3d12_blend_size(D3D12DDI_HDEVICE device,
+    const D3D12DDI_BLEND_DESC_0010 *args)
+{
+    (void)device;
+    (void)args;
+    return sizeof(D3D12DDI_BLEND_DESC_0010);
+}
+
+static void APIENTRY osvgpu_d3d12_create_blend(D3D12DDI_HDEVICE device,
+    const D3D12DDI_BLEND_DESC_0010 *args, D3D12DDI_HBLENDSTATE handle)
+{
+    (void)device;
+    if (args && handle.pDrvPrivate)
+        memcpy(handle.pDrvPrivate, args, sizeof(*args));
+}
+
+static SIZE_T APIENTRY osvgpu_d3d12_raster_size(D3D12DDI_HDEVICE device,
+    const D3D12DDI_RASTERIZER_DESC_0010 *args)
+{
+    (void)device;
+    (void)args;
+    return sizeof(D3D12DDI_RASTERIZER_DESC_0010);
+}
+
+static void APIENTRY osvgpu_d3d12_create_raster(D3D12DDI_HDEVICE device,
+    const D3D12DDI_RASTERIZER_DESC_0010 *args, D3D12DDI_HRASTERIZERSTATE handle)
+{
+    (void)device;
+    if (args && handle.pDrvPrivate)
+        memcpy(handle.pDrvPrivate, args, sizeof(*args));
+}
+
+static SIZE_T APIENTRY osvgpu_d3d12_depth_size(D3D12DDI_HDEVICE device,
+    const D3D12DDI_DEPTH_STENCIL_DESC_0025 *args)
+{
+    (void)device;
+    (void)args;
+    return sizeof(D3D12DDI_DEPTH_STENCIL_DESC_0025);
+}
+
+static void APIENTRY osvgpu_d3d12_create_depth(D3D12DDI_HDEVICE device,
+    const D3D12DDI_DEPTH_STENCIL_DESC_0025 *args, D3D12DDI_HDEPTHSTENCILSTATE handle)
+{
+    (void)device;
+    if (args && handle.pDrvPrivate)
+        memcpy(handle.pDrvPrivate, args, sizeof(*args));
+}
+
+struct osvgpu_d3d12_pipeline {
+    UINT64 tag;
+    UINT sample_mask;
+    DXGI_SAMPLE_DESC samples;
+    D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE topology;
+    UINT target_count;
+    DXGI_FORMAT targets[8];
+    D3D12DDI_BLEND_DESC_0010 blend;
+    D3D12DDI_RASTERIZER_DESC_0010 raster;
+    D3D12DDI_DEPTH_STENCIL_DESC_0025 depth;
+    DXGI_FORMAT depth_format;
+    SIZE_T vertex_bytes, pixel_bytes;
+    BYTE shaders[];
+};
+
 static SIZE_T APIENTRY osvgpu_d3d12_pipeline_size(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 *args)
 {
     (void)device;
-    osvgpu_d3d12_trace_object("CalcPrivatePipelineStateSize bytes=8", NULL,
+    osvgpu_d3d12_trace_object("CalcPrivatePipelineStateSize", NULL,
         osvgpu_d3d12_pipeline_tag(args), S_OK);
-    return sizeof(UINT64);
+    const struct osvgpu_d3d12_shader *vs = args ? args->hVertexShader.pDrvPrivate : NULL;
+    const struct osvgpu_d3d12_shader *ps = args ? args->hPixelShader.pDrvPrivate : NULL;
+    return sizeof(struct osvgpu_d3d12_pipeline) + (vs ? vs->bytes : 0) + (ps ? ps->bytes : 0);
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_create_pipeline(D3D12DDI_HDEVICE device,
@@ -343,8 +435,33 @@ static HRESULT APIENTRY osvgpu_d3d12_create_pipeline(D3D12DDI_HDEVICE device,
     (void)runtime;
     const UINT64 tag = osvgpu_d3d12_pipeline_tag(args);
     const HRESULT status = handle.pDrvPrivate ? S_OK : E_OUTOFMEMORY;
-    if (SUCCEEDED(status))
-        memcpy(handle.pDrvPrivate, &tag, sizeof(tag));
+    if (!args || args->NumRenderTargets > 8)
+        return E_INVALIDARG;
+    if (SUCCEEDED(status)) {
+        struct osvgpu_d3d12_pipeline *pipeline = handle.pDrvPrivate;
+        *pipeline = (struct osvgpu_d3d12_pipeline){
+            .tag = tag, .sample_mask = args->SampleMask, .samples = args->SampleDesc,
+            .topology = args->PrimitiveTopologyType, .target_count = args->NumRenderTargets,
+            .depth_format = args->DSVFormat,
+        };
+        const struct osvgpu_d3d12_shader *vs = args->hVertexShader.pDrvPrivate;
+        const struct osvgpu_d3d12_shader *ps = args->hPixelShader.pDrvPrivate;
+        if (vs) {
+            pipeline->vertex_bytes = vs->bytes;
+            memcpy(pipeline->shaders, vs->code, vs->bytes);
+        }
+        if (ps) {
+            pipeline->pixel_bytes = ps->bytes;
+            memcpy(pipeline->shaders + pipeline->vertex_bytes, ps->code, ps->bytes);
+        }
+        if (args->hBlendState.pDrvPrivate)
+            memcpy(&pipeline->blend, args->hBlendState.pDrvPrivate, sizeof(pipeline->blend));
+        if (args->hRasterizerState.pDrvPrivate)
+            memcpy(&pipeline->raster, args->hRasterizerState.pDrvPrivate, sizeof(pipeline->raster));
+        if (args->hDepthStencilState.pDrvPrivate)
+            memcpy(&pipeline->depth, args->hDepthStencilState.pDrvPrivate, sizeof(pipeline->depth));
+        memcpy(pipeline->targets, args->RTVFormats, args->NumRenderTargets * sizeof(DXGI_FORMAT));
+    }
     osvgpu_d3d12_trace_object("CreatePipelineState", handle.pDrvPrivate, tag, status);
     return status;
 }
@@ -358,29 +475,71 @@ static void APIENTRY osvgpu_d3d12_destroy_pipeline(D3D12DDI_HDEVICE device,
         osvgpu_d3d12_private_tag(handle.pDrvPrivate), S_OK);
 #endif
     if (handle.pDrvPrivate)
-        memset(handle.pDrvPrivate, 0, sizeof(UINT64));
+        memset(handle.pDrvPrivate, 0, sizeof(struct osvgpu_d3d12_pipeline));
 }
+
+/* Keep the runtime-owned arrays in the root object's private allocation. */
+struct osvgpu_d3d12_root {
+    UINT64 tag;
+    D3D12DDI_ROOT_SIGNATURE_0013 desc;
+};
 
 static SIZE_T APIENTRY osvgpu_d3d12_root_size(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 *args)
 {
     (void)device;
-    (void)args;
-    osvgpu_d3d12_trace_object("CalcPrivateRootSignatureSize bytes=8", NULL, OSVGPU_D3D12_ROOT_TAG, S_OK);
-    return sizeof(UINT64);
+    const D3D12DDI_ROOT_SIGNATURE_0013 *desc = args ? args->pRootSignature_1_1 : NULL;
+    if (!desc)
+        return sizeof(UINT64); /* runtime bootstrap object */
+    if (args->Version != D3D12DDI_ROOT_SIGNATURE_VERSION_1_1 || desc->NumParameters > 64 ||
+        (desc->NumParameters && !desc->pRootParameters) ||
+        (desc->NumStaticSamplers && !desc->pStaticSamplers))
+        return 0;
+    SIZE_T bytes = sizeof(struct osvgpu_d3d12_root) +
+        desc->NumParameters * sizeof(D3D12DDI_ROOT_PARAMETER_0013) +
+        desc->NumStaticSamplers * sizeof(D3D12DDI_STATIC_SAMPLER);
+    for (UINT i = 0; i < desc->NumParameters; ++i) {
+        const D3D12DDI_ROOT_PARAMETER_0013 *param = &desc->pRootParameters[i];
+        if (param->ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+            if (param->DescriptorTable.NumDescriptorRanges && !param->DescriptorTable.pDescriptorRanges)
+                return 0;
+            bytes += param->DescriptorTable.NumDescriptorRanges * sizeof(D3D12DDI_DESCRIPTOR_RANGE_0013);
+        }
+    }
+    return bytes;
 }
 
 static HRESULT APIENTRY osvgpu_d3d12_create_root(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 *args, D3D12DDI_HROOTSIGNATURE handle)
 {
-    (void)device;
-    (void)args;
+    if (!handle.pDrvPrivate || !osvgpu_d3d12_root_size(device, args))
+        return E_OUTOFMEMORY;
     const UINT64 tag = OSVGPU_D3D12_ROOT_TAG;
-    const HRESULT status = handle.pDrvPrivate ? S_OK : E_OUTOFMEMORY;
-    if (SUCCEEDED(status))
-        memcpy(handle.pDrvPrivate, &tag, sizeof(tag));
-    osvgpu_d3d12_trace_object("CreateRootSignature", handle.pDrvPrivate, tag, status);
-    return status;
+    memcpy(handle.pDrvPrivate, &tag, sizeof(tag));
+    if (!args || !args->pRootSignature_1_1)
+        return S_OK;
+    struct osvgpu_d3d12_root *root = handle.pDrvPrivate;
+    root->desc = *args->pRootSignature_1_1;
+    D3D12DDI_ROOT_PARAMETER_0013 *params = (void *)(root + 1);
+    if (root->desc.NumParameters)
+        memcpy(params, root->desc.pRootParameters, root->desc.NumParameters * sizeof(*params));
+    root->desc.pRootParameters = params;
+    D3D12DDI_STATIC_SAMPLER *samplers = (void *)(params + root->desc.NumParameters);
+    if (root->desc.NumStaticSamplers)
+        memcpy(samplers, root->desc.pStaticSamplers, root->desc.NumStaticSamplers * sizeof(*samplers));
+    root->desc.pStaticSamplers = samplers;
+    D3D12DDI_DESCRIPTOR_RANGE_0013 *ranges = (void *)(samplers + root->desc.NumStaticSamplers);
+    for (UINT i = 0; i < root->desc.NumParameters; ++i) {
+        if (params[i].ParameterType != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            continue;
+        D3D12DDI_ROOT_DESCRIPTOR_TABLE_0013 *table = &params[i].DescriptorTable;
+        if (table->NumDescriptorRanges)
+            memcpy(ranges, table->pDescriptorRanges, table->NumDescriptorRanges * sizeof(*ranges));
+        table->pDescriptorRanges = ranges;
+        ranges += table->NumDescriptorRanges;
+    }
+    osvgpu_d3d12_trace_object("CreateRootSignature", handle.pDrvPrivate, tag, S_OK);
+    return S_OK;
 }
 
 static void APIENTRY osvgpu_d3d12_destroy_root(D3D12DDI_HDEVICE device,
@@ -408,10 +567,15 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     } while (0)
 #define OSVGPU_D3D12_SIZE(member) OSVGPU_D3D12_SLOT(member, osvgpu_d3d12_object_size)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateElementLayoutSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateBlendStateSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateDepthStencilStateSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateRasterizerStateSize);
-    OSVGPU_D3D12_SIZE(pfnCalcPrivateShaderSize);
+    core->pfnCalcPrivateBlendStateSize = osvgpu_d3d12_blend_size;
+    core->pfnCreateBlendState = osvgpu_d3d12_create_blend;
+    core->pfnCalcPrivateDepthStencilStateSize = osvgpu_d3d12_depth_size;
+    core->pfnCreateDepthStencilState = osvgpu_d3d12_create_depth;
+    core->pfnCalcPrivateRasterizerStateSize = osvgpu_d3d12_raster_size;
+    core->pfnCreateRasterizerState = osvgpu_d3d12_create_raster;
+    core->pfnCalcPrivateShaderSize = osvgpu_d3d12_shader_size;
+    core->pfnCreateVertexShader = osvgpu_d3d12_create_shader;
+    core->pfnCreatePixelShader = osvgpu_d3d12_create_shader;
     OSVGPU_D3D12_SIZE(pfnCalcPrivateGeometryShaderWithStreamOutput);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateTessellationShaderSize);
     OSVGPU_D3D12_SIZE(pfnCalcPrivateFenceSize);

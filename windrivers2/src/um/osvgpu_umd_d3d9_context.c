@@ -149,6 +149,9 @@ typedef struct osvgpu_d3d9_device {
     HANDLE texture; /* stage 0 */
     DWORD stage[D3DDDITSS_TEXTURECOLORKEYVAL + 1]; /* stage 0's states */
     DWORD second_stage_operation; /* stage 1's colour operation */
+    osvgpu_d3d9_resource *index_buffer;
+    const BYTE *user_indices;
+    UINT index_size;
     HANDLE stream;
     const BYTE *user_stream; /* or stream 0 in application memory */
     UINT stream_offset, stream_stride;
@@ -326,6 +329,8 @@ static HRESULT APIENTRY destroy_resource(HANDLE handle, HANDLE resource_handle)
     release_internal(device, &resource->tiled);
 #endif
 #if OSVGPU_INTERNAL_D3D9_HAL
+    if (device->index_buffer == resource)
+        device->index_buffer = NULL;
     if (device->depth_stencil == resource)
         device->depth_stencil = NULL;
 #endif
@@ -2327,6 +2332,7 @@ static HRESULT APIENTRY set_depth_stencil(HANDLE handle,
 
 #if OSVGPU_D3D9_RESIDENCY
 #include "osvgpu_umd_d3d9_draw.inc"
+#include "osvgpu_umd_d3d9_unsupported.inc"
 
 /* The WDDM 1.3 slots. d3d9.dll flushes through pfnFlush1 only when the device
  * fills this group: with any of CheckCounterInfo, CheckCounter,
@@ -2499,6 +2505,99 @@ HRESULT osvgpu_d3d9_create_device_state(D3DDDIARG_CREATEDEVICE *args, BOOL times
 #endif
 #if OSVGPU_D3D9_RESIDENCY
         /* Beside pfnFlush1 the runtime requires pfnFlush to be null. */
+        .pfnValidateDevice = unsupported_ValidateDevice,
+        .pfnSetPixelShader = unsupported_SetPixelShader,
+        .pfnSetPixelShaderConst = unsupported_SetPixelShaderConst,
+        .pfnSetIndices = set_indices,
+        .pfnSetIndicesUm = set_indices_um,
+        .pfnDrawIndexedPrimitive = draw_indexed_primitive,
+        .pfnDrawRectPatch = unsupported_DrawRectPatch,
+        .pfnDrawTriPatch = unsupported_DrawTriPatch,
+        .pfnStateSet = unsupported_StateSet,
+        .pfnSetPriority = unsupported_SetPriority,
+        .pfnUpdatePalette = unsupported_UpdatePalette,
+        .pfnSetPalette = unsupported_SetPalette,
+        .pfnSetVertexShaderConst = unsupported_SetVertexShaderConst,
+        .pfnMultiplyTransform = unsupported_MultiplyTransform,
+        .pfnSetTransform = unsupported_SetTransform,
+        .pfnSetZRange = unsupported_SetZRange,
+        .pfnSetMaterial = unsupported_SetMaterial,
+        .pfnSetLight = unsupported_SetLight,
+        .pfnCreateLight = unsupported_CreateLight,
+        .pfnDestroyLight = unsupported_DestroyLight,
+        .pfnSetClipPlane = unsupported_SetClipPlane,
+        .pfnGetInfo = unsupported_GetInfo,
+        .pfnSetDisplayMode = unsupported_SetDisplayMode,
+        .pfnCreateVertexShaderFunc = unsupported_CreateVertexShaderFunc,
+        .pfnDeleteVertexShaderFunc = unsupported_DeleteVertexShaderFunc,
+        .pfnSetVertexShaderFunc = unsupported_SetVertexShaderFunc,
+        .pfnSetVertexShaderConstI = unsupported_SetVertexShaderConstI,
+        .pfnSetVertexShaderConstB = unsupported_SetVertexShaderConstB,
+        .pfnSetStreamSourceFreq = unsupported_SetStreamSourceFreq,
+        .pfnSetConvolutionKernelMono = unsupported_SetConvolutionKernelMono,
+        .pfnComposeRects = unsupported_ComposeRects,
+        .pfnDepthFill = unsupported_DepthFill,
+        .pfnGenerateMipSubLevels = unsupported_GenerateMipSubLevels,
+        .pfnSetPixelShaderConstI = unsupported_SetPixelShaderConstI,
+        .pfnSetPixelShaderConstB = unsupported_SetPixelShaderConstB,
+        .pfnCreatePixelShader = unsupported_CreatePixelShader,
+        .pfnDeletePixelShader = unsupported_DeletePixelShader,
+        .pfnCreateDecodeDevice = unsupported_CreateDecodeDevice,
+        .pfnDestroyDecodeDevice = unsupported_DestroyDecodeDevice,
+        .pfnSetDecodeRenderTarget = unsupported_SetDecodeRenderTarget,
+        .pfnDecodeBeginFrame = unsupported_DecodeBeginFrame,
+        .pfnDecodeEndFrame = unsupported_DecodeEndFrame,
+        .pfnDecodeExecute = unsupported_DecodeExecute,
+        .pfnDecodeExtensionExecute = unsupported_DecodeExtensionExecute,
+        .pfnCreateVideoProcessDevice = unsupported_CreateVideoProcessDevice,
+        .pfnDestroyVideoProcessDevice = unsupported_DestroyVideoProcessDevice,
+        .pfnVideoProcessBeginFrame = unsupported_VideoProcessBeginFrame,
+        .pfnVideoProcessEndFrame = unsupported_VideoProcessEndFrame,
+        .pfnSetVideoProcessRenderTarget = unsupported_SetVideoProcessRenderTarget,
+        .pfnVideoProcessBlt = unsupported_VideoProcessBlt,
+        .pfnCreateExtensionDevice = unsupported_CreateExtensionDevice,
+        .pfnDestroyExtensionDevice = unsupported_DestroyExtensionDevice,
+        .pfnExtensionExecute = unsupported_ExtensionExecute,
+        .pfnCreateOverlay = unsupported_CreateOverlay,
+        .pfnUpdateOverlay = unsupported_UpdateOverlay,
+        .pfnFlipOverlay = unsupported_FlipOverlay,
+        .pfnGetOverlayColorControls = unsupported_GetOverlayColorControls,
+        .pfnSetOverlayColorControls = unsupported_SetOverlayColorControls,
+        .pfnDestroyOverlay = unsupported_DestroyOverlay,
+        .pfnQueryResourceResidency = unsupported_QueryResourceResidency,
+        .pfnGetCaptureAllocationHandle = unsupported_GetCaptureAllocationHandle,
+        .pfnCaptureToSysMem = unsupported_CaptureToSysMem,
+        .pfnLockAsync = unsupported_LockAsync,
+        .pfnUnlockAsync = unsupported_UnlockAsync,
+        .pfnCreateVideoProcessor = unsupported_CreateVideoProcessor,
+        .pfnSetVideoProcessBltState = unsupported_SetVideoProcessBltState,
+        .pfnGetVideoProcessBltStatePrivate = unsupported_GetVideoProcessBltStatePrivate,
+        .pfnSetVideoProcessStreamState = unsupported_SetVideoProcessStreamState,
+        .pfnGetVideoProcessStreamStatePrivate = unsupported_GetVideoProcessStreamStatePrivate,
+        .pfnVideoProcessBltHD = unsupported_VideoProcessBltHD,
+        .pfnDestroyVideoProcessor = unsupported_DestroyVideoProcessor,
+        .pfnCreateAuthenticatedChannel = unsupported_CreateAuthenticatedChannel,
+        .pfnAuthenticatedChannelKeyExchange = unsupported_AuthenticatedChannelKeyExchange,
+        .pfnQueryAuthenticatedChannel = unsupported_QueryAuthenticatedChannel,
+        .pfnConfigureAuthenticatedChannel = unsupported_ConfigureAuthenticatedChannel,
+        .pfnDestroyAuthenticatedChannel = unsupported_DestroyAuthenticatedChannel,
+        .pfnCreateCryptoSession = unsupported_CreateCryptoSession,
+        .pfnCryptoSessionKeyExchange = unsupported_CryptoSessionKeyExchange,
+        .pfnDestroyCryptoSession = unsupported_DestroyCryptoSession,
+        .pfnEncryptionBlt = unsupported_EncryptionBlt,
+        .pfnGetPitch = unsupported_GetPitch,
+        .pfnStartSessionKeyRefresh = unsupported_StartSessionKeyRefresh,
+        .pfnFinishSessionKeyRefresh = unsupported_FinishSessionKeyRefresh,
+        .pfnGetEncryptionBltKey = unsupported_GetEncryptionBltKey,
+        .pfnDecryptionBlt = unsupported_DecryptionBlt,
+        .pfnResolveSharedResource = unsupported_ResolveSharedResource,
+        .pfnDiscard = unsupported_Discard,
+        .pfnOfferResources = unsupported_OfferResources,
+        .pfnReclaimResources = unsupported_ReclaimResources,
+        .pfnCheckDirectFlipSupport = unsupported_CheckDirectFlipSupport,
+        .pfnCheckMultiPlaneOverlaySupport = unsupported_CheckMultiPlaneOverlaySupport,
+        .pfnPresentMultiPlaneOverlay = unsupported_PresentMultiPlaneOverlay,
+        .pfnCheckPresentDurationSupport = unsupported_CheckPresentDurationSupport,
         .pfnFlush1 = flush1, .pfnPresent1 = present1,
         .pfnCheckCounterInfo = check_counter_info, .pfnCheckCounter = check_counter,
         .pfnUpdateSubresourceUP = update_subresource_up,
