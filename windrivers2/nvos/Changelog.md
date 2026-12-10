@@ -1,3 +1,11 @@
+## CUDA group H passes 16 of 16 and the G2 retry fails (card #610) (2026-12-10T08:20:58Z)
+
+Group H’s result of record is PASS, 16/16. On c01 with nvumd-discover artifact 8c344351 and cuda_suite_h (1758b0f4), all 16 TEST lines reported PASS rc=0. The probe printed RESULT cuda suite group=H pass=16 fail=0 skip=0, exited 0, and the host logged zero new Xids. The kit marked the aggregate FAIL because partd-post.sh requires RESULT cuCtxCreate=0 for criterion (b) and RESULT cuda suite PASS for criterion (e). This probe build emits neither marker. The kit judge fix is in progress.
+
+The c01 G2 retry on the same artifact (probe b760a8e1) failed with seven passes, one failure, two skips, and zero new host Xids. The context-churn child hung and hit its watchdog (rc=124, child-watchdog). Mixed and leak were skipped with child-termination-pending. The cause remains unconfirmed. The result is consistent with the teardown and process-exit issue under investigation by A02.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-suite-h/ and tmp/runs/spike594/601/evidence/partd-v3-c01-suite-g2-retry/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane reports in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
 ## CUVID trace locates the kind-0x80 refusal in the old osvgpu KMD (2026-12-10T08:06:00Z)
 
 The c01 kind80-kmd run on nvumd-discover artifact 8c344351 logged zero new host Xids. ModeFailureCountTrace rose from 0 to 11 across the ten decoder capability calls. The last failure had tag 1 and status 0xC000000D. The trace places the CreateAllocation refusal in the osvgpu KMD.

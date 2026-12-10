@@ -8204,17 +8204,17 @@
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A, B, C, D, E, F, and G",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. 610/3 (6c23c9e8) merged into main as e47a7cc25. It reverts the GPU-MMU aperture’s NonLocalBudgetGroup assignment and retains the 0x01000140 context-destroy reply. Expected: no bugcheck, since the 610/2 line that crashed is removed, and cuMemAllocHost keeps returning OUT_OF_MEMORY. Native result pending. The GPU-MMU lane hold is lifted for builds containing 610/3. Group D2 passed 0/6 on the same artifact. The D2 multi-context workloads returned error 2, including in serial trials. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line. The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999.",
+      "name": "CUDA suite groups A, B, C, D, E, F, G, and H",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. 610/3 (6c23c9e8) merged into main as e47a7cc25. It reverts the GPU-MMU aperture’s NonLocalBudgetGroup assignment and retains the 0x01000140 context-destroy reply. Expected: no bugcheck, since the 610/2 line that crashed is removed, and cuMemAllocHost keeps returning OUT_OF_MEMORY. Native result pending. The GPU-MMU lane hold is lifted for builds containing 610/3. Group D2 passed 0/6 on the same artifact. The D2 multi-context workloads returned error 2, including in serial trials. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line. The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999. Group H’s result of record is PASS, 16/16. The kit’s aggregate FAIL came from two missing judge markers, and a kit judge fix is in progress. The G2 retry failed with 7 passes, 1 failure, and 2 skips. The context-churn child hung (watchdog rc=124), and mixed and leak were skipped with child-termination-pending. The cause remains unconfirmed.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13, G incomplete (7 workload passes)",
+          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13, G incomplete (7 workload passes), G2 retry 7 pass, 1 fail, 2 skip, H PASS 16/16",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-e47a7cc25"
+          "./evidence.html#nvos-bo-cuda-h-and-g2"
         ]
       }
     },
