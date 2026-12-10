@@ -76,6 +76,13 @@ static __inline int osvgpu_nvumd_alloc_parse(const unsigned char *desc, unsigned
 #define OSVGPU_NVUMD_ALLOC_KIND80_SIZE_OFFSET 0x30u
 #define OSVGPU_NVUMD_ALLOC_SIZE2_OFFSET 0x10Eu
 #define OSVGPU_NVUMD_ALLOC_KIND80_MAX_BYTES 0x10000u
+/* 609/3: the miniport backs an admitted kind-0x80 object with this many
+ * driver pages (zero-filled), not the u32 at 0x30. Run 10 locked it (#241)
+ * and the caller faulted after its last kernel call; the u32 at 0x30 (0x1000)
+ * equals the descriptor's page-size fields 0xC2/0x106 (0x200000 in all 27
+ * other run-10 descriptors), so it may not be a size at all. 1 MiB is a
+ * GENEROUS GUESS to see whether a larger buffer gets the caller further. */
+#define OSVGPU_NVUMD_ALLOC_KIND80_BACKING_BYTES 0x100000u
 #ifndef OSVGPU_NVUMD_ALLOC_KIND80_609
 #define OSVGPU_NVUMD_ALLOC_KIND80_609 1 /* 0 only in the revert control */
 #endif
