@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 Part D run 3 measured CUDA_ERROR_NOT_SUPPORTED (801) after the in-band NOT_SUPPORTED reply to RM control 0x00809909. Queue 607/19 merged as 489c8a14d and returns RM success for the exact run-3 form. The queue gate passed and independent review accepted the change. The run-4 artifact matches the queue tree. c02 awaits the final kit hash, independent kit review, and a lane permit. cuda-compute remains blocked pending cuCtxCreate=0. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 3 measured CUDA_ERROR_NOT_SUPPORTED (801) after the in-band NOT_SUPPORTED reply to RM control 0x00809909. Queue 607/19 merged as 489c8a14d and returns RM success for the exact run-3 form. Independent reviewer R607k10 accepted kit 5c9f8525, and one c02 run 4 was admitted on queue tree ddfe7924 with artifact cff585ef. cuda-compute remains blocked pending cuCtxCreate=0. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
@@ -8118,7 +8118,7 @@
           "nvumd-probe context creation returns CUDA_ERROR_NOT_SUPPORTED on c02",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-489c8a14d"
+          "./evidence.html#nvos-607-partd-run4-admission"
         ]
       }
     },
