@@ -1,10 +1,28 @@
+## First successful CUDA context creation and destruction on osvgpu (card #607) (2026-12-10T00:16:44Z)
+
+c02 Part D run 4 passed overall on queue tree ddfe792451cfc50caccb9089eefad963cedfb548, merged as 489c8a14d, with nvumd-probe artifact cff585ef and kit 5c9f8525 accepted by R607k10. Install job run-20261210T000603Z-bf381d98 passed.
+
+The probe returned cuInit=0 and cuDeviceGetCount=0 with one device, NVIDIA RTX 6000 Ada-6Q, and reported 6442450944 bytes of memory. cuCtxCreate returned 0, after returning 801 in run 3 and 999 in run 2. cuCtxDestroy returned 0 and the probe exited 0.
+
+All four criteria passed. Criterion (a) recorded 27 CreateAllocation calls and zero refusals. Criterion (b) recorded probe exit 0, cuCtxCreate=0, and 23 packets accepted. Criterion (c) found zero host Xid lines since the step-0 baseline. Criterion (d) confirmed the refused-bytes trace was absent in a complete export with 4 of 4 expected values.
+
+RM control 0x00809909 at escape #203 returned RM status 0 and the library continued with submit #204. Escape #216 returned RM status 0 during cuCtxDestroy and was followed by DestroyAllocation2 #217. NvUmdCudaLimitAnsweredTrace was 0x200000000, recording two answers. The only non-zero RM status was the existing deliberate 0x56 on escape #9, command 0x20808159.
+
+Stop job child-20261210T001704Z-105d65cd returned 0. virsh confirmed c02 was off at 00:17:19 UTC. The post-stop journal check since 00:06:01 UTC returned 0 with zero Xids. c03 was untouched.
+
+Compute and readback remain untested. Run 5 is planned on the same tree and artifact with the longer cuda_trace_608.exe probe for module load, kernel launch, readback, and cleanup, using the run-agnostic partd-v2 kit. The probe and kit both await review. The 607/20 discovery build is in the gate. cuda-compute remains blocked pending run 5.
+
+The #607 driver worker under Spike implemented the driver fixes. R607x, R607y, and R607k10 conducted the independent reviews.
+
+Evidence is retained in tmp/runs/spike594/601/evidence/partd607-run4/ (pass-criteria.txt, run-4/probe-stdout.txt, post.out lines 128–136, and child-stop.txt). X01 checked the criteria, probe output, and RM-control report. The install receipt is tmp/runs/run-20261210T000603Z-bf381d98/result.json.
+
 ## c02 Part D run 4 admitted (card #607) (2026-12-10T00:05:14Z)
 
 Independent reviewer R607k10 accepted the run-4 kit, whose partd607.sha256 hash begins 5c9f8525. The kit selects run 4 and refuses runs 1–3. The post-run report now lists each 0x00809909 escape with its RM status and the next call, plus the answered trace. The update also corrects the memory-read note and fail-closed reporting. Criterion (b) still requires probe exit 0 and cuCtxCreate=0.
 
 R607k10 regenerated the kit delta and verified that guest operations match run 3. An offline replay of the run-3 trace reproduced RM status 0x56, then DestroyAllocation2, then cuCtxCreate=801. The review recorded five non-blocking findings about report wording.
 
-The c02 lane permit lane-c02-607g was minted at 00:05:14 UTC on December 10 (02:05 Bucharest time) for one run 4, using queue tree ddfe7924, merged as 489c8a14d, and nvumd-probe artifact cff585ef. Spike received GO. cuda-compute remains blocked pending the native result.
+The c02 lane permit lane-c02-607g was minted at 00:05:14 UTC on December 10 (02:05 Bucharest time) for one run 4, using queue tree ddfe7924, merged as 489c8a14d, and nvumd-probe artifact cff585ef. Spike received GO. Run 4 subsequently passed context creation and destruction.
 
 The owner approved four plans late on December 9 UTC to shorten the fix-and-run cycle. Each gets its own review. The 607/20 diagnostic discovery build will stay outside the default profile. partd-v2 will support multiple run numbers. The lane plan covers c01, c02, and c04 in parallel. c01 and c04 are free, and c03 remains quarantined. A longer probe will continue past cuCtxCreate.
 
@@ -22,7 +40,7 @@ The implementation of internal control 0x802009 is unpublished. The choice to re
 
 Non-blocking findings: the header comment should credit the run-3 evidence. The revert disables the entire reply path, and the poison-buffer check distinguishes 0 from 0x56. The +0x30 and +0x34 handles are still unchecked, as in 607/18. The reply trace counter is shared across adapters.
 
-Run-4 nvumd-probe artifact cff585ef was verified against tree ddfe7924 and driver SHA-256 prefix cc5c8c63. R607k10 accepted kit 5c9f8525 and one c02 run was admitted. cuda-compute remains blocked.
+Run-4 nvumd-probe artifact cff585ef was verified against tree ddfe7924 and driver SHA-256 prefix cc5c8c63. R607k10 accepted kit 5c9f8525. The c02 run verified the reply during successful context creation and destruction.
 
 Retained evidence includes tmp/state/reviews/ddfe792451cfc50caccb9089eefad963cedfb548/1.json, tmp/runs/gate-20261209T234019Z-cc5425d7/result.json and the cff585ef artifact manifest.
 
@@ -50,7 +68,7 @@ Independent reviewer R607x accepted 03158562/1. Queue gate gate-20261209T231159Z
 
 The nvumd-probe artifact deea04ee was verified against queue tree 03158562 and driver SHA-256 prefix ada9a807. R607k9 accepted kit d7ad0bb0. The c02 lane permit lane-c02-607f was minted at 23:28:23 UTC on December 9 (01:28 Bucharest time on December 10) for one partd607 run 3. Spike received GO. Run 3 returned cuCtxCreate=801.
 
-c03 remains running and quarantined after its Xid at 21:07:42 UTC and needs the owner to shut it down. The X01 token expired at 20:56:49 UTC. cuda-compute remains blocked pending cuCtxCreate=0.
+c03 remains running and quarantined after its Xid at 21:07:42 UTC and needs the owner to shut it down. The X01 token expired at 20:56:49 UTC. At this stage, context creation still needed to pass.
 
 Retained evidence includes tmp/state/reviews/03158562915d0ec441a811e28c0a5c5ca455a284/1.json, tmp/runs/gate-20261209T231159Z-97a4f037/result.json, the deea04ee artifact manifest, and the run-3 admission in tmp/runs/COORD-PT/LOG.md.
 
@@ -66,7 +84,7 @@ The worker traced the next context-creation blocker to escape #204, an RM contro
 
 The exact-form reply merged as d8f407e7a. Run 3 showed that CUDA treats the in-band NOT_SUPPORTED as fatal for this control.
 
-c03 needs owner action. The coordinator token has expired and needs owner renewal, so merged main still needs a gate. cuda-compute remains blocked pending cuCtxCreate=0.
+c03 needs owner action. The coordinator token has expired and needs owner renewal, so merged main still needs a gate. At this stage, context creation still needed to pass.
 
 The worker posted the run result on #607 at 23:02:09 UTC. Retained evidence is in tmp/runs/spike594/601/evidence/partd607-run2/ (pass-criteria.txt, post.out, child-stop.txt, decode/extra.txt, decode/params-norm.reg, and run-2/probe-stdout.txt, trace.log and guest-memory.txt). The install receipt is tmp/runs/run-20261209T225002Z-971e4c71/result.json.
 
