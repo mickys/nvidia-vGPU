@@ -1,3 +1,25 @@
+## First native Direct3D baseline on osvgpu user-mode drivers (card #627) (2026-12-10T06:24:55Z)
+
+On c04 with nvumd-discover artifact 8c344351, the first Direct3D baseline on the osvgpu user-mode drivers logged zero new host Xids.
+
+D3D10. Device creation, clear, copy, and map passed on the osvgpu UMD. All 16 readback pixels matched.
+
+D3D11. Device creation, clear, copy, and map passed on the osvgpu UMD. All 16 readback pixels matched.
+
+D3D12. Device, queue, allocator, command list, and render target creation succeeded on the osvgpu UMD. CreateDescriptorHeap(RTV) returned 0x8007000E (E_OUTOFMEMORY), ending the test.
+
+D3D9. CreateDeviceEx returned 0x8876086C (D3DERR_INVALIDCALL) in nvumd-discover, where the internal D3D9 HAL is disabled. A HAL-enabled run is required for a D3D9 verdict.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-627-d3dfirst/ (pass-criteria.txt and run-1/d3d627/parent-stdout.txt).
+
+## Lane confirms NVIDIA OpenCL group A pass and clean stop (card #629) (2026-12-10T06:21:22Z)
+
+The lane worker confirmed all 11 OpenCL group A passes on c01 with nvumd-discover artifact 8c344351 and zero new host Xids. Stop job child-20261210T062102Z-647f09c9 completed cleanly with rc 0 and c01 was confirmed shut off.
+
+The Native pass remains scoped to group A with the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the probe process.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-629-ocl-A/ (pass-criteria.txt and child-stop.txt).
+
 ## NVIDIA OpenCL group A passes natively on osvgpu (card #629) (2026-12-10T06:21:01Z)
 
 On c01 with nvumd-discover artifact 8c344351, opencl_suite_629 (guest and host SHA-256 c8b549e20c2f777d6aa29e335518326363a1df5df83fc3098e19bbbdb4629bff) reported RESULT opencl suite PASS. Group A recorded 11 passes, zero failures, and zero skips. Enumeration, context and queue creation, 4 KiB, 1 MiB and 64 MiB buffers, source build, vector addition, queue modes, events, map and unmap, and sub-buffers passed. The 1 MiB and 16 MiB pipelines also passed. The host logged zero new Xids.

@@ -8221,7 +8221,7 @@
     {
       "api": "OpenCL",
       "name": "NVIDIA OpenCL platform enumeration",
-      "description": "NVIDIA OpenCL group A passed 11/11 on c01 with nvumd-discover artifact 8c344351, including source build, vector-add and buffer tests. The 1 MiB and 16 MiB pipelines also passed. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only. Zero new host Xids. Group B is running.",
+      "description": "NVIDIA OpenCL group A passed 11/11 on c01 with nvumd-discover artifact 8c344351, including source build, vector-add and buffer tests. The 1 MiB and 16 MiB pipelines also passed. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only. Zero new host Xids. Group B is running. The lane worker confirmed the result and a clean stop (rc 0).",
       "carry": {
         "after": null,
         "order": 0,
@@ -8230,7 +8230,7 @@
           "nvumd-discover, c01, group A 11/11",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-be-opencl-group-a"
+          "./evidence.html#nvos-bf-opencl-a-confirmed"
         ]
       }
     },
@@ -8503,6 +8503,70 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-be-readback-latency"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "D3D10 baseline on osvgpu user-mode driver",
+      "description": "Device creation, clear, copy, and map passed on the osvgpu UMD. All 16 readback pixels matched.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "nvumd-discover, c04, artifact 8c344351",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bf-d3d-first-627"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 baseline on osvgpu user-mode driver",
+      "description": "Device creation, clear, copy, and map passed on the osvgpu UMD. All 16 readback pixels matched.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Native pass",
+          "nvumd-discover, c04, artifact 8c344351",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bf-d3d-first-627"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 12",
+      "name": "D3D12 baseline on osvgpu user-mode driver",
+      "description": "Device, queue, allocator, command list, and render target creation succeeded on the osvgpu UMD. CreateDescriptorHeap(RTV) returned 0x8007000E (E_OUTOFMEMORY), ending the test.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04, artifact 8c344351",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bf-d3d-first-627"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 9",
+      "name": "D3D9 baseline on osvgpu user-mode driver",
+      "description": "CreateDeviceEx returned 0x8876086C (D3DERR_INVALIDCALL) in nvumd-discover, where the internal D3D9 HAL is disabled. A HAL-enabled run is required for a D3D9 verdict.",
+      "carry": {
+        "after": null,
+        "order": 1,
+        "fields": [
+          "Unassessed",
+          "nvumd-discover, c04, D3D9 HAL disabled",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bf-d3d-first-627"
         ]
       }
     }
