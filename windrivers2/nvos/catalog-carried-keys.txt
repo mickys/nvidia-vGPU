@@ -1,6 +1,7 @@
 Direct3D 10	D3D10 CheckCounter capability-query offline profile
 Direct3D 10	D3D10 CheckFormatSupport error-contract offline profile
 Direct3D 10	D3D10 CheckMultisampleQualityLevels capability-query offline profile
+Direct3D 10	Dear ImGui D3D10 application
 Direct3D 11	D3D11 DDI R16G16_UINT UAV clears (created view)
 Direct3D 11	D3D11 DDI R16_UINT UAV clears (created view)
 Direct3D 11	D3D11 DDI R32G32_FLOAT UAV clears (created view)
@@ -10,6 +11,9 @@ Direct3D 11	D3D11 DDI R8G8B8A8_UINT UAV clears (created view)
 Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
+Direct3D 11	Dear ImGui D3D11 application
+Direct3D 12	Dear ImGui D3D12 application
+Direct3D 9	Dear ImGui D3D9 application
 DXGI	Desktop duplication capture pattern qualification
 Media Foundation	Live H.264 streaming with software encoder
 NVDEC	NVIDIA cuvid hardware decode qualification
@@ -26,6 +30,7 @@ OpenGL	GL 1.1 logical texture-level component metadata qualification
 OpenGL	GL 1.1 point size internal D3D11 pixels
 OpenGL	GL 1.1 selection internal CPU behavior
 OpenGL	GL logic-operation fallback pixel qualification
+OpenGL	GLFW gears application
 OpenGL	OpenGL TexGen planes and generated coordinates offline profile
 OpenGL	OpenGL advisory hint state offline profile
 OpenGL	OpenGL atomic DrawPixels/CopyPixels resource-pixel offline profile
@@ -58,6 +63,7 @@ Vulkan	vkGetCommandBufferInternalHandleNV
 Vulkan	vkGetDeviceInternalHandleNV
 Vulkan	vkGetPhysicalDeviceInternalHandleNV
 Vulkan	vkGetQueueInternalHandleNV
+Vulkan	vkcube application
 WDDM	Ada compute class bind on WDDM process channels
 WDDM	C7B5 copy-engine bind on WDDM virtual channels
 WDDM	CUDA compute test with pinned NVIDIA fixture
