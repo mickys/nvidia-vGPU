@@ -1,3 +1,19 @@
+## NVENC discovery stops at a missing CUDA dependency (card #609) (2026-12-10T02:41:53Z)
+
+c02 run 7 used nvumd-discover tree 373bb8b2, artifact 8b4fc24a, probe 284f670f, and kit 74fdf5e6 accepted by R609k2. The overall discovery verdict was FAIL.
+
+The pre-state showed no nvcuvid.dll in System32 or SysWOW64. The kit staged NVIDIA 539.72 nvcuvid64.dll as C:\Windows\System32\nvcuvid.dll and verified its SHA-256 against the host file (prefix e134ad94). With the file present, nvEncodeAPI64’s LoadLibraryExW and LoadLibraryExA still returned NULL and error 126 with flag 0x800. The first failing step was again nvEncOpenEncodeSessionEx=1 (NV_ENC_ERR_NO_ENCODE_DEVICE).
+
+The nvcuvid64.dll import table lists nvcuda.dll, which was absent from System32. The probe loaded CUDA by full path from C:\spike\nvcuda64.dll. The package INF maps nvcuda_loader64.dll to System32\nvcuda.dll. The missing dependency explains the loader failure. The run logged no discovered RM controls, and the sole refused escape was the known teardown escape 0x01000140.
+
+Criteria (a) through (d) passed: 27 allocation calls with zero refusals, cuCtxCreate=0 with 23 packets accepted, zero host Xids, and a complete export with the refused-bytes trace absent. Criterion (e), NVENC encode, failed. Criterion (f), bitstream decode, was not applicable.
+
+SYSTEM32_CLEANUP=gone confirms that the kit deleted nvcuvid.dll and checked that it was absent at 02:41:45 UTC. c02 needs no reset for this cleanup. Stop job child-20261210T024208Z-809987c2 returned 0 and c02 was off at 02:42:28 UTC. c03 was untouched.
+
+Spike plans to stage the proven nvcuda64.dll (SHA-256 prefix 6ef37da6) as C:\Windows\System32\nvcuda.dll in run 8 and have the probe load CUDA from that path. The probe and encoder can then share one CUDA module. The kit will also address R609k2 findings 1, 2, 3, and 6, with a new hash and independent review. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run7-nvenc/ (pass-criteria.txt, run-7/probe-stdout.txt, run-7/system32.txt, decode/discovery.txt, child-stop.txt, and final-state.txt). The dependency is listed by objdump -p on tmp/runs/spike594/609-probe/stage/nvcuvid64.dll.
+
 ## c02 NVENC discovery run 7 admitted with nvcuvid staging (card #609) (2026-12-10T02:30:39Z)
 
 Independent reviewer R609k2 accepted partd-v2 kit 74fdf5e6 for run 7. The kit stages NVIDIA 539.72 nvcuvid64.dll (SHA-256 prefix e134ad94, 12069608 bytes) as C:\Windows\System32\nvcuvid.dll. This is the DLL that nvEncodeAPI64.dll could not load in run 6 (error 126).
@@ -8,7 +24,7 @@ The ffmpeg check now verifies frame count and dimensions using showinfo and runs
 
 Non-blocking finding: one early exit skips the System32 cleanup and reports SYSTEM32_CLEANUP=MISSING. A slot reset removes the staged file.
 
-The c02 lane permit lane-c02-609b was minted at 02:30:39 UTC (04:30 Bucharest time) for one run 7. It uses the same nvumd-discover tree 373bb8b2, artifact 8b4fc24a, and probe 284f670f. Spike received GO. NVENC remains blocked pending discovery.
+The c02 lane permit lane-c02-609b was minted at 02:30:39 UTC (04:30 Bucharest time) for one run 7. It uses the same nvumd-discover tree 373bb8b2, artifact 8b4fc24a, and probe 284f670f. Spike received GO. Run 7 subsequently failed because nvcuvid.dll could not resolve its CUDA dependency.
 
 Retained inputs are tmp/runs/spike594/601-v2/partd-v2.sha256 and tmp/runs/spike594/609-probe/stage/nvcuvid64.dll. The admission is recorded in tmp/runs/COORD-PT/LOG.md.
 
