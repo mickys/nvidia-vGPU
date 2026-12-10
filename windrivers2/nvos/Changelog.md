@@ -1,3 +1,9 @@
+## Budget and Vulkan ICD probes gain EXIT markers (card #594) (2026-12-10T13:38:47+02:00)
+
+#594/6 (tree dc202127) merged as 960315ba3 and changes only tests. vidmem_budget_636 now prints "EXIT <n>" as its final line. vk_icd_692 adds GIPA and GDPA count lines and an EXIT line.
+
+Run run-20261210T101042Z-ed649e60 received a Rounds FAIL solely because its EXIT line was missing. The probe now prints the required line. The verdict needs a rerun.
+
 ## B20 merges with the budget-group flag scoped to nvumd-discover (card #594) (2026-12-10T13:22:53+02:00)
 
 Main merge 20acc515c integrates the accepted #594/5 B20 osvgpu change set (tree aa82b21c). Removing the LocalBudgetGroup assignment under plain OSVGPU_INTERNAL_GPUMMU addresses R594d. LocalBudgetGroup is set only in 610/5’s OSVGPU_INTERNAL_NONLOCAL_BUDGET block, enabled in nvumd-discover.
@@ -12,7 +18,7 @@ On isolated c01, run-20261210T101042Z-ed649e60 measured a local budget of 563714
 
 The run had no bugcheck. One infrastructure boot retry occurred before Windows started. QEMU logged shutdown at 10:11:31.193Z and the retry started at 10:11:32Z. The guest System log records no bugcheck or WER system error, and the run has no dump. The edi journal window from 12:10:00 to 12:14:30 EET had zero Xids.
 
-The probe exited 0 and matched all three judged patterns. Rounds marked the run FAIL because the probe omitted the EXIT line. A test-only fix is planned.
+The probe exited 0 and matched all three judged patterns. Rounds marked the run FAIL because the probe omitted the EXIT line. The test-only #594/6 merge (960315ba3) adds the missing EXIT line. The verdict needs a rerun.
 
 Evidence is in tmp/runs/run-20261210T101042Z-ed649e60/, including result.json, evidence/tests/vidmem-budget-636/stdout.txt, evidence/host/start-1/qemu-tail.txt, and evidence/guest/eventlog/System.evtx. The coordinator outcome is in tmp/runs/COORD-PT/LOG.md.
 
