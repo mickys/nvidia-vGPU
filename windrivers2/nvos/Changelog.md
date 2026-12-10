@@ -1,3 +1,19 @@
+## Diagnostic NVUMD control discovery profile (card #607) (`512fb6f42`, 2026-12-10T02:37:07+02:00)
+
+Main merged queue 607/20 (commit 13f78043, queue tree 373bb8b21eefd71397be179487065e890f7a35b7) as 512fb6f42. Only nvumd-discover enables OSVGPU_DIAGNOSTIC_NVESC_DISCOVER. Default, nvumd-probe, and every other profile keep the switch off and retain their existing behavior.
+
+The diagnostic profile lets a single native run identify several missing RM replies. It returns RM status 0 for well-formed unknown controls with at most 0x40 bytes of parameters. It writes only the status at +0x40 and returns the input parameters unchanged. Known controls such as FB_INFO and CUDA_LIMIT follow their existing paths. Non-RM escapes remain refused and are logged in NvUmdRefusedEscapesTrace.
+
+NvUmdDiscoveredRmControlsTrace retains the first 32 distinct controls, with command, object, parameter size, count, and the first eight parameter bytes. The log stops adding distinct entries at capacity and never wraps.
+
+Independent reviewer R607z accepted 373bb8b2/1. Queue gate gate-20261210T002135Z-40099b57 passed. The tools/rounds changes affect tests only.
+
+Non-blocking findings: concurrent escapes can write registry snapshots out of order, and the log uses a busy-wait lock. The 32-entry limit leaves later distinct controls unrecorded. The new logs omit oversized refused controls. An eligible control that expects output receives its original input parameters.
+
+The nvumd-discover artifact 8b4fc24a was checked against tree 373bb8b2 and driver SHA-256 prefix dd0ba1f7. Run 5 uses nvumd-probe tree ddfe7924 and artifact cff585ef. It awaits the final partd-v2 kit hash and the independent R607p review of probe2, which is running. cuda-compute remains blocked.
+
+Retained evidence includes tmp/state/reviews/373bb8b21eefd71397be179487065e890f7a35b7/1.json, tmp/runs/gate-20261210T002135Z-40099b57/result.json and the 8b4fc24a artifact manifest.
+
 ## First successful CUDA context creation and destruction on osvgpu (card #607) (2026-12-10T00:16:44Z)
 
 c02 Part D run 4 passed overall on queue tree ddfe792451cfc50caccb9089eefad963cedfb548, merged as 489c8a14d, with nvumd-probe artifact cff585ef and kit 5c9f8525 accepted by R607k10. Install job run-20261210T000603Z-bf381d98 passed.
@@ -10,7 +26,7 @@ RM control 0x00809909 at escape #203 returned RM status 0 and the library contin
 
 Stop job child-20261210T001704Z-105d65cd returned 0. virsh confirmed c02 was off at 00:17:19 UTC. The post-stop journal check since 00:06:01 UTC returned 0 with zero Xids. c03 was untouched.
 
-Compute and readback remain untested. Run 5 is planned on the same tree and artifact with the longer cuda_trace_608.exe probe for module load, kernel launch, readback, and cleanup, using the run-agnostic partd-v2 kit. The probe and kit both await review. The 607/20 discovery build is in the gate. cuda-compute remains blocked pending run 5.
+Compute and readback remain untested. Run 5 is planned on the same tree and artifact with the longer cuda_trace_608.exe probe for module load, kernel launch, readback, and cleanup, using the run-agnostic partd-v2 kit. The probe is in independent review and the final kit hash is pending. The 607/20 discovery build merged separately as 512fb6f42. cuda-compute remains blocked pending run 5.
 
 The #607 driver worker under Spike implemented the driver fixes. R607x, R607y, and R607k10 conducted the independent reviews.
 
