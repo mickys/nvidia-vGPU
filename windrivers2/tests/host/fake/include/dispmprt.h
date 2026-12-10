@@ -650,6 +650,7 @@ typedef struct _DXGK_GPUMMUCAPS {
                  ReservedPageTableEntrySupported : 1, Reserved : 24; };
         UINT Value;
     } Flags;
+    UINT PageTableUpdateRequireAddressSpaceIdle, ExplicitPageTableInvalidation;
     DXGK_PAGETABLEUPDATEMODE PageTableUpdateMode;
     UINT VirtualAddressBitCount;
     UINT LeafPageTableSizeFor64KPagesInBytes;
@@ -663,7 +664,7 @@ typedef struct _DXGK_PAGE_TABLE_LEVEL_DESC {
     D3DGPU_SIZE_T PageTableSizeInBytes;
     D3DGPU_SIZE_T PageTableAlignmentInBytes;
 } DXGK_PAGE_TABLE_LEVEL_DESC;
-typedef UINT DXGK_QUERYPAGETABLELEVELDESCIN;
+typedef struct { UINT LevelIndex, PhysicalAdapterIndex; } DXGK_QUERYPAGETABLELEVELDESCIN;
 typedef struct _DXGK_WDDMDEVICECAPS { DXGK_WDDMVERSION WDDMVersion; } DXGK_WDDMDEVICECAPS;
 typedef struct _DXGK_WDDMDEVICECAPSIN { ULONG DxgkrnlInterfaceVersion; } DXGK_WDDMDEVICECAPSIN;
 typedef struct _DXGK_QUERYPHYSICALADAPTERCAPSIN { UINT PhysicalAdapterIndex; }
@@ -1109,13 +1110,15 @@ typedef struct _DXGK_PTE {
 } DXGK_PTE;
 typedef struct _DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE {
     UINT PageTableSegmentId;
-    D3DGPU_VIRTUAL_ADDRESS PageTableAddress;
+    union { D3DGPU_VIRTUAL_ADDRESS GpuVirtual; PVOID CpuVirtual; } PageTableAddress;
+    DXGK_PAGETABLEUPDATEMODE UpdateMode;
+    HANDLE hProcess;
     PVOID PageTableCpuAddress;
     UINT StartIndex, NumPageTableEntries;
     DXGK_PTE *pPageTableEntries;
     D3DGPU_VIRTUAL_ADDRESS FirstPteVirtualAddress;
     UINT PageTableLevel;
-    union { struct { UINT Repeat : 1, NotifyEviction : 1, NotifyResidency : 1, Reserved : 29; };
+    union { struct { UINT Repeat : 1, NotifyEviction : 1, NotifyResidency : 1, Use64KBPages : 1, Reserved : 28; };
             UINT Value; } Flags;
     ULONGLONG DriverProtection;
     D3DGPU_VIRTUAL_ADDRESS AllocationVirtualAddress;

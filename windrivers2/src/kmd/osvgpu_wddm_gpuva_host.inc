@@ -360,6 +360,17 @@ typedef struct osvgpu_wddm_gpuva_trace {
     ULONGLONG address, start, entries, flags, page;
 } osvgpu_wddm_gpuva_trace;
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+static void osvgpu_wddm_nvumd_mapping_change(osvgpu_wddm_process *process,
+    BOOLEAN changing)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&process->adapter->graphics_submit_lock, &irql);
+    process->nvumd_mapping_changing = changing;
+    KeReleaseSpinLock(&process->adapter->graphics_submit_lock, irql);
+}
+#endif
+
 static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
     osvgpu_wddm_gpuva_trace *trace)
@@ -386,6 +397,10 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     }
     if (!NT_SUCCESS(space->failure))
         return;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    /* Replacing a valid PTE can unmap and rebuild a whole host run. */
+    osvgpu_wddm_nvumd_mapping_change(process, TRUE);
+#endif
     const BOOLEAN first_map = adapter->gpuva_maps == 0;
     const ULONGLONG maps = space->maps, unmaps = space->unmaps;
     NTSTATUS status;
@@ -419,6 +434,9 @@ static void osvgpu_wddm_gpuva_leaf_locked(osvgpu_wddm_adapter *adapter,
     }
     trace->applied = TRUE;
     trace->maps = adapter->gpuva_maps;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    osvgpu_wddm_nvumd_mapping_change(process, FALSE);
+#endif
     trace->unmaps = adapter->gpuva_unmaps;
     trace->status = (ULONG)adapter->gpuva_failure;
     if ((first_map && adapter->gpuva_maps != 0) || first_failure) {
@@ -484,6 +502,9 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
     OSVGPU_BUSY_EVENT(process->adapter, OsBusySpaceClose,
                       process->virtual_channel.vas_handle, process->gpuva.runs);
     const ULONGLONG before = process->gpuva.unmaps;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    osvgpu_wddm_nvumd_mapping_change(process, TRUE);
+#endif
     OSVGPU_TRACE_ORIGIN(process->adapter, OsBusyOriginClose);
     NTSTATUS status = osvgpu_gpuva_destroy(&process->gpuva);
     OSVGPU_TRACE_ORIGIN(process->adapter, OsBusyOriginNone);

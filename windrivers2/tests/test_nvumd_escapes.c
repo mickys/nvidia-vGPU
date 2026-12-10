@@ -521,7 +521,7 @@ int main(void)
         osvgpu_nvesc_put32(rm, 8, 0x48);
 
         /* The discovered log: distinct (command, object, size) in first-seen
-         * order, a count each, the first 8 parameter bytes of the first
+         * order, a count each, the first 32 parameter bytes of the first
          * call, a total over every call, and no more than 32 records. */
         static osvgpu_nvesc_discovered_log found;
         for (uint32_t i = 0; i < 8; ++i)
@@ -529,7 +529,7 @@ int main(void)
         osvgpu_nvesc_log_discovered(&found, rm, 0x48);
         rm[0x44] = 0xff;
         osvgpu_nvesc_log_discovered(&found, rm, 0x48);
-        if (found.version != 2 || found.record_bytes != 32 || found.total != 2 ||
+        if (found.version != 3 || found.record_bytes != 48 || found.total != 2 ||
             found.used != 1 || found.records[0].command != 0x20800101 ||
             found.records[0].object != 0xff020010 || found.records[0].params_bytes != 4 ||
             found.records[0].count != 2 || found.records[0].first[0] != 0xa0 ||
@@ -543,18 +543,18 @@ int main(void)
             found.records[1].first[8] != 0)
             return 1;
         /* Card #609 609/2: 16 parameter bytes are kept (0x00809908 sends
-         * 0x10); a larger control keeps its first 16. */
-        for (uint32_t i = 0; i < 0x18; ++i)
+         * 0x10); a larger control keeps its first 32. */
+        for (uint32_t i = 0; i < 0x24; ++i)
             rm[0x44 + i] = (uint8_t)(0xb0 + i);
         osvgpu_nvesc_put32(rm, 8, 0x54);
         osvgpu_nvesc_put32(rm, 0x3c, 0x10);
         osvgpu_nvesc_log_discovered(&found, rm, 0x54);
-        osvgpu_nvesc_put32(rm, 8, 0x5c);
-        osvgpu_nvesc_put32(rm, 0x3c, 0x18);
-        osvgpu_nvesc_log_discovered(&found, rm, 0x5c);
+        osvgpu_nvesc_put32(rm, 8, 0x68);
+        osvgpu_nvesc_put32(rm, 0x3c, 0x24);
+        osvgpu_nvesc_log_discovered(&found, rm, 0x68);
         if (found.used != 4 || found.records[2].params_bytes != 0x10 ||
             found.records[2].first[0] != 0xb0 || found.records[2].first[15] != 0xbf ||
-            found.records[3].params_bytes != 0x18 || found.records[3].first[15] != 0xbf)
+            found.records[3].params_bytes != 0x24 || found.records[3].first[31] != 0xcf)
             return 1;
         osvgpu_nvesc_put32(rm, 8, 0x4c);
         osvgpu_nvesc_put32(rm, 0x3c, 8);

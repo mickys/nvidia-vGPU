@@ -107,6 +107,14 @@ typedef struct host {
     int fail_poisons;
 } host;
 static host *rm;
+#if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+static struct {
+    BOOLEAN active;
+    unsigned memories, reservations, maps;
+    ULONG handles[4];
+    uint64_t first_pfn;
+} chunks;
+#endif
 
 static uint8_t *live_bit(uint32_t handle)
 {
@@ -138,6 +146,33 @@ static fake_rm_action host_rpc(void *context, const fake_rm_request *request, UL
         return FAKE_RM_REPLY;
     }
     *result = 0;
+#if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+    if (chunks.active) {
+        const ULONG pages = 16384;
+        const uint64_t bytes = (uint64_t)pages * PAGE_SIZE;
+        if (op == STAGE_MEMORY) {
+            CHECK(chunks.memories < 4 && rd64(payload + 0x20) == bytes);
+            CHECK(rd32(payload + 0x28) == pages && rd32(payload + 0x30) == (32u << 16 | 1));
+            chunks.handles[chunks.memories] = rd32(payload + 8);
+            for (unsigned i = 0; i < 32; ++i) {
+                const uint64_t *table = (void *)(uintptr_t)(rd64(payload + 0x38 + 8*i) << 12);
+                if (!chunks.memories && !i)
+                    chunks.first_pfn = table[0];
+                for (unsigned j = 0; j < 512; ++j)
+                    CHECK(table[j] == chunks.first_pfn + chunks.memories * pages + i*512 + j);
+            }
+            ++chunks.memories;
+        } else if (op == STAGE_VIRTUAL) {
+            CHECK(rd64(payload + 0x30) == 4 * bytes);
+            ++chunks.reservations;
+        } else if (op == STAGE_MAP) {
+            CHECK(chunks.maps < 4 && rd32(payload + 12) == chunks.handles[chunks.maps]);
+            CHECK(rd64(payload + 0x10) == 0 && rd64(payload + 0x18) == bytes);
+            CHECK(rd64(payload + 0x28) == RM_RESERVATION_BASE + chunks.maps * bytes);
+            ++chunks.maps;
+        }
+    }
+#endif
     switch (op) {
     case STAGE_MEMORY:
     case STAGE_VIRTUAL: {
@@ -465,7 +500,40 @@ static void test_uncertain_reply_poisons_channel(void)
     }
 }
 
+#if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+static void test_nvumd_256m_four_chunks(void)
+{
+    osvgpu_wddm_adapter *adapter = setup();
+    ExInitializeFastMutex(&adapter->escape_mutex);
+    ExInitializeFastMutex(&adapter->post.mutex);
+    KeInitializeSpinLock(&adapter->vsync_lock);
+    InitializeListHead(&adapter->allocations);
+    unsigned char desc[OSVGPU_NVUMD_ALLOC_DESC_BYTES] = {0};
+    const ULONG header[] = {OSVGPU_NVUMD_SIGNATURE, OSVGPU_NVUMD_ALLOC_VERSION,
+        sizeof(desc), OSVGPU_NVUMD_REQUEST_TAG, OSVGPU_NVUMD_ALLOC_KIND_DEVICE};
+    memcpy(desc, header, sizeof(header));
+    const uint64_t bytes = 256ull << 20;
+    wr64(desc + OSVGPU_NVUMD_ALLOC_SIZE_OFFSET, bytes);
+    DXGK_ALLOCATIONINFO info = {.pPrivateDriverData = desc, .PrivateDriverDataSize = sizeof(desc)};
+    DXGKARG_CREATEALLOCATION args = {.NumAllocations = 1, .pAllocationInfo = &info};
+    args.Flags.Resource = 1;
+    chunks.active = TRUE;
+    CHECK(osvgpu_wddm_create_allocation(adapter, &args) == STATUS_SUCCESS);
+    CHECK(info.hAllocation && info.Size == bytes && chunks.memories == 4 &&
+          chunks.reservations == 1 && chunks.maps == 4);
+    DXGKARG_DESTROYALLOCATION destroy = {.NumAllocations = 1, .pAllocationList = &info.hAllocation,
+        .hResource = args.hResource};
+    destroy.Flags.DestroyResource = 1;
+    CHECK(osvgpu_wddm_destroy_allocation(adapter, &destroy) == STATUS_SUCCESS);
+    CHECK(!held(adapter) && !rm->live_objects);
+    teardown(adapter);
+}
+#endif
+
 static const ctest_case cases[] = {
+#if OSVGPU_INTERNAL_NVUMD_BIG_ALLOC
+    {"test_nvumd_256m_four_chunks", test_nvumd_256m_four_chunks, 0},
+#endif
     {"test_fixed_handles_asserted", test_fixed_handles_asserted, 0},
     {"test_no_bare_fixed_handles", test_no_bare_fixed_handles, 0},
     {"test_churn_past_handle_space", test_churn_past_handle_space, 0},

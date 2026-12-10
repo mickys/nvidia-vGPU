@@ -46,6 +46,7 @@ enum {
     OSVGPU_VIRTUAL_REFUSE_NVUMD_DISABLED, /* NVDA list, switch off (#597) */
     OSVGPU_VIRTUAL_REFUSE_NVUMD_CONNECTIONS, /* NVDA, several connections */
     OSVGPU_VIRTUAL_REFUSE_LOST,        /* a reset took its channel (#604) */
+    OSVGPU_VIRTUAL_REFUSE_GUARD,
 };
 
 static LONG64 osvgpu_wddm_packet_breadcrumb(
@@ -155,6 +156,19 @@ static NTSTATUS osvgpu_wddm_virtual_start(osvgpu_wddm_adapter *adapter,
     if (!osvgpu_wddm_virtual_space_follows(adapter,
             CONTAINING_RECORD(state, osvgpu_wddm_process, virtual_channel)))
         return STATUS_DEVICE_NOT_READY;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    if (packet->nvumd_packet && (adapter->nvumd_pending_releases ||
+            CONTAINING_RECORD(state, osvgpu_wddm_process,
+                              virtual_channel)->nvumd_mapping_changing))
+        return STATUS_DEVICE_NOT_READY;
+    if (packet->nvumd_packet) {
+        const osvgpu_wddm_device *d = adapter->nvumd_devices;
+        while (d && d->trace_id != packet->nvumd_device_id)
+            d = d->guard_next;
+        if (!d || d->allocation_refused)
+            return STATUS_DEVICE_NOT_READY;
+    }
+#endif
     RtlCopyMemory(commands, packet->dma, packet->dma_bytes);
     const ULONGLONG value_va =
         state->push_gpu_va + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET;
@@ -340,6 +354,13 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
         private_size <= args->DmaBufferPrivateDataSize &&
         osvgpu_nvumd_submit_has_magic(args->pDmaBufferPrivateData,
             private_size)) {
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+        if (context->device->allocation_refused ||
+                process->nvumd_mapping_changing || adapter->nvumd_pending_releases) {
+            ++context->device->nvumd_guard_refusals;
+            return OSVGPU_VIRTUAL_REFUSE_GUARD;
+        }
+#endif
         nvumd = TRUE;
         uint32_t connections;
         count = (ULONG)osvgpu_nvumd_submit_parse(args->pDmaBufferPrivateData,
@@ -400,6 +421,10 @@ static ULONG osvgpu_wddm_virtual_accept(osvgpu_wddm_adapter *adapter,
     osvgpu_wddm_submit_packet *packet = &adapter->graphics_queue[
         (adapter->graphics_queue_head + adapter->graphics_queue_count) %
         OSVGPU_WDDM_SUBMIT_QUEUE_SIZE];
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    packet->nvumd_packet = nvumd;
+    packet->nvumd_device_id = context->device->trace_id;
+#endif
     packet->compute_channel = &process->virtual_channel;
     packet->deadline = osvgpu_wddm_head_time() + OSVGPU_HEAD_TIMEOUT_100NS;
     packet->fence_id = args->SubmissionFenceId;

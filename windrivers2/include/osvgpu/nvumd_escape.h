@@ -196,10 +196,10 @@ static inline int osvgpu_nvesc_discoverable(const uint8_t *packet, uint32_t byte
 }
 
 /* Registry layout (REG_BINARY, little-endian):
- * NvUmdDiscoveredRmControlsTrace, version 2 (card #609 609/2; version 1 had
- * 24-byte records with 8 parameter bytes) = header + 32 records of 32 bytes,
+ * NvUmdDiscoveredRmControlsTrace, version 3 (v1 and v2 captured 8 and 16
+ * parameter bytes respectively) = header + 32 records of 48 bytes,
  * in the order first seen; a control is the triple (command, object, size),
- * with the first call's first 16 parameter bytes. Both RM control forms
+ * with the first call's first 32 parameter bytes. Both RM control forms
  * (inline 0x0500002B and, card #609, pointer 0x05000024) are logged here.
  * NvUmdRefusedEscapesTrace, version 2 (card #609; version 1 had 12-byte
  * records without status and flags) = header + 32 records of 20 bytes for
@@ -215,7 +215,7 @@ typedef struct osvgpu_nvesc_discovered {
     uint32_t object;       /* +0x34 */
     uint32_t params_bytes; /* +0x3C */
     uint32_t count;
-    uint8_t first[16];     /* the first call's first 16 parameter bytes, 0-padded */
+    uint8_t first[32];     /* the first call's first 32 parameter bytes, 0-padded */
 } osvgpu_nvesc_discovered;
 
 typedef struct osvgpu_nvesc_discovered_log {
@@ -239,8 +239,8 @@ typedef struct osvgpu_nvesc_refused_log {
 #else
 #define OSVGPU_NVESC_STATIC_ASSERT _Static_assert
 #endif
-OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 32 &&
-                               sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 32,
+OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 48 &&
+                               sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 48,
                            "discovered RM control log layout");
 OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_refused) == 20 &&
                                sizeof(osvgpu_nvesc_refused_log) == 16 + 32 * 20,
@@ -255,7 +255,7 @@ static inline void osvgpu_nvesc_log_discovered(osvgpu_nvesc_discovered_log *log,
     const uint32_t params_bytes = bytes - OSVGPU_NVESC_RM_PARAMS_OFFSET;
     uint32_t i;
 
-    log->version = 2;
+    log->version = 3;
     log->record_bytes = sizeof(log->records[0]);
     ++log->total;
     for (i = 0; i < log->used; ++i)
@@ -316,17 +316,17 @@ static inline void osvgpu_nvesc_log_refused(osvgpu_nvesc_refused_log *log,
 
 /* 0x05000024, the RM control with a parameter POINTER. Layout from the public
  * NVIDIA open-gpu-kernel-modules 535.98 header
- * src/common/sdk/nvidia/inc/nvos.h:2171-2180, NVOS54_PARAMETERS (function
+ * src/common/sdk/nvidia/inc/nvos.h, NVOS54_PARAMETERS (function
  * OS54, NV04_CONTROL): {NvHandle hClient; NvHandle hObject; NvV32 cmd;
  * NvU32 flags; NvP64 params NV_ALIGN_BYTES(8); NvU32 paramsSize; NvV32
  * status}, 0x20 bytes, here after the 0x30-byte NVDA header (packet 0x50).
- * The inline form 0x0500002B is NVOS63_PARAMETERS (nvos.h:2182-2199: the same
+ * The inline form 0x0500002B is NVOS63_PARAMETERS (the same
  * handles, cmd, paramsSize and status, the parameters following it), whose
  * offsets OSVGPU_NVESC_RM_* above give. Escape #214 (measured,
  * 00214-esc-in.bin): hClient 0xFF029000, hObject 0xFF020000, cmd 0x00809908,
  * flags 0, params = a user stack address right after the escape buffer,
  * paramsSize 0x10, status 0.
- * Bounds: flags must be NVOS54_FLAGS_NONE (0; nvos.h:2165, IRQL_RAISED and
+ * Bounds: flags must be NVOS54_FLAGS_NONE (0; IRQL_RAISED and
  * LOCK_BYPASS are not for user callers); paramsSize at most
  * OSVGPU_NVESC_RM_PTR_PARAMS_MAX; size 0 only with a NULL pointer, a
  * non-zero size only with a non-NULL pointer whose whole range lies at or
