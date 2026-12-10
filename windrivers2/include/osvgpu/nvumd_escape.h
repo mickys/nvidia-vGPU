@@ -148,6 +148,140 @@ static inline int osvgpu_nvesc_answer_cuda_limit(uint8_t *packet, uint32_t bytes
     return 1;
 }
 
+/* Card #607 discovery build (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER, off in every
+ * profile but nvumd-discover). A diagnostic, not a reply table: an RM control
+ * we have no entry for is answered RM status 0 with its parameters left as
+ * received, so that one native run shows many of the library's controls
+ * instead of stopping at the first. Its results are not answers; each control
+ * it finds still needs its own reply with a stated basis.
+ * Bound: the parameter size the packet states must account for the whole
+ * packet (bytes == 0x44 + size) and be at most 0x40. The controls answered so
+ * far carry 1 (CUDA limit), 4 (GPC info) and 8 (TPC info) bytes; the larger
+ * ones are tables the library reads back (FB info 0x14C, SM order 0x1818),
+ * where success over an unchanged buffer would hand it made-up data. */
+#ifndef OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+#define OSVGPU_DIAGNOSTIC_NVESC_DISCOVER 0
+#endif
+#define OSVGPU_NVESC_DISCOVER_PARAMS_MAX 0x40u
+#define OSVGPU_NVESC_DISCOVER_ENTRIES 32u
+
+/* The RM controls with an entry of our own, answered or refused on purpose. */
+static inline int osvgpu_nvesc_rm_known(uint32_t command)
+{
+    return command == OSVGPU_NVESC_RM_FB_INFO || command == OSVGPU_NVESC_RM_SM_ORDER ||
+           command == OSVGPU_NVESC_RM_GPC_INFO || command == OSVGPU_NVESC_RM_TPC_INFO ||
+           command == OSVGPU_NVESC_RM_CUDA_LIMIT;
+}
+
+/* A well-formed RM control without an entry, within the bound above. */
+static inline int osvgpu_nvesc_discoverable(const uint8_t *packet, uint32_t bytes)
+{
+    uint32_t params_bytes;
+
+    if (!osvgpu_nvesc_matches(packet, bytes) || bytes < OSVGPU_NVESC_RM_PARAMS_OFFSET ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_CONTROL ||
+        osvgpu_nvesc_rm_known(osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET)))
+        return 0;
+    params_bytes = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_SIZE_OFFSET);
+    return params_bytes == bytes - OSVGPU_NVESC_RM_PARAMS_OFFSET &&
+           params_bytes <= OSVGPU_NVESC_DISCOVER_PARAMS_MAX;
+}
+
+/* Registry layout (REG_BINARY, little-endian), version 1:
+ * NvUmdDiscoveredRmControlsTrace = header + 32 records of 24 bytes, in the
+ * order first seen; a control is the triple (command, object, size).
+ * NvUmdRefusedEscapesTrace = header + 32 records of 12 bytes for refused NVDA
+ * escapes whose id is not RM_CONTROL; an escape is the pair (id, size).
+ * Header: version, record_bytes, total (every escape logged, also those past
+ * the 32nd distinct one), used (records filled). */
+typedef struct osvgpu_nvesc_discovered {
+    uint32_t command;      /* +0x38 */
+    uint32_t object;       /* +0x34 */
+    uint32_t params_bytes; /* +0x3C */
+    uint32_t count;
+    uint8_t first[8];      /* the first call's first 8 parameter bytes, 0-padded */
+} osvgpu_nvesc_discovered;
+
+typedef struct osvgpu_nvesc_discovered_log {
+    uint32_t version, record_bytes, total, used;
+    osvgpu_nvesc_discovered records[OSVGPU_NVESC_DISCOVER_ENTRIES];
+} osvgpu_nvesc_discovered_log;
+
+typedef struct osvgpu_nvesc_refused {
+    uint32_t id, bytes, count;
+} osvgpu_nvesc_refused;
+
+typedef struct osvgpu_nvesc_refused_log {
+    uint32_t version, record_bytes, total, used;
+    osvgpu_nvesc_refused records[OSVGPU_NVESC_DISCOVER_ENTRIES];
+} osvgpu_nvesc_refused_log;
+
+#ifdef __cplusplus
+#define OSVGPU_NVESC_STATIC_ASSERT static_assert
+#else
+#define OSVGPU_NVESC_STATIC_ASSERT _Static_assert
+#endif
+OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 24 &&
+                               sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 24,
+                           "discovered RM control log layout");
+OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_refused) == 12 &&
+                               sizeof(osvgpu_nvesc_refused_log) == 16 + 32 * 12,
+                           "refused escape log layout");
+
+/* Count a packet osvgpu_nvesc_discoverable accepted. */
+static inline void osvgpu_nvesc_log_discovered(osvgpu_nvesc_discovered_log *log,
+                                               const uint8_t *packet, uint32_t bytes)
+{
+    const uint32_t command = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_CMD_OFFSET);
+    const uint32_t object = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_RM_OBJECT_OFFSET);
+    const uint32_t params_bytes = bytes - OSVGPU_NVESC_RM_PARAMS_OFFSET;
+    uint32_t i;
+
+    log->version = 1;
+    log->record_bytes = sizeof(log->records[0]);
+    ++log->total;
+    for (i = 0; i < log->used; ++i)
+        if (log->records[i].command == command && log->records[i].object == object &&
+            log->records[i].params_bytes == params_bytes) {
+            ++log->records[i].count;
+            return;
+        }
+    if (log->used == OSVGPU_NVESC_DISCOVER_ENTRIES)
+        return;
+    log->records[i].command = command;
+    log->records[i].object = object;
+    log->records[i].params_bytes = params_bytes;
+    log->records[i].count = 1;
+    memset(log->records[i].first, 0, sizeof(log->records[i].first));
+    memcpy(log->records[i].first, packet + OSVGPU_NVESC_RM_PARAMS_OFFSET,
+           params_bytes < 8u ? params_bytes : 8u);
+    ++log->used;
+}
+
+/* Count a refused NVDA escape that is not an RM control. */
+static inline void osvgpu_nvesc_log_refused(osvgpu_nvesc_refused_log *log,
+                                            uint32_t id, uint32_t bytes)
+{
+    uint32_t i;
+
+    log->version = 1;
+    log->record_bytes = sizeof(log->records[0]);
+    ++log->total;
+    for (i = 0; i < log->used; ++i)
+        if (log->records[i].id == id && log->records[i].bytes == bytes) {
+            ++log->records[i].count;
+            return;
+        }
+    if (log->used == OSVGPU_NVESC_DISCOVER_ENTRIES)
+        return;
+    log->records[i].id = id;
+    log->records[i].bytes = bytes;
+    log->records[i].count = 1;
+    ++log->used;
+}
+
 /* The PROVISIONAL escape a well-formed packet carries (card #605): its id,
  * or 0 for any other packet, a wrong size or a bad header. Whether the
  * caller may have it accepted (a live virtual context) is the miniport's

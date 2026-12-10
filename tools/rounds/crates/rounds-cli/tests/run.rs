@@ -96,6 +96,19 @@ fn check_gate(wrong_digest: Option<&str>, card: &str) {
         for name in ["profiles.toml", "mk/trial-switches.mk"] {
             fs::copy(source.join(name), driver_src.join(name)).unwrap();
         }
+        // Profile switches may be declared in per-switch fragments
+        // (mk/trial-switches/<switch>.mk); the profile check reads them too.
+        fs::create_dir_all(driver_src.join("mk/trial-switches")).unwrap();
+        for entry in fs::read_dir(source.join("mk/trial-switches")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "mk") {
+                fs::copy(
+                    &path,
+                    driver_src.join("mk/trial-switches").join(path.file_name().unwrap()),
+                )
+                .unwrap();
+            }
+        }
         for name in FU554 {
             let filename = format!("{name}.test.toml");
             fs::copy(

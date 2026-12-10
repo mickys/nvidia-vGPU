@@ -121,6 +121,122 @@ static void replay_cuda_limit(osvgpu_wddm_device *device,
     CHECK(host_calls == calls && !locks && !mutex_depth);
 }
 
+#ifndef OSVGPU_TEST_EXPECT_DISCOVER
+#define OSVGPU_TEST_EXPECT_DISCOVER OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+#endif
+
+/* Card #607 discovery build: an RM control with no entry of ours, command
+ * `command`, `params_bytes` parameter bytes (0x11, 0x12, ...) and a packet
+ * of `bytes` bytes, from `device`/`context`. Answered: RM status 0 over a
+ * poison value, the parameters as sent, NT success and no unknown-escape
+ * count. Refused: the packet as received and STATUS_INVALID_PARAMETER, as in
+ * every build without the switch, counted as unknown when well-formed. */
+static void replay_discover(osvgpu_wddm_device *device, osvgpu_wddm_context *context,
+    ULONG command, ULONG params_bytes, ULONG bytes, BOOLEAN answered, BOOLEAN malformed)
+{
+    UCHAR packet[0x44 + 0x48], expected[sizeof(packet)];
+    DXGKARG_ESCAPE args = {0};
+    const LONG64 unknown = osvgpu_wddm_nvumd_unknown_escapes;
+    const ULONG calls = host_calls;
+    CHECK(bytes <= sizeof(packet));
+    memset(packet, 0, sizeof(packet));
+    osvgpu_nvesc_put32(packet, 0, OSVGPU_NVESC_MAGIC);
+    osvgpu_nvesc_put32(packet, 4, OSVGPU_NVESC_VERSION);
+    osvgpu_nvesc_put32(packet, 8, bytes);
+    osvgpu_nvesc_put32(packet, 0x0c, OSVGPU_NVESC_TAG);
+    osvgpu_nvesc_put32(packet, 0x10, 0x0500002b);
+    osvgpu_nvesc_put32(packet, 0x30, 0xff028010);
+    osvgpu_nvesc_put32(packet, 0x34, 0xff020010);
+    osvgpu_nvesc_put32(packet, 0x38, command);
+    osvgpu_nvesc_put32(packet, 0x3c, params_bytes);
+    osvgpu_nvesc_put32(packet, 0x40, 0xdeadbeefu);
+    for (ULONG i = 0x44; i < bytes; ++i)
+        packet[i] = (UCHAR)(0x11 + i - 0x44);
+    memcpy(expected, packet, sizeof(packet));
+    if (answered)
+        osvgpu_nvesc_put32(expected, 0x40, 0);
+    args.hDevice = device;
+    args.hContext = context;
+    args.pPrivateDriverData = packet;
+    args.PrivateDriverDataSize = bytes;
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) ==
+          (answered ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER));
+    CHECK(!memcmp(packet, expected, sizeof(packet)));
+    CHECK(osvgpu_wddm_nvumd_unknown_escapes == unknown + (!answered && !malformed));
+    CHECK(host_calls == calls && !locks && !mutex_depth);
+}
+
+static void virtual_discover_escapes(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
+    osvgpu_wddm_context *ca, osvgpu_wddm_context *plain)
+{
+    const BOOLEAN on = OSVGPU_TEST_EXPECT_NVUMD_SUBMIT && OSVGPU_TEST_EXPECT_DISCOVER;
+    puts("nvumd discovery: unknown RM controls");
+    /* Within the bound, the caller's own device, with or without its live
+     * virtual context: answered only with the switch. 0x00809908 twice, so
+     * the log counts it. */
+    replay_discover(da, NULL, 0x00809908, 1, 0x45, on, FALSE);
+    replay_discover(da, ca, 0x00809908, 1, 0x45, on, FALSE);
+    replay_discover(da, NULL, 0x20800101, 0x40, 0x84, on, FALSE);
+    replay_discover(da, NULL, 0x20800102, 0, 0x44, on, FALSE);
+    /* Refused in every build: oversized, an inconsistent size, no device,
+     * another process's context, an ordinary context, a known command. */
+    replay_discover(da, NULL, 0x20800103, 0x41, 0x85, FALSE, FALSE);
+    replay_discover(da, NULL, 0x20800104, 8, 0x48, FALSE, TRUE);
+    replay_discover(NULL, NULL, 0x20800105, 4, 0x48, FALSE, FALSE);
+    replay_discover(db, ca, 0x20800106, 4, 0x48, FALSE, FALSE);
+    replay_discover(da, plain, 0x20800107, 4, 0x48, FALSE, FALSE);
+    replay_discover(da, NULL, 0x20808159, 4, 0x48, FALSE, TRUE);
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    {
+        /* The log: three distinct controls in first-seen order. */
+        const osvgpu_nvesc_discovered_log *log = &exported_discovered;
+        printf("nvumd discovery: log total=%u used=%u first=0x%08x/0x%x/%u count=%u\n",
+               log->total, log->used, log->records[0].command,
+               log->records[0].params_bytes, log->records[0].object, log->records[0].count);
+        CHECK(log->version == 1 && log->record_bytes == 24 && log->total == 4 &&
+              log->used == 3 && discovered_exports == 4);
+        CHECK(log->records[0].command == 0x00809908 && log->records[0].object == 0xff020010 &&
+              log->records[0].params_bytes == 1 && log->records[0].count == 2 &&
+              log->records[0].first[0] == 0x11 && log->records[0].first[1] == 0);
+        CHECK(log->records[1].command == 0x20800101 && log->records[1].params_bytes == 0x40 &&
+              log->records[1].count == 1 && log->records[1].first[0] == 0x11 &&
+              log->records[1].first[7] == 0x18);
+        CHECK(log->records[2].command == 0x20800102 && log->records[2].params_bytes == 0 &&
+              log->records[2].first[0] == 0);
+    }
+    {
+        /* A refused escape that is not an RM control is logged and still
+         * refused; RM controls refused above are not in this log. */
+        UCHAR other[0x40] = {0};
+        DXGKARG_ESCAPE args = {0};
+        const ULONG before = exported_refused.total;
+        osvgpu_nvesc_put32(other, 0, OSVGPU_NVESC_MAGIC);
+        osvgpu_nvesc_put32(other, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(other, 8, sizeof(other));
+        osvgpu_nvesc_put32(other, 0x0c, OSVGPU_NVESC_TAG);
+        osvgpu_nvesc_put32(other, 0x10, 0x01000140);
+        args.hDevice = da;
+        args.pPrivateDriverData = other;
+        args.PrivateDriverDataSize = sizeof(other);
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == STATUS_INVALID_PARAMETER);
+        CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == STATUS_INVALID_PARAMETER);
+        ULONG i = 0;
+        while (i < exported_refused.used && exported_refused.records[i].id != 0x01000140)
+            ++i;
+        printf("nvumd discovery: refused log total=%u used=%u 0x01000140 count=%u\n",
+               exported_refused.total, exported_refused.used,
+               i < exported_refused.used ? exported_refused.records[i].count : 0);
+        CHECK(exported_refused.version == 1 && exported_refused.record_bytes == 12 &&
+              exported_refused.total == before + 2 && i < exported_refused.used &&
+              exported_refused.records[i].bytes == 0x40 &&
+              exported_refused.records[i].count == 2);
+        for (ULONG j = 0; j < exported_refused.used; ++j)
+            CHECK(exported_refused.records[j].id != 0x0500002b);
+    }
+#endif
+    puts("nvumd discovery passed");
+}
+
 static void virtual_provisional_escapes(void)
 {
     const NTSTATUS accepted = OSVGPU_TEST_EXPECT_NVESC_PROVISIONAL ?
@@ -207,7 +323,9 @@ static void virtual_provisional_escapes(void)
         replay_cuda_limit(NULL, NULL, 0x00809909, FALSE);
         replay_cuda_limit(db, ca, 0x00809909, FALSE);
         replay_cuda_limit(da, plain, 0x00809909, FALSE);
-        replay_cuda_limit(da, NULL, 0x00809908, FALSE);
+        /* The discovery build answers this one (virtual_discover_escapes). */
+        if (!(OSVGPU_TEST_EXPECT_NVUMD_SUBMIT && OSVGPU_TEST_EXPECT_DISCOVER))
+            replay_cuda_limit(da, NULL, 0x00809908, FALSE);
 #if OSVGPU_INTERNAL_VIRTUAL_FAULTS
         ++a->virtual_generation;
         replay_cuda_limit(da, ca, 0x00809909, FALSE);
@@ -220,6 +338,7 @@ static void virtual_provisional_escapes(void)
         CHECK(traced_value(L"NvUmdCudaLimitAnsweredTrace") ==
               (limit ? (3ull << 32 | 1u) : ~0ull));
     }
+    virtual_discover_escapes(da, db, ca, plain);
 
     /* Read when a virtual context goes: count << 32 | the first +0x1C, and
      * the first +0x30 | +0x34 << 32. */
