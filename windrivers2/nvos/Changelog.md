@@ -1,3 +1,17 @@
+## Desktop Duplication delivers new frames about every 450 ms on c02 (2026-12-10T10:05:32Z)
+
+Two c02 runs on older nvumd-discover artifact 8c344351 recorded AcquireNextFrame p50 of 454 ms and 445 ms and CopyResource p50 of about 63 ms and 66 ms, respectively. Desktop Duplication delivered a new frame about every 450 ms. End-to-end throughput was about 1.9 fps in both runs, well below the earlier 12.5 fps capture measurement. Both runs missed their throughput targets and logged zero new host Xids. Present and vsync behavior is under investigation. The cause remains unconfirmed.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-b26-647-run2/ and tmp/runs/spike594/601/evidence/partd-v3-c02-b41-647-pointer/, with the summaries in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## CUDA discovery UVM service and trace inventory merge (card #618) (2026-12-10T11:29:51+02:00)
+
+618/2 (97d06538) merged into main as 93e1d26f5 after acceptance by R618a and R618b. It adds the auto-start osvgpu-uvm service driver and a UVM trace inventory for CUDA discovery. Only nvumd-probe and nvumd-discover build and package the service driver. Native validation is pending.
+
+## 610/4 paired budget groups accepted, merge held (card #610) (2026-12-10)
+
+610/4 (0e0e7543) pairs the non-local and local budget groups behind OSVGPU_INTERNAL_NONLOCAL_BUDGET, enabled only in nvumd-discover. R610h and R610i accepted the candidate. The merge is held until an isolated guest run shows no bugcheck. The candidate remains unmerged and the native result is pending.
+
 ## CUDA paging replays and faster GPU VA invalidation merge (card #613) (2026-12-10T10:47:30+02:00)
 
 Main merge ff6b99259 integrates 613/3 (862bcda4, queue tree b79af80b), accepted by R613b.
