@@ -746,6 +746,18 @@ int main(void)
         puts("case nvumd kind 0x80 descriptor PASS");
     }
 
+    {
+        /* 609/4: fixed per-process alias slots, top 2 GiB below 1 TiB, clear
+         * of the library's range (max 0xFF_7FF0_0000) and of 2^40. */
+        if (osvgpu_nvumd_fixed_alias_va(0) != 0xFF80000000ull ||
+            osvgpu_nvumd_fixed_alias_va(0x1fff) != 0xFFFFFC0000ull ||
+            osvgpu_nvumd_fixed_alias_va(0x2001) != 0xFF80040000ull ||
+            osvgpu_nvumd_fixed_alias_va(0x1fff) + 0x40000ull > (1ull << 40) ||
+            osvgpu_nvumd_fixed_alias_va(0) <= 0xFF7FF00000ull)
+            return 1;
+        puts("case nvumd fixed alias slots PASS");
+    }
+
     puts("RESULT nvumd-escape builders PASS");
     return 0;
 }
