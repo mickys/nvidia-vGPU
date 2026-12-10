@@ -1,3 +1,13 @@
+## Experimental GL delta merges with an offline gate pass (card #625) (2026-12-10T15:30:40+02:00)
+
+Main deca1b698 merges #625/2, step 9 r3 (tree 574f2541), the GL delta on step 7. It adds a general integer-sampler path covering integer formats, textureSize, and GL_INT and GL_UNSIGNED_INT types.
+
+The miniport adds D3D11 compute texel-buffer support behind OSVGPU_INTERNAL_D3D11_COMPUTE, enabled only in the d3d11-gl-compute profile. R625b accepted the KMD changes.
+
+The experimental core context now advertises WGL_OSVGPU_experimental_context in place of WGL_ARB_create_context_profile. Its GL_VERSION string is "0.0 OSVGPU experimental core subset".
+
+The offline gate passed. Native validation is pending.
+
 ## Graphics and streaming stack merges with offline gate results (card #625) (2026-12-10T14:35:33+02:00)
 
 Main f40e52483 merges #625/1, step 7 r4 (tree 2e1d4382), a 574-file graphics and streaming stack. Narrow reviewer R625a accepted the KMD changes.

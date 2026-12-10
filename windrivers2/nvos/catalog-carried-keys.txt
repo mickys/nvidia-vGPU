@@ -88,6 +88,7 @@ WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
 WDDM	CUDA performance benchmark group P
 WDDM	CUDA suite groups A, B, C, D, E, F, G, and H
+WDDM	Experimental GL path and D3D11 compute texel buffers
 WDDM	FFmpeg software and hardware path qualification
 WDDM	Graphics UMD paths and functional tests
 WDDM	Graphics and streaming stack gate qualification
