@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 Part D run 4 passed overall on queue tree ddfe7924. cuCtxCreate and cuCtxDestroy both returned 0, the probe exited 0, and there were zero new host Xids. The two CUDA limit RM controls returned success. Compute and readback remain untested. cuda-compute remains blocked pending run 5 with the longer probe and partd-v2 kit, both awaiting review. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 4 passed CUDA context creation and destruction with zero new host Xids. Compute and readback remain untested. Run 5 uses nvumd-probe tree ddfe7924 and artifact cff585ef and awaits independent review of probe2 and the final partd-v2 kit hash. Queue 607/20 merged the separate nvumd-discover diagnostic profile as 512fb6f42. cuda-compute remains blocked. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
