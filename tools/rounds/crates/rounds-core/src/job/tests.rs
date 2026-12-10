@@ -5339,16 +5339,19 @@ fn cancel_is_serialized_with_the_end_decision() {
 }
 
 #[test]
-fn scheduler_held_for_forty_seconds_does_not_change_job_result() {
+fn scheduler_held_through_retry_does_not_change_job_result() {
     let fixture = Fixture::new();
     let state = State::open(&fixture.0).unwrap();
     let paths = JobPaths::new(&state, &fixture.1).unwrap();
-    let marker = state.path("checkpoint").unwrap();
+    let marker = state.path("short-end-wait").unwrap();
     let mut owner = checkpoint_child(&fixture, "job_child", "end-1-wait", &marker);
     wait_marker(&mut owner, &marker, "end-1-wait");
     let scheduler = state.lock("scheduler", LOCK_WAIT).unwrap();
     fs::write(marker.with_extension("resume"), b"").unwrap();
-    std::thread::sleep(Duration::from_secs(40));
+    // The former 40 s hold outlasted the 30 s production scheduler wait to force a Retry. "short-end-wait" sets
+    // the 100 ms fixture wait instead, and the lock is released only after the Retry is recorded, so the test
+    // still checks that end step 1 retries and never abandons the job.
+    wait_for_scheduler_retry(&paths);
     drop(scheduler);
     assert!(owner.0.wait().unwrap().success(), "job abandoned end step 1");
     let result = read_json::<Document>(&paths.run.join("result.json")).unwrap().unwrap();
@@ -5558,6 +5561,63 @@ fn cancel_at_step_boundary_keeps_quarantine_and_emits_one_event() {
             .count(),
         1
     );
+}
+
+#[test]
+fn serial_gate_replaces_its_reservation_and_releases_it_while_waiting() {
+    use crate::admission::{Decision, Recent, check_with};
+    let fixture = Fixture::new();
+    let state = State::open(&fixture.0).unwrap();
+    let gate_id = fixture.1.replacen("test-", "gate-", 1);
+    let mut doc = spec(&gate_id);
+    doc.kind = "gate".into();
+    let planned = doc.admission.planned;
+    let scheduler = state.scheduler().unwrap();
+    let _gate = scheduler.create_admitted(doc).unwrap();
+    let _peer = scheduler.create_admitted(spec(&fixture.1)).unwrap();
+    drop(scheduler);
+    let check = |busy| {
+        check_with(
+            &state,
+            &gate_id,
+            "manifests",
+            planned,
+            Some(&gate_id),
+            || Ok(Duration::MAX),
+            (
+                |_| {
+                    Ok(CpuSample {
+                        percent: busy,
+                        cpus: 10,
+                        ended: Instant::now(),
+                    })
+                },
+                |_, _| {
+                    Ok(Measurement {
+                        cpu_percent: busy,
+                        cpus: 10,
+                        total_memory: 100 * GIB,
+                        available_memory: 100 * GIB,
+                        free_bytes: 110 * GIB,
+                    })
+                },
+            ),
+        )
+        .unwrap()
+    };
+    // Two 4-CPU reservations plus five percent measured load fit exactly.
+    // The superseded 4-CPU reservation must not be added a second time.
+    for _ in 0..2 {
+        let Decision::Admitted(note) = check(5.0) else {
+            panic!("serial gate refused")
+        };
+        assert_eq!(note.recent_admitted, [fixture.1.as_str()]);
+        assert_eq!(Recent::read(&state).unwrap().bounds().len(), 2);
+    }
+    assert!(matches!(check(6.0), Decision::Wait("cpu")));
+    let left = Recent::read(&state).unwrap().bounds();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].0, fixture.1);
 }
 
 #[test]

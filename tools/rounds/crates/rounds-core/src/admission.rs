@@ -126,6 +126,10 @@ impl Recent {
             .collect()
     }
 
+    fn persist(&self, state: &State) -> io::Result<()> {
+        state.json(RECENT_PATH, self)
+    }
+
     /// Append under scheduler, then use this same list for later candidates in the pass.
     pub fn record(&mut self, state: &State, job_id: &str, step: &str, bounds: Bounds) -> io::Result<()> {
         self.entries.push(Entry {
@@ -134,7 +138,7 @@ impl Recent {
             at_utc: utc_now(),
             bounds,
         });
-        if let Err(error) = state.json(RECENT_PATH, self) {
+        if let Err(error) = self.persist(state) {
             self.entries.pop();
             return Err(error);
         }
@@ -144,7 +148,7 @@ impl Recent {
 
 /// Check and record a heavy step for an existing job.
 pub fn check(state: &State, job_id: &str, step: &str, planned: Bounds) -> io::Result<Decision> {
-    check_until(state, job_id, step, planned, || Ok(Duration::MAX))
+    check_until(state, job_id, step, planned, false, || Ok(Duration::MAX))
 }
 
 pub(crate) fn check_until(
@@ -152,6 +156,7 @@ pub(crate) fn check_until(
     job_id: &str,
     step: &str,
     planned: Bounds,
+    serial_gate: bool,
     remaining: impl Fn() -> io::Result<Duration>,
 ) -> io::Result<Decision> {
     check_with(
@@ -159,7 +164,7 @@ pub(crate) fn check_until(
         job_id,
         step,
         planned,
-        None,
+        serial_gate.then_some(job_id),
         remaining,
         (|budget| Measurement::sample_cpu_for(state, budget), Measurement::read),
     )
@@ -205,6 +210,14 @@ pub(crate) fn check_with(
         }
         let measured = read(state.tmp(), &cpu)?;
         let mut recent = Recent::read(state)?;
+        // A gate advances to a new suite only after the previous worker and
+        // its process group have finished. The scheduler lock makes handing
+        // its reservation over to the next suite atomic for other jobs.
+        let replace_gate = exclude_recent_job == Some(job_id) && job_id_kind(job_id) == Some("gate");
+        let old_len = recent.entries.len();
+        if replace_gate {
+            recent.entries.retain(|entry| entry.job_id != job_id);
+        }
         let mut reservations = recent.bounds();
         if let Some(excluded) = exclude_recent_job {
             reservations.retain(|(id, _)| id != excluded);
@@ -212,6 +225,11 @@ pub(crate) fn check_with(
         let (reason, admission) = measured.evaluate_with_reason(planned, &reservations, 0);
         budget()?;
         if let Some(reason) = reason {
+            // Peers may use the previous suite's capacity while this gate
+            // waits. A refusal creates no reservation for the next suite.
+            if recent.entries.len() != old_len {
+                recent.persist(state)?;
+            }
             return Ok(Decision::Wait(reason));
         }
         recent.record(state, job_id, step, planned)?;

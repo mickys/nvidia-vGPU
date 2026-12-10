@@ -1987,7 +1987,16 @@ impl<'a> Job<'a> {
         if self.check_cancel(step)? {
             return Ok(crate::admission::Decision::Cancelled);
         }
-        let check = || crate::admission::check_until(self.state, &self.record.spec.job_id, step, planned, &remaining);
+        let check = || {
+            crate::admission::check_until(
+                self.state,
+                &self.record.spec.job_id,
+                step,
+                planned,
+                self.record.spec.kind == "gate",
+                &remaining,
+            )
+        };
         #[cfg(not(test))]
         let decision = check()?;
         #[cfg(test)]

@@ -79,7 +79,7 @@ grammar! {
     toolchain_mesa_prepare => "toolchain mesa-prepare", option("mode", Choice(&["attach", "standalone", "full"]), true),
         option("out", Word, true), option("mesa", Word, true), option("vkd3d", Word, true), option("recipe", Word, true);
     gate => "gate", positional("tree", Word, true), option("base", Word, false), option("card", CARD, false),
-        option("suite", Words(1), false), flag("no-cache"), flag("no-wait");
+        option("suite", Words(1), false), flag("no-cache"), flag("no-step-cache"), flag("no-wait");
     submit => "submit", option("title", Text, true), option("card", CARD, false), option("path", Word, false);
     review => "review", positional("ref", Word, true), option("verdict", Choice(&["accepted", "changes"]), true),
         option("findings", Findings, true);

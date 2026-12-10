@@ -17,7 +17,7 @@ const COMMAND_HELP: &[&str] = &[
     #[cfg(target_os = "linux")]
     "rounds toolchain <import|verify|list>",
     #[cfg(target_os = "linux")]
-    "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]",
+    "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-step-cache] [--no-wait]",
     #[cfg(target_os = "linux")]
     "rounds submit --title <text> [--card <card>] [--path <work-clone>]",
     "rounds review <ref> --verdict accepted|changes --findings <file>",

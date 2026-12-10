@@ -680,9 +680,13 @@ fn sandbox_input(path: &Path, args: &[OsString]) -> io::Result<(Command, File)> 
         .iter()
         .position(|arg| arg == "--")
         .ok_or_else(|| invalid("missing bubblewrap command"))?;
-    for arg in &args[..separator] {
-        file.write_all(arg.as_bytes())?;
-        file.write_all(&[0])?;
+    {
+        let mut writer = io::BufWriter::new(&mut file);
+        for arg in &args[..separator] {
+            writer.write_all(arg.as_bytes())?;
+            writer.write_all(&[0])?;
+        }
+        writer.flush()?;
     }
     let mut command = Command::new("/usr/bin/bwrap");
     command.args(["--args", "0"]).args(&args[separator..]);
