@@ -1,3 +1,15 @@
+## CUDA suite reruns stop at guest shutdown on 610/2 (card #610) (2026-12-10T05:48:08Z)
+
+Native regression under investigation. The 610/2 CUDA reruns used nvumd-discover artifact 53b0f835 from queue tree 1098e67a, merged as 5aad030bf. The driver installed successfully on both c01 and c04, and both d3d12-device install checks passed.
+
+On December 10, c04 group B started cuda_suite_610 at 07:47:16 Bucharest time and c01 group A at 07:48:02. At the first poll, six seconds after each start, the guest was already down. Both stdout files were empty and neither run produced a sub-test result. Both host journal windows recorded zero new Xids.
+
+Bugcheck dump collection is in progress. Driver change 610/3 is in progress as a fix or revert. GPU-MMU builds from main 5aad030bf and later are on hold for the lanes pending that work. The default profile uses the GPU-MMU switch off and is outside this regression hold.
+
+The CUDA suite remains Partial at 34 of 39 distinct executed sub-tests passing on artifact 8c344351 across groups A–C. Group D’s separate cascade is recorded in its run entry. The 610/2 reruns add no sub-test results.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-6102-A/ and tmp/runs/spike594/601/evidence/partd-v3-c04-6102-B/ (install.txt, run-1/probe-poll.txt, run-1/probe-stdout.txt, and post.txt for each lane).
+
 ## GPU-MMU aperture budget and CUDA context teardown fix merged (card #610) (`5aad030bf`, 2026-12-10T07:40:08+02:00)
 
 Main merged queue 610/2 (commit 3927bd68, tree 1098e67a4195ce685605e3ba82b0aaeb03d64339) as 5aad030bf. Independent reviewer R610f accepted the narrow re-check after R610e returned 610/1 for an out-of-bounds read and a default-build change.
@@ -6,7 +18,7 @@ In GPU-MMU builds, the aperture now joins Windows’ non-local memory budget gro
 
 The prior offline replay predicts that five refusals become successes and all other statuses stay the same. R610f confirmed that prediction still applies after the two fixes. The replay was not rerun as part of the narrow re-check.
 
-The nvumd-discover artifact is 53b0f835. CUDA group A and B reruns were dispatched on c01 and c04, respectively. Native confirmation of the fixes is pending, and the CUDA suite remains Partial.
+The nvumd-discover artifact is 53b0f835. CUDA group A and B reruns were dispatched on c01 and c04, respectively. Both native reruns stopped when their guests shut off before producing any sub-test results. The regression is under investigation and the CUDA suite remains Partial.
 
 Retained evidence includes tmp/state/reviews/1098e67a4195ce685605e3ba82b0aaeb03d64339/1.json and the 53b0f835 artifact manifest.
 
