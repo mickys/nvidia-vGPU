@@ -193,7 +193,7 @@ static void virtual_discover_escapes(osvgpu_wddm_device *da, osvgpu_wddm_device 
         printf("nvumd discovery: log total=%u used=%u first=0x%08x/0x%x/%u count=%u\n",
                log->total, log->used, log->records[0].command,
                log->records[0].params_bytes, log->records[0].object, log->records[0].count);
-        CHECK(log->version == 1 && log->record_bytes == 24 && log->total == 4 &&
+        CHECK(log->version == 2 && log->record_bytes == 32 && log->total == 4 &&
               log->used == 3 && discovered_exports == 4);
         CHECK(log->records[0].command == 0x00809908 && log->records[0].object == 0xff020010 &&
               log->records[0].params_bytes == 1 && log->records[0].count == 2 &&
@@ -311,6 +311,85 @@ static uint32_t refused_count(uint32_t id, uint32_t bytes, NTSTATUS status, uint
 }
 #endif
 
+#ifndef OSVGPU_TEST_609_BLIND_ONLY
+#define OSVGPU_TEST_609_BLIND_ONLY 0
+#endif
+#ifndef OSVGPU_TEST_EXPECT_KIND80_609
+#define OSVGPU_TEST_EXPECT_KIND80_609 OSVGPU_NVUMD_ALLOC_KIND80_609
+#endif
+
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+/* CreateAllocation's admission of a 0x24E NVDA descriptor (the decision
+ * that refused run 9's call #216): admitted or not, with kind and size. The
+ * rest of CreateAllocation (backing, VidMm flags) is the kind-0x800 path and
+ * needs the memory manager, which this replay does not model. */
+static BOOLEAN kind80_admit(const UCHAR *desc, unsigned int *kind, unsigned long long *bytes)
+{
+    UCHAR before[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+    memcpy(before, desc, sizeof(before));
+    const BOOLEAN admitted = osvgpu_wddm_nvumd_alloc_admit(desc, kind, bytes);
+    CHECK(!memcmp(before, desc, sizeof(before)) && !locks && !mutex_depth);
+    return admitted;
+}
+
+/* Card #609 609/2: c02 run 9 call #216, the kind-0x80 descriptor (its
+ * nonzero bytes past the header; nvumd_alloc.h). Discovery build: admitted
+ * as one page (size GUESSED from the u32 at 0x30); malformed variants and
+ * the measured kinds as before. */
+static void virtual_kind80_allocation(void)
+{
+    static const struct { USHORT at; UCHAR value; } call216[] = {
+        {0x010, 0x80}, {0x014, 0x04}, {0x028, 0x72}, {0x031, 0x10}, {0x034, 0x10},
+        {0x06a, 0x10}, {0x06e, 0x01}, {0x072, 0x02}, {0x076, 0x02}, {0x07a, 0x02},
+        {0x08e, 0x01}, {0x09a, 0x01}, {0x0a0, 0xf0}, {0x0a1, 0x7f}, {0x0a2, 0xff},
+        {0x0b2, 0x03}, {0x0bb, 0x10}, {0x0be, 0x10}, {0x0c3, 0x10}, {0x0e6, 0x01},
+        {0x102, 0x09}, {0x107, 0x10}, {0x10c, 0x01}, {0x11a, 0x09}};
+    const BOOLEAN on = OSVGPU_TEST_EXPECT_NVUMD_SUBMIT && OSVGPU_TEST_EXPECT_KIND80_609;
+    static UCHAR desc[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+    unsigned int kind = 0;
+    unsigned long long bytes = 0;
+
+    memset(desc, 0, sizeof(desc));
+    osvgpu_nvesc_put32(desc, 0, OSVGPU_NVUMD_SIGNATURE);
+    osvgpu_nvesc_put32(desc, 4, OSVGPU_NVUMD_ALLOC_VERSION);
+    osvgpu_nvesc_put32(desc, 8, OSVGPU_NVUMD_ALLOC_DESC_BYTES);
+    osvgpu_nvesc_put32(desc, 0x0c, OSVGPU_NVUMD_REQUEST_TAG);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(call216); ++i)
+        desc[call216[i].at] = call216[i].value;
+    puts("nvumd 609: kind 0x80 allocation");
+    const BOOLEAN admitted = kind80_admit(desc, &kind, &bytes);
+    printf("nvumd 609: kind 0x80 admitted=%u kind 0x%x bytes 0x%llx refused-kind 0x%llx\n",
+           admitted, kind, bytes, traced_value(L"CreateAllocationNvumdRefusedKindTrace"));
+    CHECK(admitted == on);
+    if (on)
+        CHECK(kind == 0x80 && bytes == 0x1000);
+    else
+        CHECK(traced_value(L"CreateAllocationNvumdRefusedKindTrace") == 0x80);
+    /* Refused in every build: a measured size field set (a sized
+     * descriptor with an unknown kind bit), 0 or 64 KiB + 1 at 0x30, a size
+     * that is not whole pages, another kind. */
+    desc[0xc8] = 0x20;
+    CHECK(!kind80_admit(desc, &kind, &bytes));
+    desc[0xc8] = 0;
+    osvgpu_nvesc_put32(desc, 0x30, 0);
+    CHECK(!kind80_admit(desc, &kind, &bytes));
+    osvgpu_nvesc_put32(desc, 0x30, 0x10001);
+    CHECK(!kind80_admit(desc, &kind, &bytes));
+    osvgpu_nvesc_put32(desc, 0x30, 0x1800);
+    CHECK(!kind80_admit(desc, &kind, &bytes));
+    osvgpu_nvesc_put32(desc, 0x30, 0x1000);
+    desc[0x10] = 0x40;
+    CHECK(!kind80_admit(desc, &kind, &bytes) &&
+          traced_value(L"CreateAllocationNvumdRefusedKindTrace") == 0x40);
+    /* The measured device kind is unchanged: 2 MiB at 0xC6. */
+    memset(desc + 0x10, 0, sizeof(desc) - 0x10);
+    osvgpu_nvesc_put32(desc, 0x10, OSVGPU_NVUMD_ALLOC_KIND_DEVICE);
+    desc[0xc8] = 0x20;
+    CHECK(kind80_admit(desc, &kind, &bytes) && kind == 0x800 && bytes == 0x200000);
+    puts("nvumd 609: kind 0x80 passed");
+}
+#endif
+
 /* Card #609: 0x05000024 (RM control, NVOS54 parameter pointer) and
  * 0x0100000F (answered blind) in the discovery build. */
 static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
@@ -326,6 +405,10 @@ static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
 
     for (ULONG i = 0; i < sizeof(nvumd_user_params); ++i)
         nvumd_user_params[i] = (UCHAR)(0x21 + i);
+    (void)db; (void)plain; (void)user; (void)found; (void)packet;
+#if !OSVGPU_TEST_609_BLIND_ONLY
+    /* Skipped only by the blind revert control, so that the blind cases
+     * below must fail on their own (R609d). */
     puts("nvumd 609: pointer form");
     /* #214 as sent: unknown 0x00809908, 0x10 bytes, the caller's device with
      * and without its live virtual context. Discovery answer: RM status 0,
@@ -360,7 +443,8 @@ static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
         CHECK(i < exported_discovered.used && exported_discovered.records[i].count == 2 &&
               exported_discovered.records[i].params_bytes == 0x10 &&
               exported_discovered.records[i].first[0] == 0x21 &&
-              exported_discovered.records[i].first[7] == 0x28);
+              exported_discovered.records[i].first[7] == 0x28 &&
+              exported_discovered.records[i].first[15] == 0x30);
     }
 
     puts("nvumd 609: pointer form refusals");
@@ -431,6 +515,7 @@ static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
               (on ? 12u : 17u) + kernel_case);
         CHECK(refused_count(0x05000024, 0x58, bad, 0) == 1);
     }
+#endif
 
     puts("nvumd 609: 0x0100000f answered blind");
     {
@@ -476,6 +561,8 @@ static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
               (on ? 2u : 0u));
         CHECK(refused_count(0x0100000f, 0x318, bad, 0) >= 1);
     }
+    puts("nvumd 609: blind passed");
+    virtual_kind80_allocation();
     puts("nvumd 609 passed");
 #else
     (void)da; (void)db; (void)ca; (void)plain;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <stdio.h>
 #include "osvgpu/nvumd_escape.h"
+#include "osvgpu/nvumd_alloc.h"
 #ifndef _WIN32
 #include "nvumd_geometry_fixture.h"
 #endif
@@ -500,7 +501,7 @@ int main(void)
         osvgpu_nvesc_log_discovered(&found, rm, 0x48);
         rm[0x44] = 0xff;
         osvgpu_nvesc_log_discovered(&found, rm, 0x48);
-        if (found.version != 1 || found.record_bytes != 24 || found.total != 2 ||
+        if (found.version != 2 || found.record_bytes != 32 || found.total != 2 ||
             found.used != 1 || found.records[0].command != 0x20800101 ||
             found.records[0].object != 0xff020010 || found.records[0].params_bytes != 4 ||
             found.records[0].count != 2 || found.records[0].first[0] != 0xa0 ||
@@ -510,14 +511,31 @@ int main(void)
         osvgpu_nvesc_put32(rm, 0x3c, 8);
         osvgpu_nvesc_log_discovered(&found, rm, 0x4c);
         if (found.used != 2 || found.records[1].params_bytes != 8 ||
-            found.records[1].first[0] != 0xff || found.records[1].first[7] != 0xa7)
+            found.records[1].first[0] != 0xff || found.records[1].first[7] != 0xa7 ||
+            found.records[1].first[8] != 0)
             return 1;
+        /* Card #609 609/2: 16 parameter bytes are kept (0x00809908 sends
+         * 0x10); a larger control keeps its first 16. */
+        for (uint32_t i = 0; i < 0x18; ++i)
+            rm[0x44 + i] = (uint8_t)(0xb0 + i);
+        osvgpu_nvesc_put32(rm, 8, 0x54);
+        osvgpu_nvesc_put32(rm, 0x3c, 0x10);
+        osvgpu_nvesc_log_discovered(&found, rm, 0x54);
+        osvgpu_nvesc_put32(rm, 8, 0x5c);
+        osvgpu_nvesc_put32(rm, 0x3c, 0x18);
+        osvgpu_nvesc_log_discovered(&found, rm, 0x5c);
+        if (found.used != 4 || found.records[2].params_bytes != 0x10 ||
+            found.records[2].first[0] != 0xb0 || found.records[2].first[15] != 0xbf ||
+            found.records[3].params_bytes != 0x18 || found.records[3].first[15] != 0xbf)
+            return 1;
+        osvgpu_nvesc_put32(rm, 8, 0x4c);
+        osvgpu_nvesc_put32(rm, 0x3c, 8);
         for (uint32_t i = 0; i < 40; ++i) {
             osvgpu_nvesc_put32(rm, 0x38, 0x20810000 + i);
             osvgpu_nvesc_log_discovered(&found, rm, 0x4c);
         }
-        if (found.used != 32 || found.total != 43 ||
-            found.records[31].command != 0x20810000 + 29 || found.records[31].count != 1)
+        if (found.used != 32 || found.total != 45 ||
+            found.records[31].command != 0x20810000 + 27 || found.records[31].count != 1)
             return 1;
 
         static osvgpu_nvesc_refused_log refused;
@@ -638,6 +656,66 @@ int main(void)
             blind[0x30] != 0 || blind[0x31b] != 0)
             return 1;
         puts("case nvumd blind 0x0100000f PASS");
+    }
+
+    {
+        /* Card #609 609/2: c02 run 9 call #216, the kind-0x80 descriptor.
+         * The trace holds its first 0x200 bytes; these are their nonzero
+         * bytes after the header, the rest up to 0x24E is 0 here. */
+        static const struct { uint16_t at; uint8_t value; } call216[] = {
+            {0x010, 0x80}, {0x014, 0x04}, {0x028, 0x72}, {0x031, 0x10}, {0x034, 0x10},
+            {0x06a, 0x10}, {0x06e, 0x01}, {0x072, 0x02}, {0x076, 0x02}, {0x07a, 0x02},
+            {0x08e, 0x01}, {0x09a, 0x01}, {0x0a0, 0xf0}, {0x0a1, 0x7f}, {0x0a2, 0xff},
+            {0x0b2, 0x03}, {0x0bb, 0x10}, {0x0be, 0x10}, {0x0c3, 0x10}, {0x0e6, 0x01},
+            {0x102, 0x09}, {0x107, 0x10}, {0x10c, 0x01}, {0x11a, 0x09}};
+        static uint8_t d[OSVGPU_NVUMD_ALLOC_DESC_BYTES];
+        unsigned int kind = 0;
+        unsigned long long size = 0;
+
+        memset(d, 0, sizeof(d));
+        osvgpu_nvesc_put32(d, 0, OSVGPU_NVUMD_SIGNATURE);
+        osvgpu_nvesc_put32(d, 4, OSVGPU_NVUMD_ALLOC_VERSION);
+        osvgpu_nvesc_put32(d, 8, OSVGPU_NVUMD_ALLOC_DESC_BYTES);
+        osvgpu_nvesc_put32(d, 0x0c, OSVGPU_NVUMD_REQUEST_TAG);
+        for (uint32_t i = 0; i < sizeof(call216) / sizeof(call216[0]); ++i)
+            d[call216[i].at] = call216[i].value;
+        /* The measured kinds' parser refuses it, having read the kind; the
+         * kind-0x80 parser reads 0x1000 from the u32 at 0x30. */
+        if (osvgpu_nvumd_alloc_parse(d, sizeof(d), &kind, &size) == 0 || kind != 0x80 ||
+            osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size) || size != 0x1000)
+            return 1;
+        /* Refused: a bad header, another size, another kind, a size field
+         * of the measured kinds set (0xC6 or 0x10E), 0 or more than 64 KiB
+         * at 0x30. Accepted: exactly 64 KiB. */
+        d[0x0c] ^= 1;
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        d[0x0c] ^= 1;
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d) - 1, &size) ||
+            !osvgpu_nvumd_alloc_parse_kind80(NULL, sizeof(d), &size))
+            return 1;
+        d[0x10] = 0x81;
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        d[0x10] = 0x80;
+        d[0xc8] = 0x20;
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        d[0xc8] = 0;
+        d[0x115] = 1;
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        d[0x115] = 0;
+        osvgpu_nvesc_put32(d, 0x30, 0);
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        osvgpu_nvesc_put32(d, 0x30, 0x10001);
+        if (!osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size))
+            return 1;
+        osvgpu_nvesc_put32(d, 0x30, 0x10000);
+        if (osvgpu_nvumd_alloc_parse_kind80(d, sizeof(d), &size) || size != 0x10000)
+            return 1;
+        puts("case nvumd kind 0x80 descriptor PASS");
     }
 
     puts("RESULT nvumd-escape builders PASS");

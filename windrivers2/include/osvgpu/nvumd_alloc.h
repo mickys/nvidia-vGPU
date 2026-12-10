@@ -55,4 +55,51 @@ static __inline int osvgpu_nvumd_alloc_parse(const unsigned char *desc, unsigned
     return 0;
 }
 
+/* Card #609, PROVISIONAL and behaviour-derived; used only in the discovery
+ * build (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER). c02 run 9 call #216
+ * (partd-v2-run9-nvenc): inside nvEncOpenEncodeSessionEx the library asked
+ * for one allocation with CreateResource, no pSystemMem, and a 0x24E
+ * descriptor of kind 0x80. That is the only kind-0x80 descriptor in our
+ * evidence, and it does not follow the measured rules of the two kinds
+ * above (#596 FINDINGS):
+ * - both size fields are 0: u64 0xC6 and u64 0x10E;
+ * - 0x28 = 0x72 (else 0x42); 0xB2 = 3 (else 2); 0xC4, 0x108 and 0x1D0 = 0
+ *   (else 0x20);
+ * - u64 0x96 / 0x9E hold a range, 0x1_0000_0000 .. 0xFF_7FF0_0000 inclusive,
+ *   where the fixed-VA buffers carry start and end;
+ * - the one byte count present is the u32 at 0x30 = 0x1000, which is 0 in
+ *   every accepted descriptor (the u32 at 0x34 = 0x10).
+ * So the size is a GUESS: the u32 at 0x30. It is admitted only in exactly
+ * that shape: kind 0x80, both measured size fields 0, a nonzero u32 at 0x30
+ * of at most 64 KiB. Its pages are the driver's, as for kind 0x800. */
+#define OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80 0x00000080u
+#define OSVGPU_NVUMD_ALLOC_KIND80_SIZE_OFFSET 0x30u
+#define OSVGPU_NVUMD_ALLOC_SIZE2_OFFSET 0x10Eu
+#define OSVGPU_NVUMD_ALLOC_KIND80_MAX_BYTES 0x10000u
+#ifndef OSVGPU_NVUMD_ALLOC_KIND80_609
+#define OSVGPU_NVUMD_ALLOC_KIND80_609 1 /* 0 only in the revert control */
+#endif
+
+static __inline int osvgpu_nvumd_alloc_parse_kind80(const unsigned char *desc, unsigned int bytes,
+                                                    unsigned long long *size)
+{
+    unsigned int kind = 0, i;
+    unsigned long long ignored = 0, value = 0;
+
+    /* The common check fails on the kind, by design; it sets the kind only
+     * once the header (signature, version, size, tag) has passed. */
+    if (osvgpu_nvumd_alloc_parse(desc, bytes, &kind, &ignored) == 0 ||
+        kind != OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80)
+        return 1;
+    for (i = 0; i < 8; ++i)
+        if (desc[OSVGPU_NVUMD_ALLOC_SIZE_OFFSET + i] || desc[OSVGPU_NVUMD_ALLOC_SIZE2_OFFSET + i])
+            return 1;
+    for (i = 4; i-- > 0;)
+        value = value << 8 | desc[OSVGPU_NVUMD_ALLOC_KIND80_SIZE_OFFSET + i];
+    if (value == 0 || value > OSVGPU_NVUMD_ALLOC_KIND80_MAX_BYTES)
+        return 1;
+    *size = value;
+    return 0;
+}
+
 #endif
