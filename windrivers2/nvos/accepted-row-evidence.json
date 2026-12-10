@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 Part D run 4 passed CUDA context creation and destruction with zero new host Xids. Compute and readback remain untested. Run 5 uses nvumd-probe tree ddfe7924 and artifact cff585ef and awaits independent review of probe2 and the final partd-v2 kit hash. Queue 607/20 merged the separate nvumd-discover diagnostic profile as 512fb6f42. cuda-compute remains blocked. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 4 passed CUDA context creation and destruction with zero new host Xids. Independent reviewer R607k11 accepted the corrected partd-v2 kit and compute probe. One c02 run 5 was admitted on nvumd-probe tree ddfe7924 with artifact cff585ef. It will test module load, kernel launch, readback, and cleanup. cuda-compute remains blocked pending the run-5 result. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
@@ -8118,7 +8118,7 @@
           "nvumd-probe context lifecycle passed on c02, compute and readback pending",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-607-partd-run4"
+          "./evidence.html#nvos-607-partd-run5-admission"
         ]
       }
     },
