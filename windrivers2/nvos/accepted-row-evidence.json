@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "Native qualification for #609 has yet to start. R609p returned the CUDA-device NVENC probe for stronger bitstream checks and driver-discovery logging. The staged NVIDIA 539.72 DLL is available. An nvenc kit probe kind and its review are pending.",
+      "description": "The rebuilt NVENC probe and partd-v2 kit passed independent review. One c02 discovery run was admitted on nvumd-discover tree 373bb8b2 with artifact 8b4fc24a. An offline bitstream decode is required, and hardware qualification also needs patterned input with a PSNR check and kernel-side encoder-submit evidence. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "Native run pending, probe and kit review",
+          "nvumd-discover only, c02 run 6 admitted",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-609-first-nvenc-session"
+          "./evidence.html#nvos-609-discovery-admission"
         ]
       }
     }
