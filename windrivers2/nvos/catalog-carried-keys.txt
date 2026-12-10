@@ -11,6 +11,7 @@ Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
 DXGI	Desktop duplication capture pattern qualification
+Media Foundation	Live H.264 streaming with software encoder
 NVDEC	NVIDIA cuvid hardware decode qualification
 NVENC	First NVENC session on osvgpu
 OpenCL	NVIDIA OpenCL platform enumeration
@@ -62,6 +63,7 @@ WDDM	C7B5 copy-engine bind on WDDM virtual channels
 WDDM	CUDA compute test with pinned NVIDIA fixture
 WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
+WDDM	CUDA performance benchmark group P
 WDDM	CUDA suite groups A, B, C, and D
 WDDM	FFmpeg software and hardware path qualification
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU

@@ -8297,6 +8297,38 @@
           "./evidence.html#nvos-ay-ffmpeg-run1"
         ]
       }
+    },
+    {
+      "api": "WDDM",
+      "name": "CUDA performance benchmark group P",
+      "description": "Group P passed natively on c01 (15 pass, zero failures, one skip, 1775 packets accepted). Host↔device copies were about 0.9–1.0 GiB/s for 8–32 MiB transfers, and device-to-device reached 2.5 GiB/s. Median launch plus synchronization took 218 µs and the submit rate was about 468000 launches/s. Slow cuMemFree remains a performance gap: 33.5 ms for 64 KiB and 284 ms for 16 MiB. The kit’s zero-allocation criterion caused its overall FAIL.",
+      "carry": {
+        "after": null,
+        "order": 21,
+        "fields": [
+          "Native pass",
+          "nvumd-discover, c01 benchmark run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ba-cuda-benchmark-p"
+        ]
+      }
+    },
+    {
+      "api": "Media Foundation",
+      "name": "Live H.264 streaming with software encoder",
+      "description": "c02 initialized desktop capture and the Microsoft H.264 encoder MFT, and captured a first frame. The guest TCP connection to the receiver on edi timed out with Winsock 10060. The end-to-end stream failed at the network path.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c02 run 1, network path timeout",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ba-h264-software-stream"
+        ]
+      }
     }
   ]
 }

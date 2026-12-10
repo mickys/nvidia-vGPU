@@ -1,3 +1,23 @@
+## Software H.264 stream fails at the network connection (card #620) (2026-12-10T05:34:59Z)
+
+On c02 with nvumd-discover artifact 9b35bea3, desktop capture and the Microsoft H.264 encoder MFT initialized. Capture returned a first frame, and the setup calls succeeded through Winsock initialization and address resolution.
+
+The guest TCP connect to the receiver on edi timed out (Winsock 10060). The stream verdict is FAIL (network path). The timeout occurred after capture and encoder initialization had succeeded. The host logged zero new Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-620-stream/.
+
+## CUDA benchmark group P passes natively (card #618) (2026-12-10T05:32:57Z)
+
+On c01 with nvumd-discover artifact 8c344351, group P reported RESULT cuda suite PASS with 15 passes, zero failures, and one skip. The driver accepted 1775 packets and the host logged zero new Xids.
+
+Host-to-device and device-to-host copies measured about 0.9–1.0 GiB/s for 8–32 MiB transfers. Device-to-device reached 2.5 GiB/s. Median launch plus synchronization took 218 µs, and the probe measured a submit rate of about 468000 launches per second.
+
+Allocation release is a performance gap. Median cuMemFree took 33.5 ms for 64 KiB and 284 ms for 16 MiB.
+
+The kit reported overall FAIL solely because criterion (a) treats zero CreateAllocation calls as a failure. The driver refused zero allocations. As in the stencil retest, the kit criterion explains the discrepancy with the native benchmark PASS.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-618-P-run1/.
+
 ## CUVID context creation succeeds and decoder caps fail (card #616) (2026-12-10T05:31:12Z)
 
 The rebuilt cuvid_trace_616.exe creates the CUDA context before loading CUVID. cuCtxCreate_v2 returned 0. All three cuvidGetDecoderCaps calls returned 2, so the decode test failed. NVDEC remains Failing.
