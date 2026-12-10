@@ -1,0 +1,24 @@
+schema = 1
+name = "vidmem-budget-636"
+program = "vidmem_budget_636.exe"
+profile = "nvumd-discover"
+support_files = []
+session = "system"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 10
+risk = "kernel-submit"
+judged = [
+    '^RESULT vidmem_budget_636 group=local status=0x00000000 budget=[1-9][0-9]* usage=',
+    '^RESULT vidmem_budget_636 group=nonlocal status=0x00000000 budget=[1-9][0-9]* usage=',
+    '^RESULT vidmem_budget_636 PASS$',
+]
+cards = [610, 636]
+cold = true
+steps = []
+collectors = []

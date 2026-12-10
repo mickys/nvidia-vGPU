@@ -80,6 +80,8 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "edge-gpu-trace",
     // Edge GPU-process start repro awaiting its first native capture on card #586.
     "d3d11-dcomp-device",
+    // Nonlocal budget probe awaiting its first isolated native run on card #610.
+    "vidmem-budget-636",
 ];
 
 const RECORDINGS: &[Recording] = &[

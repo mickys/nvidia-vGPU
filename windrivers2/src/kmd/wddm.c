@@ -1075,6 +1075,9 @@ typedef struct osvgpu_wddm_adapter {
     ULONG gpuva_error_gpget;      /* the head's GP_GET then */
 #endif
     ULONG gpuva_virtual_refusal; /* the last refusal's reason */
+    /* 609/4: the last fixed per-process alias and the host's answer. */
+    ULONGLONG nvumd_fixed_alias_va;
+    ULONG nvumd_fixed_alias_status;
     /* PROVISIONAL escapes accepted (card #605), [0] 0x0200001E and
      * [1] 0x01000021: how many, and the first one's words at +0x1C, +0x30
      * and +0x34 (read when a virtual context goes). */
@@ -4245,25 +4248,37 @@ static NTSTATUS osvgpu_wddm_free_rm_object(osvgpu_wddm_adapter *adapter,
     return osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_FREE, OSVGPU_FREE_MESSAGE, sequence);
 }
 
+/* `fixed` 0: the host places the alias; else it is reserved there (609/4). */
 static NTSTATUS osvgpu_wddm_map_compute_alias_chunks(osvgpu_wddm_adapter *adapter,
-    ULONG vas, ULONG backing, ULONG alias, ULONGLONG bytes, ULONGLONG *va, const ULONG *extra)
+    ULONG vas, ULONG backing, ULONG alias, ULONGLONG bytes, ULONGLONG fixed,
+    ULONGLONG *va, const ULONG *extra)
 {
     const osvgpu_alloc_virtmem memory = {
         .h_client = 0xc1d00001u, .h_device = 0xc1d10001u, .h_vaspace = vas,
-        .h_memory = alias, .flags = OSVGPU_VIRT_FLAGS, .attr = OSVGPU_VIRT_ATTR,
-        .size = bytes,
+        .h_memory = alias,
+        .flags = OSVGPU_VIRT_FLAGS | (fixed ? OSVGPU_VIRT_FIXED_ADDRESS : 0u),
+        .attr = OSVGPU_VIRT_ATTR, .size = bytes,
     };
     ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
-    if (osvgpu_encode_alloc_virtmem_range_isolated(adapter->message_page,
-            PAGE_SIZE, &memory, sequence) != OSVGPU_OK)
+    if ((fixed ? osvgpu_encode_alloc_virtmem_fixed_isolated(adapter->message_page,
+                     PAGE_SIZE, &memory, fixed, sequence) :
+                 osvgpu_encode_alloc_virtmem_range_isolated(adapter->message_page,
+                     PAGE_SIZE, &memory, sequence)) != OSVGPU_OK)
         return STATUS_DATA_ERROR;
     KeMemoryBarrier();
     NTSTATUS status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_VIRTMEM,
         OSVGPU_VIRTMEM_MESSAGE, sequence);
+#if OSVGPU_INTERNAL_GPUMMU
+    if (fixed) {
+        /* Trace only (609/4), recorded at context destroy. */
+        adapter->nvumd_fixed_alias_va = fixed;
+        adapter->nvumd_fixed_alias_status = (ULONG)status;
+    }
+#endif
     if (!NT_SUCCESS(status))
         return status;
-    const ULONGLONG base = *(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
-        OSVGPU_RPC_HEADER_BYTES + 0x40);
+    const ULONGLONG base = fixed ? fixed : *(volatile ULONGLONG *)
+        ((PUCHAR)adapter->message_page + OSVGPU_RPC_HEADER_BYTES + 0x40);
     sequence = osvgpu_wddm_next_rpc_sequence(adapter);
     if (!osvgpu_ada_compute_windows_exclude(base, bytes))
         status = STATUS_CONFLICTING_ADDRESSES;
@@ -4296,9 +4311,11 @@ static NTSTATUS osvgpu_wddm_map_compute_alias_chunks(osvgpu_wddm_adapter *adapte
 }
 
 static NTSTATUS osvgpu_wddm_map_compute_alias(osvgpu_wddm_adapter *adapter,
-    ULONG vas, ULONG backing, ULONG alias, ULONGLONG bytes, ULONGLONG *va)
+    ULONG vas, ULONG backing, ULONG alias, ULONGLONG bytes, ULONGLONG fixed,
+    ULONGLONG *va)
 {
-    return osvgpu_wddm_map_compute_alias_chunks(adapter, vas, backing, alias, bytes, va, NULL);
+    return osvgpu_wddm_map_compute_alias_chunks(adapter, vas, backing, alias, bytes,
+        fixed, va, NULL);
 }
 
 #if OSVGPU_INTERNAL_GPUMMU
@@ -4441,6 +4458,14 @@ static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
 #endif
 #endif
 
+/* 609/4: per-process channel pages at fixed addresses (nvumd_alloc.h),
+ * discovery build only. */
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVUMD_FIXED_ALIAS_609
+#define OSVGPU_WDDM_FIXED_ALIAS(handle) osvgpu_nvumd_fixed_alias_va(handle)
+#else
+#define OSVGPU_WDDM_FIXED_ALIAS(handle) 0ull
+#endif
+
 static NTSTATUS osvgpu_wddm_setup_compute_state(
     osvgpu_wddm_adapter *adapter, osvgpu_wddm_compute_channel *state)
 {
@@ -4503,6 +4528,7 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
     if (state->stage == 2) {
         status = isolated ? osvgpu_wddm_map_compute_alias(adapter, state->vas_handle,
             state->gpfifo_handle, state->gpfifo_virtual_handle, PAGE_SIZE,
+            OSVGPU_WDDM_FIXED_ALIAS(state->gpfifo_virtual_handle),
             &state->gpfifo_gpu_va) : osvgpu_wddm_map_dynamic_system_page(adapter,
             state->gpfifo_handle,
             state->gpfifo_virtual_handle,
@@ -4521,6 +4547,7 @@ static NTSTATUS osvgpu_wddm_setup_compute_state(
     if (state->stage == 4) {
         status = isolated ? osvgpu_wddm_map_compute_alias(adapter, state->vas_handle,
             state->push_handle, state->push_virtual_handle, PAGE_SIZE,
+            OSVGPU_WDDM_FIXED_ALIAS(state->push_virtual_handle),
             &state->push_gpu_va) : osvgpu_wddm_map_dynamic_system_page(adapter,
             state->push_handle, state->push_virtual_handle,
             &state->push_gpu_va);
@@ -7966,7 +7993,9 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
              * guest within 6 s of the suite starting (partd-v3-c04-6102-B,
              * partd-v3-c01-6102-A), so it is reverted until the cause is
              * known. cuMemAllocHost keeps failing with OUT_OF_MEMORY (the
-             * non-local budget reads 0). */
+             * non-local budget reads 0). Exception: OSVGPU_INTERNAL_NONLOCAL_BUDGET
+             * (card #594, A03 r4) sets both budget groups below, with
+             * non-zero sizes and commit limits, for one isolated trial. */
             aperture->BaseAddress.QuadPart = OSVGPU_APERTURE_BASE;
             aperture->CpuTranslatedAddress.QuadPart = 0;
             aperture->Size = OSVGPU_APERTURE_SIZE;
@@ -7976,10 +8005,21 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             local_memory->Flags.CpuVisible = FALSE;
             local_memory->Flags.CacheCoherent = FALSE;
             local_memory->Flags.DirectFlip = FALSE;
+#if OSVGPU_INTERNAL_NONLOCAL_BUDGET
+            /* Describe both process residency pools together. */
+            aperture->Flags.NonLocalBudgetGroup = TRUE;
+            local_memory->Flags.LocalBudgetGroup = TRUE;
+#endif
             local_memory->BaseAddress.QuadPart = 0;
             local_memory->CpuTranslatedAddress.QuadPart = 0;
             local_memory->Size = framebuffer_bytes;
+#if OSVGPU_INTERNAL_NONLOCAL_BUDGET
+            /* VidMm uses Size for a memory segment. Fill both capacity
+             * fields consistently when advertising explicit budgets. */
+            local_memory->CommitLimit = local_memory->Size;
+#else
             local_memory->CommitLimit = 0;
+#endif
             local_memory->SystemMemoryEndAddress = 0;
             out->NbSegment = 2;
             out->PagingBufferSegmentId = OSVGPU_APERTURE_SEGMENT_ID;
@@ -11619,7 +11659,7 @@ static NTSTATUS osvgpu_wddm_get_compute_alias(osvgpu_wddm_process *process,
 #endif
     NTSTATUS status = osvgpu_wddm_map_compute_alias_chunks(adapter,
         process->compute.vas_handle, allocation->memory_handle, handle,
-        allocation->desc.allocation_bytes, &allocation->compute_alias_va, extra);
+        allocation->desc.allocation_bytes, 0, &allocation->compute_alias_va, extra);
     if (NT_SUCCESS(status))
         allocation->compute_alias_handle = handle;
     return status;
@@ -11770,7 +11810,9 @@ static NTSTATUS osvgpu_wddm_nvumd_close_connections(osvgpu_wddm_process *process
     KeReleaseSpinLock(&adapter->graphics_submit_lock, old_irql);
     while (NT_SUCCESS(status) && block->count != 0) {
         osvgpu_wddm_compute_channel *state = &block->extra[block->count - 1u];
-        if (state->stage != 0)
+        /* USERD backing is allocated before the first registration RPC.
+         * Its refusal leaves stage zero with a guest page still owned. */
+        if (state->stage != 0 || state->userd_page != NULL)
             status = osvgpu_wddm_destroy_channel(process, state);
         if (NT_SUCCESS(status))
             --block->count;
@@ -13601,6 +13643,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
                                  adapter->gpuva_virtual_refusals);
         osvgpu_wddm_record_qword(L"GpuVaVirtualRefusalTrace",
                                  adapter->gpuva_virtual_refusal);
+        osvgpu_wddm_record_qword(L"NvUmdFixedAliasVaTrace",
+                                 adapter->nvumd_fixed_alias_va);
+        osvgpu_wddm_record_qword(L"NvUmdFixedAliasStatusTrace",
+                                 adapter->nvumd_fixed_alias_status);
         /* Card #605, per PROVISIONAL escape: count << 32 | the first
          * request's +0x1C; its +0x30 | +0x34 << 32. */
         osvgpu_wddm_record_qword(L"NvUmdEscape0200001ETrace",

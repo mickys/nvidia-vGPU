@@ -334,6 +334,12 @@ static void virtual_connections(void)
     const ULONG pages = pages_used(), objects = objects_live();
     const ULONG handles_held = adapter.gpuva_handles;
     osvgpu_wddm_context *failed = (osvgpu_wddm_context *)1;
+    /* The guest owns the first control page before host registration. */
+    connections_blob(1);
+    host_refuse_function = OSVGPU_FN_ALLOC_MEMORY;
+    CHECK(open_connections_context(device, &failed) == STATUS_NO_MEMORY &&
+          failed == NULL && host_refuse_function == 0);
+    CHECK(pages_used() == pages && objects_live() == objects);
     connections_blob(7);
     host_refuse_function = OSVGPU_FN_ALLOC_CHANNEL_DMA;
     host_refuse_skip = 3;

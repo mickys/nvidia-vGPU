@@ -275,5 +275,6 @@ test_wddm_virtual_nvumd_revert.exe
 test_wddm_virtual_probe.exe
 test_wddm_virtual_trace_replay.exe
 test_wgl_resize_exit.exe
+vidmem_budget_636.exe
 wgc-capture.exe
 wow64/osvgpu-wow64-probe.exe

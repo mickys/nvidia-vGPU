@@ -300,6 +300,28 @@ static NTSTATUS osvgpu_gpuva_update(osvgpu_gpuva_space *space,
 
         if (covered > count - done)
             covered = count - done;
+#if OSVGPU_INTERNAL_FAST_FREE
+        /* A repeated invalid PTE removes every run in the full units it
+         * covers. Run heads never cross a unit boundary. */
+        if (page == first && covered == OSVGPU_GPUVA_UNIT_PAGES && repeat &&
+            (!entries[0].Valid || entries[0].Zero)) {
+            ULONG pages = OSVGPU_GPUVA_REGION_PAGES - page;
+            if (pages > count - done)
+                pages = count - done;
+            pages -= pages % OSVGPU_GPUVA_UNIT_PAGES;
+            done += pages;
+            if (region == NULL)
+                continue;
+            for (i = page; i < page + pages; ++i) {
+                if (region->memory[i] == 0)
+                    continue;
+                status = osvgpu_gpuva_unmap_run(space, region, i);
+                if (!NT_SUCCESS(status))
+                    goto failed;
+            }
+            goto release_empty_region;
+        }
+#endif
         if (region != NULL)
             RtlCopyMemory(want, &region->frame[first], sizeof(want));
         for (i = 0; i < covered; ++i) {
@@ -327,6 +349,9 @@ static NTSTATUS osvgpu_gpuva_update(osvgpu_gpuva_space *space,
         status = osvgpu_gpuva_apply_unit(space, region, first, want);
         if (!NT_SUCCESS(status))
             goto failed;
+#if OSVGPU_INTERNAL_FAST_FREE
+release_empty_region:
+#endif
         if (region->runs == 0) {
             if (region->reservation != 0) {
                 status = space->ops->release(space->context,

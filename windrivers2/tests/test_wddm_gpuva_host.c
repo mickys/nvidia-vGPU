@@ -17,9 +17,10 @@ __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 #define OSVGPU_APERTURE_PAGE_COUNT 64u
 #define OSVGPU_WDDM_TAG '2gvO'
 /* Small, so that a test can run a space into it. */
-#define OSVGPU_WDDM_GPUVA_HANDLE_BUDGET 8u
+static ULONG handle_budget = 8;
+#define OSVGPU_WDDM_GPUVA_HANDLE_BUDGET handle_budget
 
-typedef struct { ULONG next; BOOLEAN used[64]; } stand_in_handles;
+typedef struct { ULONG next; BOOLEAN used[257]; } stand_in_handles;
 typedef struct osvgpu_wddm_adapter {
     BOOLEAN rpc_poisoned;
     PVOID message_page;
@@ -40,6 +41,9 @@ typedef struct osvgpu_wddm_process {
     osvgpu_wddm_adapter *adapter;
     LIST_ENTRY gpuva_link, gpuva_record_link;
     BOOLEAN gpuva_listed, gpuva_refused;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    BOOLEAN nvumd_mapping_changing;
+#endif
     osvgpu_gpuva_space gpuva;
     osvgpu_wddm_compute_channel virtual_channel;
     ULONG gpuva_virtual;
@@ -152,6 +156,12 @@ static BOOLEAN wrong_address; /* the host places a mapping elsewhere */
 static BOOLEAN lost_reply;    /* the reply never comes (wddm.c's fail: path) */
 static ULONG refuse_class;    /* the host refuses an object of this class, once */
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+/* Set only while testing a leaf teardown. Both wire calls must run inside
+ * the mapping-change interval checked by submit admission and queue start. */
+static const BOOLEAN *watched_mapping_change;
+#endif
+
 static ULONG word(ULONG at)
 {
     return *(const ULONG *)(message + OSVGPU_RPC_HEADER_BYTES + at);
@@ -172,6 +182,10 @@ static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *a,
     ULONG function, ULONG length, ULONG sequence)
 {
     CHECK(a == &adapter && mutex_held && !spin_held && length && sequence);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    if (watched_mapping_change)
+        CHECK(*watched_mapping_change);
+#endif
     CHECK(message[12] == (UCHAR)function && sent_count < RTL_NUMBER_OF(sent));
     sent[sent_count].function = function;
     if (function == OSVGPU_FN_ALLOC_OBJECT) {
@@ -228,6 +242,10 @@ static NTSTATUS osvgpu_wddm_free_rm_object(osvgpu_wddm_adapter *a,
 {
     CHECK(a == &adapter && mutex_held && parent == 0xc1d10001u && handle &&
           sent_count < RTL_NUMBER_OF(sent));
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    if (watched_mapping_change)
+        CHECK(*watched_mapping_change);
+#endif
     if (a->rpc_poisoned || a->message_page == NULL)
         return STATUS_DEVICE_NOT_READY;
     sent[sent_count].function = OSVGPU_FN_FREE;
@@ -695,15 +713,63 @@ static void check_failures(void)
     CHECK(NT_SUCCESS(third.gpuva.failure) && adapter.gpuva_handles == 1);
 }
 
+/* A dense leaf teardown sends one UNMAP and one FREE per registered run.
+ * Count at the transport boundary; the shared reservation release is local. */
+static void check_free_messages(UINT pages)
+{
+    const ULONGLONG base = 0x200000;
+    const UINT unit = OSVGPU_GPUVA_UNIT_PAGES;
+    ULONG messages = 0;
+    fresh();
+    handle_budget = 256;
+    for (UINT i = 0; i < pages; i += unit)
+        map(&first, base + i * 0x1000ull, 0x100 + i, unit);
+    CHECK(first.gpuva.runs == pages / unit);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    watched_mapping_change = &first.nvumd_mapping_changing;
+#endif
+    RtlZeroMemory(entries, sizeof(entries));
+    for (UINT i = 0; i < pages; i += OSVGPU_GPUVA_REGION_PAGES) {
+        UINT count = pages - i;
+        if (count > OSVGPU_GPUVA_REGION_PAGES)
+            count = OSVGPU_GPUVA_REGION_PAGES;
+        DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE clear =
+            leaf((HANDLE)&first, base + i * 0x1000ull, count);
+        clear.Flags.Repeat = 1;
+        send(&clear);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+        CHECK(!first.nvumd_mapping_changing);
+#endif
+        CHECK(sent_count == 2 * count / unit);
+        for (ULONG j = 0; j < sent_count; j += 2) {
+            CHECK(sent[j].function == OSVGPU_FN_UNMAP_MEMORY_DMA &&
+                  sent[j + 1].function == OSVGPU_FN_FREE &&
+                  sent[j].object == sent[j + 1].object &&
+                  sent[j].address == base + (i + j / 2 * unit) * 0x1000ull);
+        }
+        messages += sent_count;
+        send(&clear);
+        CHECK(sent_count == 0);
+    }
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    watched_mapping_change = NULL;
+#endif
+    CHECK(messages == 2 * pages / unit && !first.gpuva.runs &&
+          !pool_live && !held_suffixes());
+    CHECK(close_space(&first) == STATUS_SUCCESS);
+    handle_budget = 8;
+}
+
 static void check_refused_frees(void)
 {
     /* A free the host refuses during an update is recorded as one. */
     fresh();
-    map(&first, 0x200000, 0x100, 4);
+    map(&first, 0x200000, 0x100, 16);
     CHECK(sent_count == 4 && traced(L"GpuVaStatusTrace", 0));
     RtlZeroMemory(entries, sizeof(entries));
-    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update =
-        leaf((HANDLE)&first, 0x200000, 4);
+    DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update =
+        leaf((HANDLE)&first, 0x200000, 16);
+    update.Flags.Repeat = 1;
     refuse_function = OSVGPU_FN_FREE; /* the invalidated run's memory object */
     send(&update);
     /* The unmap and the refused free; the rest of the space is then dropped. */
@@ -792,6 +858,8 @@ static void check_lost_channel(void)
 
 void mainCRTStartup(void)
 {
+    check_free_messages(16);
+    check_free_messages(4096);
     check_routing();
     check_low_pages();
     check_failures();
