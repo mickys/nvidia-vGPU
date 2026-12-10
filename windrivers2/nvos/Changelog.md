@@ -1,3 +1,47 @@
+## CUVID trace identifies kind-0x80 allocation refusal (card #657) (2026-12-10T07:18:35Z)
+
+The c01 probe cuvid_trace_657 (685a07d5) used in-process D3DKMT hooks with nvumd-discover artifact 8c344351. cuCtxCreate_v2 and cuvidCreateVideoParser returned 0. cuvidGetDecoderCaps returned 2 for H.264, HEVC, AV1, VP9, and MPEG-2 at both 8 and 10 bit, and cuvidCreateDecoder returned 2. The host logged zero new Xids.
+
+In each of the ten capability-query windows, the only failed call was D3DKMTCreateAllocation, which returned NT status 0xC000000D for a 590-byte kind-0x80 private descriptor with the size field at offset 0xC6 equal to zero. The escapes 0x01000021, 0x0100000F, and 0x05000024 (RM command 0x00809908) succeeded in the same windows.
+
+This is the same allocation kind that blocked NVENC. Artifact 8c344351 predates the kind-0x80 admission in 609/2 and 609/3. The next run will repeat the trace on the 609/3 artifact f79fb7c3. NVDEC remains Failing.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-cuvid657-run2/ (decode/cuvid657.txt, pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt).
+
+## Isolated CUDA trials identify context re-create failure after full teardown (card #639) (2026-12-10T07:14:26Z)
+
+The c01 ffrepro_639 run on nvumd-discover artifact 8c344351 completed 18 isolated trials with zero new host Xids. All eight target creates after destruction of the last live context returned 999 (CUDA_ERROR_UNKNOWN). The ten other target creates succeeded, including all four second creates with the first context popped and still live. The second create worked on the original thread and on a worker thread. No cuCtxCreate call returned 2.
+
+The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999.
+
+The sequence is consistent with the previously investigated context-destroy escape 0x01000140, which 610/3 keeps answered. The failing kernel operation and the effect of 610/3 on these isolated trials remain unverified. Both nvEncOpenEncodeSessionEx calls returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE) on this artifact, which predates the #609 fixes.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-ff639-run1/ (pass-criteria.txt and run-1/probe-stdout.txt). The trial-by-trial analysis is in tmp/runs/astra/06/analysis/ff639.md.
+
+## Video memory budget baseline for 610/4 (card #636) (2026-12-10T07:07:15Z)
+
+The c01 vidmem_budget_636 probe on nvumd-discover artifact 8c344351 reported FAIL. The local and non-local budget queries both returned success, and the reported non-local budget was zero. The host logged zero new Xids.
+
+This is the expected pre-fix baseline for 610/4, which reworks the video memory budget groups.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-budget636-run1/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## OpenGL group A baseline on the Microsoft GDI renderer (card #642) (2026-12-10T07:06:25Z)
+
+The c04 gl_suite group A run on nvumd-discover artifact 8c344351 reported zero passes, 32 failures, and zero skips. The artifact had no registered osvgpu OpenGL ICD, and the suite rejected the Microsoft GDI renderer because it requires the osvgpu renderer. The host logged zero new Xids.
+
+The result provides a Microsoft GDI baseline. The osvgpu OpenGL status is unchanged.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-gl642-run1/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## Graphics UMD paths and functional tests merge (card #615) (2026-12-10T09:06:09+02:00)
+
+Main merge 49fbc478c integrates queue 615/1 (commit 57136da5, queue tree 50ab4ae2) after narrow review R615a accepted it. Native validation is pending.
+
+The bundle adds D3D12 root signature, pipeline, and copy-barrier paths, D3D9 indexed draws and E_NOTIMPL slots, and an OpenGL 3.3 core context path. It also adds MSAA copy and resolve, rotated and stretched DXGI Blt, and 25 functional tests.
+
+The OpenGL ICD now advertises WGL_ARB_create_context and accepts only 3.3 core requests. Legacy context requests such as those used by GLFW may fail until the follow-up lands.
+
 ## NVIDIA CUDA 12.2.2 redistributable libraries pass 9 of 11 tests (card #637) (2026-12-10T07:03:52Z)
 
 The c01 run exercised NVIDIA’s public CUDA 12.2.2 redistributable libraries on the osvgpu kernel driver with nvumd-discover artifact 8c344351 and cudalibs_637 (c9746ede). Each test ran in a fresh child process with CUDA_DEVICE_MAX_CONNECTIONS=1. The host logged zero new Xids.
@@ -102,7 +146,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-apps-run2/ (
 
 ## CUDA group F passes 12 of 13 execution tests (card #610) (2026-12-10T06:37:14Z)
 
-The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and one failure. Only two-contexts failed, with CUDA error 999 at cuMemFree_v2. It exercises the known one-live-context-per-process limit. The host logged zero new Xids, and the CUDA suite remains Partial.
+The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and one failure. Only two-contexts failed, with CUDA error 999 at cuMemFree_v2. The failure was at memory free in the two-context workload. In the later isolated FF639 trial, a second live context was created successfully. The host logged zero new Xids, and the CUDA suite remains Partial.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-ef-F-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
 
@@ -192,11 +236,11 @@ The run used the NVIDIA ICD registered under Khronos Vendors and set CUDA_DEVICE
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-629-ocl-A/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt).
 
-## CUDA group D2 finds a one-live-context limit (card #615) (2026-12-10T06:17:24Z)
+## CUDA group D2 reports six failures in multi-context cases (card #615) (2026-12-10T06:17:24Z)
 
-On c04 with nvumd-discover artifact 8c344351, CUDA group D2 recorded zero passes, six failures, and zero skips. Even with strictly serial calls, creating a second context while the first is live returned CUDA error 2. Creating, destroying, and then creating a context works. The host logged zero new Xids.
+On c04 with nvumd-discover artifact 8c344351, CUDA group D2 recorded zero passes, six failures, and zero skips. The multi-context workload cases returned CUDA error 2, including in serial trials. The host logged zero new Xids.
 
-The tested path supports one live CUDA context and one CUDA connection per process. A KMD change is in progress. The CUDA suite remains Partial.
+The later isolated FF639 test showed that a second live context can be created with the first popped. The CUDA suite remains Partial.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-615-D2-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
 

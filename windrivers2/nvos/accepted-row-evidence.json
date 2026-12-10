@@ -8205,7 +8205,7 @@
     {
       "api": "WDDM",
       "name": "CUDA suite groups A, B, C, D, E, F, and G",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2 and exercises the known one-live-context limit. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line.",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. The D2 multi-context workloads returned error 2, including in serial trials. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2. Group G is INCOMPLETE. Seven workload tests passed before the kit cap stopped the probe without a final RESULT line. The tested path supports one CUDA connection per process. A second live context works when the first is popped and kept live. Re-creating after full teardown returns 999.",
       "carry": {
         "after": null,
         "order": 19,
@@ -8214,7 +8214,7 @@
           "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13, G incomplete (7 workload passes)",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bj-cuda-group-g"
+          "./evidence.html#nvos-bl-cuda-context-lifetime"
         ]
       }
     },
@@ -8237,16 +8237,16 @@
     {
       "api": "NVDEC",
       "name": "NVIDIA cuvid hardware decode qualification",
-      "description": "On c01 with CUDA_DEVICE_MAX_CONNECTIONS=1, CUDA context creation succeeded and all three cuvidGetDecoderCaps calls returned 2 (out of memory). No frames were decoded or displayed. Zero new host Xids.",
+      "description": "On c01 with artifact 8c344351, CUDA context and parser creation succeeded, and all ten capability queries and decoder creation returned 2. Each capability window showed one failure: D3DKMTCreateAllocation returned 0xC000000D on a 590-byte kind-0x80 descriptor. The related escapes succeeded. A repeat on 609/3 artifact f79fb7c3 is next. Zero new host Xids.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01, one CUDA connection, decoder capabilities return 2",
+          "nvumd-discover, c01, kind-0x80 allocation refused",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bg-cuvid-maxconn"
+          "./evidence.html#nvos-bl-cuvid-kind80"
         ]
       }
     },
@@ -8679,6 +8679,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bk-cuda-libraries-637"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "Graphics UMD paths and functional tests",
+      "description": "Main merge 49fbc478c integrates queue 615/1 (commit 57136da5, queue tree 50ab4ae2) after narrow review R615a accepted it. Native validation is pending. The bundle adds D3D12 root signature, pipeline, and copy-barrier paths, D3D9 indexed draws and E_NOTIMPL slots, and an OpenGL 3.3 core context path. It also adds MSAA copy and resolve, rotated and stretched DXGI Blt, and 25 functional tests. The OpenGL ICD now advertises WGL_ARB_create_context and accepts only 3.3 core requests. Legacy context requests such as those used by GLFW may fail until the follow-up lands.",
+      "carry": {
+        "after": null,
+        "order": 23,
+        "fields": [
+          "Unassessed",
+          "615/1 merged, native pending",
+          "Windows graphics UMD",
+          "Project evidence",
+          "./evidence.html#nvos-49fbc478c"
         ]
       }
     }
