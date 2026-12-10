@@ -1,3 +1,5 @@
+DXGI	Desktop duplication capture pattern qualification
+DXGI	Desktop readback and DWM latency
 Direct3D 10	D3D10 CheckCounter capability-query offline profile
 Direct3D 10	D3D10 CheckFormatSupport error-contract offline profile
 Direct3D 10	D3D10 CheckMultisampleQualityLevels capability-query offline profile
@@ -14,8 +16,6 @@ Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
 Direct3D 11	Dear ImGui D3D11 application
 Direct3D 12	Dear ImGui D3D12 application
 Direct3D 9	Dear ImGui D3D9 application
-DXGI	Desktop duplication capture pattern qualification
-DXGI	Desktop readback and DWM latency
 Media Foundation	Live H.264 streaming with software encoder
 Media Foundation	Media Foundation hardware video decode
 NVAPI	NVIDIA NvAPI initialization qualification
@@ -44,7 +44,6 @@ OpenGL	OpenGL typed query conversion offline profile
 OpenGL	OpenGL viewport and attribute group offline profile
 OpenGL	ReadPixels core (native Windows internal context)
 OpenGL	Typed OpenGL texture upload offline profile
-vGPU SDK	NVIDIA NVML initialization
 Vulkan	NVIDIA Vulkan ICD qualification
 Vulkan	Private Ada QMD completion encoder
 Vulkan	VK_ARM_cooperative_matrix_layouts
@@ -93,3 +92,4 @@ WDDM	NVIDIA virtual packet fault on host channel error
 WDDM	Same-boot driver restart
 WebGL	Edge WebGL on ANGLE D3D11
 WebGL	Firefox guest qualification
+vGPU SDK	NVIDIA NVML initialization
