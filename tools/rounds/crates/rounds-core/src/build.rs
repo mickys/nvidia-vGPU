@@ -1078,7 +1078,10 @@ fn compile(
         source_date_epoch: epoch,
         jobs: config.jobs,
     };
-    let switches = profile.make_args();
+    let mut switches = profile.make_args();
+    if matches!(profile.name(), "nvumd-probe" | "nvumd-discover") {
+        switches.push(format!("OSVGPU_PACKAGE_PROFILE={}", profile.name()));
+    }
     let package_args = make_arguments(&switches, &[]);
     let step = match scratch.strip_prefix(job.scratch()).map_err(io::Error::other)?.to_str() {
         Some("") => "build".to_owned(),

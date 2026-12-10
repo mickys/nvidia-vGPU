@@ -1,0 +1,8 @@
+nvopencl64.dll
+nvcuda64.dll
+nvcuvid64.dll
+nvencodeapi64.dll
+nvml.dll
+nvcubins.bin
+nvptxjitcompiler64.dll
+nvvm64.dll

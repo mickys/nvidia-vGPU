@@ -1,0 +1,16 @@
+; Administrative guest setup, separate from the Display-class PnP INF.
+; Temporary #594 workaround: the nvumd miniport currently supports one connection.
+[Version]
+Signature="$Windows NT$"
+
+[SetConnections]
+AddReg=OneConnection
+
+[RemoveConnections]
+DelReg=DeleteLimit
+
+[OneConnection]
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",CUDA_DEVICE_MAX_CONNECTIONS,0x00000000,"1"
+
+[DeleteLimit]
+HKLM,"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",CUDA_DEVICE_MAX_CONNECTIONS

@@ -150,10 +150,14 @@ fn stage_cuda_fixture(staging: &Path, root: &Path) -> io::Result<()> {
         Ok(_) => {}
     }
     let entries = fs::read_dir(&source)?.collect::<io::Result<Vec<_>>>()?;
-    if entries.len() != inputs::CUDA_FIXTURE.len() {
-        return Err(invalid("cuda-fixture must contain exactly four pinned files"));
-    }
-    for (name, expected) in inputs::CUDA_FIXTURE {
+    let extra = if entries.len() == inputs::CUDA_FIXTURE.len() {
+        &[][..]
+    } else if entries.len() == inputs::CUDA_FIXTURE.len() + inputs::NVUMD_FIXTURE.len() {
+        inputs::NVUMD_FIXTURE
+    } else {
+        return Err(invalid("cuda-fixture requires the base or complete nvumd input set"));
+    };
+    for (name, expected) in inputs::CUDA_FIXTURE.iter().chain(extra) {
         let destination = root.join("cuda-fixture").join(name);
         copy_file(&source.join(name), &destination, false)?;
         if sha256_file(&destination)? != *expected {
