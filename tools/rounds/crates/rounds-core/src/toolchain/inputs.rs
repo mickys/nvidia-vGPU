@@ -163,3 +163,23 @@ pub(super) const CUDA_FIXTURE: &[(&str, &str)] = &[
         "643ee100df9f75eae83999fed542c13cfc5e80687ac7b41620f5e26bddcde85f",
     ),
 ];
+
+// Additional members of the 539.72 x64 nvumd package fixture.
+pub(super) const NVUMD_FIXTURE: &[(&str, &str)] = &[
+    (
+        "nvopencl64.dll",
+        "7be1309180da08420f230dea4e6eaaf5f881a021d79096a4280b6574f1530774",
+    ),
+    (
+        "nvcuvid64.dll",
+        "e134ad942f6bb9b25c25066c3244f3f7d996ebc202b05b127ec623da02d7ba76",
+    ),
+    (
+        "nvencodeapi64.dll",
+        "37a1ec65f9d16d50ed0d2a0a1f6f3e6164f35ad699a90496256b2100fbf19f53",
+    ),
+    (
+        "nvml.dll",
+        "30ca062a1d2e495c49536c8641a2110e2c17b16ce4f33023dd7a049be2bc8e11",
+    ),
+];
