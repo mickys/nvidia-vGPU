@@ -12,7 +12,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-kind80cap/ (
 
 610/3 (6c23c9e8) merged into main as e47a7cc25. It reverts the GPU-MMU aperture’s NonLocalBudgetGroup assignment and retains the 0x01000140 context-destroy reply.
 
-X01 reports that the guest no longer bugchecks after the revert, and cuMemAllocHost still returns OUT_OF_MEMORY. The host-memory budget fix remains open as 610/4.
+Expected: no bugcheck, since the 610/2 line that crashed is removed, and cuMemAllocHost keeps returning OUT_OF_MEMORY. Native result pending. The host-memory budget fix remains open as 610/4.
 
 The coordinator lifted the GPU-MMU lane hold for artifacts containing 6c23c9e8 (tmp/runs/COORD-PT/LOG.md, 07:55:07Z).
 
@@ -342,7 +342,7 @@ Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-graphics-run1/ (r
 
 ## 610/3 tests the aperture budget-group rollback (card #610) (2026-12-10T05:55:31Z)
 
-An earlier 610/3 tree (99f76d61) entered gate gate-20261210T055531Z-0fc8285c. The final change later merged as e47a7cc25. It reverts only the aperture budget-group assignment and retains the 0x01000140 context-destroy reply. The later merge entry records X01’s reported outcome.
+An earlier 610/3 tree (99f76d61) entered gate gate-20261210T055531Z-0fc8285c. The final change later merged as e47a7cc25. It reverts only the aperture budget-group assignment and retains the 0x01000140 context-destroy reply. The native result is pending.
 
 ## Media Foundation finds software decoders and no hardware video device (card #621) (2026-12-10T05:41:10Z)
 
