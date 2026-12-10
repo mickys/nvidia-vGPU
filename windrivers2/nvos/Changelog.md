@@ -1,10 +1,24 @@
-## First NVENC session probe awaits kit and review fixes (card #609) (2026-12-10)
+## c02 NVENC discovery run admitted (card #609) (2026-12-10T01:49:51Z)
+
+Independent reviewer R609p2 accepted rebuilt probe nvenc_trace_609 (SHA-256 prefix 284f670f). Its PASS check requires SPS, PPS, and IDR NALs with payload, and it dumps the bitstream. It logs the encoder DLL’s LoadLibrary, GetProcAddress, registry, and CreateFile calls and captures module lists.
+
+R609p2 verified a reproducible rebuild apart from the PE timestamp and checksum, eight Wine cases, a GUID-byte-flip control that fails the build, and a clean ASan/UBSan run for the NAL parser. Probe PASS also requires an offline decode of the bitstream for qualification.
+
+Independent reviewer R609k accepted partd-v2 kit 14874495. It adds an nvenc probe kind with guest hash checks for staged nvEncodeAPI64.dll (37a1ec65), a 120-second cap, a PARTD_CARD parameter, and discovery-trace decoding. It fixes the R607k12 notes. Criterion (f), bitstream decodes, requires a largest IDR of at least 16 bytes and an ffmpeg decode on edi over standard input and output to a 640 × 480 grayscale frame.
+
+R609k noted that a user-mode library could generate a zero-residual gray IDR. Hardware NVENC qualification still needs patterned input with a PSNR check and kernel-side encoder-submit evidence. Frame dimensions require separate verification from the decoded byte count. R609k accepted ffmpeg running as root on edi without remote resource limits for run 6 only and reran the step-0 push-stop case missing from the dry-run log.
+
+The c02 lane permit lane-c02-609a was minted at 01:49:51 UTC (03:49 Bucharest time) for one #609 run 6, using tree 373bb8b2 (merged as 512fb6f42), nvumd-discover artifact 8b4fc24a, and probe 284f670f. Spike received GO. This diagnostic profile answers eligible unknown RM controls. A failure at an NVENC call with the needed RM controls logged is the expected discovery outcome. NVENC remains blocked.
+
+Retained inputs are tmp/runs/spike594/609-probe/nvenc_trace_609.exe and tmp/runs/spike594/601-v2/partd-v2.sha256. The admission is recorded in tmp/runs/COORD-PT/LOG.md.
+
+## Initial NVENC session probe review returned (card #609) (2026-12-10)
 
 Work has started on the first NVENC session on osvgpu. Probe nvenc_trace_609 (SHA-256 prefix 1b5d0435) uses the CUDA device type and NVENC SDK 12.1 declarations. Independent reviewer R609p verified the API calls, structure layout, and cleanup, and returned the probe with two blocking findings.
 
-The PASS check currently accepts a start code alone. It must require SPS, PPS, and an IDR slice with payload, and dump the encoded bitstream. The probe must also log the DLL’s own driver discovery through LoadLibrary, registry lookups, and the Driver Store.
+R609p found that the original PASS check accepted a start code alone and that the probe lacked logs for the DLL’s driver discovery. R609p2 accepted the rebuilt probe after both fixes.
 
-The staged NVIDIA 539.72 nvencodeapi64.dll is 994536 bytes, version 31.0.15.3972, with SHA-256 prefix 37a1ec65. The staged DLL and probe are retained in tmp/runs/spike594/609-probe/. The kit needs an nvenc probe kind and its own review. Native NVENC qualification has yet to start and remains blocked.
+The staged NVIDIA 539.72 nvencodeapi64.dll is 994536 bytes, version 31.0.15.3972, with SHA-256 prefix 37a1ec65. The staged DLL and probe are retained in tmp/runs/spike594/609-probe/. R609k subsequently accepted the nvenc probe kind in partd-v2. See the run-6 admission for the current status.
 
 ## CUDA compute card closed and kit hardening accepted (card #607) (2026-12-10T01:09:00Z)
 
