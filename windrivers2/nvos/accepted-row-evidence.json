@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 run 12 is the result of record for 609/3 with accepted probe 284f670f. CUDA initialization and context creation succeeded, then NVENC session open returned NV_ENC_ERR_OUT_OF_MEMORY (10). The probe exited cleanly with zero new host Xids. A diagnostic run with timed probe 21e50de4 had the same outcome and showed a host MAP_MEMORY_DMA refusal on the kind-0x80 GPU mapping. The driver worker traced the refusal to an overlap with the host-placed GPFIFO alias. 609/4 was submitted for narrow review. NVENC remains blocked.",
+      "description": "On f79fb7c3 (609/3), none of 20 session variants opened. Across default and blocking synchronization and API 12.1, 12.0, 11.1, and 10.0, all eight CUDA-device variants returned 10. D3D11-device sessions returned 1. D3D11 with video support and D3D9Ex stopped at device creation. Zero new host Xids. The 609/4 mapping fix is the next lead.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 accepted-probe run 12, session open returned 10",
+          "nvumd-discover, c02, 609/3, 0/20 sessions opened",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-be-609-run12"
+          "./evidence.html#nvos-bi-nvenc-open-matrix"
         ]
       }
     },
@@ -8333,96 +8333,96 @@
     {
       "api": "Direct3D 9",
       "name": "Dear ImGui D3D9 application",
-      "description": "The application exited 1 silently without rendering a frame. Probe v2 prints the failing call.",
+      "description": "The application produced no frame in either run.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-be-application-judge"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
     {
       "api": "Direct3D 10",
       "name": "Dear ImGui D3D10 application",
-      "description": "The native application rendered eight frames on the osvgpu UMD and passed the host frame judge.",
+      "description": "The native application again rendered eight frames on the osvgpu UMD, and its frame signature passed the host judge.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Native pass",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
     {
       "api": "Direct3D 11",
       "name": "Dear ImGui D3D11 application",
-      "description": "The native application rendered eight frames on the osvgpu UMD and passed the host frame judge.",
+      "description": "The native application again rendered eight frames on the osvgpu UMD, and its frame signature passed the host judge.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Native pass",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bd-apps-run1"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
     {
       "api": "Direct3D 12",
       "name": "Dear ImGui D3D12 application",
-      "description": "The application exited 1 silently without rendering a frame. Probe v2 prints the failing call.",
+      "description": "The application failed at CreateDescriptorHeap(RTV) with 0x8007000E (E_OUTOFMEMORY), matching the Direct3D baseline. It produced no frame.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-be-application-judge"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
     {
       "api": "OpenGL",
       "name": "GLFW gears application",
-      "description": "GLFW failed to create a window. The application exited 1 without rendering a frame.",
+      "description": "GLFW failed to create a window in run 1. The application produced no frame in either run.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-be-application-judge"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
     {
       "api": "Vulkan",
       "name": "vkcube application",
-      "description": "vkcube selected the osvgpu transfer-only Vulkan ICD, which lacks swapchain support. It exited 1 without rendering a frame.",
+      "description": "In run 1, vkcube selected the osvgpu transfer-only Vulkan ICD, which lacks swapchain support. It produced no frame in either run.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c01 application run 1",
+          "nvumd-discover, c01 application run 2",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-be-application-judge"
+          "./evidence.html#nvos-bi-apps-run2"
         ]
       }
     },
