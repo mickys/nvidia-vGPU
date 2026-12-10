@@ -8204,49 +8204,49 @@
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A, B, and C",
-      "description": "CUDA suite coverage on nvumd-discover is Partial: group A 13/14 after the isolated 4 × 64 MiB allocation PASS, group B 7/11 after isolated two-contexts and two-processes passes, and group C 14/14 after the rebuilt stencil passed. Total: 34/39 executed distinct sub-tests passed. The stencil kit verdict failed solely because no allocations were issued. R610e returned 610/1 for an out-of-bounds read and a default-build change. Driver change 610/2 is pending.",
+      "name": "CUDA suite groups A, B, C, and D",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests (13/14, 7/11, 14/14 after the rebuilt stencil). Group D recorded one pass, 13 failures, and one skip. ctx-per-thread failed first and the next 12 failures occurred in the same cascade. A rerun without ctx-per-thread is queued. Driver change 610/2 is pending.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, 34 of 39 executed distinct sub-tests",
+          "nvumd-discover, groups A–C 34/39, group D 1 pass and 13 failures",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-ay-cuda-c-stencil"
+          "./evidence.html#nvos-az-cuda-suite-d"
         ]
       }
     },
     {
       "api": "OpenCL",
       "name": "NVIDIA OpenCL platform enumeration",
-      "description": "opencl_trace_613 on c04 failed platform enumeration with platform_count=-1001 using the NVIDIA 539.72 package.",
+      "description": "c04 platform enumeration returned -1001. The environment probe found no adapter OpenCLDriverName, no Khronos Vendors key, and no NVIDIA OpenCL libraries in the driver store. An INF ICD registration change is in progress under #619.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c04 run 1",
+          "nvumd-discover, c04, ICD registration missing",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-ay-opencl-run1"
+          "./evidence.html#nvos-az-opencl-env"
         ]
       }
     },
     {
       "api": "NVDEC",
       "name": "NVIDIA cuvid hardware decode qualification",
-      "description": "cuvid_trace_616 on c04 failed at cuCtxCreate_v2=700. The H.264 test decoded and displayed zero of ten frames.",
+      "description": "The rebuilt c04 CUVID probe successfully created the CUDA context before loading CUVID. All three cuvidGetDecoderCaps calls returned 2 and hardware decode failed.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c04 run 1",
+          "nvumd-discover, c04, decoder capabilities return 2",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-ay-cuvid-run1"
+          "./evidence.html#nvos-az-cuvid-caps"
         ]
       }
     },
@@ -8269,29 +8269,29 @@
     {
       "api": "DXGI",
       "name": "Desktop duplication capture pattern qualification",
-      "description": "Both programs passed with every API call successful at 1280 × 720. The host judge failed both runs with bar 0 matching 0/5400 samples. The rebuilt program awaits a rerun.",
+      "description": "The rebuilt 16160701 executable and host judge passed at 1280 × 720 with 5400/5400 samples matching in all eight bars. The performance run passed 300 frames at 12.51 fps, with 23.6 ms mean acquire and 30.7 ms mean copy plus map.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
-          "Failing",
-          "nvumd-discover, c02 runs 1 and 2, host judge failed",
+          "Native pass",
+          "nvumd-discover, c02 capture at 1280 × 720, 12.5 fps",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-ay-desktop-capture-run2"
+          "./evidence.html#nvos-az-desktop-capture-perf"
         ]
       }
     },
     {
       "api": "WDDM",
       "name": "FFmpeg software and hardware path qualification",
-      "description": "The BtbN build passed software encode with 60/60 frames decoded. The gdigrab judge decoded 53/60 frames. ddagrab failed to create the D3D11 device with 0x887a0004. NVENC, cuvid, CUDA decode, and the capture-to-NVENC checks failed.",
+      "description": "Rejudging confirmed software encode (60/60 decoded) and gdigrab (53 frames over 1.967 seconds from a 2-second grab). H.264 and HEVC NVENC fail the build’s API 13.0 requirement against library 12.1. cuvid, CUDA decode, and gdi_nvenc hit context creation error 700. ddagrab and dda_nvenc hit D3D11 device creation error 0x887a0004.",
       "carry": {
         "after": null,
         "order": 20,
         "fields": [
           "Partial",
-          "nvumd-discover, c02 run 1, software encode only",
+          "nvumd-discover, software encode and gdigrab pass, hardware fails",
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-ay-ffmpeg-run1"
