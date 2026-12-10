@@ -84,7 +84,7 @@ pub(super) fn clean_shutdown_with<C: Commands>(
     shutdown(commands, remaining()?)?;
     remaining()?;
     while run(commands, &query)?.trim() != "shut off" {
-        wait(Duration::from_secs(5).min(remaining()?));
+        wait(Duration::from_secs(2).min(remaining()?));
     }
     tpm_commands(domain, |argv| {
         let reply = commands.run_with_timeout(argv, remaining()?)?;
@@ -217,7 +217,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome.as_deref(), Some("vgpu-round-c01: clean shutdown confirmed"));
-        assert_eq!(waits, [Duration::from_secs(5)]);
+        assert_eq!(waits, [Duration::from_secs(2)]);
         assert!(running.0.is_empty());
     }
 

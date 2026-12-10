@@ -73,6 +73,10 @@ impl Suite {
         }
     }
 
+    pub(super) fn builtin_name(&self) -> Option<&str> {
+        self.builtin.as_deref()
+    }
+
     pub(super) fn host_isolated(&self) -> bool {
         matches!(self.name.as_str(), "make-test" | "c-tests")
     }

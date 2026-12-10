@@ -1619,13 +1619,25 @@ Preparation is outside the round loop. Import the built compiler and closure und
 ### 4.5 `rounds gate` (PT-12, PT-13, PT-10)
 
 ```
-rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]
+rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-step-cache] [--no-wait]
 ```
 
-- Runs every suite in `gate.toml` (6.4), or only the named suites. A run restricted with `--suite` is never cached and
+- Runs every suite in `gate.toml` (6.4), or only the named suites. A run restricted with `--suite` does not use or publish a whole-gate cache entry and
   cannot satisfy `submit`, `merge` or `run`. Bounded parallelism follows 8.6, except that suites whose `needs`
   include `wine`, `offline-goals` goals and the builds of `default-unchanged` run one at a time on the job's one
   prefix (6.4 "Wine stop after a gate suite", v7.3 revisions 7 and 8).
+- The tool-lint and tool-tests builtins can reuse an individually verified pass. Both toolchains must verify first.
+  Each direct pass in a passing gate records a step key. The index at `state/gate/steps/<key>.json` points to the
+  source job. Lookup verifies the passing result, suite name, recorded key and original evidence digest. A hit
+  records the source job and a provenance line followed by the verified original log. The key includes the suite definition, worker count, installed
+  tool identity, driver and Rust toolchain digests, and Git inputs enumerated in `gate/step_cache.rs`. Changes
+  to external inputs of these builtins require reviewing that enumeration. Both `--no-step-cache` and
+  `--no-cache` force execution, including when a whole-gate pass exists.
+- This step reuse is the gate's only tool-step skip. A change outside `tools/` still runs a step when it touches
+  that step's keyed inputs, for example `windrivers2/nvos/`, test manifests, `profiles.toml` or the INF for
+  tool-tests. When the `--base` tree has the same step key (every keyed input, tool and toolchain identity
+  match), the row reads `skipped: inputs unchanged vs <base short id>, cached pass from <job>`; otherwise
+  `skipped: cached pass from <job>`. A tree that changes `tools/` changes the key and runs both steps.
 - **Cache key.** The SHA-256 of this text:
 
   ```
@@ -7337,7 +7349,9 @@ skipped-missing|timeout|infra"`; an `infra` suite fails the gate, and the gate's
   samples again and retries (at most 3 times, then the pass waits for the next trigger with `last_reason` `cpu`; a
   heavy-step check after three stale samples is a refusal with reason `cpu`, retried as 8.6 says; v7.4 r4, nit 4).
   `recent-admissions.json` `entries[].step` is `"admission"` for a job admission and the step name for a
-  heavy-step admission.
+  heavy-step admission. A gate runs one worker at a time. At the next suite admission, under the same scheduler
+  lock, replace that gate's previous reservations with the new suite's bounds on admission, or release them
+  if the suite must wait. Keep every other live job's recent reservations in the projection.
   Within a pass, each admission is appended to `recent` before the next candidate is projected, so the one sample
   serves every candidate. `scheduler` is therefore never held across a 1 s sample, and a pass holds it for file reads
   and writes only. `recent-admissions.json` is the only `recent` source: PT-15's `admission::check` (CLI builds,

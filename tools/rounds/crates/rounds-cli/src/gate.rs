@@ -1,5 +1,6 @@
 mod change;
 mod ctest;
+mod step_cache;
 mod suite;
 pub(super) use suite::rust_flags;
 
@@ -35,10 +36,16 @@ struct Request {
     card: Option<u32>,
     suite: Vec<String>,
     no_cache: bool,
+    #[serde(default)]
+    no_step_cache: bool,
     no_wait: bool,
 }
 
 impl Request {
+    fn reuse_steps(&self) -> bool {
+        !self.no_cache && !self.no_step_cache
+    }
+
     fn parse(args: &[OsString]) -> Result<Self, Error> {
         let bad = || error(64, "invalid gate arguments");
         let value = |arg: &OsString| {
@@ -60,6 +67,10 @@ impl Request {
                 [] => return Ok(request),
                 [flag, tail @ ..] if flag == "--no-cache" && !request.no_cache => {
                     request.no_cache = true;
+                    tail
+                }
+                [flag, tail @ ..] if flag == "--no-step-cache" && !request.no_step_cache => {
+                    request.no_step_cache = true;
                     tail
                 }
                 [flag, tail @ ..] if flag == "--no-wait" && !request.no_wait => {
@@ -619,7 +630,7 @@ fn execute_prepared(
     );
     let key = sha256(key_text.as_bytes()).map_err(infra)?;
     let pointer = format!("state/gate/{key}.json");
-    let cacheable = full && !request.no_cache;
+    let cacheable = full && request.reuse_steps();
     let mut block = json!({
         "cache":{"key":key,"key_text":key_text,"hit":false,"source_job":null},
         "toolchain_check":toolchain_check,
@@ -744,6 +755,33 @@ fn execute_prepared(
         } else {
             work.missing()
         };
+        let tool = job.result_mut().tool.clone();
+        let step_key = step_cache::key(&work, &tool, driver_digest);
+        if skip_reason.is_none()
+            && request.reuse_steps()
+            && let Some(key) = &step_key
+            && let Some((source, original_log)) = step_cache::source(state, key, &suite.name)
+        {
+            let path = format!("evidence/gate/{}/log.txt", suite.name);
+            let execution = match base
+                .as_deref()
+                .filter(|base| step_cache::same_inputs(&work, base, &tool, driver_digest))
+            {
+                Some(base) => format!("skipped: inputs unchanged vs {}, cached pass from {source}", &base[..9]),
+                None => format!("skipped: cached pass from {source}"),
+            };
+            let mut evidence = format!("{execution}\n").into_bytes();
+            evidence.extend(original_log);
+            let log = gate_log(state, &mut job, &run, path, &evidence)?;
+            return Ok(Some((
+                json!({
+                    "name": suite.name, "needs": suite.needs, "status": "pass", "execution": execution,
+                    "skip_reason": null, "cached_from": source, "step_key": key, "log": log,
+                    "duration_ms": elapsed_ms(start), "cases": null, "failed_cases": [],
+                }),
+                false,
+            )));
+        }
         let step = if let Some(reason) = skip_reason {
             (None, format!("{reason}\n").into_bytes())
         } else {
@@ -929,11 +967,14 @@ fn execute_prepared(
             bytes: log.len() as u64,
             kind: "log".into(),
         });
-        let row = json!({
+        let mut row = json!({
             "name":work.suite.name,"needs":work.suite.needs,"status":status,"skip_reason":skip_reason,
             "duration_ms":elapsed_ms(start),"log":{"path":path,"sha256":hash},
             "cases":cases,"failed_cases":failed_cases
         });
+        if let Some(key) = step_key {
+            row["step_key"] = json!(key);
+        }
         for name in ["src", "target", "cargo-target", "build"] {
             let path = work.suite_dir.join(name);
             if path.exists() {
@@ -966,6 +1007,7 @@ fn execute_prepared(
             )
         },
     )?;
+    step_cache::publish(state, &doc);
     Ok(doc)
 }
 

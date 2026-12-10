@@ -777,7 +777,7 @@ fn help_lists_commands_in_design_order() {
             "rounds build --compare <base-tree> <tree> [--profile <name>]...\n",
             "rounds build --which <version>\n",
             "rounds toolchain <import|verify|list>\n",
-            "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-wait]\n",
+            "rounds gate <tree> [--base <tree>] [--card <card>] [--suite <name>]... [--no-cache] [--no-step-cache] [--no-wait]\n",
             "rounds submit --title <text> [--card <card>] [--path <work-clone>]\n",
             "rounds review <ref> --verdict accepted|changes --findings <file>\n",
             "rounds review show <ref|tree>\n",
