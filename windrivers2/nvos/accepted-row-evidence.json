@@ -8204,49 +8204,49 @@
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A, B, C, and D",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress.",
+      "name": "CUDA suite groups A, B, C, D, and E",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6",
+          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-be-cuda-d2"
+          "./evidence.html#nvos-bg-cuda-group-e"
         ]
       }
     },
     {
       "api": "OpenCL",
       "name": "NVIDIA OpenCL platform enumeration",
-      "description": "NVIDIA OpenCL group A passed 11/11 on c01 with nvumd-discover artifact 8c344351, including source build, vector-add and buffer tests. The 1 MiB and 16 MiB pipelines also passed. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only. Zero new host Xids. Group B is running. The lane worker confirmed the result and a clean stop (rc 0).",
+      "description": "NVIDIA OpenCL group A passed 11/11 and group B passed 10 of 11 on c01 with nvumd-discover artifact 8c344351. The suite skipped near-max-alloc. Both groups had zero failures and zero new host Xids. Requires the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 in the process environment only.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Native pass",
-          "nvumd-discover, c01, group A 11/11",
+          "nvumd-discover, c01, groups A+B 21 pass, 0 fail, 1 skip",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bf-opencl-a-confirmed"
+          "./evidence.html#nvos-bg-opencl-group-b"
         ]
       }
     },
     {
       "api": "NVDEC",
       "name": "NVIDIA cuvid hardware decode qualification",
-      "description": "The rebuilt c04 CUVID probe successfully created the CUDA context before loading CUVID. All three cuvidGetDecoderCaps calls returned 2 and hardware decode failed.",
+      "description": "On c01 with CUDA_DEVICE_MAX_CONNECTIONS=1, CUDA context creation succeeded and all three cuvidGetDecoderCaps calls returned 2 (out of memory). No frames were decoded or displayed. Zero new host Xids.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Failing",
-          "nvumd-discover, c04, decoder capabilities return 2",
+          "nvumd-discover, c01, one CUDA connection, decoder capabilities return 2",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-az-cuvid-caps"
+          "./evidence.html#nvos-bg-cuvid-maxconn"
         ]
       }
     },
@@ -8285,7 +8285,7 @@
     {
       "api": "WDDM",
       "name": "FFmpeg software and hardware path qualification",
-      "description": "Software encode and gdigrab passed. NVENC fails the API 13.0 requirement against library 12.1. cuvid, CUDA decode, and gdi_nvenc hit context creation error 700, reproduced when requesting more than one CUDA connection. A rerun with CUDA_DEVICE_MAX_CONNECTIONS=1 is in progress. ddagrab and dda_nvenc hit D3D11 device creation error 0x887a0004.",
+      "description": "Software encode and gdigrab passed again. With CUDA_DEVICE_MAX_CONNECTIONS=1, CUVID and CUDA decode reached cuvidGetDecoderCaps and returned out of memory. The gdigrab to hwupload_cuda to NVENC step hit CUDA_ERROR_UNKNOWN at cuCtxCreate. Both NVENC codecs still returned -40 because the BtbN build requires API 13.0 and the library reports 12.1. FFmpeg 7.1.5 (API 12.x) is running. ddagrab and dda_nvenc still fail at D3D11 device creation.",
       "carry": {
         "after": null,
         "order": 20,
@@ -8294,7 +8294,7 @@
           "nvumd-discover, software encode and gdigrab pass, hardware fails",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-ay-ffmpeg-run1"
+          "./evidence.html#nvos-bg-ffmpeg-maxconn"
         ]
       }
     },

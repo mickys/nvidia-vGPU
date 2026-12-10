@@ -78,7 +78,7 @@ WDDM	CUDA compute test with pinned NVIDIA fixture
 WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
 WDDM	CUDA performance benchmark group P
-WDDM	CUDA suite groups A, B, C, and D
+WDDM	CUDA suite groups A, B, C, D, and E
 WDDM	FFmpeg software and hardware path qualification
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds

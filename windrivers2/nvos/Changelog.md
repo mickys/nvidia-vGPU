@@ -1,3 +1,37 @@
+## CUDA group E passes 12 of 18 memory and async tests (card #610) (2026-12-10T06:31:35Z)
+
+The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and six failures with zero new host Xids. Page-locked, host-register, managed, async-cross-stream, meminfo-1GiB, and alloc-2GiB all returned CUDA error 2 (out of memory).
+
+Pinned host memory (cuMemAllocHost and cuMemHostRegister) and unified memory (cuMemAllocManaged) failed. The 1 GiB and 2 GiB device allocations succeeded, and cuMemcpyDtoH returned 2 during readback in both tests.
+
+Artifact 8c344351 predates the 610/2 host-memory budget change. The budget change was reverted after the guest crash, and 610/4 will rework it. The CUDA suite remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-ef-E-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## CUVID still fails decoder capability queries with one CUDA connection (card #616) (2026-12-10T06:30:32Z)
+
+On c01 with nvumd-discover artifact 8c344351 and CUDA_DEVICE_MAX_CONNECTIONS=1, cuCtxCreate_v2 returned 0. All three cuvidGetDecoderCaps calls returned 2 (out of memory), and zero frames were decoded or displayed. The host logged zero new Xids. NVDEC remains Failing.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-616c-cuvid-maxconn/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## NVIDIA OpenCL groups A and B pass 21 of 22 listed tests (card #629) (2026-12-10T06:26:45Z)
+
+On c01 with nvumd-discover artifact 8c344351, group B recorded ten passes, zero failures, and one suite skip. The near-max-alloc check was skipped because the reported maximum exceeded 256 MiB. With group A’s 11 passes, the combined count is 21 passes, zero failures, and one skip. The host logged zero new Xids.
+
+OpenCL is Native pass for groups A+B with the Khronos Vendors registry entry and CUDA_DEVICE_MAX_CONNECTIONS=1 set only in the probe process environment.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-629-ocl-B/ (pass-criteria.txt and run-1/probe-stdout.txt). Group A and its clean stop are documented in the previous entries.
+
+## FFmpeg reaches decoder capability queries with one CUDA connection (2026-12-10T06:26:00Z)
+
+On c02 with nvumd-discover artifact 8c344351 and CUDA_DEVICE_MAX_CONNECTIONS=1, software encode and gdigrab passed, and the host logged zero new Xids.
+
+Both NVENC encoders still returned -40. The BtbN build requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. An FFmpeg 7.1.5 kit targeting API 12.x is running.
+
+CUVID and CUDA decode reached cuvidGetDecoderCaps and returned out of memory. The gdigrab, hwupload_cuda, and NVENC pipeline failed at cuCtxCreate with CUDA_ERROR_UNKNOWN. ddagrab and dda_nvenc still fail at D3D11 device creation with 0x887a0004. FFmpeg remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-maxconn/ (pass-criteria.txt, decode/judge-ffmpeg.txt, and run-1/ffmpeg-results/).
+
 ## First native Direct3D baseline on osvgpu user-mode drivers (card #627) (2026-12-10T06:24:55Z)
 
 On c04 with nvumd-discover artifact 8c344351, the first Direct3D baseline on the osvgpu user-mode drivers logged zero new host Xids.
