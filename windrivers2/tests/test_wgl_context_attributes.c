@@ -13,15 +13,15 @@ int main(void)
         {"2.1",{OSWGL_MAJOR,2,OSWGL_MINOR,1},OSWGL_BAD_VERSION},
         {"pre-profile mask ignored",{OSWGL_MAJOR,1,OSWGL_MINOR,1,OSWGL_PROFILE,3},OSWGL_LEGACY},
         {"3.0 compatibility",{OSWGL_MAJOR,3,OSWGL_MINOR,0,OSWGL_PROFILE,2},OSWGL_BAD_VERSION},
-        {"3.1 promoted",{OSWGL_MAJOR,3,OSWGL_MINOR,1},OSWGL_CORE},
-        {"3.2 default core",{OSWGL_MAJOR,3,OSWGL_MINOR,2},OSWGL_CORE},
-        {"3.3 core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1},OSWGL_CORE},
-        {"3.3 forward core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1,OSWGL_FLAGS,2},OSWGL_CORE_FORWARD},
-        {"3.3 debug core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1,OSWGL_FLAGS,1},OSWGL_CORE_DEBUG},
-        {"3.3 forward and debug core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_FLAGS,3},OSWGL_CORE_FORWARD_DEBUG},
+        {"3.1 promoted",{OSWGL_MAJOR,3,OSWGL_MINOR,1},OSWGL_BAD_VERSION},
+        {"3.2 default core",{OSWGL_MAJOR,3,OSWGL_MINOR,2},OSWGL_BAD_VERSION},
+        {"3.3 core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1},OSWGL_BAD_VERSION},
+        {"3.3 forward core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1,OSWGL_FLAGS,2},OSWGL_BAD_VERSION},
+        {"3.3 debug core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,1,OSWGL_FLAGS,1},OSWGL_BAD_VERSION},
+        {"3.3 forward and debug core",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_FLAGS,3},OSWGL_BAD_VERSION},
         {"4.0 core",{OSWGL_MAJOR,4,OSWGL_MINOR,0,OSWGL_PROFILE,1},OSWGL_BAD_VERSION},
         {"4.6 compatibility",{OSWGL_MAJOR,4,OSWGL_MINOR,6,OSWGL_PROFILE,2},OSWGL_BAD_VERSION},
-        {"3.3 compatibility",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,2},OSWGL_BAD_PROFILE},
+        {"3.3 compatibility",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,2},OSWGL_BAD_VERSION},
         {"4.6 core",{OSWGL_MAJOR,4,OSWGL_MINOR,6,OSWGL_PROFILE,1},OSWGL_BAD_VERSION},
         {"last value wins",{OSWGL_MAJOR,4,OSWGL_MAJOR,1,OSWGL_FLAGS,7,OSWGL_FLAGS,0},OSWGL_LEGACY},
         {"invalid profile",{OSWGL_MAJOR,3,OSWGL_MINOR,3,OSWGL_PROFILE,3},OSWGL_BAD_PROFILE},
@@ -36,6 +36,11 @@ int main(void)
             return 1;
         }
     }
+    if (osvgpu_choose_experimental_context(0) != OSWGL_CORE ||
+        osvgpu_choose_experimental_context(OSWGL_DEBUG) != OSWGL_CORE_DEBUG ||
+        osvgpu_choose_experimental_context(OSWGL_FORWARD) != OSWGL_CORE_FORWARD ||
+        osvgpu_choose_experimental_context(OSWGL_FORWARD | OSWGL_DEBUG) != OSWGL_CORE_FORWARD_DEBUG ||
+        osvgpu_choose_experimental_context(4) != OSWGL_BAD_PARAMETER) return 1;
     puts("PASS WGL context attributes");
     return 0;
 }

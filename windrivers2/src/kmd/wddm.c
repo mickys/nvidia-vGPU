@@ -474,6 +474,9 @@ typedef struct osvgpu_wddm_publication {
 /* Fixed one-store qualification program from tests/spirv/compute.spvasm.
  * Keep the executable in kernel-owned backing throughout GPU execution. */
 #define OSVGPU_COMPUTE_CONTROL_OFFSET 256u
+#ifndef OSVGPU_INTERNAL_D3D11_COMPUTE
+#define OSVGPU_INTERNAL_D3D11_COMPUTE 0
+#endif
 #ifndef OSVGPU_INTERNAL_PROCESS_COMPUTE
 #define OSVGPU_INTERNAL_PROCESS_COMPUTE 0
 #endif
@@ -7857,14 +7860,19 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             info->features |= OSVGPU_UMD_FEATURE_SCENE_SAMPLER;
         if (OSVGPU_INTERNAL_BC3_MIP_SAMPLE)
             info->features |= OSVGPU_UMD_FEATURE_BC3_MIP_SAMPLE;
-        if ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC || OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) &&
+        const BOOLEAN d3d11_compute = OSVGPU_INTERNAL_D3D11_COMPUTE &&
+            OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE &&
+            (info->features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE);
+        if ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC ||
+             OSVGPU_INTERNAL_D3D_MSAA_EXTENDED || d3d11_compute) &&
             query->OutputDataSize == sizeof(osvgpu_umd_adapter_info_extended)) {
             osvgpu_umd_adapter_info_extended extended;
             extended.base = record;
             extended.base.size = sizeof(extended);
             extended.features4 = ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F ? OSVGPU_UMD_FEATURE4_SHARED_RGBA16F : 0u) |
                 (OSVGPU_INTERNAL_TYPED_BC ? OSVGPU_UMD_FEATURE4_TYPED_BC : 0u) |
-                (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u));
+                (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u) |
+                (d3d11_compute ? OSVGPU_UMD_FEATURE4_D3D11_COMPUTE : 0u));
             RtlCopyMemory(query->pOutputData, &extended, sizeof(extended));
         } else {
             RtlCopyMemory(query->pOutputData, &record, bytes);
@@ -16672,10 +16680,17 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
                 const unsigned format = binding->access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT;
                 const BOOLEAN atomic_format = OSVGPU_INTERNAL_COMPUTE_IMAGE_ATOMICS &&
                     osvgpu_storage_image_atomic_format(format);
-                if ((!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE && !atomic_format) ||
+                if (binding->access & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER) {
+                    if (!OSVGPU_INTERNAL_D3D11_COMPUTE || !OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ||
+                        allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
+                        binding->offset > allocation->desc.width ||
+                        binding->bytes > allocation->desc.width - binding->offset)
+                        goto done;
+                } else if ((!OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE && !atomic_format) ||
                     ((binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE_ATOMIC) && !atomic_format) ||
-                    binding->bytes != allocation->desc.allocation_bytes)
+                    binding->bytes != allocation->desc.allocation_bytes) {
                     goto done;
+                }
             } else if (allocation->desc.flags != OSVGPU_UMD_RESOURCE_BUFFER ||
                 binding->offset > allocation->desc.width ||
                 binding->bytes > allocation->desc.width - binding->offset) {
@@ -16723,8 +16738,13 @@ static NTSTATUS osvgpu_wddm_render_compute_general(
             .width = a->desc.width, .height = a->desc.height, .pitch = a->desc.pitch,
             .format = a->desc.format, .flags = a->desc.flags,
         };
-        if (osvgpu_encode_storage_image_tic(&view, access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT,
-                general->image_tic[i + 1]) != OSVGPU_OK) {
+        const struct osvgpu_wddm_compute_binding *binding = &packet.buffer[i];
+        const int tic_status = access & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER ?
+            osvgpu_buffer_texture_header(&view, OSVGPU_COMPUTE_DXGI_FORMAT_R32_UINT,
+                binding->offset / 4u, binding->bytes / 4u, general->image_tic[i + 1]) :
+            osvgpu_encode_storage_image_tic(&view, access >> OSVGPU_COMPUTE_IMAGE_FORMAT_SHIFT,
+                general->image_tic[i + 1]);
+        if (tic_status != OSVGPU_OK) {
             status = STATUS_INVALID_PARAMETER;
             goto done;
         }

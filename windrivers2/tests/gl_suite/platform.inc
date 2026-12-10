@@ -11,10 +11,9 @@ static void setup(char group, const char *name)
     boot_context = std::make_unique<wgl_probe::RenderingContext>(wgl_probe::create_context(boot_window->dc));
     boot_context->bind(boot_window->dc);
     wgl_probe::require_osvgpu();
-    if (group != 'B') return;
+    if (group != 'B' && group != 'G' && group != 'P') return;
 
     HDC dc = boot_window->dc;
-    auto create = wgl_probe::load<PFNWGLCREATECONTEXTATTRIBSARBPROC>("wglCreateContextAttribsARB");
     if (!strcmp(name, "srgb-framebuffer")) {
         const auto choose = wgl_probe::load<PFNWGLCHOOSEPIXELFORMATARBPROC>("wglChoosePixelFormatARB");
         target_window = std::make_unique<wgl_probe::Window>("OSVGPU GL sRGB", origin, N, N, true);
@@ -26,9 +25,7 @@ static void setup(char group, const char *name)
         require(choose(dc, request, nullptr, 1, &format, &count) && count == 1, "sRGB pixel format");
         target_window->pixel_format(format);
     }
-    const int attributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3,
-                              WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
-    target_context = std::make_unique<wgl_probe::RenderingContext>(create(dc, nullptr, attributes));
+    target_context = std::make_unique<wgl_probe::RenderingContext>(wgl_probe::experimental_context(dc));
     target_context->bind(dc);
     GLint profile = 0;
     glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);

@@ -41,7 +41,8 @@ static inline int osvgpu_build_wddm_compute_general(
             osvgpu_wddm_compute_ranges_overlap(view, program))
             return OSVGPU_ERR_RANGE;
         if (binding->access & OSVGPU_SPIRV_COMPUTE_IMAGE) {
-            if (view.bytes != allocation->bytes)
+            if (!(binding->access & OSVGPU_COMPUTE_IMAGE_TEXEL_BUFFER) &&
+                view.bytes != allocation->bytes)
                 return OSVGPU_ERR_RANGE;
         } else {
             for (unsigned byte = 0; byte < 8; ++byte)

@@ -172,6 +172,12 @@ T load(const char *name)
     return reinterpret_cast<T>(proc);
 }
 
+using CreateExperimental = HGLRC (WINAPI *)(HDC, HGLRC, UINT);
+inline HGLRC experimental_context(HDC dc, HGLRC share = nullptr, UINT flags = 0)
+{
+    return load<CreateExperimental>("wglCreateExperimentalContextOSVGPU")(dc, share, flags);
+}
+
 inline POINT display_origin()
 {
 #ifdef SUITE_FIXTURE

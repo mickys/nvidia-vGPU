@@ -48,7 +48,8 @@ static UINT64 fence;
 static HRESULT APIENTRY query_adapter(HANDLE handle, const D3DDDICB_QUERYADAPTERINFO *args)
 {
     (void)handle;
-    check(args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info), "adapter info size");
+    check(args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info) ||
+          args->PrivateDriverDataSize == sizeof(osvgpu_umd_adapter_info_extended), "adapter info size");
     *(osvgpu_umd_adapter_info *)args->pPrivateDriverData = (osvgpu_umd_adapter_info){
         .magic = OSVGPU_UMD_ADAPTER_INFO_MAGIC, .version = OSVGPU_UMD_ADAPTER_INFO_VERSION,
         .size = sizeof(osvgpu_umd_adapter_info), .device_id = 0x26b1,
@@ -711,6 +712,10 @@ static HRESULT create(D3D10DDI_ADAPTERFUNCS *adapter, D3D10DDI_HADAPTER handle, 
     return adapter->pfnCreateDevice(handle, &args);
 }
 
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+#include "test_umd_d3d11_compute.inc"
+#endif
+
 #include "test_dwm_fl11_sequence.inc"
 #include "test_fl11_creation.inc"
 
@@ -804,6 +809,9 @@ int main(int argc, char **argv)
     check(create(&adapter, open.hAdapter, D3D11_0_vista_DDI_INTERFACE_VERSION, &plain, &table) ==
         DXGI_ERROR_UNSUPPORTED && untouched_from(&table, 0) && !plain.magic, "11.0 Vista refused");
     check(!contexts && !queues, "nothing is left");
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    test_production_compute(&adapter, open.hAdapter);
+#endif
     check(adapter.pfnCloseAdapter(open.hAdapter) == S_OK, "close adapter");
 
     /* With the switch, 11.0 is offered first, the Windows 7 build before the

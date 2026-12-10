@@ -73,6 +73,8 @@ static void clear_color(Color c){glClearColor(c.r/255.f,c.g/255.f,c.b/255.f,c.a/
 #include "compat.inc"
 #include "core.inc"
 #include "wgl_context_case.inc"
+#include "gl4.inc"
+#include "app.inc"
 struct Case{char group;const char *name;void (*run)();};
 #include "cases.inc"
 
@@ -106,8 +108,8 @@ static DWORD launch(const char *exe,const Case &c,const std::string &dir,std::st
 int main(int argc,char **argv){
     using namespace suite;setvbuf(stdout,nullptr,_IONBF,0);SetErrorMode(SEM_NOGPFAULTERRORBOX|SEM_FAILCRITICALERRORS);
     if(argc==3 && !strcmp(argv[1],"--child")){for(auto &c:cases)if(!strcmp(c.name,argv[2]))return child(c);return 2;}
-    if(argc!=2 || (strcmp(argv[1],"A") && strcmp(argv[1],"B") && strcmp(argv[1],"context"))){puts("usage: gl_suite.exe A|B|context");return 2;}
-    const char group = strcmp(argv[1], "context") ? argv[1][0] : 'C';
+    if(argc!=2 || (strcmp(argv[1],"A") && strcmp(argv[1],"B") && strcmp(argv[1],"context") && strcmp(argv[1],"gl4") && strcmp(argv[1],"app"))){puts("usage: gl_suite.exe A|B|context|gl4|app");return 2;}
+    const char group = !strcmp(argv[1], "gl4") ? 'G' : !strcmp(argv[1], "context") ? 'C' : !strcmp(argv[1], "app") ? 'P' : argv[1][0];
     char exe[32768],out[32768];if(!GetModuleFileNameA(nullptr,exe,sizeof(exe)))return 2;
     std::string folder="gl-suite-"+std::string(argv[1])+"-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64());
     if(!GetFullPathNameA(folder.c_str(),sizeof(out),out,nullptr)||!CreateDirectoryA(out,nullptr))return 2;

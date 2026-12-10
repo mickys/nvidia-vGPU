@@ -73,7 +73,8 @@ test-gl-client-array-types: $(BUILD)/test_gl_client_array_types.exe $(BUILD)/tes
 GL_ICD_HEADERS := src/um/osvgpu_wgl_context.h src/um/osvgpu_gl_icd_abi.h src/um/osvgpu_gl_core.inc \
   src/um/osvgpu_gl_framebuffer.inc src/um/osvgpu_gl_shader.inc src/um/osvgpu_gl_core_api.inc \
   src/um/osvgpu_gl_native.inc src/um/osvgpu_gl_images.inc src/um/osvgpu_gl_queries.inc \
-  src/um/osvgpu_gl_reflection.inc src/um/osvgpu_wgl_dx_interop.inc
+  src/um/osvgpu_gl_reflection.inc src/um/osvgpu_wgl_dx_interop.inc \
+  src/um/osvgpu_gl_compute.h src/um/osvgpu_gl_compute.inc src/um/osvgpu_gl_debug.inc
 
 $(BUILD)/test_gl_client_array_pixels.exe: tests/test_gl_client_array_pixels.cpp src/um/osvgpu_gl_icd.cpp $(GL_ICD_HEADERS)
 	mkdir -p $(BUILD)
@@ -948,7 +949,7 @@ UMD_HEADERS := src/um/osvgpu_umd_d3d9_streams.inc src/um/osvgpu_umd_d3d9_limits.
   src/um/osvgpu_umd_d3d11_stubs.inc \
   src/um/osvgpu_umd_d3d9_draw.inc src/um/osvgpu_umd_d3d9_shader.inc src/um/osvgpu_umd_d3d9_translate.inc src/um/osvgpu_umd_d3d9_fixed.inc src/um/osvgpu_umd_d3d9_windows.inc src/um/osvgpu_umd_d3d9_stages.inc src/um/osvgpu_umd_d3d9_stateblock.inc src/um/osvgpu_umd_d3d9_buffer.inc src/um/osvgpu_umd_d3d9_unsupported.inc src/um/osvgpu_d3d9_combiner.h \
 	include/osvgpu/texture.h include/osvgpu/escape.h include/osvgpu/mip_layout.h \
-	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_states.inc \
+	src/um/osvgpu_umd_retire.inc src/um/osvgpu_umd_upload_trace.inc src/um/osvgpu_umd_shader.inc src/um/osvgpu_umd_rename.inc src/um/osvgpu_umd_pipeline.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_compute_general.inc src/um/osvgpu_umd_states.inc \
 	src/um/osvgpu_umd_draw.inc src/um/osvgpu_umd_so_shader.inc src/um/osvgpu_umd_so_draw.inc src/um/osvgpu_umd_spirv.inc include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h \
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \

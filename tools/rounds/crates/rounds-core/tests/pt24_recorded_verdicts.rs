@@ -226,6 +226,9 @@ const OTHER_DISPOSITIONS: &[&str] = &[
     "vk-caps-685",
     "vk-cube",
     "vk-interop",
+    // Graphics stack step 9 GL manifests awaiting their first native runs on card #625.
+    "gl-suite-app",
+    "gl-suite-gl4",
 ];
 
 const RECORDINGS: &[Recording] = &[

@@ -51,7 +51,7 @@ static void wgl_context_core_profile(bool forward, bool debug = false)
     const CoreRequest request;
     const int flags = (forward ? WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB : 0) |
                       (debug ? WGL_CONTEXT_DEBUG_BIT_ARB : 0);
-    wgl_probe::RenderingContext modern(request.context(3, 3, core_profile, flags));
+    wgl_probe::RenderingContext modern(wgl_probe::experimental_context(request.dc, nullptr, flags));
     modern.bind(request.dc);
     wgl_probe::require_osvgpu();
     GLint major = 0, minor = 0, profile = 0, actual_flags = 0;
@@ -59,20 +59,20 @@ static void wgl_context_core_profile(bool forward, bool debug = false)
     glGetIntegerv(GL_MINOR_VERSION, &minor);
     glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
     glGetIntegerv(GL_CONTEXT_FLAGS, &actual_flags);
-    require(major == 3 && minor == 3 && profile == GL_CONTEXT_CORE_PROFILE_BIT, "3.3 core state");
+    require(major == 0 && minor == 0 && profile == GL_CONTEXT_CORE_PROFILE_BIT, "experimental profile and version state");
     require(actual_flags == ((forward ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) |
                              (debug ? GL_CONTEXT_FLAG_DEBUG_BIT : 0)), "context flags");
     const auto *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
     const auto *language = reinterpret_cast<const char *>(glGetString(GL_SHADING_LANGUAGE_VERSION));
-    require(version && !strncmp(version, "3.3 ", 4) && language && !strncmp(language, "3.30 ", 5),
+    require(version && !strncmp(version, "0.0 ", 4) && language && !strncmp(language, "0.00 ", 5),
             "version and GLSL string");
     error_check("core state queries");
     glLineWidth(2);
     require(glGetError() == (forward ? GL_INVALID_VALUE : GL_NO_ERROR), "forward-compatible wide lines");
     glBegin(GL_TRIANGLES);
-    require(glGetError() == GL_INVALID_OPERATION, "3.3 rejects legacy glBegin");
+    require(glGetError() == GL_INVALID_OPERATION, "experimental core rejects legacy glBegin");
     glEnable(GL_TEXTURE_2D);
-    require(glGetError() == GL_INVALID_ENUM, "3.3 rejects legacy texture enables");
+    require(glGetError() == GL_INVALID_ENUM, "experimental core rejects legacy texture enables");
 }
 
 static void wgl_context_unavailable_versions()
@@ -89,12 +89,14 @@ static void wgl_context_unavailable_versions()
         }
     }
     SetLastError(0);
-    require(!request.context(3, 3, compat_profile) && GetLastError() == ERROR_INVALID_PROFILE_ARB,
+    require(!request.context(3, 3, compat_profile) && GetLastError() == ERROR_INVALID_VERSION_ARB,
             "3.3 compatibility availability");
     SetLastError(0);
     require(!request.context(3, 3, core_profile | compat_profile) && GetLastError() == ERROR_INVALID_PROFILE_ARB,
             "invalid profile mask");
-    case_detail = "14 OpenGL 4.x requests rejected with ERROR_INVALID_VERSION_ARB; 3.3 compatibility unavailable";
+    require(!request.context(3, 3, core_profile) && GetLastError() == ERROR_INVALID_VERSION_ARB,
+            "standard 3.3 core request cannot return an experimental context");
+    case_detail = "4.0–4.6 in both profiles and standard 3.3 rejected; experimental core is separate";
 }
 
 static void wgl_shared_context()
@@ -104,14 +106,13 @@ static void wgl_shared_context()
     GLuint texture = 0;
     glGenTextures(1, &texture);
     glBindTexture(GL_TEXTURE_2D, texture);
-    wgl_probe::RenderingContext shared(request.context(3, 3, core_profile, 0, original));
+    wgl_probe::RenderingContext shared(wgl_probe::experimental_context(request.dc, original));
     shared.bind(request.dc);
     require(glIsTexture(texture), "shared texture namespace");
     require(wgl_probe::make_current(request.dc, original), "restore bootstrap context");
     glDeleteTextures(1, &texture);
     SetLastError(0);
-    const auto invalid = request.context(3, 3, core_profile, 0,
-                                         reinterpret_cast<HGLRC>(static_cast<UINT_PTR>(0x1234)));
+    const auto invalid = wgl_probe::experimental_context(request.dc, reinterpret_cast<HGLRC>(static_cast<UINT_PTR>(0x1234)));
     const DWORD error = GetLastError();
     if (invalid) wgl_probe::delete_context(invalid);
     require(!invalid && error == ERROR_INVALID_OPERATION &&
@@ -183,14 +184,14 @@ static void gl_extension_reporting()
     const CoreRequest request;
     const auto *wgl = arb(request.dc);
     require(wgl && ext() && !strcmp(wgl, ext()), "WGL extension enumeration parity");
-    for (const char *name : {"WGL_ARB_create_context", "WGL_ARB_create_context_profile",
+    for (const char *name : {"WGL_ARB_create_context", "WGL_OSVGPU_experimental_context",
                             "WGL_ARB_pixel_format", "WGL_EXT_swap_control"})
         require(extension_present(wgl, name), std::string("missing ") + name);
     const auto *legacy = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
     require(extension_present(legacy, "GL_EXT_fog_coord") && !strstr(legacy, "WGL_"), "legacy GL extensions");
     require(!wgl_probe::valid_proc(wgl_probe::lookup("glGetStringi")) &&
             wgl_probe::valid_proc(wgl_probe::lookup("glFogCoordfEXT")), "legacy extension addresses");
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     const auto string_i = wgl_probe::load<PFNGLGETSTRINGIPROC>("glGetStringi");
     GLint count = 0;
@@ -214,7 +215,7 @@ static void gl_extension_reporting()
 static void gl_core_resolver()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     require(!wgl_probe::valid_proc(wgl_probe::lookup("glNotAnOsvgpuEntry")) &&
             !wgl_probe::valid_proc(wgl_probe::lookup("glgetstringi")), "unknown or mis-cased names");
@@ -249,7 +250,7 @@ static void gl_core_resolver()
 static void gl_buffer_dsa()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     GLuint ids[2]{};
     EXT(CREATEBUFFERS)("glCreateBuffers")(2, ids);
@@ -281,7 +282,7 @@ static void gl_buffer_dsa()
 static void gl_vertex_binding_dsa()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     GLuint vao = 0, buffer = 0;
     EXT(CREATEVERTEXARRAYS)("glCreateVertexArrays")(1, &vao);
@@ -322,7 +323,7 @@ static void gl_vertex_binding_dsa()
 static void gl_immutable_texture()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     GLuint texture = 0;
     EXT(CREATETEXTURES)("glCreateTextures")(GL_TEXTURE_2D, 1, &texture);
@@ -350,7 +351,7 @@ static void gl_immutable_texture()
 static void gl_feedback_objects()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     geometry(tri_xy, sizeof(tri_xy));
     program("layout(location=0) in vec2 pos;out vec2 captured;void main(){captured=pos;gl_Position=vec4(pos,0.,1.);}",
@@ -391,7 +392,7 @@ static void gl_feedback_objects()
 static void gl_polygon_offset_limit()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     geometry();
     program();
@@ -419,7 +420,7 @@ static void gl_polygon_offset_limit()
 static void gl_indirect_draw_count()
 {
     const CoreRequest request;
-    wgl_probe::RenderingContext core(request.context(3, 3, core_profile));
+    wgl_probe::RenderingContext core(wgl_probe::experimental_context(request.dc));
     core.bind(request.dc);
     geometry(tri_xy, sizeof(tri_xy));
     program();

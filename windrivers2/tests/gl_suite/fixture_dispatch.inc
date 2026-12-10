@@ -41,6 +41,7 @@
 #define glStencilOp reinterpret_cast<decltype(&::glStencilOp)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_STENCIL_OP])
 #define glTexCoord2f reinterpret_cast<decltype(&::glTexCoord2f)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_COORD2F])
 #define glTexEnvi reinterpret_cast<decltype(&::glTexEnvi)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_ENV_I])
+#define glTexImage1D reinterpret_cast<decltype(&::glTexImage1D)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_IMAGE1D])
 #define glTexImage2D reinterpret_cast<decltype(&::glTexImage2D)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_IMAGE2D])
 #define glTexParameteri reinterpret_cast<decltype(&::glTexParameteri)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_PARAMETER_I])
 #define glTexSubImage2D reinterpret_cast<decltype(&::glTexSubImage2D)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_TEX_SUB_IMAGE2D])
@@ -56,3 +57,4 @@
 #define glGetFloatv reinterpret_cast<decltype(&::glGetFloatv)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_GET_FLOATV])
 #define glPolygonOffset reinterpret_cast<decltype(&::glPolygonOffset)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_POLYGON_OFFSET])
 #define glGetTexParameteriv reinterpret_cast<decltype(&::glGetTexParameteriv)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_GET_TEX_PARAMETER_IV])
+#define glGetTexImage reinterpret_cast<decltype(&::glGetTexImage)>(wgl_probe::fixture_dispatch->slots[OSVGPU_GL_GET_TEX_IMAGE])

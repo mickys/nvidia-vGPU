@@ -894,11 +894,15 @@ static void check_flip_caps(osvgpu_wddm_adapter *adapter)
     full_query.pOutputData = &extended;
     full_query.OutputDataSize = sizeof(extended);
     CHECK(query_caps(adapter, &full_query) == STATUS_SUCCESS);
-    CHECK(extended.base.size == ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC || OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) ?
-        sizeof(extended) : sizeof(info)));
-    CHECK(extended.features4 == ((OSVGPU_INTERNAL_WGC_SHARED_RGBA16F ? OSVGPU_UMD_FEATURE4_SHARED_RGBA16F : 0u) |
-                (OSVGPU_INTERNAL_TYPED_BC ? OSVGPU_UMD_FEATURE4_TYPED_BC : 0u) |
-                (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u)));
+    const UINT features4 =
+        (OSVGPU_INTERNAL_WGC_SHARED_RGBA16F ? OSVGPU_UMD_FEATURE4_SHARED_RGBA16F : 0u) |
+        (OSVGPU_INTERNAL_TYPED_BC ? OSVGPU_UMD_FEATURE4_TYPED_BC : 0u) |
+        (OSVGPU_INTERNAL_D3D_MSAA_EXTENDED ? OSVGPU_UMD_FEATURE4_D3D_MSAA_EXTENDED : 0u) |
+        (OSVGPU_INTERNAL_D3D11_COMPUTE && OSVGPU_INTERNAL_PROCESS_COMPUTE &&
+         OSVGPU_INTERNAL_SPIRV_COMPUTE && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE ?
+             OSVGPU_UMD_FEATURE4_D3D11_COMPUTE : 0u);
+    CHECK(extended.base.size == (features4 ? sizeof(extended) : sizeof(info)));
+    CHECK(extended.features4 == features4);
     CHECK(info.features == (OSVGPU_UMD_FEATURE_RG32_FLOAT |
           OSVGPU_UMD_FEATURE_BC3_SRGB_STORAGE |
           (OSVGPU_INTERNAL_BC3_SRGB_DRAW ? OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW : 0) |

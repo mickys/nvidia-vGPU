@@ -57,7 +57,7 @@ int main(int argc,char **argv)
         PFNWGLSWAPINTERVALEXTPROC interval=(void *)DrvGetProcAddress("wglSwapIntervalEXT");
         CHECK(strings && choose && query && interval && DrvGetProcAddress("wglCreateContextAttribsARB"));
         const char *extensions=strings(dc);
-        CHECK(extensions && strstr(extensions,"WGL_ARB_create_context_profile") && strstr(extensions,"WGL_ARB_pixel_format"));
+        CHECK(extensions && strstr(extensions,"WGL_ARB_create_context ") && strstr(extensions,"WGL_OSVGPU_experimental_context") && strstr(extensions,"WGL_ARB_pixel_format"));
         const int request[]={WGL_STENCIL_BITS_ARB,8,WGL_DEPTH_BITS_ARB,24,WGL_DOUBLE_BUFFER_ARB,1,0};
         UINT matches=0;int selected=0;
         CHECK(choose(dc,request,NULL,1,&selected,&matches) && matches==1 && selected==5);

@@ -217,7 +217,7 @@ DWORD dx_associate_name(DxInteropObject &object, UINT width)
         if (!texture || texture->dx_registered ||
             (texture->target != GL_NONE && texture->target != GL_TEXTURE_2D) ||
             std::any_of(std::begin(texture->levels), std::end(texture->levels),
-                        [](const TextureLevel &level) { return level.rgba != nullptr; }))
+                        [](const TextureLevel &level) { return level.rgba() != nullptr; }))
             return ERROR_INVALID_DATA;
     }
     std::unique_ptr<BYTE[]> bytes(new (std::nothrow) BYTE[size_t(object.row_bytes) * object.rows]{});
@@ -234,10 +234,10 @@ DWORD dx_associate_name(DxInteropObject &object, UINT width)
     level.height = object.rows;
     level.format = GL_RGBA;
     level.requested_format = GL_RGBA8;
-    level.rgba = bytes.release();
+    level.replace(std::move(bytes));
     texture->target = GL_TEXTURE_2D;
     texture->defined = texture->dx_registered = true;
-    texture->revision = InterlockedIncrement64(&image_revision);
+    mark_texture_level(*texture, level);
     object.texture = texture;
     return ERROR_SUCCESS;
 }
@@ -360,7 +360,7 @@ void dx_copy_rows(const DxMappedObject &task, bool lock)
         else memcpy(mapped, data, object.row_bytes);
         return;
     }
-    auto *data = object.texture->levels[0].rgba;
+    auto *data = object.texture->levels[0].rgba();
     for (UINT y = 0; y < object.rows; ++y) {
         auto *gl_row = data + size_t(object.rows - y - 1) * object.row_bytes;
         auto *dx_row = mapped + size_t(y) * task.mapped.RowPitch;
@@ -449,7 +449,7 @@ BOOL dx_transfer_objects(HANDLE handle, GLint count, const HANDLE *handles, bool
         object.locked = lock_objects;
         if (object.texture) {
             object.texture->dx_locked = lock_objects;
-            if (lock_objects) object.texture->revision = InterlockedIncrement64(&image_revision);
+            if (lock_objects) mark_texture_level(*object.texture, object.texture->levels[0]);
         } else {
             object.buffer->dx_locked = lock_objects;
         }

@@ -136,6 +136,12 @@ static HRESULT osvgpu_copy_impl(osvgpu_umd_device *device,
                             src->desc.format != dst->desc.format)) ||
         dst->usage == D3D10_DDI_USAGE_IMMUTABLE || dst->usage > D3D10_DDI_USAGE_STAGING)
         return E_INVALIDARG;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    /* The R32_UINT image carries a four-byte color backing descriptor. */
+    if ((src->format == DXGI_FORMAT_R32_UINT || dst->format == DXGI_FORMAT_R32_UINT) &&
+        src->format != dst->format)
+        return E_INVALIDARG;
+#endif
     if (box && (box->left >= box->right || box->top >= box->bottom ||
                 box->front >= box->back)) return S_OK;
     const BOOL depth = ((src->desc.flags | dst->desc.flags) & OSVGPU_UMD_RESOURCE_DEPTH) != 0;

@@ -8,6 +8,11 @@ struct osvgpu_umd_compute_program {
     osvgpu_umd_device *device;
     osvgpu_umd_resource *code_resource;
     struct osvgpu_spirv_compute compute;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    osvgpu_umd_compute_program *next;
+    osvgpu_umd_resource production_code;
+    struct osvgpu_spirv_compute_profile profile;
+#endif
 };
 
 static void APIENTRY osvgpu_cs_set_uav_11(D3D10DDI_HDEVICE handle,

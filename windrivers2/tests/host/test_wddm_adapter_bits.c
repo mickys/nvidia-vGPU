@@ -8,11 +8,11 @@ static void test_wddm_adapter_bits(void)
 {
     char *header = ctest_read_file(ctest_path("include/osvgpu/umd_protocol.h"), NULL);
     regex_t definition;
-    uint32_t used[3] = {0};
+    uint32_t used[4] = {0};
     int copy = 0, compute = 0;
 
     CHECK(!regcomp(&definition,
-        "^#define (OSVGPU_UMD_(FEATURE[23]?|ADAPTER)_[A-Z0-9_]+) "
+        "^#define (OSVGPU_UMD_(FEATURE[234]?|ADAPTER)_[A-Z0-9_]+) "
         "(0x[0-9a-fA-F]+|[0-9]+)u([^[:alnum:]_]|$)", REG_EXTENDED));
     for (char *line = header, *next; line; line = next) {
         regmatch_t match[5];
@@ -26,7 +26,8 @@ static void test_wddm_adapter_bits(void)
         if (!strncmp(name, "OSVGPU_UMD_ADAPTER_INFO_", 24))
             continue;
         const unsigned word = !strncmp(name, "OSVGPU_UMD_FEATURE_", 19) ? 0 :
-            !strncmp(name, "OSVGPU_UMD_FEATURE3_", 20) ? 2 : 1;
+            !strncmp(name, "OSVGPU_UMD_FEATURE3_", 20) ? 2 :
+            !strncmp(name, "OSVGPU_UMD_FEATURE4_", 20) ? 3 : 1;
         const char *number = line + match[3].rm_so;
         const unsigned long long mask = strtoull(number, NULL,
             !strncmp(number, "0x", 2) ? 16 : 10);

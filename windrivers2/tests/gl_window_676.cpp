@@ -95,7 +95,6 @@ void render_window()
     require_osvgpu();
 
     const auto choose = load<PFNWGLCHOOSEPIXELFORMATARBPROC>("wglChoosePixelFormatARB");
-    const auto create = load<PFNWGLCREATECONTEXTATTRIBSARBPROC>("wglCreateContextAttribsARB");
     const auto interval = load<PFNWGLSWAPINTERVALEXTPROC>("wglSwapIntervalEXT");
     Window window("OSVGPU textured triangle", origin, width, height, true);
     const int format_attrs[] = {WGL_DRAW_TO_WINDOW_ARB, TRUE, WGL_SUPPORT_OPENGL_ARB, TRUE,
@@ -107,10 +106,7 @@ void render_window()
     require(choose(window.dc, format_attrs, nullptr, 1, &format, &formats) && formats == 1,
             "ARB pixel format selection");
     window.pixel_format(format);
-    const int context_attrs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 3, WGL_CONTEXT_MINOR_VERSION_ARB, 3,
-                                 WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-                                 WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB, 0};
-    RenderingContext core(create(window.dc, nullptr, context_attrs));
+    RenderingContext core(experimental_context(window.dc, nullptr, WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB));
     core.bind(window.dc);
     require_osvgpu();
     require(interval(0), "wglSwapIntervalEXT(0)");

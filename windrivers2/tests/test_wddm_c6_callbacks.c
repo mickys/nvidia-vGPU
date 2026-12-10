@@ -4948,6 +4948,19 @@ void mainCRTStartup(void)
             printf("\n");
         }
     }
+#if OSVGPU_INTERNAL_D3D11_COMPUTE && OSVGPU_INTERNAL_COMPUTE_STORAGE_IMAGE
+    if (isolated) {
+        osvgpu_umd_adapter_info_extended extended = {0};
+        DXGKARG_QUERYADAPTERINFO extended_query = {
+            .Type = DXGKQAITYPE_UMDRIVERPRIVATE, .pOutputData = &extended,
+            .OutputDataSize = sizeof(extended),
+        };
+        CHECK(osvgpu_wddm_query_adapter_info(NULL, &extended_query) == STATUS_SUCCESS);
+        CHECK(extended.base.size == sizeof(extended) &&
+              extended.base.features3 == info.features3 &&
+              (extended.features4 & OSVGPU_UMD_FEATURE4_D3D11_COMPUTE));
+    }
+#endif
     static const uint32_t unknown_sizes[] = {0u, 20u, 23u, 25u, 27u, 29u, 32u};
     for (size_t i = 0; i < sizeof(unknown_sizes) / sizeof(unknown_sizes[0]); ++i) {
         osvgpu_umd_adapter_info got = info;

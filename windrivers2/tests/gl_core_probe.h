@@ -42,15 +42,14 @@ static int run_probe(int piece)
     }
     LOAD(PFNWGLGETEXTENSIONSSTRINGARBPROC,wglGetExtensionsStringARB);
     const char *extensions = wglGetExtensionsStringARB(dc);
-    CHECK(extensions && strstr(extensions,"WGL_ARB_create_context_profile"));
-    LOAD(PFNWGLCREATECONTEXTATTRIBSARBPROC,wglCreateContextAttribsARB);
-    const int attrs[] = { WGL_CONTEXT_MAJOR_VERSION_ARB,3,WGL_CONTEXT_MINOR_VERSION_ARB,3,
-        WGL_CONTEXT_PROFILE_MASK_ARB,WGL_CONTEXT_CORE_PROFILE_BIT_ARB,0 };
-    HGLRC core = wglCreateContextAttribsARB(dc,NULL,attrs);
+    CHECK(extensions && strstr(extensions,"WGL_OSVGPU_experimental_context"));
+    typedef HGLRC (WINAPI *CreateExperimentalContext)(HDC, HGLRC, UINT);
+    LOAD(CreateExperimentalContext,wglCreateExperimentalContextOSVGPU);
+    HGLRC core = wglCreateExperimentalContextOSVGPU(dc,NULL,0);
     CHECK(core && wglMakeCurrent(dc,core));
     GLint profile = 0;
     glGetIntegerv(GL_CONTEXT_PROFILE_MASK,&profile);
-    CHECK(profile == GL_CONTEXT_CORE_PROFILE_BIT && !strncmp((const char *)glGetString(GL_VERSION),"3.3",3));
+    CHECK(profile == GL_CONTEXT_CORE_PROFILE_BIT && !strncmp((const char *)glGetString(GL_VERSION),"0.0",3));
     if(piece==17) CHECK(timer_blit()==0);
     else if(piece>=10) CHECK(scene_probe(piece)==0);
     if (piece >= 4 && piece <= 9) CHECK(quad_probe(piece)==0);

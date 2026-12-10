@@ -893,6 +893,7 @@ native_done:
 #include "osvgpu_tessellation.inc"
 #include "osvgpu_spirv.inc"
 #include "osvgpu_spirv_compute.inc"
+#include "osvgpu_d3d11_compute.inc"
 
 static int osvgpu_compile(const struct osvgpu_compile_request *in,
     struct osvgpu_compiled_program *out, char *error, uint32_t error_bytes, uint32_t *array_mask, uint32_t *cube_mask,

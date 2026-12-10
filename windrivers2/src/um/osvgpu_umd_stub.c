@@ -363,6 +363,13 @@ enum {
 #define OSVGPU_UMD_GRAPHICS_STAGE_SLOTS 3
 #endif
 
+#ifndef OSVGPU_INTERNAL_D3D11_COMPUTE
+#define OSVGPU_INTERNAL_D3D11_COMPUTE 0
+#endif
+#if OSVGPU_INTERNAL_D3D11_COMPUTE && !OSVGPU_INTERNAL_D3D11_DDI
+#error OSVGPU_INTERNAL_D3D11_COMPUTE needs OSVGPU_INTERNAL_D3D11_DDI
+#endif
+
 typedef struct osvgpu_umd_device {
     ULONG magic;
     osvgpu_umd_adapter *adapter;
@@ -410,6 +417,13 @@ typedef struct osvgpu_umd_device {
     osvgpu_umd_compute_program *cs_program;
     BOOL qualify_compute_prepare;
     BOOL public_compute;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    BOOL compute_bound;
+    osvgpu_umd_compute_program *compute_programs;
+    osvgpu_umd_uav *compute_uavs[8];
+    int (*compile_compute)(const UINT *, UINT, struct osvgpu_spirv_compute_profile *,
+        char *, UINT);
+#endif
     osvgpu_umd_srv *shader_resources[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS][128];
     osvgpu_umd_sampler *samplers[OSVGPU_UMD_GRAPHICS_STAGE_SLOTS][16];
     osvgpu_umd_resource *stream_outputs[4];
@@ -2175,6 +2189,9 @@ static BOOL osvgpu_bc3_mip_sample_capable(const osvgpu_umd_device *device)
 #include "osvgpu_umd_rename.inc"
 #include "osvgpu_umd_pipeline.inc"
 #include "osvgpu_umd_compute.inc"
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+#include "osvgpu_umd_compute_general.inc"
+#endif
 #if OSVGPU_INTERNAL_D3D11_DDI
 #include "osvgpu_umd_compute_public.inc"
 #endif
@@ -2580,6 +2597,10 @@ static void __attribute__((used)) osvgpu_init_11_table(D3D11DDI_DEVICEFUNCS *fun
     osvgpu_fill_11_stubs(functions); /* last: only what is still empty */
     /* Over the 10.x size query, which refuses compute (card #316). */
     functions->pfnCalcPrivateShaderSize = osvgpu_11_calc_shader_size;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    if (device && device->compute_bound)
+        osvgpu_set_compute_general_callbacks_11(functions);
+#endif
 #endif
 }
 
@@ -2666,6 +2687,9 @@ static BOOL osvgpu_supports_device_interface(UINT interface_version)
 #if OSVGPU_INTERNAL_D3D11_DDI
 static BOOL osvgpu_fl11_trial_available(const osvgpu_umd_adapter *adapter)
 {
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    if (osvgpu_d3d11_compute_capable(adapter)) return TRUE;
+#endif
     return OSVGPU_INTERNAL_D3D11_FL11 && adapter &&
         (adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE);
 }
@@ -2737,6 +2761,10 @@ static HRESULT APIENTRY osvgpu_create_device(
     const BOOL fl11 = (osvgpu_is_11(args->Interface) || args->Interface == D3D11_1_DDI_INTERFACE_VERSION) &&
         D3D11DDI_EXTRACT_3DPIPELINELEVEL_FROM_FLAGS(args->Flags) == D3D11DDI_3DPIPELINELEVEL_11_0;
     if (fl11 && !osvgpu_fl11_trial_available(adapter)) return DXGI_ERROR_UNSUPPORTED;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    if (fl11 && args->Interface == D3D11_1_DDI_INTERFACE_VERSION &&
+        !OSVGPU_INTERNAL_D3D11_FL11) return DXGI_ERROR_UNSUPPORTED;
+#endif
 #endif
     device = (osvgpu_umd_device *)args->hDrvDevice.pDrvPrivate;
     memset(device, 0, sizeof(*device));
@@ -2838,6 +2866,15 @@ static HRESULT APIENTRY osvgpu_create_device(
     device->last_error = S_OK;
 
 #if OSVGPU_INTERNAL_D3D11_DDI
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    if (osvgpu_is_11(args->Interface) && osvgpu_d3d11_compute_capable(adapter)) {
+        device->compute_bound = osvgpu_d3d11_bind_compute(device);
+        if (!device->compute_bound && fl11) {
+            memset(device, 0, sizeof(*device));
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+    } else
+#endif
     if ((osvgpu_is_11(args->Interface) || args->Interface == D3D11_1_DDI_INTERFACE_VERSION) &&
         (adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_ISOLATED_GENERAL_COMPUTE)) {
         osvgpu_escape_packet packet = {.magic = OSVGPU_ESCAPE_MAGIC, .version = OSVGPU_ESCAPE_VERSION,
@@ -3181,7 +3218,8 @@ static HRESULT osvgpu_open_adapter(D3D10DDIARG_OPENADAPTER *args)
         HeapFree(GetProcessHeap(), 0, adapter);
         return FAILED(status) ? status : DXGI_ERROR_UNSUPPORTED;
     }
-    if (OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC || OSVGPU_INTERNAL_D3D_MSAA_EXTENDED) {
+    if (OSVGPU_INTERNAL_WGC_SHARED_RGBA16F || OSVGPU_INTERNAL_TYPED_BC ||
+        OSVGPU_INTERNAL_D3D_MSAA_EXTENDED || OSVGPU_INTERNAL_D3D11_COMPUTE) {
         osvgpu_umd_adapter_info_extended extended = {0};
         query.pPrivateDriverData = &extended;
         query.PrivateDriverDataSize = sizeof(extended);
@@ -4514,6 +4552,31 @@ static HRESULT osvgpu_resource_11(D3D10DDI_HDEVICE handle,
     }
 #endif
     D3D10DDIARG_CREATERESOURCE legacy;
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device && device->compute_bound && args && args->Format == DXGI_FORMAT_R32_UINT &&
+        args->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        args->MipLevels == 1 && args->ArraySize == 1 && !args->MiscFlags &&
+        !args->pPrimaryDesc &&
+        ((args->Usage == D3D10_DDI_USAGE_DEFAULT &&
+          args->BindFlags == D3D11_DDI_BIND_UNORDERED_ACCESS) ||
+         (args->Usage == D3D10_DDI_USAGE_STAGING && !args->BindFlags))) {
+        /* Reuse one-GOB four-byte backing and its existing staging copy.
+         * The UAV wire descriptor supplies the integer channel interpretation. */
+        D3D11DDIARG_CREATERESOURCE backing = *args;
+        backing.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (backing.BindFlags) backing.BindFlags = D3D10_DDI_BIND_RENDER_TARGET;
+        if (!osvgpu_translate_resource_11(&backing, &legacy) ||
+            osvgpu_calc_private_resource_size(handle, &legacy) == (SIZE_T)-1)
+            return E_INVALIDARG;
+        HRESULT status = osvgpu_prepare_or_create_resource(device, &legacy, output, runtime, TRUE, NULL);
+        if (SUCCEEDED(status) && output) {
+            output->format = args->Format;
+            output->bind_flags = args->BindFlags;
+        }
+        return status;
+    }
+#endif
     if (!osvgpu_translate_resource_11(args, &legacy))
         return OSVGPU_11_REFUSED(E_INVALIDARG);
     osvgpu_umd_device *owner = osvgpu_device_from_handle(handle);
@@ -5971,6 +6034,11 @@ static void APIENTRY osvgpu_destroy_device(D3D10DDI_HDEVICE device_handle)
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
         osvgpu_forget_spirv_device(device);
         osvgpu_release_spirv_programs(device);
+#endif
+#if OSVGPU_INTERNAL_D3D11_COMPUTE
+        while (device->compute_programs)
+            osvgpu_destroy_compute_11(device_handle,
+                (D3D10DDI_HSHADER){device->compute_programs});
 #endif
         osvgpu_destroy_shader_compiler(device);
         osvgpu_drain_at_device_destroy(device);
