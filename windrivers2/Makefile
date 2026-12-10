@@ -560,6 +560,43 @@ $(BUILD)/test_wddm_virtual_discover_609_revert.exe: $(C6_VIRTUAL_INPUTS) tests/w
 	  $(BUILD)/c6-virtual-discover-609-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# The same revert with the pointer-form cases skipped (R609d): the blind
+# 0x0100000F cases must fail on their own.
+.PHONY: test-wddm-virtual-discover-609-blind-revert
+test-wddm-virtual-discover-609-blind-revert: $(BUILD)/test_wddm_virtual_discover_609_blind_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_discover_609_blind_revert.log 2>&1; then \
+	  echo "revert control passed: the blind cases do not detect the change"; exit 1; fi
+	grep -q '^nvumd 609: 0x0100000f answered blind' $(BUILD)/test_wddm_virtual_discover_609_blind_revert.log
+	if grep -q '^nvumd 609: pointer form' $(BUILD)/test_wddm_virtual_discover_609_blind_revert.log; then exit 1; fi
+	if grep -q '^nvumd 609: blind passed' $(BUILD)/test_wddm_virtual_discover_609_blind_revert.log; then exit 1; fi
+	echo "#609 blind revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_discover_609_blind_revert.log)"
+
+C6_VIRTUAL_DISCOVER_609_BLIND_REVERT_CFLAGS = $(C6_VIRTUAL_DISCOVER_609_REVERT_CFLAGS) -DOSVGPU_TEST_609_BLIND_ONLY=1
+$(BUILD)/test_wddm_virtual_discover_609_blind_revert.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_services.inc $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_609_BLIND_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover-609-blind-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-discover-609-blind-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Card #609 609/2's revert control: the discovery build without the kind-0x80
+# allocation (OSVGPU_NVUMD_ALLOC_KIND80_609=0) and the cases expecting it. It
+# must fail at the kind-0x80 descriptor, after the escape cases passed.
+.PHONY: test-wddm-virtual-discover-kind80-revert
+test-wddm-virtual-discover-kind80-revert: $(BUILD)/test_wddm_virtual_discover_kind80_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_discover_kind80_revert.log 2>&1; then \
+	  echo "revert control passed: the kind-0x80 cases do not detect the change"; exit 1; fi
+	grep -q '^nvumd 609: blind passed' $(BUILD)/test_wddm_virtual_discover_kind80_revert.log
+	grep -q '^nvumd 609: kind 0x80 allocation' $(BUILD)/test_wddm_virtual_discover_kind80_revert.log
+	if grep -q '^nvumd 609: kind 0x80 passed' $(BUILD)/test_wddm_virtual_discover_kind80_revert.log; then exit 1; fi
+	echo "kind-0x80 revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_discover_kind80_revert.log)"
+
+C6_VIRTUAL_DISCOVER_KIND80_REVERT_CFLAGS = $(C6_VIRTUAL_DISCOVER_CFLAGS) -DOSVGPU_NVUMD_ALLOC_KIND80_609=0 -DOSVGPU_TEST_EXPECT_KIND80_609=1
+$(BUILD)/test_wddm_virtual_discover_kind80_revert.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_services.inc $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_KIND80_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover-kind80-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-discover-kind80-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

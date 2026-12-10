@@ -12092,6 +12092,41 @@ static void osvgpu_wddm_emit_allocation_trace(const osvgpu_wddm_adapter *adapter
         1, sizeof(event), &event);
 }
 
+#if OSVGPU_INTERNAL_GPUMMU
+/* Which NVIDIA 0x24E descriptors (nvumd_alloc.h) become a linear buffer, and
+ * of what size: the two measured kinds (#596), page aligned, at most
+ * OSVGPU_NVUMD_ALLOC_MAX_PAGES. Reads only the kernel copy. */
+static BOOLEAN osvgpu_wddm_nvumd_alloc_admit(const unsigned char *copy,
+                                             unsigned int *kind, unsigned long long *bytes)
+{
+    *kind = 0;
+    *bytes = 0;
+    if (osvgpu_nvumd_alloc_parse(copy, OSVGPU_NVUMD_ALLOC_DESC_BYTES, kind, bytes)) {
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVUMD_ALLOC_KIND80_609
+        /* Card #609, discovery build only: kind 0x80 with its size GUESSED
+         * from the u32 at 0x30 (nvumd_alloc.h); driver pages as kind 0x800. */
+        if (osvgpu_nvumd_alloc_parse_kind80(copy, OSVGPU_NVUMD_ALLOC_DESC_BYTES, bytes) == 0) {
+            *kind = OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80;
+        } else
+#endif
+        {
+            /* Trace only (card #609): the kind of the last refused
+             * descriptor (0 if its header was bad). */
+            osvgpu_wddm_record_qword(L"CreateAllocationNvumdRefusedKindTrace", *kind);
+            return FALSE;
+        }
+    }
+    if ((*bytes & (PAGE_SIZE - 1u)) != 0)
+        return FALSE;
+    if (*bytes > (ULONGLONG)OSVGPU_NVUMD_ALLOC_MAX_PAGES * PAGE_SIZE) {
+        /* Trace only (card #607): the byte count of an over-size refusal. */
+        osvgpu_wddm_record_qword(L"CreateAllocationNvumdRefusedBytesTrace", *bytes);
+        return FALSE;
+    }
+    return TRUE;
+}
+#endif
+
 static NTSTATUS osvgpu_wddm_create_allocation_impl(
     HANDLE adapter_handle, INOUT_PDXGKARG_CREATEALLOCATION args)
 {
@@ -12190,14 +12225,8 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             if (allocation_info->PrivateDriverDataSize != sizeof(copy) || !args->Flags.Resource)
                 return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
             RtlCopyMemory(copy, allocation_info->pPrivateDriverData, sizeof(copy));
-            if (osvgpu_nvumd_alloc_parse(copy, sizeof(copy), &kind, &bytes) ||
-                (bytes & (PAGE_SIZE - 1u)) != 0)
+            if (!osvgpu_wddm_nvumd_alloc_admit(copy, &kind, &bytes))
                 return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-            if (bytes > (ULONGLONG)OSVGPU_NVUMD_ALLOC_MAX_PAGES * PAGE_SIZE) {
-                /* Trace only (card #607): the byte count of an over-size refusal. */
-                osvgpu_wddm_record_qword(L"CreateAllocationNvumdRefusedBytesTrace", bytes);
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
-            }
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
             normalized_desc.size = sizeof(normalized_desc);

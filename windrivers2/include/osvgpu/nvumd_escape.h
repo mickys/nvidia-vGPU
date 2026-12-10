@@ -190,10 +190,11 @@ static inline int osvgpu_nvesc_discoverable(const uint8_t *packet, uint32_t byte
 }
 
 /* Registry layout (REG_BINARY, little-endian):
- * NvUmdDiscoveredRmControlsTrace, version 1 = header + 32 records of 24
- * bytes, in the order first seen; a control is the triple (command, object,
- * size). Both RM control forms (inline 0x0500002B and, card #609, pointer
- * 0x05000024) are logged here.
+ * NvUmdDiscoveredRmControlsTrace, version 2 (card #609 609/2; version 1 had
+ * 24-byte records with 8 parameter bytes) = header + 32 records of 32 bytes,
+ * in the order first seen; a control is the triple (command, object, size),
+ * with the first call's first 16 parameter bytes. Both RM control forms
+ * (inline 0x0500002B and, card #609, pointer 0x05000024) are logged here.
  * NvUmdRefusedEscapesTrace, version 2 (card #609; version 1 had 12-byte
  * records without status and flags) = header + 32 records of 20 bytes for
  * NVDA escapes whose id is not RM_CONTROL and that were refused, or answered
@@ -208,7 +209,7 @@ typedef struct osvgpu_nvesc_discovered {
     uint32_t object;       /* +0x34 */
     uint32_t params_bytes; /* +0x3C */
     uint32_t count;
-    uint8_t first[8];      /* the first call's first 8 parameter bytes, 0-padded */
+    uint8_t first[16];     /* the first call's first 16 parameter bytes, 0-padded */
 } osvgpu_nvesc_discovered;
 
 typedef struct osvgpu_nvesc_discovered_log {
@@ -232,8 +233,8 @@ typedef struct osvgpu_nvesc_refused_log {
 #else
 #define OSVGPU_NVESC_STATIC_ASSERT _Static_assert
 #endif
-OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 24 &&
-                               sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 24,
+OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_discovered) == 32 &&
+                               sizeof(osvgpu_nvesc_discovered_log) == 16 + 32 * 32,
                            "discovered RM control log layout");
 OSVGPU_NVESC_STATIC_ASSERT(sizeof(osvgpu_nvesc_refused) == 20 &&
                                sizeof(osvgpu_nvesc_refused_log) == 16 + 32 * 20,
@@ -248,7 +249,7 @@ static inline void osvgpu_nvesc_log_discovered(osvgpu_nvesc_discovered_log *log,
     const uint32_t params_bytes = bytes - OSVGPU_NVESC_RM_PARAMS_OFFSET;
     uint32_t i;
 
-    log->version = 1;
+    log->version = 2;
     log->record_bytes = sizeof(log->records[0]);
     ++log->total;
     for (i = 0; i < log->used; ++i)
@@ -265,7 +266,8 @@ static inline void osvgpu_nvesc_log_discovered(osvgpu_nvesc_discovered_log *log,
     log->records[i].count = 1;
     memset(log->records[i].first, 0, sizeof(log->records[i].first));
     memcpy(log->records[i].first, packet + OSVGPU_NVESC_RM_PARAMS_OFFSET,
-           params_bytes < 8u ? params_bytes : 8u);
+           params_bytes < sizeof(log->records[i].first) ? params_bytes
+                                                         : sizeof(log->records[i].first));
     ++log->used;
 }
 
