@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 nvumd-discover run 9 passed both previously refused escapes, but nvEncOpenEncodeSessionEx still returned NV_ENC_ERR_UNSUPPORTED_DEVICE (2). The driver refused CreateAllocation #216 with status 0xc000000d. CUDA context creation succeeded and the host logged zero Xids. Driver change 609/2 is in progress. NVENC remains blocked.",
+      "description": "c02 discovery run 9 failed session open after a kind-0x80 allocation refusal. Queue 609/2 merged as 798ece7e0 and admits that allocation only in the nvumd-discover diagnostic profile. Run 10 was dispatched on c02 with tree 12378889 and artifact 9b35bea3. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 9 failed, allocation refused",
+          "nvumd-discover, c02 run 10 dispatched",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-609-discovery-run9"
+          "./evidence.html#nvos-798ece7e0"
         ]
       }
     }
