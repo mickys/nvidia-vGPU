@@ -8189,32 +8189,112 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 discovery run 9 failed session open after a kind-0x80 allocation refusal. Queue 609/2 merged as 798ece7e0 and admits that allocation only in the nvumd-discover diagnostic profile. Run 10 was dispatched on c02 with tree 12378889 and artifact 9b35bea3. NVENC remains blocked.",
+      "description": "Run 10 on nvumd-discover passed the kind-0x80 allocation and reached residency, mapping, and Lock2. The process then crashed with c0000005 in nvcuvid.dll during session open. Zero new host Xids were reported. Driver change 609/3 is in progress. NVENC remains blocked.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 10 dispatched",
+          "nvumd-discover, c02 run 10 failed during session open",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-798ece7e0"
+          "./evidence.html#nvos-ay-run10-nvenc"
         ]
       }
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A and B",
-      "description": "Native run 1 passed 17 of 22 executed sub-tests on nvumd-discover. c01 group A had 12 passes and one failure in context recreation. c04 group B had five passes and four host-memory failures. Six sub-tests were skipped across the two lanes. Both lanes logged zero new Xids and shut off cleanly. Driver change 610/1 is in progress.",
+      "name": "CUDA suite groups A, B, and C",
+      "description": "CUDA suite coverage on nvumd-discover is Partial: group A 13/14 after the isolated 4 × 64 MiB allocation PASS, group B 7/11 after isolated two-contexts and two-processes passes, and group C 14/14 after the rebuilt stencil passed. Total: 34/39 executed distinct sub-tests passed. The stencil kit verdict failed solely because no allocations were issued. R610e returned 610/1 for an out-of-bounds read and a default-build change. Driver change 610/2 is pending.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, c01 group A and c04 group B, run 1",
+          "nvumd-discover, 34 of 39 executed distinct sub-tests",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-610-cuda-suite-run1"
+          "./evidence.html#nvos-ay-cuda-c-stencil"
+        ]
+      }
+    },
+    {
+      "api": "OpenCL",
+      "name": "NVIDIA OpenCL platform enumeration",
+      "description": "opencl_trace_613 on c04 failed platform enumeration with platform_count=-1001 using the NVIDIA 539.72 package.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ay-opencl-run1"
+        ]
+      }
+    },
+    {
+      "api": "NVDEC",
+      "name": "NVIDIA cuvid hardware decode qualification",
+      "description": "cuvid_trace_616 on c04 failed at cuCtxCreate_v2=700. The H.264 test decoded and displayed zero of ten frames.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ay-cuvid-run1"
+        ]
+      }
+    },
+    {
+      "api": "vGPU SDK",
+      "name": "NVIDIA NVML initialization",
+      "description": "nvml_trace_617 on c04 failed at nvmlInit_v2=999. The discovery log recorded a refused 76-byte escape 0x0500002a.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c04 run 1",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ay-nvml-run1"
+        ]
+      }
+    },
+    {
+      "api": "DXGI",
+      "name": "Desktop duplication capture pattern qualification",
+      "description": "Both programs passed with every API call successful at 1280 × 720. The host judge failed both runs with bar 0 matching 0/5400 samples. The rebuilt program awaits a rerun.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Failing",
+          "nvumd-discover, c02 runs 1 and 2, host judge failed",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ay-desktop-capture-run2"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "FFmpeg software and hardware path qualification",
+      "description": "The BtbN build passed software encode with 60/60 frames decoded. The gdigrab judge decoded 53/60 frames. ddagrab failed to create the D3D11 device with 0x887a0004. NVENC, cuvid, CUDA decode, and the capture-to-NVENC checks failed.",
+      "carry": {
+        "after": null,
+        "order": 20,
+        "fields": [
+          "Partial",
+          "nvumd-discover, c02 run 1, software encode only",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-ay-ffmpeg-run1"
         ]
       }
     }

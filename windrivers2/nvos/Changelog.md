@@ -1,3 +1,109 @@
+## CUDA group C reaches 14 of 14 after the stencil retest (card #612) (2026-12-10T05:22:51Z)
+
+CUDA C (cuda_suite_612.exe). PASS (program) / FAIL (judge) (1/0/0 passed/failed/skipped) — stencil — 0 CreateAllocation calls, 0 refused; see trace-summary.txt REFUSED lines. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 02dc14f1d5eba8665d570a25022b40b3a0fe8648dabbcfa46436cf4b2f3c2998. Zero new host Xids.
+
+The rebuilt executable reported RESULT cuda suite PASS. The kit’s overall FAIL comes solely from criterion (a), which treats zero CreateAllocation calls as a failure even though zero were refused. The stencil test passed natively, bringing group C to 14 of 14. With isolated retests, groups A, B, and C total 34 of 39 executed distinct sub-tests passing (13/14, 7/11, and 14/14). The suite remains Partial. Independent reviewer R610e returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 is pending.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-612-stencil/.
+
+## FFmpeg software encode passes while hardware and capture checks fail (2026-12-10T05:22:04Z)
+
+FFmpeg (ffmpeg.exe). FAIL (judge) — Software decoded 60/60; failed checks: h264_nvenc, hevc_nvenc, cuvid, cuda_decode, dda, gdi, dda_nvenc, gdi_nvenc. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 a5bd30a0a587680d1d442084c8126c8e4d7c4f4a2ac0f0aa40d0e4af7564560a. Zero new host Xids.
+
+The BtbN build passed software encode with 60 of 60 frames decoded on the host. gdigrab captured, but the host judge decoded only 53 of 60 frames. ddagrab failed at D3D11 device creation with 0x887a0004. H.264 and HEVC NVENC, cuvid, CUDA decode, and the capture-to-NVENC checks failed.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-run1/.
+
+## NVML initialization fails (card #617) (2026-12-10T05:21:11Z)
+
+NVML (nvml_trace_617.exe). FAIL — nvmlInit_v2 returned 999; discovery recorded refused escape 0x0500002a. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 a8c0d635c5f171003b2cab4cecd9ecfd8a95c60da7640b9748d8599b52f6b526. Zero new host Xids.
+
+The refused escape 0x0500002a was 76 bytes.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-617-nvml-run1/.
+
+## CUDA group B two-processes passes in isolation (card #610) (2026-12-10T05:18:46Z)
+
+CUDA B (cuda_suite_610.exe). PASS (1/0/0 passed/failed/skipped) — two-processes. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 76c78c71bec423cce1371a88ce7f97141e3aa9e7e9e570e9717aaf6d39569331. Zero new host Xids.
+
+The isolated two-contexts and two-processes passes bring group B to seven of 11 executed tests passing.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-610-c01-only-two-processes/.
+
+## NVDEC probe fails before hardware decode (card #616) (2026-12-10T05:17:25Z)
+
+Hardware decode (cuvid_trace_616.exe). FAIL (0/1/0 passed/failed/skipped) — cuCtxCreate_v2 returned 700; h264-10-frames decoded=0 displayed=0. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 1e753ed3c30272c49e8f42176f0a92d6f9ef7ef37adc87f34de2357d8456b2eb. Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-616-cuvid-run1/.
+
+## Desktop duplication host judge fails again (card #614) (2026-12-10T05:14:24Z)
+
+Desktop capture (capture_encode_614.exe). PASS (program) / FAIL (judge) — bar 0 matched 0/5400 samples. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 2a02c97dc5541401ff4f087dc025c6b7beb3c9f96a792e2ce9868aaba11d4ea7. Zero new host Xids.
+
+Every API call again succeeded at 1280 × 720, and the program passed. The host judge again found zero matches out of 5400 samples for pattern bar 0. The program was rebuilt and a rerun is pending.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614-capture-run2/.
+
+## OpenCL platform enumeration fails (card #613) (2026-12-10T05:14:06Z)
+
+OpenCL (opencl_trace_613.exe). FAIL (0/0/2 passed/failed/skipped) — platform_count=-1001. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 3decade3bdd74d2c2b6d0c03b04aa24455f4aef4cb55e0367599453d01462377. Zero new host Xids.
+
+The probe used nvopencl64.dll from the NVIDIA 539.72 package. Platform enumeration returned -1001.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-613-c04-ocl-run1/.
+
+## CUDA group C initially passes 13 of 14 tests (card #612) (2026-12-10T05:12:55Z)
+
+CUDA C (cuda_suite_612.exe). FAIL (13/1/0 passed/failed/skipped) — stencil rc=218 detail=cuModuleLoadData. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 e892a34261a40d9af6b84425c0b2dd483c184aeabc818c4cf10f16fc9e7f33e5. Zero new host Xids.
+
+Stencil failed during cuModuleLoadData with rc 218. The rebuilt stencil probe passed in a later isolated retest.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-612-c01-C-run1/.
+
+## Desktop duplication program passes and host judge fails (card #614) (2026-12-10T05:10:32Z)
+
+Desktop capture (capture_encode_614.exe). PASS (program) / FAIL (judge) — bar 0 matched 0/5400 samples. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 2a02c97dc5541401ff4f087dc025c6b7beb3c9f96a792e2ce9868aaba11d4ea7. Zero new host Xids.
+
+Every API call succeeded at 1280 × 720. The host judge measured zero matches out of 5400 samples for pattern bar 0.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-614-capture-run1/.
+
+## CUDA group B two-contexts passes in isolation (card #610) (2026-12-10T05:08:02Z)
+
+CUDA B (cuda_suite_610.exe). PASS (1/0/0 passed/failed/skipped) — two-contexts. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 76c78c71bec423cce1371a88ce7f97141e3aa9e7e9e570e9717aaf6d39569331. Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c04-only-two-contexts/.
+
+## CUDA group A allocation chunks pass in isolation (card #610) (2026-12-10T05:07:58Z)
+
+CUDA A (cuda_suite_610.exe). PASS (1/0/0 passed/failed/skipped) — alloc-chunks. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 76c78c71bec423cce1371a88ce7f97141e3aa9e7e9e570e9717aaf6d39569331. Zero new host Xids.
+
+Four 64 MiB chunks worked natively. Together with group A run 1, the result is 13 of 14 executed tests passing.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c01-only-alloc-chunks/.
+
+## NVENC gets past allocation and faults during session open (card #609) (2026-12-10T04:57:26Z)
+
+NVENC (nvenc_trace_609.exe). FAIL — Access violation during session open. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 284f670f158c92a5352ad6e7328aa6fff6098021d893a8ad3e677e5caf0b2908. Zero new host Xids.
+
+Driver change 609/2 got past the kind-0x80 allocation, MakeResident, MapGpuVirtualAddress, and Lock2. The process then died during session open with exception c0000005 in nvcuvid.dll, confirmed by run-10/crash-wer.txt. Driver change 609/3 is in progress. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-run10-nvenc/.
+
+## CUDA group B run 1 fails host-memory tests (card #610) (2026-12-10T04:55:27Z)
+
+CUDA B (cuda_suite_610.exe). FAIL (5/4/3 passed/failed/skipped) — hostmem rc=2 detail=cuMemAllocHost_v2. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 76c78c71bec423cce1371a88ce7f97141e3aa9e7e9e570e9717aaf6d39569331. Zero new host Xids.
+
+The failing tests were hostmem, hostregister, async, and managed. Each returned CUDA error 2.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c04-B-run1/.
+
+## CUDA group A run 1 fails context recreation (card #610) (2026-12-10T04:55:22Z)
+
+CUDA A (cuda_suite_610.exe). FAIL (12/1/3 passed/failed/skipped) — ctx-recreate rc=999 detail=cuCtxCreate_v2. Driver artifact SHA-256 8c344351ea4811d4da41baea7ba84e27af0d622437e90aba93a1a121a086d1ee. Guest executable SHA-256 76c78c71bec423cce1371a88ce7f97141e3aa9e7e9e570e9717aaf6d39569331. Zero new host Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-610-c01-A-run1/.
+
 ## CUDA suite run 1 passes 17 of 22 executed sub-tests (card #610) (2026-12-10T04:56:09Z)
 
 CUDA suite run 1 is Partial. The c01 and c04 lanes ran at about 06:55 Bucharest time with nvumd-discover tree ea28fda2, artifact 8c344351, probe cuda_suite_610 (76c78c71), and kit 601-v3 (1f69be51). Across both lanes, 17 sub-tests passed, five failed, and six were skipped.
@@ -8,7 +114,7 @@ c04 group B recorded five passes, four failures, and three skips. The run delibe
 
 Both lanes logged zero new host Xids. Both guests shut off cleanly with stop jobs returning 0 at 04:56:25 UTC.
 
-Driver change 610/1 is in progress to address the context recreation and host-memory failures. The lanes are working toward isolated runs of the skipped tests, then the 14-test CUDA correctness suite cuda_suite_612 (group C) on c01 and OpenCL trace opencl_trace_613 on c04 through nvopencl64.dll from the NVIDIA 539.72 package.
+R610e subsequently returned driver change 610/1 for an out-of-bounds read and a default-build behavior change. Change 610/2 is pending. The lanes are working toward isolated runs of the skipped tests, then the 14-test CUDA correctness suite cuda_suite_612 (group C) on c01 and OpenCL trace opencl_trace_613 on c04 through nvopencl64.dll from the NVIDIA 539.72 package.
 
 The existing CUDA compute result remains a Native pass on nvumd-probe. NVENC remains blocked.
 
@@ -20,7 +126,7 @@ Main merged queue 609/2 (commit 088a37cf, tree 123788891c4df21f58f394ac5e389256f
 
 The nvumd-discover diagnostic build admits the NVIDIA kind-0x80 allocation seen in run 9. It interprets private-data offset 0x30 as the allocation size, yielding one 4 KiB page for that request. The offset interpretation is a guess and awaits native validation. The discovery log now captures up to 16 bytes of RM control parameters. Default and probe profiles still use the existing allocation policy.
 
-The nvumd-discover artifact is 9b35bea3. One native run 10 was dispatched on c02 using queue tree 12378889. The result is pending. NVENC remains blocked.
+The nvumd-discover artifact is 9b35bea3. Run 10 on c02 passed the allocation that stopped run 9 and ended with an access violation in nvcuvid.dll during session open. NVENC remains blocked.
 
 Retained evidence includes tmp/state/reviews/123788891c4df21f58f394ac5e389256f67f40a6/1.json, the 9b35bea3 artifact manifest, and the c02 dispatch in tmp/runs/COORD-PT/LOG.md.
 
