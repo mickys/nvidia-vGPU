@@ -1,3 +1,31 @@
+## CUDA group F passes 12 of 13 execution tests (card #610) (2026-12-10T06:37:14Z)
+
+The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and one failure. Only two-contexts failed, with CUDA error 999 at cuMemFree_v2. It exercises the known one-live-context-per-process limit. The host logged zero new Xids, and the CUDA suite remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-ef-F-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## Software H.264 meets 720p60 and 1080p30 targets on two vCPUs (card #628) (2026-12-10T06:36:06Z)
+
+The software encode benchmark on nvumd-discover artifact 8c344351 reported RESULT bench PASS and zero new host Xids.
+
+On the two-vCPU c01 guest with AVX2 colour conversion, software H.264 reached 59.9 fps at 720p60 (about 31% CPU) and 30 fps at 1080p30 (about 30% CPU). It measured 47.7 fps at 1080p with a 60 fps target and about 26 fps at 1440p.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-628-bench-run1/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## Live H.264 stream seg2 stops at kit argument validation (2026-12-10T06:36:06Z)
+
+The stream_620 seg2 run on c02 with nvumd-discover artifact 8c344351 exited 1 after reporting RESULT arguments=1 and RESULT stream FAIL. The kit passed invalid launch arguments, so the run is void for driver qualification. The host logged zero new Xids.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-620v3-seg2/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## FFmpeg 7.1.5 reaches NVENC session open with API 11.1 (2026-12-10T06:32:28Z)
+
+The c02 FFmpeg 7.1.5 run used NVENC API 11.1, CUDA_DEVICE_MAX_CONNECTIONS=1, and nvumd-discover artifact 8c344351, which predates the #609 driver fixes. The API version check cleared and h264_nvenc reached OpenEncodeSessionEx, which returned unsupported device (2).
+
+CUVID still returned 2 (out of memory) at the decoder capability query. Software encode and gdigrab passed, and the host logged zero new Xids. FFmpeg remains Partial.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-old-maxconn/ (pass-criteria.txt, decode/judge-ffmpeg.txt, and run-1/ffmpeg-results/h264_nvenc.log).
+
 ## CUDA group E passes 12 of 18 memory and async tests (card #610) (2026-12-10T06:31:35Z)
 
 The c04 run on nvumd-discover artifact 8c344351 recorded 12 passes and six failures with zero new host Xids. Page-locked, host-register, managed, async-cross-stream, meminfo-1GiB, and alloc-2GiB all returned CUDA error 2 (out of memory).

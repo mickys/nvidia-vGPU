@@ -8204,17 +8204,17 @@
     },
     {
       "api": "WDDM",
-      "name": "CUDA suite groups A, B, C, D, and E",
-      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2.",
+      "name": "CUDA suite groups A, B, C, D, E, and F",
+      "description": "Groups A–C passed 34 of 39 executed distinct sub-tests on nvumd-discover artifact 8c344351. Corrected group D passed 13 of 15 listed tests (13 pass, one fail, one skip), after the earlier context cascade. device-uuid returned an all-zero UUID. The 610/2 regression and GPU-MMU lane hold are tracked separately. Group D2 passed 0/6 on the same artifact. A second live CUDA context in one process fails with CUDA error 2 even when created serially. Create/destroy/create works. The tested path supports one live context and one connection per process. A KMD change is in progress. Group E passed 12 of 18. Pinned host memory, unified memory, async cross-stream, and large allocation readback remain gaps. Both large allocations succeeded before cuMemcpyDtoH returned error 2. Group F passed 12 of 13. The two-contexts test returned 999 at cuMemFree_v2 and exercises the known one-live-context limit.",
       "carry": {
         "after": null,
         "order": 19,
         "fields": [
           "Partial",
-          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18",
+          "nvumd-discover, A–C 34/39 executed, D 13 pass, 1 fail, 1 skip, D2 0/6, E 12/18, F 12/13",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bg-cuda-group-e"
+          "./evidence.html#nvos-bh-cuda-group-f"
         ]
       }
     },
@@ -8285,7 +8285,7 @@
     {
       "api": "WDDM",
       "name": "FFmpeg software and hardware path qualification",
-      "description": "Software encode and gdigrab passed again. With CUDA_DEVICE_MAX_CONNECTIONS=1, CUVID and CUDA decode reached cuvidGetDecoderCaps and returned out of memory. The gdigrab to hwupload_cuda to NVENC step hit CUDA_ERROR_UNKNOWN at cuCtxCreate. Both NVENC codecs still returned -40 because the BtbN build requires API 13.0 and the library reports 12.1. FFmpeg 7.1.5 (API 12.x) is running. ddagrab and dda_nvenc still fail at D3D11 device creation.",
+      "description": "FFmpeg 7.1.5 with NVENC API 11.1 and CUDA_DEVICE_MAX_CONNECTIONS=1 cleared the API mismatch. On artifact 8c344351, which predates #609 fixes, h264_nvenc reached OpenEncodeSessionEx and returned unsupported device (2). CUVID decoder capabilities still returned 2. Software encode and gdigrab passed. Zero new host Xids.",
       "carry": {
         "after": null,
         "order": 20,
@@ -8294,7 +8294,7 @@
           "nvumd-discover, software encode and gdigrab pass, hardware fails",
           "Windows qualification",
           "Project evidence",
-          "./evidence.html#nvos-bg-ffmpeg-maxconn"
+          "./evidence.html#nvos-bh-ffmpeg-715-maxconn"
         ]
       }
     },
@@ -8317,7 +8317,7 @@
     {
       "api": "Media Foundation",
       "name": "Live H.264 streaming with software encoder",
-      "description": "c02 initialized desktop capture and the Microsoft H.264 encoder MFT, and captured a first frame. The guest TCP connection to the receiver on edi timed out with Winsock 10060. The end-to-end stream failed at the network path. The coordinator traced the timeout to guest clones sharing a static IP address.",
+      "description": "c02 initialized desktop capture and the Microsoft H.264 encoder MFT, and captured a first frame. The guest TCP connection to the receiver on edi timed out with Winsock 10060. The end-to-end stream failed at the network path. The coordinator traced the timeout to guest clones sharing a static IP address. The seg2 rerun is void for driver qualification because the kit failed launch argument validation.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8567,6 +8567,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bf-d3d-first-627"
+        ]
+      }
+    },
+    {
+      "api": "Media Foundation",
+      "name": "Software streaming encode performance",
+      "description": "On the two-vCPU c01 guest with AVX2 colour conversion, software H.264 reached 59.9 fps at 720p60 (about 31% CPU) and 30 fps at 1080p30 (about 30% CPU). It measured 47.7 fps at 1080p with a 60 fps target and about 26 fps at 1440p. The benchmark passed. The measured throughput meets the 720p60 and 1080p30 targets.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Native measurement",
+          "nvumd-discover, c01, PASS at 720p60 and 1080p30",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bh-software-encode-bench"
         ]
       }
     }
