@@ -247,7 +247,7 @@ int main(void)
           entries == 1 && versions[0] == D3D12DDI_SUPPORTED_0062 && versions[1] == 2);
 
     if (check_caps(&funcs, args.hAdapter) || check_device(&funcs, args.hAdapter) ||
-        check_committed_buffers() || check_resources() || check_empty_list_dispatch(&funcs, args.hAdapter) ||
+        check_shared_bgra() || check_committed_buffers() || check_resources() || check_empty_list_dispatch(&funcs, args.hAdapter) ||
         check_queue_creation(&funcs, args.hAdapter) ||
         check_submission(&funcs, args.hAdapter) ||
         check_submissions_ahead(&funcs, args.hAdapter) ||

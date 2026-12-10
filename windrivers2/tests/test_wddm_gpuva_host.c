@@ -263,6 +263,15 @@ static ULONG osvgpu_wddm_compute_handle(osvgpu_wddm_adapter *a)
     return OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | ++a->compute_sequence;
 }
 
+/* This mapping fixture issues monotonic IDs. The churn replay drives the
+ * real reusable allocator and verifies its live bitmap after each session. */
+static void osvgpu_wddm_put_compute_handle(osvgpu_wddm_adapter *a, ULONG handle)
+{
+    CHECK(a == &adapter && mutex_held);
+    CHECK((handle & 0xffff0000u) == OSVGPU_COMPUTE_PROCESS_HANDLE_BASE);
+    CHECK((handle & 0xffffu) && (handle & 0xffffu) <= a->compute_sequence);
+}
+
 static ULONG osvgpu_wddm_reserve_resource_handle(stand_in_handles *handles)
 {
     for (ULONG i = 1; i < RTL_NUMBER_OF(handles->used); ++i)

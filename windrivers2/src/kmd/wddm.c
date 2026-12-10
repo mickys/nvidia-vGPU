@@ -30,6 +30,12 @@
 #error "Card #393 arms A and B are retired: OSVGPU_INTERNAL_SAME_BOOT_ADOPT=1 is arm C"
 #endif
 
+#define OSVGPU_ROOT_CLIENT 0xc1d00001u
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+#define OSVGPU_NVML_CLIENT_BASE 0xc1f00000u
+static volatile LONG64 osvgpu_wddm_nvml_client_sequence;
+#endif
+
 #if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 /* Card #393: a driver restart in the same Windows boot adopts the RPC rings
  * the previous driver instance published (notes/driver-restart-same-boot-
@@ -58,7 +64,6 @@ typedef struct {
  * retained transport changes incompatibly. Package versions may share a format. */
 #define OSVGPU_ADOPT_RECORD_VERSION 4u
 #define OSVGPU_ADOPT_MODE 3u /* Arm C: no function 47; the root client freed or not. */
-#define OSVGPU_ROOT_CLIENT 0xc1d00001u
 
 typedef struct {
     ULONG page_bytes, ring_bytes, entry_bytes;
@@ -458,11 +463,11 @@ typedef struct osvgpu_wddm_publication {
  * 40 to 60 s (card #58). The table costs one PFN per page of nonpaged pool.
  * GPU-MMU builds run NVIDIA's CUDA library, whose context alone keeps 406 MiB
  * resident; at 256 MiB the device went to ERROR_OUTOFMEMORY (card #607). They
- * get 1 GiB by default or 4 GiB with big allocations. Pinned cost: each resident NVIDIA allocation pins
- * its aperture pages plus its own full-size placeholder pages, so a full 1 GiB
- * aperture pins about 2 GiB of guest RAM in an 8 GB guest. OSVGPU_APERTURE_PAGE_COUNT overrides the ceiling. */
+ * get 1 GiB by default or 4 GiB with big allocations. The combined CUDA profiles select 2 GiB. One resident
+ * aperture page plus its placeholder can pin two guest pages: a full 2 GiB
+ * aperture can pin about 4 GiB, plus the 4 MiB x64 PFN table. */
 #ifndef OSVGPU_APERTURE_PAGE_COUNT
-#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_GPUMMU ? (OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 1048576u : 262144u) : \
+#define OSVGPU_APERTURE_PAGE_COUNT (OSVGPU_INTERNAL_GPUMMU ? (OSVGPU_INTERNAL_APERTURE_2G ? 524288u : (OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 1048576u : 262144u)) : \
     OSVGPU_INTERNAL_FULL_CUBE_BACKING ? 131072u : 65536u)
 #endif
 
@@ -706,6 +711,7 @@ typedef struct osvgpu_wddm_nvumd_connections {
     LIST_ENTRY link;
     ULONG others; /* listed in the context's 0xDC1 blob */
     ULONG count;  /* extra[] entries that may have anything at the host */
+    ULONG expected_get[OSVGPU_NVUMD_CONTEXT_MAX_OTHERS];
     osvgpu_wddm_compute_channel extra[OSVGPU_NVUMD_CONTEXT_MAX_OTHERS];
 } osvgpu_wddm_nvumd_connections;
 #endif
@@ -980,7 +986,11 @@ typedef struct osvgpu_wddm_adapter {
 #endif
     osvgpu_wddm_resource_handles resource_handles;
     ULONGLONG allocation_serial;
-    ULONG compute_handle_sequence;
+    ULONG compute_handle_sequence; /* issued suffixes, or held suffixes with reuse */
+#if OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE
+    ULONG compute_handle_bits[0x10000u / 32u];
+    ULONG compute_handle_hint;
+#endif
     ULONG first_process_compute_channel;
     LIST_ENTRY compute_processes;
     volatile LONG rpc_sequence;
@@ -1156,6 +1166,9 @@ typedef struct osvgpu_wddm_process {
     osvgpu_wddm_adapter *adapter;
     volatile LONG references;
     PEPROCESS caller_process;
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    ULONG nvml_client; /* Under escape_mutex. */
+#endif
     LIST_ENTRY adapter_link;
     osvgpu_wddm_compute_channel compute;
     LIST_ENTRY compute_aliases;
@@ -1166,8 +1179,14 @@ typedef struct osvgpu_wddm_process {
     BOOLEAN nvumd_mapping_changing; /* graphics_submit_lock, writer holds escape_mutex */
 #endif
     BOOLEAN gpuva_listed;
+#if OSVGPU_INTERNAL_CTX_RECREATE
+    ULONG virtual_contexts; /* protected by escape_mutex */
+#endif
     BOOLEAN gpuva_refused;  /* the host refused it an address space */
     osvgpu_gpuva_space gpuva;
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    ULONG gpuva_4g_reservation;
+#endif
     ULONG gpuva_virtual;    /* the space's virtual memory object, or 0 */
     /* The channel for the process's virtual contexts. Its vas_handle is the
      * host address space the mapping layer fills. */
@@ -1195,6 +1214,10 @@ static void osvgpu_wddm_gpuva_unlist(osvgpu_wddm_process *process);
 static NTSTATUS osvgpu_wddm_destroy_virtual_channel(osvgpu_wddm_process *process);
 #endif
 
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+static NTSTATUS osvgpu_wddm_free_nvml_client(osvgpu_wddm_process *process);
+#endif
+
 static void osvgpu_wddm_release_process(osvgpu_wddm_process *process)
 {
     if (!process)
@@ -1208,6 +1231,11 @@ static void osvgpu_wddm_release_process(osvgpu_wddm_process *process)
     BOOLEAN had_space = FALSE;
     NTSTATUS space_status = STATUS_SUCCESS;
     ULONG refused_function = 0, refused_result = 0;
+#endif
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    NTSTATUS nvml_status = STATUS_SUCCESS;
+    if (final && process->nvml_client)
+        nvml_status = osvgpu_wddm_free_nvml_client(process);
 #endif
     if (final) {
         if (process->caller_process)
@@ -1224,6 +1252,10 @@ static void osvgpu_wddm_release_process(osvgpu_wddm_process *process)
     osvgpu_wddm_escape_unlock(adapter);
     if (!final)
         return;
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    if (!NT_SUCCESS(nvml_status))
+        osvgpu_wddm_record_qword(L"NvmlClientFreeStatusTrace", (ULONG)nvml_status);
+#endif
 #if OSVGPU_INTERNAL_GPUMMU
     if (had_space) {
         osvgpu_wddm_record_qword(L"GpuVaDestroyStatusTrace",
@@ -1337,6 +1369,9 @@ typedef struct osvgpu_wddm_allocation {
     ULONGLONG trace_id;
     ULONG trace_flags;
     BOOLEAN memory_registered;
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
+    BOOLEAN allocation_reply_uncertain;
+#endif
     BOOLEAN virtual_reserved;
     BOOLEAN owns_backing_pages;
     /* A shared UMD surface: VidMm's section pages back it, bound at aperture map. */
@@ -3297,16 +3332,7 @@ static void osvgpu_wddm_poison_rpc(osvgpu_wddm_adapter *adapter, ULONG step,
 }
 #endif
 
-#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
-#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_rpc_exchange)
-static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
-                                         ULONG function, ULONG length,
-                                         ULONG sequence)
-{
-    return osvgpu_wddm_rpc_exchange_internal(adapter, function, length, sequence, FALSE);
-}
-#endif
-
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT || OSVGPU_INTERNAL_NV_MGMT_ESCAPES
 /* RM's result for the exchange that just returned, from the reply left in the
  * message page; OSVGPU_RPC_RESULT_PENDING if the exchange got no valid reply. */
 static ULONG osvgpu_wddm_rm_result(const osvgpu_wddm_adapter *adapter, NTSTATUS status)
@@ -3316,6 +3342,18 @@ static ULONG osvgpu_wddm_rm_result(const osvgpu_wddm_adapter *adapter, NTSTATUS 
     KeMemoryBarrier();
     return *(volatile ULONG *)((PUCHAR)adapter->message_page + 16);
 }
+
+#endif
+
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+#if !defined(OSVGPU_WDDM_REPLAY) || !defined(osvgpu_wddm_rpc_exchange)
+static NTSTATUS osvgpu_wddm_rpc_exchange(osvgpu_wddm_adapter *adapter,
+                                         ULONG function, ULONG length,
+                                         ULONG sequence)
+{
+    return osvgpu_wddm_rpc_exchange_internal(adapter, function, length, sequence, FALSE);
+}
+#endif
 
 /* Free the root client 0xc1d00001 and with it the device, subdevice,
  * channels, memory and VA spaces below it. The 535 guest RM frees a client
@@ -3351,21 +3389,24 @@ static NTSTATUS osvgpu_wddm_free_root_client(osvgpu_wddm_adapter *adapter,
     return status;
 }
 
-static NTSTATUS osvgpu_wddm_alloc_root_client(osvgpu_wddm_adapter *adapter)
-{
-    osvgpu_alloc_root root = {0};
+#endif /* OSVGPU_INTERNAL_SAME_BOOT_ADOPT */
 
-    root.h_client = OSVGPU_ROOT_CLIENT;
-    root.process_id = 4;
-    root.process_name = "osvgpu";
-    if (osvgpu_encode_alloc_root(adapter->message_page, PAGE_SIZE, &root, 2) !=
+static NTSTATUS osvgpu_wddm_alloc_root_client(osvgpu_wddm_adapter *adapter,
+    const osvgpu_alloc_root *root, ULONG sequence)
+{
+    if (osvgpu_encode_alloc_root(adapter->message_page, PAGE_SIZE, root, sequence) !=
         OSVGPU_OK)
         return STATUS_DATA_ERROR;
     KeMemoryBarrier();
     return osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_ROOT,
-                                    OSVGPU_ALLOC_ROOT_MESSAGE, 2);
+                                    OSVGPU_ALLOC_ROOT_MESSAGE, sequence);
 }
 
+static const osvgpu_alloc_root osvgpu_wddm_adapter_root = {
+    .h_client = OSVGPU_ROOT_CLIENT, .process_id = 4, .process_name = "osvgpu",
+};
+
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
 /* Arm C on adopted rings: the host still has the previous instance's session.
  * Free its root client unless StopDevice did, then allocate the root again.
  * If ALLOC_ROOT is refused although StopDevice reported the free, free here
@@ -3384,7 +3425,7 @@ static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
     }
     status = free_status;
     if (!adapter->rpc_poisoned) {
-        status = osvgpu_wddm_alloc_root_client(adapter);
+        status = osvgpu_wddm_alloc_root_client(adapter, &osvgpu_wddm_adapter_root, 2);
         root_result = osvgpu_wddm_rm_result(adapter, status);
         if (status == STATUS_UNSUCCESSFUL && path == OSVGPU_RESUME_DIRECT) {
             path = OSVGPU_RESUME_RETRIED;
@@ -3392,7 +3433,7 @@ static NTSTATUS osvgpu_wddm_resume_session(osvgpu_wddm_adapter *adapter)
             status = free_status;
             root_result = OSVGPU_RPC_RESULT_PENDING;
             if (!adapter->rpc_poisoned) {
-                status = osvgpu_wddm_alloc_root_client(adapter);
+                status = osvgpu_wddm_alloc_root_client(adapter, &osvgpu_wddm_adapter_root, 2);
                 root_result = osvgpu_wddm_rm_result(adapter, status);
             }
         }
@@ -3485,7 +3526,6 @@ static NTSTATUS osvgpu_wddm_read_gr_geometry(osvgpu_wddm_adapter *adapter)
 
 static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
 {
-    osvgpu_alloc_root root = {0};
     osvgpu_share_device device = {0};
     osvgpu_subdevice subdevice = {0};
     NTSTATUS status;
@@ -3501,15 +3541,7 @@ static NTSTATUS osvgpu_wddm_setup_objects(osvgpu_wddm_adapter *adapter)
     }
 #endif
     if (adapter->object_stage == 0) {
-        root.h_client = 0xc1d00001u;
-        root.process_id = 4;
-        root.process_name = "osvgpu";
-        if (osvgpu_encode_alloc_root(adapter->message_page, PAGE_SIZE,
-                                     &root, 2) != OSVGPU_OK)
-            return STATUS_DATA_ERROR;
-        KeMemoryBarrier();
-        status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_ROOT,
-                                          OSVGPU_ALLOC_ROOT_MESSAGE, 2);
+        status = osvgpu_wddm_alloc_root_client(adapter, &osvgpu_wddm_adapter_root, 2);
         if (!NT_SUCCESS(status))
             return status;
         adapter->object_stage = 1;
@@ -4229,8 +4261,43 @@ static ULONG osvgpu_wddm_compute_handle(osvgpu_wddm_adapter *adapter)
 {
     if (adapter->compute_handle_sequence == 0xffffu)
         return 0;
+#if OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE
+    /* All users hold escape_mutex. Zero is reserved. */
+    ULONG suffix = adapter->compute_handle_hint;
+    do {
+        suffix = suffix == 0xffffu ? 1u : suffix + 1u;
+    } while (adapter->compute_handle_bits[suffix / 32u] & (1u << (suffix % 32u)));
+    adapter->compute_handle_bits[suffix / 32u] |= 1u << (suffix % 32u);
+    ++adapter->compute_handle_sequence;
+    adapter->compute_handle_hint = suffix;
+    return OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | suffix;
+#else
     return OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | ++adapter->compute_handle_sequence;
+#endif
 }
+
+/* Caller has either received FREE's acknowledgement or established that
+ * the handle never named a host object. An uncertain RPC retains its ID. */
+static void osvgpu_wddm_put_compute_handle(osvgpu_wddm_adapter *adapter, ULONG handle)
+{
+#if OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE
+    if (!handle || adapter->rpc_poisoned)
+        return;
+    ULONG suffix = handle & 0xffffu;
+    ULONG mask = 1u << (suffix % 32u);
+    if ((handle & 0xffff0000u) != OSVGPU_COMPUTE_PROCESS_HANDLE_BASE ||
+        !(adapter->compute_handle_bits[suffix / 32u] & mask))
+        return;
+    adapter->compute_handle_bits[suffix / 32u] &= ~mask;
+    --adapter->compute_handle_sequence;
+    if (suffix <= adapter->compute_handle_hint)
+        adapter->compute_handle_hint = suffix - 1u;
+#else
+    UNREFERENCED_PARAMETER(adapter);
+    UNREFERENCED_PARAMETER(handle);
+#endif
+}
+
 
 static NTSTATUS osvgpu_wddm_free_rm_object(osvgpu_wddm_adapter *adapter,
     ULONG parent, ULONG handle)
@@ -4459,8 +4526,8 @@ static void osvgpu_wddm_trace_mapping(void *context, ULONG operation,
 #endif
 
 /* 609/4: per-process channel pages at fixed addresses (nvumd_alloc.h),
- * discovery build only. */
-#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVUMD_FIXED_ALIAS_609
+ * enabled in the CUDA trial profiles. */
+#if OSVGPU_INTERNAL_FIXED_ALIAS_609
 #define OSVGPU_WDDM_FIXED_ALIAS(handle) osvgpu_nvumd_fixed_alias_va(handle)
 #else
 #define OSVGPU_WDDM_FIXED_ALIAS(handle) 0ull
@@ -10696,6 +10763,8 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
 
     if (result == OSVGPU_NVESC_REPLIED)
         return STATUS_SUCCESS;
+    if (result == OSVGPU_NVESC_PRIVATE_NOT_SUPPORTED)
+        return STATUS_NOT_SUPPORTED;
     if (result == OSVGPU_NVESC_UNSUPPORTED) {
         const ULONGLONG count = (ULONGLONG)InterlockedIncrement64(
             &osvgpu_wddm_nvumd_unknown_escapes);
@@ -10885,12 +10954,137 @@ done:
 #endif
 #endif
 
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+/* The client is only used for management. Keep it separate from the
+ * adapter's rendering client and release it with the owning WDDM process. */
+static NTSTATUS osvgpu_wddm_free_nvml_client(osvgpu_wddm_process *process)
+{
+    osvgpu_wddm_adapter *adapter = process->adapter;
+    if (adapter->rpc_poisoned || !adapter->message_page
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+        || adapter->rpc_closing
+#endif
+        )
+        return STATUS_DEVICE_NOT_READY;
+
+    ULONG sequence = osvgpu_wddm_next_rpc_sequence(adapter);
+    if (osvgpu_encode_free_client(adapter->message_page, PAGE_SIZE,
+            process->nvml_client, 0, sequence) != OSVGPU_OK)
+        return STATUS_DATA_ERROR;
+    KeMemoryBarrier();
+    return osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_FREE, OSVGPU_FREE_MESSAGE, sequence);
+}
+
+static NTSTATUS osvgpu_wddm_nvml_alloc_client(osvgpu_wddm_adapter *adapter,
+    const DXGKARG_ESCAPE *escape)
+{
+    const osvgpu_wddm_device *device = escape->hDevice;
+    osvgpu_wddm_process *process = NULL;
+    if (escape->Flags.Value || escape->hContext ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || ExGetPreviousMode() != UserMode)
+        return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS status = STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&adapter->escape_mutex);
+    if (device && device->magic == OSVGPU_WDDM_DEVICE_MAGIC && device->adapter == adapter)
+        process = device->process;
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    if (!device) {
+        /* Adapter-only escapes can still use a live device that was opened
+         * by this caller. The escape mutex protects the process lifetime. */
+        const PEPROCESS caller = PsGetCurrentProcess();
+        KIRQL irql;
+        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+        for (const osvgpu_wddm_device *d = adapter->nvumd_devices; caller && d; d = d->guard_next) {
+            if (d->guard_caller == caller && d->process) {
+                if (process && process != d->process) {
+                    process = NULL;
+                    break;
+                }
+                process = d->process;
+            }
+        }
+        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    }
+#endif
+    if (!process)
+        goto done;
+
+    status = STATUS_DEVICE_NOT_READY;
+    if (adapter->object_stage != 4 || adapter->rpc_poisoned || !adapter->message_page
+#if OSVGPU_INTERNAL_SAME_BOOT_ADOPT
+        || adapter->rpc_closing
+#endif
+        )
+        goto done;
+
+    if (!process->nvml_client) {
+        const ULONG64 id = InterlockedIncrement64(&osvgpu_wddm_nvml_client_sequence);
+        if (id > 0xffffu) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+        const osvgpu_alloc_root root = {
+            .h_client = OSVGPU_NVML_CLIENT_BASE | (ULONG)id,
+            .process_id = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(),
+            .process_name = "nvml",
+        };
+        status = osvgpu_wddm_alloc_root_client(adapter, &root,
+            osvgpu_wddm_next_rpc_sequence(adapter));
+        if (!NT_SUCCESS(status)) {
+            if (status == STATUS_UNSUCCESSFUL && !adapter->rpc_poisoned) {
+                osvgpu_nvesc_put32(escape->pPrivateDriverData,
+                    OSVGPU_NVESC_ALLOC_STATUS_OFFSET, osvgpu_wddm_rm_result(adapter, status));
+                status = STATUS_SUCCESS;
+            }
+            goto done;
+        }
+        process->nvml_client = root.h_client;
+    }
+    osvgpu_nvesc_root_alloc_reply(escape->pPrivateDriverData, process->nvml_client);
+    status = STATUS_SUCCESS;
+done:
+    osvgpu_wddm_escape_unlock(adapter);
+    return status;
+}
+#endif
+
 /* Every NVDA packet: a PROVISIONAL one from a live virtual context (card
  * #605), else the replies above. */
 static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
                                               const DXGKARG_ESCAPE *escape)
 {
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    if (osvgpu_nvesc_root_alloc_matches(escape->pPrivateDriverData, escape->PrivateDriverDataSize))
+        return osvgpu_wddm_nvml_alloc_client(adapter, escape);
+#endif
 #if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT
+#if OSVGPU_INTERNAL_MEDIA_RM_TRACE
+    const UCHAR *packet = escape->pPrivateDriverData;
+    const ULONG cls = osvgpu_nvesc_media_alloc_class(packet, escape->PrivateDriverDataSize);
+    if (cls) {
+        const BOOLEAN channel = cls == 0xa06c || cls == 0xc56f;
+        struct {
+            ULONG version, pid, cls, client, parent, object, param_bytes;
+            ULONG size, prohibit_multiple_instances, instance;
+        } record = {0};
+        record.version = 1;
+        record.pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+        record.cls = cls;
+        record.client = osvgpu_nvesc_get32(packet, 0x30);
+        record.parent = osvgpu_nvesc_get32(packet, 0x34);
+        record.object = osvgpu_nvesc_get32(packet, 0x38);
+        record.param_bytes = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_SIZE_OFFSET);
+        if (!channel && record.param_bytes == (cls == 0xc9fa ? 8u : 12u)) {
+            record.size = osvgpu_nvesc_get32(packet, 0x48);
+            record.prohibit_multiple_instances = osvgpu_nvesc_get32(packet, 0x4c);
+            if (cls != 0xc9fa)
+                record.instance = osvgpu_nvesc_get32(packet, 0x50);
+        }
+        osvgpu_wddm_record_binary(channel ? L"NvUmdMediaChannelAllocTrace" :
+            L"NvUmdMediaEngineAllocTrace", &record, sizeof(record));
+    }
+#endif
     if (escape->PrivateDriverDataSize == OSVGPU_NVESC_DEBUGGER_BYTES &&
         osvgpu_wddm_nvumd_live_context(adapter, escape) &&
         osvgpu_nvesc_refuse_debugger(escape->pPrivateDriverData,
@@ -11548,6 +11742,19 @@ static NTSTATUS osvgpu_wddm_allocate_gpu_backing(
         status = osvgpu_wddm_rpc_exchange(adapter, OSVGPU_FN_ALLOC_MEMORY,
             OSVGPU_ALLOC_MEMORY_MESSAGE, sequence);
         if (!NT_SUCCESS(status)) {
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
+            /* The escape mutex protects the allocation. Read the failed RPC
+             * under its own mutex. A consume timeout precedes publication.
+             * The wire encoder writes the send-ring PUT before its BAR stores. */
+            if (allocation->nvumd && !allocation->memory_registered) {
+                ExAcquireFastMutex(&adapter->rpc_mutex);
+                const osvgpu_wddm_rpc_failure *failure = &adapter->rpc_failure;
+                allocation->allocation_reply_uncertain = adapter->rpc_poisoned &&
+                    failure->sequence == sequence && failure->function == OSVGPU_FN_ALLOC_MEMORY &&
+                    failure->step >= OSVGPU_RPC_FAILED_STORES && failure->step <= OSVGPU_RPC_FAILED_ACK;
+                ExReleaseFastMutex(&adapter->rpc_mutex);
+            }
+#endif
             ExFreePoolWithTag(pfns, OSVGPU_WDDM_ALLOCATION_TAG);
             return status; /* A timed-out host may still read the retained tables. */
         }
@@ -11634,6 +11841,7 @@ static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *adapter,
     NTSTATUS status = osvgpu_wddm_free_rm_object(adapter, 0xc1d10001u,
         allocation->compute_alias_handle);
     if (NT_SUCCESS(status)) {
+        osvgpu_wddm_put_compute_handle(adapter, allocation->compute_alias_handle);
         allocation->compute_alias_handle = 0;
         allocation->compute_alias_va = 0;
     }
@@ -11662,6 +11870,8 @@ static NTSTATUS osvgpu_wddm_get_compute_alias(osvgpu_wddm_process *process,
         allocation->desc.allocation_bytes, 0, &allocation->compute_alias_va, extra);
     if (NT_SUCCESS(status))
         allocation->compute_alias_handle = handle;
+    else
+        osvgpu_wddm_put_compute_handle(adapter, handle);
     return status;
 }
 
@@ -11759,12 +11969,39 @@ static NTSTATUS osvgpu_wddm_destroy_channel(osvgpu_wddm_process *process,
             goto done;
         state->object_stage = objects[i].stage - 1;
     }
+#if OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE
+    /* Extra connection channels borrow their parent's VAS, TSG and share. */
+    if (state == &process->compute
+#if OSVGPU_INTERNAL_GPUMMU
+        || state == &process->virtual_channel
+#endif
+    ) {
+        osvgpu_wddm_put_compute_handle(adapter, state->vas_handle);
+        osvgpu_wddm_put_compute_handle(adapter, state->tsg_handle);
+        osvgpu_wddm_put_compute_handle(adapter, state->share_handle);
+    }
+    const ULONG owned[] = {state->channel_handle, state->class_handle,
+        state->userd_handle, state->gpfifo_handle, state->gpfifo_virtual_handle,
+        state->push_handle, state->push_virtual_handle,
+#if OSVGPU_INTERNAL_GPUMMU
+        state->graphics_handle, state->copy_handle,
+#if OSVGPU_INTERNAL_VIRTUAL_CE
+        state->ce_handle,
+#endif
+#endif
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(owned); ++i)
+        osvgpu_wddm_put_compute_handle(adapter, owned[i]);
+#endif
     if (state->push_page)
         MmFreeContiguousMemory(state->push_page);
     if (state->gpfifo_page)
         MmFreeContiguousMemory(state->gpfifo_page);
     if (state->userd_page)
         MmFreeContiguousMemory(state->userd_page);
+#if OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE
+    RtlZeroMemory(state, sizeof(*state));
+#endif
 done:
 #if OSVGPU_INTERNAL_GPUMMU
     /* STATUS_UNSUCCESSFUL is a host's refusal, and the calls here are frees:
@@ -11812,7 +12049,8 @@ static NTSTATUS osvgpu_wddm_nvumd_close_connections(osvgpu_wddm_process *process
         osvgpu_wddm_compute_channel *state = &block->extra[block->count - 1u];
         /* USERD backing is allocated before the first registration RPC.
          * Its refusal leaves stage zero with a guest page still owned. */
-        if (state->stage != 0 || state->userd_page != NULL)
+        if (state->stage != 0 || state->userd_page != NULL ||
+            (OSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE && state->channel_handle != 0))
             status = osvgpu_wddm_destroy_channel(process, state);
         if (NT_SUCCESS(status))
             --block->count;
@@ -12280,8 +12518,8 @@ static BOOLEAN osvgpu_wddm_nvumd_alloc_admit(const unsigned char *copy,
     *kind = 0;
     *bytes = 0;
     if (osvgpu_nvumd_alloc_parse(copy, OSVGPU_NVUMD_ALLOC_DESC_BYTES, kind, bytes)) {
-#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER && OSVGPU_NVUMD_ALLOC_KIND80_609
-        /* Card #609, discovery build only: kind 0x80 with its size GUESSED
+#if (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER || OSVGPU_INTERNAL_NVDEC_KIND80) && OSVGPU_NVUMD_ALLOC_KIND80_609
+        /* Cards #594/#609: kind 0x80 with its size GUESSED
          * from the u32 at 0x30 (nvumd_alloc.h); driver pages as kind 0x800. */
         if (osvgpu_nvumd_alloc_parse_kind80(copy, OSVGPU_NVUMD_ALLOC_DESC_BYTES, bytes) == 0) {
             *kind = OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80;
@@ -12312,6 +12550,40 @@ static BOOLEAN osvgpu_wddm_nvumd_alloc_admit(const unsigned char *copy,
 }
 #endif
 
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+static void osvgpu_wddm_block_caller_devices(osvgpu_wddm_adapter *adapter)
+{
+    PEPROCESS caller = PsGetCurrentProcess();
+    BOOLEAN matched = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    for (osvgpu_wddm_device *d = adapter->nvumd_devices; d; d = d->guard_next)
+        if (caller && d->guard_caller == caller)
+            matched = TRUE;
+    for (osvgpu_wddm_device *d = adapter->nvumd_devices; d; d = d->guard_next)
+        if (!matched || d->guard_caller == caller)
+            d->allocation_refused = TRUE;
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+}
+#endif
+
+/* Site IDs refer to the return sites on e47a7cc25. Preserve the last
+ * matching outcome across unrelated allocations. */
+static NTSTATUS osvgpu_wddm_allocation_site(BOOLEAN kind80, ULONG site, NTSTATUS status)
+{
+    if (kind80) {
+        const ULONGLONG result = ((ULONGLONG)site << 32) | (ULONG)status;
+        osvgpu_wddm_record_qword(L"CreateAllocationKind80SiteTrace", result);
+        if (!NT_SUCCESS(status)) {
+            static LONG failures;
+            osvgpu_wddm_record_qword(L"CreateAllocationKind80FailureTrace", result);
+            osvgpu_wddm_record_qword(L"CreateAllocationKind80FailuresTrace",
+                (ULONG)InterlockedIncrement(&failures));
+        }
+    }
+    return osvgpu_wddm_mode_result(1, status);
+}
+
 static NTSTATUS osvgpu_wddm_create_allocation_impl(
     HANDLE adapter_handle, INOUT_PDXGKARG_CREATEALLOCATION args)
 {
@@ -12330,6 +12602,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     BOOLEAN created_resource = FALSE;
     BOOLEAN owns_backing_pages = FALSE;
     /* NVIDIA's CUDA allocation descriptor (card #596); system: pSystemMem pages. */
+    BOOLEAN kind80 = FALSE;
     BOOLEAN nvumd = FALSE;
     BOOLEAN nvumd_system = FALSE;
     ULONG rpc_header[8];
@@ -12354,9 +12627,29 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         osvgpu_wddm_record_qword(L"CreateAllocationInfoArrayTrace",
                                  args->pAllocationInfo != NULL ? 1u : 0u);
     }
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    /* Use the KMD private-data copy. A short payload can still identify its
+     * kind, including when the later exact-length check rejects it. */
+    if (args && args->NumAllocations && args->pAllocationInfo) {
+        const DXGK_ALLOCATIONINFO *info = &args->pAllocationInfo[0];
+        if (info->pPrivateDriverData && info->PrivateDriverDataSize >=
+                OSVGPU_NVUMD_ALLOC_KIND_OFFSET + sizeof(ULONG)) {
+            const UCHAR *data = info->pPrivateDriverData;
+            ULONG magic, kind;
+            RtlCopyMemory(&magic, data, sizeof(magic));
+            RtlCopyMemory(&kind, data + OSVGPU_NVUMD_ALLOC_KIND_OFFSET, sizeof(kind));
+            kind80 = magic == OSVGPU_NVUMD_SIGNATURE && kind == OSVGPU_NVUMD_ALLOC_KIND_PROVISIONAL_80;
+            if (kind80) {
+                static LONG calls;
+                osvgpu_wddm_record_qword(L"CreateAllocationKind80CallsTrace",
+                    (ULONG)InterlockedIncrement(&calls));
+            }
+        }
+    }
+#endif
     if (adapter == NULL || args == NULL || args->NumAllocations != 1 ||
         args->pAllocationInfo == NULL)
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12317, STATUS_INVALID_PARAMETER);
     allocation_info = &args->pAllocationInfo[0];
     RtlZeroMemory(&normalized_desc, sizeof(normalized_desc));
     osvgpu_wddm_record_qword(L"CreateAllocationInfoPrivateSizeTrace",
@@ -12379,10 +12672,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                 !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(primary_desc->format) ||
                 primary_desc->gpu_virtual_address != 0 ||
                 primary_desc->height > MAXULONG / primary_desc->pitch)
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+                return osvgpu_wddm_allocation_site(kind80, 12340, STATUS_INVALID_PARAMETER);
             bytes = primary_desc->pitch * primary_desc->height;
             if (bytes > MAXULONG - (PAGE_SIZE - 1u))
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+                return osvgpu_wddm_allocation_site(kind80, 12343, STATUS_INVALID_PARAMETER);
             bytes = (bytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
@@ -12408,10 +12701,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             unsigned int kind = 0;
             unsigned long long bytes = 0;
             if (allocation_info->PrivateDriverDataSize != sizeof(copy) || !args->Flags.Resource)
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+                return osvgpu_wddm_allocation_site(kind80, 12369, STATUS_INVALID_PARAMETER);
             RtlCopyMemory(copy, allocation_info->pPrivateDriverData, sizeof(copy));
             if (!osvgpu_wddm_nvumd_alloc_admit(copy, &kind, &bytes))
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+                return osvgpu_wddm_allocation_site(kind80, 12372, STATUS_INVALID_PARAMETER);
             normalized_desc.magic = OSVGPU_UMD_RESOURCE_MAGIC;
             normalized_desc.version = OSVGPU_UMD_RESOURCE_VERSION;
             normalized_desc.size = sizeof(normalized_desc);
@@ -12426,10 +12719,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                 ((ULONGLONG)kind << 32) | (bytes / PAGE_SIZE));
 #endif
         } else {
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12387, STATUS_INVALID_PARAMETER);
         }
     } else {
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12390, STATUS_INVALID_PARAMETER);
     }
     if (allocation_info->PrivateDriverDataSize >= sizeof(*desc) &&
         !owns_backing_pages) {
@@ -12450,7 +12743,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             desc->flags != OSVGPU_UMD_RESOURCE_BUFFER || desc->format ||
             desc->height != 1 || desc->width != desc->allocation_bytes ||
             desc->pitch != desc->allocation_bytes)
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12411, STATUS_INVALID_PARAMETER);
         desc->version = OSVGPU_UMD_RESOURCE_VERSION;
     }
 #endif
@@ -12465,7 +12758,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         const ULONGLONG bytes = (ULONGLONG)desc->pitch * desc->height;
         if (((bytes + PAGE_SIZE - 1u) & ~(ULONGLONG)(PAGE_SIZE - 1u)) !=
             desc->allocation_bytes)
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12426, STATUS_INVALID_PARAMETER);
         normalized_desc.width = desc->allocation_bytes;
         normalized_desc.height = 1;
         normalized_desc.pitch = desc->allocation_bytes;
@@ -12516,29 +12809,29 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
              (desc->flags == OSVGPU_UMD_RESOURCE_DEPTH ||
               desc->flags == OSVGPU_UMD_RESOURCE_DEPTH_4X) ?
              osvgpu_depth_sample_bytes(desc->format) : osvgpu_color_texel_bytes(desc->format)))
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12477, STATUS_INVALID_PARAMETER);
     if (desc->flags == OSVGPU_UMD_RESOURCE_TILED_RGBA32_1D) {
         if (!OSVGPU_INTERNAL_TILED_RGBA32_1D || desc->format != OSVGPU_DXGI_FORMAT_RGBA32_FLOAT ||
             desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
             !osvgpu_rgba32_1d_layout_matches(desc->width, desc->height, desc->pitch,
                 desc->allocation_bytes))
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12483, STATUS_INVALID_PARAMETER);
     } else if (desc->format == OSVGPU_DXGI_FORMAT_RGBA32_FLOAT) {
         uint32_t pitch, bytes;
         if (desc->version != OSVGPU_UMD_RESOURCE_VERSION ||
             osvgpu_rgba32_float_pitch_layout(desc->width, desc->height, &pitch, &bytes) ||
             desc->pitch != pitch || desc->allocation_bytes != bytes)
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12489, STATUS_INVALID_PARAMETER);
     } else if (osvgpu_bc_block_bytes(desc->format)) {
         struct osvgpu_mip_layout layout;
         if ((desc->format == OSVGPU_DXGI_FORMAT_BC1_UNORM && !OSVGPU_INTERNAL_BC1_SRGB_SAMPLE) ||
             ((desc->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB) && !OSVGPU_BC1_MIP_SAMPLE_BUILD) ||
             osvgpu_bc_layout_from_resource(desc, &layout))
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12495, STATUS_INVALID_PARAMETER);
     } else if (desc->version == OSVGPU_UMD_RESOURCE_TILED_VOLUME_VERSION) {
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages || osvgpu_volume_layout_from_resource(desc, &layout))
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12499, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY) {
         struct osvgpu_mip_layout layout;
         if (owns_backing_pages ||
@@ -12547,13 +12840,13 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             (desc->format == OSVGPU_ESCAPE_FORMAT_B8G8R8A8_UNORM && !OSVGPU_INTERNAL_BGRA_SRGB_ARRAY) ||
             (osvgpu_array_layout_from_resource(desc, &layout) &&
              osvgpu_rgba8_cube_mip_layout_from_resource(desc, &layout)))
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12508, STATUS_INVALID_PARAMETER);
     } else if (desc->flags & OSVGPU_UMD_RESOURCE_TILED_MIPS) {
         struct osvgpu_mip_layout mip_layout;
         if (owns_backing_pages || osvgpu_mip_layout_from_resource(
                 desc->format, desc->width, desc->height, desc->pitch, desc->allocation_bytes,
                 desc->flags, &mip_layout))
-            return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+            return osvgpu_wddm_allocation_site(kind80, 12514, STATUS_INVALID_PARAMETER);
     }
     /* A shared surface carries no process address. Other processes open it, so
      * its pages cannot be the creator's: VidMm's section pages back it, as for
@@ -12574,12 +12867,12 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         (desc->user_address == 0 || desc->gpu_virtual_address != 0 ||
          desc->user_address > MAXULONGLONG - desc->allocation_bytes ||
          (desc->user_address & (PAGE_SIZE - 1u)) != 0))
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12535, STATUS_INVALID_PARAMETER);
     minimum_bytes = (ULONGLONG)desc->pitch *
         (osvgpu_bc_block_bytes(desc->format) ? osvgpu_bc3_blocks(desc->height) : desc->height);
     if (minimum_bytes > desc->allocation_bytes ||
         (desc->allocation_bytes & (PAGE_SIZE - 1u)) != 0)
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12540, STATUS_INVALID_PARAMETER);
     page_count = desc->allocation_bytes / PAGE_SIZE;
     const BOOLEAN rg32_array = desc->format == OSVGPU_DXGI_FORMAT_RG32_FLOAT &&
         (desc->flags & OSVGPU_UMD_RESOURCE_TILED_ARRAY);
@@ -12594,7 +12887,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         desc->flags == OSVGPU_UMD_RESOURCE_BUFFER && OSVGPU_INTERNAL_LARGE_IMAGE_BACKING ?
         OSVGPU_TRANSPORT_MAX_PAGES : OSVGPU_WDDM_MAX_ALLOC_PAGES;
     if (page_count > max_pages)
-        return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+        return osvgpu_wddm_allocation_site(kind80, 12555, STATUS_INVALID_PARAMETER);
 
     if (section_backed)
         owns_backing_pages = TRUE; /* placeholder pages until the aperture map */
@@ -12611,7 +12904,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                 MmFreePagesFromMdl(backing_mdl);
                 ExFreePool(backing_mdl);
             }
-            return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+            return osvgpu_wddm_allocation_site(kind80, 12572, STATUS_INSUFFICIENT_RESOURCES);
         }
         __try {
             backing_system_address = MmMapLockedPagesSpecifyCache(
@@ -12623,7 +12916,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         if (backing_system_address == NULL) {
             MmFreePagesFromMdl(backing_mdl);
             ExFreePool(backing_mdl);
-            return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+            return osvgpu_wddm_allocation_site(kind80, 12584, STATUS_INSUFFICIENT_RESOURCES);
         }
         RtlZeroMemory(backing_system_address, desc->allocation_bytes);
         normalized_desc.user_address = (ULONGLONG)(ULONG_PTR)
@@ -12632,12 +12925,12 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         backing_mdl = IoAllocateMdl((PVOID)(ULONG_PTR)desc->user_address,
             desc->allocation_bytes, FALSE, FALSE, NULL);
         if (backing_mdl == NULL)
-            return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+            return osvgpu_wddm_allocation_site(kind80, 12593, STATUS_INSUFFICIENT_RESOURCES);
         __try {
             MmProbeAndLockPages(backing_mdl, UserMode, IoModifyAccess);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             IoFreeMdl(backing_mdl);
-            return osvgpu_wddm_mode_result(1, GetExceptionCode());
+            return osvgpu_wddm_allocation_site(kind80, 12598, GetExceptionCode());
         }
 #if OSVGPU_INTERNAL_D3D12
         if (write_combined) {
@@ -12655,7 +12948,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         if (backing_system_address == NULL) {
             MmUnlockPages(backing_mdl);
             IoFreeMdl(backing_mdl);
-            return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+            return osvgpu_wddm_allocation_site(kind80, 12616, STATUS_INSUFFICIENT_RESOURCES);
         }
     }
 
@@ -12672,7 +12965,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                     MmUnlockPages(backing_mdl);
                     IoFreeMdl(backing_mdl);
                 }
-                return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+                return osvgpu_wddm_allocation_site(kind80, 12633, STATUS_INSUFFICIENT_RESOURCES);
             }
             RtlZeroMemory(resource, sizeof(*resource));
             resource->magic = OSVGPU_WDDM_RESOURCE_MAGIC;
@@ -12688,7 +12981,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                     MmUnlockPages(backing_mdl);
                     IoFreeMdl(backing_mdl);
                 }
-                return osvgpu_wddm_mode_result(1, STATUS_INVALID_PARAMETER);
+                return osvgpu_wddm_allocation_site(kind80, 12649, STATUS_INVALID_PARAMETER);
             }
         }
     }
@@ -12706,7 +12999,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             MmUnlockPages(backing_mdl);
             IoFreeMdl(backing_mdl);
         }
-        return osvgpu_wddm_mode_result(1, STATUS_INSUFFICIENT_RESOURCES);
+        return osvgpu_wddm_allocation_site(kind80, 12667, STATUS_INSUFFICIENT_RESOURCES);
     }
     RtlZeroMemory(allocation, sizeof(*allocation));
     allocation->magic = OSVGPU_WDDM_ALLOCATION_MAGIC;
@@ -12738,9 +13031,15 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
         ExFreePoolWithTag(allocation, OSVGPU_WDDM_ALLOCATION_TAG);
         if (created_resource)
             ExFreePoolWithTag(resource, OSVGPU_WDDM_RESOURCE_TAG);
-        return osvgpu_wddm_mode_result(1, STATUS_DEVICE_PROTOCOL_ERROR);
+        return osvgpu_wddm_allocation_site(kind80, 12699, STATUS_DEVICE_PROTOCOL_ERROR);
     }
     status = osvgpu_wddm_allocate_gpu_backing(adapter, allocation);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
+    /* Capture this transaction's outcome under escape_mutex, before rollback
+     * clears its stage. A poisoned first reply leaves host ownership unknown. */
+    if (!NT_SUCCESS(status) && nvumd && (allocation->memory_registered || allocation->allocation_reply_uncertain))
+        osvgpu_wddm_block_caller_devices(adapter);
+#endif
     RtlCopyMemory(rpc_header, adapter->message_page, sizeof(rpc_header));
     rpc_indices = (ULONGLONG)*(volatile ULONG *)
         ((PUCHAR)adapter->send_page + 8) |
@@ -12758,7 +13057,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
             ExFreePoolWithTag(allocation, OSVGPU_WDDM_ALLOCATION_TAG);
             if (created_resource)
                 ExFreePoolWithTag(resource, OSVGPU_WDDM_RESOURCE_TAG);
-            return osvgpu_wddm_mode_result(1, status);
+            return osvgpu_wddm_allocation_site(kind80, 12719, status);
         }
     }
     /* Retain uncertain remote ownership on the adapter list even when the
@@ -12775,7 +13074,7 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
     osvgpu_wddm_record_allocation_rpc(status, rpc_header,
                                      rpc_indices, rpc_poisoned);
     if (!NT_SUCCESS(status))
-        return osvgpu_wddm_mode_result(1, status);
+        return osvgpu_wddm_allocation_site(kind80, 12736, status);
 
     /* pPrivateDriverData is in/out on D3DDDI_ALLOCATIONINFO. Returning the
      * assigned VA gives the UMD its target address without an address guess. */
@@ -12867,10 +13166,10 @@ static NTSTATUS osvgpu_wddm_create_allocation_impl(
                              allocation_info->hAllocation != NULL ? 1u : 0u);
     if (created_resource)
         args->hResource = resource;
-    return osvgpu_wddm_mode_result(1, STATUS_SUCCESS);
+    return osvgpu_wddm_allocation_site(kind80, 12828, STATUS_SUCCESS);
 }
 
-#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && !OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
 /* CreateAllocation has no hDevice. A matching caller narrows the refusal to
  * its devices. A system worker or unknown caller invalidates existing devices
  * on the adapter. Only NVDA command packets consult the latch. */
@@ -12887,17 +13186,7 @@ static void osvgpu_wddm_guard_failed_allocation(osvgpu_wddm_adapter *adapter,
         RtlCopyMemory(&magic, info->pPrivateDriverData, sizeof(magic));
         if (magic != OSVGPU_NVUMD_SIGNATURE)
             continue;
-        PEPROCESS caller = PsGetCurrentProcess();
-        BOOLEAN matched = FALSE;
-        KIRQL irql;
-        KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
-        for (osvgpu_wddm_device *d = adapter->nvumd_devices; d; d = d->guard_next)
-            if (caller && d->guard_caller == caller)
-                matched = TRUE;
-        for (osvgpu_wddm_device *d = adapter->nvumd_devices; d; d = d->guard_next)
-            if (!matched || d->guard_caller == caller)
-                d->allocation_refused = TRUE;
-        KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+        osvgpu_wddm_block_caller_devices(adapter);
         break;
     }
 }
@@ -12912,7 +13201,7 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_allocation(
         args->pAllocationInfo[0].PrivateDriverDataSize == sizeof(osvgpu_umd_resource_desc);
     const ULONGLONG call_id = candidate ? osvgpu_wddm_begin_allocation_trace(adapter) : 0;
     const NTSTATUS status = osvgpu_wddm_create_allocation_impl(adapter_handle, args);
-#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD && !OSVGPU_INTERNAL_ALLOC_FAIL_SCOPED
     if (!NT_SUCCESS(status))
         osvgpu_wddm_guard_failed_allocation(adapter, args);
 #endif
@@ -13481,6 +13770,10 @@ static NTSTATUS osvgpu_wddm_open_virtual_context(osvgpu_wddm_context *context,
     context->virtual_generation = (ULONG)InterlockedCompareExchange(
         (volatile LONG *)&process->virtual_generation, 0, 0);
 #endif
+#if OSVGPU_INTERNAL_CTX_RECREATE
+    if (context->virtual_process)
+        ++process->virtual_contexts;
+#endif
     stage = process->virtual_channel.stage;
 #if OSVGPU_INTERNAL_COMPUTE_BIND
     const ULONG compute_bind = process->virtual_channel.compute_bind;
@@ -13613,6 +13906,52 @@ static NTSTATUS APIENTRY osvgpu_wddm_create_context(
     return STATUS_SUCCESS;
 }
 
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_CTX_RECREATE
+static VOID osvgpu_wddm_channel_freed(osvgpu_wddm_compute_channel *state);
+
+static NTSTATUS osvgpu_wddm_retire_virtual_context(osvgpu_wddm_process *process)
+{
+    osvgpu_wddm_adapter *adapter = process->adapter;
+    osvgpu_wddm_compute_channel *channel = &process->virtual_channel;
+    if (--process->virtual_contexts || channel->stage < 6)
+        return STATUS_SUCCESS;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    if (!IsListEmpty(&process->nvumd_connections))
+        return STATUS_DEVICE_BUSY;
+#endif
+    KIRQL irql;
+    KeAcquireSpinLock(&adapter->graphics_submit_lock, &irql);
+    BOOLEAN busy = FALSE;
+    for (ULONG i = 0; i < adapter->graphics_queue_count; ++i) {
+        ULONG index = (adapter->graphics_queue_head + i) % OSVGPU_WDDM_SUBMIT_QUEUE_SIZE;
+        if (adapter->graphics_queue[index].compute_channel == channel)
+            busy = TRUE;
+    }
+    KeReleaseSpinLock(&adapter->graphics_submit_lock, irql);
+    if (busy || adapter->rpc_poisoned)
+        return STATUS_DEVICE_BUSY;
+    /* VidMm may populate the process space before its next CreateContext.
+     * Release the whole hierarchy only when the mapping ledger is healthy
+     * and empty. A partial free must prohibit reuse until process teardown. */
+    if (!process->gpuva.runs && !process->gpuva.regions &&
+        NT_SUCCESS(process->gpuva.failure) && NT_SUCCESS(process->gpuva.left_mapped)) {
+        NTSTATUS status = osvgpu_wddm_destroy_virtual_channel(process);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(channel, sizeof(*channel));
+            RtlZeroMemory(&process->gpuva, sizeof(process->gpuva));
+        } else {
+            process->gpuva.failure = status;
+        }
+        return status;
+    }
+    NTSTATUS status = osvgpu_wddm_free_rm_object(adapter, channel->tsg_handle,
+                                                 channel->channel_handle);
+    if (NT_SUCCESS(status))
+        osvgpu_wddm_channel_freed(channel);
+    return status;
+}
+#endif
+
 static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
 {
     osvgpu_wddm_context *context = (osvgpu_wddm_context *)context_handle;
@@ -13707,6 +14046,15 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
         osvgpu_wddm_record_qword(L"GpuVaNvumdRoutedTrace", routed);
         osvgpu_wddm_record_qword(L"GpuVaNvumdConnectionsCloseTrace",
                                  (ULONG)closed);
+    }
+#endif
+#if OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_CTX_RECREATE
+    if (context->virtual_process) {
+        osvgpu_wddm_process *process = context->virtual_process;
+        ExAcquireFastMutex(&process->adapter->escape_mutex);
+        NTSTATUS retired = osvgpu_wddm_retire_virtual_context(process);
+        osvgpu_wddm_escape_unlock(process->adapter);
+        osvgpu_wddm_record_qword(L"NvUmdContextRetireStatusTrace", (ULONG)retired);
     }
 #endif
     context->magic = 0;
@@ -17329,17 +17677,32 @@ static BOOLEAN osvgpu_wddm_sample_graphics_completion(
     markers->expected_gpget = (ULONG)InterlockedCompareExchange(
         &adapter->graphics_submit_expected_gpget, 0, 0);
     osvgpu_wddm_publication *publication = &adapter->graphics_publication;
+    BOOLEAN complete = markers->semaphore == expected_semaphore &&
+        markers->gp_get == markers->expected_gpget;
+#if OSVGPU_INTERNAL_NVUMD_CONNECTIONS
+    if (complete && packet->diagnostic_kind == OSVGPU_WDDM_VIRTUAL_KIND && packet->connections) {
+        const osvgpu_wddm_nvumd_connections *block = packet->connections;
+        for (ULONG k = 0; k < block->count; ++k) {
+            const osvgpu_wddm_compute_channel *other = &block->extra[k];
+            const PUCHAR push_bytes = other->push_page, userd_bytes = other->userd_page;
+            if (*(volatile ULONG *)(push_bytes + OSVGPU_WDDM_VIRTUAL_FENCE_VALUE_OFFSET) != OSVGPU_HOST_SEMA_C ||
+                *(volatile ULONG *)(userd_bytes + OSVGPU_USERD_GPGET_OFF) != block->expected_get[k]) {
+                complete = FALSE;
+                break;
+            }
+        }
+        KeMemoryBarrier();
+    }
+#endif
     /* Keep matched evidence sticky for this attempt. A later sample must
      * not replace the pair that already proved retirement. */
     if (!publication->matched) {
         publication->sampled = TRUE;
         publication->semaphore = markers->semaphore;
         publication->gpget = markers->gp_get;
-        publication->matched = markers->semaphore == expected_semaphore &&
-            markers->gp_get == markers->expected_gpget;
+        publication->matched = complete;
     }
-    if (markers->semaphore != expected_semaphore ||
-        markers->gp_get != markers->expected_gpget) {
+    if (!complete) {
 #if OSVGPU_INTERNAL_VIRTUAL_FAULTS
         /* The host faulted the channel: the head is overdue now, and the
          * timer reports DMA_FAULTED for it (card #604). */

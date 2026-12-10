@@ -118,6 +118,7 @@ static void check_timeout(enum timing when)
                                                        &adapter, 0);
     CHECK(adapter.graphics_snapshot_work_item && adapter.graphics_timeout_work_item &&
           adapter.graphics_completion_timer);
+    ExInitializeFastMutex(&adapter.escape_mutex);
     KeInitializeSpinLock(&adapter.graphics_submit_lock);
     adapter.graphics_completion_state = OSVGPU_COMPLETION_POLLING;
     adapter.graphics_submit_active = 1;

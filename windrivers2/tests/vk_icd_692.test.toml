@@ -1,0 +1,20 @@
+schema = 1
+name = "vk_icd_692"
+program = "vk_icd_692.exe"
+support_files = ["vulkan-1.dll"]
+profile = "nvumd-discover"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = []
+expected_exit = 0
+timeout_s = 60
+risk = "kernel-submit"
+judged = ['^device\[[0-9]+\] vendorID=0x10de .* driverID=4 driverName=', '^PASS NVIDIA Vulkan device and queue \(family [0-9]+\)$']
+cards = [594]
+cold = false
+steps = []
+collectors = []

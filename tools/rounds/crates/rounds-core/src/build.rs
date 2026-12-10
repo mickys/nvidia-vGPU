@@ -1079,7 +1079,7 @@ fn compile(
         jobs: config.jobs,
     };
     let mut switches = profile.make_args();
-    if matches!(profile.name(), "nvumd-probe" | "nvumd-discover") {
+    if matches!(profile.name(), "nvumd-probe" | "nvumd-discover" | "nvumd-all") {
         switches.push(format!("OSVGPU_PACKAGE_PROFILE={}", profile.name()));
     }
     let package_args = make_arguments(&switches, &[]);

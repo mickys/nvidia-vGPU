@@ -68,6 +68,13 @@ typedef uint16_t USHORT, *PUSHORT, WORD;
 _Static_assert(sizeof(L'x') == 2, "build host tests with -fshort-wchar");
 typedef unsigned short WCHAR, *PWCHAR, *PWSTR, *PWCH;
 typedef const unsigned short *PCWSTR;
+/* glibc's wcscmp uses 32-bit wchar_t even for -fshort-wchar callers. */
+static inline int fake_wcscmp(PCWSTR left, PCWSTR right)
+{
+    while (*left && *left == *right) { ++left; ++right; }
+    return (int)*left - (int)*right;
+}
+#define wcscmp fake_wcscmp
 typedef int32_t LONG, *PLONG, INT, NTSTATUS, *PNTSTATUS;
 typedef uint32_t ULONG, *PULONG, UINT, *PUINT, DWORD, UINT32, ULONG32;
 typedef int64_t LONGLONG, LONG64, *PLONG64, INT64;
@@ -154,6 +161,10 @@ typedef struct _PROCESSOR_NUMBER { USHORT Group; UCHAR Number, Reserved; }
 #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034L)
 #define STATUS_DATA_ERROR ((NTSTATUS)0xC000003EL)
 #define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
+/* The native host fixtures do not supply user-mode escape buffers. */
+#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xc00000e8)
+#define MM_HIGHEST_USER_ADDRESS 0x7ffffffeffffull
+#define ProbeForRead(address, bytes, alignment) __builtin_trap()
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3L)
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BBL)
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184L)
@@ -520,6 +531,7 @@ NTSTATUS ZwCreateKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attribu
                      PUNICODE_STRING class_name, ULONG options, PULONG disposition);
 NTSTATUS ZwQueryValueKey(HANDLE key, PUNICODE_STRING name, KEY_VALUE_INFORMATION_CLASS kind,
                          PVOID information, ULONG length, PULONG result_length);
+NTSTATUS ZwFlushKey(HANDLE key);
 NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data,
                        ULONG size);
 NTSTATUS ZwDeleteValueKey(HANDLE key, PUNICODE_STRING name);

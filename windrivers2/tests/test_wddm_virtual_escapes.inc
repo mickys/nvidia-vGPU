@@ -607,6 +607,69 @@ static void virtual_discover_609(osvgpu_wddm_device *da, osvgpu_wddm_device *db,
 #endif
 }
 
+#include "mgmt_escape_inputs.h"
+
+static void replay_management_init(void)
+{
+    UCHAR nvml[sizeof(nvml664_input)], expected[sizeof(nvml)], gfx[sizeof(gfx665_input)];
+    DXGKARG_ESCAPE args = {0};
+    memcpy(nvml, nvml664_input, sizeof(nvml));
+    memcpy(expected, nvml, sizeof(expected));
+    args.pPrivateDriverData = nvml;
+    args.PrivateDriverDataSize = sizeof(nvml);
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    const ULONG calls = host_calls;
+    osvgpu_wddm_process *process = new_process(0xf20, FALSE);
+    osvgpu_wddm_device device = {
+        .magic = OSVGPU_WDDM_DEVICE_MAGIC, .adapter = &adapter, .process = process,
+    };
+    args.hDevice = &device;
+    adapter.object_stage = 4;
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == STATUS_SUCCESS);
+    const ULONG client = osvgpu_nvesc_get32(nvml, OSVGPU_NVESC_ROOT_OBJECT_OFFSET);
+    CHECK(client && host_calls == calls + 1 &&
+          host_log[calls].function == OSVGPU_FN_ALLOC_ROOT &&
+          host_log[calls].handle == client);
+    (void)host_expect(client, HOST_ROOT);
+    osvgpu_nvesc_put32(expected, OSVGPU_NVESC_ROOT_OBJECT_OFFSET, client);
+
+    CHECK(!memcmp(nvml, expected, sizeof(nvml)));
+    memcpy(nvml, nvml664_input, sizeof(nvml));
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    binding_caller = (PEPROCESS)(ULONG_PTR)0xf20;
+    device.guard_caller = binding_caller;
+    adapter.nvumd_devices = &device;
+    args.hDevice = NULL;
+#endif
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == STATUS_SUCCESS);
+    CHECK(!memcmp(nvml, expected, sizeof(nvml)) && host_calls == calls + 1);
+#if OSVGPU_INTERNAL_NVUMD_SUBMIT_GUARD
+    adapter.nvumd_devices = NULL;
+    binding_caller = NULL;
+#endif
+
+    CHECK(osvgpu_wddm_destroy_process(&adapter, process) == STATUS_SUCCESS);
+    CHECK(host_calls == calls + 2 && host_log[calls + 1].function == OSVGPU_FN_FREE &&
+          host_log[calls + 1].handle == client && host_find(client) == HOST_OBJECTS);
+    args.hDevice = NULL;
+    adapter.object_stage = 0;
+#else
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) == STATUS_INVALID_PARAMETER);
+    CHECK(!memcmp(nvml, expected, sizeof(nvml)));
+#endif
+    const ULONG before_private = host_calls;
+    memcpy(gfx, gfx665_input, sizeof(gfx));
+    args.Flags.Value = 8;
+    args.pPrivateDriverData = gfx;
+    args.PrivateDriverDataSize = sizeof(gfx);
+    CHECK(osvgpu_wddm_nvumd_escape_from(&adapter, &args) ==
+          (OSVGPU_INTERNAL_NV_MGMT_ESCAPES ? STATUS_NOT_SUPPORTED : STATUS_INVALID_PARAMETER));
+    CHECK(!memcmp(gfx, gfx665_input, sizeof(gfx)) && host_calls == before_private);
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    puts("NVML captured root allocation and NvAPI refusal passed");
+#endif
+}
+
 static void virtual_provisional_escapes(void)
 {
     const NTSTATUS accepted = OSVGPU_TEST_EXPECT_NVESC_PROVISIONAL ?
@@ -616,6 +679,7 @@ static void virtual_provisional_escapes(void)
     osvgpu_wddm_context *ca, *cb, *plain;
 
     virtual_adapter();
+    replay_management_init();
     virtual_device_count = 0;
     osvgpu_wddm_process *a = new_process(0xf00, FALSE);
     osvgpu_wddm_process *b = new_process(0xf10, FALSE);

@@ -32,6 +32,10 @@ static ULONG timeout_events;
 static UCHAR pool[128][32768];
 static void *allocate_pool(SIZE_T bytes)
 {
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+    static PFN_NUMBER scope_pfns[16384];
+    if (bytes == sizeof(scope_pfns)) return scope_pfns;
+#endif
     CHECK(allocations < RTL_NUMBER_OF(pool) && bytes <= sizeof(pool[0]) && !locks);
     memset(pool[allocations],0,bytes);
     return pool[allocations++];
@@ -234,8 +238,10 @@ static __attribute__((unused)) NTSTATUS c6_delay(LONGLONG interval)
 /* No process here was bound to a caller. */
 #undef ObDereferenceObject
 #define ObDereferenceObject(object) CHECK(!(object))
+#ifndef OSVGPU_TEST_CHURN
 #define osvgpu_wddm_detach_compute_owner replay_detach_compute_owner
 #define osvgpu_wddm_drop_compute_alias replay_drop_compute_alias
+#endif
 #endif
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 #define osvgpu_wddm_va_tags_note replay_va_tags_note
@@ -4829,7 +4835,7 @@ void mainCRTStartup(void)
         CHECK(osvgpu_wddm_query_adapter_info(NULL, &segment_query) == STATUS_SUCCESS);
         printf("GPU-MMU aperture segment: size=%#llx commit=%#llx\n",
             (unsigned long long)segments[0].Size, (unsigned long long)segments[0].CommitLimit);
-        const ULONGLONG expected = OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 0x100000000ull : 0x40000000ull;
+        const ULONGLONG expected = (ULONGLONG)(OSVGPU_INTERNAL_APERTURE_2G ? 2048u : (OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 4096u : 1024u)) << 20;
         CHECK(segments[0].Flags.Aperture && segments[0].Size == expected &&
               segments[0].CommitLimit == expected);
     }
@@ -4942,7 +4948,11 @@ void mainCRTStartup(void)
     if (!scheduler_compute)
         check_present_frame_retires();
 #if OSVGPU_INTERNAL_GPUMMU
+#ifdef OSVGPU_TEST_NVUMD_4G
+    nvumd_map_one_mib();
+#else
     virtual_submission();
+#endif
 #else
     default_refuses_provisional_escapes();
 #endif

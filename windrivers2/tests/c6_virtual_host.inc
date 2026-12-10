@@ -10,11 +10,19 @@
  * runs a stand-in GPU on it. */
 
 enum { HOST_NONE, HOST_VAS, HOST_RANGE, HOST_VIRTUAL, HOST_MEMORY, HOST_TSG, HOST_SHARE,
-       HOST_CHANNEL, HOST_CLASS };
+       HOST_CHANNEL, HOST_CLASS, HOST_ROOT };
 #define HOST_OBJECTS 192u
 #define HOST_MAPS 128u
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+#define HOST_PAGES 80u
+#else
 #define HOST_PAGES 40u /* 8 channels of a CUDA context (#603) */
+#endif
+#if defined(OSVGPU_TEST_NVUMD_4G) || defined(OSVGPU_TEST_CHURN)
+#define HOST_RAM_PAGES 256u
+#else
 #define HOST_RAM_PAGES 16u
+#endif
 /* Frames of the driver's own pages, and of the pages VidMm names. */
 #define HOST_PAGE_FRAME 0x700u
 #define HOST_RAM_FRAME 0x500u
@@ -29,7 +37,7 @@ static struct {
     ULONG vas;                    /* RANGE, VIRTUAL, TSG, SHARE */
     ULONG hclass;                 /* CLASS */
     ULONGLONG base, bytes;        /* VIRTUAL; base: VAS, RANGE */
-    ULONGLONG frame[16];          /* MEMORY */
+    ULONGLONG frame[HOST_RAM_PAGES];          /* MEMORY */
     ULONGLONG gpfifo_va;          /* CHANNEL */
     ULONG userd, token;           /* CHANNEL */
     ULONG channel;                /* CLASS */
@@ -263,6 +271,14 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
             return STATUS_UNSUCCESSFUL;
     }
     switch (function) {
+    case OSVGPU_FN_ALLOC_ROOT: {
+        const ULONG client = host_u32(p);
+        CHECK(length == OSVGPU_ALLOC_ROOT_MESSAGE && client &&
+              client != 0xc1d00001u && !memcmp(p + 8, "nvml", sizeof("nvml")));
+        host_add(HOST_ROOT, client, 0);
+        host_log[host_calls - 1].handle = client;
+        break;
+    }
     case OSVGPU_FN_ALLOC_OBJECT: {
         const ULONG parent = host_u32(p + 4), handle = host_u32(p + 8);
         const ULONG hclass = host_u32(p + 12);
@@ -301,7 +317,13 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONG handle = host_u32(p + 8);
         const ULONGLONG bytes = host_u64(p + 0x20);
         const ULONG i = host_add(HOST_MEMORY, handle, 0);
-        CHECK(bytes && bytes % PAGE_SIZE == 0 && bytes / PAGE_SIZE <= 16);
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+        if (bytes == (64ull << 20)) {
+            CHECK(host_u32(p + 0x28) == 16384 && host_u32(p + 0x30) == (32u << 16 | 1));
+            break; /* residency only; the submit fetches from its existing command mapping */
+        }
+#endif
+        CHECK(bytes && bytes % PAGE_SIZE == 0 && bytes / PAGE_SIZE <= RTL_NUMBER_OF(host_objects[i].frame));
         /* The mapping layer's objects list their frames after the message;
          * a channel's page names its one frame in it. */
         if ((handle & 0xffff0000u) == 0xc1d30000u) {
@@ -439,6 +461,8 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
         const ULONG handle = host_u32(p + 8);
         const ULONG i = host_find(handle);
         CHECK(i < HOST_OBJECTS);
+        if (host_objects[i].kind == HOST_ROOT)
+            CHECK(host_u32(p) == handle && host_u32(p + 4) == 0);
         host_log[host_calls - 1].handle = handle;
         if (host_overlap_rules && host_objects[i].kind == HOST_VIRTUAL &&
             host_refuse_free_va != 0 &&
@@ -458,7 +482,8 @@ static NTSTATUS host_exchange(osvgpu_wddm_adapter *a, ULONG function,
              * as the compute channel's teardown relies on. A reservation of
              * the mapping layer must be empty. */
             if (host_objects[i].kind == HOST_VIRTUAL &&
-                (handle & 0xffff0000u) != 0xc1d90000u)
+                ((handle & 0xffff0000u) != 0xc1d90000u ||
+                 host_objects[i].vas == OSVGPU_VAS_H_OBJECT))
                 for (ULONG m = 0; m < HOST_MAPS; ++m)
                     if (host_maps[m].live && host_maps[m].dma == handle)
                         host_maps[m].live = 0;

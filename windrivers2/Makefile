@@ -306,7 +306,7 @@ test-wddm-virtual: $(BUILD)/test_wddm_virtual.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
 C6_VIRTUAL_CFLAGS = $(C6_WDDM_CFLAGS) -UOSVGPU_INTERNAL_GPUMMU -DOSVGPU_INTERNAL_GPUMMU=1
-C6_VIRTUAL_INPUTS = $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_escapes.inc tests/run9_nvenc_packets.inc include/osvgpu/nvumd_escape.h tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
+C6_VIRTUAL_INPUTS = tests/test_wddm_virtual_connections.inc $(BUILD)/test_wddm_c6_callbacks.exe tests/c6_virtual_host.inc tests/test_wddm_virtual_cases.inc tests/test_wddm_virtual_faults.inc tests/test_wddm_virtual_escapes.inc tests/mgmt_escape_inputs.h tests/run9_nvenc_packets.inc include/osvgpu/nvumd_escape.h tests/test_wddm_virtual_probe_cases.inc src/kmd/osvgpu_wddm_gpuva.inc src/kmd/osvgpu_wddm_gpuva_host.inc src/kmd/osvgpu_wddm_gpuva_overlap.inc src/kmd/osvgpu_wddm_virtual.inc include/osvgpu/nvumd_submit.h include/osvgpu/wire.h tests/standin_methods.inc include/osvgpu/escape.h
 $(BUILD)/test_wddm_virtual.exe: $(C6_VIRTUAL_INPUTS)
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual.obj tests/test_wddm_c6_callbacks.c
 	$(CLANG) $(C6_VIRTUAL_CFLAGS) -O2 -mno-stack-arg-probe -c -o $(BUILD)/c6-virtual-wire.obj src/wire.c
@@ -376,6 +376,31 @@ $(BUILD)/test_wddm_virtual_nvumd.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_vi
 	  $(BUILD)/c6-virtual-nvumd.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Replay the run-11b placement in a modeled process VAS, with its control.
+$(BUILD)/test_wddm_4g%.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_NVUMD_CFLAGS) -DOSVGPU_TEST_NVUMD_4G=1 -UOSVGPU_INTERNAL_NVUMD_4G_RESERVATION -DOSVGPU_INTERNAL_NVUMD_4G_RESERVATION=$* -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-4g$*.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-4g$*.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Repeat the recorded NVENC allocation lifecycle on a single live process.
+$(BUILD)/test_wddm_churn%.exe: tests/test_wddm_churn.c $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_CONNECTIONS -DOSVGPU_INTERNAL_NVUMD_CONNECTIONS=1 -UOSVGPU_INTERNAL_CTX_RECREATE -DOSVGPU_INTERNAL_CTX_RECREATE=1 -UOSVGPU_INTERNAL_NVUMD_4G_RESERVATION -DOSVGPU_INTERNAL_NVUMD_4G_RESERVATION=1 -UOSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE -DOSVGPU_INTERNAL_COMPUTE_HANDLE_REUSE=$* -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/churn$*.obj $<
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/churn$*.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+.PHONY: test-wddm-alloc-scope
+test-wddm-alloc-scope: $(BUILD)/test_wddm_alloc_scope.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+$(BUILD)/test_wddm_alloc_scope.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_ALLOC_FAIL_SCOPED -DOSVGPU_INTERNAL_ALLOC_FAIL_SCOPED=1 -UOSVGPU_INTERNAL_NVUMD_BIG_ALLOC -DOSVGPU_INTERNAL_NVUMD_BIG_ALLOC=1 -DOSVGPU_TEST_ALLOC_SCOPE -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-alloc-scope.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-alloc-scope.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+
 # Its revert control: the kernel built with the switch off and the cases
 # expecting it on. It must fail at the first switch-on case.
 .PHONY: test-wddm-virtual-nvumd-revert
@@ -418,8 +443,8 @@ $(BUILD)/test_wddm_virtual_aperture_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/te
 test-wddm-virtual-connections: $(BUILD)/test_wddm_virtual_connections.exe
 	$(WINDOWS_TEST_RUNNER) "$<"
 
-C6_VIRTUAL_CONNECTIONS_INPUTS = $(C6_VIRTUAL_INPUTS) tests/test_wddm_virtual_connections.inc include/osvgpu/nvumd_context.h include/osvgpu/nvumd_record.h
-C6_VIRTUAL_CONNECTIONS_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_NVUMD_CONNECTIONS -DOSVGPU_INTERNAL_NVUMD_CONNECTIONS=1
+C6_VIRTUAL_CONNECTIONS_INPUTS = $(C6_VIRTUAL_INPUTS) include/osvgpu/nvumd_context.h include/osvgpu/nvumd_record.h
+C6_VIRTUAL_CONNECTIONS_CFLAGS = $(C6_VIRTUAL_NVUMD_CFLAGS) -UOSVGPU_INTERNAL_CTX_RECREATE -DOSVGPU_INTERNAL_CTX_RECREATE=1 -UOSVGPU_INTERNAL_NVUMD_CONNECTIONS -DOSVGPU_INTERNAL_NVUMD_CONNECTIONS=1
 $(BUILD)/test_wddm_virtual_connections.exe: $(C6_VIRTUAL_CONNECTIONS_INPUTS) $(BUILD)/test_wddm_virtual.exe
 	$(CLANG) $(C6_VIRTUAL_CONNECTIONS_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-connections.obj tests/test_wddm_c6_callbacks.c
 	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
@@ -623,8 +648,10 @@ WDDM_PACKAGE_TOOL = $(or $(OSVGPU_GEN),osvgpu-gen)
 release_shell_quote = '$(subst ','"'"',$(1))'
 
 WDDM_INF_SOURCE := src/kmd/osvgpu-wddm.inf
-ifneq ($(filter nvumd-probe nvumd-discover,$(OSVGPU_PACKAGE_PROFILE)),)
+ifneq ($(filter nvumd-probe nvumd-discover nvumd-all,$(OSVGPU_PACKAGE_PROFILE)),)
 NVUMD_FILES := $(strip $(file <src/kmd/nvumd-files.txt))
+WDDM_INF_SOURCE := $(BUILD)/nvumd-base.inf
+ifneq ($(filter nvumd-probe nvumd-discover,$(OSVGPU_PACKAGE_PROFILE)),)
 UVM_SYS := osvgpu-uvm.sys
 WDDM_INF_SOURCE := $(BUILD)/nvumd-companion.inf
 $(WDDM_INF_SOURCE): $(BUILD)/nvumd-base.inf src/kmd/uvm-service.inf.inc
@@ -633,6 +660,7 @@ $(WDDM_INF_SOURCE): $(BUILD)/nvumd-base.inf src/kmd/uvm-service.inf.inc
 	    -e '/^\[OsVgpu.Files\]/a osvgpu-uvm.sys' \
 	    -e '/^\[OsVgpu_Install.Services\]/a AddService=osvgpu-uvm,0x800,OsVgpu_UvmService' $< > $@
 	cat src/kmd/uvm-service.inf.inc >> $@
+endif
 
 $(BUILD)/nvumd-base.inf: src/kmd/osvgpu-wddm.inf src/kmd/nvumd-files.txt tools/nvumd_inf.py
 	@mkdir -p "$(@D)"
@@ -801,7 +829,7 @@ $(BUILD)/select.exe: tools/select_wddm_deferred.c
 
 # Temporary #594 administrative setup is packaged only with the named nvumd builds.
 WDDM_INSTALLER := $(BUILD)/osvgpu-install-wddm.exe
-ifneq ($(filter nvumd-probe nvumd-discover,$(OSVGPU_PACKAGE_PROFILE)),)
+ifneq ($(filter nvumd-probe nvumd-discover nvumd-all,$(OSVGPU_PACKAGE_PROFILE)),)
 WDDM_INSTALLER := $(BUILD)/nvumd-install-wddm.exe
 endif
 
@@ -812,7 +840,7 @@ OSVGPU_NVUMD_CUDA ?= full
 stage-wddm-installer: $(WDDM_INSTALLER)
 	mkdir -p "$(OSVGPU_PACKAGE_DIR)"
 	cp $(WDDM_INSTALLER) "$(OSVGPU_PACKAGE_DIR)/osvgpu-install-wddm.exe"
-ifneq ($(filter nvumd-probe nvumd-discover,$(OSVGPU_PACKAGE_PROFILE)),)
+ifneq ($(filter nvumd-probe nvumd-discover nvumd-all,$(OSVGPU_PACKAGE_PROFILE)),)
 	cp src/um/nvumd-cuda-env.inf "$(OSVGPU_PACKAGE_DIR)/nvumd-cuda-env.inf"
 else
 	rm -f "$(OSVGPU_PACKAGE_DIR)/nvumd-cuda-env.inf"
@@ -891,7 +919,7 @@ UMD_HEADERS := src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d9_context
 	src/um/osvgpu_umd_copy.inc src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_mip.inc include/osvgpu/draw.h \
 	include/osvgpu/shader.h include/osvgpu/compiler.h include/osvgpu/spirv_compute.h include/osvgpu/umd_protocol.h \
 	include/osvgpu/wire.h include/dxmini.h
-UMD_HEADERS += src/um/osvgpu_umd_d3d12_copy.inc $(DRAW_INTERNAL_HEADERS)
+UMD_HEADERS += include/osvgpu/interop_backing.h src/um/osvgpu_umd_d3d12_copy.inc $(DRAW_INTERNAL_HEADERS)
 
 # Use MinGW's default DLL base for reproducibility while retaining ASLR
 # and base relocations.
@@ -970,6 +998,10 @@ $(BUILD)/osvgpu-d3d11-format-query.exe: src/um/osvgpu_d3d11_format_query.cpp src
 	mkdir -p $(BUILD)
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	  -static -o $@ $< -ld3d11 -ldxgi
+
+$(BUILD)/d3d_umd_691.exe: tests/d3d_umd_691.cpp tests/d3d_umd_691_kmt.hpp src/um/osvgpu_test_adapter.hpp src/um/osvgpu_test_phase_log.hpp
+	mkdir -p $(BUILD)
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -Wl,--no-insert-timestamp -o $@ $< -ld3d9 -ld3d11 -ldxgi -luser32 -lsetupapi
 
 functional_d3d11_cases := alpha_modes depth_functions stencil_ops instance_stream index_widths \
     generated_mips typed_targets cube_faces constant_updates viewport_rtt
@@ -1182,9 +1214,10 @@ $(BUILD)/test_umd_d3d12_adapter.exe: tests/test_umd_d3d12_adapter.c $(BUILD)/osv
 	  -o $@ $<
 
 # The same adapter with OSVGPU_INTERNAL_D3D12 on, compiled into the test.
-$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c tests/test_umd_d3d12_queue.inc tests/test_umd_d3d12_resource.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12_resource.inc include/osvgpu/umd_protocol.h include/osvgpu/wire.h Makefile
+$(BUILD)/test_umd_d3d12_device.exe: tests/test_umd_d3d12_device.c include/osvgpu/interop_backing.h tests/test_umd_d3d12_queue.inc tests/test_umd_d3d12_resource.inc src/um/osvgpu_umd_d3d12.inc src/um/osvgpu_umd_d3d12_device.inc src/um/osvgpu_umd_d3d12_queue.inc src/um/osvgpu_umd_d3d12_resource.inc include/osvgpu/umd_protocol.h include/osvgpu/wire.h Makefile
 	mkdir -p $(BUILD)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DOSVGPU_INTERNAL_INTEROP_BACKING=$(OSVGPU_INTERNAL_INTEROP_BACKING) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(strip $(OSVGPU_D3D_UMD_INTERFACE_VERSION)) \
 	  -idirafter "$(WDK_UM)" -idirafter "$(SDK_UM)" \
 	  -idirafter "$(WDK_SHARED)" -idirafter "$(SDK_SHARED)" \
@@ -1260,6 +1293,7 @@ $(addprefix $(BUILD)/,$(addsuffix .exe,$(D3D9_INDEX_TESTS))): $(BUILD)/%.exe: te
 # CPU-only executable exercising actual UMD callbacks with a mocked RenderCb.
 $(BUILD)/test_umd_draw.exe: tests/test_umd_draw.c src/um/osvgpu_umd_stub.c src/um/osvgpu_umd_upload_ring.inc src/um/osvgpu_umd_compute.inc src/um/osvgpu_umd_device_slots.inc src/um/osvgpu_umd_d3d12.inc tests/test_umd_geometry.inc tests/test_umd_retire.inc tests/test_umd_upload_ring.inc tests/test_umd_msaa.inc src/um/osvgpu_rgba8_4x_shader.h tests/test_umd_copy.inc tests/test_umd_staging_subresources.inc tests/test_umd_array_sample.inc tests/test_umd_uav_clear.inc tests/array_sample_pattern.h tests/staging_mip_copy_pattern.h tests/test_umd_mip.inc tests/test_umd_card340.inc tests/test_umd_present_order.inc tests/test_umd_blend.inc tests/test_umd_dwm_resources.inc tests/test_umd_hazard.inc include/osvgpu/texture.h src/draw.c src/wire.c $(BUILD)/osvgpu-wddm-umd.dll include/osvgpu/spirv_graphics.h include/osvgpu/spirv_sampled.h include/osvgpu/spirv_compute.h include/osvgpu/compiler.h $(DRAW_INTERNAL_HEADERS)
 	$(WINCC) -std=c11 -Wall -Wextra -Werror -Iinclude \
+	  -DOSVGPU_INTERNAL_INTEROP_BACKING=$(strip $(OSVGPU_INTERNAL_INTEROP_BACKING)) \
 	  -DD3D_UMD_INTERFACE_VERSION=$(OSVGPU_D3D_UMD_INTERFACE_VERSION) \
 	  -DOSVGPU_ENABLE_D3D10_CLEAR=1 -DOSVGPU_INTERNAL_RGBA8_4X=1 -DOSVGPU_DDI_TRACE=0 \
 	  -DOSVGPU_EXPERIMENTAL_D3D10_1=$(OSVGPU_EXPERIMENTAL_D3D10_1) \
@@ -1319,6 +1353,10 @@ $(BUILD)/osvgpu-gl-icd.dll: src/um/osvgpu_gl_icd.cpp src/um/osvgpu_gl_core.inc s
 	# Pin the PE timestamp and preferred base independently of the output path.
 	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -static \
 	  -fno-exceptions -fno-rtti -shared -Wl,--no-insert-timestamp,--image-base,0x2f9940000 -o $@ $< $(BUILD)/wgl-version.obj -ld3d11 -ldxgi -lgdi32
+
+$(BUILD)/gl_probe_690.exe: tests/gl_probe_690.cpp
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -static -o "$@" "$<" -lopengl32 -lgdi32
 
 $(BUILD)/osvgpu-wgl-test.exe: src/um/osvgpu_wgl_test.c
 	mkdir -p $(BUILD)
@@ -1405,6 +1443,15 @@ $(BUILD)/test_vulkan_wsi_debug.exe: tests/test_vulkan_wsi_debug.cpp $(VULKAN_WSI
 	  -static -Wl,--no-insert-timestamp -o "$@" "$<"
 
 # Path containing vulkan/vk_icd.h from the Khronos Vulkan-Headers SDK.
+$(BUILD)/vk_icd_692.exe: tests/vk_icd_692.cpp
+	@mkdir -p "$(@D)"
+	$(WINCXX) -std=c++17 -Wall -Wextra -Werror -Wno-cast-function-type -O2 \
+	  -idirafter "$(VULKAN_HEADERS)" -static -Wl,--no-insert-timestamp -o "$@" "$<"
+
+$(BUILD)/vulkan-1.dll: FORCE
+	@mkdir -p "$(@D)"
+	cp "$(OSVGPU_NVUMD_DIR)/vulkan-1-x64.dll" "$@"
+
 VULKAN_HEADERS ?= /usr/include
 VULKAN_ICD_SUBGROUP_FLAGS += -DOSVGPU_INTERNAL_SUBGROUP_BASIC=$(OSVGPU_INTERNAL_SUBGROUP_BASIC)
 ifeq ($(OSVGPU_INTERNAL_VULKAN_GDI_PRESENT),1)

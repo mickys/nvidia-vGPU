@@ -213,7 +213,11 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY osvgpu_d3d12_opened_heap_sizes(
     D3D12DDI_HDEVICE device, const D3D12DDIARG_OPENHEAP_0003 *heap,
     D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session)
 {
-    (void)device; (void)heap; (void)session;
+    osvgpu_umd_resource_desc desc;
+    if (OSVGPU_INTERNAL_INTEROP_BACKING && osvgpu_d3d12_device_from(device) && !session.pDrvPrivate &&
+        osvgpu_d3d12_open_layout(heap, &desc))
+        return (D3D12DDI_HEAP_AND_RESOURCE_SIZES){.Heap = sizeof(struct osvgpu_d3d12_heap),
+            .Resource = sizeof(struct osvgpu_d3d12_resource)};
     return (D3D12DDI_HEAP_AND_RESOURCE_SIZES){0};
 }
 
@@ -589,7 +593,10 @@ static void osvgpu_d3d12_fill_core(D3D12DDI_DEVICE_FUNCS_CORE_0062 *core)
     OSVGPU_D3D12_SIZE(pfnCalcPrivateStateObjectSize);
 #define OSVGPU_D3D12_REFUSE(member) OSVGPU_D3D12_SLOT(member, osvgpu_d3d12_cannot_create)
     OSVGPU_D3D12_REFUSE(pfnCreateDescriptorHeap);
-    OSVGPU_D3D12_REFUSE(pfnOpenHeapAndResource);
+    if (OSVGPU_INTERNAL_INTEROP_BACKING)
+        core->pfnOpenHeapAndResource = osvgpu_d3d12_open_heap_resource;
+    else
+        OSVGPU_D3D12_REFUSE(pfnOpenHeapAndResource);
     OSVGPU_D3D12_REFUSE(pfnCreateQueryHeap);
     OSVGPU_D3D12_REFUSE(pfnCreateCommandSignature);
     OSVGPU_D3D12_REFUSE(pfnCreatePipelineLibrary);

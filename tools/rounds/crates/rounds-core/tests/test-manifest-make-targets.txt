@@ -1,6 +1,10 @@
+cufft_trace_684.exe
 d3d10-device.exe
+d3d_umd_691.exe
 debug-chains/test_vulkan_debug_chains.exe
 dxgi-dup.exe
+gl_probe_690.exe
+nvml_trace_664.exe
 osvgpu-angle-rgba8-probe.exe
 osvgpu-angle-window-test.exe
 osvgpu-api-probe.exe
@@ -244,6 +248,7 @@ test_vulkan_validation_cache_fixture.exe
 test_vulkan_wddm.exe
 test_vulkan_wddm_spirv_draw.exe
 test_vulkan_wsi_debug.exe
+test_wddm_alloc_scope.exe
 test_wddm_c6_callbacks.exe
 test_wddm_capture_native.exe
 test_wddm_d16_msaa_native.exe
@@ -276,5 +281,6 @@ test_wddm_virtual_probe.exe
 test_wddm_virtual_trace_replay.exe
 test_wgl_resize_exit.exe
 vidmem_budget_636.exe
+vk_icd_692.exe
 wgc-capture.exe
 wow64/osvgpu-wow64-probe.exe

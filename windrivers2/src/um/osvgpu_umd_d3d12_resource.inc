@@ -1,6 +1,7 @@
 /* Linear, pinned backing for the D3D12 clear and copy bring-up. Heap and
  * resource private storage belong to the runtime. Each live handle owns a
  * reference to the separately allocated backing. */
+#include "osvgpu/interop_backing.h"
 #define OSVGPU_D3D12_RESOURCE_ALIGNMENT 65536u
 #define OSVGPU_D3D12_ROW_ALIGNMENT 256u
 
@@ -10,6 +11,7 @@ struct osvgpu_d3d12_heap_backing {
     volatile LONG references;
     BYTE *memory;
     D3DKMT_HANDLE allocation;
+    HANDLE runtime_resource;
     D3DKMT_HANDLE paging_queue;
     D3DGPU_VIRTUAL_ADDRESS address;
     UINT bytes;
@@ -74,14 +76,22 @@ static const char *osvgpu_d3d12_resource_layout(const D3D12DDIARG_CREATERESOURCE
     /* The first clear path consumes an ordinary pitch-linear RGBA8 target. */
     if (args->ResourceType != D3D12DDI_RT_TEXTURE2D)
         return "resource-type";
-    if (args->Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+    const BOOL interop = OSVGPU_INTERNAL_INTEROP_BACKING &&
+        args->Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+        (args->Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS) &&
+        !(args->Flags & ~(D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
+                          D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE));
+    if (interop && (args->Width > OSVGPU_UMD_MAX_TEXTURE_DIMENSION ||
+                    args->Height > OSVGPU_UMD_MAX_TEXTURE_DIMENSION))
+        return "texture-shape";
+    if (!interop && args->Format != DXGI_FORMAT_R8G8B8A8_UNORM)
         return "texture-format";
     if (args->DepthOrArraySize != 1 || args->MipLevels != 1 ||
         args->SampleDesc.Count != 1 || args->SampleDesc.Quality ||
         !args->Height || args->Width > 16384 || args->Height > 16384)
         return "texture-shape";
-    if (args->Flags & ~(D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE))
+    if (!interop && (args->Flags & ~(D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)))
         return "texture-flags";
 
     const UINT row_bytes = (UINT)args->Width * 4u;
@@ -316,7 +326,9 @@ static void osvgpu_d3d12_release_backing(struct osvgpu_d3d12_heap_backing *backi
     HRESULT status;
     if (backing->allocation) {
         const D3D12DDICB_DEALLOCATE_0022 deallocate = {
-            .NumAllocations = 1, .HandleList = &backing->allocation,
+            .hResource = backing->runtime_resource,
+            .NumAllocations = backing->runtime_resource ? 0 : 1,
+            .HandleList = backing->runtime_resource ? NULL : &backing->allocation,
             .Flags = D3D12DDI_DEALLOCATE_FLAGS_0022_SYNCHRONOUS_DESTROY,
         };
         status = device->core->pfnDeallocateCb(
@@ -433,6 +445,7 @@ done:;
 
 static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     const D3D12DDIARG_CREATEHEAP_0001 *args, UINT64 heap_bytes,
+    const struct osvgpu_d3d12_resource *shared, HANDLE runtime_resource,
     struct osvgpu_d3d12_heap_backing **out)
 {
     const D3DDDI_DEVICECALLBACKS *kernel = device->kernel;
@@ -458,10 +471,11 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
     backing->cpu_property = args->CPUPageProperty;
     backing->bytes = (UINT)bytes;
     const BOOL write_combined = args->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE;
-    backing->memory = VirtualAlloc(NULL, backing->bytes, MEM_RESERVE | MEM_COMMIT,
-        PAGE_READWRITE | (write_combined ? PAGE_WRITECOMBINE : 0));
+    if (!shared)
+        backing->memory = VirtualAlloc(NULL, backing->bytes, MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE | (write_combined ? PAGE_WRITECOMBINE : 0));
     HRESULT status = E_OUTOFMEMORY;
-    if (!backing->memory)
+    if (!shared && !backing->memory)
         goto fail;
 
     /* The KMD sees a flat byte allocation. Views and copy commands consume
@@ -474,11 +488,25 @@ static HRESULT osvgpu_d3d12_new_backing(struct osvgpu_d3d12_device *device,
         .pitch = backing->bytes, .flags = OSVGPU_UMD_RESOURCE_BUFFER,
         .allocation_bytes = backing->bytes, .user_address = (UINT64)(ULONG_PTR)backing->memory,
     };
+    if (shared) {
+        desc.width = shared->width;
+        desc.height = shared->height;
+        desc.pitch = shared->pitch;
+        desc.format = shared->format;
+        desc.flags = 0;
+        backing->runtime_resource = runtime_resource;
+    }
+    const osvgpu_umd_resource_desc resource_private = desc;
     D3D12DDI_ALLOCATION_INFO_0022 info = {
         .pSystemMem = backing->memory, .pPrivateDriverData = &desc,
         .PrivateDriverDataSize = sizeof(desc),
     };
-    D3D12DDICB_ALLOCATE_0022 allocate = {.NumAllocations = 1, .pAllocationInfo = &info};
+    D3D12DDICB_ALLOCATE_0022 allocate = {
+        .hResource = backing->runtime_resource,
+        .pPrivateDriverData = shared ? &resource_private : NULL,
+        .PrivateDriverDataSize = shared ? sizeof(resource_private) : 0,
+        .NumAllocations = 1, .pAllocationInfo = &info,
+    };
     const HRESULT allocated = core->pfnAllocateCb(
         (D3D12DDI_HRTDEVICE){device->runtime_device}, &allocate);
     OSVGPU_D3D12_TRACE("D3D12 heap AllocateCb", allocated);
@@ -539,7 +567,6 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
     const D3D12DDI_CLEAR_VALUES *clear, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
     D3D12DDI_HRESOURCE resource_handle)
 {
-    (void)runtime; /* This is an anonymous kernel allocation owned by the backing. */
     struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
     struct osvgpu_d3d12_heap *heap = heap_handle.pDrvPrivate;
     struct osvgpu_d3d12_resource *resource = resource_handle.pDrvPrivate;
@@ -556,6 +583,13 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
     struct osvgpu_d3d12_resource layout = {0};
     if (args && osvgpu_d3d12_resource_layout(args, &layout))
         return E_OUTOFMEMORY;
+    /* The DDI heap flags have no SHARED bit. A typed, committed allocation
+     * is associated with the runtime resource for the simultaneous-access case. */
+    const BOOL shared = layout.format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (shared && (!heap_args || !runtime.handle ||
+        heap_args->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE ||
+        heap_args->MemoryPool != D3D12DDI_MEMORY_POOL_L1))
+        return E_INVALIDARG;
     if (clear && (!args || layout.type != D3D12DDI_RT_TEXTURE2D ||
             !(args->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) ||
             clear->Format != layout.format))
@@ -589,7 +623,8 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
                       args->ReuseBufferGPUVA.BaseAddress.UMD.Offset)))
             return E_OUTOFMEMORY;
 
-        const HRESULT status = osvgpu_d3d12_new_backing(device, heap_args, heap_bytes, &backing);
+        const HRESULT status = osvgpu_d3d12_new_backing(device, heap_args, heap_bytes,
+            shared ? &layout : NULL, runtime.handle, &backing);
         if (FAILED(status))
             return status;
         heap->backing = backing;
@@ -616,6 +651,71 @@ static HRESULT osvgpu_d3d12_create_heap_resource_impl(D3D12DDI_HDEVICE handle,
         layout.backing = backing;
         *resource = layout;
     }
+    return S_OK;
+}
+
+/* Windows has already opened the allocation and checked access to the NT
+ * handle. Adopt that process-local handle; never reuse the exporter's GPU VA. */
+static BOOL osvgpu_d3d12_open_layout(const D3D12DDIARG_OPENHEAP_0003 *open,
+    osvgpu_umd_resource_desc *desc)
+{
+    if (!open || !open->hKMResource.handle || open->NumAllocations != 1 ||
+        !open->pOpenAllocationInfo || !open->pOpenAllocationInfo->hAllocation)
+        return FALSE;
+    const D3DDDI_OPENALLOCATIONINFO *allocation = open->pOpenAllocationInfo;
+    return osvgpu_interop_open_layout(open->pPrivateDriverData, open->PrivateDriverDataSize,
+        allocation->pPrivateDriverData, allocation->PrivateDriverDataSize, desc) &&
+        desc->allocation_bytes <= OSVGPU_RESOURCE_MAX_BYTES &&
+        !(desc->allocation_bytes % OSVGPU_D3D12_RESOURCE_ALIGNMENT);
+}
+
+static HRESULT APIENTRY osvgpu_d3d12_open_heap_resource(D3D12DDI_HDEVICE handle,
+    const D3D12DDIARG_OPENHEAP_0003 *open, D3D12DDI_HHEAP heap_handle,
+    D3D12DDI_HRTRESOURCE runtime, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session,
+    D3D12DDI_HRESOURCE resource_handle)
+{
+    struct osvgpu_d3d12_device *device = osvgpu_d3d12_device_from(handle);
+    struct osvgpu_d3d12_heap *heap = heap_handle.pDrvPrivate;
+    struct osvgpu_d3d12_resource *resource = resource_handle.pDrvPrivate;
+    osvgpu_umd_resource_desc desc;
+    if (!device || !heap || !resource || !runtime.handle || session.pDrvPrivate ||
+        !osvgpu_d3d12_open_layout(open, &desc))
+        return E_INVALIDARG;
+    *heap = (struct osvgpu_d3d12_heap){0};
+    *resource = (struct osvgpu_d3d12_resource){0};
+    if (InterlockedCompareExchange(&device->removed, 0, 0))
+        return D3DDDIERR_DEVICEREMOVED;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    if (!k || !k->pfnCreatePagingQueueCb || !k->pfnDestroyPagingQueueCb ||
+        !k->pfnReserveGpuVirtualAddressCb || !k->pfnFreeGpuVirtualAddressCb ||
+        !k->pfnMapGpuVirtualAddressCb || !k->pfnMakeResidentCb ||
+        !device->core || !device->core->pfnDeallocateCb)
+        return E_FAIL;
+    struct osvgpu_d3d12_heap_backing *b = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*b));
+    if (!b)
+        return E_OUTOFMEMORY;
+    b->device = device;
+    b->references = 1;
+    b->bytes = desc.allocation_bytes;
+    b->cpu_property = D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
+    b->allocation = open->pOpenAllocationInfo->hAllocation;
+    HRESULT status = osvgpu_d3d12_map_backing(b);
+    if (FAILED(status)) {
+        if (status == D3DDDIERR_DEVICEREMOVED)
+            osvgpu_d3d12_retain_backing(b, status);
+        else {
+            /* The open failed; the runtime still owns its open reference. */
+            b->allocation = 0;
+            osvgpu_d3d12_release_backing(b);
+        }
+        return status;
+    }
+    b->runtime_resource = runtime.handle;
+    b->references = 2;
+    heap->backing = b;
+    *resource = (struct osvgpu_d3d12_resource){.backing = b, .width = desc.width,
+        .height = desc.height, .pitch = desc.pitch, .bytes = desc.pitch * desc.height,
+        .format = desc.format, .type = D3D12DDI_RT_TEXTURE2D};
     return S_OK;
 }
 
