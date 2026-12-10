@@ -109,4 +109,29 @@ static __inline int osvgpu_nvumd_alloc_parse_kind80(const unsigned char *desc, u
     return 0;
 }
 
+/* 609/4, discovery build only (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER): where a
+ * per-process space's own channel pages (GPFIFO, push) go. Left to the host,
+ * the first one lands at 0x1_0000_0000 (card #175), which VidMm, not knowing
+ * it, hands to the library: c02 runs 10 and 11b map the kind-0x80 object there
+ * (Map #217 / #212, min 0x1_0000_0000) and the host refuses the map with
+ * NV_ERR_NO_MEMORY (0x51), after which the space is dropped and the next submit
+ * is refused. Instead each alias is reserved at a fixed address in the top
+ * 2 GiB below 1 TiB, which the library's own range (max 0xFF_7FF0_0000) leaves
+ * out: one 256 KiB slot per alias handle (card #150: the host takes 256 KiB
+ * aligned starts). Two aliases of one space whose handles differ by a
+ * multiple of 0x2000 would collide; the host then refuses the second. */
+#define OSVGPU_NVUMD_FIXED_ALIAS_BASE 0xFF80000000ull
+#define OSVGPU_NVUMD_FIXED_ALIAS_SLOT 0x40000ull
+#define OSVGPU_NVUMD_FIXED_ALIAS_SLOTS 0x2000u
+#ifndef OSVGPU_NVUMD_FIXED_ALIAS_609
+#define OSVGPU_NVUMD_FIXED_ALIAS_609 1 /* 0 only in the revert control */
+#endif
+
+static __inline unsigned long long osvgpu_nvumd_fixed_alias_va(unsigned int handle)
+{
+    return OSVGPU_NVUMD_FIXED_ALIAS_BASE +
+           (unsigned long long)(handle % OSVGPU_NVUMD_FIXED_ALIAS_SLOTS) *
+               OSVGPU_NVUMD_FIXED_ALIAS_SLOT;
+}
+
 #endif

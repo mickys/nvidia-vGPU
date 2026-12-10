@@ -431,7 +431,7 @@ static void check_dynamic_map(void)
 static NTSTATUS alias_map(ULONGLONG *va)
 {
     return osvgpu_wddm_map_compute_alias(&adapter, OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 1u,
-        0xbeef0002u, OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 2u, 4096, va);
+        0xbeef0002u, OSVGPU_COMPUTE_PROCESS_HANDLE_BASE | 2u, 4096, 0, va);
 }
 
 static void check_alias_free(void)
