@@ -1,10 +1,58 @@
+## Dear ImGui D3D10 and D3D11 pass native application checks (2026-12-10T05:59:57Z)
+
+On c01 with nvumd-discover artifact 8c344351, Dear ImGui on the osvgpu D3D10 and D3D11 UMDs passed with eight frames each. The host frame judge passed both.
+
+Dear ImGui D3D9, Dear ImGui D3D12, GLFW gears on OpenGL, and vkcube each exited 1 without a frame. Profile packaging is a possible cause under investigation. The host logged zero new Xids.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-apps-run1/ (run-1/probe-stdout.txt and decode/judge-apps.txt).
+
+## NVENC run 11b returns a clean out-of-memory error (card #609) (2026-12-10T05:59:37Z)
+
+c02 used 609/3 artifact f79fb7c3 and the accepted probe 284f670f. cuInit, cuCtxCreate, and NvEncodeAPICreateInstance all returned 0. The earlier c0000005 crash in nvcuvid.dll did not recur. nvEncOpenEncodeSessionEx returned 10 (NV_ENC_ERR_OUT_OF_MEMORY), followed by cuCtxDestroy=0 and EXIT 0.
+
+The kind-0x80 traces report descriptor field 0x1000 and actual backing 0x100000 (1 MiB), confirming the backing reached the guest. The clean error is one step beyond the earlier crash. The host logged zero new Xids. NVENC remains blocked, and the next driver change is 609/4.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-run11b-nvenc/run-11/ (hashes.txt, probe-stdout.txt, params.reg, and xid-live.txt).
+
+## OpenCL finds the NVIDIA device and fails context creation (card #619) (2026-12-10T05:56:58Z)
+
+On c04 with nvumd-discover artifact 8c344351, a quick Khronos Vendors registry test loaded the NVIDIA ICD without an INF change. The platform reported NVIDIA CUDA, OpenCL 3.0 CUDA 12.2.149. The device was NVIDIA RTX 6000 Ada-6Q with driver 539.72.
+
+Platform, device, and information queries succeeded. clCreateContext returned -9999, so the OpenCL verdict remains Failing. The host logged zero new Xids.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-613-oclreg/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## CUDA context failure reproduces across scheduling flags (card #623) (2026-12-10T05:56:00Z)
+
+On c01 with nvumd-discover artifact 8c344351, the FFmpeg-sequence probe returned CUDA_ERROR_ILLEGAL_ADDRESS (700) from cuCtxCreate_v2 for flags 0, 1, 2, and 4. The failure reproduced across all four flag settings.
+
+Context creation fails in this probe, FFmpeg, OpenCL, and the first CUVID probe. It succeeds in the CUDA suite, the NVENC trace, and the second CUVID probe. The cause of the program-dependent failure is being isolated. The host logged zero new Xids.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c01-623-ffrepro/ (pass-criteria.txt and run-1/probe-stdout.txt).
+
+## NVENC run 11 void after probe fault (card #609) (2026-12-10T05:55:24Z)
+
+c02 run 11 used artifact f79fb7c3 for 609/3. It ran the timed probe rebuild 21e50de4 instead of the accepted probe 284f670f. The probe stopped at cuInit=100 after four kernel calls, before any NVENC step. Verdict: VOID due to a probe fault. Run 11 did not exercise 609/3.
+
+The host logged zero new Xids. Run 12 with the accepted probe 284f670f was dispatched on c02. NVENC remains blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-run11-nvenc/ (pass-criteria.txt, run-11/hashes.txt, and run-11/probe-stdout.txt).
+
+## c04 minidump identifies the 610/2 bugcheck (card #610) (2026-12-10T05:53:19Z)
+
+The c04 minidump records bugcheck 0x1000007E (SYSTEM_THREAD_EXCEPTION_NOT_HANDLED), exception C0000094 (integer divide by zero), and fault address FFFFF8024BFCCBC8. The faulting module is still being resolved, and fix or revert 610/3 is pending.
+
+c01 and c04 returned to the earlier good artifact 8c344351 for other tests. The GPU-MMU lane hold still applies to builds from main 5aad030bf or later. The CUDA suite remains Partial at its prior counts.
+
+Retained evidence: tmp/runs/spike594/601/evidence/partd-v3-c04-6102-B/postmortem/minidump/121026-11062-01.dmp.
+
 ## CUDA suite reruns stop at guest shutdown on 610/2 (card #610) (2026-12-10T05:48:08Z)
 
 Native regression under investigation. The 610/2 CUDA reruns used nvumd-discover artifact 53b0f835 from queue tree 1098e67a, merged as 5aad030bf. The driver installed successfully on both c01 and c04, and both d3d12-device install checks passed.
 
 On December 10, c04 group B started cuda_suite_610 at 07:47:16 Bucharest time and c01 group A at 07:48:02. At the first poll, six seconds after each start, the guest was already down. Both stdout files were empty and neither run produced a sub-test result. Both host journal windows recorded zero new Xids.
 
-Bugcheck dump collection is in progress. Driver change 610/3 is in progress as a fix or revert. GPU-MMU builds from main 5aad030bf and later are on hold for the lanes pending that work. The default profile uses the GPU-MMU switch off and is outside this regression hold.
+The c04 minidump was recovered, and the faulting module is being resolved. Driver change 610/3 is in progress as a fix or revert. GPU-MMU builds from main 5aad030bf and later are on hold for the lanes pending that work. The default profile uses the GPU-MMU switch off and is outside this regression hold.
 
 The CUDA suite remains Partial at 34 of 39 distinct executed sub-tests passing on artifact 8c344351 across groups A–C. Group D’s separate cascade is recorded in its run entry. The 610/2 reruns add no sub-test results.
 
@@ -28,7 +76,7 @@ Main merged queue 609/3 (commit c3602174, tree 8e939f98a966d2e92c7b93a70c30240fa
 
 In nvumd-discover only, the driver now backs the NVIDIA kind-0x80 allocation with 1 MiB instead of 4 KiB. The 1 MiB backing size is a diagnostic guess. The driver traces the value read from the descriptor field and the actual backing size.
 
-The nvumd-discover artifact is f79fb7c3. One native run 11 was dispatched on c02 using queue tree 8e939f98. Its result is pending. NVENC remains blocked.
+The nvumd-discover artifact is f79fb7c3. Run 11 on c02 was void because a different probe build failed before NVENC. Run 12 with the accepted probe was dispatched. NVENC remains blocked.
 
 Retained evidence includes tmp/state/reviews/8e939f98a966d2e92c7b93a70c30240fa63c3bda/1.json, the f79fb7c3 artifact manifest, and the c02 dispatch in tmp/runs/COORD-PT/LOG.md.
 
@@ -104,7 +152,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-612-stencil/
 
 FFmpeg (ffmpeg.exe). Partial after rejudging: software encode and gdigrab passed. Hardware encode, hardware decode, and desktop duplication checks failed. Driver artifact SHA-256 9b35bea3c7c3c5e1116d47e34840a7c6c699eaf76a28b278e5fcf2c028e1d279. Guest executable SHA-256 a5bd30a0a587680d1d442084c8126c8e4d7c4f4a2ac0f0aa40d0e4af7564560a. Zero new host Xids.
 
-The corrected judge passed software encode with 60 of 60 frames decoded. It also passed gdigrab with 53 frames over 1.967 seconds from a two-second live grab. The earlier 60-frame expectation for that live grab was incorrect. The BtbN build’s h264_nvenc and hevc_nvenc returned -40 at the API version check: the executable requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. cuvid, cuda_decode, and gdi_nvenc hit CUDA error 700 (CUDA_ERROR_ILLEGAL_ADDRESS) during FFmpeg’s context creation. The logs show its flagged call; flags-0 contexts succeeded in separate probes, and a flags test is queued to isolate the cause. ddagrab and dda_nvenc failed D3D11 device creation with 0x887a0004. The overall status is Partial. The corrected judge and per-step verdicts are in tmp/runs/astra/02/board/judge-ffmpeg.py and ffmpeg-rejudged.txt. The version and context analysis is in tmp/runs/astra/05/ffrepro/README623.md.
+The corrected judge passed software encode with 60 of 60 frames decoded. It also passed gdigrab with 53 frames over 1.967 seconds from a two-second live grab. The earlier 60-frame expectation for that live grab was incorrect. The BtbN build’s h264_nvenc and hevc_nvenc returned -40 at the API version check: the executable requires NVENC API 13.0 and the NVIDIA 539.72 library reports 12.1. cuvid, cuda_decode, and gdi_nvenc hit CUDA error 700 (CUDA_ERROR_ILLEGAL_ADDRESS) during FFmpeg’s context creation. The follow-up FFmpeg-sequence probe reproduced error 700 for flags 0, 1, 2, and 4. The cause of the program-dependent context failure is being isolated. ddagrab and dda_nvenc failed D3D11 device creation with 0x887a0004. The overall status is Partial. The corrected judge and per-step verdicts are in tmp/runs/astra/02/board/judge-ffmpeg.py and ffmpeg-rejudged.txt. The version and context analysis is in tmp/runs/astra/05/ffrepro/README623.md.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-ffmpeg-run1/.
 
