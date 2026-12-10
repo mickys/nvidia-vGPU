@@ -1,3 +1,27 @@
+## Native CUDA compute and readback pass on osvgpu (card #607) (2026-12-10T01:06:34Z)
+
+c02 Part D run 5 passed overall. Native CUDA compute and readback are verified for the nvumd-probe build profile. The default build leaves this path disabled.
+
+Run 5 used queue tree ddfe792451cfc50caccb9089eefad963cedfb548, merged as 489c8a14d, and artifact cff585ef. It used the cuda_trace_608.exe probe (889c0f52, guest and host hashes matched), partd-v2 kit 3d09d0a0 accepted by R607k11, and a 60-second cap. The driver was the same as in run 4.
+
+All 14 reported steps returned 0. cuInit and cuDeviceGetCount returned 0. The probe found one NVIDIA RTX 6000 Ada-6Q with 6442450944 bytes (6 GiB). The probe passed cuCtxCreate, cuModuleLoadData (PTX JIT), cuModuleGetFunction, cuMemAlloc_v2, cuMemcpyHtoD_v2, cuLaunchKernel, cuCtxSynchronize, cuMemcpyDtoH_v2, cuMemFree_v2, cuModuleUnload, and cuCtxDestroy.
+
+The probe reported RESULT readback input=35 output=42 want=42 PASS and RESULT cuda compute PASS, then EXIT 0 with killed_by_cap=0.
+
+All five criteria passed. Criterion (a) recorded 28 CreateAllocation calls and zero refusals. Criterion (b) recorded probe exit 0, cuCtxCreate=0, and 25 packets accepted. Criterion (c) found zero host Xids from the 00:51:49 UTC baseline through the final check at 01:06:40 UTC. Criterion (d) confirmed the refused-bytes trace was absent with all four expected export values present. Criterion (e) passed compute and readback.
+
+Guest and host hashes matched for the staged files: nvcuda64.dll (6ef37da6), nvcubins.bin (c1bd37bd), nvptxjitcompiler64.dll (89edac05), and nvvm64.dll (643ee100). Module load returned 0 with the JIT DLLs staged alongside the executable, validating the layout R607k11 identified as an inference before the run.
+
+Stop job child-20261210T010640Z-c34f71ff returned 0. virsh confirmed c02 was off at 01:06:55 UTC. c03 was untouched and remains quarantined since its 21:07:42 UTC Xid.
+
+The 64 MiB allocation cap eliminated the Xid 31 failure in the follow-up run. The 1 GiB GPU-MMU aperture resolved the out-of-memory failure. With the successful CUDA-limit RM reply, cuCtxCreate progressed from 999 to 801 to 0 across runs 2–4. The longer probe and the kit that stages the JIT DLLs completed the compute validation in run 5.
+
+The #607 driver worker under Spike implemented the driver fixes. The kit and probe workers delivered the validation. R607x, R607y, R607z, R607k10, R607p, and R607k11 conducted independent reviews.
+
+Follow-up work covers the six R607k11 kit-hardening notes, with a new hash and review, and the non-blocking findings on 607/19 and 607/20. c03 shutdown and X01 token renewal await the owner.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run5/ (pass-criteria.txt, run-5/probe-stdout.txt, run-5/probe-exit.txt, step0-push.txt, run-5/hashes.txt, post.out, and stop.out).
+
 ## c02 Part D run 5 admitted with the compute probe (card #607) (2026-12-10T00:50:50Z)
 
 Independent reviewer R607p returned probe2, cuda_trace_608 (889c0f52). The probe code was correct. The kit failed to stage the PTX JIT DLLs nvptxjitcompiler64.dll and nvvm64.dll, and it still launched and killed cuda_trace_607.exe by name.
@@ -6,7 +30,7 @@ Independent reviewer R607k11 accepted probe2 and the run-agnostic partd-v2 kit (
 
 R607k11 recorded eight non-blocking findings. The kit leaves the probe hash unpinned, so X01 checks it per run. The host script revalidates on every Xid check. Two decoder scripts were dropped from the kit hash. A directory-creation race remains. Evidence directory names can begin with a hyphen. DLL placement next to nvcuda64.dll remains an inference. The long DLL push lacks an intermediate Xid check. The kit requires an absolute evidence path.
 
-The c02 lane permit lane-c02-607h was minted at 00:50:50 UTC on December 10 (02:50 Bucharest time) for one run 5, using nvumd-probe tree ddfe7924, artifact cff585ef, and cuda_trace_608 with a 60-second cap. Spike received GO. The probe exercises module load, kernel launch, readback with expected value 42, and cleanup. cuda-compute remains blocked pending the run-5 result.
+The c02 lane permit lane-c02-607h was minted at 00:50:50 UTC on December 10 (02:50 Bucharest time) for one run 5, using nvumd-probe tree ddfe7924, artifact cff585ef, and cuda_trace_608 with a 60-second cap. Spike received GO. The probe exercises module load, kernel launch, readback with expected value 42, and cleanup. Run 5 subsequently passed compute and readback.
 
 The run-5 admission is retained in tmp/runs/COORD-PT/LOG.md.
 
@@ -22,7 +46,7 @@ Independent reviewer R607z accepted 373bb8b2/1. Queue gate gate-20261210T002135Z
 
 Non-blocking findings: concurrent escapes can write registry snapshots out of order, and the log uses a busy-wait lock. The 32-entry limit leaves later distinct controls unrecorded. The new logs omit oversized refused controls. An eligible control that expects output receives its original input parameters.
 
-The nvumd-discover artifact 8b4fc24a was checked against tree 373bb8b2 and driver SHA-256 prefix dd0ba1f7. Run 5 uses nvumd-probe tree ddfe7924 and artifact cff585ef. R607k11 accepted the corrected partd-v2 kit and probe2, and c02 run 5 was admitted. cuda-compute remains blocked pending its result.
+The nvumd-discover artifact 8b4fc24a was checked against tree 373bb8b2 and driver SHA-256 prefix dd0ba1f7. Run 5 uses nvumd-probe tree ddfe7924 and artifact cff585ef. R607k11 accepted the corrected partd-v2 kit and probe2, and c02 run 5 was admitted. Run 5 subsequently passed compute and readback.
 
 Retained evidence includes tmp/state/reviews/373bb8b21eefd71397be179487065e890f7a35b7/1.json, tmp/runs/gate-20261210T002135Z-40099b57/result.json and the 8b4fc24a artifact manifest.
 
@@ -38,7 +62,7 @@ RM control 0x00809909 at escape #203 returned RM status 0 and the library contin
 
 Stop job child-20261210T001704Z-105d65cd returned 0. virsh confirmed c02 was off at 00:17:19 UTC. The post-stop journal check since 00:06:01 UTC returned 0 with zero Xids. c03 was untouched.
 
-Compute and readback remain untested. Run 5 is planned on the same tree and artifact with the longer cuda_trace_608.exe probe for module load, kernel launch, readback, and cleanup, using the run-agnostic partd-v2 kit. Independent review accepted the probe and corrected kit, and c02 run 5 was admitted. The 607/20 discovery build merged separately as 512fb6f42. cuda-compute remains blocked pending run 5.
+Run 4 covered context creation and destruction. Run 5 was planned on the same tree and artifact with the longer cuda_trace_608.exe probe for module load, kernel launch, readback, and cleanup, using the run-agnostic partd-v2 kit. Independent review accepted the probe and corrected kit, and c02 run 5 was admitted. The 607/20 discovery build merged separately as 512fb6f42. Run 5 subsequently passed compute and readback.
 
 The #607 driver worker under Spike implemented the driver fixes. R607x, R607y, and R607k10 conducted the independent reviews.
 
