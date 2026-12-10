@@ -8109,7 +8109,7 @@
     {
       "api": "WDDM",
       "name": "CUDA compute test with pinned NVIDIA fixture",
-      "description": "c02 Part D run 5 passed native CUDA module load, kernel launch, synchronization, readback, and cleanup on nvumd-probe tree ddfe7924 with artifact cff585ef. Input 35 produced the expected output 42. The probe exited 0 and the host logged zero new Xids. This PASS applies to nvumd-probe. The default build leaves this path disabled. #608 tracks containing guest writes into freed ranges without a host Xid.",
+      "description": "c02 Part D run 5 passed native CUDA module load, kernel launch, synchronization, readback, and cleanup on nvumd-probe tree ddfe7924 with artifact cff585ef. Input 35 produced the expected output 42. The probe exited 0 and the host logged zero new Xids. #607 is Done. This PASS applies to nvumd-probe. The default build leaves this path disabled. #608 tracks containing guest writes into freed ranges without a host Xid.",
       "carry": {
         "after": null,
         "order": 14,
@@ -8183,6 +8183,22 @@
           "Windows qualification",
           "Project evidence",
           "./evidence.html#nvos-bb1af9f9d"
+        ]
+      }
+    },
+    {
+      "api": "NVENC",
+      "name": "First NVENC session on osvgpu",
+      "description": "Native qualification for #609 has yet to start. R609p returned the CUDA-device NVENC probe for stronger bitstream checks and driver-discovery logging. The staged NVIDIA 539.72 DLL is available. An nvenc kit probe kind and its review are pending.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Blocked",
+          "Native run pending, probe and kit review",
+          "#609",
+          "Project evidence",
+          "./evidence.html#nvos-609-first-nvenc-session"
         ]
       }
     }

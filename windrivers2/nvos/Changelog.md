@@ -1,3 +1,19 @@
+## First NVENC session probe awaits kit and review fixes (card #609) (2026-12-10)
+
+Work has started on the first NVENC session on osvgpu. Probe nvenc_trace_609 (SHA-256 prefix 1b5d0435) uses the CUDA device type and NVENC SDK 12.1 declarations. Independent reviewer R609p verified the API calls, structure layout, and cleanup, and returned the probe with two blocking findings.
+
+The PASS check currently accepts a start code alone. It must require SPS, PPS, and an IDR slice with payload, and dump the encoded bitstream. The probe must also log the DLL’s own driver discovery through LoadLibrary, registry lookups, and the Driver Store.
+
+The staged NVIDIA 539.72 nvencodeapi64.dll is 994536 bytes, version 31.0.15.3972, with SHA-256 prefix 37a1ec65. The staged DLL and probe are retained in tmp/runs/spike594/609-probe/. The kit needs an nvenc probe kind and its own review. Native NVENC qualification has yet to start and remains blocked.
+
+## CUDA compute card closed and kit hardening accepted (card #607) (2026-12-10T01:09:00Z)
+
+#607 was marked Done on Spike’s board at 01:09 UTC (03:09 Bucharest time) after c02 run 5 passed native CUDA compute and readback. The native PASS applies to nvumd-probe.
+
+Independent reviewer R607k12 accepted partd-v2 kit hardening with manifest hash prefix 0e1d0fc8. The review verified all six R607k11 follow-ups offline. The kit hash covers the probe hash allow-list and the restored decoders. The host Xid check works independently of env.sh and fails closed. Directory creation is atomic and evidence names beginning with a hyphen are refused. Long pushes include an Xid check with a 10-second timeout, no shell, and a 1–8 second clamp. The worst-case check gap is about 18 seconds.
+
+Non-blocking findings: an OSError in the push check exits 1 instead of 3, the baseline epoch lacks numeric validation, some comments are stale, and the push stop lacks an end-to-end dry test. The accepted manifest is retained in tmp/runs/spike594/601-v2/accepted-0e1d0fc8/partd-v2.sha256.
+
 ## Native CUDA compute and readback pass on osvgpu (card #607) (2026-12-10T01:06:34Z)
 
 c02 Part D run 5 passed overall. Native CUDA compute and readback are verified for the nvumd-probe build profile. The default build leaves this path disabled.
@@ -18,7 +34,7 @@ The 64 MiB allocation cap eliminated the Xid 31 failure in the follow-up run. Th
 
 The #607 driver worker under Spike implemented the driver fixes. The kit and probe workers delivered the validation. R607x, R607y, R607z, R607k10, R607p, and R607k11 conducted independent reviews.
 
-Follow-up work covers the six R607k11 kit-hardening notes, with a new hash and review, and the non-blocking findings on 607/19 and 607/20. c03 shutdown and X01 token renewal await the owner.
+R607k12 accepted the six R607k11 kit-hardening follow-ups offline under a new hash. The non-blocking findings on 607/19 and 607/20 remain open. c03 shutdown and X01 token renewal await the owner.
 
 Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run5/ (pass-criteria.txt, run-5/probe-stdout.txt, run-5/probe-exit.txt, step0-push.txt, run-5/hashes.txt, post.out, and stop.out).
 
