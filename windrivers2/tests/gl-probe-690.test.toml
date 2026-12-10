@@ -1,0 +1,20 @@
+schema = 1
+name = "gl-probe-690"
+program = "gl_probe_690.exe"
+profile = "nvumd-discover"
+support_files = []
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = ["--cuda"]
+expected_exit = 0
+timeout_s = 60
+risk = "kernel-submit"
+judged = ['^RESULT step=NVIDIA-ICD-loaded rc=0x00000000$', '^RESULT step=clear-readback PASS matches=4096 total=4096 ', '^RESULT gl-probe-690 PASS$']
+cards = [594]
+cold = false
+steps = []
+collectors = []

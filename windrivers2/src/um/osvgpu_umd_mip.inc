@@ -11,14 +11,12 @@ static BOOL osvgpu_copy_view_make(const osvgpu_umd_resource *r,UINT sub,
 {
     memset(v,0,sizeof(*v));
     v->bytes=r->desc.allocation_bytes;v->mip=sub;
-    if (r->desc.flags & (OSVGPU_UMD_RESOURCE_LINEAR_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC3 |
-                         OSVGPU_UMD_RESOURCE_LINEAR_BC1_SRGB | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) {
+    if (r->desc.flags & OSVGPU_UMD_RESOURCE_BC_MASK) {
         if (osvgpu_bc_layout_from_resource(&r->desc, &v->layout) || sub >= v->layout.count)
             return FALSE;
         const struct osvgpu_mip_level *level = &v->layout.levels[sub];
         v->compressed = TRUE;
-        v->tiled = (r->desc.flags &
-            (OSVGPU_UMD_RESOURCE_TILED_BC3 | OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)) != 0;
+        v->tiled = (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC_MASK) != 0;
         v->bpp = osvgpu_bc_block_bytes(r->desc.format);
         v->width = level->width;
         v->height = level->height;
@@ -357,6 +355,7 @@ static void APIENTRY osvgpu_gen_mips(D3D10DDI_HDEVICE handle,
     D3D10DDI_HSHADERRESOURCEVIEW view_handle)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (device && device->predicate_skip) return;
     if (!device) return;
     osvgpu_umd_srv *view = view_handle.pDrvPrivate;
     const HRESULT status = view && view->device == device ?

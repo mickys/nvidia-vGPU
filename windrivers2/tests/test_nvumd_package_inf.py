@@ -21,11 +21,11 @@ class PackageInf(unittest.TestCase):
             fixture.mkdir()
             for name in FILES:
                 (fixture / name).write_text(name)
-            for profile in ("default", "nvumd-probe", "nvumd-discover", "d3d12-probe"):
+            for profile in ("default", "nvumd-probe", "nvumd-discover", "nvumd-all", "d3d12-probe"):
                 with self.subTest(profile=profile):
                     output = folder / profile
                     output.mkdir()
-                    nvumd = profile in ("nvumd-probe", "nvumd-discover")
+                    nvumd = profile in ("nvumd-probe", "nvumd-discover", "nvumd-all")
                     rule = output / "test.mk"
                     rule.write_text("read-inf: $(WDDM_INF_SOURCE)\n\t@cp $< $(BUILD)/checked.inf\n")
                     command = ["make", "--no-print-directory", "-f", "Makefile", "-f", str(rule),
@@ -56,7 +56,7 @@ class PackageInf(unittest.TestCase):
                     regs = sections["OsVgpu.Software"]
                     self.assertIn(r'HKR,,OpenCLDriverName,0x00000000,"%13%\nvopencl64.dll"', regs)
                     self.assertEqual([line for line in regs if "vulkan" in line.lower()],
-                                     [r'HKR,,VulkanDriverName,0x00000000,"%13%\osvgpu-vulkan-x64.json"'])
+                                     [r'HKR,,VulkanDriverName,%REG_MULTI_SZ%,"%13%\osvgpu-vulkan-x64.json"'])
                     self.assertNotIn("nv-vk64.json", data.decode())
                     self.assertNotIn("nvoglv64.dll", data.decode())
 

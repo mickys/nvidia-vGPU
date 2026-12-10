@@ -20,7 +20,7 @@
 
 namespace osvgpu_fake_kmt {
 
-struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, height, pitch; bool optimal; };
+struct allocation { unsigned char *backing; UINT bytes; bool depth; UINT width, height, pitch; bool optimal; UINT flags, format; };
 static constexpr UINT max_allocations = 16384;
 static allocation allocations[max_allocations];
 static unsigned char command_buffer[4096];
@@ -151,7 +151,8 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
     for (UINT i = 1; i < max_allocations; ++i) {
         if (allocations[i].backing) continue;
         allocations[i] = {static_cast<unsigned char *>(const_cast<void *>(info.pSystemMem)),
-            desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch, optimal};
+            desc->allocation_bytes, depth, desc->width, desc->height, desc->pitch, optimal,
+            desc->flags, desc->format};
         info.hAllocation = i;
         desc->gpu_virtual_address = 0x100000000ull + (uint64_t{i} << 24);
         allocation_priority[i] = 0x78000000u;
@@ -173,8 +174,12 @@ static NTSTATUS APIENTRY create_allocation(D3DKMT_CREATEALLOCATION *args)
     return STATUS_NO_MEMORY;
 }
 
+static NTSTATUS (*destroy_shared_resource)(D3DKMT_HANDLE);
+
 static NTSTATUS APIENTRY destroy_allocation(const D3DKMT_DESTROYALLOCATION2 *args)
 {
+    if (args->hResource && destroy_shared_resource)
+        return destroy_shared_resource(args->hResource);
     if (args->AllocationCount != 1) return STATUS_INVALID_PARAMETER;
     const D3DKMT_HANDLE handle = args->phAllocationList[0];
     if (!handle || handle >= max_allocations || !allocations[handle].backing)

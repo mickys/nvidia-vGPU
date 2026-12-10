@@ -65,7 +65,7 @@ static struct {
     HANDLE escape_devices[4]; /* hDevice of each escape */
     struct { const char *label; UINT value; } traces[16];
     int trace_count;
-    unsigned copies, copied_bytes;
+    unsigned copies, copied_bytes, dispatches;
 } mock;
 static DECLSPEC_ALIGN(4096) BYTE mock_data[MOCK_DATA_BYTES];
 
@@ -104,6 +104,36 @@ static void mock_count_executed(void *context)
     MemoryBarrier();
 }
 
+#if OSVGPU_INTERNAL_D3D12_COMPUTE_STATE
+static BOOL mock_execute_store(const UINT32 *push)
+{
+    if (push[0] != 0x20012000u || push[1] != OSVGPU_ADA_COMPUTE_A ||
+        push[2] != 0x200120adu || push[4] != 0x200120b0u || push[5] != 3u)
+        return FALSE;
+    const UINT64 control_va = (UINT64)push[3] << 8;
+    const struct osvgpu_wddm_compute_control *control =
+        (const void *)mock_translate(control_va, sizeof(*control));
+    if (!control || control->qmd[12] != 1 || (control->qmd[13] & 0xffff) != 1 ||
+        (control->qmd[14] & 0xffff) != 1 || control->qmd[26] != 1 || control->completion)
+        return FALSE;
+    const UINT64 program_va = control->qmd[48] | ((UINT64)(control->qmd[49] & 0x1ffffu) << 32);
+    const BYTE *code = mock_translate(program_va, sizeof(osvgpu_compute_store_fixture));
+    if (!code) return FALSE;
+    const UINT offset = code[OSVGPU_COMPUTE_STORE_DISPLACEMENT_BYTE];
+    UINT value;
+    if (!osvgpu_wddm_decode_static_store(code, sizeof(osvgpu_compute_store_fixture),
+            OSVGPU_COMPUTE_STORE_GPRS, offset, &value))
+        return FALSE;
+    UINT64 va;
+    memcpy(&va, control->cb0, sizeof(va));
+    BYTE *data = mock_translate(va + offset, sizeof(value));
+    if (!data) return FALSE;
+    memcpy(data, &value, sizeof(value));
+    ++mock.dispatches;
+    return TRUE;
+}
+#endif
+
 /* Releases that wait for idle and, where the channel has the copy object,
  * NV902D copies (standin_methods.inc); anything else is a fault. */
 static void mock_execute_next(void)
@@ -120,7 +150,18 @@ static void mock_execute_next(void)
     struct standin_run run = {
         .twod_bound = mock.twod_bound, .before_last_release = mock_count_executed,
     };
-    standin_execute(words, bytes / 4u, mock_translate_byte, NULL, &run);
+    unsigned remaining = bytes / 4u;
+#if OSVGPU_INTERNAL_D3D12_COMPUTE_STATE
+    while (remaining >= 6 + OSVGPU_HOST_SEMA_DWORDS && words[0] == 0x20012000u) {
+        if (!mock_execute_store(words)) { run.fault = 1; break; }
+        struct standin_run release = {0};
+        standin_execute(words + 6, OSVGPU_HOST_SEMA_DWORDS, mock_translate_byte, NULL, &release);
+        if (release.fault) { run.fault = release.fault; break; }
+        words += 6 + OSVGPU_HOST_SEMA_DWORDS;
+        remaining -= 6 + OSVGPU_HOST_SEMA_DWORDS;
+    }
+#endif
+    standin_execute(words, remaining, mock_translate_byte, NULL, &run);
     mock.copies += run.copies;
     mock.copied_bytes += run.copied_bytes;
     if (run.fault)
@@ -583,10 +624,13 @@ static int create_dummy_pipelines(void)
     };
     const SIZE_T shader_size = device_funcs.pfnCalcPrivateShaderSize(test_device, &shader_args);
     dummy_vs.pDrvPrivate = calloc(1, shader_size);
-    dummy_cs.pDrvPrivate = calloc(1, shader_size);
+    const UINT cs_tokens[] = {0x50050, 7, 0x0400009b, 1, 1, 1, 0x0100003e};
+    D3D12DDIARG_CREATE_SHADER_0026 cs_args = shader_args;
+    cs_args.pShaderCode = cs_tokens;
+    dummy_cs.pDrvPrivate = calloc(1, device_funcs.pfnCalcPrivateShaderSize(test_device, &cs_args));
     CHECK(dummy_vs.pDrvPrivate && dummy_cs.pDrvPrivate);
     device_funcs.pfnCreateVertexShader(test_device, &shader_args, dummy_vs);
-    device_funcs.pfnCreateComputeShader(test_device, &shader_args, dummy_cs);
+    device_funcs.pfnCreateComputeShader(test_device, &cs_args, dummy_cs);
 
 #define CREATE(member, handle, type) do { \
     const type args = {0}; \
@@ -599,9 +643,16 @@ static int create_dummy_pipelines(void)
     CREATE(RasterizerState, dummy_raster, D3D12DDI_RASTERIZER_DESC_0010);
 #undef CREATE
 
+    struct osvgpu_d3d12_element_layout layout;
+    D3D12DDIARG_INPUT_ELEMENT_DESC element = {.Format = DXGI_FORMAT_R32G32B32_FLOAT};
+    D3D12DDIARG_CREATEELEMENTLAYOUT_0010 input = {.NumElements = 1, .pVertexElements = &element};
+    CHECK(device_funcs.pfnCalcPrivateElementLayoutSize(test_device, &input) == sizeof(layout));
+    device_funcs.pfnCreateElementLayout(test_device, &input, (D3D12DDI_HELEMENTLAYOUT){&layout});
+    element.Format = DXGI_FORMAT_UNKNOWN;
     const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 graphics = {
         .hVertexShader = dummy_vs, .hRootSignature = dummy_root, .hBlendState = dummy_blend,
         .hDepthStencilState = dummy_depth, .hRasterizerState = dummy_raster,
+        .hElementLayout = {&layout},
     };
     const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 compute = {
         .hComputeShader = dummy_cs, .hRootSignature = dummy_root,
@@ -617,7 +668,11 @@ static int create_dummy_pipelines(void)
         (D3D12DDI_HRTPIPELINESTATE){(void *)0x4431}) == S_OK);
     const struct osvgpu_d3d12_pipeline *saved = dummy_graphics.pDrvPrivate;
     memset(dummy_vs.pDrvPrivate, 0, shader_size);
+    memset(&layout, 0, sizeof(layout));
+    CHECK(saved->layout.count == 1 && saved->layout.elements[0].Format == DXGI_FORMAT_R32G32B32_FLOAT);
     CHECK(saved->vertex_bytes == sizeof(tokens) && !memcmp(saved->shaders, tokens, sizeof(tokens)));
+    saved = dummy_compute.pDrvPrivate;
+    CHECK(saved->compute_bytes == sizeof(cs_tokens) && !memcmp(saved->shaders, cs_tokens, sizeof(cs_tokens)));
     return 0;
 }
 
@@ -1149,17 +1204,22 @@ static int check_device_removed(const D3D12DDI_ADAPTERFUNCS *funcs,
 
 /* Runs `list`, which must not reach the GPU, on a fresh device's queue. */
 static int check_list_is_not_run(const D3D12DDI_ADAPTERFUNCS *funcs,
-    D3D12DDI_HADAPTER adapter, D3D12DDI_HCOMMANDLIST list)
+    D3D12DDI_HADAPTER adapter, D3D12DDI_HCOMMANDLIST *list)
 {
     D3D12DDI_HCOMMANDQUEUE queue;
-    CHECK(!open_test_device(funcs, adapter, 1));
     CHECK(make_queue(&queue) == S_OK);
     const int errors = mock.errors, submits = mock.submit_calls;
-    execute_one(queue, list);
+    execute_one(queue, *list);
     CHECK(mock.submit_calls == submits && mock.errors == errors + 1 &&
           mock.error == D3DDDIERR_DEVICEREMOVED);
     drop_queue(queue);
     CHECK(nothing_left() && !mock.bad_call);
+    /* This submission removed the device. Its list and recorder cannot be
+     * used with the replacement device's callbacks. */
+    device_funcs.pfnDestroyCommandList(test_device, *list);
+    free(list->pDrvPrivate);
+    CHECK(!open_test_device(funcs, adapter, 1));
+    CHECK(make_list(list) == S_OK);
     return 0;
 }
 
@@ -1171,44 +1231,45 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
 
     D3D12DDIARG_CREATE_COMMAND_LIST_0040 args = {
         .Type = D3D12DDI_COMMAND_LIST_TYPE_BUNDLE, .QueueFlags = DIRECT_FLAGS};
-    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    CHECK(make_list_with(&args, &list) == E_NOTIMPL);
     free(list.pDrvPrivate);
     args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_PAGING};
-    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    CHECK(make_list_with(&args, &list) == E_NOTIMPL);
     free(list.pDrvPrivate);
     args = (D3D12DDIARG_CREATE_COMMAND_LIST_0040){.QueueFlags = DIRECT_FLAGS, .NodeMask = 2};
-    CHECK(make_list_with(&args, &list) == E_OUTOFMEMORY);
+    CHECK(make_list_with(&args, &list) == E_INVALIDARG);
     free(list.pDrvPrivate);
     CHECK(make_list(&list) == S_OK);
 
     /* An initial recording has not been closed yet. */
-    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    CHECK(!check_list_is_not_run(funcs, adapter, &list));
     /* Still recording. */
     reset_list(list);
-    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    CHECK(!check_list_is_not_run(funcs, adapter, &list));
 
     /* Commands that are left out fail the list, once, and it is not run. */
     reset_list(list);
     write_word(list, 0, 1);
     mock.list_errors = 0;
     list_funcs.pfnDrawInstanced(list, 3, 1, 0, 0);
-    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
+    CHECK(mock.list_errors == 1 && mock.list_error == E_NOTIMPL &&
           mock.error_list == MOCK_RT_LIST);
     list_funcs.pfnDispatch(list, 1, 1, 1);
     list_funcs.pfnResourceBarrier(list, 0, NULL);
     list_funcs.pfnCloseCommandList(list);
     CHECK(mock.list_errors == 1);
-    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    CHECK(!check_list_is_not_run(funcs, adapter, &list));
     CHECK(!mock.target[0]);
 
     /* Reset clears the failure. */
     reset_list(list);
     list_funcs.pfnCloseCommandList(list);
     D3D12DDI_HCOMMANDQUEUE queue;
+    device_funcs.pfnDestroyCommandList(test_device, list);
+    free(list.pDrvPrivate);
     mock_reset(MOCK_GPU_AT_ONCE);
     CHECK(!open_test_device(funcs, adapter, 1));
     CHECK(make_queue(&queue) == S_OK);
-    free(list.pDrvPrivate);
     CHECK(make_list(&list) == S_OK);
     reset_list(list);
     list_funcs.pfnDrawInstanced(list, 3, 1, 0, 0);
@@ -1270,11 +1331,11 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     list_funcs.pfnWriteBufferImmediate(list, 818, many, NULL);
     CHECK(!mock.list_errors);
     list_funcs.pfnWriteBufferImmediate(list, 1, many, NULL);
-    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_NOTIMPL);
     mock.list_errors = 0;
     reset_list(list);
     list_funcs.pfnWriteBufferImmediate(list, 0xffffffffu, many, NULL);
-    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_NOTIMPL);
 
     /* A destroyed list and a handle that never held one are not executed. */
     reset_list(list);
@@ -1282,7 +1343,7 @@ static int check_lists(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ada
     device_funcs.pfnDestroyCommandList(test_device, list);
     drop_queue(queue);
     CHECK(nothing_left() && !mock.bad_call);
-    CHECK(!check_list_is_not_run(funcs, adapter, list));
+    CHECK(!check_list_is_not_run(funcs, adapter, &list));
     free(list.pDrvPrivate);
     return 0;
 }
@@ -1367,7 +1428,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     CHECK(!open_test_device(funcs, adapter, 1));
     mock_bind_resources(layout);
     CHECK(make_list(&list) == S_OK && make_list(&other) == S_OK);
-    CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_OUTOFMEMORY) && !mock.escape_calls);
+    CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_NOTIMPL) && !mock.escape_calls);
 
     /* Asked once, by the first queue, naming its context. */
     CHECK(make_queue(&queue) == S_OK && mock.escape_calls == 1 &&
@@ -1463,7 +1524,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
     const UINT recorded = ((struct osvgpu_d3d12_list *)list.pDrvPrivate)->count;
     CHECK(recorded == 20u * 4u * OSVGPU_TWOD_COPY_DWORDS);
     copy_region(list, 1, 0, 0, 0, 200000);
-    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
+    CHECK(mock.list_errors == 1 && mock.list_error == E_NOTIMPL &&
           ((struct osvgpu_d3d12_list *)list.pDrvPrivate)->count == recorded);
     list_funcs.pfnCloseCommandList(list);
     /* The device was never reported removed, and goes on working. */
@@ -1497,7 +1558,7 @@ static int check_copies(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER ad
                   refusals[k] == MOCK_COPY_RUNTIME_ADAPTER ? 2 : 1) &&
               !mock.twod_bound && !mock.bad_call);
         CHECK(traced("D3D12 copy object bound") == 0);
-        CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_OUTOFMEMORY));
+        CHECK(!copy_refused(list, 1, 0, 0, 0, 64, E_NOTIMPL));
         /* A copy of nothing is still checked, and then records nothing, with
          * no object (review N5). */
         CHECK(!copy_refused(list, 1, 200001, 0, 0, 0, E_INVALIDARG));
@@ -1615,6 +1676,15 @@ static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
         execute_one(queues[i], lists[i]);
         CHECK(mock.target[i] == 0x290 + (UINT32)i);
     }
+    UINT64 fence_private = 0;
+    D3D12DDIARG_FENCE_OPERATION fence = {.Fence = {&fence_private}, .Value = 0x100000003ull};
+    queue_funcs.pfnSignalFence(queues[0], &fence);
+    CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == 0x100000003ull);
+    fence.PhysicalAdapterMask = 0;
+    queue_funcs.pfnWaitForFence(queues[2], &fence);
+    CHECK(fence.PhysicalAdapterMask == 1 && fence.Fence.pDrvPrivate == &fence_private);
+    queue_funcs.pfnWaitForFence((D3D12DDI_HCOMMANDQUEUE){0}, &fence);
+    CHECK(!fence.PhysicalAdapterMask && !fence_private);
     CHECK(mock.submitted == 9 && !mock.fault && !mock.bad_call && !mock.errors &&
           !mock.list_errors);
     for (int i = 0; i < 3; ++i) {
@@ -1625,6 +1695,37 @@ static int check_guest_callbacks(const D3D12DDI_ADAPTERFUNCS *funcs,
         drop_queue(queues[i]);
     }
     CHECK(nothing_left() && !mock.bad_call && !mock.errors);
+
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
+    const D3D12DDIARG_CREATECOMMANDQUEUE_0050 copy_queue = {.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COPY};
+    CHECK(make_queue_with(&copy_queue, &queues[2]) == S_OK);
+    const D3D12DDIARG_CREATE_COMMAND_LIST_0040 copy_list = {
+        .Type = D3D12DDI_COMMAND_LIST_TYPE_DIRECT, .QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+    };
+    const struct mock_resource copy_resources[6] = {
+        {MOCK_DATA_ADDRESS, 128, 128}, {MOCK_DATA_ADDRESS + 128, 128, 128},
+    };
+    mock_bind_resources(copy_resources);
+    memset(mock_data, 0x5a, 128);
+    memset(mock_data + 128, 0xee, 128);
+    CHECK(make_list_with(&copy_list, &lists[2]) == S_OK);
+    copy_region(lists[2], 1, 0, 0, 0, 64);
+    list_funcs.pfnCloseCommandList(lists[2]);
+    execute_one(queues[2], lists[2]);
+    CHECK(mock.submitted == 1 && mock.copies == 1 && !mock.fault &&
+          !memcmp(mock_data, mock_data + 128, 64) && mock_data[192] == 0xee);
+    device_funcs.pfnDestroyCommandList(test_device, lists[2]);
+    free(lists[2].pDrvPrivate);
+    CHECK(make_list(&lists[0]) == S_OK);
+    list_funcs.pfnCloseCommandList(lists[0]);
+    execute_one(queues[2], lists[0]);
+    CHECK(mock.submitted == 1 && mock.errors == 1 && mock.error == D3DDDIERR_DEVICEREMOVED);
+    device_funcs.pfnDestroyCommandList(test_device, lists[0]);
+    free(lists[0].pDrvPrivate);
+    drop_queue(queues[2]);
+    CHECK(nothing_left() && !mock.bad_call);
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
 
     /* A failed kernel paging queue is reported as the callback's failure and
      * leaves nothing behind. */
@@ -1660,8 +1761,8 @@ static BOOL rejected_list_call(D3D12DDI_HCOMMANDLIST list, SIZE_T offset)
     char expected[80];
     snprintf(expected, sizeof(expected), "D3D12 list Close first unsupported offset=0x%zx", offset);
     mock_selected_list->pfnCloseCommandList(list);
-    return mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
-        mock.error_list == MOCK_RT_LIST && trace_close_status == E_OUTOFMEMORY &&
+    return mock.list_errors == 1 && mock.list_error == E_NOTIMPL &&
+        mock.error_list == MOCK_RT_LIST && trace_close_status == E_NOTIMPL &&
         !strcmp(trace_close, expected);
 }
 
@@ -1715,23 +1816,69 @@ static int check_list_action_refusals(D3D12DDI_HCOMMANDLIST list)
 } while (0)
     REJECT(Dispatch, 1, 1, 1);
     REJECT(ExecuteBundle, list);
-    REJECT(ExecuteIndirect, (D3D12DDI_HCOMMANDSIGNATURE){&storage}, 1,
-        (D3D12DDIARG_BUFFER_PLACEMENT){0}, (D3D12DDIARG_BUFFER_PLACEMENT){0});
     REJECT(ClearRenderTargetView, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, blend, 0, NULL);
     REJECT(ClearDepthStencilView, (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, 1, 1, 0, 0, NULL);
     REJECT(ClearUnorderedAccessViewUint, (D3D12DDI_GPU_DESCRIPTOR_HANDLE){0},
         (D3D12DDI_CPU_DESCRIPTOR_HANDLE){0}, resource, (const UINT[4]){0}, 0, NULL);
     REJECT(ResourceCopy, resource, resource);
+#if !OSVGPU_INTERNAL_D3D12_LINEAR_RESOURCES
     REJECT(CopyTextureRegion, NULL, (D3D12DDIARG_PLACED_RESOURCE){0}, 0, 0, 0,
         NULL, (D3D12DDIARG_PLACED_RESOURCE){0}, NULL);
+#endif
     REJECT(AtomicCopyBufferRegion, (D3D12DDIARG_BUFFER_PLACEMENT){0},
         (D3D12DDIARG_BUFFER_PLACEMENT){0}, 4);
     REJECT(ResourceResolveSubresource, resource, 0, resource, 0, DXGI_FORMAT_UNKNOWN);
     REJECT(DiscardResource, resource, NULL);
-    REJECT(ResourceBarrier, 1, &(const D3D12DDIARG_RESOURCE_BARRIER_0022){0});
+#if OSVGPU_INTERNAL_D3D12_COMPUTE_STATE
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnResourceBarrier(list, 1, &(const D3D12DDIARG_RESOURCE_BARRIER_0022){
+        .Type = D3D12DDI_RESOURCE_BARRIER_TYPE_UAV});
+    mock_selected_list->pfnCloseCommandList(list);
+    CHECK(!mock.list_errors && trace_close_status == S_OK);
+#else
+    REJECT(ResourceBarrier, 1, &(const D3D12DDIARG_RESOURCE_BARRIER_0022){
+        .Type = D3D12DDI_RESOURCE_BARRIER_TYPE_UAV});
+#endif
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnResourceBarrier(list, 1, &(const D3D12DDIARG_RESOURCE_BARRIER_0022){0});
+    mock_selected_list->pfnCloseCommandList(list);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG &&
+          trace_close_status == E_INVALIDARG);
+    mock.list_errors = 0;
+    reset_list(list);
+    D3D12DDIARG_RESOURCE_BARRIER_0022 transition = {
+        .Type = D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION,
+        .Transition = {resource, 0, D3D12DDI_RESOURCE_STATE_COPY_DEST, D3D12DDI_RESOURCE_STATE_COPY_SOURCE},
+    };
+    struct osvgpu_d3d12_list *recorded = list.pDrvPrivate;
+    const LONG copy = recorded->device->copy;
+    recorded->device->copy = 0;
+    mock_selected_list->pfnResourceBarrier(list, 1, &transition);
+    mock_selected_list->pfnCloseCommandList(list);
+    CHECK(mock.list_errors == 1 && trace_close_status == E_NOTIMPL);
+    mock.list_errors = 0;
+    reset_list(list);
+    recorded->device->copy = OSVGPU_D3D12_COPY_BOUND;
+    transition.Transition.StateBefore = D3D12DDI_RESOURCE_STATE_COMMON;
+    transition.Transition.StateAfter = D3D12DDI_RESOURCE_STATE_RENDER_TARGET;
+    mock_selected_list->pfnResourceBarrier(list, 1, &transition);
+    transition.Transition.StateBefore = D3D12DDI_RESOURCE_STATE_RENDER_TARGET;
+    transition.Transition.StateAfter = D3D12DDI_RESOURCE_STATE_COPY_SOURCE;
+    mock_selected_list->pfnResourceBarrier(list, 1, &transition);
+    recorded->device->copy = copy;
+    mock_selected_list->pfnCloseCommandList(list);
+    CHECK(!mock.list_errors && trace_close_status == S_OK && recorded->count == 8);
     REJECT(Blt, NULL);
-    REJECT(Present, (D3D12DDI_HCOMMANDQUEUE){0}, NULL, NULL, NULL, NULL);
-    REJECT(BeginQuery, (D3D12DDI_HQUERYHEAP){0}, 0, 0);
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnPresent(list, (D3D12DDI_HCOMMANDQUEUE){0}, NULL, NULL, NULL, NULL);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    mock.list_errors = 0;
+    reset_list(list);
+    mock_selected_list->pfnBeginQuery(list, (D3D12DDI_HQUERYHEAP){0}, D3D12DDI_QUERY_TYPE_OCCLUSION, 0);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
     REJECT(DispatchRays, NULL);
     REJECT(InitializeMetaCommand, (D3D12DDI_HMETACOMMAND_0052){0}, NULL, 0);
 #undef REJECT
@@ -1799,7 +1946,7 @@ static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
     CHECK(!mock.list_errors && strstr(trace_pipeline, "handle="));
     mock_selected_list->pfnSetPipelineState(list, dummy_graphics);
     mock_selected_list->pfnDrawInstanced(list, 3, 1, 0, 0);
-    CHECK(mock.list_errors == 1 && mock.list_error == E_OUTOFMEMORY &&
+    CHECK(mock.list_errors == 1 && mock.list_error == E_NOTIMPL &&
           mock.error_list == MOCK_RT_LIST && !mock.errors);
 
     /* A real runtime skips this DDI after an error. Call it to check diagnostics. */
@@ -1808,7 +1955,7 @@ static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
     snprintf(draw_close, sizeof(draw_close), "D3D12 list Close first unsupported offset=0x%zx",
         offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0062, pfnDrawInstanced));
     CHECK(!strcmp(trace_close, draw_close) &&
-          trace_close_status == E_OUTOFMEMORY && mock.list_errors == 1);
+          trace_close_status == E_NOTIMPL && mock.list_errors == 1);
     D3D12DDI_HCOMMANDQUEUE another_queue;
     CHECK(make_queue(&another_queue) == S_OK);
     drop_queue(another_queue);
@@ -1853,3 +2000,205 @@ static int check_empty_list_dispatch(const D3D12DDI_ADAPTERFUNCS *funcs,
     close_test_device(funcs);
     return 0;
 }
+
+#if OSVGPU_INTERNAL_D3D12_COMPUTE_STATE
+static int check_compute_state(const D3D12DDI_ADAPTERFUNCS *funcs, D3D12DDI_HADAPTER adapter)
+{
+    mock_reset(MOCK_GPU_AT_ONCE);
+    CHECK(!open_test_device(funcs, adapter, MOCK_GUEST_CALLBACKS));
+    D3D12DDI_ROOT_PARAMETER_0013 params[] = {
+        {.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_UAV},
+        {.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_SRV},
+        {.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_CBV},
+    };
+    const D3D12DDI_ROOT_SIGNATURE_0013 root_desc = {
+        .NumParameters = ARRAYSIZE(params), .pRootParameters = params,
+    };
+    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0013 root_args = {
+        .Version = D3D12DDI_ROOT_SIGNATURE_VERSION_1_1, .pRootSignature_1_1 = &root_desc,
+    };
+    D3D12DDI_HROOTSIGNATURE root = {calloc(1, device_funcs.pfnCalcPrivateRootSignatureSize(
+        test_device, &root_args))};
+    CHECK(root.pDrvPrivate && device_funcs.pfnCreateRootSignature(test_device, &root_args, root) == S_OK);
+    params[0].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_CBV;
+
+    const UINT tokens[] = {0x00050050, 7, 0x0400009b, 1, 1, 1, 0x0100003e};
+    const D3D12DDIARG_CREATE_SHADER_0026 shader_args = {.hRootSignature = root, .pShaderCode = tokens};
+    const SIZE_T bytes = device_funcs.pfnCalcPrivateShaderSize(test_device, &shader_args);
+    D3D12DDI_HSHADER shader = {calloc(1, bytes)};
+    CHECK(shader.pDrvPrivate);
+    device_funcs.pfnCreateComputeShader(test_device, &shader_args, shader);
+    const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 pso_args = {.hComputeShader = shader, .hRootSignature = root};
+    D3D12DDI_HPIPELINESTATE pso = {calloc(1, device_funcs.pfnCalcPrivatePipelineStateSize(
+        test_device, &pso_args))};
+    CHECK(pso.pDrvPrivate && device_funcs.pfnCreatePipelineState(test_device, &pso_args, pso,
+        (D3D12DDI_HRTPIPELINESTATE){0}) == S_OK);
+    memset(shader.pDrvPrivate, 0, bytes);
+    const struct osvgpu_d3d12_pipeline *saved = pso.pDrvPrivate;
+    CHECK(saved->compute_bytes == sizeof(tokens) && !memcmp(saved->shaders, tokens, sizeof(tokens)));
+    puts("PASS D3D12 compute PSO owns the shader bytecode");
+
+    const struct mock_resource layout[6] = {
+        {MOCK_DATA_ADDRESS, 128, 128}, {MOCK_DATA_ADDRESS + 128, 128, 128},
+        {MOCK_DATA_ADDRESS + 256, 128, 128}, {MOCK_DATA_ADDRESS + 384, 128, 128},
+    };
+    mock_bind_resources(layout);
+    const UINT expected[] = {2,4,6,8};
+    memcpy(resource_bytes(0), expected, sizeof(expected));
+    const D3D12DDI_COMMAND_QUEUE_FLAGS types[] = {DIRECT_FLAGS,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY,
+        D3D12DDI_COMMAND_QUEUE_FLAG_COPY};
+    D3D12DDI_HCOMMANDQUEUE queue[3];
+    D3D12DDI_HCOMMANDLIST command[3];
+    for (UINT i = 0; i < 3; ++i) {
+        CHECK(make_queue_with(&(D3D12DDIARG_CREATECOMMANDQUEUE_0050){.QueueFlags = types[i]}, &queue[i]) == S_OK);
+        CHECK(make_list_with(&(D3D12DDIARG_CREATE_COMMAND_LIST_0040){
+            .Type = D3D12DDI_COMMAND_LIST_TYPE_DIRECT, .QueueFlags = types[i]}, &command[i]) == S_OK);
+    }
+    D3D12DDIARG_RESOURCE_BARRIER_0022 barrier = {.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION};
+    barrier.Transition.hResource = place(1, 0).BaseAddress.UMD.hResource;
+    barrier.Transition.StateBefore = D3D12DDI_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12DDI_RESOURCE_STATE_COPY_DEST;
+    list_funcs.pfnResourceBarrier(command[0], 1, &barrier);
+    copy_region(command[0], 1, 0, 0, 0, sizeof(expected));
+    barrier.Transition.StateBefore = D3D12DDI_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12DDI_RESOURCE_STATE_COMMON;
+    list_funcs.pfnResourceBarrier(command[0], 1, &barrier);
+    copy_region(command[1], 2, 0, 1, 0, sizeof(expected));
+    copy_region(command[2], 3, 0, 2, 0, sizeof(expected));
+    for (UINT i = 0; i < 3; ++i) {
+        list_funcs.pfnCloseCommandList(command[i]);
+        CHECK(trace_close_status == S_OK && !mock.list_errors);
+        execute_one(queue[i], command[i]);
+        D3D12DDIARG_FENCE_OPERATION fence = {.Value = i + 1u};
+        queue_funcs.pfnSignalFence(queue[i], &fence);
+        CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == i + 1u);
+        if (i + 1 < 3) {
+            fence.PhysicalAdapterMask = 0;
+            queue_funcs.pfnWaitForFence(queue[i+1], &fence);
+            CHECK(fence.PhysicalAdapterMask == 1 && fence.Value == i + 1u);
+        }
+    }
+    CHECK(mock.copies == 3 && !mock.fault && !mock.errors &&
+        !memcmp(expected, resource_bytes(3), sizeof(expected)));
+    puts("PASS D3D12 direct-compute-copy stand-in readback and fence masks");
+
+    reset_list_with(command[1], types[1]);
+    list_funcs.pfnSetComputeRootSignature(command[1], root);
+    list_funcs.pfnSetPipelineState(command[1], pso);
+    list_funcs.pfnSetComputeRootUnorderedAccessView(command[1], 0, MOCK_DATA_ADDRESS + 128);
+    list_funcs.pfnSetComputeRootShaderResourceView(command[1], 1, MOCK_DATA_ADDRESS);
+    list_funcs.pfnSetComputeRootConstantBufferView(command[1], 2, MOCK_DATA_ADDRESS + 256);
+    struct osvgpu_d3d12_list *state = command[1].pDrvPrivate;
+    list_funcs.pfnSetComputeRootSignature(command[1], root);
+    CHECK(state->compute_address[0] == MOCK_DATA_ADDRESS + 128 &&
+        state->compute_address[1] == MOCK_DATA_ADDRESS &&
+        state->compute_address[2] == MOCK_DATA_ADDRESS + 256);
+    list_funcs.pfnDispatch(command[1], 0, 1, 1);
+    CHECK(!state->count && !mock.list_errors);
+    list_funcs.pfnClearRootArguments(command[1]);
+    CHECK(!state->compute_address[0] && !state->compute_address[1] && !state->compute_address[2]);
+    list_funcs.pfnDispatch(command[1], 1, 1, 1);
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG);
+    puts("PASS D3D12 UAV, SRV and CBV root recording, clearing and empty Dispatch");
+
+    reset_list_with(command[1], types[1]);
+    mock.list_errors = 0;
+    const D3D12DDI_INDIRECT_ARGUMENT_DESC dispatch_arg = {.Type = D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    const D3D12DDIARG_CREATE_COMMAND_SIGNATURE_0001 signature_args = {
+        .ByteStride = 16, .NumArgumentDescs = 1, .pArgumentDescs = &dispatch_arg,
+    };
+    D3D12DDI_HCOMMANDSIGNATURE sig = {calloc(1, device_funcs.pfnCalcPrivateCommandSignatureSize(
+        test_device, &signature_args))};
+    CHECK(sig.pDrvPrivate);
+    CHECK(device_funcs.pfnCreateCommandSignature(test_device, &signature_args, sig) == S_OK);
+    list_funcs.pfnExecuteIndirect(command[1], sig, 0, place(0, 0), place(-1, 0));
+    CHECK(!mock.list_errors && !state->count);
+    list_funcs.pfnSetComputeRootSignature(command[1], root);
+    list_funcs.pfnSetPipelineState(command[1], pso);
+    list_funcs.pfnSetComputeRootUnorderedAccessView(command[1], 0, MOCK_DATA_ADDRESS + 128);
+    list_funcs.pfnSetComputeRootShaderResourceView(command[1], 1, MOCK_DATA_ADDRESS);
+    list_funcs.pfnSetComputeRootConstantBufferView(command[1], 2, MOCK_DATA_ADDRESS + 256);
+    list_funcs.pfnExecuteIndirect(command[1], sig, 1, place(0, 120), place(-1, 0));
+    CHECK(mock.list_errors == 1 && mock.list_error == E_INVALIDARG && !state->count);
+    device_funcs.pfnDestroyCommandSignature(test_device, sig);
+    free(sig.pDrvPrivate);
+    puts("PASS D3D12 dispatch-only signature, empty indirect and argument bounds");
+
+    /* Two native-store packets and a following readback on the copy queue.
+     * The stand-in interprets the QMD and the closed store template only. */
+    reset_list_with(command[1], types[1]);
+    reset_list_with(command[2], types[2]);
+    mock.list_errors = 0;
+    const UINT store_prefix[] = {
+        0x00050050, 17, 0x0300009d, 0x0011e000, 0, 0x0400009b, 1, 1, 1,
+        0x070000a6, 0x0011e012, 0, 0x4001, 12,
+    };
+    D3D12DDI_HSHADER store_shaders[2];
+    D3D12DDI_HPIPELINESTATE store_pipelines[2];
+    mock_resource_backings[2].address = MOCK_DATA_ADDRESS + 256;
+    mock_resources[2].resource_flags |= D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
+    osvgpu_d3d12_device_from(test_device)->buffers = &mock_resources[2];
+    for (UINT i = 0; i < 2; ++i) {
+        UINT code[17];
+        memcpy(code, store_prefix, sizeof(store_prefix));
+        code[14] = 0x4001; code[15] = i ? 23 : 19; code[16] = 0x0100003e;
+        D3D12DDIARG_CREATE_SHADER_0026 args = {.hRootSignature = root, .pShaderCode = code};
+        store_shaders[i].pDrvPrivate = calloc(1, device_funcs.pfnCalcPrivateShaderSize(test_device, &args));
+        CHECK(store_shaders[i].pDrvPrivate);
+        device_funcs.pfnCreateComputeShader(test_device, &args, store_shaders[i]);
+        D3D12DDIARG_CREATE_PIPELINE_STATE_0033 pipeline = {
+            .hRootSignature = root, .hComputeShader = store_shaders[i],
+        };
+        store_pipelines[i].pDrvPrivate = calloc(1, device_funcs.pfnCalcPrivatePipelineStateSize(
+            test_device, &pipeline));
+        CHECK(store_pipelines[i].pDrvPrivate);
+        CHECK(device_funcs.pfnCreatePipelineState(test_device, &pipeline, store_pipelines[i],
+            (D3D12DDI_HRTPIPELINESTATE){0}) == S_OK);
+        CHECK(((struct osvgpu_d3d12_pipeline *)store_pipelines[i].pDrvPrivate)->static_store);
+    }
+    const D3D12DDIARG_RESOURCE_BARRIER_0022 uav = {.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_UAV,
+        .UAV = {.hResource = {&mock_resources[2]}}};
+    list_funcs.pfnSetComputeRootSignature(command[1], root);
+    list_funcs.pfnSetComputeRootUnorderedAccessView(command[1], 0, MOCK_DATA_ADDRESS + 256);
+    list_funcs.pfnSetComputeRootShaderResourceView(command[1], 1, MOCK_DATA_ADDRESS);
+    list_funcs.pfnSetComputeRootConstantBufferView(command[1], 2, MOCK_DATA_ADDRESS + 256);
+    list_funcs.pfnSetPipelineState(command[1], store_pipelines[0]);
+    list_funcs.pfnDispatch(command[1], 1, 1, 1);
+    list_funcs.pfnResourceBarrier(command[1], 1, &uav);
+    list_funcs.pfnSetPipelineState(command[1], store_pipelines[1]);
+    list_funcs.pfnDispatch(command[1], 1, 1, 1);
+    list_funcs.pfnCloseCommandList(command[1]);
+    CHECK(!mock.list_errors && state->dispatch_count == 2);
+    execute_one(queue[1], command[1]);
+    CHECK(!mock.fault && !mock.errors && mock.dispatches == 2);
+    copy_region(command[2], 3, 0, 2, 0, sizeof(expected));
+    list_funcs.pfnCloseCommandList(command[2]);
+    execute_one(queue[2], command[2]);
+    const UINT after[] = {2,4,6,23};
+    CHECK(!mock.fault && !mock.errors && !memcmp(resource_bytes(3), after, sizeof(after)));
+    puts("PASS D3D12 bounded DXBC Dispatch, UAV barrier and copy readback in the stand-in");
+    for (UINT i = 0; i < 2; ++i) {
+        device_funcs.pfnDestroyPipelineState(test_device, store_pipelines[i]);
+        device_funcs.pfnDestroyShader(test_device, store_shaders[i]);
+        free(store_pipelines[i].pDrvPrivate);
+        free(store_shaders[i].pDrvPrivate);
+    }
+    osvgpu_d3d12_device_from(test_device)->buffers = NULL;
+
+    for (UINT i = 0; i < 3; ++i) {
+        device_funcs.pfnDestroyCommandList(test_device, command[i]);
+        free(command[i].pDrvPrivate);
+        drop_queue(queue[i]);
+    }
+    CHECK(nothing_left() && !mock.bad_call);
+    device_funcs.pfnDestroyPipelineState(test_device, pso);
+    device_funcs.pfnDestroyShader(test_device, shader);
+    device_funcs.pfnDestroyRootSignature(test_device, root);
+    free(pso.pDrvPrivate);
+    free(shader.pDrvPrivate);
+    free(root.pDrvPrivate);
+    close_test_device(funcs);
+    return 0;
+}
+#endif

@@ -1,0 +1,19 @@
+schema = 1
+name = "sunshine-shaders-681"
+program = "sunshine_shaders_681.exe"
+profile = "nvumd-streaming-readback"
+session = "interactive"
+precondition = "desktop"
+reference = "warp"
+reference_args = ["--warp"]
+compare = []
+legacy_exit_line = false
+args = []
+expected_exit = 0
+timeout_s = 180
+risk = "kernel-submit"
+judged = ["^RESULT sunshine-shaders-681 PASS cases=27/27$"]
+cards = [681]
+cold = false
+steps = []
+collectors = []

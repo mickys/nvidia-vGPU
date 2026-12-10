@@ -32,6 +32,10 @@ static ULONG timeout_events;
 static UCHAR pool[128][32768];
 static void *allocate_pool(SIZE_T bytes)
 {
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+    static PFN_NUMBER scope_pfns[16384];
+    if (bytes == sizeof(scope_pfns)) return scope_pfns;
+#endif
     CHECK(allocations < RTL_NUMBER_OF(pool) && bytes <= sizeof(pool[0]) && !locks);
     memset(pool[allocations],0,bytes);
     return pool[allocations++];
@@ -234,8 +238,10 @@ static __attribute__((unused)) NTSTATUS c6_delay(LONGLONG interval)
 /* No process here was bound to a caller. */
 #undef ObDereferenceObject
 #define ObDereferenceObject(object) CHECK(!(object))
+#ifndef OSVGPU_TEST_CHURN
 #define osvgpu_wddm_detach_compute_owner replay_detach_compute_owner
 #define osvgpu_wddm_drop_compute_alias replay_drop_compute_alias
+#endif
 #endif
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG
 #define osvgpu_wddm_va_tags_note replay_va_tags_note
@@ -1299,6 +1305,22 @@ static void geometry_draw(void)
         args.pPatchLocationListOut == sites && !memcmp(sites, sentinel, sizeof(sites)));
     printf("geometry draw: %zu DMA bytes matched; packet length, reference count, GS index, "
         "shader span, write role, alias and DMA capacity rejections preserved cursors\n", words * 4);
+#if OSVGPU_INTERNAL_D3D11_DDI
+    struct osvgpu_wddm_geometry_viewport_draw extended = {.geometry = packet};
+    extended.geometry.draw.size = sizeof(extended);
+    extended.viewports[1] = (struct osvgpu_draw_viewport){
+        {0x41000000, 0xc1000000, 0x3f800000}, {0x41c00000, 0x41000000, 0},
+        0, 0x3f800000, {16, 0, 32, 16}};
+    CHECK(!osvgpu_encode_c997_geometry_draw(&extended.geometry, sizeof(extended), views, 5, 1,
+        p->expected, RTL_NUMBER_OF(p->expected), &words));
+    args.pCommand = &extended;
+    args.CommandLength = sizeof(extended);
+    args.pDmaBuffer = p->dma;
+    args.DmaSize = sizeof(p->dma);
+    CHECK(osvgpu_wddm_render_clear(&context, &args) == STATUS_SUCCESS);
+    CHECK(p->private.dma_bytes == words * 4 && !memcmp(p->dma, p->expected, words * 4));
+    puts("geometry viewport-array draw: DMA matched");
+#endif
 #else
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     printf("geometry draw: default gate rejected packet and preserved cursors\n");
@@ -1874,7 +1896,7 @@ static void counted_draw(void)
         .pAllocationList = refs, .AllocationListSize = 5,
         .pPatchLocationListOut = sites, .PatchLocationListOutSize = RTL_NUMBER_OF(sites),
     };
-#if !OSVGPU_INTERNAL_D3D9_HAL
+#if !OSVGPU_COUNTED_DRAW_ENABLED
     (void)report;
     check_render_failure(&args, STATUS_INVALID_PARAMETER);
     printf("COUNTED_DRAW_DISABLED=PASS\n");
@@ -4829,7 +4851,7 @@ void mainCRTStartup(void)
         CHECK(osvgpu_wddm_query_adapter_info(NULL, &segment_query) == STATUS_SUCCESS);
         printf("GPU-MMU aperture segment: size=%#llx commit=%#llx\n",
             (unsigned long long)segments[0].Size, (unsigned long long)segments[0].CommitLimit);
-        const ULONGLONG expected = OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 0x100000000ull : 0x40000000ull;
+        const ULONGLONG expected = (ULONGLONG)(OSVGPU_INTERNAL_APERTURE_2G ? 2048u : (OSVGPU_INTERNAL_NVUMD_BIG_ALLOC ? 4096u : 1024u)) << 20;
         CHECK(segments[0].Flags.Aperture && segments[0].Size == expected &&
               segments[0].CommitLimit == expected);
     }
@@ -4875,10 +4897,12 @@ void mainCRTStartup(void)
             OSVGPU_UMD_FEATURE3_LARGE_RENDER_TARGET : 0u);
     /* The GPU time packet bit is set in a build with the D3D9 switch too. */
     CHECK(info.features3 == (timestamp | isolated | images | atomics | base | large |
+                             (OSVGPU_INTERNAL_RGBA8_4X ? OSVGPU_UMD_FEATURE3_ALPHA_COVERAGE_4X : 0u) |
                              OSVGPU_UMD_FEATURE3_LINEAR_COLOR_COPY |
                              OSVGPU_UMD_FEATURE3_A8_COLOR_COPY |
+                             (OSVGPU_COUNTED_DRAW_ENABLED ?
+                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW : 0u) |
                              (OSVGPU_INTERNAL_D3D9_HAL ?
-                              OSVGPU_UMD_FEATURE3_COUNTED_DRAW |
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_VIEW |
                               OSVGPU_UMD_FEATURE3_LINEAR_LEVEL_SOURCE : 0u) |
                              OSVGPU_UMD_FEATURE3_COLOR_LEVEL_COPY |
@@ -4942,7 +4966,11 @@ void mainCRTStartup(void)
     if (!scheduler_compute)
         check_present_frame_retires();
 #if OSVGPU_INTERNAL_GPUMMU
+#ifdef OSVGPU_TEST_NVUMD_4G
+    nvumd_map_one_mib();
+#else
     virtual_submission();
+#endif
 #else
     default_refuses_provisional_escapes();
 #endif

@@ -18,11 +18,11 @@ class CudaEnvironment(unittest.TestCase):
         self.assertNotIn("CUDA_DEVICE_MAX_CONNECTIONS", (ROOT/"src/kmd/osvgpu-wddm.inf").read_text())
 
     def test_package_selection(self):
-        for profile in ("default", "nvumd-probe", "nvumd-discover", "d3d12-probe"):
+        for profile in ("default", "nvumd-probe", "nvumd-discover", "nvumd-all", "d3d12-probe"):
             with self.subTest(profile=profile):
                 plan = subprocess.check_output(["make", "--no-print-directory", "-n", "BUILD=build", "stage-wddm-installer",
                     f"OSVGPU_PACKAGE_PROFILE={profile}"], cwd=ROOT, text=True)
-                enabled = profile in ("nvumd-probe", "nvumd-discover")
+                enabled = profile in ("nvumd-probe", "nvumd-discover", "nvumd-all")
                 self.assertEqual("cp src/um/nvumd-cuda-env.inf " in plan, enabled)
                 self.assertEqual("cp build/nvumd-install-wddm.exe " in plan, enabled)
                 self.assertEqual("cp build/osvgpu-install-wddm.exe " in plan, not enabled)

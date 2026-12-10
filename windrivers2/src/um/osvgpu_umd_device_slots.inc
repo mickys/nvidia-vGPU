@@ -21,6 +21,9 @@ OSVGPU_DDI_COMMON(pfnGsSetShaderResources, osvgpu_gs_resources)
 OSVGPU_DDI_COMMON(pfnShaderResourceViewReadAfterWriteHazard, osvgpu_srv_read_after_write)
 OSVGPU_DDI_COMMON(pfnResourceReadAfterWriteHazard, osvgpu_resource_read_after_write)
 OSVGPU_DDI_COMMON(pfnDraw, osvgpu_draw)
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+OSVGPU_DDI_COMMON(pfnDrawAuto, osvgpu_draw_auto)
+#endif
 OSVGPU_DDI_COMMON(pfnDrawIndexed, osvgpu_draw_indexed)
 OSVGPU_DDI_COMMON(pfnDrawIndexedInstanced, osvgpu_draw_indexed_instanced)
 OSVGPU_DDI_COMMON(pfnDrawInstanced, osvgpu_draw_instanced)

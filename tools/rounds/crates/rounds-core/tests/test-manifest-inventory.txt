@@ -1,6 +1,12 @@
-# Groups 1–2: Windows make goals without a manifest. A manifest is an implicit disposition.
 # Each row is program<TAB>disposition; reason.
+# Windows make goals without a manifest and entry-point sources without a make goal.
+cufft_trace_684.exe	unresolved; #629: manifest held until a pinned CUDA-libraries fixture (cufft64_11, cudart64_12, nvJitLink_120_0) is imported.
+d12_pack_clear.exe	unresolved; build-only until the D3D12 clear path is implemented and qualified.
+d12_pack_flip.exe	unresolved; build-only until the D3D12 flip path is implemented and qualified.
 debug-chains/test_vulkan_debug_chains.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. linked ICD fixture with mocked WDDM callbacks and a sibling compiler stub.
+gl_suite_fixture.exe	unresolved; Host fixture, built without a registered Windows runner recipe. OpenGL suite linked to the ICD and a software D3D11 fixture.
+gl_window_676_fixture.exe	unresolved; Host fixture, built without a registered Windows runner recipe. OpenGL window linked to the ICD and a software D3D11 fixture.
+nvml_trace_664.exe	unresolved; #594: manifest held until the 8-file cuda-fixture import provides nvml.dll.
 osvgpu-angle-rgba8-probe.exe	unresolved; PT-21: src/um/osvgpu_angle_rgba8_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-angle-window-test.exe	unresolved; PT-21: src/um/osvgpu_angle_window_test.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-capture-setup-probe.exe	tool; capture setup utility (src/um/osvgpu_capture_setup_probe.c); no test verdict.
@@ -36,6 +42,7 @@ osvgpu-vsync-test.exe	unresolved; PT-21: src/um/osvgpu_vsync_test.c; record nati
 osvgpu-vulkan-copy-probe.exe	unresolved; PT-21: src/um/osvgpu_vulkan_copy_probe.cpp; record native invocation, profile, session, deadline and judged lines.
 osvgpu-wgl-test.exe	unresolved; PT-21: src/um/osvgpu_wgl_test.c; record native invocation, profile, session, deadline and judged lines.
 probe29e.exe	unresolved; PT-21: trial 2913 ran standard and --custom interactively after SYSTEM --context-only. Record a passing context verdict and both mode verdicts in the same interactive session on d3d12-overlap-trace before declaring a run: step targeting an interactive context-only manifest (also record current build drift).
+readback-bench.exe	unresolved; build-only until the nvumd-discover-pacing profile and c01 manifest land with the kernel patch.
 test_active_display_paths.exe	offline; test-active-display-paths runs this program. executes the collector with stub display-config calls and explicit scenarios.
 test_capture_program_compile.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_compiler_null_multisample.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. shader compiler unit program with local inputs.
@@ -51,7 +58,6 @@ test_d3d11_mip_upload.exe	unresolved; PT-24: capture current default, BGRX8 and 
 test_d3d11_one_row_pitch.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_opened_surfaces.exe	unresolved; PT-24: display-owned surfaces require a desktop output; capture each mode and the WARP output-availability control on c04.
 test_d3d11_rgba32f_staging.exe	unresolved; PT-24: retained #257 PASS predates the current creation/copy/update routes; requalify paired and standalone reference modes.
-test_d3d11_shared_cost.exe	unresolved; PT-24: port needs a paired current c04 receipt with exact profile, invocation, session, deadline and judged lines.
 test_d3d11_short_update.exe	unresolved; PT-24: retained #276 trial failed 6 BC1 runs; requalify current D3D10/D3D11 vGPU and WARP results.
 test_d3d11_srgb_border.exe	unresolved; PT-21:  qualify a verdict for the in-process WARP comparison; the harness port retains diagnostic measurements and exit behavior.
 test_d3d11_srgb_precision.exe	unresolved; PT-21:  qualify the current float precision and roundtrip modes; the harness port retains diagnostic measurements and exit behavior.
@@ -65,6 +71,8 @@ test_d3d9_textured_draw.exe	unresolved; PT-21 and PT-26:  qualify the current na
 test_d3d9_unbound_stage.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_d3d9_untransformed.exe	unresolved; PT-21 and PT-26:  qualify the current native call/pixel behavior and establish a Microsoft reference.
 test_desktop_adapter_identity.exe	offline; test-desktop-adapter-identity runs this program. asserts joins against synthetic Snapshot and DesktopPrimary data.
+test_fast_readback_0.exe	offline; test-umd-fast-readback runs this program. Windows replay for the lane profile build.
+test_fast_readback_1.exe	offline; test-umd-fast-readback runs this program. Windows replay for the lane profile build.
 test_gl_attribute_groups.exe	offline; test-gl-attribute-groups runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
 test_gl_client_array_pixels.exe	offline; test-gl-client-array-types runs this program. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
 test_gl_client_array_types.exe	offline; test-gl-client-array-types runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
@@ -75,6 +83,8 @@ test_gl_evaluator_attrib.exe	offline; test-gl-evaluator-attrib runs this program
 test_gl_feedback_edges.exe	offline; test-gl-pixels runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
 test_gl_fragment_compile.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD shader-source fixture, compiling synthetic fragment programs.
 test_gl_hint.exe	offline; test-gl-hint runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
+test_gl_icd_fix_regressions.exe	offline; test-gl-icd-fix-regressions runs this program. Software D3D11 fixture for the OpenGL regression cases on card #624.
+test_gl_icd_startup.exe	offline; test-gl-icd-startup runs this program. Windows replay for the lane profile build.
 test_gl_line_width_pixels.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
 test_gl_line_width_state.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
 test_gl_query_conversion.exe	offline; test-gl-query-conversion runs this program. direct ICD fixture creates its own context/state without an installed OSVGPU ICD.
@@ -87,10 +97,11 @@ test_gl_texture1d_pixels.exe	unresolved; PT-12/PT-24: determine the executing su
 test_gl_texture_upload_types.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. direct ICD fixture with a Microsoft WARP pixel backend. No installed OSVGPU ICD is needed.
 test_nvenc_backend_wait.exe	unresolved; PT-12/PT-24: determine the executing suite or native qualification path. Build-only today. backend wait unit fixture with mocked wait behavior.
 test_sampler_lod_pixels.exe	tool; generates a Microsoft WARP sampler-LOD reference image (PT-26). It has no OSVGPU adapter mode.
+test_sunshine_ddi.exe	offline; test-sunshine-ddi runs this program. Stand-in DDI callbacks and software pixel replay.
+test_sunshine_planes.exe	unresolved; manual Sunshine plane validation using a provisioned FL11 D3D11 runtime.
 test_umd_adapter_record.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_umd_compiler_reload.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_umd_counters.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
-test_umd_d3d11_table.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_umd_d3d12_adapter.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_umd_d3d12_device.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
 test_umd_d3d9_caps.exe	offline; umd-sweep runs this program. CPU replay or compile fixture in the host test rules.
@@ -194,6 +205,7 @@ test_vulkan_validation_cache_fixture.exe	unresolved; PT-12/PT-24: determine the 
 test_vulkan_wddm.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_wddm_spirv_draw.exe	unresolved; PT-21:  establish the current native device and execution verdict for this target.
 test_vulkan_wsi_debug.exe	unresolved; PT-21:  select and stage the direct or loader DLL and record native WSI and debug mode verdicts.
+test_wddm_alloc_scope.exe	offline; test-wddm-alloc-scope runs this program. Exercises scoped allocation failures in the Wine miniport replay.
 test_wddm_c6_callbacks.exe	offline; test-wddm-c6-callbacks runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_capture_native.exe	unresolved; PT-21:  record the necessary capture setup, profile and output.
 test_wddm_d16_msaa_native.exe	unresolved; PT-21:  record native depth/MSAA outputs and profile on the current stack.
@@ -222,10 +234,10 @@ test_wddm_virtual_nvumd.exe	offline; test-wddm-virtual-nvumd runs this program. 
 test_wddm_virtual_nvumd_revert.exe	offline; test-wddm-virtual-nvumd-revert runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_probe.exe	offline; test-wddm-virtual-probe runs this program. CPU replay or compile fixture in the host test rules.
 test_wddm_virtual_trace_replay.exe	tool; opt-in CPU replay of a generated trace (make test_wddm_virtual_trace_replay TRACE_FIXTURE=...); needs a captured fixture, no test verdict.
+test_wgc_shared.exe	offline; test-wgc-shared runs this program. Exercises shared capture allocation and opening.
 test_wgl_resize_exit.exe	unresolved; PT-21:  qualify the interactive OSVGPU ICD mode with the expected ICD path, monitor, window geometry and output path. Microsoft GDI Generic is an RGB control; an equivalent Microsoft RGBA ICD reference is pending.
-wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.
-# Group 3: entry-point sources without a make goal. Paths are relative to windrivers2/.
 tests/browser/sm41.cpp	source-only; no make goal.
+tests/host/test_tessellation_reference.cpp	host; Compiled and run by the host tessellation replay recipe.
 tests/shaders/tessellation.c	source-only; no make goal.
 tests/spirv/check.c	source-only; no make goal.
 tests/spirv/compute-resources.c	source-only; no make goal.
@@ -235,6 +247,7 @@ tests/spirv/graphics-sampled.c	source-only; no make goal.
 tests/spirv/physical_probe.c	source-only; no make goal.
 tests/spirv/pipeline.c	source-only; no make goal.
 tests/spirv/pixels.c	source-only; no make goal.
+tests/suite640/bake.cpp	source-only; Offline utility for regenerating the checked-in suite shaders.
 tests/test_d3d11_centroid.cpp	source-only; no make goal.
 tests/test_d3d11_interpolation.cpp	source-only; no make goal.
 tests/test_d3d11_mixed_interpolation.cpp	source-only; no make goal.
@@ -277,6 +290,7 @@ tests/test_opencl_unload_compiler_win.c	source-only; built within the phony open
 tests/test_opencl_vendor_win.c	source-only; no make goal.
 tests/test_rgba8_4x_resolve.c	source-only; no make goal.
 tests/test_spirv_compute_uav_view.c	source-only; no make goal.
+tests/test_uvm_trace.c	host; make test runs the UVM trace decoder.
 tests/test_vulkan_adapter_identity.cpp	source-only; no make goal.
 tests/test_vulkan_compute_storage_bank.c	source-only; no make goal.
 tests/test_vulkan_compute_sync_scopes.cpp	source-only; no make goal.
@@ -309,6 +323,7 @@ tests/test_vulkan_subgroup.c	source-only; no make goal.
 tests/test_vulkan_swapchain_readback.cpp	source-only; no make goal.
 tests/test_wddm_compute_general.cpp	source-only; no make goal.
 tests/test_wddm_compute_native.cpp	source-only; no make goal.
+tests/test_wddm_cursor.c	host; Compiled and run by the host test target.
 tests/test_wddm_stretch.c	host; compiled and exercised by mk/host-tests/210-test_wddm_stretch.mk.
 tests/test_wgl_boundary.c	source-only; no make goal.
 tests/test_wgl_color_slots.c	source-only; no make goal.
@@ -319,4 +334,6 @@ tests/test_wgl_tex_env_query.c	source-only; no make goal.
 tests/test_wgl_tex_parameter_query.c	source-only; no make goal.
 tests/test_wgl_texture2d.c	source-only; no make goal.
 tests/test_wgl_vertex_dispatch.c	source-only; no make goal.
-tests/test_uvm_trace.c	host; make test runs the UVM trace decoder.
+vk_cube_fixture.exe	unresolved; manual Wine fixture, host Wine cube replay with modeled KMT and GDI publication.
+vk_interop_fixture.exe	unresolved; Host fixture, built without a registered Windows runner recipe. Vulkan interop linked to the ICD with fake KMT dispatch.
+wow64/osvgpu-wow64-probe.exe	unresolved; PT-21: src/um/osvgpu_api_probe.cpp; record native invocation, profile, session, deadline and judged lines.

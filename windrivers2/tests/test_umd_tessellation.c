@@ -149,7 +149,42 @@ static D3D10DDI_HSHADER create_shader(D3D10DDI_HDEVICE device, const char *path,
     return handle;
 }
 
-static void check_packet(const struct replay *f, const uint32_t *push, size_t words)
+static D3D10DDI_HSHADER create_tessellation_shader(D3D10DDI_HDEVICE device,
+    const UINT *dxbc, size_t bytes, BOOL hull)
+{
+    assert(bytes >= 32 && dxbc[0] == 0x43425844 && dxbc[6] == bytes);
+    assert(dxbc[7] <= (bytes - 32) / 4);
+    const UINT *code = NULL;
+    for (UINT i = 0; i < dxbc[7]; ++i) {
+        const UINT offset = dxbc[8 + i];
+        assert(!(offset % 4) && offset <= bytes - 8);
+        const UINT *chunk = dxbc + offset / 4;
+        assert(chunk[1] <= bytes - offset - 8);
+        if (chunk[0] == 0x58454853) {
+            assert(!code && chunk[1] >= 8 && chunk[3] * 4 == chunk[1]);
+            code = chunk + 2;
+        }
+    }
+    assert(code);
+    const SIZE_T size = osvgpu_11_calc_tessellation_shader_size(device, code, NULL);
+    assert(size != OSVGPU_REFUSED_SIZE);
+    const D3D10DDI_HSHADER handle = {calloc(1, size)};
+    const D3D10DDI_HRTSHADER runtime = {0};
+    assert(handle.pDrvPrivate);
+    if (hull) {
+        osvgpu_11_create_hull_shader(device, code, handle, runtime, NULL);
+        osvgpu_bind_hs(device, handle);
+    } else {
+        osvgpu_11_create_domain_shader(device, code, handle, runtime, NULL);
+        osvgpu_bind_ds(device, handle);
+    }
+    const osvgpu_umd_shader *shader = handle.pDrvPrivate;
+    assert(shader->magic == OSVGPU_SHADER_HANDLE_MAGIC && shader->native_status == E_PENDING);
+    return handle;
+}
+
+static void check_packet(const struct replay *f, const uint32_t *push, size_t words,
+    UINT points, UINT parameters)
 {
     uint32_t state[0x2500 / 4] = {0};
     UINT unbind[2] = {0};
@@ -165,8 +200,9 @@ static void check_packet(const struct replay *f, const uint32_t *push, size_t wo
         assert(method / 4 + count <= ARRAYSIZE(state));
         memcpy(&state[method / 4], &push[pos], count * sizeof(*push));
         if (method == 0x0270) {
-            assert(!drew && pos + count == words && count == 2 && !push[pos] && push[pos + 1] == 3);
-            assert(state[0x0320 / 4] == 0x201 && state[0x0dcc / 4] == 3);
+            assert(!drew && pos + count == words && count == 2 && !push[pos] && push[pos + 1] == points);
+            assert(state[0x0320 / 4] == parameters && state[0x0dcc / 4] == points);
+            assert(state[0x1418 / 4] == ((parameters & 3) == 0));
             assert(state[0x0260 / 4] == 0x20e && state[0x0264 / 4] == 1);
             assert(state[0x2100 / 4] == 0x40);
             assert(unbind[0] == OSVGPU_DRAW_CBUF_SLOTS && unbind[1] == OSVGPU_DRAW_CBUF_SLOTS);
@@ -187,9 +223,14 @@ static void check_packet(const struct replay *f, const uint32_t *push, size_t wo
     assert(drew);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    BYTE hs[4096], ds[4096], images[2][4096];
+    assert(argc == 1 || argc == 3);
+    const UINT points = argc == 3 ? strtoul(argv[1], NULL, 0) : 3;
+    const UINT parameters = argc == 3 ? strtoul(argv[2], NULL, 0) : 0x201;
+    assert(points >= 1 && points <= 32);
+    UINT hs[1024], ds[1024];
+    BYTE images[2][4096];
     const size_t hs_bytes = read_file("hull.dxbc", hs, sizeof(hs));
     const size_t ds_bytes = read_file("domain.dxbc", ds, sizeof(ds));
     struct replay f = {.next = 2, .fail_residency = UINT_MAX};
@@ -207,7 +248,7 @@ int main(void)
         .magic = OSVGPU_UMD_DEVICE_HANDLE_MAGIC, .context_created = TRUE,
         .callbacks = &callbacks, .runtime_device.handle = &f, .paging_queue_created = TRUE,
         .paging_queue = 2, .sample_mask = UINT_MAX, .render_target_count = 1,
-        .topology = D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        .topology = OSVGPU_TESS_PATCH_LIST_1 + points - 1,
         .viewport_count = 1, .viewports = {{0, 0, 32, 32, 0, 1}},
     };
     const D3D10DDI_HDEVICE h = {&device};
@@ -215,7 +256,7 @@ int main(void)
         .allocation = 100, .desc = {.width = 32, .height = 32, .pitch = 128,
             .allocation_bytes = 4096, .format = 28}};
     osvgpu_umd_resource vertex = {.device = &device, .allocated = TRUE, .resident = TRUE,
-        .allocation = 101, .desc = {.width = 48, .height = 1, .pitch = 48,
+        .allocation = 101, .desc = {.width = points * 16, .height = 1, .pitch = points * 16,
             .allocation_bytes = 4096, .flags = OSVGPU_UMD_RESOURCE_BUFFER}};
     f.allocations[0] = (struct allocation){NULL, target.desc, TRUE, TRUE};
     f.allocations[1] = (struct allocation){NULL, vertex.desc, TRUE, TRUE};
@@ -234,6 +275,8 @@ int main(void)
 
     const D3D10DDI_HSHADER vs = create_shader(h, "vertex.dxbc", OSVGPU_SHADER_VERTEX);
     const D3D10DDI_HSHADER ps = create_shader(h, "pixel.dxbc", OSVGPU_SHADER_PIXEL);
+    const D3D10DDI_HSHADER hull = create_tessellation_shader(h, hs, hs_bytes, TRUE);
+    const D3D10DDI_HSHADER domain = create_tessellation_shader(h, ds, ds_bytes, FALSE);
     osvgpu_bind_vs(h, vs);
     osvgpu_bind_ps(h, ps);
     osvgpu_umd_shader *v = vs.pDrvPrivate, *p = ps.pDrvPrivate;
@@ -261,10 +304,11 @@ int main(void)
     printf("Replay status 0x%08lx, mappings %u, evictions %u, frees %u\n",
         (unsigned long)status, f.resolved, f.evicts, f.frees);
     assert(status == S_OK && f.resolved == 6 && f.evicts == 2 && f.frees == 2);
-    check_packet(&f, push, written);
+    check_packet(&f, push, written, points, parameters);
     FILE *packet = fopen("tessellation.push", "wb");
     assert(packet && fwrite(push, sizeof(*push), written, packet) == written && !fclose(packet));
-    printf("Encoded %zu dwords with four resident shader images and a three-point patch\n", written);
+    printf("Encoded %zu dwords with four resident shader images, %u points, state %#x\n",
+        written, points, parameters);
     assert(!device.render_pending && f.allocations[2].resident && f.allocations[3].resident);
     f.alias_mapping = TRUE;
     assert(REPLAY() == E_INVALIDARG && !written && f.resolved == 12 && f.frees == 4);
@@ -277,6 +321,10 @@ int main(void)
         f.frees == 8 && f.evicts == 7);
     for (size_t i = 0; i < ARRAYSIZE(push); ++i) assert(push[i] == 0xa5a5a5a5u);
 #undef REPLAY
+    osvgpu_destroy_shader(h, domain);
+    osvgpu_destroy_shader(h, hull);
+    free(domain.pDrvPrivate);
+    free(hull.pDrvPrivate);
     osvgpu_destroy_shader(h, ps);
     osvgpu_destroy_shader(h, vs);
     osvgpu_destroy_shader_compiler(&device);

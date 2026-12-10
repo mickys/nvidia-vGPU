@@ -1,0 +1,19 @@
+schema = 1
+name = "sunshine-chain-680"
+program = "sunshine_chain_680.exe"
+profile = "d3d11-ddi"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+expected_exit = 0
+legacy_exit_line = false
+timeout_s = 180
+risk = "kernel-submit"
+judged = ["^SUNSHINE_CHAIN_680=PASS mode=desktop-nv12$"]
+cards = [680]
+cold = false
+steps = []
+collectors = []

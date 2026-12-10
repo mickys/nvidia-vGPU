@@ -3752,6 +3752,10 @@ int osvgpu_encode_c997_rgba8_4x_clear_rect(
     size_t capacity, size_t *written);
 /* The same clear for any 4x colour format this build takes
  * (osvgpu_4x_color_format). */
+int osvgpu_encode_c997_msaa_color_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, uint32_t format, uint32_t samples, const uint32_t rgba[4],
+    uint32_t *push, size_t capacity, size_t *written);
 int osvgpu_encode_c997_4x_color_clear(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
     uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,

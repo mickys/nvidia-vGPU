@@ -109,7 +109,7 @@ static __inline int osvgpu_nvumd_alloc_parse_kind80(const unsigned char *desc, u
     return 0;
 }
 
-/* 609/4, discovery build only (OSVGPU_DIAGNOSTIC_NVESC_DISCOVER): where a
+/* 609/4, CUDA trial profiles (OSVGPU_INTERNAL_FIXED_ALIAS_609): where a
  * per-process space's own channel pages (GPFIFO, push) go. Left to the host,
  * the first one lands at 0x1_0000_0000 (card #175), which VidMm, not knowing
  * it, hands to the library: c02 runs 10 and 11b map the kind-0x80 object there
@@ -123,9 +123,6 @@ static __inline int osvgpu_nvumd_alloc_parse_kind80(const unsigned char *desc, u
 #define OSVGPU_NVUMD_FIXED_ALIAS_BASE 0xFF80000000ull
 #define OSVGPU_NVUMD_FIXED_ALIAS_SLOT 0x40000ull
 #define OSVGPU_NVUMD_FIXED_ALIAS_SLOTS 0x2000u
-#ifndef OSVGPU_NVUMD_FIXED_ALIAS_609
-#define OSVGPU_NVUMD_FIXED_ALIAS_609 1 /* 0 only in the revert control */
-#endif
 
 static __inline unsigned long long osvgpu_nvumd_fixed_alias_va(unsigned int handle)
 {

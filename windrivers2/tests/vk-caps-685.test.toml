@@ -1,0 +1,19 @@
+schema = 1
+name = "vk-caps-685"
+program = "vk_caps_685.exe"
+profile = "default"
+session = "interactive"
+precondition = "desktop"
+reference = "none"
+reference_args = []
+compare = []
+args = []
+expected_exit = 0
+legacy_exit_line = true
+timeout_s = 60
+risk = "user-mode"
+judged = ['^checksum\.fnv1a64=[0-9a-f]{16}$', '^RESULT vk_caps_685 PASS$']
+cards = [594]
+cold = false
+steps = []
+collectors = []

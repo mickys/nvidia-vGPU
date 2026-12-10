@@ -14,7 +14,8 @@ int main(int argc, char **argv)
     if (argc != 2 && !(argc == 3 && !strcmp(argv[2], "--warp"))) return 2;
     const bool shared = !strcmp(argv[1], "shared");
     const bool region = !strcmp(argv[1], "region");
-    if (!shared && !region && strcmp(argv[1], "whole")) return 2;
+    const bool tiled = !strcmp(argv[1], "tiled");
+    if (!tiled && !shared && !region && strcmp(argv[1], "whole")) return 2;
     if (!SetEnvironmentVariableW(L"OSVGPU_RGBA8_4X_QUALIFY", L"1")) return 2;
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter> adapter;
@@ -49,7 +50,7 @@ int main(int argc, char **argv)
     CHECK(device->CreateRenderTargetView(source.Get(), nullptr, &view));
     const float color[] = {1, 0, 0, 1};
     ctx->ClearRenderTargetView(view.Get(), color);
-    if (!shared) {
+    if (!shared && !tiled) {
         CHECK(device->CreateTexture2D(&desc, nullptr, &copy));
         if (region)
             ctx->CopySubresourceRegion(copy.Get(), 0, 0, 0, 0, source.Get(), 0, nullptr);
@@ -58,10 +59,10 @@ int main(int argc, char **argv)
     }
     desc.SampleDesc.Count = 1;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    if (shared) desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+    if (shared || tiled) desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags = shared ? D3D11_RESOURCE_MISC_SHARED : 0;
     CHECK(device->CreateTexture2D(&desc, nullptr, &resolved));
-    ctx->ResolveSubresource(resolved.Get(), 0, shared ? source.Get() : copy.Get(), 0, desc.Format);
+    ctx->ResolveSubresource(resolved.Get(), 0, copy ? copy.Get() : source.Get(), 0, desc.Format);
     desc.BindFlags = desc.MiscFlags = 0;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;

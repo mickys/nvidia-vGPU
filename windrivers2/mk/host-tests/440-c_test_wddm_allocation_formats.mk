@@ -16,8 +16,7 @@ $(BUILD)/fake-wdk/allocation-paging.inc: src/kmd/wddm.c $(ALLOCATION_TEST_MK)
 	mkdir -p $(BUILD)/fake-wdk
 	sed -n -e '/^static VOID osvgpu_wddm_release_allocation_backing($$/{ N; /);$$/d; :body; p; n; /^}/!b body; p; }' 	       -e '/^\/\* Section-backed primaries must use VidMm/,/^typedef struct osvgpu_wddm_fence_report_context/{ /^typedef struct osvgpu_wddm_fence_report_context/!p; }' $< > $@
 
-# The fake WDK's GPU-MMU DDI types are partial. Compile the exact residency
-# assignments with GPU-MMU enabled and the real fake DXGK flag union.
+# Compile the residency assignments with GPU-MMU enabled, including in the default profile.
 $(BUILD)/fake-wdk/allocation-residency.inc: src/kmd/wddm.c $(ALLOCATION_TEST_MK)
 	mkdir -p $(BUILD)/fake-wdk
 	sed -n '/^    allocation_info->FlagsWddm2.Value = 0;/,/^    if (args->Flags.Resource \&\& !allocation->is_standard/{ /^    if (args->Flags.Resource/!p; }' $< > $@
@@ -34,10 +33,13 @@ $(BUILD)/fake-wdk/allocation-program-body.inc: tests/test_wddm_program_storage.i
 
 ALLOCATION_VARIANTS := base optional backing render large
 ALLOCATION_MATRIX_SWITCHES := RG32_ARRAY_STORAGE BC1_SRGB_SAMPLE BC1_SRGB_MIP_SAMPLE BGRA_SRGB_ARRAY RGBA8_4X
-ALLOCATION_FIXED_SWITCHES := GPUMMU LARGE_IMAGE_BACKING LARGE_RENDER_TARGET
+# The format matrix compiles the miniport in its legacy, GPU-MMU-off mode.
+ALLOCATION_GPUMMU_DEPENDENTS := COMPUTE_BIND NVUMD_SUBMIT NVUMD_SUBMIT_GUARD NVUMD_CONNECTIONS VIRTUAL_FAULTS
+ALLOCATION_FIXED_SWITCHES := $(ALLOCATION_GPUMMU_DEPENDENTS) GPUMMU LARGE_IMAGE_BACKING LARGE_RENDER_TARGET
 # Use the legacy header defaults (zero) for optional flags in the size matrix.
-ALLOCATION_CFLAGS = $(filter-out $(addprefix -DOSVGPU_INTERNAL_,$(addsuffix =%,$(ALLOCATION_MATRIX_SWITCHES) $(ALLOCATION_FIXED_SWITCHES))) -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=%,$(FAKE_WDK_CFLAGS)) \
-	-Isrc/kmd -I$(BUILD)/fake-wdk -UNDEBUG -DOSVGPU_INTERNAL_GPUMMU=0 -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=0
+ALLOCATION_CFLAGS = $(filter-out $(addprefix -DOSVGPU_INTERNAL_,$(addsuffix =%,$(ALLOCATION_MATRIX_SWITCHES) $(ALLOCATION_FIXED_SWITCHES))) -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=% -DOSVGPU_DIAGNOSTIC_NVESC_DISCOVER=%,$(FAKE_WDK_CFLAGS)) \
+	$(addprefix -UOSVGPU_INTERNAL_,$(ALLOCATION_MATRIX_SWITCHES)) \
+	-Isrc/kmd -I$(BUILD)/fake-wdk -UNDEBUG -DOSVGPU_DIAGNOSTIC_NVESC_DISCOVER=0 $(foreach switch,$(ALLOCATION_GPUMMU_DEPENDENTS),-DOSVGPU_INTERNAL_$(switch)=0) -DOSVGPU_INTERNAL_GPUMMU=0 -DOSVGPU_EXPERIMENTAL_CLEAR_REFERENCE=0
 allocation-opt = $(foreach switch,$(ALLOCATION_MATRIX_SWITCHES),-DOSVGPU_INTERNAL_$(switch)=$(1))
 allocation-base = $(call allocation-opt,0)
 allocation-optional = $(call allocation-opt,1)

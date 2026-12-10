@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-shared-nt-fp16"
+program = "test_d3d11_shared_cost.exe"
+profile = "d3d11-ddi"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["nt-handle-fp16", "64", "32", "1"]
+expected_exit = 0
+timeout_s = 150
+risk = "kernel-submit"
+judged = ["^RESULT shared peer-and-child pixels=exact$"]
+cards = [601]
+cold = false
+steps = []
+collectors = []

@@ -1,3 +1,4 @@
+#include "present_tiled.hpp"
 // SPDX-License-Identifier: MIT
 #include <dwmapi.h>
 #include "present_pixels.hpp"
@@ -151,7 +152,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL gdi_create_swapchain(VkDevice device,
         info->flags || info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM ||
         info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
         info->imageArrayLayers != 1 || !info->imageUsage ||
-        (info->imageUsage & ~gdi_swapchain_usage) ||
+        (info->imageUsage & ~gdi_supported_usage(device->physical)) ||
         info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE ||
         info->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
         info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
@@ -293,7 +294,11 @@ static VkResult gdi_readback(VkDevice device, osvgpu_gdi_swapchain &chain, VkIma
     if (lock.hAllocation) allocation = lock.hAllocation;
     const size_t bytes = size_t{chain.extent.width} * chain.extent.height * 4;
     // The opaque BGRA Vulkan attachment uses the existing hardware RGBA target.
-    const bool packed = osvgpu_pack_present_pixels(static_cast<const uint8_t *>(lock.pData),
+    const bool packed = image->optimal_color_layout.count ?
+        osvgpu_present_tiled_bgra(image->optimal_color_layout,
+            static_cast<const uint8_t *>(lock.pData), static_cast<size_t>(image->size),
+            chain.pixels, bytes, chain.extent.width, chain.extent.height) :
+        osvgpu_pack_present_pixels(static_cast<const uint8_t *>(lock.pData),
         static_cast<size_t>(image->size), static_cast<size_t>(image->row_pitch),
         chain.pixels, bytes, chain.extent.width, chain.extent.height, false);
     if (packed && GetEnvironmentVariableW(L"OSVGPU_VULKAN_PRESENT_TRACE", nullptr, 0)) {

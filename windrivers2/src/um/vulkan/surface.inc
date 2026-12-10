@@ -132,7 +132,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_surface_capabilities(VkPhysicalDevice 
     out->maxImageArrayLayers = 1;
     out->supportedTransforms = out->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     out->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    out->supportedUsageFlags = gdi_swapchain_usage;
+    out->supportedUsageFlags = gdi_supported_usage(physical);
     return VK_SUCCESS;
 }
 

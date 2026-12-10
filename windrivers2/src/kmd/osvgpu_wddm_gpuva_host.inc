@@ -92,6 +92,12 @@ static NTSTATUS osvgpu_wddm_gpuva_resolve(void *context, UINT segment,
     return *frame != 0 ? STATUS_SUCCESS : STATUS_INVALID_ADDRESS;
 }
 
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+/* Cover the entire mapping-ledger region. Every run in it must use this
+ * reservation as its DMA object, including unmaps during rollback. */
+#define OSVGPU_NVUMD_4G_VA 0x100000000ull
+#endif
+
 /* The layer's "reservation". The host takes no fixed reservation that covers
  * VidMm's first mapping at 64 KiB (cards #150 and #182), but it takes a fixed
  * map there through an NV01_MEMORY_VIRTUAL object over a space whose base is
@@ -104,6 +110,12 @@ static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
 {
     osvgpu_wddm_process *process = context;
     osvgpu_wddm_adapter *adapter = process->adapter;
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    if (address == OSVGPU_NVUMD_4G_VA && bytes == OSVGPU_GPUVA_REGION_BYTES) {
+        *reservation = process->gpuva_4g_reservation;
+        return *reservation ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    }
+#endif
     UNREFERENCED_PARAMETER(address);
     UNREFERENCED_PARAMETER(bytes);
     if (!osvgpu_wddm_gpuva_can_call(adapter))
@@ -118,8 +130,10 @@ static NTSTATUS osvgpu_wddm_gpuva_reserve(void *context, ULONGLONG address,
                 0xc1d00001u, 0xc1d10001u, handle,
                 process->virtual_channel.vas_handle, sequence),
             OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
-        if (!NT_SUCCESS(status))
+        if (!NT_SUCCESS(status)) {
+            osvgpu_wddm_put_compute_handle(adapter, handle);
             return status;
+        }
         process->gpuva_virtual = handle;
     }
     *reservation = process->gpuva_virtual;
@@ -212,6 +226,10 @@ static NTSTATUS osvgpu_wddm_gpuva_release(void *context, ULONG handle)
     const osvgpu_wddm_process *process = context;
     osvgpu_wddm_adapter *adapter = process->adapter;
     /* The regions share the space's virtual memory object. */
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    if (handle == process->gpuva_4g_reservation)
+        return STATUS_SUCCESS;
+#endif
     if (handle == process->gpuva_virtual)
         return STATUS_SUCCESS;
     const NTSTATUS status = osvgpu_wddm_gpuva_free(adapter, handle);
@@ -336,6 +354,7 @@ static NTSTATUS osvgpu_wddm_gpuva_open(osvgpu_wddm_adapter *adapter,
         OSVGPU_FN_ALLOC_OBJECT, OSVGPU_ALLOC_OBJECT_MESSAGE, sequence);
     *asked = TRUE;
     if (!NT_SUCCESS(status)) {
+        osvgpu_wddm_put_compute_handle(adapter, handle);
         process->gpuva_refused = TRUE;
         return status;
     }
@@ -344,6 +363,32 @@ static NTSTATUS osvgpu_wddm_gpuva_open(osvgpu_wddm_adapter *adapter,
     osvgpu_gpuva_init(&process->gpuva, &osvgpu_wddm_gpuva_ops, process);
     InsertTailList(&adapter->gpuva_records, &process->gpuva_record_link);
     ++adapter->gpuva_spaces;
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    /* Reserve before the host places the channel's first GPFIFO or push
+     * buffer. A failed initialization stays failed until process teardown. */
+    const ULONG fixed = osvgpu_wddm_compute_handle(adapter);
+    if (!fixed)
+        return process->gpuva.failure = STATUS_INSUFFICIENT_RESOURCES;
+    const osvgpu_alloc_virtmem range = {
+        .h_client = vas.h_client, .h_device = vas.h_parent,
+        .h_vaspace = handle, .h_memory = fixed, .attr = OSVGPU_VIRT_ATTR,
+        .flags = OSVGPU_VIRT_FLAGS | OSVGPU_VIRT_FIXED_ADDRESS,
+        .size = OSVGPU_GPUVA_REGION_BYTES,
+    };
+    const ULONG seq = osvgpu_wddm_next_rpc_sequence(adapter);
+    NTSTATUS reserved = osvgpu_wddm_gpuva_rpc(adapter,
+        osvgpu_encode_alloc_virtmem_fixed_isolated(adapter->message_page, PAGE_SIZE,
+            &range, OSVGPU_NVUMD_4G_VA, seq),
+        OSVGPU_FN_ALLOC_VIRTMEM, OSVGPU_VIRTMEM_MESSAGE, seq);
+    if (!NT_SUCCESS(reserved)) {
+        osvgpu_wddm_put_compute_handle(adapter, fixed);
+        return process->gpuva.failure = reserved;
+    }
+    process->gpuva_4g_reservation = fixed;
+    if (*(volatile ULONGLONG *)((PUCHAR)adapter->message_page +
+            OSVGPU_RPC_HEADER_BYTES + 0x40) != OSVGPU_NVUMD_4G_VA)
+        return process->gpuva.failure = STATUS_DEVICE_PROTOCOL_ERROR;
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -512,9 +557,20 @@ static NTSTATUS osvgpu_wddm_gpuva_close(osvgpu_wddm_process *process)
     /* After the maps made through it, and before the space it covers. */
     if (NT_SUCCESS(status) && process->gpuva_virtual != 0) {
         status = osvgpu_wddm_gpuva_free(process->adapter, process->gpuva_virtual);
-        if (NT_SUCCESS(status))
+        if (NT_SUCCESS(status)) {
+            osvgpu_wddm_put_compute_handle(process->adapter, process->gpuva_virtual);
             process->gpuva_virtual = 0;
+        }
     }
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+    if (NT_SUCCESS(status) && process->gpuva_4g_reservation) {
+        status = osvgpu_wddm_gpuva_free(process->adapter, process->gpuva_4g_reservation);
+        if (NT_SUCCESS(status)) {
+            osvgpu_wddm_put_compute_handle(process->adapter, process->gpuva_4g_reservation);
+            process->gpuva_4g_reservation = 0;
+        }
+    }
+#endif
     /* The record is empty either way, and the process may be freed next. A
      * retried teardown comes here again, so the entry is left removable. */
     RemoveEntryList(&process->gpuva_record_link);
@@ -539,6 +595,9 @@ static void osvgpu_wddm_gpuva_forget(osvgpu_wddm_adapter *adapter)
         if (NT_SUCCESS(process->gpuva.failure))
             process->gpuva.failure = STATUS_DEVICE_NOT_READY;
         osvgpu_gpuva_discard(&process->gpuva);
+#if OSVGPU_INTERNAL_NVUMD_4G_RESERVATION
+        process->gpuva_4g_reservation = 0;
+#endif
         process->gpuva_virtual = 0;
     }
     adapter->gpuva_handles = 0;

@@ -96,7 +96,7 @@ static BOOL osvgpu_cube_view_supported(UINT stage, const osvgpu_umd_srv *view)
     const struct osvgpu_draw_allocation described = {0x200u, r->desc.allocation_bytes,
         r->desc.flags, r->desc.width, r->desc.height, r->desc.pitch, r->desc.format};
     uint32_t header[8];
-    return stage == 1 && !(r->resource_min_lod > (FLOAT)view->first_mip) &&
+    return stage == 1 && view->dimension == D3D10DDIRESOURCE_TEXTURECUBE && !(r->resource_min_lod > (FLOAT)view->first_mip) &&
         !osvgpu_fp16_cube_texture_header(&described, view->first_mip, view->mip_count, header);
 }
 
@@ -277,7 +277,7 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                    end>r->desc.width || end>r->desc.allocation_bytes)return OSVGPU_DRAW_REJECTION();
                 textures->views[stage][slot]=(struct osvgpu_buffer_view){
                     v->format,v->first_element,v->element_count};
-            } else if (bc1 || bc3) {
+            } else if (bc1 || bc3 || (r->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC)) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
                     v->format, v->first_mip, v->mip_count};
             } else if (texture_1d) {
@@ -285,9 +285,12 @@ static HRESULT osvgpu_draw_textures(osvgpu_umd_device *device,
                     OSVGPU_TEXTURE_RGBA32_1D_VIEW, 0, 1};
             } else if (cube) {
                 textures->views[stage][slot] = (struct osvgpu_buffer_view){
-                    OSVGPU_TEXTURE_FP16_CUBE_VIEW, v->first_mip, v->mip_count};
+                    v->format == DXGI_FORMAT_R8G8B8A8_UNORM ? OSVGPU_TEXTURE_RGBA8_CUBE_VIEW : OSVGPU_TEXTURE_FP16_CUBE_VIEW, v->first_mip, v->mip_count};
             } else if (!array) {
                 struct osvgpu_buffer_view *view = &textures->views[stage][slot];
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+                if (r->plane_storage && osvgpu_planar(r->format)) view->format = v->format;
+#endif
                 if (osvgpu_rgba8_is_srgb(v->format)) view->format = v->format;
 #if OSVGPU_INTERNAL_D3D9_HAL
                 if (osvgpu_opaque_view_of_shared(r, v->format)) view->format = v->format;
@@ -427,7 +430,8 @@ static BOOL osvgpu_draw_bound_cube(const osvgpu_umd_device *device,
         return FALSE;
     for (UINT slot = 0; slot < 128; ++slot)
         if ((ps->cube_mask[slot / 32] & (1u << (slot % 32))) &&
-            device->shader_resources[1][slot])
+            device->shader_resources[1][slot] &&
+            device->shader_resources[1][slot]->format != DXGI_FORMAT_R8G8B8A8_UNORM)
             return TRUE;
     return FALSE;
 }
@@ -443,10 +447,10 @@ static BOOL osvgpu_blend_packet(const osvgpu_umd_device *device, UINT target,
     b.write_mask = rt ? rt->RenderTargetWriteMask : 15;
     if (state && state->desc.AlphaToCoverageEnable) {
         const osvgpu_umd_rtv *view = device->render_targets[0];
-        if (!OSVGPU_INTERNAL_ALPHA_COVERAGE_1X || !device->adapter ||
-            !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X) ||
-            device->render_target_count != 1 || !view || !view->resource ||
-            view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X ||
+        if (!device->adapter || device->render_target_count != 1 || !view || !view->resource ||
+            (osvgpu_color_samples(view->resource->desc.flags) > 1 ?
+             !(device->adapter->adapter_info.features3 & OSVGPU_UMD_FEATURE3_ALPHA_COVERAGE_4X) :
+             !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_ALPHA_COVERAGE_1X)) ||
             (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
             !OSVGPU_ESCAPE_FORMAT_IS_RGBA8(view->format) ||
             (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
@@ -469,9 +473,83 @@ static BOOL osvgpu_blend_packet(const osvgpu_umd_device *device, UINT target,
     if(osvgpu_blend_second_source(&b) && device->render_target_count>1)return FALSE;
     *out=b;return TRUE;
 }
+/* The SM4 shaders below move one float4 unchanged from VB0 to stream 0.
+ * For these instructions SO can use an ordered buffer-region copy. Check
+ * every instruction, including the vertex order emitted by the GS. */
+static BOOL osvgpu_identity_shader(const osvgpu_umd_shader *shader,
+    const UINT *tokens, UINT words)
+{
+    if (!shader || shader->dwords < 2) return FALSE;
+    const UINT *body = shader->code + 2;
+    UINT size = shader->dwords - 2;
+    if (size && *body == 0x0100086a) { ++body; --size; } /* refactoringAllowed */
+    if (shader->stage == OSVGPU_SHADER_GEOMETRY && size == words + 1 &&
+        body[size-2] == 0x01000009 && body[size-1] == 0x0100003e) /* cut; ret */
+        return !memcmp(body, tokens, (words-1) * sizeof(UINT));
+    return size == words && !memcmp(body, tokens, words * sizeof(UINT));
+}
+
+static BOOL osvgpu_position_capture(const osvgpu_umd_device *device)
+{
+    static const UINT vertex[] = {
+        0x0300005f,0x001010f2,0, 0x04000067,0x001020f2,0,1,
+        0x05000036,0x001020f2,0,0x00101e46,0, 0x0100003e
+    };
+    static const UINT geometry[] = {
+        0x05000061,0x002010f2,3,0,1, 0x0100185d,0x0100285c,
+        0x04000067,0x001020f2,0,1, 0x0200005e,3,
+        0x06000036,0x001020f2,0,0x00201e46,0,0,0x01000013,
+        0x06000036,0x001020f2,0,0x00201e46,1,0,0x01000013,
+        0x06000036,0x001020f2,0,0x00201e46,2,0,0x01000013,
+        0x0100003e
+    };
+    const osvgpu_umd_shader *gs = device->shaders[OSVGPU_SHADER_GEOMETRY];
+    const osvgpu_umd_layout *layout = device->input_layout;
+    return gs && gs->so_count == 1 && gs->so_stride[0] == 16 &&
+        gs->so_entries[0].RegisterIndex == 0 && gs->so_entries[0].RegisterMask == 15 &&
+        gs->so_entries[0].OutputSlot == 0 && layout && layout->count == 1 &&
+        layout->elements[0].InputSlot == 0 && layout->elements[0].InputRegister == 0 &&
+        layout->elements[0].AlignedByteOffset == 0 &&
+        layout->elements[0].InputSlotClass == D3D10_DDI_INPUT_PER_VERTEX_DATA &&
+        layout->elements[0].Format == DXGI_FORMAT_R32G32B32A32_FLOAT &&
+        device->vertex_strides[0] == 16 && device->vertex_buffers[0] &&
+        device->stream_outputs[0] && device->stream_outputs[0] != device->vertex_buffers[0] &&
+        !device->stream_outputs[1] && !device->stream_outputs[2] && !device->stream_outputs[3] &&
+        device->topology == D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
+        osvgpu_identity_shader(device->shaders[OSVGPU_SHADER_VERTEX], vertex, ARRAYSIZE(vertex)) &&
+        osvgpu_identity_shader(gs, geometry, ARRAYSIZE(geometry));
+}
+
+static BOOL osvgpu_direct_triangle_link(const osvgpu_umd_device *device,
+    const osvgpu_umd_shader *gs)
+{
+    const osvgpu_umd_shader *vs = device->shaders[OSVGPU_SHADER_VERTEX];
+    if (!gs->triangle_passthrough || gs->so_count || !vs ||
+        device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+        vs->signatures.NumOutputSignatureEntries != gs->signatures.NumInputSignatureEntries)
+        return FALSE;
+    for (UINT i = 0; i < vs->signatures.NumOutputSignatureEntries; ++i) {
+        const D3D10DDIARG_SIGNATURE_ENTRY *out = &vs->signatures.pOutputSignature[i];
+        const D3D10DDIARG_SIGNATURE_ENTRY *in = &gs->signatures.pInputSignature[i];
+        if (in->Register != out->Register || in->Mask != out->Mask || in->SystemValue != out->SystemValue)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* VS-only SO is captured before the raster half of the same draw. */
+static BOOL osvgpu_vertex_only_so(const osvgpu_umd_device *device)
+{
+    const osvgpu_umd_shader *gs = device->shaders[OSVGPU_SHADER_GEOMETRY];
+    return OSVGPU_INTERNAL_STREAM_OUTPUT && gs && gs->so_count && !gs->dwords;
+}
+
 static BOOL osvgpu_draw_profile(osvgpu_umd_device *device)
 {
-    for(UINT i=0;i<4;i++)if(device->stream_outputs[i])return FALSE;
+    for (UINT i=0;i<4;++i) if (device->stream_outputs[i]) {
+        if (osvgpu_vertex_only_so(device) || osvgpu_position_capture(device)) break;
+        return FALSE;
+    }
     const osvgpu_umd_raster *raster=device->raster_state;
     /* Raster defaults are solid,
      * clockwise-front, back-face cull, depth clip on, and no bias/scissor. */
@@ -497,6 +575,46 @@ static LONG osvgpu_viewport_pixel_edge(double edge, UINT extent)
     return integer + (center > integer);
 }
 
+static BOOL osvgpu_draw_viewport_slot(const osvgpu_umd_device *device,
+    UINT slot, UINT width, UINT height, struct osvgpu_draw_viewport *out)
+{
+    const D3D10_DDI_VIEWPORT *vp = &device->viewports[slot];
+    const osvgpu_umd_raster *raster = device->raster_state;
+    if (!vp->Width || !vp->Height)
+        return FALSE;
+    FLOAT scale[3] = {vp->Width * 0.5f, -vp->Height * 0.5f, vp->MaxDepth - vp->MinDepth};
+    FLOAT offset[3] = {vp->TopLeftX + scale[0], vp->TopLeftY - scale[1], vp->MinDepth};
+    memcpy(out->scale, scale, sizeof(scale));
+    memcpy(out->offset, offset, sizeof(offset));
+    memcpy(&out->depth_min, &vp->MinDepth, sizeof(vp->MinDepth));
+    memcpy(&out->depth_max, &vp->MaxDepth, sizeof(vp->MaxDepth));
+    int32_t *r = out->scissor;
+    r[0] = osvgpu_viewport_pixel_edge(vp->TopLeftX, width);
+    r[1] = osvgpu_viewport_pixel_edge(vp->TopLeftY, height);
+    r[2] = osvgpu_viewport_pixel_edge((double)vp->TopLeftX + vp->Width, width);
+    r[3] = osvgpu_viewport_pixel_edge((double)vp->TopLeftY + vp->Height, height);
+    if (raster && raster->desc.ScissorEnable) {
+        if (slot >= device->scissor_count)
+            return FALSE;
+        const D3D10_DDI_RECT *clip = &device->scissors[slot];
+        r[0] = max(r[0], clip->left);
+        r[1] = max(r[1], clip->top);
+        r[2] = min(r[2], clip->right);
+        r[3] = min(r[3], clip->bottom);
+    }
+    return r[2] > r[0] && r[3] > r[1];
+}
+
+static BOOL osvgpu_shader_selects_viewport(const osvgpu_umd_shader *shader)
+{
+    if (!shader)
+        return FALSE;
+    for (UINT i = 0; i < shader->signatures.NumOutputSignatureEntries; ++i)
+        if (shader->signatures.pOutputSignature[i].SystemValue == 5u)
+            return TRUE;
+    return FALSE;
+}
+
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
 static BOOL osvgpu_full_signature(const D3D10DDIARG_SIGNATURE_ENTRY *entry,
     UINT count, UINT system_value)
@@ -510,6 +628,16 @@ static BOOL osvgpu_shader_resource_free(const osvgpu_umd_shader *shader)
     const struct osvgpu_compiled_program *p = &shader->program;
     return !p->local_bytes && !p->cb_mask && !p->sampler_mask &&
         !(p->srv_mask[0] | p->srv_mask[1] | p->srv_mask[2] | p->srv_mask[3]);
+}
+
+static BOOL osvgpu_geometry_output_signature(const D3D10DDIARG_STAGE_IO_SIGNATURES *io)
+{
+    if (osvgpu_full_signature(io->pOutputSignature, io->NumOutputSignatureEntries, 1))
+        return TRUE;
+    return io->NumOutputSignatureEntries == 2 &&
+        osvgpu_full_signature(io->pOutputSignature, 1, 1) &&
+        io->pOutputSignature[1].SystemValue == 5u &&
+        io->pOutputSignature[1].Register == 1 && io->pOutputSignature[1].Mask == 1;
 }
 
 static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
@@ -531,7 +659,7 @@ static BOOL osvgpu_geometry_linkage(const osvgpu_umd_shader *vs,
         osvgpu_shader_resource_free(ps) &&
         osvgpu_full_signature(v->pOutputSignature, v->NumOutputSignatureEntries, 1) &&
         osvgpu_full_signature(g->pInputSignature, g->NumInputSignatureEntries, 1) &&
-        osvgpu_full_signature(g->pOutputSignature, g->NumOutputSignatureEntries, 1) &&
+        osvgpu_geometry_output_signature(g) &&
         !p->NumInputSignatureEntries &&
         osvgpu_full_signature(p->pOutputSignature, p->NumOutputSignatureEntries, 0) &&
         (sph[0] & 0xf0003fffu) == 0x10001081u &&
@@ -545,8 +673,9 @@ typedef HRESULT (*osvgpu_encode_prepared_draw_fn)(void *, struct osvgpu_wddm_dra
     osvgpu_umd_resource *const *, UINT);
 
 #if OSVGPU_INTERNAL_D3D11_DDI
+#include "../osvgpu_tessellation_draw.h"
 /* The shader's owned token stream passed osvgpu_shader_validate_framing. */
-static UINT osvgpu_tessellation_control_points(const osvgpu_umd_shader *shader, UINT declaration)
+static UINT osvgpu_tessellation_declaration(const osvgpu_umd_shader *shader, UINT declaration)
 {
     UINT points = 0;
     for (UINT i = 2; i < shader->dwords;) {
@@ -566,40 +695,139 @@ static UINT osvgpu_tessellation_control_points(const osvgpu_umd_shader *shader, 
 }
 #endif
 
+static BOOL osvgpu_has_sample_query(const osvgpu_umd_device *device)
+{
+    for (const osvgpu_umd_event_query *q = device->active_queries; q; q = q->next)
+        if (!q->failed && osvgpu_query_counts_samples(q->type)) return TRUE;
+    return FALSE;
+}
+
+static void osvgpu_wrap_counted_draw(osvgpu_umd_device *device, UINT *bytes, UINT *refs)
+{
+    const struct osvgpu_wddm_counted_draw header = {
+        .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
+        .size = *bytes + sizeof(header), .operation = OSVGPU_WDDM_COMMAND_COUNTED_DRAW,
+    };
+    memmove((BYTE *)device->command_buffer + sizeof(header), device->command_buffer, *bytes);
+    memcpy(device->command_buffer, &header, sizeof(header));
+    *bytes = header.size;
+    D3DDDI_ALLOCATIONLIST *report_ref = &device->allocation_list[(*refs)++];
+    memset(report_ref, 0, sizeof(*report_ref));
+    report_ref->hAllocation = device->query_report->allocation;
+    report_ref->WriteOperation = TRUE;
+    ((volatile struct osvgpu_sample_report *)device->query_report->pixels)->samples = UINT64_MAX;
+    MemoryBarrier();
+}
+
+static UINT osvgpu_query_primitive_count(UINT topology, UINT vertices)
+{
+    switch (topology) {
+    case D3D10_DDI_PRIMITIVE_TOPOLOGY_POINTLIST: return vertices;
+    case D3D10_DDI_PRIMITIVE_TOPOLOGY_LINELIST: return vertices / 2;
+    case D3D10_DDI_PRIMITIVE_TOPOLOGY_LINESTRIP: return vertices > 1 ? vertices - 1 : 0;
+    case D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST: return vertices / 3;
+    case D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: return vertices > 2 ? vertices - 2 : 0;
+    default: return 0;
+    }
+}
+
+static HRESULT osvgpu_record_query_draw(osvgpu_umd_device *device,
+    const struct osvgpu_wddm_draw *draw, BOOL counted, BOOL geometry, HRESULT status)
+{
+    struct osvgpu_sample_report report = {0};
+    if (counted && SUCCEEDED(status)) {
+        status = osvgpu_read_query_report(device, &report, sizeof(report));
+        if (SUCCEEDED(status) && report.samples == UINT64_MAX) status = E_FAIL;
+    }
+    const UINT64 vertices = (UINT64)draw->count * draw->instances;
+    const UINT64 primitives = (UINT64)osvgpu_query_primitive_count(draw->topology, draw->count) *
+        draw->instances;
+    for (osvgpu_umd_event_query *q = device->active_queries; q; q = q->next) {
+        if (counted && osvgpu_query_counts_samples(q->type)) {
+            if (FAILED(status)) q->failed = TRUE;
+            else if (!q->failed) q->samples += report.samples;
+        } else if (SUCCEEDED(status) && osvgpu_query_is_pipeline(q->type)) {
+            q->pipeline.IAVertices += vertices;
+            q->pipeline.IAPrimitives += primitives;
+            q->pipeline.VSInvocations += vertices; /* Assumes no vertex reuse. */
+            if (geometry) {
+                q->pipeline.GSInvocations += primitives;
+                q->pipeline.GSPrimitives += primitives; /* Admitted one-to-one GS. */
+            }
+            q->pipeline.CInvocations += primitives;
+            q->pipeline.CPrimitives += primitives; /* Assumes no clipping or culling. */
+        }
+    }
+    return status;
+}
+
 static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT first,
     BOOL indexed,INT base_vertex,UINT instances,UINT first_instance,
     osvgpu_encode_prepared_draw_fn encode, void *opaque)
 {
+    if (device->predicate_skip) return S_OK;
     device->refusal_line = 0;
     device->refusal_reason = NULL;
 #if OSVGPU_INTERNAL_D3D11_DDI
-    /* D3D11 patch-list topology values 33–64 encode 1–32 control points. */
-    const UINT topology = device->topology;
-    const BOOL patch = topology >= 33 && topology <= 64;
+    const UINT patch_points = osvgpu_patch_points(device->topology);
     const osvgpu_umd_shader *hull = device->shaders[OSVGPU_UMD_STAGE_HULL];
     const osvgpu_umd_shader *domain = device->shaders[OSVGPU_UMD_STAGE_DOMAIN];
-    if (patch || hull || domain) {
-        enum { INPUT_CONTROL_POINT_COUNT = 0x93, OUTPUT_CONTROL_POINT_COUNT = 0x94 };
-        if (!patch)
+    if (patch_points || hull || domain) {
+        enum { INPUT_CONTROL_POINT_COUNT = 0x93, OUTPUT_CONTROL_POINT_COUNT = 0x94,
+            TESS_DOMAIN = 0x95 };
+        if (!patch_points)
             return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation requires patch topology");
         if (!hull || !domain)
             return OSVGPU_DRAW_REJECTION_BECAUSE("patch draw requires both hull and domain shaders");
-        if (topology != 35)
-            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation requires three-point patch topology");
-        if (osvgpu_tessellation_control_points(hull, INPUT_CONTROL_POINT_COUNT) != 3 ||
-            osvgpu_tessellation_control_points(hull, OUTPUT_CONTROL_POINT_COUNT) != 3 ||
-            osvgpu_tessellation_control_points(domain, INPUT_CONTROL_POINT_COUNT) != 3)
-            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation control-point declarations must match three");
-        return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation submission unavailable");
+        const UINT output_points = osvgpu_tessellation_declaration(hull, OUTPUT_CONTROL_POINT_COUNT);
+        if (osvgpu_tessellation_declaration(hull, INPUT_CONTROL_POINT_COUNT) != patch_points ||
+            !output_points ||
+            osvgpu_tessellation_declaration(domain, INPUT_CONTROL_POINT_COUNT) != output_points)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation control-point declarations must match the patch and stage linkage");
+        const UINT hs_domain = osvgpu_tessellation_declaration(hull, TESS_DOMAIN);
+        if (!hs_domain || hs_domain > 3 ||
+            osvgpu_tessellation_declaration(domain, TESS_DOMAIN) != hs_domain)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("tessellation domain declarations must match");
+        count -= count % patch_points;
+        if (!count) return S_OK;
+#ifdef OSVGPU_TEST_PRIVATE_TESSELLATION
+        if (!encode || indexed || instances != 1 || first_instance)
+#endif
+        {
+            osvgpu_note_refusal(device, __LINE__, "tessellation submission unavailable");
+            return device->fl11_trial_device ? E_NOTIMPL : DXGI_ERROR_UNSUPPORTED;
+        }
     }
 #endif
+    if (device->stream_outputs[0] && !osvgpu_vertex_only_so(device)) {
+        if (encode || indexed || instances != 1 || first_instance || first || count != 3 ||
+            !osvgpu_position_capture(device)) return OSVGPU_DRAW_REJECTION();
+        osvgpu_umd_resource *src = device->vertex_buffers[0], *dst = device->stream_outputs[0];
+        const UINT bytes = 3 * 16;
+        const UINT left = device->vertex_offsets[0];
+        if (left > src->desc.width || bytes > src->desc.width - left)
+            return OSVGPU_DRAW_REJECTION();
+        const BOOL written = dst->so_end <= dst->desc.width && bytes <= dst->desc.width - dst->so_end;
+        if (written) {
+            D3D10_DDI_BOX box = {left, 0, 0, left + bytes, 1, 1};
+            HRESULT copied = osvgpu_copy_region_now(device, dst, 0, dst->so_end, 0, 0, src, 0, &box);
+            if (FAILED(copied)) return copied;
+            dst->so_end += bytes;
+            dst->so_vertices += 3;
+        }
+        osvgpu_record_so_counts(device, 1, written);
+        if (!device->render_target_count && !device->depth_view) return S_OK;
+    }
     if (device->depth_4x_bind_rejected) return OSVGPU_DRAW_REJECTION();
-    const osvgpu_umd_rtv *view = device->render_targets[0];
-    const BOOL msaa = device->render_target_count && view && view->resource &&
-        view->resource->desc.flags == OSVGPU_UMD_RESOURCE_RGBA8_4X;
-    const UINT active_samples = device->sample_mask & (msaa ? 0xfu : 1u);
+    const osvgpu_umd_rtv *view = device->render_target_count ? device->render_targets[0] : NULL;
+    const osvgpu_umd_resource *selected_depth = device->depth_view ? device->depth_view->resource : NULL;
+    const UINT samples = view && view->resource ? osvgpu_color_samples(view->resource->desc.flags) :
+        selected_depth ? osvgpu_depth_samples(selected_depth->desc.flags) : 1;
+    const BOOL msaa = samples > 1;
+    const UINT full_mask = (1u << samples) - 1u;
+    const UINT active_samples = device->sample_mask & full_mask;
     if (!active_samples) return S_OK;
-    if (msaa && (device->render_target_count != 1 ||
+    if (msaa && (device->render_target_count > 1 ||
         (device->raster_state && device->raster_state->desc.FillMode != D3D10_DDI_FILL_SOLID) ||
         (device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST &&
          device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)))
@@ -637,6 +865,13 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     if(!vs || (!ps && !depth_only))
         return OSVGPU_DRAW_REJECTION();
     osvgpu_umd_shader *gs = device->shaders[OSVGPU_SHADER_GEOMETRY];
+    /* The capture check proved this shader emits the original triangle in
+     * order. Rasterize the VS output directly on the default miniport. */
+    if (device->stream_outputs[0]) gs = NULL;
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (osvgpu_vertex_only_so(device)) gs = NULL;
+#endif
+    if (gs && osvgpu_direct_triangle_link(device, gs)) gs = NULL;
     if (gs) {
 #if OSVGPU_INTERNAL_GEOMETRY_DRAW
         const osvgpu_umd_raster *raster = device->raster_state;
@@ -671,7 +906,10 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     }
     target=depth_only?device->depth_view->resource:device->render_targets[0]->resource;
     if(!target || !target->allocated || target->device!=device ||
-        (depth_only ? target->desc.flags!=OSVGPU_UMD_RESOURCE_DEPTH :
+        (depth_only ? !osvgpu_depth_sample_bytes(target->desc.format) :
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+         !target->plane_storage &&
+#endif
          !osvgpu_color_texel_bytes(target->desc.format)))
         return OSVGPU_DRAW_REJECTION();
     UINT target_slice = 0;
@@ -687,10 +925,28 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         device->render_targets[0]->format != DXGI_FORMAT_R8G8B8A8_UNORM))
         return OSVGPU_DRAW_REJECTION();
     const UINT target_mip = depth_only ? 0 : device->render_targets[0]->mip;
-    const UINT width = max(1u,target->desc.width >> target_mip);
-    const UINT height = max(1u,target->desc.height >> target_mip);
-    /* The admitted position-only GS also selects viewport zero. */
+    UINT width = max(1u,target->desc.width >> target_mip);
+    UINT height = max(1u,target->desc.height >> target_mip);
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if (!depth_only && target->plane_storage) {
+        struct osvgpu_plane_span plane;
+        if (mrt || device->depth_view || !osvgpu_plane_span(target->format, view->format,
+            target->desc.width, target->desc.height, &plane)) return OSVGPU_DRAW_REJECTION();
+        width = plane.width;
+        height = plane.height;
+    }
+#endif
     if(!device->viewport_count)return S_OK;
+    const BOOL multiple_viewports = osvgpu_shader_selects_viewport(gs ? gs : vs);
+    if (multiple_viewports) {
+#if OSVGPU_INTERNAL_D3D11_DDI
+        if (!device->d3d11_viewport_draws || indexed || mrt || msaa || depth_only ||
+            target_slice || osvgpu_umd_mip_count(target->desc.flags) > 1 || encode)
+            return OSVGPU_DRAW_REJECTION_BECAUSE("viewport-array draw shape unavailable");
+#else
+        return OSVGPU_DRAW_REJECTION_BECAUSE("viewport-array draw needs D3D11 DDI");
+#endif
+    }
     status=osvgpu_submit_pending_render(device);if(FAILED(status))return status;
     memset(&command,0,sizeof(command));
     if(!osvgpu_blend_packet(device,0,&command.blend))return OSVGPU_DRAW_REJECTION();
@@ -699,8 +955,9 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     command.magic=OSVGPU_WDDM_COMMAND_MAGIC;command.version=OSVGPU_WDDM_COMMAND_VERSION;
     command.size=sizeof(command);command.operation=OSVGPU_WDDM_COMMAND_DRAW;
     command.flags |= target_slice << OSVGPU_DRAW_RT_LAYER_SHIFT;
-    if (msaa && active_samples != 0xfu)
-        command.flags |= active_samples << OSVGPU_DRAW_SAMPLE_MASK_SHIFT;
+    if (msaa && active_samples != full_mask)
+        command.flags |= active_samples << (samples == 8 ?
+            OSVGPU_DRAW_SAMPLE_MASK_8X_SHIFT : OSVGPU_DRAW_SAMPLE_MASK_SHIFT);
     const BOOL mip_backing = !depth_only &&
         osvgpu_umd_mip_count(target->desc.flags) > 1;
     osvgpu_umd_resource *backing = NULL;
@@ -732,13 +989,15 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         osvgpu_depth_has_stencil(zs->desc.format);
     if (msaa && device->depth_view &&
         (!zs || !zs->allocated || zs->device != device ||
-         zs->desc.flags != OSVGPU_UMD_RESOURCE_D24S8_4X ||
-         zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT ||
+         osvgpu_depth_samples(zs->desc.flags) != samples ||
+         (zs->desc.format != DXGI_FORMAT_D24_UNORM_S8_UINT &&
+          !(osvgpu_extended_msaa_capable(device) && zs->desc.format == DXGI_FORMAT_D32_FLOAT)) ||
          zs->desc.width != width || zs->desc.height != height))
         return OSVGPU_DRAW_REJECTION();
     if(zs && (depth->DepthEnable || stencil_enabled)){
         if(!zs->allocated || zs->device!=device ||
-           zs->desc.flags!=(msaa ? OSVGPU_UMD_RESOURCE_D24S8_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
+           zs->desc.flags != (samples == 8 ? OSVGPU_UMD_RESOURCE_DEPTH_8X :
+               msaa ? OSVGPU_UMD_RESOURCE_DEPTH_4X : OSVGPU_UMD_RESOURCE_DEPTH) ||
            zs->desc.width!=width || zs->desc.height!=height ||
            (depth->DepthEnable && (depth->DepthFunc<1 || depth->DepthFunc>8 ||
                                    depth->DepthWriteMask>1)))
@@ -819,26 +1078,23 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         command.buffers[i].offset=device->vertex_offsets[i];
         command.buffers[i].stride=device->vertex_strides[i];
     }
-    const D3D10_DDI_VIEWPORT *vp=&device->viewports[0];
-    if(vp->Width==0 || vp->Height==0)return S_OK;
-    FLOAT scale[3]={vp->Width*0.5f,-vp->Height*0.5f,vp->MaxDepth-vp->MinDepth};
-    FLOAT offset[3]={vp->TopLeftX+vp->Width*0.5f,vp->TopLeftY+vp->Height*0.5f,vp->MinDepth};
-    memcpy(command.viewport_scale,scale,sizeof(scale));memcpy(command.viewport_offset,offset,sizeof(offset));
-    memcpy(&command.depth_min,&vp->MinDepth,sizeof(FLOAT));memcpy(&command.depth_max,&vp->MaxDepth,sizeof(FLOAT));
-    command.scissor[0] = osvgpu_viewport_pixel_edge(vp->TopLeftX, width);
-    command.scissor[1] = osvgpu_viewport_pixel_edge(vp->TopLeftY, height);
-    command.scissor[2] = osvgpu_viewport_pixel_edge((double)vp->TopLeftX + vp->Width, width);
-    command.scissor[3] = osvgpu_viewport_pixel_edge((double)vp->TopLeftY + vp->Height, height);
-    if (raster && raster->desc.ScissorEnable) {
-        if (!device->scissor_count) return S_OK;
-        const D3D10_DDI_RECT *r = &device->scissors[0];
-        command.scissor[0] = max(command.scissor[0], r->left);
-        command.scissor[1] = max(command.scissor[1], r->top);
-        command.scissor[2] = min(command.scissor[2], r->right);
-        command.scissor[3] = min(command.scissor[3], r->bottom);
+    struct osvgpu_draw_viewport viewport_array[OSVGPU_DRAW_VIEWPORTS] = {0};
+    const UINT active_viewports = multiple_viewports ? device->viewport_count : 1;
+    const struct osvgpu_draw_viewport *first_viewport = NULL;
+    for (UINT i = 0; i < active_viewports; ++i) {
+        struct osvgpu_draw_viewport *vp = &viewport_array[i];
+        if (osvgpu_draw_viewport_slot(device, i, width, height, vp)) {
+            if (!first_viewport) first_viewport = vp;
+        } else {
+            memset(vp, 0, sizeof(*vp));
+        }
     }
-    if (command.scissor[2] <= command.scissor[0] ||
-        command.scissor[3] <= command.scissor[1]) return S_OK;
+    if (!first_viewport) return S_OK;
+    memcpy(command.viewport_scale, first_viewport->scale, sizeof(command.viewport_scale));
+    memcpy(command.viewport_offset, first_viewport->offset, sizeof(command.viewport_offset));
+    command.depth_min = first_viewport->depth_min;
+    command.depth_max = first_viewport->depth_max;
+    memcpy(command.scissor, first_viewport->scissor, sizeof(command.scissor));
     if (command.scissor[0] || command.scissor[1] ||
         command.scissor[2] != (LONG)width || command.scissor[3] != (LONG)height ||
         (raster && raster->desc.ScissorEnable))
@@ -868,7 +1124,8 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     BOOL textured_active=FALSE;
     status=osvgpu_draw_textures(device,&textured.textures,resources,&references,target,target_mip,&textured_active);
     if(FAILED(status))return status;
-    if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) {
+    if (textured.textures.views[1][0].format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+        !(resources[textured.textures.allocations[1][0]]->desc.flags & OSVGPU_UMD_RESOURCE_TILED_BC)) {
         if (!OSVGPU_INTERNAL_BC3_SRGB_DRAW || !device->adapter ||
             !(device->adapter->adapter_info.features & OSVGPU_UMD_FEATURE_BC3_SRGB_DRAW))
             return OSVGPU_DRAW_REJECTION();
@@ -944,6 +1201,8 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
             (msaa ? OSVGPU_C997_4X_DRAW_MAX_DWORDS : OSVGPU_C997_DRAW_MAX_DWORDS))
         return OSVGPU_DRAW_REJECTION_BECAUSE(msaa ?
             "4x draw command over the miniport's limit" : "1x draw command over the miniport's limit");
+    if (multiple_viewports && command.depth_control && !target->desc.flags)
+        return OSVGPU_DRAW_REJECTION_BECAUSE("viewport-array draw needs a directly renderable target");
     BOOL batch_backing = FALSE;
     D3D10_DDI_BOX backing_box;
     const D3D10_DDI_BOX *backing_region = NULL;
@@ -987,18 +1246,29 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         const UINT next_ref = references;
         geometry_ref = osvgpu_draw_reference(resources, &references, &gs->program_resource);
         if (geometry_ref != next_ref) return OSVGPU_DRAW_REJECTION();
-        packet_bytes = sizeof(struct osvgpu_wddm_geometry_draw);
+        packet_bytes = multiple_viewports ? sizeof(struct osvgpu_wddm_geometry_viewport_draw) :
+            sizeof(struct osvgpu_wddm_geometry_draw);
     } else
 #endif
     if(mrt)packet_bytes=textured_active?sizeof(struct osvgpu_wddm_textured_mrt_draw):
         indexed?sizeof(indexed_mrt_packet):sizeof(*mrt_packet);
+    else if (multiple_viewports) packet_bytes = sizeof(struct osvgpu_wddm_viewport_draw);
     else packet_bytes=indexed?sizeof(struct osvgpu_wddm_indexed_draw):textured_active?sizeof(textured):sizeof(command);
-    if(!encode && (!device->command_buffer || device->command_buffer_size<packet_bytes ||
-        !device->allocation_list || device->allocation_list_size<references))return OSVGPU_DRAW_REJECTION();
+    const BOOL counting = !encode && osvgpu_has_sample_query(device);
+    if (multiple_viewports && counting)
+        return OSVGPU_DRAW_REJECTION_BECAUSE("viewport-array draw cannot count samples");
+    const UINT extra_bytes = counting ? sizeof(struct osvgpu_wddm_counted_draw) : 0;
+    if (!encode && (!device->command_buffer || device->command_buffer_size < packet_bytes + extra_bytes ||
+        !device->allocation_list || device->allocation_list_size < references + counting))
+        return OSVGPU_DRAW_REJECTION();
     for(UINT i=0;i<references;i++){
         status=osvgpu_make_resource_resident(resources[i]);if(FAILED(status))return status;
     }
     if (encode) return encode(opaque, &command, resources, references);
+    if (counting) {
+        status = osvgpu_make_resource_resident(device->query_report);
+        if (FAILED(status)) return status;
+    }
     memset(device->allocation_list,0,references*sizeof(device->allocation_list[0]));
     for(UINT i=0;i<references;i++){
         device->allocation_list[i].hAllocation=resources[i]->allocation;
@@ -1012,9 +1282,13 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         struct osvgpu_wddm_geometry_draw packet = {
             command, geometry_ref, gs->program.code_bytes, gs->program.gprs,
         };
-        packet.draw.size = sizeof(packet);
+        packet.draw.size = packet_bytes;
         packet.draw.operation = OSVGPU_WDDM_COMMAND_GEOMETRY_DRAW;
         memcpy(device->command_buffer, &packet, sizeof(packet));
+        if (multiple_viewports) {
+            struct osvgpu_wddm_geometry_viewport_draw *extended = device->command_buffer;
+            memcpy(extended->viewports, viewport_array, sizeof(viewport_array));
+        }
     } else
 #endif
     if(mrt){
@@ -1040,11 +1314,19 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
         packet.draw.size=sizeof(packet);
         packet.draw.operation=OSVGPU_WDDM_COMMAND_INDEXED_DRAW;
         memcpy(device->command_buffer,&packet,sizeof(packet));
+    } else if (multiple_viewports) {
+        struct osvgpu_wddm_viewport_draw *packet = device->command_buffer;
+        textured.draw = command;
+        textured.draw.size = sizeof(*packet);
+        textured.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
+        packet->textured = textured;
+        memcpy(packet->viewports, viewport_array, sizeof(viewport_array));
     }else if(textured_active){
         textured.draw=command;textured.draw.size=sizeof(textured);
         textured.draw.operation=OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
         memcpy(device->command_buffer,&textured,sizeof(textured));
     }else memcpy(device->command_buffer,&command,sizeof(command));
+    if (counting) osvgpu_wrap_counted_draw(device, &packet_bytes, &references);
     device->pending_command_bytes=packet_bytes;device->pending_allocations=references;
     device->render_pending=TRUE;
 #if OSVGPU_DDI_TRACE
@@ -1063,7 +1345,10 @@ static HRESULT osvgpu_prepare_draw(osvgpu_umd_device *device,UINT count,UINT fir
     }
 #endif
     status=osvgpu_submit_pending_render(device);
-    if (FAILED(status) && (msaa || gs)) {
+    if (device->active_queries)
+        status = osvgpu_record_query_draw(device, &command, counting,
+            device->shaders[OSVGPU_SHADER_GEOMETRY] != NULL, status);
+    if (FAILED(status) && (msaa || gs || counting || multiple_viewports)) {
         device->render_pending = FALSE;
         device->pending_command_bytes = 0;
         device->pending_allocations = 0;
@@ -1135,12 +1420,40 @@ static void osvgpu_draw_result(osvgpu_umd_device *device, HRESULT status)
     ++device->refused_draws;
     osvgpu_report_dropped_draw(device->refusal_line, device->refusal_reason, status);
 }
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+#include "osvgpu_umd_so_draw.inc"
+
+static BOOL osvgpu_draw_with_stream_output(osvgpu_umd_device *device,
+    UINT count, UINT first, BOOL indexed, INT base_vertex, UINT instances, UINT first_instance)
+{
+    const osvgpu_umd_shader *so = device->shaders[OSVGPU_SHADER_GEOMETRY];
+    if (!so || !so->so_count) return FALSE;
+    const BOOL rasterize = !so->so_no_raster && (device->render_target_count || device->depth_view);
+    if (!osvgpu_stream_output_bound(device)) return !rasterize;
+    device->refusal_line = __LINE__;
+    device->refusal_reason = "stream output shader or draw state";
+    if (rasterize && so->dwords) {
+        osvgpu_draw_result(device, DXGI_ERROR_UNSUPPORTED);
+        return TRUE;
+    }
+    HRESULT status = osvgpu_capture_stream_output(device, so, count, first,
+        indexed, base_vertex, instances, first_instance);
+    if (SUCCEEDED(status) && rasterize)
+        status = osvgpu_build_draw_internal(device, count, first, indexed,
+            base_vertex, instances, first_instance);
+    osvgpu_draw_result(device, status);
+    return TRUE;
+}
+#endif
 static HRESULT osvgpu_build_draw(osvgpu_umd_device *device,UINT count,UINT first)
 {return osvgpu_build_draw_internal(device,count,first,FALSE,0,1,0);}
 static void APIENTRY osvgpu_draw_indexed(D3D10DDI_HDEVICE handle,UINT count,UINT first,INT base_vertex)
 {
     osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
-    if(!device || !count)return;
+    if(!device || device->predicate_skip || !count)return;
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (osvgpu_draw_with_stream_output(device, count, first, TRUE, base_vertex, 1, 0)) return;
+#endif
     HRESULT status=osvgpu_build_draw_internal(device,count,first,TRUE,base_vertex,1,0);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status("DrawIndexed submit",status);
@@ -1150,7 +1463,10 @@ static void APIENTRY osvgpu_draw_indexed(D3D10DDI_HDEVICE handle,UINT count,UINT
 static void APIENTRY osvgpu_draw(D3D10DDI_HDEVICE handle,UINT count,UINT first)
 {
     osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
-    if(!device || !count)return;
+    if(!device || device->predicate_skip || !count)return;
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (osvgpu_draw_with_stream_output(device, count, first, FALSE, 0, 1, 0)) return;
+#endif
 #if OSVGPU_INTERNAL_SPIRV_SUBMIT
     if (osvgpu_dispatch_spirv_draw(device, count, first)) return;
 #endif
@@ -1161,13 +1477,31 @@ static void APIENTRY osvgpu_draw(D3D10DDI_HDEVICE handle,UINT count,UINT first)
     osvgpu_draw_result(device,status);
 }
 
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+static void APIENTRY osvgpu_draw_auto(D3D10DDI_HDEVICE handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device) return;
+    const osvgpu_umd_resource *buffer = device->vertex_buffers[0];
+    const UINT stride = device->vertex_strides[0], offset = device->vertex_offsets[0];
+    if (!buffer || !(buffer->bind_flags & D3D10_DDI_BIND_STREAM_OUTPUT) ||
+        !stride || offset >= buffer->so_filled)
+        return;
+    osvgpu_draw(handle, (buffer->so_filled - offset) / stride, 0);
+}
+#endif
+
 /* Hardware iterates instances using the stream divisors in the draw packet.
  * The encoder applies the start to per-instance stream addresses. */
 static void osvgpu_draw_instances(D3D10DDI_HDEVICE handle,UINT count,
     UINT instances,UINT first,INT base_vertex,UINT first_instance,BOOL indexed)
 {
     osvgpu_umd_device *device=osvgpu_device_from_handle(handle);
-    if(!device || !count || !instances)return;
+    if(!device || device->predicate_skip || !count || !instances)return;
+#if OSVGPU_INTERNAL_STREAM_OUTPUT
+    if (osvgpu_draw_with_stream_output(device, count, first, indexed, base_vertex,
+            instances, first_instance)) return;
+#endif
     HRESULT status=osvgpu_build_draw_internal(device,count,first,indexed,base_vertex,instances,first_instance);
 #if OSVGPU_DDI_TRACE
     osvgpu_trace_status(indexed?"DrawIndexedInstanced submit":"DrawInstanced submit",status);
@@ -1181,6 +1515,14 @@ static void osvgpu_draw_instances(D3D10DDI_HDEVICE handle,UINT count,
 #endif
     osvgpu_draw_result(device,status);
 }
+#if !OSVGPU_INTERNAL_STREAM_OUTPUT
+static void APIENTRY osvgpu_draw_auto_10(D3D10DDI_HDEVICE handle)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !device->vertex_buffers[0]) return;
+    osvgpu_draw(handle, device->vertex_buffers[0]->so_vertices, 0);
+}
+#endif
 static void APIENTRY osvgpu_draw_indexed_instanced(D3D10DDI_HDEVICE handle,
     UINT count,UINT instances,UINT first,INT base_vertex,UINT first_instance)
 {osvgpu_draw_instances(handle,count,instances,first,base_vertex,first_instance,TRUE);}
@@ -1221,11 +1563,27 @@ static HRESULT osvgpu_read_indirect_args(osvgpu_umd_device *device,
     return status;
 }
 
+/* The private prepare path uses the same synchronized argument read as
+ * indirect drawing. Public tables still install the refusal stub. */
+static void APIENTRY osvgpu_cs_dispatch_indirect_11(D3D10DDI_HDEVICE handle,
+    D3D10DDI_HRESOURCE arguments, UINT offset)
+{
+    osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
+    if (!device || !device->qualify_compute_prepare) return;
+    UINT groups[3];
+    const HRESULT status = osvgpu_read_indirect_args(device, arguments, offset, groups, sizeof(groups));
+    if (FAILED(status)) {
+        osvgpu_shader_error(device);
+        return;
+    }
+    osvgpu_cs_dispatch_11(handle, groups[0], groups[1], groups[2]);
+}
+
 static void osvgpu_draw_indirect(D3D10DDI_HDEVICE handle,
     D3D10DDI_HRESOURCE arguments, UINT offset, BOOL indexed)
 {
     osvgpu_umd_device *device = osvgpu_device_from_handle(handle);
-    if (!device) return;
+    if (!device || device->predicate_skip) return;
     UINT words[5] = {0};
     HRESULT status = osvgpu_read_indirect_args(device, arguments, offset, words,
         indexed ? 20u : 16u);

@@ -749,7 +749,7 @@ fn offline_goals(
                 stage_compiler_dlls(driver.root(), &stage)?;
                 args.push(format!("VULKAN_FIXTURE_COMPILER_DIR={}", stage.display()).into());
             }
-            let mut make = if goal.starts_with("test-gl-") {
+            let mut make = if offline_goal_needs_xrun(goal) {
                 driver_build(work, &driver, &exe).gate_xrun_command(
                     &driver,
                     &args,
@@ -797,6 +797,10 @@ fn stage_compiler_dlls(toolchain: &Path, stage: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn offline_goal_needs_xrun(goal: &str) -> bool {
+    goal.starts_with("test-gl-") || goal == "test-sunshine-ddi"
+}
+
 fn offline_goal_command(work: &Work, driver: &Verified, args: &[OsString], exe: &Path) -> io::Result<Command> {
     driver_make(work, driver, args, exe, true)
 }
@@ -828,7 +832,8 @@ fn run_offline_goals(
                 (sweep_status(&verdict, exit.success()), exit.code())
             }
             Ok(Some(exit))
-                if goal.starts_with("test-gl-") && exit.code() == Some(i32::from(crate::xrun::DISPLAY_UNAVAILABLE)) =>
+                if offline_goal_needs_xrun(&goal)
+                    && exit.code() == Some(i32::from(crate::xrun::DISPLAY_UNAVAILABLE)) =>
             {
                 ("cannot-run", exit.code())
             }
@@ -1174,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_gl_display_is_cannot_run() {
+    fn unavailable_display_is_cannot_run_for_display_goals() {
         let fixture = SuiteFixture::new("offline-goals");
         let suite = &fixture.work.suite_dir;
         let inventory = suite.join("inventory");
@@ -1182,7 +1187,7 @@ mod tests {
         let log = File::create(suite.join("log")).unwrap();
         let passed = run_offline_goals(
             &fixture.work,
-            BTreeMap::from([("test-gl-pixels".into(), vec![])]),
+            BTreeMap::from([("test-gl-pixels".into(), vec![]), ("test-sunshine-ddi".into(), vec![])]),
             &log,
             &log,
             &inventory,
@@ -1193,6 +1198,7 @@ mod tests {
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(suite.join("offline-goals.json")).unwrap()).unwrap();
         assert_eq!(report["goals"][0]["status"], "cannot-run");
+        assert_eq!(report["goals"][1]["status"], "cannot-run");
         assert!(!passed);
     }
 

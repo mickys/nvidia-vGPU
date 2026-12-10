@@ -1,3 +1,4 @@
+#include "osvgpu_umd_d3d9_windows.inc"
 /* Draws of pre-transformed, coloured vertices, included by
  * osvgpu_umd_d3d9_context.c when the HAL switch is on.
  *
@@ -28,7 +29,6 @@
  * Everything else the packet could not express is refused. */
 
 #define OSVGPU_D3D9_VERTEX_BYTES 65536u
-#define OSVGPU_D3D9_MAX_VERTICES (OSVGPU_D3D9_VERTEX_BYTES / sizeof(osvgpu_d3d9_clip_vertex))
 
 typedef struct osvgpu_d3d9_clip_vertex {
     float position[4], color[4];
@@ -339,7 +339,7 @@ static HRESULT submit_counted(osvgpu_d3d9_device *device, const void *packet, UI
 {
     if (!device->counting_queries)
         return submit_packet(device, packet, bytes, allocations, writes, count);
-    D3DKMT_HANDLE listed[8];
+    D3DKMT_HANDLE listed[32];
     if (count >= ARRAYSIZE(listed)) return E_UNEXPECTED;
     memcpy(listed, allocations, count * sizeof(listed[0]));
     listed[count] = device->sample_ring.allocation;
@@ -424,7 +424,7 @@ static HRESULT fill_mip_copy(osvgpu_d3d9_device *device, osvgpu_d3d9_resource *t
 {
     HRESULT status = prepare_tiled_target(device, texture);
     for (UINT level = 0; SUCCEEDED(status) && level < texture->levels; ++level) {
-        const osvgpu_d3d9_resource *at = level_of(texture, level);
+        const osvgpu_d3d9_resource *at = level ? &texture->mips[level-1] : texture;
         const UINT bytes = level ? (UINT)sizeof(osvgpu_wddm_level_source_copy) :
             (UINT)sizeof(osvgpu_wddm_level_copy);
         const osvgpu_wddm_level_source_copy command = {
@@ -526,6 +526,95 @@ static HRESULT build_program(osvgpu_d3d9_device *device, UINT stage,
     return status;
 }
 
+/* SHDR and signature chunks in a DXBC container returned by D3DCompile. */
+static HRESULT compile_translated(osvgpu_d3d9_device *dev, osvgpu_d3d9_shader *shader)
+{
+    const UINT func = shader->pixel && dev->states[D3DDDIRS_ALPHATESTENABLE] ? dev->states[D3DDDIRS_ALPHAFUNC] : 0;
+    const UINT ref = func ? dev->states[D3DDDIRS_ALPHAREF]&255 : 0;
+    osvgpu_d3d9_resource *cube = shader->samples ? find_resource(dev,dev->texture) : NULL;
+    UINT edge = shader->cube && cube ? cube->width : 0;
+    BOOL opaque = cube && cube->format == D3DDDIFMT_X8R8G8B8;
+    if (shader->native.buffer.allocation && shader->generation == dev->shader_generation[shader->pixel] &&
+        shader->cube_size == edge && shader->opaque == opaque && shader->alpha_func == func && shader->alpha_ref == ref)
+        return S_OK;
+    d9_translation t = {.pixel = shader->pixel, .face_size=edge, .opaque=opaque, .capacity = 512u * 1024u};
+    if (shader==dev->fixed_ps) {
+        t.fixed_fog=!!dev->states[D3DDDIRS_FOGENABLE];
+        t.fixed_specular=!!dev->states[D3DDDIRS_SPECULARENABLE];
+    }
+    for (UINT i=0;i<16;++i) {
+        if (!(shader->sample_mask&(1u<<i))) continue;
+        osvgpu_d3d9_resource *tex=find_resource(dev,i ? dev->extra_textures[i-1] : dev->texture);
+        if (!tex) return D3DERR_NOTAVAILABLE;
+        t.edges[i]=tex->width;
+        if (tex->volume) {
+            const DWORD *s=i ? dev->extra_stage[i-1] : dev->stage;
+            t.vol[i]=(volume_shader){tex->width,tex->height,tex->depth,tex->volume_atlas_width,
+                {s[D3DDDITSS_ADDRESSU],s[D3DDDITSS_ADDRESSV],s[D3DDDITSS_ADDRESSW]},
+                s[D3DDDITSS_MINFILTER]!=D3DTEXF_POINT,s[D3DDDITSS_MAGFILTER]!=D3DTEXF_POINT};
+        }
+        if (tex->format==D3DDDIFMT_X8R8G8B8) t.opaque_mask|=1u<<i;
+    }
+    t.text = HeapAlloc(GetProcessHeap(), 0, t.capacity);
+    if (!t.text) return E_OUTOFMEMORY;
+    HRESULT hr = D3DERR_NOTAVAILABLE;
+    HMODULE module = NULL;
+    ID3DBlob *blob = NULL;
+    if (shader==dev->fixed_vs) {
+        if (!fixed_vertex_source(&t,dev)) goto done;
+    } else if (!translate_shader(&t, dev, shader->code, shader->words)) goto done;
+    module = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) { hr = HRESULT_FROM_WIN32(GetLastError()); goto done; }
+    FARPROC proc = GetProcAddress(module, "D3DCompile");
+    if (!proc) goto done;
+    pD3DCompile compile;
+    memcpy(&compile, &proc, sizeof(compile));
+    hr = compile(t.text, t.used, "osvgpu-d3d9", NULL, NULL, "main",
+        shader->pixel ? "ps_4_0" : "vs_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, NULL);
+    if (FAILED(hr)) goto done;
+    const UINT *container = blob->lpVtbl->GetBufferPointer(blob);
+    size_t words = blob->lpVtbl->GetBufferSize(blob)/4;
+    const UINT *code = NULL;
+    UINT code_words=0, ni=0, no=0;
+    struct osvgpu_compiler_signature inputs[16], outputs[16];
+    hr=E_FAIL;
+    if (words<8 || container[0]!=0x43425844 || container[7]>words-8) goto done;
+    for (UINT i=0;i<container[7];++i) {
+        UINT byte=container[8+i];
+        if ((byte%4) || byte/4>words-2) goto done;
+        const UINT *chunk=container+byte/4;
+        UINT len=chunk[1];
+        if (len/4>words-byte/4-2) goto done;
+        const UINT *payload=chunk+2;
+        if (chunk[0]==0x52444853) { code=payload; code_words=len/4; }
+        if (chunk[0]!=0x4e475349 && chunk[0]!=0x4e47534f) continue;
+        BOOL input=chunk[0]==0x4e475349;
+        if (len<8 || payload[0]>16 || payload[0]>(len-8)/24) goto done;
+        struct osvgpu_compiler_signature *sig=input?inputs:outputs;
+        for (UINT j=0;j<payload[0];++j) {
+            const UINT *entry=payload+2+j*6;
+            sig[j]=(struct osvgpu_compiler_signature){
+                entry[2]==1 ? 1u : 0u, entry[4], entry[5]&15u};
+        }
+        if (input) ni=payload[0]; else no=payload[0];
+    }
+    if (!code || !no) goto done;
+    osvgpu_d3d9_program replacement={0};
+    hr=build_program(dev, shader->pixel ? OSVGPU_SHADER_PIXEL : OSVGPU_SHADER_VERTEX,
+        code,code_words,inputs,ni,outputs,no,shader->sample_mask,&replacement);
+    if (SUCCEEDED(hr)) {
+        release_internal(dev,&shader->native.buffer);
+        shader->native=replacement;
+        shader->opaque=opaque; shader->cube_size=edge; shader->alpha_func=func; shader->alpha_ref=ref;
+        shader->generation=dev->shader_generation[shader->pixel];
+    }
+done:
+    if (blob) blob->lpVtbl->Release(blob);
+    if (module) FreeLibrary(module);
+    HeapFree(GetProcessHeap(),0,t.text);
+    return hr;
+}
+
 static void release_pipeline(osvgpu_d3d9_device *device)
 {
     release_internal(device, &device->vs.buffer);
@@ -535,6 +624,7 @@ static void release_pipeline(osvgpu_d3d9_device *device)
     release_internal(device, &device->alpha_ps.buffer);
     release_internal(device, &device->alpha_textured_vs.buffer);
     release_internal(device, &device->alpha_textured_ps.buffer);
+    for (UINT i=0;i<ARRAYSIZE(device->pass_vs);++i) release_internal(device,&device->pass_vs[i].buffer);
     for (UINT i = 0; i < ARRAYSIZE(device->combiner_vs); ++i)
         release_internal(device, &device->combiner_vs[i].buffer);
     for (UINT i = 0; i < ARRAYSIZE(device->combiners); ++i)
@@ -657,9 +747,8 @@ static BOOL level_can_be_named(const osvgpu_d3d9_device *device,
  * has 32-bit texels at each level in video memory: those of a narrow or
  * compressed format were converted as they were written. */
 static BOOL chain_can_be_mip_filtered(const osvgpu_d3d9_device *device,
-    const osvgpu_d3d9_resource *texture)
+    const osvgpu_d3d9_resource *texture, const DWORD *state)
 {
-    const DWORD *state = device->stage;
     const DWORD filter = state[D3DDDITSS_MIPFILTER];
     if (!device->mip_copies || (filter != D3DTEXF_POINT && filter != D3DTEXF_LINEAR))
         return FALSE;
@@ -682,7 +771,7 @@ static BOOL mip_lod_bias(DWORD bits, int32_t *out)
     return TRUE;
 }
 
-static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
+static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL programmable, BOOL wide_uv, BOOL specular, UINT *position,
                             UINT *color, UINT *second, UINT *coord);
 
 /* Whether a stage may read D3DTA_SPECULAR: the vertex has one second colour of
@@ -695,14 +784,86 @@ static BOOL specular_argument_allowed(const osvgpu_d3d9_device *device)
 {
     UINT position, color, second, coord;
     return (device->texture || device->second_stage_operation == D3DTOP_DISABLE) &&
-        vertex_elements(device->decl, TRUE, &position, &color, &second, &coord) &&
+        vertex_elements(device->decl, FALSE, FALSE, TRUE, &position, &color, &second, &coord) &&
         second != UINT_MAX;
+}
+
+static HRESULT bind_stage_texture(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage *stage,
+                                  BOOL color_texture, BOOL alpha_texture, UINT slot)
+{
+    const DWORD *state = slot ? device->extra_stage[slot-1] : device->stage;
+    osvgpu_d3d9_resource *texture = find_resource((HANDLE)device, slot ? device->extra_textures[slot-1] : device->texture);
+    if (!texture || texture->cube != (device->pixel_shader && (device->pixel_shader->cube_mask & (1u<<slot))) ||
+        !texture->allocation || texture->buffer ||
+        texture->volume != !!(device->pixel_shader && (device->pixel_shader->volume_mask & (1u<<slot))) ||
+        texture->opened || texture->depth_surface ||
+        (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8 &&
+         !widened_texel_bytes(texture->format) && !block_bytes(texture->format)))
+        return D3DERR_NOTAVAILABLE;
+    const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
+    const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
+    /* D3DSAMP_MAXMIPLEVEL is the largest level that may be sampled, and a level
+     * the chain does not have is refused. Without a mip filter that one level is
+     * sampled. With one, the draw reads the chain's block-linear copy, and the
+     * level and the LOD bias go into the sampler: its smallest LOD and its bias.
+     * A texture of one level has no smaller one to ask for or to filter to. */
+    const BOOL aniso = minify == D3DTEXF_ANISOTROPIC;
+    const BOOL filtered = texture->levels > 1 &&
+        state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE;
+    const DWORD largest = texture->levels > 1 ? state[D3DDDITSS_MAXMIPLEVEL] : 0;
+    int32_t bias = 0;
+    if ((filtered && (!chain_can_be_mip_filtered(device, texture, state) ||
+                      largest >= texture->levels ||
+                      !mip_lod_bias(state[D3DDDITSS_MIPMAPLODBIAS], &bias))) ||
+        (!filtered && largest && !level_can_be_named(device, texture, largest)) ||
+        (!aniso && minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
+        (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
+        u < D3DTADDRESS_WRAP || u > D3DTADDRESS_CLAMP ||
+        v < D3DTADDRESS_WRAP || v > D3DTADDRESS_CLAMP ||
+        (!device->pixel_shader && (state[D3DDDITSS_TEXCOORDINDEX] || state[D3DDDITSS_TEXTURETRANSFORMFLAGS])) ||
+        state[D3DDDITSS_SRGBTEXTURE])
+        return D3DERR_NOTAVAILABLE;
+    stage->texture = texture;
+    stage->level = filtered ? 0 : largest;
+    OSVGPU_D3D9_TRACE("D3D9Mip alloc level max filter", texture->allocation,
+        stage->level, state[D3DDDITSS_MAXMIPLEVEL], state[D3DDDITSS_MIPFILTER]);
+    stage->color_texture = color_texture;
+    stage->alpha_texture = alpha_texture;
+    /* D3DTADDRESS wrap, mirror and clamp have the packet's values. */
+    stage->sampler = (struct osvgpu_texture_sampler){
+        .min_linear = aniso || minify == D3DTEXF_LINEAR, .mag_linear = magnify == D3DTEXF_LINEAR,
+        .address_u = u, .address_v = v, .address_w = D3DTADDRESS_CLAMP,
+        /* The packet's none, point and linear: 0, 1 and 2. */
+        .mip_filter = !filtered ? 0u : state[D3DDDITSS_MIPFILTER] == D3DTEXF_LINEAR ? 2u : 1u,
+        .min_lod = filtered ? largest << 8 : 0u,
+        .max_lod = 4095,
+        .lod_bias = bias,
+    };
+    if (texture->cube) {
+        stage->sampler.address_u = stage->sampler.address_v = D3DTADDRESS_CLAMP;
+        if (aniso) return D3DERR_NOTAVAILABLE;
+    }
+    if (aniso) {
+        UINT ratio = state[D3DDDITSS_MAXANISOTROPY];
+        if (!ratio || ratio > 16 || magnify != D3DTEXF_LINEAR || largest || bias ||
+            (texture->levels > 1 && state[D3DDDITSS_MIPFILTER] != D3DTEXF_LINEAR))
+            return D3DERR_NOTAVAILABLE;
+        stage->sampler.mip_filter = OSVGPU_SAMPLER_ANISO_BASE +
+            (ratio == 16 ? 7 : min(6u, ratio / 2));
+    }
+    return S_OK;
 }
 
 static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage *stage)
 {
     const DWORD *state = device->stage;
     *stage = (osvgpu_d3d9_stage){.color_diffuse = TRUE, .alpha_diffuse = TRUE};
+    if (device->pixel_shader && !device->pixel_shader->samples) return S_OK;
+    if (device->pixel_shader) {
+        UINT slot=0;
+        while (slot<16 && !(device->pixel_shader->sample_mask & (1u<<slot))) ++slot;
+        return slot==16 ? E_INVALIDARG : bind_stage_texture(device, stage, TRUE, TRUE, slot);
+    }
     if (state[D3DDDITSS_COLOROP] == D3DTOP_DISABLE) return S_OK;
     BOOL color_texture = FALSE, color_diffuse = TRUE;
     BOOL alpha_texture = FALSE, alpha_diffuse = TRUE;
@@ -748,51 +909,7 @@ static HRESULT texture_stage(const osvgpu_d3d9_device *device, osvgpu_d3d9_stage
         if (!osvgpu_d3d9_combiner_reads(&key, OSVGPU_D3D9_TA_TEXTURE)) return S_OK;
     }
 
-    osvgpu_d3d9_resource *texture = find_resource((HANDLE)device, device->texture);
-    if (!texture || !texture->allocation || texture->buffer || texture->volume ||
-        texture->opened || texture->depth_surface ||
-        (texture->format != D3DDDIFMT_A8R8G8B8 && texture->format != D3DDDIFMT_X8R8G8B8 &&
-         !widened_texel_bytes(texture->format) && !block_bytes(texture->format)))
-        return D3DERR_NOTAVAILABLE;
-    const DWORD minify = state[D3DDDITSS_MINFILTER], magnify = state[D3DDDITSS_MAGFILTER];
-    const DWORD u = state[D3DDDITSS_ADDRESSU], v = state[D3DDDITSS_ADDRESSV];
-    /* D3DSAMP_MAXMIPLEVEL is the largest level that may be sampled, and a level
-     * the chain does not have is refused. Without a mip filter that one level is
-     * sampled. With one, the draw reads the chain's block-linear copy, and the
-     * level and the LOD bias go into the sampler: its smallest LOD and its bias.
-     * A texture of one level has no smaller one to ask for or to filter to. */
-    const BOOL filtered = texture->levels > 1 &&
-        state[D3DDDITSS_MIPFILTER] != D3DTEXF_NONE;
-    const DWORD largest = texture->levels > 1 ? state[D3DDDITSS_MAXMIPLEVEL] : 0;
-    int32_t bias = 0;
-    if ((filtered && (!chain_can_be_mip_filtered(device, texture) ||
-                      largest >= texture->levels ||
-                      !mip_lod_bias(state[D3DDDITSS_MIPMAPLODBIAS], &bias))) ||
-        (!filtered && largest && !level_can_be_named(device, texture, largest)) ||
-        (minify != D3DTEXF_POINT && minify != D3DTEXF_LINEAR) ||
-        (magnify != D3DTEXF_POINT && magnify != D3DTEXF_LINEAR) ||
-        u < D3DTADDRESS_WRAP || u > D3DTADDRESS_CLAMP ||
-        v < D3DTADDRESS_WRAP || v > D3DTADDRESS_CLAMP ||
-        state[D3DDDITSS_TEXCOORDINDEX] || state[D3DDDITSS_TEXTURETRANSFORMFLAGS] ||
-        state[D3DDDITSS_SRGBTEXTURE])
-        return D3DERR_NOTAVAILABLE;
-    stage->texture = texture;
-    stage->level = filtered ? 0 : largest;
-    OSVGPU_D3D9_TRACE("D3D9Mip alloc level max filter", texture->allocation,
-        stage->level, state[D3DDDITSS_MAXMIPLEVEL], state[D3DDDITSS_MIPFILTER]);
-    stage->color_texture = color_texture;
-    stage->alpha_texture = alpha_texture;
-    /* D3DTADDRESS wrap, mirror and clamp have the packet's values. */
-    stage->sampler = (struct osvgpu_texture_sampler){
-        .min_linear = minify == D3DTEXF_LINEAR, .mag_linear = magnify == D3DTEXF_LINEAR,
-        .address_u = u, .address_v = v, .address_w = D3DTADDRESS_CLAMP,
-        /* The packet's none, point and linear: 0, 1 and 2. */
-        .mip_filter = !filtered ? 0u : state[D3DDDITSS_MIPFILTER] == D3DTEXF_LINEAR ? 2u : 1u,
-        .min_lod = filtered ? largest << 8 : 0u,
-        .max_lod = 4095,
-        .lod_bias = bias,
-    };
-    return S_OK;
+    return bind_stage_texture(device, stage, color_texture, alpha_texture, 0);
 }
 
 /* Built on the first draw with an alpha test, after the pipeline the draw would
@@ -987,8 +1104,13 @@ static HRESULT APIENTRY set_stream_source(HANDLE handle, const D3DDDIARG_SETSTRE
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
-    if (args->Stream) /* Only stream 0 is drawn from. */
-        return args->hVertexBuffer ? D3DERR_NOTAVAILABLE : S_OK;
+    if (args->Stream>=ARRAYSIZE(device->frequency) || args->Stride>2048) return E_INVALIDARG;
+    if (args->Stream) {
+        osvgpu_d3d9_resource *vb=find_resource(device,args->hVertexBuffer);
+        if (args->hVertexBuffer && (!vb || !vb->buffer)) return E_INVALIDARG;
+        device->extra_streams[args->Stream-1]=(osvgpu_d3d9_stream){args->hVertexBuffer,NULL,args->Offset,args->Stride};
+        return S_OK;
+    }
     if (args->hVertexBuffer && !find_resource(device, args->hVertexBuffer))
         return E_INVALIDARG;
     device->stream = args->hVertexBuffer;
@@ -1005,8 +1127,11 @@ static HRESULT APIENTRY set_stream_source_um(HANDLE handle,
 {
     osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
-    if (args->Stream)
-        return vertices ? D3DERR_NOTAVAILABLE : S_OK;
+    if (args->Stream>=ARRAYSIZE(device->frequency) || args->Stride>2048) return E_INVALIDARG;
+    if (args->Stream) {
+        device->extra_streams[args->Stream-1]=(osvgpu_d3d9_stream){NULL,vertices,0,args->Stride};
+        return S_OK;
+    }
     device->stream = NULL;
     device->user_stream = vertices;
     device->stream_offset = 0;
@@ -1022,7 +1147,7 @@ static HRESULT APIENTRY set_stream_source_um(HANDLE handle,
  * coordinates of other sets or types (the runtime adds a one-float set to
  * untextured vertices it transformed), and a second colour where `specular` is
  * not set: specular is off and the stage does not read it. */
-static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *position,
+static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL programmable, BOOL wide_uv, BOOL specular, UINT *position,
                             UINT *color, UINT *second, UINT *coord)
 {
     BOOL have_position = FALSE, have_color = FALSE, have_coord = FALSE;
@@ -1031,8 +1156,10 @@ static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *p
     for (UINT i = 0; i < decl->count; ++i) {
         const D3DDDIVERTEXELEMENT *e = &decl->elements[i];
         if (e->Stream) return FALSE;
+        BOOL uv = e->Type == D3DDECLTYPE_FLOAT2 || (wide_uv &&
+            (e->Type == D3DDECLTYPE_FLOAT3 || e->Type == D3DDECLTYPE_FLOAT4));
         if (e->Usage == D3DDECLUSAGE_TEXCOORD &&
-            (e->UsageIndex || e->Type != D3DDECLTYPE_FLOAT2))
+            (e->UsageIndex || !uv))
             continue;
         if (e->Usage == D3DDECLUSAGE_COLOR && e->UsageIndex == 1) {
             if (!specular) continue;
@@ -1042,7 +1169,7 @@ static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *p
             continue;
         }
         if (e->UsageIndex) return FALSE;
-        if (e->Usage == D3DDECLUSAGE_POSITIONT && e->Type == D3DDECLTYPE_FLOAT4 &&
+        if (e->Usage == (programmable ? D3DDECLUSAGE_POSITION : D3DDECLUSAGE_POSITIONT) && e->Type == D3DDECLTYPE_FLOAT4 &&
             !have_position) {
             *position = e->Offset;
             have_position = TRUE;
@@ -1050,7 +1177,7 @@ static BOOL vertex_elements(const osvgpu_d3d9_decl *decl, BOOL specular, UINT *p
                    !have_color) {
             *color = e->Offset;
             have_color = TRUE;
-        } else if (e->Usage == D3DDECLUSAGE_TEXCOORD && e->Type == D3DDECLTYPE_FLOAT2 &&
+        } else if (e->Usage == D3DDECLUSAGE_TEXCOORD && uv &&
                    !have_coord) {
             *coord = e->Offset;
             have_coord = TRUE;
@@ -1095,6 +1222,8 @@ static const BYTE *stream_bytes(osvgpu_d3d9_device *device, UINT64 *bytes)
     return stream->pixels;
 }
 
+/* A signed base vertex may refer to a vertex before the stream, as long as
+ * the actual index brings the final fetch back inside the buffer. */
 /* Whether every vertex the draw uses holds its first `used` bytes. vertex_zero
  * and indices are draw_vertices'. */
 static BOOL vertices_hold(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type, UINT count,
@@ -1105,10 +1234,9 @@ static BOOL vertices_hold(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type, UIN
     if (!stream_bytes(device, &bytes) || !stride || stride < used) return FALSE;
     const INT64 first = (INT64)device->stream_offset + vertex_zero;
     for (UINT i = 0; i < count; ++i) {
-        const INT64 at = first +
-            (INT64)((UINT64)vertex_index(indices, index_size,
-                                         sequence_position(type, i)) * stride);
-        if (at < 0 || (UINT64)at + used > bytes) return FALSE;
+        UINT64 offset;
+        const UINT index = vertex_index(indices, index_size, sequence_position(type, i));
+        if (!vertex_offset(first,index,stride,used,bytes,&offset)) return FALSE;
     }
     return TRUE;
 }
@@ -1120,28 +1248,177 @@ static HRESULT submit_draw(osvgpu_d3d9_device *device,
                            const osvgpu_d3d9_stage *stage, UINT texture_index,
                            const D3DKMT_HANDLE *allocations, UINT writes, UINT count)
 {
-    if (!stage->texture)
-        return submit_counted(device, draw, sizeof(*draw), allocations, writes, count);
+
     struct osvgpu_wddm_textured_draw packet = {.draw = *draw};
     packet.draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_DRAW;
     packet.draw.size = sizeof(packet);
-    /* Stage 1 of the packet is the pixel shader. */
-    packet.textures.srv_mask[1][0] = 1u;
-    packet.textures.sampler_mask[1] = 1u;
-    packet.textures.allocations[1][0] = texture_index;
-    packet.textures.samplers[1][0] = stage->sampler;
-    /* A zero view is the texture from its start, level 0. */
-    if (stage->level)
-        packet.textures.views[1][0] = (struct osvgpu_buffer_view){
-            OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW, stage->level, 1};
-    stage->texture->submitted = TRUE;
-    return submit_counted(device, &packet, sizeof(packet), allocations, writes, count);
+    D3DKMT_HANDLE refs[32];
+    if (count>ARRAYSIZE(refs)) return E_INVALIDARG;
+    memcpy(refs, allocations, count*sizeof(*refs));
+    if (stage->texture) {
+        UINT mask=device->pixel_shader ? device->pixel_shader->sample_mask : 1u;
+        BOOL first=TRUE;
+        for (UINT slot=0;slot<16;++slot) {
+            if (!(mask&(1u<<slot))) continue;
+            osvgpu_d3d9_stage binding=*stage;
+            UINT ref=texture_index;
+            if (!first) {
+                HRESULT hr=bind_stage_texture(device,&binding,TRUE,TRUE,slot);
+                if (FAILED(hr)) return hr;
+                osvgpu_d3d9_resource *tex=binding.texture;
+                if (tex==device->render_target) return D3DERR_NOTAVAILABLE;
+                for (UINT i=0;i<ARRAYSIZE(device->extra_targets);++i)
+                    if (tex==device->extra_targets[i]) return D3DERR_NOTAVAILABLE;
+                D3DKMT_HANDLE alloc=tex->allocation;
+                if (tex->levels>1 && binding.sampler.mip_filter) {
+                    hr=fill_mip_copy(device,tex);
+                    if (FAILED(hr)) return hr;
+                    alloc=tex->tiled.allocation;
+                }
+                for (ref=0;ref<count && refs[ref]!=alloc;++ref) {}
+                if (ref==count) {
+                    if (count==ARRAYSIZE(refs)) return E_INVALIDARG;
+                    refs[count++]=alloc;
+                }
+            }
+            first=FALSE;
+            packet.textures.srv_mask[1][0]|=1u<<slot;
+            packet.textures.sampler_mask[1]|=1u<<slot;
+            packet.textures.allocations[1][slot]=ref;
+            packet.textures.samplers[1][slot]=binding.sampler;
+            if (binding.level)
+                packet.textures.views[1][slot]=(struct osvgpu_buffer_view){
+                    OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW,binding.level,1};
+            binding.texture->submitted=TRUE;
+        }
+    }
+    if ((draw->flags & OSVGPU_DRAW_BATCHED_BACKING) && count>texture_index+2) {
+        UINT linear=texture_index+1, last=count-1;
+        D3DKMT_HANDLE swap=refs[last]; refs[last]=refs[linear]; refs[linear]=swap;
+        writes=(writes&~(1u<<linear))|(1u<<last);
+        for (UINT slot=0;slot<16;++slot)
+            if ((packet.textures.srv_mask[1][0]&(1u<<slot)) && packet.textures.allocations[1][slot]==last)
+                packet.textures.allocations[1][slot]=linear;
+    }
+    UINT targets = 1;
+    for (UINT i = 0; i < ARRAYSIZE(device->extra_targets); ++i)
+        if (device->extra_targets[i]) targets = i + 2;
+    if (targets > 1) {
+        if (count + targets - 1 > ARRAYSIZE(refs)) return D3DERR_NOTAVAILABLE;
+        struct osvgpu_wddm_textured_mrt_draw multi = {0};
+        struct osvgpu_wddm_mrt_draw *mrt = &multi.draw.mrt;
+        mrt->draw = *draw;
+        mrt->target_count = targets;
+        for (UINT i = 1; i < targets; ++i) {
+            osvgpu_d3d9_resource *target = device->extra_targets[i-1];
+            if (!target || target->width != draw->width || target->height != draw->height)
+                return D3DERR_NOTAVAILABLE;
+            for (UINT j = 0; j < count; ++j)
+                if (refs[j] == target->allocation) return E_INVALIDARG;
+            refs[count] = draw->depth_control ? target->tiled.allocation : target->allocation;
+            writes |= 1u << count;
+            mrt->additional_targets[i-1] = count++ |
+                (device->states[D3DDDIRS_SRGBWRITEENABLE] ? OSVGPU_DRAW_TARGET_SRGB : 0);
+            mrt->additional_blend[i-1] = draw->blend;
+            mrt->additional_blend[i-1].write_mask = device->states[D3DDDIRS_COLORWRITEENABLE1+i-1] & 15;
+            target->submitted = TRUE;
+        }
+        if (stage->texture) {
+            multi.textures = packet.textures;
+            mrt->draw.operation = OSVGPU_WDDM_COMMAND_TEXTURED_MRT_DRAW;
+            mrt->draw.size = sizeof(multi);
+            return submit_counted(device, &multi, sizeof(multi), refs, writes, count);
+        }
+        mrt->draw.operation = OSVGPU_WDDM_COMMAND_MRT_DRAW;
+        mrt->draw.size = sizeof(*mrt);
+        return submit_counted(device, mrt, sizeof(*mrt), refs, writes, count);
+    }
+    if (!stage->texture)
+        return submit_counted(device, draw, sizeof(*draw), allocations, writes, count);
+    return submit_counted(device, &packet, sizeof(packet), refs, writes, count);
+}
+
+/* With runtime vertex processing, copy precisely the varyings consumed
+ * by the translated PS through the native VS. */
+static HRESULT varying_passthrough(osvgpu_d3d9_device *dev, UINT slots)
+{
+    osvgpu_d3d9_program *program=&dev->pass_vs[slots];
+    if (program->buffer.allocation) return S_OK;
+    UINT words[160]={0x00010040u,0}, n=2;
+    struct osvgpu_compiler_signature in[11], out[11];
+    for (UINT i=0;i<slots;++i) {
+        words[n++]=0x0300005fu; words[n++]=0x001010f2u; words[n++]=i;
+        in[i]=(struct osvgpu_compiler_signature){0,i,15};
+    }
+    for (UINT i=0;i<slots;++i) {
+        words[n++]=i?0x03000065u:0x04000067u; words[n++]=0x001020f2u; words[n++]=i;
+        if (!i) words[n++]=1;
+        out[i]=(struct osvgpu_compiler_signature){!i,i,15};
+    }
+    for (UINT i=0;i<slots;++i) {
+        words[n++]=0x05000036u; words[n++]=0x001020f2u; words[n++]=i;
+        words[n++]=0x00101e46u; words[n++]=i;
+    }
+    words[n++]=0x0100003eu; words[1]=n;
+    return build_program(dev,OSVGPU_SHADER_VERTEX,words,n,in,slots,out,slots,0,program);
+}
+
+typedef struct shader_input_layout {
+    const D3DDDIVERTEXELEMENT *field[12];
+    UINT slots, bytes;
+} shader_input_layout;
+
+static BOOL programmable_layout(const osvgpu_d3d9_device *device, shader_input_layout *layout)
+{
+    const osvgpu_d3d9_shader *shader=device->vertex_shader ? device->vertex_shader : device->pixel_shader;
+    if (!device->decl || !shader || shader->input_slots>ARRAYSIZE(layout->field)) return FALSE;
+    layout->slots=shader->input_slots;
+    for (UINT i=0;i<device->decl->count;++i) {
+        const D3DDDIVERTEXELEMENT *e=&device->decl->elements[i];
+        UINT usage=e->Usage;
+        if (!device->vertex_shader && usage==D3DDECLUSAGE_POSITIONT) usage=D3DDECLUSAGE_POSITION;
+        int slot=semantic_slot(usage,e->UsageIndex);
+        if (shader==device->fixed_vs) {
+            if (usage==D3DDECLUSAGE_NORMAL && !e->UsageIndex) slot=3;
+            else if (slot==3) slot=11;
+        }
+        if (slot<0 || (UINT)slot>=layout->slots) continue;
+        if (e->Stream || layout->field[slot] ||
+            (e->Type>D3DDECLTYPE_FLOAT4 && e->Type!=D3DDECLTYPE_D3DCOLOR)) return FALSE;
+        layout->field[slot]=e;
+        UINT bytes=e->Type==D3DDECLTYPE_D3DCOLOR?4:(e->Type+1u)*4;
+        layout->bytes=max(layout->bytes,e->Offset+bytes);
+    }
+    return layout->field[0]!=NULL;
+}
+
+static void pack_shader_inputs(const shader_input_layout *layout, const BYTE *in, float *to,
+                               BOOL transformed, float half_width, float half_height)
+{
+    for (UINT i=0;i<layout->slots;++i) {
+        float value[4]={0,0,0,1};
+        if (i==1) value[0]=value[1]=value[2]=1.f;
+        const D3DDDIVERTEXELEMENT *e=layout->field[i];
+        if (e && e->Type==D3DDECLTYPE_D3DCOLOR) {
+            DWORD argb;
+            memcpy(&argb,in+e->Offset,4);
+            value[0]=((argb>>16)&255)/255.f; value[1]=((argb>>8)&255)/255.f;
+            value[2]=(argb&255)/255.f; value[3]=(argb>>24)/255.f;
+        } else if (e) memcpy(value,in+e->Offset,(e->Type+1u)*4);
+        if (!i && transformed) {
+            float w=value[3]?1.f/value[3]:1.f;
+            value[0]=((value[0]+.5f)/half_width-1.f)*w;
+            value[1]=(1.f-(value[1]+.5f)/half_height)*w;
+            value[2]*=w; value[3]=w;
+        }
+        memcpy(to+i*4,value,sizeof(value));
+    }
 }
 
 static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                            UINT primitives, INT64 vertex_zero,
                            const BYTE *indices, UINT index_size,
-                           UINT window_first, UINT window_count);
+                           UINT window_first, UINT window_count, BOOL omit_specular);
 
 /* The `count` vertices of a draw as several draws of at most `capacity` each,
  * in order, so that together they draw its primitives once each (card #308;
@@ -1154,18 +1431,14 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
 static HRESULT draw_parts(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                           UINT primitives, INT64 vertex_zero,
                           const BYTE *indices, UINT index_size,
-                          UINT count, UINT capacity)
+                          UINT count, UINT capacity, BOOL omit_specular)
 {
-    const UINT unit = type == D3DPT_TRIANGLELIST || type == D3DPT_TRIANGLEFAN ? 3u :
-        type == D3DPT_LINELIST || type == D3DPT_TRIANGLESTRIP ? 2u : 1u;
-    const UINT shared = type == D3DPT_TRIANGLESTRIP ? 2u :
-        type == D3DPT_LINESTRIP ? 1u : 0u;
-    const UINT limit = capacity - capacity % unit;
-    if (limit <= shared) return D3DERR_NOTAVAILABLE;
     for (UINT first = 0;;) {
-        const UINT part = min(limit, count - first);
+        UINT shared;
+        const UINT part = d3d9_window_size(type, count - first, capacity, &shared);
+        if (!part) return D3DERR_NOTAVAILABLE;
         const HRESULT status = draw_window(device, type, primitives, vertex_zero,
-                                           indices, index_size, first, part);
+                                           indices, index_size, first, part, omit_specular);
         if (FAILED(status) || first + part == count) return status;
         first += part - shared;
     }
@@ -1179,23 +1452,17 @@ static HRESULT draw_parts(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
 static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                            UINT primitives, INT64 vertex_zero,
                            const BYTE *indices, UINT index_size,
-                           UINT window_first, UINT window_count)
+                           UINT window_first, UINT window_count, BOOL omit_specular)
 {
     if (!primitives) return S_OK;
-    if (type < D3DPT_POINTLIST || type > D3DPT_TRIANGLEFAN ||
-        primitives > OSVGPU_D3D9_MAX_VERTICES)
-        return D3DERR_NOTAVAILABLE;
+    const UINT count = d3d9_expanded_count(type, primitives);
+    if (!count) return D3DERR_NOTAVAILABLE;
     const BOOL points = type == D3DPT_POINTLIST;
     const BOOL lines = type == D3DPT_LINELIST || type == D3DPT_LINESTRIP;
-    const UINT count = points ? primitives :
-        type == D3DPT_LINELIST ? primitives * 2u :
-        type == D3DPT_LINESTRIP ? primitives + 1u :
-        type == D3DPT_TRIANGLESTRIP ? primitives + 2u : primitives * 3u;
-    if (count > OSVGPU_D3D9_MAX_VERTICES) return D3DERR_NOTAVAILABLE;
 
     const DWORD *state = device->states;
-    if (state[D3DDDIRS_FOGENABLE] || state[D3DDDIRS_SRGBWRITEENABLE] ||
-        state[D3DDDIRS_FILLMODE] != D3DFILL_SOLID ||
+    if ((state[D3DDDIRS_FOGENABLE] && (!device->pixel_shader || device->pixel_shader!=device->fixed_ps || state[D3DDDIRS_FOGTABLEMODE]!=D3DFOG_NONE)) ||
+        (state[D3DDDIRS_FILLMODE] != D3DFILL_SOLID && state[D3DDDIRS_FILLMODE] != D3DFILL_WIREFRAME) ||
         state[D3DDDIRS_SHADEMODE] != D3DSHADE_GOURAUD)
         return D3DERR_NOTAVAILABLE;
     /* The packet draws points of size one and aliased lines. D3DRS_LASTPIXEL
@@ -1222,13 +1489,20 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const HRESULT staged = texture_stage(device, &stage);
     if (FAILED(staged)) return staged;
     const BOOL textured = stage.texture != NULL;
+    const BOOL translated = (device->vertex_shader && device->vertex_shader->translated) ||
+                            (device->pixel_shader && device->pixel_shader->translated);
+    const BOOL varying_uv = textured || translated;
+    if (translated && device->pixel_shader) alpha_test = FALSE; /* emitted in its program */
     /* The textured packet has only been checked with triangles. */
     if (textured && (points || lines)) return D3DERR_NOTAVAILABLE;
     UINT position_offset = 0, color_offset = UINT_MAX, coord_offset = UINT_MAX;
     UINT specular_offset = UINT_MAX;
     const BOOL read = stage.general &&
         osvgpu_d3d9_combiner_reads(&stage.combiner, OSVGPU_D3D9_TA_SPECULAR);
-    if (!vertex_elements(device->decl, state[D3DDDIRS_SPECULARENABLE] != 0 || read,
+    shader_input_layout layout={0};
+    if (translated && !programmable_layout(device,&layout)) return D3DERR_NOTAVAILABLE;
+    if (!translated && !vertex_elements(device->decl, device->vertex_shader != NULL, FALSE,
+                         (!device->pixel_shader && state[D3DDDIRS_SPECULARENABLE]) || read,
                          &position_offset, &color_offset, &specular_offset,
                          &coord_offset))
         return D3DERR_NOTAVAILABLE;
@@ -1243,7 +1517,8 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (untextured_read && color_offset != UINT_MAX) {
         const UINT used = max(max(position_offset + 16u, color_offset + 4u),
                               specular_offset + 4u);
-        if (!vertices_hold(device, type, count, vertex_zero, indices, index_size, used)) {
+        if (omit_specular || (!window_count && !vertices_hold(device, type, count, vertex_zero, indices, index_size, used))) {
+            omit_specular = TRUE;
             stage = (osvgpu_d3d9_stage){.color_diffuse = TRUE, .alpha_diffuse = TRUE};
             specular_offset = UINT_MAX;
         }
@@ -1256,21 +1531,16 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     const BOOL general = stage.general;
     /* Without a texture the colour comes from the vertex. A combiner may not
      * read it, and one that does takes white where there is none. */
-    if (textured ? coord_offset == UINT_MAX : !general && color_offset == UINT_MAX)
+    if (device->vertex_shader && !device->pixel_shader) return D3DERR_NOTAVAILABLE;
+    if (!translated && (textured ? coord_offset == UINT_MAX : !device->pixel_shader && !general && color_offset == UINT_MAX))
         return D3DERR_NOTAVAILABLE;
     /* The specular colour and then the alpha test each add one four-float
      * attribute behind the others. */
-    const UINT plain_bytes = general ?
+    const UINT plain_bytes = translated ? layout.slots * 16u : general ?
         sizeof(osvgpu_d3d9_combiner_vertex) + (specular ? 4u * sizeof(float) : 0u) :
-        textured ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
+        varying_uv ? sizeof(osvgpu_d3d9_textured_vertex) : sizeof(osvgpu_d3d9_clip_vertex);
     const UINT vertex_bytes = plain_bytes + (alpha_test ? 4u * sizeof(float) : 0u);
     const UINT submitted = window_count ? window_count : count;
-    if (submitted > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) {
-        /* A part is never larger than the capacity it was cut for. */
-        if (window_count) return D3DERR_NOTAVAILABLE;
-        return draw_parts(device, type, primitives, vertex_zero, indices, index_size,
-                          count, OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes);
-    }
     UINT64 vertex_data_bytes;
     const BYTE *vertex_data = stream_bytes(device, &vertex_data_bytes);
     if (!vertex_data) return E_INVALIDARG;
@@ -1278,11 +1548,20 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     UINT used = position_offset + 16u;
     if (color_offset != UINT_MAX) used = max(used, color_offset + 4u);
     if (specular) used = max(used, specular_offset + 4u);
-    if (textured) used = max(used, coord_offset + 8u);
+    const UINT uv_bytes = 8;
+    if (varying_uv && coord_offset != UINT_MAX) used = max(used, coord_offset + uv_bytes);
+    if (translated) used=layout.bytes;
     const INT64 first = (INT64)device->stream_offset + vertex_zero;
     /* Every vertex is checked before anything is written or submitted. */
-    if (!vertices_hold(device, type, count, vertex_zero, indices, index_size, used))
+    if (!window_count && !vertices_hold(device, type, count, vertex_zero, indices, index_size, used))
         return E_INVALIDARG;
+    if (submitted > OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes) {
+        /* A part is never larger than the capacity it was cut for. */
+        if (window_count) return D3DERR_NOTAVAILABLE;
+        return draw_parts(device, type, primitives, vertex_zero, indices, index_size,
+                          count, OSVGPU_D3D9_VERTEX_BYTES / vertex_bytes, omit_specular);
+    }
+
     osvgpu_d3d9_resource *target = device->render_target;
     if (!target || !target->allocation) return E_INVALIDARG;
     if (textured && stage.texture->allocation == target->allocation)
@@ -1299,6 +1578,14 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         depth_test = state[D3DDDIRS_ZENABLE] != 0;
         stencil_test = state[D3DDDIRS_STENCILENABLE] != 0;
         if (depth_test || stencil_test) depth = device->depth_stencil;
+    }
+    UINT target_count = 1;
+    for (UINT i=0; i<ARRAYSIZE(device->extra_targets); ++i)
+        if (device->extra_targets[i]) target_count=i+2;
+    for (UINT i=1; i<target_count; ++i) {
+        const osvgpu_d3d9_resource *color=device->extra_targets[i-1];
+        if (!color || color->width!=target->width || color->height!=target->height ||
+            (textured && stage.texture->allocation==color->allocation)) return D3DERR_NOTAVAILABLE;
     }
     if (depth && (depth->width != target->width || depth->height != target->height))
         return D3DERR_NOTAVAILABLE;
@@ -1332,10 +1619,16 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
             textured && stage.texture->format == D3DDDIFMT_X8R8G8B8, alpha_test,
             &combiner_vs, &combiner_ps);
     /* The untextured alpha test shares the textured draw's vertex shader. */
-    if (SUCCEEDED(status) && !general && (textured || alpha_test))
+    if (SUCCEEDED(status) && !general && (varying_uv || alpha_test))
         status = prepare_textured_pipeline(device);
     if (SUCCEEDED(status) && !general && alpha_test)
         status = prepare_alpha_pipeline(device, textured);
+    if (SUCCEEDED(status) && translated && !device->vertex_shader)
+        status = varying_passthrough(device,layout.slots);
+    if (SUCCEEDED(status) && translated && device->vertex_shader)
+        status = compile_translated(device, device->vertex_shader);
+    if (SUCCEEDED(status) && translated && device->pixel_shader)
+        status = compile_translated(device, device->pixel_shader);
     if (FAILED(status)) return status;
     /* A counted draw has a header and one more allocation. */
     const BOOL counted = device->counting_queries != 0;
@@ -1358,7 +1651,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     }
     /* The allocation the draw samples. */
     D3DKMT_HANDLE sampled = textured ? stage.texture->allocation : 0;
-    if (textured && stage.sampler.mip_filter) {
+    if (textured && stage.texture->levels > 1 && stage.sampler.mip_filter) {
         status = fill_mip_copy(device, stage.texture);
         if (FAILED(status)) return status;
         sampled = stage.texture->tiled.allocation;
@@ -1377,9 +1670,18 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         const float half_width = target->width * 0.5f, half_height = target->height * 0.5f;
         BYTE *out = lock.pData;
         for (UINT i = 0; i < submitted; ++i) {
-            const BYTE *in = vertex_data + (first +
-                (INT64)((UINT64)vertex_index(indices, index_size,
-                    sequence_position(type, window_first + i)) * stride));
+            const UINT index = vertex_index(indices,index_size,sequence_position(type,window_first+i));
+            UINT64 offset;
+            if (!vertex_offset(first,index,stride,used,vertex_data_bytes,&offset)) {
+                status = E_INVALIDARG;
+                break;
+            }
+            const BYTE *in = vertex_data + offset;
+            if (translated) {
+                pack_shader_inputs(&layout,in,(float *)(out+(size_t)i*vertex_bytes),
+                    !device->vertex_shader,half_width,half_height);
+                continue;
+            }
             float xyzrhw[4];
             D3DCOLOR color = 0xffffffffu; /* a vertex without a diffuse colour */
             memcpy(xyzrhw, in + position_offset, sizeof(xyzrhw));
@@ -1388,7 +1690,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
             if (!stage.color_diffuse) color |= 0x00ffffffu;
             if (!stage.alpha_diffuse) color |= 0xff000000u;
             const float w = xyzrhw[3] != 0.0f ? 1.0f / xyzrhw[3] : 1.0f;
-            const osvgpu_d3d9_clip_vertex vertex = {
+            osvgpu_d3d9_clip_vertex vertex = {
                 .position = {
                     ((xyzrhw[0] + 0.5f) / half_width - 1.0f) * w,
                     (1.0f - (xyzrhw[1] + 0.5f) / half_height) * w,
@@ -1399,6 +1701,29 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                     (color & 0xffu) / 255.0f, ((color >> 24) & 0xffu) / 255.0f,
                 },
             };
+            if (device->vertex_shader) {
+                memcpy(vertex.position, xyzrhw, sizeof(vertex.position));
+                INT reg = device->vertex_shader->constant;
+                if (reg >= 0)
+                    for (UINT c = 0; c < 4; ++c)
+                        vertex.position[c] *= device->vs_constants[reg][c];
+                /* Map clip coordinates into the D3D9 viewport and account
+                 * for its integer pixel centres. */
+                const D3DDDIARG_VIEWPORTINFO *vp = &device->viewport;
+                float width = vp->Width ? vp->Width : target->width;
+                float height = vp->Height ? vp->Height : target->height;
+                vertex.position[2] = vertex.position[2] * (device->z_range.MaxZ - device->z_range.MinZ)
+                    + vertex.position[3] * device->z_range.MinZ;
+                vertex.position[0] = (width * vertex.position[0] +
+                    (2.f * vp->X + width + 1.f - target->width) * vertex.position[3]) / target->width;
+                vertex.position[1] = (height * vertex.position[1] -
+                    (2.f * vp->Y + height + 1.f - target->height) * vertex.position[3]) / target->height;
+            }
+            if (!translated && device->pixel_shader) {
+                INT reg = device->pixel_shader->constant;
+                for (UINT c = 0; c < 4; ++c)
+                    vertex.color[c] = reg >= 0 ? device->ps_constants[reg][c] : 1.f;
+            }
             BYTE *to = out + (size_t)i * vertex_bytes;
             memcpy(to, &vertex, sizeof(vertex));
             if (general) {
@@ -1425,14 +1750,14 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                     memcpy(to + sizeof(osvgpu_d3d9_combiner_vertex), added,
                            sizeof(added));
                 }
-            } else if (textured) {
-                float coord[4];
-                memcpy(coord, in + coord_offset, 2 * sizeof(float));
-                coord[2] = stage.color_texture ? 1.0f : 0.0f;
+            } else if (varying_uv) {
+                float coord[4] = {0, 0, 0, 1};
+                if (coord_offset != UINT_MAX) memcpy(coord, in + coord_offset, uv_bytes);
+                if (!translated) coord[2] = stage.color_texture ? 1.0f : 0.0f;
                 /* The alpha of an X8R8G8B8 texel reads as one. */
                 /* Only an X8R8G8B8 texture has bytes that are not its alpha: a
                  * converted one holds the alpha its format reads as. */
-                coord[3] = stage.alpha_texture &&
+                if (!translated) coord[3] = stage.alpha_texture &&
                     stage.texture->format != D3DDDIFMT_X8R8G8B8 ? 1.0f : 0.0f;
                 memcpy(to + offsetof(osvgpu_d3d9_textured_vertex, coord), coord,
                        sizeof(coord));
@@ -1452,7 +1777,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     if (FAILED(status)) return status;
     if (FAILED(released)) return released;
 
-    osvgpu_d3d9_program *vs = textured ? &device->textured_vs : &device->vs;
+    osvgpu_d3d9_program *vs = varying_uv ? &device->textured_vs : &device->vs;
     osvgpu_d3d9_program *ps = textured ? &device->textured_ps : &device->ps;
     if (alpha_test) {
         vs = textured ? &device->alpha_textured_vs : &device->textured_vs;
@@ -1462,7 +1787,9 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         vs = combiner_vs;
         ps = combiner_ps;
     }
-    const UINT attributes = general ? (specular ? 5u : 4u) : textured ? 3u : 2u;
+    if (translated) vs = device->vertex_shader ? &device->vertex_shader->native : &device->pass_vs[layout.slots];
+    if (translated && device->pixel_shader) ps = &device->pixel_shader->native;
+    const UINT attributes = translated ? layout.slots : general ? (specular ? 5u : 4u) : varying_uv ? 3u : 2u;
     struct osvgpu_wddm_draw command = {
         .magic = OSVGPU_WDDM_COMMAND_MAGIC, .version = OSVGPU_WDDM_COMMAND_VERSION,
         .size = sizeof(command), .operation = OSVGPU_WDDM_COMMAND_DRAW,
@@ -1470,7 +1797,7 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         .vs_bytes = vs->code_bytes, .ps_bytes = ps->code_bytes,
         .vs_gprs = vs->gprs, .ps_gprs = ps->gprs,
         .width = target->width, .height = target->height, .pitch = target->pitch,
-        .format = target->wddm_format,
+        .format = state[D3DDDIRS_SRGBWRITEENABLE] ? OSVGPU_DXGI_FORMAT_BGRA8_SRGB : target->wddm_format,
         /* D3DPT_POINTLIST to D3DPT_TRIANGLESTRIP have the Direct3D 10 values. */
         .topology = type == D3DPT_TRIANGLEFAN ? D3DPT_TRIANGLELIST : type,
         .count = submitted, .instances = 1,
@@ -1482,6 +1809,13 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         },
         .blend = blend,
     };
+    if (depth && type>=D3DPT_TRIANGLELIST) {
+        float normalized;
+        memcpy(&normalized,&state[D3DDDIRS_DEPTHBIAS],sizeof(normalized));
+        const float units=d3d9_depth_bias_units(normalized,depth->format==D3DDDIFMT_D16);
+        memcpy(&command.depth_bias,&units,sizeof(units));
+        command.slope_scaled_depth_bias=state[D3DDDIRS_SLOPESCALEDEPTHBIAS];
+    }
     /* Entries past attribute_count have to stay zero. */
     for (UINT i = 2; i < attributes; ++i)
         command.attributes[i] = (struct osvgpu_draw_attribute){
@@ -1491,10 +1825,22 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
             .reg = attributes, .offset = plain_bytes,
             .format = DXGI_FORMAT_R32G32B32A32_FLOAT};
     /* Direct3D 9 names the winding it culls; clockwise is the front here. */
+    if (state[D3DDDIRS_FILLMODE] == D3DFILL_WIREFRAME) command.flags |= OSVGPU_DRAW_WIREFRAME;
     if (state[D3DDDIRS_CULLMODE] == D3DCULL_CCW) command.flags |= OSVGPU_DRAW_CULL_BACK;
     if (state[D3DDDIRS_CULLMODE] == D3DCULL_CW) command.flags |= OSVGPU_DRAW_CULL_FRONT;
-    const float scale[3] = {target->width * 0.5f, -(target->height * 0.5f), 1.0f};
-    const float offset[3] = {target->width * 0.5f, target->height * 0.5f, 0.0f};
+    float scale[3] = {target->width * 0.5f, -(target->height * 0.5f), 1.0f};
+    float offset[3] = {target->width * 0.5f, target->height * 0.5f, 0.0f};
+    if (translated && device->vertex_shader) {
+        const D3DDDIARG_VIEWPORTINFO *vp = &device->viewport;
+        if (vp->Width && vp->Height) {
+            scale[0] = (float)vp->Width * .5f;
+            scale[1] = -(float)vp->Height * .5f;
+        }
+        offset[0] = vp->X + scale[0] + .5f;
+        offset[1] = vp->Y - scale[1] + .5f;
+        scale[2] = device->z_range.MaxZ - device->z_range.MinZ;
+        offset[2] = device->z_range.MinZ;
+    }
     const float depth_max = 1.0f;
     memcpy(command.viewport_scale, scale, sizeof(scale));
     memcpy(command.viewport_offset, offset, sizeof(offset));
@@ -1530,16 +1876,21 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
         command.depth_control |= OSVGPU_DRAW_STENCIL_ENABLE;
         command.stencil = stencil;
     }
-    command.flags |= OSVGPU_DRAW_BATCHED_BACKING;
+    if (target_count==1) command.flags |= OSVGPU_DRAW_BATCHED_BACKING;
     command.pitch = target->tiled_pitch;
     const osvgpu_wddm_color_copy copy = {
         OSVGPU_WDDM_COMMAND_MAGIC, OSVGPU_WDDM_COMMAND_VERSION, sizeof(copy),
         OSVGPU_WDDM_COMMAND_COPY_COLOR, left, top, left, top, right - left, bottom - top,
     };
-    const D3DKMT_HANDLE copied[2] = {target->allocation, target->tiled.allocation};
-    target->submitted = target->tiled.submitted = TRUE;
-    status = submit_packet(device, &copy, sizeof(copy), copied, 2u, 2);
-    if (FAILED(status)) return status;
+    for (UINT i=0; i<target_count; ++i) {
+        osvgpu_d3d9_resource *color=i ? device->extra_targets[i-1] : target;
+        status=prepare_tiled_target(device,color);
+        if (FAILED(status)) return status;
+        const D3DKMT_HANDLE copied[]={color->allocation,color->tiled.allocation};
+        color->submitted=color->tiled.submitted=TRUE;
+        status=submit_packet(device,&copy,sizeof(copy),copied,2u,2);
+        if (FAILED(status)) return status;
+    }
     /* The linear target is last: the miniport copies the drawn rectangle to it.
      * A texture comes before it. */
     D3DKMT_HANDLE allocations[7] = {
@@ -1549,21 +1900,59 @@ static HRESULT draw_window(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
     UINT listed = 5;
     if (textured) allocations[listed++] = sampled;
     const UINT linear = listed;
-    allocations[listed++] = target->allocation;
+    if (target_count==1) allocations[listed++] = target->allocation;
     depth->submitted = TRUE;
     vs->buffer.submitted = ps->buffer.submitted = TRUE;
     device->vertices.submitted = TRUE;
-    return submit_draw(device, &command, &stage, 5, allocations,
-        (1u << 0) | (1u << linear) |
+    status = submit_draw(device, &command, &stage, 5, allocations,
+        1u | (target_count==1 ? 1u << linear : 0u) |
             (osvgpu_draw_writes_depth(&command) ? 1u << 4 : 0u), listed);
+    if (target_count==1) return status;
+    for (UINT i=0; i<target_count && SUCCEEDED(status); ++i) {
+        osvgpu_d3d9_resource *color=i ? device->extra_targets[i-1] : target;
+        const D3DKMT_HANDLE copied[]={color->tiled.allocation,color->allocation};
+        status=submit_packet(device,&copy,sizeof(copy),copied,2u,2);
+    }
+    return status;
 }
 
-static HRESULT draw_vertices(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
+static HRESULT draw_single(osvgpu_d3d9_device *device, D3DPRIMITIVETYPE type,
                              UINT primitives, INT64 vertex_zero,
                              const BYTE *indices, UINT index_size)
 {
-    return draw_window(device, type, primitives, vertex_zero, indices, index_size, 0, 0);
+    if (!device->vertex_shader && !device->pixel_shader && device->decl) {
+        BOOL position=FALSE,color=FALSE;
+        for (UINT i=0;i<device->decl->count;++i) {
+            const D3DDDIVERTEXELEMENT *e=&device->decl->elements[i];
+            if (e->Usage==D3DDECLUSAGE_POSITION && !e->UsageIndex) position=TRUE;
+            if (e->Usage==D3DDECLUSAGE_COLOR && !e->UsageIndex) color=TRUE;
+        }
+        const osvgpu_d3d9_resource *tex=find_resource(device,device->texture);
+        /* A missing texture referenced by stage one's colour operation terminates
+         * the cascade. Reuse the single-stage pipeline for this common case. */
+        const DWORD *second=device->extra_stage[0];
+        BOOL needs_texture=second[D3DDDITSS_COLOROP]==D3DTOP_MODULATE &&
+            (second[D3DDDITSS_COLORARG1]==D3DTA_TEXTURE || second[D3DDDITSS_COLORARG2]==D3DTA_TEXTURE);
+        if (!position && !(tex && tex->volume) && !device->states[D3DDDIRS_FOGENABLE] &&
+            !device->extra_textures[0] && needs_texture) {
+            DWORD saved=device->second_stage_operation;
+            device->second_stage_operation=D3DTOP_DISABLE;
+            HRESULT hr=draw_window(device,type,primitives,vertex_zero,indices,index_size,0,0,FALSE);
+            device->second_stage_operation=saved;
+            return hr;
+        }
+        if (position || (tex && tex->volume) || device->states[D3DDDIRS_FOGENABLE] || device->second_stage_operation!=D3DTOP_DISABLE) {
+            if (device->fixed_color!=color) {device->fixed_color=color;++device->shader_generation[0];}
+            HRESULT hr=fixed_shaders(device,position);
+            if (SUCCEEDED(hr)) hr=draw_window(device,type,primitives,vertex_zero,indices,index_size,0,0,FALSE);
+            device->vertex_shader=NULL;device->pixel_shader=NULL;
+            return hr;
+        }
+    }
+    return draw_window(device, type, primitives, vertex_zero, indices, index_size, 0, 0, FALSE);
 }
+
+#include "osvgpu_umd_d3d9_streams.inc"
 
 /* The older entry, which names the first vertex by number. The runtime uses it
  * for DrawPrimitiveUP. */
@@ -1574,14 +1963,14 @@ static HRESULT APIENTRY draw_primitive(HANDLE handle, const D3DDDIARG_DRAWPRIMIT
     const osvgpu_d3d9_device *device = handle;
     if (!device || !args) return E_INVALIDARG;
     return draw_vertices(handle, args->PrimitiveType, args->PrimitiveCount,
-                         (INT64)((UINT64)args->VStart * device->stream_stride), NULL, 0);
+                         (INT64)((UINT64)args->VStart * device->stream_stride), NULL, 0,args->VStart);
 }
 
 static HRESULT APIENTRY draw_primitive2(HANDLE handle, const D3DDDIARG_DRAWPRIMITIVE2 *args)
 {
     if (!handle || !args) return E_INVALIDARG;
     return draw_vertices(handle, args->PrimitiveType, args->PrimitiveCount,
-                         args->FirstVertexOffset, NULL, 0);
+                         args->FirstVertexOffset, NULL, 0,0);
 }
 
 static HRESULT APIENTRY draw_indexed_primitive2(
@@ -1598,7 +1987,7 @@ static HRESULT APIENTRY draw_indexed_primitive2(
         args->PrimitiveCount, index_size);
     return draw_vertices(handle, args->PrimitiveType, args->PrimitiveCount,
                          args->BaseVertexOffset,
-                         (const BYTE *)indices + args->StartIndexOffset, index_size);
+                         (const BYTE *)indices + args->StartIndexOffset, index_size,0);
 }
 
 static HRESULT APIENTRY set_indices(HANDLE handle, const D3DDDIARG_SETINDICES *args)
@@ -1653,5 +2042,5 @@ static HRESULT APIENTRY draw_indexed_primitive(HANDLE handle,
         return E_INVALIDARG;
     return draw_vertices(device, args->PrimitiveType, args->PrimitiveCount,
         (INT64)args->BaseVertexIndex * device->stream_stride,
-        indices + (UINT64)args->StartIndex * device->index_size, device->index_size);
+        indices + (UINT64)args->StartIndex * device->index_size, device->index_size,args->BaseVertexIndex);
 }

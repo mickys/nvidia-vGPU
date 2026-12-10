@@ -1,0 +1,19 @@
+schema = 1
+name = "vk-present-632"
+program = "vk_present_632.exe"
+profile = "vulkan-present-632"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "driver-code0"
+args = ["--clear-image"]
+expected_exit = 0
+timeout_s = 30
+risk = "kernel-submit"
+judged = ["^RESULT PASS path=clear-image-readback-GDI red_pixels=768$"]
+cards = [632]
+cold = false
+steps = []
+collectors = []

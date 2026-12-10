@@ -7,6 +7,7 @@ struct replay_section {
     BOOLEAN cpu_visible, resident, locked;
     UCHAR *backing;
     ULONG queue_handle;
+    ULONGLONG mapped_va, mapped_pages;
 };
 static struct replay_section sections[RTL_NUMBER_OF(trace_calls)];
 static ULONG section_count;
@@ -38,6 +39,30 @@ static ULONGLONG read64(const UCHAR *p, ULONG off)
     return value;
 }
 
+/* Sparse page-presence ledger for submission admission. Frame values are
+ * markers only: the replay never fetches or executes captured GPU commands. */
+static osvgpu_gpuva_space admission_space;
+
+static void mark_pages(ULONGLONG va, ULONGLONG pages, BOOLEAN present)
+{
+    while (pages) {
+        ULONGLONG base = va & ~(OSVGPU_GPUVA_REGION_BYTES - 1);
+        osvgpu_gpuva_region **region = osvgpu_gpuva_find(&admission_space, base);
+        ULONG first = (ULONG)((va - base) / PAGE_SIZE);
+        ULONG count = (ULONG)min(pages, OSVGPU_GPUVA_REGION_PAGES - first);
+        if (!*region && present) {
+            *region = calloc(1, sizeof(**region));
+            CHECK(*region);
+            (*region)->base = base;
+        }
+        if (*region)
+            for (ULONG i = first; i < first + count; ++i)
+                (*region)->frame[i] = present ? 1 : 0;
+        va += count * PAGE_SIZE;
+        pages -= count;
+    }
+}
+
 static const char *replay_paging(const struct trace_call *c, NTSTATUS *status)
 {
     const UCHAR *p = c->kmt_input;
@@ -66,6 +91,26 @@ static const char *replay_paging(const struct trace_call *c, NTSTATUS *status)
         *status = osvgpu_wddm_query_adapter_info(&adapter, &query);
         return NULL;
     }
+    if (!strcmp(c->kind, "QueryVideoMemoryInfo")) {
+        if (c->kmt_bytes < 52 || c->out_bytes < 48 || osvgpu_nvesc_get32(p, 48))
+            return "requires first physical adapter";
+        DXGK_QUERYSEGMENTIN4 input = {0};
+        DXGK_QUERYSEGMENTOUT4 out = {0};
+        DXGK_SEGMENTDESCRIPTOR4 segments[2] = {0};
+        DXGKARG_QUERYADAPTERINFO query = {.Type = DXGKQAITYPE_QUERYSEGMENT4,
+            .pInputData = &input, .InputDataSize = sizeof(input),
+            .pOutputData = &out, .OutputDataSize = sizeof(out)};
+        *status = osvgpu_wddm_query_adapter_info(&adapter, &query);
+        if (!NT_SUCCESS(*status) || out.NbSegment > RTL_NUMBER_OF(segments))
+            return "segment inventory unavailable";
+        out.pSegmentDescriptor = (BYTE *)segments;
+        *status = osvgpu_wddm_query_adapter_info(&adapter, &query);
+        printf("budget #%lu group=%lu guest_budget=0x%llx aperture_nonlocal=%u commit_limit=0x%llx\n",
+               c->number, osvgpu_nvesc_get32(p, 12), read64(c->out, 16),
+               segments[0].Flags.NonLocalBudgetGroup, segments[0].CommitLimit);
+        replay_source = "segment-query-model";
+        return NULL;
+    }
     replay_source = "paging-model";
     if (!strcmp(c->kind, "DestroyAllocation2")) {
         ULONG resource = osvgpu_nvesc_get32(p, 4);
@@ -74,6 +119,7 @@ static const char *replay_paging(const struct trace_call *c, NTSTATUS *status)
         BOOLEAN found = FALSE;
         for (ULONG i = 0; i < section_count; ++i)
             if (sections[i].resource == resource) {
+                mark_pages(sections[i].mapped_va, sections[i].mapped_pages, FALSE);
                 sections[i].handle = sections[i].resource = 0;
                 found = TRUE;
             }
@@ -197,6 +243,15 @@ static const char *replay_paging(const struct trace_call *c, NTSTATUS *status)
             ULONGLONG total = s->size / PAGE_SIZE;
             if (!s->resident || offset > total || pages > total - offset)
                 return NULL;
+            if (c->out_bytes < 96)
+                return "missing OS-selected map address";
+            ULONGLONG va = read64(c->out, 88);
+            if (!va || va >= OSVGPU_GPUVA_LIMIT || pages > (OSVGPU_GPUVA_LIMIT - va) / PAGE_SIZE)
+                return "map extent unavailable";
+            mark_pages(s->mapped_va, s->mapped_pages, FALSE);
+            s->mapped_va = va;
+            s->mapped_pages = pages;
+            mark_pages(va, pages, TRUE);
             printf("map #%lu requested_pages=%llu allocation_pages=%llu "
                    "guest_va=0x%llx pte_coverage=unobserved\n", c->number,
                    pages, total, c->out_bytes >= 96 ? read64(c->out, 88) : 0);

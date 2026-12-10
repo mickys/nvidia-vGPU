@@ -45,27 +45,6 @@ static void osvgpu_11_refuse(D3D10DDI_HDEVICE handle)
             }                                               \
     } while (0)
 
-static void APIENTRY osvgpu_11_set_srvs(D3D10DDI_HDEVICE device, UINT start,
-    UINT count, CONST D3D10DDI_HSHADERRESOURCEVIEW *views)
-{
-    OSVGPU_11_REACHED();
-    (void)start;
-    OSVGPU_11_REFUSE_BOUND(device, views, count);
-}
-static void APIENTRY osvgpu_11_set_samplers(D3D10DDI_HDEVICE device, UINT start,
-    UINT count, CONST D3D10DDI_HSAMPLER *samplers)
-{
-    OSVGPU_11_REACHED();
-    (void)start;
-    OSVGPU_11_REFUSE_BOUND(device, samplers, count);
-}
-static void APIENTRY osvgpu_11_set_constant_buffers(D3D10DDI_HDEVICE device,
-    UINT start, UINT count, CONST D3D10DDI_HRESOURCE *buffers)
-{
-    OSVGPU_11_REACHED();
-    (void)start;
-    OSVGPU_11_REFUSE_BOUND(device, buffers, count);
-}
 static void APIENTRY osvgpu_11_set_cs_uavs(D3D10DDI_HDEVICE device, UINT start,
     UINT count, CONST D3D11DDI_HUNORDEREDACCESSVIEW *views, CONST UINT *counts)
 {
@@ -104,32 +83,12 @@ static SIZE_T APIENTRY osvgpu_11_calc_shader_size(D3D10DDI_HDEVICE device,
 {
     /* The version token's program type 5 is compute. */
     if (code != NULL && (code[0] >> 16) == 5u) {
+        osvgpu_umd_device *d = osvgpu_device_from_handle(device);
+        if (d && d->public_compute) return sizeof(osvgpu_umd_shader);
         OSVGPU_11_REACHED();
         return sizeof(void *);
     }
     return osvgpu_calc_shader_size(device, code, signatures);
-}
-static SIZE_T APIENTRY osvgpu_11_calc_gs_stream_output(D3D10DDI_HDEVICE device,
-    CONST D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
-    CONST D3D10DDIARG_STAGE_IO_SIGNATURES *signatures)
-{
-    OSVGPU_11_REACHED();
-    (void)device;
-    (void)args;
-    (void)signatures;
-    return sizeof(void *);
-}
-static void APIENTRY osvgpu_11_create_gs_stream_output(D3D10DDI_HDEVICE device,
-    CONST D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
-    D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime_shader,
-    CONST D3D10DDIARG_STAGE_IO_SIGNATURES *signatures)
-{
-    OSVGPU_11_REACHED();
-    (void)args;
-    (void)shader;
-    (void)runtime_shader;
-    (void)signatures;
-    osvgpu_11_refuse(device);
 }
 static void APIENTRY osvgpu_11_create_compute(D3D10DDI_HDEVICE device,
     CONST UINT *code, D3D10DDI_HSHADER shader, D3D10DDI_HRTSHADER runtime_shader)
@@ -144,6 +103,8 @@ static void APIENTRY osvgpu_11_create_compute(D3D10DDI_HDEVICE device,
 /* Operations. */
 static void APIENTRY osvgpu_11_draw_auto(D3D10DDI_HDEVICE device)
 {
+    const osvgpu_umd_device *state = osvgpu_device_from_handle(device);
+    if (state && state->predicate_skip) return;
     OSVGPU_11_REACHED();
     osvgpu_11_refuse(device);
 }
@@ -162,6 +123,8 @@ static void APIENTRY osvgpu_11_resolve(D3D10DDI_HDEVICE device,
 static void APIENTRY osvgpu_11_dispatch(D3D10DDI_HDEVICE device, UINT x, UINT y,
     UINT z)
 {
+    const osvgpu_umd_device *state = osvgpu_device_from_handle(device);
+    if (state && state->predicate_skip) return;
     OSVGPU_11_REACHED();
     (void)x;
     (void)y;
@@ -171,6 +134,8 @@ static void APIENTRY osvgpu_11_dispatch(D3D10DDI_HDEVICE device, UINT x, UINT y,
 static void APIENTRY osvgpu_11_dispatch_indirect(D3D10DDI_HDEVICE device,
     D3D10DDI_HRESOURCE arguments, UINT offset)
 {
+    const osvgpu_umd_device *state = osvgpu_device_from_handle(device);
+    if (state && state->predicate_skip) return;
     OSVGPU_11_REACHED();
     (void)arguments;
     (void)offset;
@@ -180,6 +145,8 @@ static void APIENTRY osvgpu_11_copy_structure_count(D3D10DDI_HDEVICE device,
     D3D10DDI_HRESOURCE destination, UINT offset,
     D3D11DDI_HUNORDEREDACCESSVIEW view)
 {
+    const osvgpu_umd_device *state = osvgpu_device_from_handle(device);
+    if (state && state->predicate_skip) return;
     OSVGPU_11_REACHED();
     (void)destination;
     (void)offset;
@@ -285,7 +252,7 @@ static HRESULT APIENTRY osvgpu_11_recycle_create_command_list(
     (void)args;
     (void)list;
     (void)runtime_list;
-    return D3DDDIERR_DEVICEREMOVED;
+    return E_OUTOFMEMORY;
 }
 static HRESULT APIENTRY osvgpu_11_recycle_create_deferred_context(
     D3D10DDI_HDEVICE device, CONST D3D11DDIARG_CREATEDEFERREDCONTEXT *args)
@@ -293,7 +260,7 @@ static HRESULT APIENTRY osvgpu_11_recycle_create_deferred_context(
     OSVGPU_11_REACHED();
     (void)device;
     (void)args;
-    return D3DDDIERR_DEVICEREMOVED;
+    return E_OUTOFMEMORY;
 }
 #undef OSVGPU_11_REFUSE_BOUND
 
@@ -303,8 +270,6 @@ static void osvgpu_fill_11_stubs(D3D11DDI_DEVICEFUNCS *functions)
 #define OSVGPU_11_STUB(slot, stub) if (!functions->slot) functions->slot = stub
     OSVGPU_11_STUB(pfnDrawAuto, osvgpu_11_draw_auto);
     OSVGPU_11_STUB(pfnResourceResolveSubresource, osvgpu_11_resolve);
-    OSVGPU_11_STUB(pfnCalcPrivateGeometryShaderWithStreamOutput, osvgpu_11_calc_gs_stream_output);
-    OSVGPU_11_STUB(pfnCreateGeometryShaderWithStreamOutput, osvgpu_11_create_gs_stream_output);
     OSVGPU_11_STUB(pfnSetTextFilterSize, osvgpu_11_set_text_filter_size);
     OSVGPU_11_STUB(pfnCommandListExecute, osvgpu_11_command_list_execute);
     OSVGPU_11_STUB(pfnCheckDeferredContextHandleSizes, osvgpu_11_check_deferred_handle_sizes);
@@ -315,17 +280,12 @@ static void osvgpu_fill_11_stubs(D3D11DDI_DEVICEFUNCS *functions)
     OSVGPU_11_STUB(pfnCalcPrivateCommandListSize, osvgpu_11_calc_command_list_size);
     OSVGPU_11_STUB(pfnCreateCommandList, osvgpu_11_create_command_list);
     OSVGPU_11_STUB(pfnDestroyCommandList, osvgpu_11_destroy_command_list);
-    OSVGPU_11_STUB(pfnPsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
-    OSVGPU_11_STUB(pfnVsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnGsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnHsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnDsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnCsSetShaderWithIfaces, osvgpu_11_set_shader_with_ifaces);
     OSVGPU_11_STUB(pfnCreateComputeShader, osvgpu_11_create_compute);
     OSVGPU_11_STUB(pfnCsSetShader, osvgpu_11_set_shader);
-    OSVGPU_11_STUB(pfnCsSetShaderResources, osvgpu_11_set_srvs);
-    OSVGPU_11_STUB(pfnCsSetSamplers, osvgpu_11_set_samplers);
-    OSVGPU_11_STUB(pfnCsSetConstantBuffers, osvgpu_11_set_constant_buffers);
     OSVGPU_11_STUB(pfnCsSetUnorderedAccessViews, osvgpu_11_set_cs_uavs);
     OSVGPU_11_STUB(pfnDispatch, osvgpu_11_dispatch);
     OSVGPU_11_STUB(pfnDispatchIndirect, osvgpu_11_dispatch_indirect);

@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-fl11-trial"
+program = "dwm_fl11_631.exe"
+profile = "d3d11-fl11-trial"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["--require-fl11"]
+expected_exit = 0
+timeout_s = 150
+risk = "kernel-submit"
+judged = ["^RESULT feature-level=b000 device-DDI=", "^PASS DWM windowed flip setup$", "^PASS video device checks$"]
+cards = [631]
+cold = false
+steps = []
+collectors = []

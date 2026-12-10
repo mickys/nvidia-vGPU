@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-suite-640-a"
+program = "d3d11_suite_640.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["--group", "A"]
+expected_exit = 0
+timeout_s = 815
+risk = "user-mode"
+judged = ["^RESULT d3d11 suite group=A pass=25 fail=0 skip=0$"]
+cards = [640]
+cold = false
+steps = []
+collectors = []

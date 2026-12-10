@@ -1,0 +1,19 @@
+schema = 1
+name = "gl-suite-context"
+program = "gl_suite.exe"
+profile = "default"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = ["context"]
+expected_exit = 0
+timeout_s = 180
+risk = "user-mode"
+judged = ["^RESULT gl suite group=context pass=16 fail=0 skip=0$"]
+cards = [594]
+cold = false
+steps = []
+collectors = []

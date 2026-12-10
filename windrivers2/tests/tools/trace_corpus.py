@@ -34,7 +34,10 @@ def run(corpus, build, make, runner):
     logs = build / "trace-corpus"
     logs.mkdir(parents=True, exist_ok=True)
     binary = build / "test_wddm_virtual_trace_replay.exe"
-    failed = False
+    results = {}
+    failed = 0
+    summary = logs / "results.json"
+    summary.unlink(missing_ok=True)
     for case in cases:
         name = case.name.removesuffix(".inc.gz")
         data = gzip.decompress(case.read_bytes())
@@ -42,6 +45,11 @@ def run(corpus, build, make, runner):
         matched = mismatched = unavailable = 0
         override_file = corpus / (name + ".expected.json")
         overrides = json.loads(override_file.read_text()) if override_file.exists() else {}
+        changes_file = corpus / (name + ".expect-change")
+        changes = json.loads(changes_file.read_text()) if changes_file.exists() else {}
+        if not isinstance(changes, dict):
+            raise ValueError(f"{changes_file}: expected an object keyed by call number")
+        results[name] = {}
         if count:
             fixture = logs / (name + ".inc")
             fixture.write_bytes(data)
@@ -52,23 +60,37 @@ def run(corpus, build, make, runner):
             result = subprocess.run([*shlex.split(runner), str(binary)], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace")
             (logs / (name + ".log")).write_text(result.stdout)
-            rows = re.findall(r"^#(\d+) (\w+) guest=(0x\w+) replay=(\S+)(?: source=(\S+))?", result.stdout, re.M)
+            rows = re.findall(r"^#(\d+) (\w+) (?:guest|model)=(0x\w+) replay=(\S+)(?: source=(\S+))?", result.stdout, re.M)
             if len(rows) != count or "trace replay:" not in result.stdout or result.returncode not in (0, 1, 2):
                 raise ValueError(f"{name}: incomplete replay, see {logs / (name + '.log')}")
-            for number, _, guest, status, source in rows:
+            for number, kind, guest, status, source in rows:
+                if number in results[name]:
+                    raise ValueError(f"{name}: duplicate call #{number}")
+                results[name][number] = [kind, status, source]
                 if status == "unavailable" or source == "recorded-Windows":
                     unavailable += 1
                     continue
                 expected = overrides.pop(number, guest)
+                if number in changes:
+                    change = changes.pop(number)
+                    if (not isinstance(change, dict) or change.keys() != {"from", "to"}
+                            or change["from"] != expected or change["to"] == expected
+                            or not isinstance(change["to"], str)
+                            or not re.fullmatch(r"0x[0-9a-f]{8}", change["to"])):
+                        raise ValueError(f"{name} #{number}: invalid expect-change for {expected}")
+                    expected = change["to"]
                 if int(expected, 0) == int(status, 0):
                     matched += 1
                 else:
+                    print(f"FAIL {name} #{number} {kind} expected={expected} actual={status}", flush=True)
                     mismatched += 1
-        if overrides:
-            raise ValueError(f"{name}: unused expectations {sorted(overrides)}")
+        if overrides or changes:
+            raise ValueError(f"{name}: unused expectations {sorted(overrides.keys() | changes.keys())}")
         print(f"{name} calls={count} matched={matched} mismatched={mismatched} unreplayable={unavailable}", flush=True)
-        failed |= bool(mismatched)
-    return int(failed)
+        failed += bool(mismatched)
+    summary.write_text(json.dumps({"runs": results, "failed": failed}))
+    print(f"SUITE trace_corpus total={len(cases)} passed={len(cases)-failed} failed={failed}")
+    return int(bool(failed))
 
 
 if __name__ == "__main__":

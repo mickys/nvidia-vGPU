@@ -100,7 +100,8 @@
 typedef enum osvgpu_nvesc_result {
     OSVGPU_NVESC_REPLIED,
     OSVGPU_NVESC_MALFORMED,
-    OSVGPU_NVESC_UNSUPPORTED
+    OSVGPU_NVESC_UNSUPPORTED,
+    OSVGPU_NVESC_PRIVATE_NOT_SUPPORTED
 } osvgpu_nvesc_result;
 
 static inline uint32_t osvgpu_nvesc_get32(const uint8_t *packet, uint32_t offset)
@@ -121,6 +122,26 @@ static inline int osvgpu_nvesc_matches(const uint8_t *packet, uint32_t bytes)
     return packet != NULL && bytes >= 0x10u &&
            osvgpu_nvesc_get32(packet, 0) == OSVGPU_NVESC_MAGIC &&
            osvgpu_nvesc_get32(packet, 0x0c) == OSVGPU_NVESC_TAG;
+}
+
+/* The inline RM_ALLOC envelope seen for class 83de. Only inspect the
+ * bounded KMD copy. No parameter pointer or caller handle is dereferenced. */
+static inline uint32_t osvgpu_nvesc_media_alloc_class(const uint8_t *packet, uint32_t bytes)
+{
+    if (bytes < 0x48 || !osvgpu_nvesc_matches(packet, bytes) ||
+        osvgpu_nvesc_get32(packet, 4) != OSVGPU_NVESC_VERSION ||
+        osvgpu_nvesc_get32(packet, 8) != bytes ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_ALLOC ||
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_SIZE_OFFSET) != bytes - 0x48)
+        return 0;
+    const uint32_t cls = osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_CLASS_OFFSET);
+    switch (cls) {
+    case 0xc9b0: case 0xc9b7: case 0xc9d1: case 0xc9fa: /* Ada video engines */
+    case 0xa06c: case 0xc56f: /* channel group and GPFIFO */
+        return cls;
+    default:
+        return 0;
+    }
 }
 
 /* c03 partb605-m1/run-1/trace.log, escape #115: 539.72 asks to allocate GT200_DEBUGGER with the 12-byte
@@ -511,6 +532,51 @@ static inline osvgpu_nvesc_result osvgpu_nvesc_rm_reply(uint8_t *packet,
     return OSVGPU_NVESC_REPLIED;
 }
 
+#ifndef OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+#define OSVGPU_INTERNAL_NV_MGMT_ESCAPES 0
+#endif
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+static inline int osvgpu_nvesc_all_zero(const uint8_t *data, size_t bytes)
+{
+    for (size_t i = 0; i < bytes; ++i)
+        if (data[i])
+            return 0;
+    return 1;
+}
+#endif
+
+#define OSVGPU_NVESC_ROOT_ALLOC_BYTES 0x4cu
+#define OSVGPU_NVESC_ROOT_OBJECT_OFFSET 0x38u
+#define OSVGPU_NVESC_NV01_ROOT_CLIENT 0x41u
+
+static inline int osvgpu_nvesc_root_alloc_matches(const uint8_t *packet,
+    uint32_t bytes)
+{
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    /* Capture nvml664 #7: the NVDA envelope, then R535 NVOS62_PARAMETERS
+     * with zero root, parent and requested object, then a null NvHandle. */
+    return bytes == OSVGPU_NVESC_ROOT_ALLOC_BYTES &&
+        osvgpu_nvesc_matches(packet, bytes) &&
+        osvgpu_nvesc_get32(packet, 4) == OSVGPU_NVESC_VERSION &&
+        osvgpu_nvesc_get32(packet, 8) == bytes &&
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) == OSVGPU_NVESC_RM_ALLOC &&
+        osvgpu_nvesc_all_zero(packet + 0x14, OSVGPU_NVESC_ALLOC_CLASS_OFFSET - 0x14) &&
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_CLASS_OFFSET) == OSVGPU_NVESC_NV01_ROOT_CLIENT &&
+        osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ALLOC_SIZE_OFFSET) == sizeof(uint32_t) &&
+        osvgpu_nvesc_all_zero(packet + OSVGPU_NVESC_ALLOC_STATUS_OFFSET, 8);
+#else
+    (void)packet;
+    (void)bytes;
+    return 0;
+#endif
+}
+
+static inline void osvgpu_nvesc_root_alloc_reply(uint8_t *packet, uint32_t client)
+{
+    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_ROOT_OBJECT_OFFSET, client);
+    osvgpu_nvesc_put32(packet, OSVGPU_NVESC_ALLOC_STATUS_OFFSET, 0);
+}
+
 static inline osvgpu_nvesc_result osvgpu_nvesc_reply(uint8_t *packet,
     uint32_t bytes, uint64_t gpuva_floor, uint64_t gpuva_limit,
     const osvgpu_nvumd_geometry *geometry)
@@ -522,6 +588,13 @@ static inline osvgpu_nvesc_result osvgpu_nvesc_reply(uint8_t *packet,
         return OSVGPU_NVESC_MALFORMED;
 
     switch (osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET)) {
+#if OSVGPU_INTERNAL_NV_MGMT_ESCAPES
+    case 0x07000002u:
+        /* c01 gfx665 #7: no documented reply field in this private packet. */
+        if (bytes == 0x238 && osvgpu_nvesc_all_zero(packet + 0x14, bytes - 0x14))
+            return OSVGPU_NVESC_PRIVATE_NOT_SUPPORTED;
+        return OSVGPU_NVESC_UNSUPPORTED;
+#endif
     case OSVGPU_NVESC_RM_CONTROL:
         return osvgpu_nvesc_rm_reply(packet, bytes, geometry);
     case OSVGPU_NVESC_UVA_RANGE:

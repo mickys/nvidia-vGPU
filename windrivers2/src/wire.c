@@ -2225,15 +2225,15 @@ int osvgpu_encode_c997_tiled_color_clear(
         bytes, format, NULL, rgba, push, capacity, written);
 }
 
-static int encode_4x_color_clear(
+static int encode_msaa_color_clear(
     uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
-    uint32_t bytes, uint32_t format, const int32_t rect[4], const uint32_t rgba[4], uint32_t *push,
+    uint32_t bytes, uint32_t format, uint32_t samples, const int32_t rect[4], const uint32_t rgba[4], uint32_t *push,
     size_t capacity, size_t *written)
 {
     struct osvgpu_mip_layout layout;
     if (written) *written = 0;
     if (!gpu_va || (gpu_va & 511u) ||
-        osvgpu_rgba8_4x_layout_make(width, height, &layout) ||
+        osvgpu_color_msaa_layout_make(format, width, height, samples, &layout) ||
         layout.levels[0].row_bytes != pitch || bytes < layout.bytes ||
         bytes > OSVGPU_RESOURCE_MAX_BYTES || gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
         bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - gpu_va)
@@ -2243,7 +2243,7 @@ static int encode_4x_color_clear(
      * storage, while surface clip and clear rectangle use logical pixels. */
     return encode_color_clear_rect(gpu_va, pitch, width, height,
         osvgpu_color_target_format(format),
-        layout.texel_bytes, layout.bytes, 2, layout.levels[0].height,
+        layout.texel_bytes, layout.bytes, osvgpu_c997_msaa_mode(samples), layout.levels[0].height,
         rect, rgba, push, capacity, written);
 }
 
@@ -2252,8 +2252,20 @@ int osvgpu_encode_c997_rgba8_4x_clear_rect(
     uint32_t bytes, const int32_t rect[4], const uint32_t rgba[4], uint32_t *push,
     size_t capacity, size_t *written)
 {
-    return encode_4x_color_clear(gpu_va, pitch, width, height, bytes,
-        OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, rect, rgba, push, capacity, written);
+    return encode_msaa_color_clear(gpu_va, pitch, width, height, bytes,
+        OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM, 4, rect, rgba, push, capacity, written);
+}
+
+int osvgpu_encode_c997_msaa_color_clear(
+    uint64_t gpu_va, uint32_t pitch, uint32_t width, uint32_t height,
+    uint32_t bytes, uint32_t format, uint32_t samples, const uint32_t rgba[4],
+    uint32_t *push, size_t capacity, size_t *written)
+{
+    if (written) *written = 0;
+    if (!osvgpu_4x_color_format(format) || (samples == 8 && !OSVGPU_INTERNAL_D3D_MSAA_EXTENDED))
+        return OSVGPU_ERR_ARGUMENT;
+    return encode_msaa_color_clear(gpu_va, pitch, width, height, bytes,
+        format, samples, NULL, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_c997_4x_color_clear(
@@ -2261,10 +2273,8 @@ int osvgpu_encode_c997_4x_color_clear(
     uint32_t bytes, uint32_t format, const uint32_t rgba[4], uint32_t *push,
     size_t capacity, size_t *written)
 {
-    if (written) *written = 0;
-    if (!osvgpu_4x_color_format(format)) return OSVGPU_ERR_ARGUMENT;
-    return encode_4x_color_clear(gpu_va, pitch, width, height, bytes,
-        format, NULL, rgba, push, capacity, written);
+    return osvgpu_encode_c997_msaa_color_clear(gpu_va, pitch, width, height, bytes,
+        format, 4, rgba, push, capacity, written);
 }
 
 int osvgpu_encode_c997_rgba8_4x_clear(

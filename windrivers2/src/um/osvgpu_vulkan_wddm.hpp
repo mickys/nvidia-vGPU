@@ -401,6 +401,7 @@ struct osvgpu_wddm_probe_state {
     bool large_render_target;
     bool optimal_color_copy, optimal_color_blit, optimal_color_formats, optimal_color_sampled;
     uint32_t optimal_color_target_bits;
+    bool vertex_index_draw, sampled_d16;
     bool copy_pitch128, spirv_attachment_work, spirv_graphics_uniform, spirv_depth_draw;
     bool spirv_depth_uniform_draw, spirv_depth_bias;
     bool spirv_compute_store, spirv_compute_grid, spirv_compute_static_store, spirv_compute_tiles;
@@ -1048,8 +1049,12 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
     const osvgpu_spirv_raster_state *raster = nullptr,
     const osvgpu_spirv_output_state *output = nullptr,
     osvgpu_wddm_spirv_instance_draw instance = {}, D3DKMT_HANDLE draw_ids = 0,
-    const osvgpu_submission_textures *textures = nullptr)
+    const osvgpu_submission_textures *textures = nullptr,
+    D3DKMT_HANDLE depth = 0, uint32_t depth_control = 0)
 {
+    if (depth && (!state.sampled_d16 || !textures || !output || !raster ||
+            instance.vertex_bytes || index_buffer || packet.instances != 1))
+        return STATUS_NOT_SUPPORTED;
     if (textures && (!state.spirv_sampled || !attachment_work ||
             !packet.draw.state.vertex_count || !textures->texture_count ||
             textures->texture_count > OSVGPU_SPIRV_SAMPLED_TEXTURES ||
@@ -1101,9 +1106,9 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
         packet.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_UNIFORM_DRAW;
         packet.draw.size = sizeof(draw);
         draw.work = {packet, index_buffer ? index : osvgpu_spirv_index_binding{}};
-        draw.draw_refs = index_buffer ? indexed_refs : 4;
+        draw.draw_refs = depth ? 5 : index_buffer ? indexed_refs : 4;
         D3DKMT_HANDLE handles[OSVGPU_SPIRV_SAMPLED_MAX_REFS] = {
-            color, vertex_program, fragment_program, vertex_buffer, index_buffer,
+            color, vertex_program, fragment_program, vertex_buffer, depth ? depth : index_buffer,
         };
         UINT count = draw.draw_refs;
         for (unsigned stage = 0; uniform && stage < 2; ++stage) {
@@ -1143,8 +1148,12 @@ static inline NTSTATUS osvgpu_submit_wddm_spirv_render_pass(osvgpu_wddm_probe_st
             }
             for (uint32_t i = 0; i < textures->sampler_count; ++i)
                 sampled.sampled.samplers[i] = textures->samplers[i];
-            return osvgpu_submit_wddm_packet(state, calls, &sampled, sizeof(sampled),
-                handles, count, 0);
+            if (depth) {
+                sampled.sampled.state |= OSVGPU_SPIRV_SAMPLED_D16;
+                sampled.sampled.reserved = depth_control;
+            }
+            return osvgpu_submit_wddm_packet_mask(state, calls, &sampled, sizeof(sampled),
+                handles, count, 1u | ((depth_control & OSVGPU_DRAW_DEPTH_WRITE) ? (1u << 4) : 0u));
         }
         if (output) {
             osvgpu_wddm_spirv_output_draw widest{{draw, *raster}, *output};
@@ -1315,6 +1324,8 @@ static inline NTSTATUS osvgpu_open_wddm_transfer_queue(LUID luid,
     state.integer_sampled = (info.features3 & OSVGPU_UMD_FEATURE3_INTEGER_SAMPLED) != 0;
     state.packed_float_sampled = (info.features3 & OSVGPU_UMD_FEATURE3_PACKED_FLOAT_SAMPLED) != 0;
     state.optimal_color_sampled = (info.reserved & OSVGPU_UMD_FEATURE2_SPIRV_OPTIMAL_SAMPLED) != 0;
+    state.sampled_d16 = (info.reserved & OSVGPU_UMD_FEATURE2_SAMPLED_D16) != 0;
+    state.vertex_index_draw = (info.features3 & OSVGPU_UMD_FEATURE3_VERTEX_INDEX_DRAW) != 0;
     state.optimal_color_target_bits = info.features3 &
         (OSVGPU_UMD_FEATURE3_OPTIMAL_RGBA8_TARGET | OSVGPU_UMD_FEATURE3_OPTIMAL_16BIT_TARGET |
          OSVGPU_UMD_FEATURE3_OPTIMAL_32BIT_TARGET | OSVGPU_UMD_FEATURE3_OPTIMAL_PACKED_TARGET);

@@ -2,6 +2,34 @@
 
 #if OSVGPU_INTERNAL_GPUMMU
 #include "c6_virtual_host.inc"
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+static struct { MDL mdl; PFN_NUMBER pfns[16384]; } scope_mdl[2];
+static UINT scope_next_mdl;
+static UCHAR scope_pages[2][64u << 20];
+static PMDL scope_allocate_pages(ULONG bytes)
+{
+    CHECK(bytes == sizeof(scope_pages[0]) && scope_next_mdl < 2);
+    UINT n = scope_next_mdl++;
+    scope_mdl[n].mdl.ByteCount = bytes;
+    scope_mdl[n].mdl.MappedSystemVa = scope_pages[n];
+    for (ULONG i = 0; i < RTL_NUMBER_OF(scope_mdl[n].pfns); ++i)
+        scope_mdl[n].pfns[i] = 0x10000 + n * 16384 + i;
+    return &scope_mdl[n].mdl;
+}
+#define PsGetCurrentThreadId() ((HANDLE)1)
+#define IoAllocateMdl(...) (ExitProcess(1), (PMDL)0)
+#define MmProbeAndLockPages(...) ExitProcess(1)
+#define IoFreeMdl(...) ExitProcess(1)
+#define MmUnlockPages(...) ExitProcess(1)
+#undef MmGetSystemAddressForMdlSafe
+#define MmGetSystemAddressForMdlSafe(mdl, ...) ((mdl)->MappedSystemVa)
+#define MmAllocatePagesForMdl(low, high, skip, bytes) scope_allocate_pages(bytes)
+#define MmMapLockedPagesSpecifyCache(mdl, ...) ((mdl)->MappedSystemVa)
+#define MmUnmapLockedPages(addr, m) CHECK((addr) == scope_pages[1] && (m) == &scope_mdl[1].mdl)
+#define MmFreePagesFromMdl(m) CHECK((m) == &scope_mdl[1].mdl)
+#undef ExFreePool
+#define ExFreePool(p) CHECK((p) == &scope_mdl[1].mdl)
+#endif
 /* The registry traces of the virtual submission cases, as last written. */
 static struct { PCWSTR name; ULONGLONG value; } host_traces[128];
 static ULONG host_trace_count;
@@ -26,7 +54,7 @@ static void osvgpu_wddm_record_qword(PCWSTR name,ULONGLONG value)
     if (virtual_host) {
         /* The miniport's writer drops a value above PASSIVE_LEVEL, which a
          * fast mutex and a spin lock both are. */
-#ifdef OSVGPU_TRACE_FIXTURE
+#if defined(OSVGPU_TRACE_FIXTURE) || defined(OSVGPU_TEST_ALLOC_SCOPE) || defined(OSVGPU_TEST_CHURN)
         if (mutex_depth || locks)
             return;
 #endif
@@ -463,6 +491,8 @@ static NTSTATUS osvgpu_wddm_setup_twod(osvgpu_wddm_adapter *a)
 #define GetExceptionCode() STATUS_UNSUCCESSFUL
 #undef PsGetCurrentProcessId
 #define PsGetCurrentProcessId() ((HANDLE)0)
+#undef PsGetCurrentThreadId
+#define PsGetCurrentThreadId() ((HANDLE)0)
 static void osvgpu_wddm_record_qai(ULONG sequence, PCWSTR name, ULONGLONG value)
 {
     (void)sequence;
@@ -500,13 +530,15 @@ static VOID osvgpu_wddm_release_resource_handle(
 #undef RtlCompareMemory
 #define RtlCompareMemory(a, b, size) (memcmp((a), (b), (size)) ? 0u : (size))
 #endif
-#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
-/* Probe the registered user range and inject faults into the real SEH handler. */
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER || OSVGPU_INTERNAL_NV_MGMT_ESCAPES
 #ifndef ExGetPreviousMode
 #define OSVGPU_TEST_NVUMD_CALLER_MODE 1
 static KPROCESSOR_MODE nvumd_caller_mode = UserMode;
 #define ExGetPreviousMode() nvumd_caller_mode
 #endif
+#endif
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+/* Probe the registered user range and inject faults into the real SEH handler. */
 #undef MM_HIGHEST_USER_ADDRESS
 #define MM_HIGHEST_USER_ADDRESS ((PVOID)(ULONG_PTR)0x7ffffffeffffull)
 static UCHAR *nvumd_user;          /* the registered user buffer */
@@ -543,12 +575,24 @@ static PMDL replay_nvumd_mdl(VOID *user, ULONG bytes)
 static KDEFERRED_ROUTINE osvgpu_wddm_completion_kick_dpc;
 #if OSVGPU_INTERNAL_GPUMMU
 #define MmFreeContiguousMemory host_free_page
+#ifndef OSVGPU_TEST_CHURN
 /* A virtual channel has no compute aliases. */
 static NTSTATUS osvgpu_wddm_drop_compute_alias(osvgpu_wddm_adapter *a,
     osvgpu_wddm_allocation *allocation)
-{ (void)a; (void)allocation; CHECK(FALSE); return STATUS_UNSUCCESSFUL; }
+{
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+    if (allocation->nvumd) return STATUS_SUCCESS;
+#endif
+    (void)a; (void)allocation; CHECK(FALSE); return STATUS_UNSUCCESSFUL;
+}
 static void osvgpu_wddm_detach_compute_owner(osvgpu_wddm_allocation *allocation)
-{ (void)allocation; CHECK(FALSE); }
+{
+#ifdef OSVGPU_TEST_ALLOC_SCOPE
+    if (allocation->nvumd) return;
+#endif
+    (void)allocation; CHECK(FALSE);
+}
+#endif
 #endif
 /* The replay does not check the tag record (card #255). */
 #if OSVGPU_DIAGNOSTIC_VA_DRAIN_TAG

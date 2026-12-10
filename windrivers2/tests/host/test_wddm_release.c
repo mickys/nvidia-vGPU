@@ -165,6 +165,24 @@ static void test_release_stamp_includes_actual_tokens(void)
     free(record);
 }
 
+static void test_vulkan_adapter_manifest_registration(void)
+{
+    char *inf = ctest_read_file("src/kmd/osvgpu-wddm.inf", NULL);
+    CHECK(strstr(inf, "\n[OsVgpu_Install]\nFeatureScore=F9\n"
+                     "CopyFiles=OsVgpu.Files,OsVgpuUmd.Files\n"
+                     "AddReg=OsVgpu.Software\nDelReg=OsVgpu.ObsoleteSoftware\n"));
+    CHECK(strstr(inf, "\nOsVgpuUmd.Files=13\n"));
+    CHECK(strstr(inf, "\n[OsVgpuUmd.Files]\nosvgpu-wddm-umd.dll\n"
+                     "osvgpu-vulkan-icd.dll\nosvgpu-vulkan-x64.json\n"));
+    CHECK(strstr(inf, "\n[OsVgpu.Software]\n"
+                     "; The Windows Vulkan loader queries REG_MULTI_SZ first.\n"
+                     "HKR,,VulkanDriverName,%REG_MULTI_SZ%,\"%13%\\osvgpu-vulkan-x64.json\"\n"));
+    CHECK(strstr(inf, "\nREG_MULTI_SZ=0x00010000\n"));
+    CHECK(strstr(inf, "\n[OsVgpu.ObsoleteSoftware]\nHKR,,UserModeDriverNameWoW\n"
+                     "HKR,,VulkanDriverNameWow\n"));
+    free(inf);
+}
+
 int main(int argc, char **argv)
 {
     const char *name = program_name(argv[0]);
@@ -173,6 +191,7 @@ int main(int argc, char **argv)
     if (!strcmp(name, "capture-compiler"))
         return capture_words(argc, argv);
     const ctest_case cases[] = {
+        {"test_vulkan_adapter_manifest_registration", test_vulkan_adapter_manifest_registration, 0},
         {"test_caller_relative_paths_and_executable", retired_release_wrapper, 0},
         {"test_tool_lookup_through_directory_symlink", retired_release_wrapper, 0},
         {"test_defaults_and_unrelated_option", retired_release_wrapper, 0},

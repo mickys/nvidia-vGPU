@@ -9,6 +9,9 @@ static struct {
     BYTE *pages;
     int pages_committed_at_dealloc;
     UINT allocation_version;
+    HANDLE created_resource, released_resource;
+    UINT released_allocations;
+    osvgpu_umd_resource_desc private_layout, allocation_layout;
 } resource_mock;
 static BOOL pages_committed(const void *p)
 {
@@ -84,21 +87,35 @@ static HRESULT APIENTRY k_resident(HANDLE d, D3DDDI_MAKERESIDENT *a)
 static HRESULT APIENTRY c_alloc(D3D12DDI_HRTDEVICE d, D3D12DDICB_ALLOCATE_0022 *a)
 {
     (void)d;
-    const osvgpu_umd_resource_desc *desc = a->pAllocationInfo->pPrivateDriverData;
-    resource_mock.pages = (BYTE *)(ULONG_PTR)desc->user_address;
-    resource_mock.allocation_version = desc->version;
+    resource_mock.created_resource = a->hResource;
+    const BOOL primary = a->pAllocationInfo->Flags & D3D12DDI_ALLOCATION_INFO_FLAGS_0022_PRIMARY;
+    if (primary) {
+        const osvgpu_umd_standard_desc *desc = a->pAllocationInfo->pPrivateDriverData;
+        if (!a->hResource || desc->magic != OSVGPU_WDDM_PRIMARY_MAGIC ||
+            desc->format != DXGI_FORMAT_B8G8R8A8_UNORM)
+            return E_INVALIDARG;
+        resource_mock.pages = NULL;
+    } else {
+        const osvgpu_umd_resource_desc *desc = a->pAllocationInfo->pPrivateDriverData;
+        if (a->pPrivateDriverData && a->PrivateDriverDataSize == sizeof(*desc))
+            memcpy(&resource_mock.private_layout, a->pPrivateDriverData, sizeof(*desc));
+        resource_mock.allocation_layout = *desc;
+        resource_mock.pages = (BYTE *)(ULONG_PTR)desc->user_address;
+        resource_mock.allocation_version = desc->version;
+    }
     if (resource_mock.fail == F_ALLOC)
         return E_INVALIDARG;
     if (resource_mock.fail == F_ALLOC_REMOVED)
         return D3DDDIERR_DEVICEREMOVED;
-    a->pAllocationInfo->hAllocation = 0x700;
+    a->pAllocationInfo->hAllocation = primary ? 0x701 : 0x700;
     ++resource_mock.allocs;
     return S_OK;
 }
 static HRESULT APIENTRY c_dealloc(D3D12DDI_HRTDEVICE d, const D3D12DDICB_DEALLOCATE_0022 *a)
 {
     (void)d;
-    (void)a;
+    resource_mock.released_resource = a->hResource;
+    resource_mock.released_allocations = a->NumAllocations;
     resource_mock.pages_committed_at_dealloc = pages_committed(resource_mock.pages);
     if (resource_mock.fail == F_DEALLOC)
         return E_FAIL;
@@ -126,6 +143,49 @@ static void reset_resource_mock(int fail)
     resource_device = (struct osvgpu_d3d12_device){.magic = OSVGPU_D3D12_DEVICE_MAGIC, .runtime_device = (HANDLE)0x10, .kernel = &resource_kernel, .core = &resource_core};
     resource_handle.pDrvPrivate = &resource_device;
     osvgpu_d3d12_wait_ms = 20;
+}
+/* Replay the two heap requests from the ImGui backend through the runtime table. */
+static int check_imgui_heaps_and_constants(void)
+{
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    osvgpu_d3d12_fill_core(&table);
+    reset_resource_mock(F_NONE);
+    for (UINT visible = 0; visible <= 1; ++visible) {
+        D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 args = {
+            .Type = visible ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV : D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV,
+            .Flags = visible ? D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : 0,
+            .NumDescriptors = visible ? 64 : 2, .NodeMask = 1};
+        SIZE_T size = table.pfnCalcPrivateDescriptorHeapSize(resource_handle, &args);
+        CHECK(size == sizeof(struct osvgpu_d3d12_descriptor_heap));
+        D3D12DDI_HDESCRIPTORHEAP heap = {calloc(1, size)};
+        CHECK(heap.pDrvPrivate && table.pfnCreateDescriptorHeap(resource_handle, &args, heap) == S_OK);
+        CHECK(table.pfnGetDescriptorSizeInBytes(resource_handle, args.Type) == 32);
+        CHECK(table.pfnGetCPUDescriptorHandleForHeapStart(resource_handle, heap).ptr);
+        CHECK(!!table.pfnGetGPUDescriptorHandleForHeapStart(resource_handle, heap).ptr == visible);
+        table.pfnDestroyDescriptorHeap(resource_handle, heap);
+        free(heap.pDrvPrivate);
+    }
+    struct osvgpu_d3d12_list list = {.magic = OSVGPU_D3D12_LIST_MAGIC, .recording = TRUE,
+        .device = &resource_device};
+    D3D12DDI_HCOMMANDLIST handle = {&list};
+    UINT matrix[16] = {0};
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 0x3f800000;
+    osvgpu_d3d12_list_SetGraphicsRoot32BitConstants(handle, 0, 16, matrix, 0);
+    struct osvgpu_d3d12_heap_backing *first = osvgpu_d3d12_snapshot_constants(&list, list.graphics_constants[0]);
+    CHECK(first && !memcmp(first->memory, matrix, sizeof(matrix)));
+    CHECK(first == osvgpu_d3d12_snapshot_constants(&list, list.graphics_constants[0]));
+    osvgpu_d3d12_list_SetGraphicsRoot32BitConstant(handle, 0, 0, 5);
+    struct osvgpu_d3d12_heap_backing *second = osvgpu_d3d12_snapshot_constants(&list, list.graphics_constants[0]);
+    CHECK(second && second != first && ((UINT *)second->memory)[5] == 0 &&
+          ((UINT *)first->memory)[5] == matrix[5]);
+    list.count = 1;
+    list.words[0] = 123;
+    CHECK(osvgpu_d3d12_seal_chunk(&list) && !list.count && list.chunks->words[0] == 123);
+    list.words[0] = 321;
+    CHECK(list.chunks->words[0] == 123);
+    osvgpu_d3d12_discard_chunks(&list);
+    CHECK(!list.snapshots && !list.chunks && resource_mock.allocs == resource_mock.deallocs);
+    return 0;
 }
 static D3D12DDIARG_CREATEHEAP_0001 heap_args(UINT64 bytes, D3D12DDI_CPU_PAGE_PROPERTY cpu)
 {
@@ -155,6 +215,51 @@ static void destroy_resource(struct osvgpu_d3d12_heap *heap, struct osvgpu_d3d12
 {
     osvgpu_d3d12_destroy_heap_resource(resource_handle, (D3D12DDI_HHEAP){heap}, (D3D12DDI_HRESOURCE){res});
 }
+static int check_shared_bgra(void)
+{
+    reset_resource_mock(F_NONE);
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    osvgpu_d3d12_fill_core(&table);
+    D3D12DDIARG_CREATERESOURCE_0003 texture = tex_args(65, 17, NULL);
+    texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture.Flags = D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS |
+        D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE;
+    D3D12DDIARG_CREATEHEAP_0001 desc = heap_args(UINT64_MAX, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    struct osvgpu_d3d12_heap heap = {0}, other_heap = {0};
+    struct osvgpu_d3d12_resource res = {0}, other = {0};
+    const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session = {0};
+    D3D12DDI_HRTRESOURCE creator = {(HANDLE)0x111}, opener = {(HANDLE)0x222};
+    HRESULT status = table.pfnCreateHeapAndResource(resource_handle, &desc,
+        (D3D12DDI_HHEAP){&heap}, creator, &texture, NULL, session, (D3D12DDI_HRESOURCE){&res});
+    if (!OSVGPU_INTERNAL_INTEROP_BACKING) {
+        CHECK(FAILED(status) && !resource_mock.allocs);
+        return 0;
+    }
+    CHECK(status == S_OK && resource_mock.created_resource == creator.handle);
+    const osvgpu_umd_resource_desc *priv = &resource_mock.private_layout;
+    CHECK(!resource_mock.pages && !memcmp(priv, &resource_mock.allocation_layout, sizeof(*priv)) &&
+        priv->width == 65 && priv->height == 17 && priv->pitch == 512 &&
+        priv->format == DXGI_FORMAT_B8G8R8A8_UNORM && priv->allocation_bytes == 65536);
+    D3DDDI_OPENALLOCATIONINFO allocation = {.hAllocation = 0x701,
+        .pPrivateDriverData = &resource_mock.allocation_layout, .PrivateDriverDataSize = sizeof(*priv)};
+    D3D12DDIARG_OPENHEAP_0003 open = {.NumAllocations = 1, .pOpenAllocationInfo = &allocation,
+        .hKMResource = {0x601}, .pPrivateDriverData = &resource_mock.private_layout,
+        .PrivateDriverDataSize = sizeof(*priv)};
+    D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes = table.pfnCalcPrivateOpenedHeapAndResourceSizes(
+        resource_handle, &open, session);
+    CHECK(sizes.Heap == sizeof(heap) && sizes.Resource == sizeof(res));
+    CHECK(table.pfnOpenHeapAndResource(resource_handle, &open, (D3D12DDI_HHEAP){&other_heap},
+        opener, session, (D3D12DDI_HRESOURCE){&other}) == S_OK);
+    CHECK(other.width == 65 && other.pitch == 512 && other.backing->allocation == 0x701 &&
+        other.backing != res.backing && resource_mock.allocs == 1 && resource_mock.maps == 2);
+    destroy_resource(&heap, &res);
+    CHECK(resource_mock.released_resource == creator.handle && !resource_mock.released_allocations);
+    destroy_resource(&other_heap, &other);
+    CHECK(resource_mock.released_resource == opener.handle && !resource_mock.released_allocations &&
+        resource_mock.deallocs == 2 && resource_mock.frees == 2);
+    return 0;
+}
+
 static int retained_count(void)
 {
     int count = 0;
@@ -179,10 +284,10 @@ static int check_committed_buffers(void)
         HRESULT status;
     } cases[] = {
         {F_NONE, S_OK},
-        {F_ALLOC, E_OUTOFMEMORY},
-        {F_PQ, E_OUTOFMEMORY},
-        {F_RESERVE, E_OUTOFMEMORY},
-        {F_MAP, E_OUTOFMEMORY},
+        {F_ALLOC, E_INVALIDARG},
+        {F_PQ, E_INVALIDARG},
+        {F_RESERVE, E_INVALIDARG},
+        {F_MAP, E_INVALIDARG},
         {F_RESIDENT, E_OUTOFMEMORY},
         {F_RESIDENT_PENDING_TIMEOUT, D3DDDIERR_DEVICEREMOVED},
         {F_MAP_REMOVED, D3DDDIERR_DEVICEREMOVED},
@@ -313,15 +418,195 @@ static int check_buffer_flags(void)
             D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS | refused[i];
         osvgpu_d3d12_check_allocation_info(resource_handle, &buffer, 0, 65536, 1, &info);
         CHECK(info.ResourceDataSize == ~(UINT64)0);
-        CHECK(create_resource(&heap, &h, &buffer, &r) == E_OUTOFMEMORY);
+        CHECK(create_resource(&heap, &h, &buffer, &r) == E_NOTIMPL);
         CHECK(!h.backing && !r.backing);
     }
     return 0;
 }
 
+static int check_swap_resources(void)
+{
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    osvgpu_d3d12_fill_core(&table);
+    reset_resource_mock(F_NONE);
+    D3D12DDIARG_CREATEHEAP_0001 props = heap_args(UINT64_MAX, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    props.Flags = D3D12DDI_HEAP_FLAG_PRIMARY;
+    D3D12DDIARG_CREATERESOURCE_0003 texture = tex_args(640, 480, NULL);
+    texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texture.Layout = D3D12DDI_TL_ROW_MAJOR;
+    struct osvgpu_d3d12_heap heap;
+    struct osvgpu_d3d12_resource resource;
+    const D3D12DDI_HHEAP heap_handle = {&heap};
+    const D3D12DDI_HRESOURCE resource_handle_ddi = {&resource};
+    const D3D12DDI_HRTRESOURCE runtime = {(HANDLE)1};
+    const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session = {0};
+    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 commands;
+    CHECK(osvgpu_d3d12_init_table((D3D12DDI_HADAPTER){0}, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+        &commands, sizeof(commands), (D3D12DDI_HRTTABLE){0}) == S_OK);
+    struct osvgpu_d3d12_list list = {.magic = OSVGPU_D3D12_LIST_MAGIC, .device = &resource_device,
+        .queue_class = D3D12DDI_COMMAND_QUEUE_FLAG_3D, .recording = TRUE};
+    struct osvgpu_d3d12_queue queue = {.magic = OSVGPU_D3D12_QUEUE_MAGIC, .device = &resource_device,
+        .queue_class = D3D12DDI_COMMAND_QUEUE_FLAG_3D, .context = (HANDLE)0x5001};
+    resource_core.pfnSetCommandListErrorCb = mock_set_list_error;
+    const D3D12DDI_ARG_PRESENTSURFACE surface = {.hSurface = resource_handle_ddi};
+    D3D12DDIARG_PRESENT_0001 present = {.phSurfacesToPresent = &surface, .SurfacesToPresent = 1};
+    D3D12DDI_PRESENT_0051 output;
+    D3D12DDI_PRESENT_CONTEXTS_0051 contexts;
+    D3D12DDI_PRESENT_HWQUEUES_0051 hardware;
+    for (UINT i = 0; i < 2; ++i) {
+        CHECK(table.pfnCreateHeapAndResource(resource_handle, &props, heap_handle,
+            runtime, &texture, NULL, session, resource_handle_ddi) == S_OK);
+        CHECK(resource.backing->allocation == 0x701 && resource.format == texture.Format &&
+            resource_mock.map_pages == 300 && resource_mock.reserved_size == 19 * 65536);
+        present.FlipInterval = i ? DXGI_DDI_FLIP_INTERVAL_ONE : DXGI_DDI_FLIP_INTERVAL_IMMEDIATE;
+        commands.pfnPresent((D3D12DDI_HCOMMANDLIST){&list}, (D3D12DDI_HCOMMANDQUEUE){&queue},
+            &present, &output, &contexts, &hardware);
+        CHECK(list.recording_error == S_OK && !list.count && !output.AddedGpuWork &&
+            output.BroadcastSrcAllocation[0] == 0x701 && output.BackBufferMultiplicity == 1 &&
+            !output.SyncIntervalOverrideValid && contexts.hContext == queue.context &&
+            !hardware.BroadcastQueueCount);
+        destroy_resource(&heap, &resource);
+    }
+    CHECK(resource_mock.allocs == 2 && resource_mock.deallocs == 2 && resource_mock.frees == 2);
+
+    texture.Layout = D3D12DDI_TL_UNDEFINED;
+    texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    CHECK(table.pfnCreateHeapAndResource(resource_handle, &props, heap_handle,
+        runtime, &texture, NULL, session, resource_handle_ddi) == S_OK);
+    CHECK(resource.backing != resource.scanout && resource.backing->allocation == 0x700 &&
+        resource.scanout->allocation == 0x701);
+    resource_device.copy = OSVGPU_D3D12_COPY_BOUND;
+    commands.pfnPresent((D3D12DDI_HCOMMANDLIST){&list}, (D3D12DDI_HCOMMANDQUEUE){&queue},
+        &present, &output, &contexts, &hardware);
+    CHECK(list.recording_error == S_OK && list.count && output.AddedGpuWork &&
+        output.BroadcastSrcAllocation[0] == 0x701 && contexts.hContext == queue.context);
+    destroy_resource(&heap, &resource);
+    CHECK(resource_mock.allocs == 4 && resource_mock.deallocs == 4 && resource_mock.frees == 4);
+    reset_resource_mock(F_NONE);
+
+    osvgpu_umd_standard_desc desc = {
+        .magic = OSVGPU_WDDM_PRIMARY_MAGIC, .version = OSVGPU_WDDM_PRIMARY_VERSION, .size = sizeof(desc),
+        .width = 64, .height = 16, .pitch = 256, .format = DXGI_FORMAT_B8G8R8A8_UNORM, .allocation_bytes = 4096,
+    };
+    D3DDDI_OPENALLOCATIONINFO info = {
+        .hAllocation = 0x702, .pPrivateDriverData = &desc, .PrivateDriverDataSize = sizeof(desc),
+    };
+    const D3D12DDIARG_OPENHEAP_0003 args = {.NumAllocations = 1, .pOpenAllocationInfo = &info};
+    D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes =
+        table.pfnCalcPrivateOpenedHeapAndResourceSizes(resource_handle, &args, session);
+    CHECK(sizes.Heap == sizeof(heap) && sizes.Resource == sizeof(resource));
+    CHECK(table.pfnOpenHeapAndResource(resource_handle, &args, heap_handle,
+        runtime, session, resource_handle_ddi) == S_OK);
+    CHECK(resource.backing->allocation == 0x702 && resource_mock.map_pages == 1);
+    destroy_resource(&heap, &resource);
+    CHECK(resource_mock.allocs == 0 && resource_mock.deallocs == 1 && resource_mock.frees == 1);
+    reset_resource_mock(F_MAP);
+    CHECK(table.pfnOpenHeapAndResource(resource_handle, &args, heap_handle,
+        runtime, session, resource_handle_ddi) == E_INVALIDARG);
+    CHECK(!resource_mock.deallocs && resource_mock.frees == 1);
+    puts("D3D12 BGRA primary creation, standard surface open and flip DDI passed");
+    return 0;
+}
+
+static int check_placed_alias(void)
+{
+    reset_resource_mock(F_NONE);
+    const D3D12DDIARG_CREATEHEAP_0001 props = heap_args(131072, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    struct osvgpu_d3d12_heap heap;
+    CHECK(create_resource(&props, &heap, NULL, NULL) == S_OK);
+    destroy_resource(&heap, NULL);
+    CHECK(resource_mock.allocs == 1 && resource_mock.deallocs == 1);
+
+    const D3D12DDIARG_CREATERESOURCE_0003 base_args = buffer_args(131072);
+    struct osvgpu_d3d12_resource base, aliases[2];
+    CHECK(create_resource(&props, &heap, &base_args, &base) == S_OK);
+    D3D12DDIARG_CREATERESOURCE_0003 placed_args = buffer_args(65536);
+    placed_args.ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate = &base;
+    placed_args.ReuseBufferGPUVA.BaseAddress.UMD.Offset = 65536;
+    for (UINT i = 0; i < ARRAYSIZE(aliases); ++i)
+        CHECK(create_resource(NULL, &heap, &placed_args, &aliases[i]) == S_OK);
+    CHECK(aliases[0].offset == aliases[1].offset && aliases[0].backing == aliases[1].backing);
+
+    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 commands;
+    CHECK(osvgpu_d3d12_init_table((D3D12DDI_HADAPTER){0}, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+        &commands, sizeof(commands), (D3D12DDI_HRTTABLE){0}) == S_OK);
+    struct osvgpu_d3d12_list list = {.magic = OSVGPU_D3D12_LIST_MAGIC, .device = &resource_device,
+        .recording = TRUE};
+    resource_core.pfnSetCommandListErrorCb = mock_set_list_error;
+    resource_device.copy = OSVGPU_D3D12_COPY_BOUND;
+    D3D12DDIARG_RESOURCE_BARRIER_0022 alias = {
+        .Type = D3D12DDI_RESOURCE_BARRIER_TYPE_0022_RANGED,
+        .Flags = D3D12DDI_RESOURCE_BARRIER_FLAG_0022_ALIASING,
+        .Ranged = {.hResource = {&aliases[1]}, .Range = {0, 65536}},
+    };
+    commands.pfnResourceBarrier((D3D12DDI_HCOMMANDLIST){&list}, 1, &alias);
+    CHECK(!list.recording_error && list.count == 4 && list.words[2] == 0x20016044);
+    alias.Ranged.Range.End++;
+    commands.pfnResourceBarrier((D3D12DDI_HCOMMANDLIST){&list}, 1, &alias);
+    CHECK(list.recording_error == E_INVALIDARG && list.count == 4);
+    destroy_resource(&heap, &base);
+    destroy_resource(NULL, &aliases[0]);
+    CHECK(resource_mock.deallocs == 1);
+    destroy_resource(NULL, &aliases[1]);
+    CHECK(resource_mock.deallocs == 2);
+    puts("D3D12 heap, overlapping placed buffers and ranged alias barrier passed");
+    return 0;
+}
+
+static int check_indirect(void)
+{
+    reset_resource_mock(F_NONE);
+    D3D12DDI_DEVICE_FUNCS_CORE_0062 table;
+    D3D12DDI_COMMAND_LIST_FUNCS_3D_0062 commands;
+    osvgpu_d3d12_fill_core(&table);
+    CHECK(osvgpu_d3d12_init_table((D3D12DDI_HADAPTER){0}, D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+        &commands, sizeof(commands), (D3D12DDI_HRTTABLE){0}) == S_OK);
+    struct osvgpu_d3d12_command_signature storage;
+    const D3D12DDI_HCOMMANDSIGNATURE signature = {&storage};
+    const D3D12DDI_INDIRECT_ARGUMENT_DESC type = {.Type = D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW};
+    D3D12DDIARG_CREATE_COMMAND_SIGNATURE_0001 args = {
+        .ByteStride = 12, .NumArgumentDescs = 1, .pArgumentDescs = &type,
+    };
+    CHECK(table.pfnCalcPrivateCommandSignatureSize(resource_handle, &args) == sizeof(storage));
+    CHECK(table.pfnCreateCommandSignature(resource_handle, &args, signature) == E_INVALIDARG);
+    args.ByteStride = 16;
+    CHECK(table.pfnCreateCommandSignature(resource_handle, &args, signature) == S_OK);
+    struct osvgpu_d3d12_heap_backing backing = {
+        .device = &resource_device, .address = 0x200000000ull, .bytes = 65536,
+    };
+    struct osvgpu_d3d12_resource resource = {
+        .type = D3D12DDI_RT_BUFFER, .backing = &backing, .bytes = 32,
+    };
+    const D3D12DDIARG_BUFFER_PLACEMENT argument_buffer = {.BaseAddress.UMD.hResource = {&resource}};
+    const D3D12DDIARG_BUFFER_PLACEMENT no_count = {0};
+    struct osvgpu_d3d12_list list = {.magic = OSVGPU_D3D12_LIST_MAGIC, .device = &resource_device,
+        .queue_class = D3D12DDI_COMMAND_QUEUE_FLAG_3D, .recording = TRUE};
+    const D3D12DDI_HCOMMANDLIST command = {&list};
+    resource_core.pfnSetCommandListErrorCb = mock_set_list_error;
+    commands.pfnExecuteIndirect(command, signature, 0, argument_buffer, no_count);
+    CHECK(!list.recording_error && !list.count);
+    commands.pfnExecuteIndirect(command, signature, 3, argument_buffer, no_count);
+    CHECK(list.recording_error == E_INVALIDARG && !list.count);
+    commands.pfnResetCommandList(command, NULL);
+    commands.pfnExecuteIndirect(command, signature, 2, argument_buffer, no_count);
+    CHECK(list.recording_error == E_NOTIMPL && !list.count);
+    table.pfnDestroyCommandSignature(resource_handle, signature);
+    CHECK(!storage.device);
+    puts("D3D12 indirect signature, empty execution and buffer validation passed");
+    return 0;
+}
+
+#include "test_umd_d3d12_linear_resources.inc"
+
 static int check_resources(void)
 {
     CHECK(check_buffer_flags() == 0);
+    CHECK(check_placed_alias() == 0);
+#if OSVGPU_INTERNAL_D3D12_LINEAR_RESOURCES
+    CHECK(check_explicit_heap_categories() == 0);
+    CHECK(check_linear_texture_copies() == 0);
+#endif
+    CHECK(check_indirect() == 0);
     struct osvgpu_d3d12_heap heap;
     struct osvgpu_d3d12_resource res, placed, tex;
     D3D12DDIARG_CREATEHEAP_0001 h;
@@ -359,10 +644,10 @@ static int check_resources(void)
     D3D12DDIARG_CREATERESOURCE_0003 over = pr;
     over.ReuseBufferGPUVA.BaseAddress.UMD.Offset = 262144;
     struct osvgpu_d3d12_resource junk;
-    CHECK(create_resource(NULL, &heap, &over, &junk) == E_OUTOFMEMORY);
+    CHECK(create_resource(NULL, &heap, &over, &junk) == E_INVALIDARG);
     over.Width = 65537;
     over.ReuseBufferGPUVA.BaseAddress.UMD.Offset = 196608;
-    CHECK(create_resource(NULL, &heap, &over, &junk) == E_OUTOFMEMORY); /* padded span past the base */
+    CHECK(create_resource(NULL, &heap, &over, &junk) == E_INVALIDARG); /* padded span past the base */
     { /* glue (card #264): CopyBufferRegion's view of r2 buffers */
         struct osvgpu_d3d12_span span;
         CHECK(osvgpu_d3d12_buffer_span(&resource_device, (D3D12DDI_HRESOURCE){&placed}, &span) &&
@@ -383,13 +668,18 @@ static int check_resources(void)
     destroy_resource(&heap, &tex);
     rm.RowPitch = 320;
     r = tex_args(64, 1, &rm);
-    CHECK(create_resource(&h, &heap, &r, &tex) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &tex) == E_INVALIDARG);
     rm.RowPitch = 252;
     r = tex_args(63, 1, &rm);
-    CHECK(create_resource(&h, &heap, &r, &tex) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &tex) == E_INVALIDARG);
     h = heap_args(65536, D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
     r = tex_args(16, 16, NULL);
-    CHECK(create_resource(&h, &heap, &r, &tex) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &tex) == E_NOTIMPL);
+    reset_resource_mock(F_NONE);
+    h = heap_args(65536, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+    r.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    CHECK(create_resource(&h, &heap, &r, &tex) == S_OK);
+    destroy_resource(&heap, &tex);
     /* A placed texture cannot use a write-back base buffer. */
     reset_resource_mock(F_NONE);
     h = heap_args(131072, D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
@@ -397,22 +687,22 @@ static int check_resources(void)
     CHECK(create_resource(&h, &heap, &r, &res) == S_OK);
     D3D12DDIARG_CREATERESOURCE_0003 pt = tex_args(16, 16, NULL);
     pt.ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate = &res;
-    CHECK(create_resource(NULL, &heap, &pt, &tex) == E_OUTOFMEMORY);
+    CHECK(create_resource(NULL, &heap, &pt, &tex) == E_NOTIMPL);
     destroy_resource(&heap, &res);
     /* heap size bounds */
     reset_resource_mock(F_NONE);
     h = heap_args((UINT64)OSVGPU_RESOURCE_MAX_BYTES + 1, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
-    CHECK(create_resource(&h, &heap, NULL, NULL) == E_OUTOFMEMORY && resource_mock.allocs == 0);
+    CHECK(create_resource(&h, &heap, NULL, NULL) == E_NOTIMPL && resource_mock.allocs == 0);
     h = heap_args(OSVGPU_RESOURCE_MAX_BYTES, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
     CHECK(create_resource(&h, &heap, NULL, NULL) == S_OK);
     destroy_resource(&heap, NULL);
     CHECK(resource_mock.deallocs == 1 && resource_mock.frees == 1);
     h = heap_args(0x100000000ull + 65536, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
-    CHECK(create_resource(&h, &heap, NULL, NULL) == E_OUTOFMEMORY && resource_mock.allocs == 1);
+    CHECK(create_resource(&h, &heap, NULL, NULL) == E_NOTIMPL && resource_mock.allocs == 1);
     h = heap_args(UINT64_MAX, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
     r = buffer_args((UINT64)OSVGPU_RESOURCE_MAX_BYTES + 1);
-    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY && resource_mock.allocs == 1);
-    CHECK(create_resource(&h, &heap, NULL, NULL) == E_OUTOFMEMORY && resource_mock.allocs == 1);
+    CHECK(create_resource(&h, &heap, &r, &res) == E_NOTIMPL && resource_mock.allocs == 1);
+    CHECK(create_resource(&h, &heap, NULL, NULL) == E_INVALIDARG && resource_mock.allocs == 1);
     r = buffer_args(100000);
     CHECK(create_resource(&h, &heap, &r, &res) == S_OK);
     CHECK(heap.backing->bytes == 131072 && res.bytes == 100000);
@@ -429,14 +719,14 @@ static int check_resources(void)
     h = heap_args(65536, D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
     r = buffer_args(65536);
     reset_resource_mock(F_ALLOC);
-    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &res) == E_INVALIDARG);
     CHECK(!pages_committed(resource_mock.pages) && !resource_mock.pq_created);
     reset_resource_mock(F_RESERVE);
-    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &res) == E_INVALIDARG);
     CHECK(resource_mock.pq_live == 0 && resource_mock.deallocs == 1 && resource_mock.frees == 0 &&
           !pages_committed(resource_mock.pages) && !resource_device.removed && !heap.backing && !res.backing);
     reset_resource_mock(F_MAP);
-    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY);
+    CHECK(create_resource(&h, &heap, &r, &res) == E_INVALIDARG);
     CHECK(resource_mock.pq_live == 0 && resource_mock.deallocs == 1 && resource_mock.frees == 1 &&
           resource_mock.freed_va == resource_mock.reserved_va && !resource_device.removed);
     reset_resource_mock(F_RESIDENT);
@@ -445,7 +735,7 @@ static int check_resources(void)
           !resource_device.removed);
     reset_resource_mock(F_MAP_MISMATCH);
     HRESULT mm = create_resource(&h, &heap, &r, &res);
-    CHECK(mm == E_OUTOFMEMORY && resource_mock.pq_live == 0 && resource_mock.deallocs == 1 &&
+    CHECK(mm == E_UNEXPECTED && resource_mock.pq_live == 0 && resource_mock.deallocs == 1 &&
           resource_mock.frees == 1 && resource_mock.freed_va == resource_mock.reserved_va);
     int before = retained_count();
     reset_resource_mock(F_MAP_PENDING_TIMEOUT);
@@ -470,7 +760,7 @@ static int check_resources(void)
     CHECK(retained_count() == before + 1 && pages_committed(resource_mock.pages) &&
           resource_mock.pq_created == 0);
     reset_resource_mock(F_PQ);
-    CHECK(create_resource(&h, &heap, &r, &res) == E_OUTOFMEMORY && resource_mock.deallocs == 1 &&
+    CHECK(create_resource(&h, &heap, &r, &res) == E_INVALIDARG && resource_mock.deallocs == 1 &&
           resource_mock.reserves == 0);
     /* Destroy-time dealloc failure: pages kept, VA kept, device removed */
     reset_resource_mock(F_NONE);

@@ -68,6 +68,13 @@ typedef uint16_t USHORT, *PUSHORT, WORD;
 _Static_assert(sizeof(L'x') == 2, "build host tests with -fshort-wchar");
 typedef unsigned short WCHAR, *PWCHAR, *PWSTR, *PWCH;
 typedef const unsigned short *PCWSTR;
+/* glibc's wcscmp uses 32-bit wchar_t even for -fshort-wchar callers. */
+static inline int fake_wcscmp(PCWSTR left, PCWSTR right)
+{
+    while (*left && *left == *right) { ++left; ++right; }
+    return (int)*left - (int)*right;
+}
+#define wcscmp fake_wcscmp
 typedef int32_t LONG, *PLONG, INT, NTSTATUS, *PNTSTATUS;
 typedef uint32_t ULONG, *PULONG, UINT, *PUINT, DWORD, UINT32, ULONG32;
 typedef int64_t LONGLONG, LONG64, *PLONG64, INT64;
@@ -352,6 +359,13 @@ NTSTATUS ObReferenceObjectByHandle(HANDLE handle, ACCESS_MASK access, POBJECT_TY
 #define ObDereferenceObject(o) fake_ob_dereference((PVOID)(o))
 void fake_ob_reference(PVOID object);
 void fake_ob_dereference(PVOID object);
+#define STATUS_INVALID_USER_BUFFER ((NTSTATUS)0xC00000E8L)
+#define STATUS_DEVICE_HARDWARE_ERROR ((NTSTATUS)0xC0000483L)
+#define MM_HIGHEST_USER_ADDRESS ((PVOID)(ULONG_PTR)0x7ffffffeffffULL)
+
+void ProbeForRead(volatile VOID *address, SIZE_T bytes, ULONG alignment);
+void ProbeForWrite(volatile VOID *address, SIZE_T bytes, ULONG alignment);
+NTSTATUS ZwFlushKey(HANDLE key);
 NTSTATUS ZwClose(HANDLE handle);
 
 /* ---- Synchronisation: spin locks, mutexes, events, waits ----------------- */
@@ -520,6 +534,7 @@ NTSTATUS ZwCreateKey(PHANDLE key, ACCESS_MASK access, POBJECT_ATTRIBUTES attribu
                      PUNICODE_STRING class_name, ULONG options, PULONG disposition);
 NTSTATUS ZwQueryValueKey(HANDLE key, PUNICODE_STRING name, KEY_VALUE_INFORMATION_CLASS kind,
                          PVOID information, ULONG length, PULONG result_length);
+NTSTATUS ZwFlushKey(HANDLE key);
 NTSTATUS ZwSetValueKey(HANDLE key, PUNICODE_STRING name, ULONG index, ULONG type, PVOID data,
                        ULONG size);
 NTSTATUS ZwDeleteValueKey(HANDLE key, PUNICODE_STRING name);

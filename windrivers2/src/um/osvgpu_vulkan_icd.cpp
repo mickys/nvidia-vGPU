@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT
 #define VK_NO_PROTOTYPES
+#ifndef OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+#define OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP 0
+#endif
+#if defined(OSVGPU_WDDM_FIXTURE) && !OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+#define OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE 1
+#endif
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #ifdef OSVGPU_INTERNAL_VULKAN_GDI_PRESENT
@@ -7,12 +13,18 @@
 #endif
 #define WIN32_NO_STATUS
 #include <dxgi1_2.h>
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+#include <d3d11.h>
+#endif
 #undef WIN32_NO_STATUS
 #include <winternl.h>
 #include <cfgmgr32.h>
 #include <cwchar>
 #include <ntstatus.h>
 #include "osvgpu_vulkan_wddm.hpp"
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+#include "vulkan/win32_interop_calls.hpp"
+#endif
 #include "osvgpu/mip_layout.h"
 #ifdef OSVGPU_INTERNAL_VULKAN_INPUT_ATTACHMENTS
 #include "osvgpu/texture.h"
@@ -817,6 +829,10 @@ struct VkBuffer_T {
     uint32_t depth_attachment_format;
     osvgpu_umd_resource_desc optimal_color_desc;
     D3DKMT_HANDLE allocation;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    D3DKMT_HANDLE shared_resource, shared_mutex, shared_sync;
+    bool shared_resident;
+#endif
     VkAllocationCallbacks allocator;
     uint32_t pending_uses;
     bool live, destroy_requested, destroying;
@@ -844,6 +860,10 @@ struct VkDeviceMemory_T {
     uint32_t image_refs;
     VkAllocationCallbacks allocator;
     bool mapped, freed, owns_backing;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    HANDLE shared_texture;
+    bool shared_exportable, shared_inherit;
+#endif
     float priority; // vulkan/memory_priority.inc, guarded by sync_lock
 };
 // The trial build can allocate independent WDDM render targets for array
@@ -884,6 +904,9 @@ struct VkImage_T {
     VkImageLayout additional_mip_layouts[OSVGPU_MAX_MIP_LEVELS - 1];
     VkImageLayout additional_layouts[OSVGPU_UMD_MAX_LINEAR_ARRAY_LAYERS - 1];
     uint32_t pending_uses;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    bool win32_shared;
+#endif
     bool live, destroy_requested, destroying;
 };
 // A layered attachment (it has a graphics id) has one allocation and one layout
@@ -935,6 +958,12 @@ struct VkSemaphore_T {
     bool timeline;
     bool signaled;
     uint64_t value;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    D3DKMT_HANDLE monitored_fence;
+    const volatile uint64_t *monitored_value;
+    HANDLE external_handle;
+    bool external_exportable, external_inherit;
+#endif
     osvgpu_submission *reservation;
 };
 struct VkShaderModule_T {
@@ -1315,6 +1344,10 @@ struct VkDevice_T {
     bool copy_commands2_enabled; // vulkan/transfer2.inc
     bool host_image_copy_enabled, host_image_copy_feature; // vulkan/host_image_copy.inc
     bool timeline_semaphore_extension_enabled;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    bool external_semaphore_win32_enabled, external_memory_win32_enabled;
+    uint32_t host_memory_type;
+#endif
     bool timeline_semaphore_enabled;
     bool device_memory_requirements_fixture_enabled;
     bool descriptor_update_template_enabled;
@@ -1385,7 +1418,7 @@ struct VkDevice_T {
     osvgpu_submission *timeline_head, *timeline_tail;
     bool timeline_progressing;
     bool timeline_progress_requested;
-#ifndef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     HANDLE timeline_worker;
     bool timeline_worker_stop;
 #endif
@@ -1531,6 +1564,8 @@ static const osvgpu_wddm_calls &transfer_calls()
     return calls;
 #endif
 }
+
+#include "vulkan/win32_texture_kmt.inc"
 
 template <typename T>
 static T *allocate_vulkan_object(const VkAllocationCallbacks *allocator,
@@ -1956,6 +1991,9 @@ static void release_memory_object(VkDevice accounting_device,
             VK_OBJECT_TYPE_DEVICE_MEMORY, key);
     if (memory->backing && memory->owns_backing)
         VirtualFree(memory->backing, 0, MEM_RELEASE);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (memory->shared_texture) CloseHandle(memory->shared_texture);
+#endif
     if (account_bytes && accounting_device) {
         AcquireSRWLockExclusive(&accounting_device->sync_lock);
         const VkDeviceSize held = accounting_device->allocated_memory_bytes;
@@ -2023,8 +2061,7 @@ static void retry_pending_buffer_destroys(osvgpu_transfer_owner *owner)
     auto **link = &owner->pending_buffers;
     while (*link) {
         VkBuffer buffer = *link;
-        const NTSTATUS status = osvgpu_destroy_wddm_buffer(owner->backend.device,
-            buffer->allocation, transfer_calls());
+        const NTSTATUS status = destroy_vulkan_buffer_backing(owner->backend.device, buffer, buffer->allocation);
         if (status != STATUS_SUCCESS) {
             link = &buffer->next;
             continue;
@@ -2079,8 +2116,8 @@ static void retry_device_buffer_destroys(VkDevice device)
         VkBuffer buffer = candidates;
         candidates = buffer->retry_next;
         buffer->retry_next = VK_NULL_HANDLE;
-        const NTSTATUS status = osvgpu_destroy_wddm_buffer(
-            device->transfer->backend.device, buffer->allocation, transfer_calls());
+        const NTSTATUS status = destroy_vulkan_buffer_backing(
+            device->transfer->backend.device, buffer, buffer->allocation);
         if (status != STATUS_SUCCESS) {
             AcquireSRWLockExclusive(&device->sync_lock);
             buffer->destroying = false;
@@ -2200,10 +2237,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
     if (!count) return VK_ERROR_INITIALIZATION_FAILED;
     if (layer)
         return VK_ERROR_LAYER_NOT_PRESENT;
-    // The implementation has no production source for Vulkan's stable
-    // per-adapter deviceUUID yet. Keep external capability extensions
-    // unavailable until identity and the actual import/export profile are
-    // qualified. Fixture-only handlers exercise their required zero support.
     static const VkExtensionProperties extensions[] = {
         {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
             VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_SPEC_VERSION},
@@ -2211,6 +2244,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_instance_extensions(
             VK_KHR_DEVICE_GROUP_CREATION_SPEC_VERSION},
         {VK_NV_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
             VK_NV_EXTERNAL_MEMORY_CAPABILITIES_SPEC_VERSION},
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        {VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_SPEC_VERSION},
+        {VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_SPEC_VERSION},
+#endif
 #ifndef OSVGPU_DEBUG_REPORT_MUTED_FIXTURE
         {VK_EXT_DEBUG_REPORT_EXTENSION_NAME, VK_EXT_DEBUG_REPORT_SPEC_VERSION},
 #endif
@@ -3089,12 +3128,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo
         else
             return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    // External capability extensions require the properties2 dependency in
-    // Vulkan 1.0. The ICD does not advertise these extensions yet, so reject
-    // them even when the caller supplies the dependency.
-    if (external_memory_capabilities_enabled || external_fence_capabilities_enabled ||
-        external_semaphore_capabilities_enabled)
+    if (external_fence_capabilities_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if ((external_memory_capabilities_enabled || external_semaphore_capabilities_enabled) &&
+        !properties2_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
+    if (external_memory_capabilities_enabled || external_semaphore_capabilities_enabled)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
 #ifdef OSVGPU_GDI_PRESENT
     if (surface_capabilities2_enabled && !surface_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -3978,6 +4021,28 @@ static bool physical_transfer_capabilities(VkPhysicalDevice physical, uint32_t b
 static bool physical_storage_images(VkPhysicalDevice physical);
 // vulkan/spirv_sampled.inc
 static bool physical_sampled_supported(VkPhysicalDevice physical);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+static bool physical_win32_texture(VkPhysicalDevice physical)
+{
+    return physical && physical->instance && physical->stable_identity_valid &&
+        physical->instance->external_memory_capabilities_enabled && physical_sampled_supported(physical);
+}
+static bool physical_win32_fence(VkPhysicalDevice physical)
+{
+    return physical && physical->instance && physical->stable_identity_valid &&
+        physical->instance->external_semaphore_capabilities_enabled;
+}
+
+static constexpr VkImageUsageFlags win32_texture_usage =
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+static bool win32_texture_shape(VkFormat format, VkImageType type, VkImageTiling tiling,
+    VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+    return format == VK_FORMAT_R8G8B8A8_UNORM && type == VK_IMAGE_TYPE_2D &&
+        tiling == VK_IMAGE_TILING_LINEAR && !flags && usage && !(usage & ~win32_texture_usage);
+}
+#endif
 static bool physical_spatial_sampled_supported(VkPhysicalDevice physical);
 static bool sampled_enabled(VkDevice device);
 static VkImageView find_live_image_view(VkDevice device, VkImageView view); // vulkan/render_pass.inc
@@ -4678,6 +4743,15 @@ static bool physical_blit_supported(VkPhysicalDevice physical); // vulkan/image_
 
 #include "vulkan/linear_format.inc"
 #include "vulkan/optimal_color.inc"
+#ifdef OSVGPU_GDI_PRESENT
+static VkImageUsageFlags gdi_supported_usage(VkPhysicalDevice physical)
+{
+    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+    if (physical_optimal_color(physical, format) && physical_optimal_color_target(physical, format))
+        return gdi_swapchain_usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return gdi_swapchain_usage;
+}
+#endif
 
 static VKAPI_ATTR void VKAPI_CALL get_format_properties(
     VkPhysicalDevice physical, VkFormat format, VkFormatProperties *out)
@@ -5011,6 +5085,14 @@ static VKAPI_ATTR void VKAPI_CALL get_memory_properties(
         out->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         out->memoryTypes[0].heapIndex = 0;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (physical_win32_texture(physical)) {
+            out->memoryTypeCount = 2;
+            out->memoryTypes[1] = out->memoryTypes[0];
+            out->memoryTypes[win32_texture_memory_type].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            out->memoryTypes[win32_texture_memory_type].heapIndex = 0;
+        }
+#endif
         out->memoryHeapCount = 1;
         out->memoryHeaps[0].size = osvgpu_memory_heap_bytes;
         out->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
@@ -5093,6 +5175,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL enumerate_base_device_extensions(
         if (device_extension_dependencies_met(physical->instance, entry.extensionName))
             append(entry);
     };
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (physical_win32_texture(physical)) {
+        list({VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_SPEC_VERSION});
+        list({VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_SPEC_VERSION});
+    }
+    if (physical_win32_fence(physical)) {
+        list({VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_SPEC_VERSION});
+        list({VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_SPEC_VERSION});
+    }
+#endif
     if (physical_depth_clip_control(physical)) {
         VkExtensionProperties entry{};
         std::strcpy(entry.extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -5542,6 +5634,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device,
 
 #include "vulkan/create_chain.inc"
 
+static bool timeline_semaphore_pending(VkDevice device, VkSemaphore semaphore);
+#include "vulkan/win32_sync.inc"
+
 static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     const VkSemaphoreCreateInfo *info, const VkAllocationCallbacks *allocator,
     VkSemaphore *out)
@@ -5553,7 +5648,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
         return VK_ERROR_INITIALIZATION_FAILED;
     bool timeline = false;
     uint64_t initial_value = 0;
+    VkExternalSemaphoreHandleTypeFlags export_types = 0;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    const VkExportSemaphoreWin32HandleInfoKHR *win32 = nullptr;
+#endif
     const auto chain_result = walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
+        if (node.sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
+            export_types = reinterpret_cast<const VkExportSemaphoreCreateInfo &>(node).handleTypes;
+            return VK_SUCCESS;
+        }
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (node.sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR)
+            win32 = &reinterpret_cast<const VkExportSemaphoreWin32HandleInfoKHR &>(node);
+#endif
         if (node.sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) return VK_SUCCESS;
         if (!device->timeline_semaphore_extension_enabled) return VK_ERROR_EXTENSION_NOT_PRESENT;
         const auto &type = reinterpret_cast<const VkSemaphoreTypeCreateInfo &>(node);
@@ -5567,6 +5674,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
         return !timeline && initial_value ? VK_ERROR_VALIDATION_FAILED : VK_SUCCESS;
     });
     if (chain_result != VK_SUCCESS) return chain_result;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if ((export_types && (!device->external_semaphore_win32_enabled ||
+            !timeline || export_types != win32_fence_type)) || (win32 && !export_types))
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#else
+    if (export_types) return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     auto *semaphore = allocate_vulkan_object<VkSemaphore_T>(allocator,
         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
     if (!semaphore) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5575,6 +5689,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_semaphore(VkDevice device,
     semaphore->value = initial_value;
     semaphore->signaled = false;
     if (allocator) semaphore->allocator = *allocator;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (timeline) {
+        const auto status = create_monitored_timeline(device, semaphore, initial_value, export_types != 0, win32);
+        if (status != VK_SUCCESS) {
+            release_win32_semaphore(semaphore);
+            free_vulkan_object(semaphore, semaphore->allocator);
+            return status;
+        }
+    }
+#endif
     AcquireSRWLockExclusive(&device->sync_lock);
     semaphore->next = device->semaphores;
     device->semaphores = semaphore;
@@ -5592,7 +5716,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_semaphore_counter_value(
     VkSemaphore found = find_semaphore(device, semaphore);
     const VkResult result = !found || !found->timeline ?
         VK_ERROR_INITIALIZATION_FAILED : device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
-    if (result == VK_SUCCESS) *value = found->value;
+    if (result == VK_SUCCESS) *value = read_timeline_value(found);
     ReleaseSRWLockShared(&device->sync_lock);
     return result;
 }
@@ -5631,7 +5755,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_DEVICE_LOST;
     }
-    if (info->value <= found->value) {
+    if (info->value <= read_timeline_value(found)) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_VALIDATION_FAILED;
     }
@@ -5640,8 +5764,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_VALIDATION_FAILED;
     }
-    found->value = info->value;
-#ifdef OSVGPU_WDDM_FIXTURE
+    if (!publish_timeline_value(device, found, info->value)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_DEVICE_LOST;
+    }
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     const bool owns_timeline_progress = !device->queue_busy && !device->timeline_progressing;
     progress_timeline_queue(device);
 #else
@@ -5649,7 +5776,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL signal_semaphore(
 #endif
     WakeAllConditionVariable(&device->sync_changed);
     const VkResult result = device->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     if (owns_timeline_progress) finish_timeline_progress(device);
 #endif
     ReleaseSRWLockExclusive(&device->sync_lock);
@@ -5662,7 +5789,7 @@ static bool timeline_wait_condition(VkDevice device, const VkSemaphoreWaitInfo *
     uint32_t reached = 0;
     for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
         VkSemaphore semaphore = find_semaphore(device, info->pSemaphores[i]);
-        if (semaphore->value >= info->pValues[i]) ++reached;
+        if (read_timeline_value(semaphore) >= info->pValues[i]) ++reached;
     }
     return wait_all ? reached == info->semaphoreCount : reached != 0;
 }
@@ -5676,12 +5803,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(VkDevice device,
         return VK_ERROR_INITIALIZATION_FAILED;
     const bool wait_all = (info->flags & VK_SEMAPHORE_WAIT_ANY_BIT) == 0;
     AcquireSRWLockExclusive(&device->sync_lock);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    bool external_wait = false;
+#endif
     for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
         VkSemaphore semaphore = find_semaphore(device, info->pSemaphores[i]);
         if (!semaphore || !semaphore->timeline) {
             ReleaseSRWLockExclusive(&device->sync_lock);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        external_wait |= semaphore->external_handle != nullptr;
+#endif
         for (uint32_t j = 0; j < i; ++j) {
             if (info->pSemaphores[j] == info->pSemaphores[i]) {
                 ReleaseSRWLockExclusive(&device->sync_lock);
@@ -5722,6 +5855,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(VkDevice device,
             if (remaining_ms >= INFINITE) remaining_ms = INFINITE - 1u;
             wait_ms = static_cast<DWORD>(remaining_ms);
         }
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (external_wait && wait_ms > 2) wait_ms = 2;
+#endif
         const BOOL awakened = SleepConditionVariableSRW(&device->sync_changed,
             &device->sync_lock, wait_ms, 0);
         const DWORD error = awakened ? ERROR_SUCCESS : GetLastError();
@@ -5766,6 +5902,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_semaphore(VkDevice device,
     ReleaseSRWLockExclusive(&device->sync_lock);
     debug_utils_clear_object_metadata(device, VK_OBJECT_TYPE_SEMAPHORE,
         debug_utils_handle_key(found));
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    release_win32_semaphore(found);
+#endif
     free_vulkan_object(found, found->allocator);
 }
 
@@ -7360,7 +7499,7 @@ static void retire_timeline_front(VkDevice device, bool completed)
     WakeAllConditionVariable(&device->sync_changed);
 }
 
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
 static bool timeline_fifo_submit(VkDevice device, uint32_t count, const VkSubmitInfo *submits)
 {
     if (!device->timeline_semaphore_enabled) return false;
@@ -7502,7 +7641,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
                 buffer->pool->owner != device || !buffer->pool->live ||
                 buffer->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
                 buffer->state != osvgpu_command_state::executable ||
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
                 !timeline_deferred_stream_supported(buffer) ||
 #endif
                 ((buffer->usage & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
@@ -7526,7 +7665,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
         for (uint32_t j = 0; result == VK_SUCCESS && j < batch.signalSemaphoreCount; ++j) {
             VkSemaphore sem = batch.pSignalSemaphores[j];
             if (!sem->timeline) continue;
-            uint64_t limit = sem->value;
+            uint64_t limit = read_timeline_value(sem);
             for (auto *pending = device->timeline_head; pending; pending = pending->timeline_next)
                 limit = timeline_predecessor_limit(*pending, pending->inputs.initialized, sem, limit);
             limit = timeline_predecessor_limit(*entry, i, sem, limit);
@@ -7550,7 +7689,7 @@ static VkResult enqueue_timeline_submit(VkDevice device, uint32_t count,
     if (device->timeline_tail) device->timeline_tail->timeline_next = entry;
     else device->timeline_head = entry;
     device->timeline_tail = entry;
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     progress_timeline_queue(device);
 #else
     device->timeline_progress_requested = true;
@@ -10028,7 +10167,11 @@ static VKAPI_ATTR void VKAPI_CALL get_buffer_memory_requirements(VkDevice device
         return;
     out->size = rounded;
     out->alignment = osvgpu_page_bytes;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    out->memoryTypeBits = 1u << device->host_memory_type;
+#else
     out->memoryTypeBits = 1u;
+#endif
 }
 
 #include "vulkan/image_objects.inc"
@@ -10056,9 +10199,27 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     *out = VK_NULL_HANDLE;
     VkDeviceSize size = 0, rounded = 0;
     VkImageCreateInfo normalized{};
+    bool shared = false;
     if (info) {
-        if (!skip_create_info_chain(info->pNext))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto chain_result = walk_create_info_chain(info->pNext, [&](const VkBaseInStructure &node) {
+            if (node.sType != VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) return VK_SUCCESS;
+            const auto types = reinterpret_cast<const VkExternalMemoryImageCreateInfo &>(node).handleTypes;
+            if (!types) return VK_SUCCESS;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+            if (device && device->external_memory_win32_enabled && !private_resolve &&
+                types == win32_texture_type && win32_texture_shape(info->format, info->imageType,
+                    info->tiling, info->usage, info->flags) && info->mipLevels == 1 &&
+                info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+                info->extent.width <= graphics_max_extent(device->transfer->backend.spirv_extended).width &&
+                info->extent.height <= graphics_max_extent(device->transfer->backend.spirv_extended).height &&
+                info->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                shared = true;
+                return VK_SUCCESS;
+            }
+#endif
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        });
+        if (chain_result != VK_SUCCESS) return chain_result;
         normalized = normalized_image_create_info(*info);
         info = &normalized;
     }
@@ -10068,6 +10229,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         device->transfer->backend.spirv_extended,
         graphics_enabled(device) && device->transfer->backend.large_render_target);
     const VkImageUsageFlags color_usage = rgba8_usage |
+        (shared ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : 0u) |
         (private_resolve && info && info->samples == VK_SAMPLE_COUNT_1_BIT ?
             VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     bool rgba8_attachment = info && info->format == VK_FORMAT_R8G8B8A8_UNORM && !info->flags;
@@ -10106,7 +10268,7 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
         // Without a color attachment use the image is a linear transfer image,
         // which needs maintenance1. Without that extension a source-only image
         // is made as an attachment, as before.
-        (private_resolve || (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        (shared || private_resolve || (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
             !device->maintenance1_enabled);
 #ifdef OSVGPU_GDI_PRESENT
     const bool gdi_color = info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO &&
@@ -10147,7 +10309,12 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     const bool optimal_volume = tiled_spatial && info->imageType == VK_IMAGE_TYPE_3D &&
         !info->flags && info->arrayLayers == 1 && info->extent.depth <= 128;
     uint32_t tiled_array_bytes = 0;
-    const bool optimal_color = device && device->transfer &&
+    const bool optimal_color =
+#ifdef OSVGPU_GDI_PRESENT
+        // The legacy GDI image already selected pitch-linear RGBA storage.
+        !gdi_color &&
+#endif
+        device && device->transfer &&
         device->transfer->backend.optimal_color_copy && device->transfer->backend.copy_pitch128 &&
         info && info->sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO &&
         (optimal_target ? optimal_2d && info->mipLevels == 1 :
@@ -10274,6 +10441,9 @@ static VkResult create_image_storage(VkDevice device, const VkImageCreateInfo *i
     image->samples = info->samples;
     image->usage = info->usage;
     image->layout = info->initialLayout;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    image->win32_shared = shared;
+#endif
     for (uint32_t mip = 1; mip < image->mip_levels; ++mip)
         image->additional_mip_layouts[mip - 1] = info->initialLayout;
     // A linear transfer image is tightly packed; a sampled one pads its rows.
@@ -10471,7 +10641,14 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements(VkDevice device,
     if (!device || !image || image->owner != device || !image->live) return;
     out->size = image->size;
     out->alignment = osvgpu_page_bytes;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    out->memoryTypeBits = 1u << device->host_memory_type;
+#else
     out->memoryTypeBits = 1u;
+#endif
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (image->win32_shared) out->memoryTypeBits = 1u << win32_texture_memory_type;
+#endif
 }
 
 static void clear_dedicated_requirements(VkMemoryRequirements2 *out)
@@ -10564,6 +10741,15 @@ static VKAPI_ATTR void VKAPI_CALL get_image_memory_requirements2(VkDevice device
         !info->image || info->pNext) return;
     get_image_memory_requirements(device, info->image, &out->memoryRequirements);
     if (Core || device->dedicated_allocation_enabled) clear_dedicated_requirements(out);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (info->image->win32_shared) {
+        for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain; chain = chain->pNext)
+            if (chain->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+                auto *dedicated = reinterpret_cast<VkMemoryDedicatedRequirements *>(chain);
+                dedicated->prefersDedicatedAllocation = dedicated->requiresDedicatedAllocation = VK_TRUE;
+            }
+    }
+#endif
 }
 
 template <bool Core = false>
@@ -10728,6 +10914,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
     AcquireSRWLockExclusive(&device->sync_lock);
     const bool range_invalid = offset > memory->size ||
         image->size > memory->size - offset;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (image->win32_shared != (memory->shared_texture != nullptr)) {
+        ReleaseSRWLockExclusive(&device->sync_lock);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+#endif
     const bool wrong_dedicated_image = memory->dedicated_buffer_generation ||
         (memory->dedicated_image_serial &&
             (memory->dedicated_image_serial != image->serial || offset));
@@ -10763,6 +10955,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL bind_image_memory(VkDevice device,
         image->storage = storage;
         image->additional_attachment_layers = extra;
         image->memory = memory;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (image->win32_shared) image->layout = VK_IMAGE_LAYOUT_GENERAL;
+#endif
     }
     ReleaseSRWLockExclusive(&device->sync_lock);
     if (result != VK_SUCCESS || memory_was_freed) {
@@ -11312,12 +11507,17 @@ osvgpu_vulkan_fixture_get_device_image_subresource_layout_khr(
 #endif
 
 #include "vulkan/memory_priority.inc"
+#include "vulkan/win32_memory.inc"
 
 /* Skip structures the driver does not recognise, as the specification asks.
  * Requests for capabilities this device lacks (allocation flags, external
  * handle export or import) are still refused. */
 static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAllocateInfo &info,
-    float &priority, uint64_t &buffer_generation, uint64_t &image_serial)
+    float &priority, uint64_t &buffer_generation, uint64_t &image_serial
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    , osvgpu_shared_memory_request &shared
+#endif
+    )
 {
     return walk_create_info_chain(info.pNext, [&](const VkBaseInStructure &node) {
         if (node.sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
@@ -11327,10 +11527,25 @@ static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAlloc
                  allocation.flags != VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT || allocation.deviceMask != 1))
                 return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO &&
-            reinterpret_cast<const VkExportMemoryAllocateInfo &>(node).handleTypes)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
+        if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
+            const auto types = reinterpret_cast<const VkExportMemoryAllocateInfo &>(node).handleTypes;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+            if (device->external_memory_win32_enabled) shared.export_types = types;
+            else
+#endif
+            if (types) return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (node.sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
+            shared.import = &reinterpret_cast<const VkImportMemoryWin32HandleInfoKHR &>(node);
+        else if (node.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
+            shared.win32 = &reinterpret_cast<const VkExportMemoryWin32HandleInfoKHR &>(node);
+#endif
+        if ((osvgpu_device_api_version >= VK_API_VERSION_1_1
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+                || device->external_memory_win32_enabled
+#endif
+             ) &&
             node.sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
             const auto &allocation = reinterpret_cast<const VkMemoryDedicatedAllocateInfo &>(node);
             if (allocation.image && allocation.buffer)
@@ -11348,6 +11563,9 @@ static bool memory_allocate_chain_supported(VkDevice device, const VkMemoryAlloc
                     image->size > info.allocationSize)
                     return VK_ERROR_VALIDATION_FAILED;
                 image_serial = image->serial;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+                shared.image = image;
+#endif
             }
         }
         return read_memory_priority(device, node, priority) ?
@@ -11389,11 +11607,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
     *out = VK_NULL_HANDLE;
     float priority = osvgpu_default_memory_priority;
     uint64_t buffer_generation = 0, image_serial = 0;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    osvgpu_shared_memory_request shared{};
+#endif
     if (!device || !info || info->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO ||
-        info->memoryTypeIndex != 0 || !info->allocationSize ||
-        !valid_object_allocator(allocator) ||
-        !memory_allocate_chain_supported(device, *info, priority, buffer_generation, image_serial))
+        !info->allocationSize || !valid_object_allocator(allocator) ||
+        !memory_allocate_chain_supported(device, *info, priority, buffer_generation, image_serial
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+            , shared
+#endif
+            ))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    const bool is_shared = shared.import || shared.export_types;
+    if (info->memoryTypeIndex != (is_shared ? win32_texture_memory_type : device->host_memory_type) ||
+        (shared.image && shared.image->win32_shared != is_shared) ||
+        (shared.win32 && !shared.export_types) ||
+        (is_shared && (!shared.image || info->allocationSize != shared.image->size)))
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#else
+    if (info->memoryTypeIndex != 0) return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
     const VkDeviceSize committed = (info->allocationSize + osvgpu_page_bytes - 1) &
         ~(osvgpu_page_bytes - 1);
     if (committed < info->allocationSize || committed > osvgpu_memory_heap_bytes)
@@ -11420,31 +11654,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device,
         rollback_memory_reservation(device, committed);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    memory->backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(committed),
-        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!memory->backing) {
-        VkAllocationCallbacks saved{};
-        if (allocator) saved = *allocator;
-        free_vulkan_object(memory, saved);
+    VkResult allocated = VK_SUCCESS;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (is_shared) allocated = allocate_shared_texture(device, shared, memory);
+    else
+#endif
+    {
+        memory->backing = VirtualAlloc(nullptr, static_cast<SIZE_T>(committed),
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!memory->backing) allocated = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (allocator) memory->allocator = *allocator;
+    if (allocated != VK_SUCCESS) {
+        release_memory_object(nullptr, memory, false, false);
         rollback_memory_reservation(device, committed);
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        return allocated;
     }
     memory->owner = device;
-    memory->owns_backing = true;
+    memory->owns_backing = memory->backing != nullptr;
     memory->size = info->allocationSize;
     memory->committed_size = committed;
     memory->priority = priority;
     memory->dedicated_buffer_generation = buffer_generation;
     memory->dedicated_image_serial = image_serial;
-    if (allocator) memory->allocator = *allocator;
 
     AcquireSRWLockExclusive(&device->sync_lock);
     if (device->memory_tearing_down) {
         ReleaseSRWLockExclusive(&device->sync_lock);
-        VirtualFree(memory->backing, 0, MEM_RELEASE);
-        VkAllocationCallbacks saved{};
-        if (allocator) saved = *allocator;
-        free_vulkan_object(memory, saved);
+        release_memory_object(nullptr, memory, false, false);
         rollback_memory_reservation(device, committed);
         return VK_ERROR_DEVICE_LOST;
     }
@@ -11491,7 +11728,7 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     ReleaseSRWLockExclusive(&device->sync_lock);
 
     const auto *base = static_cast<const unsigned char *>(memory->backing);
-    void *backing = const_cast<unsigned char *>(base + offset);
+    void *backing = base ? const_cast<unsigned char *>(base + offset) : nullptr;
     D3DKMT_HANDLE allocation = 0;
     uint64_t gpu_address = 0;
     bool owned = false;
@@ -11508,7 +11745,15 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
     depth_desc.format = buffer->depth_attachment_format;
     depth_desc.flags = buffer->attachment_samples == VK_SAMPLE_COUNT_4_BIT ?
         OSVGPU_UMD_RESOURCE_DEPTH_4X : OSVGPU_UMD_RESOURCE_DEPTH;
-    const NTSTATUS status = buffer->linear_array_layers ?
+    NTSTATUS status;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (memory->shared_texture) {
+        status = open_shared_texture(device->transfer->backend.device, memory->shared_texture,
+            buffer, allocation);
+        owned = buffer->shared_resource != 0;
+    } else
+#endif
+    status = buffer->linear_array_layers ?
         osvgpu_create_wddm_array_buffer(device->transfer->backend.device, backing,
             static_cast<UINT>(requirements_size), buffer->linear_array_pitch,
             buffer->linear_array_layers, allocation, owned, transfer_calls()) :
@@ -11538,9 +11783,9 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
             static_cast<unsigned long>(status));
     if (status != STATUS_SUCCESS || !owned || !allocation) {
         bool retained = false;
-        if (owned && allocation) {
-            const NTSTATUS cleanup = osvgpu_destroy_wddm_buffer(
-                device->transfer->backend.device, allocation, transfer_calls());
+        if (owned) {
+            const NTSTATUS cleanup = destroy_vulkan_buffer_backing(
+                device->transfer->backend.device, buffer, allocation);
             if (cleanup != STATUS_SUCCESS) {
                 AcquireSRWLockExclusive(&device->sync_lock);
                 buffer->memory = memory;
@@ -11553,14 +11798,17 @@ static VkResult bind_buffer_storage(VkDevice device, VkBuffer buffer,
             }
         }
         if (!retained) release_memory_reference(device, memory, false);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (!backing) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#endif
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
     AcquireSRWLockExclusive(&device->sync_lock);
     if (memory->owner != device || memory->freed || device->memory_tearing_down) {
         ReleaseSRWLockExclusive(&device->sync_lock);
-        const NTSTATUS cleanup = osvgpu_destroy_wddm_buffer(
-            device->transfer->backend.device, allocation, transfer_calls());
+        const NTSTATUS cleanup = destroy_vulkan_buffer_backing(
+            device->transfer->backend.device, buffer, allocation);
         if (cleanup != STATUS_SUCCESS) {
             AcquireSRWLockExclusive(&device->sync_lock);
             buffer->memory = memory;
@@ -11637,7 +11885,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory
     if (!device || !memory) return VK_ERROR_MEMORY_MAP_FAILED;
     AcquireSRWLockExclusive(&device->sync_lock);
     if (memory->owner != device || memory->freed || memory->mapped || flags ||
-        offset >= memory->size || !size) {
+        !memory->backing || offset >= memory->size || !size) {
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
@@ -11726,8 +11974,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_buffer(VkDevice device, VkBuffer buffe
     const D3DKMT_HANDLE allocation = buffer->allocation;
     ReleaseSRWLockExclusive(&device->sync_lock);
     if (allocation) {
-        const NTSTATUS status = osvgpu_destroy_wddm_buffer(
-            device->transfer->backend.device, allocation, transfer_calls());
+        const NTSTATUS status = destroy_vulkan_buffer_backing(
+            device->transfer->backend.device, buffer, allocation);
         if (status != STATUS_SUCCESS) {
             AcquireSRWLockExclusive(&device->sync_lock);
             buffer->destroy_requested = true;
@@ -14257,6 +14505,23 @@ static bool valid_image_layout(VkImage image, VkImageLayout layout, bool new_lay
         layout == VK_IMAGE_LAYOUT_PREINITIALIZED);
 }
 
+static bool image_barrier_family(VkImage image, uint32_t src, uint32_t dst,
+    VkImageLayout old_layout, VkImageLayout new_layout)
+{
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (image && image->win32_shared &&
+        ((src == VK_QUEUE_FAMILY_EXTERNAL && dst == 0 && old_layout == VK_IMAGE_LAYOUT_GENERAL) ||
+         (src == 0 && dst == VK_QUEUE_FAMILY_EXTERNAL && new_layout == VK_IMAGE_LAYOUT_GENERAL)))
+        return true;
+#else
+    (void)image;
+    (void)old_layout;
+    (void)new_layout;
+#endif
+    return (src == VK_QUEUE_FAMILY_IGNORED && dst == VK_QUEUE_FAMILY_IGNORED) ||
+        (src == 0 && dst == 0);
+}
+
 static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_buffer,
     VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
     VkDependencyFlags dependency_flags, uint32_t memory_barrier_count,
@@ -14324,14 +14589,12 @@ static VKAPI_ATTR void VKAPI_CALL cmd_pipeline_barrier(VkCommandBuffer command_b
     }
     for (uint32_t i = 0; valid && i < image_barrier_count; ++i) {
         const auto &barrier = image_barriers[i];
-        const bool same_ignored = barrier.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
-            barrier.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED;
-        const bool same_family = barrier.srcQueueFamilyIndex == 0 &&
-            barrier.dstQueueFamilyIndex == 0;
         VkImage image = barrier.image;
         const VkImageSubresourceRange &range = barrier.subresourceRange;
         valid = barrier.sType == VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER &&
-            !barrier.pNext && (same_ignored || same_family) && image &&
+            !barrier.pNext && image &&
+            image_barrier_family(image, barrier.srcQueueFamilyIndex, barrier.dstQueueFamilyIndex,
+                barrier.oldLayout, barrier.newLayout) &&
             image->owner == command_buffer->owner && image->live && !image->destroy_requested &&
             valid_barrier_image_range(image, range) &&
             valid_image_layout(image, canonical_layout(image, barrier.oldLayout), false) &&
@@ -14590,9 +14853,8 @@ static bool barrier2_dependency_well_formed(VkCommandBuffer cb,
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto &b = info->pImageMemoryBarriers[i]; VkAccessFlags a{}, z{};
         VkImage image = b.image; const auto &r = b.subresourceRange;
-        bool family = (b.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED &&
-            b.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED) ||
-            (b.srcQueueFamilyIndex == 0 && b.dstQueueFamilyIndex == 0);
+        const bool family = image_barrier_family(image, b.srcQueueFamilyIndex,
+            b.dstQueueFamilyIndex, b.oldLayout, b.newLayout);
         if (b.sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 || b.pNext || !family ||
             !image || image->owner != cb->owner || !image->live || image->destroy_requested ||
             (b.oldLayout != b.newLayout &&
@@ -15565,6 +15827,8 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
     auto *scissor = packet.draw.state.scissor;
     // The packets write all four channels. Keep a copy of the whole
     // scissor box when the color mask protects any of them.
+    if (depth_test && image->optimal_color_layout.count && fragment.preserve_channels)
+        return STATUS_NOT_SUPPORTED;
     osvgpu_preserved_channels preserved;
     if (fragment.preserve_channels && packet.draw.state.vertex_count &&
         !preserved.save(static_cast<unsigned char *>(image->memory->backing) +
@@ -15620,6 +15884,25 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
                 depth_storage->allocation, 0);
         }
 #endif
+        if (depth_test && (image->optimal_color_layout.count ||
+                (uniform && uniform->textures.texture_count))) {
+            if (!device->transfer->backend.sampled_d16 || !image->optimal_color_layout.count ||
+                !depth_storage || packed || !uniform || !uniform->textures.texture_count ||
+                !pipeline || !command->source || command->draw_indices || instance.vertex_bytes ||
+                uniform->draw_ids ||
+                packet.instances != 1 ||
+                osvgpu_spirv_depth_bias_present(&command->draw_depth_bias))
+                return STATUS_NOT_SUPPORTED;
+            const uint32_t control = 5u | (command->draw_depth_compare << OSVGPU_DRAW_DEPTH_COMPARE_SHIFT) |
+                (command->draw_depth_write ? OSVGPU_DRAW_DEPTH_WRITE : 0u);
+            status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend, transfer_calls(),
+                packet, color->allocation, pipeline->graphics_storage[program_offset]->allocation,
+                pipeline->graphics_storage[program_offset + 1]->allocation, command->source->allocation,
+                0, {}, attachment_work, uniform->bindings, uniform->allocations,
+                &command->draw_raster, &command->draw_output,
+                {}, 0, &uniform->textures, depth_storage->allocation, control);
+            continue;
+        }
         if (depth_test) {
             status = ensure_tiled_color(device, image);
             if (status != STATUS_SUCCESS) return status;
@@ -15709,6 +15992,27 @@ static NTSTATUS submit_graphics_view(VkDevice device, osvgpu_submission &submiss
             continue;
         }
 #endif
+        if (pipeline && !packet.draw.vertex_inputs && pipeline->draw_ids == OSVGPU_SPIRV_VERTEX_INDEX) {
+            // The VS reads firstVertex from its reserved constant slot. The
+            // hardware supplies the draw-relative ID, with no vertex fetch.
+            if (!uniform || !uniform->draw_ids || !device->transfer->backend.vertex_index_draw)
+                return STATUS_NOT_SUPPORTED;
+            osvgpu_wddm_spirv_output_draw work{};
+            auto &out = work.draw.draw.work.pass;
+            out = packet;
+            out.draw.magic = OSVGPU_WDDM_COMMAND_MAGIC;
+            out.draw.version = OSVGPU_WDDM_COMMAND_VERSION;
+            out.draw.operation = OSVGPU_WDDM_COMMAND_SPIRV_OUTPUT_DRAW;
+            out.draw.size = sizeof(work);
+            work.draw.draw.draw_refs = 3;
+            work.draw.draw.uniform[0] = {3, OSVGPU_SPIRV_DRAW_CBUF, 0, OSVGPU_SPIRV_UNIFORM_ALIGNMENT};
+            work.draw.raster = command->draw_raster;
+            work.output = command->draw_output;
+            D3DKMT_HANDLE refs[] = {color->allocation, pipeline->graphics_storage[program_offset]->allocation,
+                pipeline->graphics_storage[program_offset + 1]->allocation, uniform->draw_ids};
+            status = osvgpu_submit_wddm_packet(device->transfer->backend, transfer_calls(), &work, sizeof(work), refs, 4, 0);
+            continue;
+        }
         const bool output = command->draw_uses_output ||
             (pipeline && image->optimal_color_layout.count);
         status = osvgpu_submit_wddm_spirv_render_pass(device->transfer->backend,
@@ -16487,7 +16791,7 @@ static void progress_timeline_queue(VkDevice device)
             VkSemaphore semaphore = batch.pWaitSemaphores[j];
             if (semaphore->timeline) {
                 const uint64_t wait_value = values ? values->wait_values[j] : 0;
-                if (semaphore->value < wait_value) ready = false;
+                if (read_timeline_value(semaphore) < wait_value) ready = false;
             } else if (!semaphore->signaled) ready = false;
         }
         if (!ready) {
@@ -16522,9 +16826,12 @@ static void progress_timeline_queue(VkDevice device)
         }
         for (uint32_t j = 0; j < batch.signalSemaphoreCount; ++j) {
             VkSemaphore semaphore = batch.pSignalSemaphores[j];
-            if (semaphore->timeline)
-                semaphore->value = values->signal_values[j];
-            else semaphore->signaled = true;
+            if (semaphore->timeline) {
+                if (!publish_timeline_value(device, semaphore, values->signal_values[j])) {
+                    device->lost = true;
+                    break;
+                }
+            } else semaphore->signaled = true;
         }
         ++entry->timeline_cursor;
         WakeAllConditionVariable(&device->sync_changed);
@@ -16563,14 +16870,24 @@ static void finish_timeline_progress(VkDevice device)
     }
 }
 
-#ifndef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
 static DWORD WINAPI timeline_worker_main(void *argument)
 {
     auto device = static_cast<VkDevice>(argument);
     AcquireSRWLockExclusive(&device->sync_lock);
     while (!device->timeline_worker_stop) {
-        while (!device->timeline_worker_stop && !device->timeline_progress_requested)
+        while (!device->timeline_worker_stop && !device->timeline_progress_requested) {
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+            // A foreign device can advance a shared fence without a host
+            // Vulkan call. Recheck a stalled head without occupying a GPU queue.
+            const DWORD timeout = device->external_semaphore_win32_enabled && device->timeline_head ? 2 : INFINITE;
+            if (!SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, timeout, 0) &&
+                GetLastError() == ERROR_TIMEOUT)
+                break;
+#else
             SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, INFINITE, 0);
+#endif
+        }
         if (device->timeline_worker_stop) break;
         progress_timeline_queue(device);
         if (device->timeline_progressing) finish_timeline_progress(device);
@@ -16856,8 +17173,9 @@ static VkResult validate_recorded_stream(VkDevice device, osvgpu_submission &sub
             VkBuffer index = command->draw_indices;
             if (!graphics_enabled(device) || !image || !image->storage ||
                 !image->storage->allocation || !image->memory || image->memory->freed ||
-                (command->pipeline && (!vertex || !vertex->live || !vertex->allocation ||
-                    !vertex->memory || vertex->memory->freed || command->pipeline->destroy_requested)))
+                (command->pipeline && (command->pipeline->destroy_requested ||
+                    (command->pipeline->draw_packet.vertex_inputs && (!vertex || !vertex->live ||
+                        !vertex->allocation || !vertex->memory || vertex->memory->freed)))))
                 return VK_ERROR_INITIALIZATION_FAILED;
             if (index && (!index->live || index->destroy_requested || !index->allocation ||
                 !index->memory || index->memory->freed))
@@ -17347,7 +17665,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_DEVICE_LOST;
     }
-#ifndef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     if (device->timeline_semaphore_enabled) {
         const VkResult result = enqueue_timeline_submit(device, count, submits, fence);
         ReleaseSRWLockExclusive(&device->sync_lock);
@@ -17367,7 +17685,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
         ReleaseSRWLockExclusive(&device->sync_lock);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     if (timeline_fifo_submit(device, count, submits)) {
         const bool owns_timeline_progress = !device->queue_busy &&
             !device->timeline_progressing;
@@ -17383,7 +17701,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count
 #endif
     // Reserve the cleanup owner before dropping sync_lock. Host signals that
     // arrive while the reaper walks device lists request a second drain pass.
-#ifdef OSVGPU_WDDM_FIXTURE
+#ifdef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     device->timeline_progressing = true;
     finish_timeline_progress(device);
 #endif
@@ -17609,7 +17927,7 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     device->memory_tearing_down = true;
     while (compute_tiles_enabled(device) && device->queue_busy)
         SleepConditionVariableSRW(&device->sync_changed, &device->sync_lock, INFINITE, 0);
-#ifndef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     if (device->timeline_worker) {
         device->timeline_worker_stop = true;
         WakeAllConditionVariable(&device->sync_changed);
@@ -17720,6 +18038,9 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
     device->semaphores = nullptr;
     while (semaphore) {
         VkSemaphore next = semaphore->next;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        release_win32_semaphore(semaphore);
+#endif
         free_vulkan_object(semaphore, semaphore->allocator);
         semaphore = next;
     }
@@ -17768,8 +18089,8 @@ static VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device,
         VkBuffer buffer = device->owned_buffers;
         NTSTATUS status = STATUS_SUCCESS;
         if (buffer->allocation)
-            status = osvgpu_destroy_wddm_buffer(device->transfer->backend.device,
-                buffer->allocation, transfer_calls());
+            status = destroy_vulkan_buffer_backing(
+                device->transfer->backend.device, buffer, buffer->allocation);
         unlink_buffer(device, buffer);
         if (status == STATUS_SUCCESS) {
             buffer->allocation = 0;
@@ -17879,6 +18200,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     bool memory_priority_feature_requested = false;
     bool pageable_memory_feature_requested = false;
     bool timeline_extension_enabled = false;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    bool external_memory = false, external_memory_win32 = false;
+    bool external_semaphore = false, external_semaphore_win32 = false;
+#endif
     bool timeline_feature_present = false;
     bool timeline_feature_enabled = false;
     // VkDevicePrivateDataCreateInfo may appear more than once, and the sum of
@@ -18157,6 +18482,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
             enabled = &image_format_list_enabled;
         else if (!std::strcmp(extension, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
             enabled = &timeline_extension_enabled;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        else if (!std::strcmp(extension, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                 physical_win32_texture(physical))
+            enabled = &external_memory;
+        else if (!std::strcmp(extension, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+                 physical_win32_texture(physical))
+            enabled = &external_memory_win32;
+        else if (!std::strcmp(extension, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) && physical_win32_fence(physical))
+            enabled = &external_semaphore;
+        else if (!std::strcmp(extension, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME) && physical_win32_fence(physical))
+            enabled = &external_semaphore_win32;
+#endif
         else if (!std::strcmp(extension, VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME))
             enabled = &descriptor_update_template_enabled;
         else if (!std::strcmp(extension, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) &&
@@ -18238,6 +18575,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         if (*enabled) return VK_ERROR_INITIALIZATION_FAILED;
         *enabled = true;
     }
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if ((external_semaphore_win32 && !external_semaphore) ||
+        (external_memory_win32 && !external_memory))
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+#endif
     if (timeline_feature_present && !timeline_extension_enabled)
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     if (timeline_feature_enabled && !timeline_extension_enabled)
@@ -18422,6 +18764,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
     device->host_image_copy_enabled = host_image_copy_enabled;
     device->host_image_copy_feature = host_image_copy_feature;
     device->timeline_semaphore_extension_enabled = timeline_extension_enabled;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    device->external_memory_win32_enabled = external_memory_win32;
+    device->external_semaphore_win32_enabled = external_semaphore_win32;
+    device->host_memory_type = physical_win32_texture(physical) ? 1u : 0u;
+#endif
     device->timeline_semaphore_enabled = timeline_extension_enabled && timeline_feature_enabled;
     device->device_memory_requirements_fixture_enabled =
         memory_requirements2_enabled && maintenance1_enabled;
@@ -18482,7 +18829,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL create_device(
         destroy_device(device, allocator);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-#ifndef OSVGPU_WDDM_FIXTURE
+#ifndef OSVGPU_TIMELINE_SYNCHRONOUS_FIXTURE
     if (device->timeline_semaphore_enabled) {
         device->timeline_worker = CreateThread(nullptr, 0, timeline_worker_main, device, 0, nullptr);
         if (!device->timeline_worker) {
@@ -18628,13 +18975,30 @@ static VKAPI_ATTR void VKAPI_CALL get_external_fence_properties(
 }
 
 static VKAPI_ATTR void VKAPI_CALL get_external_semaphore_properties(
-    VkPhysicalDevice physical, const VkPhysicalDeviceExternalSemaphoreInfo *,
+    VkPhysicalDevice physical, const VkPhysicalDeviceExternalSemaphoreInfo *info,
     VkExternalSemaphoreProperties *out)
 {
     (void)physical;
+    (void)info;
     out->exportFromImportedHandleTypes = 0;
     out->compatibleHandleTypes = 0;
     out->externalSemaphoreFeatures = 0;
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (!physical_win32_fence(physical) ||
+        !info || info->handleType != win32_fence_type)
+        return;
+    for (auto *chain = static_cast<const VkBaseInStructure *>(info->pNext); chain; chain = chain->pNext) {
+        if (chain->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) continue;
+        const auto &type = reinterpret_cast<const VkSemaphoreTypeCreateInfo &>(*chain);
+        if (type.semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+            out->exportFromImportedHandleTypes = win32_fence_type;
+            out->compatibleHandleTypes = win32_fence_type;
+            out->externalSemaphoreFeatures = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+                VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+        }
+        break;
+    }
+#endif
 }
 
 #if defined(OSVGPU_WDDM_FIXTURE)
@@ -18839,6 +19203,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL get_image_format_properties2(
         }
     }
     if (external_info && external_info->handleType != 0) {
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+        if (external_info->handleType == win32_texture_type && physical_win32_texture(device) &&
+            win32_texture_shape(info->format, info->type, info->tiling, info->usage, info->flags)) {
+            const auto result = get_image_format_properties(device, info->format, info->type,
+                info->tiling, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, info->flags, &out->imageFormatProperties);
+            if (result != VK_SUCCESS) return result;
+            auto &limits = out->imageFormatProperties;
+            const auto max_extent = graphics_max_extent(physical_graphics_enabled(device, false, true));
+            limits.maxExtent = {max_extent.width, max_extent.height, 1};
+            limits.maxArrayLayers = limits.maxMipLevels = 1;
+            limits.maxResourceSize = osvgpu_wddm_rgba8_attachment_layout(
+                max_extent.width, max_extent.height).bytes;
+            for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain; chain = chain->pNext) {
+                if (chain->sType != VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) continue;
+                auto &properties = reinterpret_cast<VkExternalImageFormatProperties &>(*chain).externalMemoryProperties;
+                properties.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
+                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+                properties.exportFromImportedHandleTypes = win32_texture_type;
+                properties.compatibleHandleTypes = win32_texture_type;
+            }
+            return VK_SUCCESS;
+        }
+#endif
         for (auto *chain = static_cast<VkBaseOutStructure *>(out->pNext); chain;
              chain = chain->pNext) {
             if (chain->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
@@ -19243,6 +19630,20 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc_addr(
         return reinterpret_cast<PFN_vkVoidFunction>(create_semaphore);
     if (!std::strcmp(name, "vkDestroySemaphore"))
         return reinterpret_cast<PFN_vkVoidFunction>(destroy_semaphore);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (device->external_memory_win32_enabled) {
+        if (!std::strcmp(name, "vkGetMemoryWin32HandleKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_memory_win32);
+        if (!std::strcmp(name, "vkGetMemoryWin32HandlePropertiesKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_memory_win32_properties);
+    }
+    if (device->external_semaphore_win32_enabled) {
+        if (!std::strcmp(name, "vkImportSemaphoreWin32HandleKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(import_semaphore_win32);
+        if (!std::strcmp(name, "vkGetSemaphoreWin32HandleKHR"))
+            return reinterpret_cast<PFN_vkVoidFunction>(get_semaphore_win32);
+    }
+#endif
     if (device->timeline_semaphore_extension_enabled) {
         if (!std::strcmp(name, "vkGetSemaphoreCounterValueKHR"))
             return reinterpret_cast<PFN_vkVoidFunction>(get_semaphore_counter_value);
@@ -19552,6 +19953,16 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *name)
     PROC(vkEnumerateDeviceLayerProperties, enumerate_device_layers);
     PROC(vkCreateDevice, create_device);
     PROC(vkGetDeviceProcAddr, get_device_proc_addr);
+#if OSVGPU_INTERNAL_VULKAN_WIN32_INTEROP
+    if (instance->external_memory_capabilities_enabled) {
+        PROC(vkGetMemoryWin32HandleKHR, get_memory_win32);
+        PROC(vkGetMemoryWin32HandlePropertiesKHR, get_memory_win32_properties);
+    }
+    if (instance->external_semaphore_capabilities_enabled) {
+        PROC(vkImportSemaphoreWin32HandleKHR, import_semaphore_win32);
+        PROC(vkGetSemaphoreWin32HandleKHR, get_semaphore_win32);
+    }
+#endif
 #ifdef _WIN32
     if (osvgpu_device_api_version >= VK_API_VERSION_1_1 &&
         instance->api_version >= VK_API_VERSION_1_1) {

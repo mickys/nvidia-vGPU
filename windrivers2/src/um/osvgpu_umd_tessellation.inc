@@ -68,7 +68,8 @@ static HRESULT osvgpu_encode_prepared_tessellation(void *opaque, struct osvgpu_w
     osvgpu_umd_resource *const *resources, UINT count)
 {
     struct osvgpu_prepared_tessellation *state = opaque;
-    if (count != 4 || draw->topology != 4) return DXGI_ERROR_UNSUPPORTED;
+    if (count != 4 || osvgpu_patch_points(draw->topology) != state->pair->input_control_points)
+        return DXGI_ERROR_UNSUPPORTED;
     const osvgpu_umd_resource *refs[] = {
         resources[0], resources[1], resources[2], resources[3], state->hull, state->domain,
     };
@@ -102,10 +103,32 @@ static HRESULT osvgpu_encode_prepared_tessellation(void *opaque, struct osvgpu_w
         !osvgpu_tessellation_image_matches(state->domain, &state->pair->domain))
         return E_INVALIDARG;
 
-    draw->topology = OSVGPU_TESS_PATCH_LIST_3;
-    return osvgpu_encode_c997_tessellation_draw(draw, state->pair, 4, 5,
+    return osvgpu_encode_c997_tessellation_replay(draw, state->pair, 4, 5,
         allocations, ARRAYSIZE(allocations), UINT64_C(1) << draw->target,
         state->push, state->capacity, state->written) ? E_INVALIDARG : S_OK;
+}
+
+/* Compare the complete compiler fixture to the instruction stream copied
+ * by the DDI create call before replay uses its container signatures. */
+static BOOL osvgpu_bound_tessellation_code(const osvgpu_umd_shader *shader,
+    const void *data, size_t bytes)
+{
+    if (!shader || !data || bytes < 32 || bytes > 4096 || bytes % 4) return FALSE;
+    UINT words[1024];
+    memcpy(words, data, bytes);
+    if (words[0] != 0x43425844 || words[6] != bytes ||
+        words[7] > (bytes - 32) / 4) return FALSE;
+    for (UINT i = 0; i < words[7]; ++i) {
+        const UINT offset = words[8 + i];
+        if (offset % 4 || offset > bytes - 8) return FALSE;
+        const UINT *chunk = words + offset / 4;
+        if (chunk[1] > bytes - offset - 8) return FALSE;
+        if (chunk[0] == 0x58454853) {
+            return chunk[1] == shader->dwords * sizeof(*words) &&
+                !memcmp(chunk + 2, shader->code, chunk[1]);
+        }
+    }
+    return FALSE;
 }
 
 /* CPU-only packet replay. The returned stream records the resident mappings
@@ -119,7 +142,9 @@ static HRESULT osvgpu_replay_tessellation(osvgpu_umd_device *device,
     *written = 0;
     if (!device || !resolve || !push || !device->context_created ||
         device->render_pending || !device->viewport_count || !(device->sample_mask & 1) ||
-        device->topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+        !osvgpu_patch_points(device->topology) ||
+        !osvgpu_bound_tessellation_code(device->shaders[OSVGPU_UMD_STAGE_HULL], hs, hs_bytes) ||
+        !osvgpu_bound_tessellation_code(device->shaders[OSVGPU_UMD_STAGE_DOMAIN], ds, ds_bytes) ||
         device->render_target_count != 1 || !device->render_targets[0] ||
         device->render_targets[0]->mip || device->render_targets[0]->layer ||
         !device->render_targets[0]->resource || device->render_targets[0]->resource->desc.flags ||
@@ -148,7 +173,7 @@ static HRESULT osvgpu_replay_tessellation(osvgpu_umd_device *device,
             &pair, &hull.program_resource, &domain.program_resource, resolve,
             runtime, push, capacity, written,
         };
-        status = osvgpu_prepare_draw(device, 3, 0, FALSE, 0, 1, 0,
+        status = osvgpu_prepare_draw(device, pair.input_control_points, 0, FALSE, 0, 1, 0,
             osvgpu_encode_prepared_tessellation, &state);
     }
     if (SUCCEEDED(status) && !*written) status = DXGI_ERROR_UNSUPPORTED;

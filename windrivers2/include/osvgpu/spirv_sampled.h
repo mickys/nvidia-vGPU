@@ -100,6 +100,8 @@ static inline osvgpu_spirv_sample_format osvgpu_spirv_packed_float_sample_format
  * not apply is zero. OUTPUT needs RASTER. */
 #define OSVGPU_SPIRV_SAMPLED_RASTER 1u
 #define OSVGPU_SPIRV_SAMPLED_OUTPUT 2u
+/* D16 is reference four. The reserved word then holds draw.depth_control. */
+#define OSVGPU_SPIRV_SAMPLED_D16 4u
 
 /* Where the miniport takes a texture's layout from. */
 /* Pitch-linear texels from the start of a buffer allocation: format, width,
@@ -160,7 +162,7 @@ struct osvgpu_spirv_sampled_state {
 };
 /* References: the uniform draw's (draw_refs, then constant buffers), then one
  * or more texture allocations. Every reference after the first texture
- * reference is a texture; the color target is the only write reference. */
+ * reference is a texture; color and an enabled D16 write are the only writable references. */
 struct osvgpu_wddm_spirv_sampled_draw {
     struct osvgpu_wddm_spirv_output_draw draw;
     struct osvgpu_spirv_sampled_state sampled;

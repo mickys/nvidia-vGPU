@@ -669,6 +669,78 @@ static void test_direct(bool check_coverage)
     std::printf("PASS direct\n");
 }
 
+static void test_storage_dispatch()
+{
+    Env env = create_env();
+    const auto command = allocate(env);
+    begin(command);
+    bind(env, command);
+    vkCmdDispatch(command, 2, 3, 1);
+    OK(vkEndCommandBuffer(command));
+    arm(env);
+    OK(submit(env, {command}));
+    CHECK(launches() == 1);
+    check_grid(2, 3, 1);
+    MARKED(env, true);
+    destroy_env(env);
+    std::puts("PASS storage-buffer dispatch and readback");
+}
+
+template<class T>
+static T launcher_entry(const char *name)
+{
+    const auto fn = reinterpret_cast<T>(vk_icdGetInstanceProcAddr(instance, name));
+    CHECK(fn);
+    return fn;
+}
+
+static void test_launcher_queries()
+{
+    // The production device reports Vulkan 1.0, so launchers use the KHR
+    // names exposed by VK_KHR_get_physical_device_properties2.
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    launcher_entry<PFN_vkGetPhysicalDeviceFeatures2KHR>("vkGetPhysicalDeviceFeatures2KHR")(
+        physical, &features);
+    VkPhysicalDeviceFeatures legacy_features{};
+    launcher_entry<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(
+        physical, &legacy_features);
+    CHECK(!std::memcmp(&features.features, &legacy_features, sizeof(legacy_features)));
+
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    launcher_entry<PFN_vkGetPhysicalDeviceProperties2KHR>("vkGetPhysicalDeviceProperties2KHR")(
+        physical, &properties);
+    CHECK(properties.properties.apiVersion == VK_API_VERSION_1_0);
+    CHECK(properties.properties.vendorID == 0x10de && properties.properties.deviceID == 0x26b1);
+    CHECK(properties.properties.limits.maxStorageBufferRange >= sizeof(uint32_t));
+
+    VkFormatProperties2 format{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    const auto formats = launcher_entry<PFN_vkGetPhysicalDeviceFormatProperties2KHR>(
+        "vkGetPhysicalDeviceFormatProperties2KHR");
+    formats(physical, VK_FORMAT_R8G8B8A8_UNORM, &format);
+    CHECK(format.formatProperties.linearTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+    formats(physical, VK_FORMAT_UNDEFINED, &format);
+    CHECK(!format.formatProperties.linearTilingFeatures &&
+          !format.formatProperties.optimalTilingFeatures &&
+          !format.formatProperties.bufferFeatures);
+
+    VkPhysicalDeviceMemoryProperties2 memory{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    launcher_entry<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>("vkGetPhysicalDeviceMemoryProperties2KHR")(
+        physical, &memory);
+    const auto &mem = memory.memoryProperties;
+    CHECK(mem.memoryTypeCount && mem.memoryTypeCount <= VK_MAX_MEMORY_TYPES);
+    CHECK(mem.memoryHeapCount && mem.memoryHeapCount <= VK_MAX_MEMORY_HEAPS);
+    VkMemoryPropertyFlags advertised = 0;
+    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i) {
+        const auto &type = mem.memoryTypes[i];
+        CHECK(type.heapIndex < mem.memoryHeapCount && mem.memoryHeaps[type.heapIndex].size);
+        advertised |= type.propertyFlags;
+    }
+    const auto required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    CHECK((advertised & required) == required);
+    std::puts("PASS launcher features2, properties2, formats and memory types");
+}
+
 // Every zero pattern, then nonempty grids up to the limit.
 static void test_grids()
 {
@@ -2406,12 +2478,15 @@ int main(int argc, char **argv)
         else if (!std::strncmp(argv[i], "--only=", 7)) only = argv[i] + 7;
         else path = argv[i];
     }
-    FILE *file = std::fopen(path ? path : "compute.spv", "rb");
-    CHECK(file);
-    uint32_t word;
-    while (std::fread(&word, 4, 1, file) == 1) shader.push_back(word);
-    std::fclose(file);
-    CHECK(!shader.empty());
+    const bool queries_only = only && !std::strcmp(only, "launcher-queries");
+    if (!queries_only) {
+        FILE *file = std::fopen(path ? path : "compute.spv", "rb");
+        CHECK(file);
+        uint32_t word;
+        while (std::fread(&word, 4, 1, file) == 1) shader.push_back(word);
+        std::fclose(file);
+        CHECK(!shader.empty());
+    }
 
     const auto create = reinterpret_cast<PFN_vkCreateInstance>(
         vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
@@ -2438,10 +2513,13 @@ int main(int argc, char **argv)
 
     const auto wants = [only](const char *name) { return !only || !std::strcmp(only, name); };
     unsigned groups = 0;
+    if (queries_only) { test_launcher_queries(); ++groups; }
+    const bool storage_only = only && !std::strcmp(only, "storage-dispatch");
+    if (storage_only && compute_expected()) { test_storage_dispatch(); ++groups; }
     // "direct" alone needs no indirect entry point.
     if (wants("gating")) { test_gating(); ++groups; }
     if (wants("aliases")) { test_aliases(); ++groups; }
-    if (compute_expected()) {
+    if (compute_expected() && !queries_only && !storage_only) {
         if (wants("direct") || wants("direct-coverage")) {
             test_direct(wants("direct-coverage"));
             ++groups;

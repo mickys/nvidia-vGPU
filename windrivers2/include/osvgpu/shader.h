@@ -14,6 +14,7 @@ int osvgpu_shader_validate_framing(const uint32_t *code, size_t available_dwords
  * Operand validation and native-code support are compiler concerns. */
 int osvgpu_shader_validate(const uint32_t *code, size_t available_dwords,
     uint32_t *stage, uint32_t *dwords);
+int osvgpu_triangle_passthrough(const uint32_t *code, size_t count, const uint8_t expected[32]);
 #define OSVGPU_SHADER_HEADER_BYTES 128u
 /* Turing/Ada image: 128-byte SPH then 128-bit instructions, page padded. */
 static inline int osvgpu_shader_code_is_framed(uint32_t code_bytes)

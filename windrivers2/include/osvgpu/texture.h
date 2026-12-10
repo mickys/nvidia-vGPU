@@ -5,10 +5,60 @@
 #include "osvgpu/draw.h"
 #include "osvgpu/escape.h"
 #include "osvgpu/mip_layout.h"
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+/* Rebase a typed view within its kernel-owned video allocation. */
+static inline int osvgpu_draw_plane_view(struct osvgpu_draw_allocation *a, uint32_t format)
+{
+    struct osvgpu_plane_span p;
+    if (!a || a->flags || !a->gpu_va || a->gpu_va >= OSVGPU_GPFIFO_GPU_VA_LIMIT ||
+        a->bytes > OSVGPU_GPFIFO_GPU_VA_LIMIT - a->gpu_va ||
+        !osvgpu_plane_span(a->format, format, a->width, a->height, &p) ||
+        a->pitch != p.pitch || a->bytes != p.total)
+        return 0;
+    a->gpu_va += p.offset;
+    a->width = p.width;
+    a->height = p.height;
+    a->bytes = p.bytes;
+    a->format = format;
+    return 1;
+}
+#endif
 /* NVIDIA clc997tex.h COMPONENTS_SIZES, DATA_TYPE and SOURCE fields.
  * This word is shared by the block-linear and pitch-linear headers. */
 static inline uint32_t osvgpu_color_texture_word(uint32_t format)
 {
+    /* C997 texture component sizes, type and RGBA sources. BC4/5 expand to R001/RG01. */
+    switch (format) {
+    case OSVGPU_DXGI_FORMAT_BC2_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC2_UNORM_SRGB: return 0x58d24925u; /* DXT23 */
+    case OSVGPU_DXGI_FORMAT_BC4_UNORM: return 0x70124927u; /* DXN1 UNORM */
+    case OSVGPU_DXGI_FORMAT_BC4_SNORM: return 0x701124a7u; /* DXN1 SNORM */
+    case OSVGPU_DXGI_FORMAT_BC5_UNORM: return 0x70d24928u; /* DXN2 UNORM */
+    case OSVGPU_DXGI_FORMAT_BC5_SNORM: return 0x70d124a8u; /* DXN2 SNORM */
+    case OSVGPU_DXGI_FORMAT_BC6H_UF16: return 0x78d7ff91u;
+    case OSVGPU_DXGI_FORMAT_BC6H_SF16: return 0x78d7ff90u;
+    case OSVGPU_DXGI_FORMAT_BC7_UNORM:
+    case OSVGPU_DXGI_FORMAT_BC7_UNORM_SRGB: return 0x58d24917u; /* BC7U */
+    case OSVGPU_DXGI_FORMAT_R11G11B10_FLOAT: return 0x78d7ffa1u;
+    case OSVGPU_DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return 0x78d7ffa0u;
+    case OSVGPU_DXGI_FORMAT_B5G6R5_UNORM: return 0x74e24915u;
+    case OSVGPU_DXGI_FORMAT_B5G5R5A1_UNORM: return 0x54e24914u;
+    case OSVGPU_DXGI_FORMAT_B4G4R4A4_UNORM: return 0x54e24912u;
+    default: break;
+    }
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if (format == 49 || format == 56 || format == 35) {
+        const uint32_t sizes = format == 49 ? 0x18u : format == 56 ? 0x1bu : 0x0cu;
+        return sizes | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
+            (2u << 19) | ((format == 56 ? 0u : 3u) << 22) | (7u << 28);
+    }
+#endif
+    if (format == OSVGPU_DXGI_FORMAT_R16_FLOAT)
+        return 0x1bu | (7u << 7) | (7u << 10) | (7u << 13) | (7u << 16) |
+            (2u << 19) | (7u << 28); /* R16 float, R001 */
+    if (format == OSVGPU_STORAGE_FORMAT_R32_FLOAT_TARGET || format == OSVGPU_DXGI_FORMAT_R32_FLOAT)
+        return 0x0fu | (7u << 7) | (7u << 10) | (7u << 13) | (7u << 16) |
+            (2u << 19) | (7u << 28); /* R32 float, R001 */
     if (format == OSVGPU_ESCAPE_FORMAT_R8_UNORM)
         return 0x1du | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) |
             (2u << 19) | (7u << 28); /* R8 UNORM, (R, 0, 0, 1). */
@@ -27,7 +77,7 @@ static inline uint32_t osvgpu_color_texture_word(uint32_t format)
          format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB) ? 0x26u : /* DXT45 */
         (format == OSVGPU_DXGI_FORMAT_BC1_UNORM ||
          format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB) ? 0x24u : 8u; /* DXT1 */
-    const uint32_t type = (fp32 || fp16) ? 7u : 2u; /* NUM_FLOAT / NUM_UNORM */
+    const uint32_t type = (fp32 || fp16) ? 7u : format == OSVGPU_DXGI_FORMAT_RGBA8_UINT ? 4u : 2u;
     return size | (type << 7) | (type << 10) | (type << 13) | (type << 16) |
         ((bgra ? 4u : 2u) << 19) | (3u << 22) | ((bgra ? 2u : 4u) << 25) |
         ((bgrx ? 7u : 5u) << 28); /* BGRX has constant float one for alpha. */
@@ -174,6 +224,10 @@ static inline int osvgpu_texture_header(const struct osvgpu_draw_allocation *a,
             return -1;
     }
     const uint32_t texel_bytes = fp32 ? OSVGPU_RGBA32_FLOAT_TEXEL_BYTES :
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+        a && (a->format == 49 || a->format == 56 || a->format == 35) ?
+            osvgpu_plane_bpp(a->format) :
+#endif
         a ? osvgpu_color_texel_bytes(a->format) : 0;
     if(!texel_bytes || !output || !a->gpu_va || (a->gpu_va&31) ||
        a->gpu_va>=(UINT64_C(1)<<49) || !a->width || !a->height ||
@@ -252,17 +306,17 @@ static inline int osvgpu_bc1_srgb_texture_header(const struct osvgpu_draw_alloca
 static inline int osvgpu_bc_mip_texture_header(const struct osvgpu_draw_allocation *a,
     uint32_t format, uint32_t first, uint32_t count, uint32_t output[8])
 {
-    const int srgb = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB;
-    if (!srgb && format != OSVGPU_DXGI_FORMAT_BC3_UNORM)
-        return -1;
-    const uint32_t storage = srgb ?
-        OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB : OSVGPU_UMD_RESOURCE_TILED_BC3;
+    const int srgb = format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB ||
+        format == OSVGPU_DXGI_FORMAT_BC2_UNORM_SRGB ||
+        format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB || format == OSVGPU_DXGI_FORMAT_BC7_UNORM_SRGB;
+    if (!a) return -1;
+    const uint32_t storage = a->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK;
+    if (!(storage & OSVGPU_UMD_RESOURCE_TILED_BC_MASK)) return -1;
     const uint64_t limit = UINT64_C(1) << 48; /* NIL's pre-Hopper address range. */
     struct osvgpu_mip_layout layout;
-    if (!a || !output || !a->gpu_va || a->gpu_va >= limit ||
+    if (!output || !a->gpu_va || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va || a->bytes > UINT32_MAX ||
         a->format != format ||
-        (a->flags & ~OSVGPU_UMD_RESOURCE_MIP_MASK) != storage ||
         osvgpu_bc_layout_make_storage(format, a->width, a->height,
             osvgpu_umd_mip_count(a->flags), storage, &layout) ||
         a->pitch != layout.levels[0].row_bytes || a->bytes != osvgpu_bc3_allocation_bytes(&layout) ||
@@ -546,6 +600,7 @@ struct osvgpu_buffer_view { uint32_t format, first, count; };
 /* The whole FP16 cube of a six-face allocation: `first` and `count` are its mip
  * range. A header is made only with OSVGPU_INTERNAL_FP16_CUBE_STORAGE=1, and
  * only the pixel stage may bind it (card #335). */
+#define OSVGPU_TEXTURE_RGBA8_CUBE_VIEW UINT32_C(0x80000006)
 #define OSVGPU_TEXTURE_FP16_CUBE_VIEW UINT32_C(0x80000004)
 /* The single level of a tiled RGBA32_FLOAT Texture1D, for a pixel SRV. */
 #define OSVGPU_TEXTURE_RGBA32_1D_VIEW UINT32_C(0x80000005)
@@ -611,7 +666,9 @@ static inline int osvgpu_fp16_cube_texture_header(const struct osvgpu_draw_alloc
     struct osvgpu_mip_layout layout;
     uint32_t bytes;
 
-    if (!a || !output || a->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT ||
+    if (!a || !output || a->width != a->height ||
+        (a->format != OSVGPU_DXGI_FORMAT_RGBA16_FLOAT &&
+         a->format != OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM) ||
         !a->gpu_va || (a->gpu_va & 511u) || a->gpu_va >= limit ||
         a->bytes > limit - a->gpu_va)
         return -1;
@@ -732,6 +789,22 @@ struct osvgpu_wddm_textured_draw {
     struct osvgpu_wddm_draw draw;
     struct osvgpu_draw_textures textures;
 };
+/* Optional suffix of the D3D11 trial's direct textured packet. An empty
+ * scissor disables the slot. The original packet keeps its wire size. */
+#define OSVGPU_DRAW_VIEWPORTS 16u
+struct osvgpu_draw_viewport {
+    uint32_t scale[3], offset[3], depth_min, depth_max;
+    int32_t scissor[4];
+};
+struct osvgpu_wddm_viewport_draw {
+    struct osvgpu_wddm_textured_draw textured;
+    struct osvgpu_draw_viewport viewports[OSVGPU_DRAW_VIEWPORTS];
+};
+struct osvgpu_wddm_geometry_viewport_draw {
+    struct osvgpu_wddm_geometry_draw geometry;
+    struct osvgpu_draw_viewport viewports[OSVGPU_DRAW_VIEWPORTS];
+};
+
 #if defined(__cplusplus)
 static_assert(sizeof(osvgpu_wddm_textured_draw)==7208,"textured draw ABI");
 #else
@@ -837,10 +910,20 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
     const struct osvgpu_buffer_view *v,uint32_t output[8])
 {
     if (!a || !v) return -1;
+#if OSVGPU_INTERNAL_PLANE_VIEWS
+    if (osvgpu_planar(a->format)) {
+        struct osvgpu_draw_allocation plane = *a;
+        return !v->first && !v->count && osvgpu_draw_plane_view(&plane, v->format) ?
+            osvgpu_texture_header(&plane, output) : -1;
+    }
+#endif
     if (v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW)
         return osvgpu_linear_level_texture_header(a, v, output);
+    if (v->format == OSVGPU_TEXTURE_RGBA8_CUBE_VIEW)
+        return a->format == OSVGPU_ESCAPE_FORMAT_R8G8B8A8_UNORM ?
+            osvgpu_fp16_cube_texture_header(a, v->first, v->count, output) : -1;
 #if OSVGPU_INTERNAL_FP16_CUBE_STORAGE
-    if (v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW)
+    if (v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW && a->format == OSVGPU_DXGI_FORMAT_RGBA16_FLOAT)
         return osvgpu_fp16_cube_texture_header(a, v->first, v->count, output);
 #endif
 #if OSVGPU_INTERNAL_TILED_RGBA32_1D
@@ -873,6 +956,8 @@ static inline int osvgpu_resource_view_header(const struct osvgpu_draw_allocatio
             osvgpu_array_texture_header(a, v, output) : -1;
     if (a->flags == OSVGPU_UMD_RESOURCE_BUFFER)
         return osvgpu_buffer_texture_header(a,v->format,v->first,v->count,output);
+    if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC)
+        return osvgpu_bc_mip_texture_header(a, v->format, v->first, v->count, output);
     if (v->format == OSVGPU_DXGI_FORMAT_BC1_UNORM_SRGB) {
         if (a->flags & OSVGPU_UMD_RESOURCE_TILED_BC1_SRGB)
             return osvgpu_bc_mip_texture_header(a,v->format,v->first,v->count,output);
@@ -957,7 +1042,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 array_sample = 1;
             }
             if ((v->format == OSVGPU_TEXTURE_LINEAR_LEVEL_VIEW ||
-                 v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW ||
+                 v->format == OSVGPU_TEXTURE_FP16_CUBE_VIEW || v->format == OSVGPU_TEXTURE_RGBA8_CUBE_VIEW ||
                  v->format == OSVGPU_TEXTURE_RGBA32_1D_VIEW) && stage != 1)
                 return -1;
             uint32_t index=t->allocations[stage][slot];
@@ -989,6 +1074,7 @@ static inline int osvgpu_textures_validate_targets(const struct osvgpu_draw_text
                 osvgpu_single_pixel_texture_binding(t))
                 bc1_aniso = 1;
             if (v->format == OSVGPU_DXGI_FORMAT_BC3_UNORM_SRGB &&
+                !(allocations[index].flags & OSVGPU_UMD_RESOURCE_TILED_BC) &&
                 (stage != 1 || slot != 0 ||
                  (!osvgpu_bc3_srgb_material_bindings(t) &&
                   (t->samplers[1][5].mip_filter != OSVGPU_SAMPLER_SCENE_SHADOW ||

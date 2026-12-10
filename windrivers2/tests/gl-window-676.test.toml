@@ -1,0 +1,19 @@
+schema = 1
+name = "gl-window-676"
+program = "gl_window_676.exe"
+profile = "nvumd-discover"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = true
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 60
+risk = "kernel-submit"
+judged = ["^PASS gl-window-676 frames=120$"]
+cards = [594]
+cold = false
+steps = []
+collectors = []

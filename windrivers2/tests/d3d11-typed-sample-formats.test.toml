@@ -1,0 +1,19 @@
+schema = 1
+name = "d3d11-typed-sample-formats"
+program = "test_typed_sample_formats.exe"
+profile = "nvumd-probe"
+session = "interactive"
+reference = "none"
+reference_args = []
+compare = []
+legacy_exit_line = false
+precondition = "desktop"
+args = []
+expected_exit = 0
+timeout_s = 120
+risk = "kernel-submit"
+judged = ["^TYPED_SAMPLE_FORMATS=PASS passed=20 total=20$"]
+cards = [594]
+cold = false
+steps = []
+collectors = []

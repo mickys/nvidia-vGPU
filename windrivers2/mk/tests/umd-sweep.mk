@@ -50,3 +50,18 @@ umd-sweep: $(UMD_SWEEP_TESTS:%=$(BUILD)/test_umd_%.exe) $(BUILD)/osvgpu-wddm-umd
 	"$(BUILD)/c_run_umd_sweep" "$(BUILD)" "$(UMD_SWEEP_DIR)/rgba8-4x-off-build/osvgpu-wddm-umd.dll" \
 	  "$(UMD_SWEEP_DIR)/run" "$(UMD_SWEEP_COMPILER)" "$(UMD_SWEEP_TESS_COMPILER)" \
 	  "$(UMD_SWEEP_D3DCOMPILER)" $(WINDOWS_TEST_RUNNER)
+
+# Point-position oracle for push streams from the private tessellation replay.
+# TESS_REFERENCE_SRC is the pinned Mesa src/ with Microsoft's reference source.
+TESS_REFERENCE_SRC ?=
+TESS_REFERENCE_DIR = $(TESS_REFERENCE_SRC)/gallium/auxiliary/tessellator
+TESS_REPLAY_DIR ?= $(BUILD)
+
+.PHONY: test-tessellation-reference
+test-tessellation-reference:
+	test -f "$(TESS_REFERENCE_DIR)/tessellator.cpp"
+	@mkdir -p "$(BUILD)"
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -Wno-shift-negative-value -I"$(TESS_REFERENCE_SRC)" -I"$(TESS_REFERENCE_DIR)" \
+	  -o "$(BUILD)/test_tessellation_reference" tests/host/test_tessellation_reference.cpp \
+	  "$(TESS_REFERENCE_DIR)/tessellator.cpp"
+	"$(BUILD)/test_tessellation_reference" "$(TESS_REPLAY_DIR)/triangle" "$(TESS_REPLAY_DIR)/quad" "$(TESS_REPLAY_DIR)/isoline"
