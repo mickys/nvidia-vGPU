@@ -319,3 +319,4 @@ tests/test_wgl_tex_env_query.c	source-only; no make goal.
 tests/test_wgl_tex_parameter_query.c	source-only; no make goal.
 tests/test_wgl_texture2d.c	source-only; no make goal.
 tests/test_wgl_vertex_dispatch.c	source-only; no make goal.
+tests/test_uvm_trace.c	host; make test runs the UVM trace decoder.
