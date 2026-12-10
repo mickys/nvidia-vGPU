@@ -1071,8 +1071,8 @@ typedef struct osvgpu_wddm_adapter {
     /* PROVISIONAL escapes accepted (card #605), [0] 0x0200001E and
      * [1] 0x01000021: how many, and the first one's words at +0x1C, +0x30
      * and +0x34 (read when a virtual context goes). */
-    volatile LONG nvumd_provisional_count[2];
-    ULONG nvumd_provisional_first[2][3];
+    volatile LONG nvumd_provisional_count[3];
+    ULONG nvumd_provisional_first[3][3];
 #endif
     /* The host's GR geometry for NVIDIA's libraries (card #601), read at
      * StartDevice; without it their record and GR controls are refused. */
@@ -7929,6 +7929,14 @@ static NTSTATUS APIENTRY osvgpu_wddm_query_adapter_info(
             aperture->Flags.CacheCoherent = TRUE;
             aperture->Flags.PreservedDuringStandby = TRUE;
             aperture->Flags.PreservedDuringHibernate = TRUE;
+            /* Card #610: without it the non-local segment group has no
+             * segment and D3DKMTQueryVideoMemoryInfo reports a 0 budget for
+             * it; CUDA's cuMemAllocHost then fails with OUT_OF_MEMORY before
+             * any allocation call (c04 run 1, #199-#202). DXGK_SEGMENTFLAGS:
+             * "counts against the non-local memory segment budget group". */
+#if OSVGPU_INTERNAL_GPUMMU
+            aperture->Flags.NonLocalBudgetGroup = TRUE;
+#endif
             aperture->BaseAddress.QuadPart = OSVGPU_APERTURE_BASE;
             aperture->CpuTranslatedAddress.QuadPart = 0;
             aperture->Size = OSVGPU_APERTURE_SIZE;
@@ -10589,11 +10597,14 @@ static BOOLEAN osvgpu_wddm_nvumd_provisional(osvgpu_wddm_adapter *adapter,
 
     if (!id || !osvgpu_wddm_nvumd_live_context(adapter, escape))
         return FALSE;
-    slot = id == OSVGPU_NVESC_PROVISIONAL_0200001E ? 0u : 1u;
+    slot = id == OSVGPU_NVESC_PROVISIONAL_0200001E ? 0u :
+           id == OSVGPU_NVESC_PROVISIONAL_01000021 ? 1u : 2u;
     if (InterlockedIncrement(&adapter->nvumd_provisional_count[slot]) == 1) {
         adapter->nvumd_provisional_first[slot][0] = osvgpu_nvesc_get32(packet, 0x1c);
         adapter->nvumd_provisional_first[slot][1] = osvgpu_nvesc_get32(packet, 0x30);
-        adapter->nvumd_provisional_first[slot][2] = osvgpu_nvesc_get32(packet, 0x34);
+        /* 0x01000140 is 0x36 bytes: it has no +0x34 word. */
+        adapter->nvumd_provisional_first[slot][2] = slot == 2u ? 0u :
+            osvgpu_nvesc_get32(packet, 0x34);
     }
     return TRUE;
 }
@@ -13408,6 +13419,10 @@ static NTSTATUS APIENTRY osvgpu_wddm_destroy_context(HANDLE context_handle)
         osvgpu_wddm_record_qword(L"NvUmdEscape01000021ArgsTrace",
             ((ULONGLONG)adapter->nvumd_provisional_first[1][2] << 32) |
             adapter->nvumd_provisional_first[1][1]);
+        /* Card #610: count << 32 | the first request's +0x30. */
+        osvgpu_wddm_record_qword(L"NvUmdEscape01000140Trace",
+            ((ULONGLONG)(ULONG)adapter->nvumd_provisional_count[2] << 32) |
+            adapter->nvumd_provisional_first[2][1]);
 #if OSVGPU_INTERNAL_VIRTUAL_CE
         /* Card #606: the copy-engine instance the host took for the
          * process's channel (0xffffffff if none) << 32 | its last answer. */
