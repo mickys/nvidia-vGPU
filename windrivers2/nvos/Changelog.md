@@ -1,3 +1,15 @@
+## c02 Part D run 4 admitted (card #607) (2026-12-10T00:05:14Z)
+
+Independent reviewer R607k10 accepted the run-4 kit, whose partd607.sha256 hash begins 5c9f8525. The kit selects run 4 and refuses runs 1–3. The post-run report now lists each 0x00809909 escape with its RM status and the next call, plus the answered trace. The update also corrects the memory-read note and fail-closed reporting. Criterion (b) still requires probe exit 0 and cuCtxCreate=0.
+
+R607k10 regenerated the kit delta and verified that guest operations match run 3. An offline replay of the run-3 trace reproduced RM status 0x56, then DestroyAllocation2, then cuCtxCreate=801. The review recorded five non-blocking findings about report wording.
+
+The c02 lane permit lane-c02-607g was minted at 00:05:14 UTC on December 10 (02:05 Bucharest time) for one run 4, using queue tree ddfe7924, merged as 489c8a14d, and nvumd-probe artifact cff585ef. Spike received GO. cuda-compute remains blocked pending the native result.
+
+The owner approved four plans late on December 9 UTC to shorten the fix-and-run cycle. Each gets its own review. The 607/20 diagnostic discovery build will stay outside the default profile. partd-v2 will support multiple run numbers. The lane plan covers c01, c02, and c04 in parallel. c01 and c04 are free, and c03 remains quarantined. A longer probe will continue past cuCtxCreate.
+
+The admission is recorded in tmp/runs/COORD-PT/LOG.md. The retained manifest tmp/runs/spike594/601/partd607.sha256 has SHA-256 5c9f8525f6cc0edc8e89a5cdf0fa293ff1a685c3abddfba508507d065e08b98e.
+
 ## CUDA limit RM control returns success (card #607) (`489c8a14d`, 2026-12-10T01:55:15+02:00)
 
 Main merged queue 607/19 (commit f1d97c9e, tree ddfe792451cfc50caccb9089eefad963cedfb548) as 489c8a14d. For RM control 0x00809909 in the exact run-3 form, the driver now returns RM status 0 and leaves the parameter byte unchanged. In run 3, the previous NOT_SUPPORTED reply (0x56) caused CUDA context creation to fail.
@@ -10,7 +22,7 @@ The implementation of internal control 0x802009 is unpublished. The choice to re
 
 Non-blocking findings: the header comment should credit the run-3 evidence. The revert disables the entire reply path, and the poison-buffer check distinguishes 0 from 0x56. The +0x30 and +0x34 handles are still unchecked, as in 607/18. The reply trace counter is shared across adapters.
 
-Run-4 nvumd-probe artifact cff585ef was verified against tree ddfe7924 and driver SHA-256 prefix cc5c8c63. The c02 run awaits the final kit hash and independent kit review. A lane token has yet to be minted, and cuda-compute remains blocked.
+Run-4 nvumd-probe artifact cff585ef was verified against tree ddfe7924 and driver SHA-256 prefix cc5c8c63. R607k10 accepted kit 5c9f8525 and one c02 run was admitted. cuda-compute remains blocked.
 
 Retained evidence includes tmp/state/reviews/ddfe792451cfc50caccb9089eefad963cedfb548/1.json, tmp/runs/gate-20261209T234019Z-cc5425d7/result.json and the cff585ef artifact manifest.
 
@@ -24,7 +36,7 @@ Trace lines 4151–4190 show that escape #204, RM control 0x00809909, returned N
 
 The 23:29:12–23:40:13 UTC host journal check returned 0 and found zero new Xids. A check after stop also found zero. The aperture peak was 117817 pages (460.2 MiB), all 22 submits were accepted, and all requested paging fences were reached. The first post-exit memory reading showed 5.61 GiB free of 7.91 GiB. The kit stopped c02 and virsh confirmed shutoff at 23:40:37 UTC. c03 remained running and quarantined.
 
-The RM success reply merged as 489c8a14d after the queue gate passed and R607y accepted it. Run 4 requires a new c02 lane permit and independent review of the run-4 kit delta. cuda-compute remains blocked.
+The RM success reply merged as 489c8a14d after the queue gate passed and R607y accepted it. The run-4 kit review and c02 admission are recorded above. cuda-compute remains blocked.
 
 The worker posted the result on #607 at 23:41:01 UTC. Retained evidence is in tmp/runs/spike594/601/evidence/partd607-run3/ (pass-criteria.txt, post.out, child-start.txt, child-stop.txt, and run-3/trace.log, probe-stdout.txt and guest-memory-1.txt). The install receipt is tmp/runs/run-20261209T232914Z-18d5a1e7/result.json.
 
