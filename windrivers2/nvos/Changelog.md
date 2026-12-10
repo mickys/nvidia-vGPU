@@ -1,3 +1,21 @@
+## NVENC discovery reaches a refused allocation (card #609) (2026-12-10T04:29:26Z)
+
+c02 run 9 ended at 06:29 Bucharest time with an overall FAIL. It used the merged 609/1 queue tree ea28fda2 (main 22f8cae7b), nvumd-discover artifact 8c344351 (driver hash prefix f07237c4), kit 601-v2 0c2d390d, and probe nvenc_trace_609 284f670f. The lane permit lane-c02-609d was minted at 04:15:12 UTC for this one run. The live kit was reverified byte-for-byte against the accepted copy.
+
+Escapes 0x0100000F (size 0x31c) and 0x05000024 (size 0x50) both returned status 0, after returning 0xc000000d in run 8. The library progressed one step further into session open, but nvEncOpenEncodeSessionEx still returned 2 (NV_ENC_ERR_UNSUPPORTED_DEVICE). Between the two escapes, CreateAllocation #216 (kind 0x80, size 0, private data size 0x24e) returned 0xc000000d. The driver worker is preparing change 609/2 for that refusal.
+
+CUDA context creation remained healthy with cuCtxCreate=0 and 23 packets accepted. The host logged zero new Xids. System32 cleanup reported gone for both staged DLLs, and c02 shut off at 04:29:51 UTC after stop job child-20261210T042936Z-49b26929 returned 0. NVENC remains blocked.
+
+Diagnostic note only. A post-run v2 decode captured command 0x00809908, object 0xff020000, parameter size 0x10, and first eight parameter bytes 05 00 00 00 00 00 00 00. The finding is provisional and comes from the post-run decode rather than the run kit’s v1 output.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v2-run9-nvenc/ (pass-criteria.txt, run-9/trace.log, child-stop.txt, and the diagnostic-only decode/discovery-v2-note.txt).
+
+## Rebuilt CUDA suite probe accepted (card #610) (2026-12-10)
+
+Independent reviewer R610p2 accepted cuda_suite_610 (SHA-256 prefix 76c78c71) after all three blockers from the initial review were fixed. In the non-blocking findings, group B’s likely peak is estimated at about 0.9 GiB of the 1 GiB aperture. The four 64 MiB chunks each sit at the driver’s per-allocation limit. Child-timeout reporting can be refined.
+
+The 601-v3 kit with suite support is in progress. After kit review, c01 and c04 will run the CUDA suite while c02 remains on NVENC. c03 is still held pending owner action. The existing native CUDA compute PASS remains scoped to nvumd-probe.
+
 ## NVENC discovery answers the two run-8 escapes (card #609) (`22f8cae7b`, 2026-12-10T06:12:41+02:00)
 
 Main merged queue 609/1 (commit 68261d32, tree ea28fda28e0513d9a6c42877ae98012fa308acf0) as 22f8cae7b. The change is diagnostic only. OSVGPU_DIAGNOSTIC_NVESC_DISCOVER is enabled in nvumd-discover and off in every other profile.
@@ -6,7 +24,7 @@ The driver now answers the pointer-form RM-control escape 0x05000024 using the d
 
 Independent reviewer R609d accepted ea28fda2/1. Queue gate gate-20261210T035706Z-4fa88f42 passed. The review verified the pointer path runs at PASSIVE_LEVEL for user-mode callers on their own device, rejects kernel addresses, and checks bounds before access. It performs one guarded copy-in using ProbeForRead and a bounded guarded copy-out using ProbeForWrite.
 
-Non-blocking findings: the gate uses a test double for the probe-and-copy helper, so the reviewer compiled the real helper in scratch. The correctness of the zeroed reply remains unverified. The change adds registry traces per call. Native NVENC qualification remains blocked.
+Non-blocking findings: the gate uses a test double for the probe-and-copy helper, so the reviewer compiled the real helper in scratch. The correctness of the zeroed reply remains unverified. The change adds registry traces per call. In run 9 the driver returned success for both escapes and refused a separate allocation. Native NVENC qualification remains blocked.
 
 Retained evidence includes tmp/state/reviews/ea28fda28e0513d9a6c42877ae98012fa308acf0/1.json and tmp/runs/gate-20261210T035706Z-4fa88f42/result.json.
 
