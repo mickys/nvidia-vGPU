@@ -8189,7 +8189,7 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "On f79fb7c3 (609/3), none of 20 session variants opened. Across default and blocking synchronization and API 12.1, 12.0, 11.1, and 10.0, all eight CUDA-device variants returned 10. D3D11-device sessions returned 1. D3D11 with video support and D3D9Ex stopped at device creation. Zero new host Xids. The 609/4 mapping fix is the next lead.",
+      "description": "On f79fb7c3 (609/3), none of 20 session variants opened. Across default and blocking synchronization and API 12.1, 12.0, 11.1, and 10.0, all eight CUDA-device variants returned 10. D3D11-device sessions returned 1. D3D11 with video support and D3D9Ex stopped at device creation. Zero new host Xids. The 609/4 mapping fix is the next lead. A desktop capture run on older artifact 8c344351 returned 1 at session open and encoded zero frames.",
       "carry": {
         "after": null,
         "order": 0,
@@ -8589,7 +8589,7 @@
     {
       "api": "Direct3D 11",
       "name": "D3D11 sample applications",
-      "description": "All nine D3D11 sample launches exited 2 or 3 and produced zero frames. The cause remains uninvestigated.",
+      "description": "The D3D11 sample logs start with D3D11CreateDevice returning 0x80070057 (E_INVALIDARG), before rendering. All nine launches produced zero frames.",
       "carry": {
         "after": null,
         "order": 2,
@@ -8598,14 +8598,14 @@
           "nvumd-discover, c01 sample app run 1, 0/9",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bj-sample-apps-run1"
+          "./evidence.html#nvos-bk-sample-apps-device-create"
         ]
       }
     },
     {
       "api": "Direct3D 12",
       "name": "D3D12 sample applications",
-      "description": "All nine D3D12 sample launches exited 2 or 3 and produced zero frames. The cause remains uninvestigated.",
+      "description": "The D3D12 sample logs also show D3D12CreateDevice returning 0x887A0004 (DXGI_ERROR_UNSUPPORTED). All nine launches produced zero frames.",
       "carry": {
         "after": null,
         "order": 2,
@@ -8614,7 +8614,71 @@
           "nvumd-discover, c01 sample app run 1, 0/9",
           "Windows application",
           "Project evidence",
-          "./evidence.html#nvos-bj-sample-apps-run1"
+          "./evidence.html#nvos-bk-sample-apps-device-create"
+        ]
+      }
+    },
+    {
+      "api": "WDDM",
+      "name": "NVUMD submit guard and 1 GiB allocations",
+      "description": "The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures. R613a accepted queue 613/1, merged as 4d6229364. Native validation is pending. The GPU-MMU lane hold applies until 610/3 lands. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.",
+      "carry": {
+        "after": null,
+        "order": 22,
+        "fields": [
+          "Unassessed",
+          "nvumd-probe and nvumd-discover only, native pending",
+          "WDDM miniport",
+          "Project evidence",
+          "./evidence.html#nvos-4d6229364"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 10",
+      "name": "D3D10 conformance against WARP",
+      "description": "Group A10 used D3D10CreateDevice1 and passed all 25 cases against WARP.",
+      "carry": {
+        "after": null,
+        "order": 2,
+        "fields": [
+          "Native pass",
+          "nvumd-discover, c04, group A10 25/25",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bk-d3d-conformance-640"
+        ]
+      }
+    },
+    {
+      "api": "Direct3D 11",
+      "name": "D3D11 FL10 conformance against WARP",
+      "description": "Group A used a D3D11 device at feature level 10.0 and passed 13 of the same 25 cases against WARP. All 12 failing cases passed via D3D10, which points to a gap in the D3D11 path. Triage is in progress. Extended group B passed four of 16 cases. Seven failures occurred during setup or lacked a reference, four cases mismatched WARP, and the stream-output-drawauto child process crashed with 0xC0000005.",
+      "carry": {
+        "after": null,
+        "order": 3,
+        "fields": [
+          "Partial",
+          "nvumd-discover, c04, group A 13/25, extended group B 4/16",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bk-d3d-conformance-640"
+        ]
+      }
+    },
+    {
+      "api": "CUDA",
+      "name": "NVIDIA CUDA 12.2.2 redistributable libraries",
+      "description": "Nine tests passed: CUDA runtime malloc and memcpy, cuBLAS SGEMM, SAXPY and SDOT, cuFFT 1D C2C, cuRAND XORWOW and Philox, cuSPARSE SpMV, and nvJitLink create and destroy. Two tests failed. cuFFT cufftPlan2d returned 8. NVRTC compiled to PTX successfully, then cuModuleLoadData returned 221 (CUDA_ERROR_JIT_COMPILER_NOT_FOUND). Missing PTX JIT library staging is a possible cause and remains unverified. The tests ran in fresh child processes with CUDA_DEVICE_MAX_CONNECTIONS=1 on artifact 8c344351 and logged zero new host Xids.",
+      "carry": {
+        "after": null,
+        "order": 0,
+        "fields": [
+          "Partial",
+          "nvumd-discover, c01, 9/11, one CUDA connection per process",
+          "Windows qualification",
+          "Project evidence",
+          "./evidence.html#nvos-bk-cuda-libraries-637"
         ]
       }
     }

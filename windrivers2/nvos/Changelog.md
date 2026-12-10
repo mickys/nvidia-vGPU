@@ -1,3 +1,51 @@
+## NVIDIA CUDA 12.2.2 redistributable libraries pass 9 of 11 tests (card #637) (2026-12-10T07:03:52Z)
+
+The c01 run exercised NVIDIA’s public CUDA 12.2.2 redistributable libraries on the osvgpu kernel driver with nvumd-discover artifact 8c344351 and cudalibs_637 (c9746ede). Each test ran in a fresh child process with CUDA_DEVICE_MAX_CONNECTIONS=1. The host logged zero new Xids.
+
+Nine tests passed: CUDA runtime malloc and memcpy, cuBLAS SGEMM, SAXPY and SDOT, cuFFT 1D C2C, cuRAND XORWOW and Philox, cuSPARSE SpMV, and nvJitLink create and destroy.
+
+Two tests failed. cuFFT cufftPlan2d returned 8. NVRTC compiled to PTX successfully, then cuModuleLoadData returned 221 (CUDA_ERROR_JIT_COMPILER_NOT_FOUND). Missing PTX JIT library staging is a possible cause and remains unverified.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-libs637-run1/ (pass-criteria.txt, run-1/probe-stdout.txt, and run-1/hashes.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## NVUMD submit guard and larger allocations merge (card #613) (2026-12-10T09:03:08+02:00)
+
+Main merge 4d6229364 integrates queue 613/1 (commit 0685b4e6, queue tree afc86457) after narrow review R613a accepted it. The changes apply only to nvumd-probe and nvumd-discover. The default build is unchanged.
+
+The bundle adds an NVUMD submit guard, raises the single-allocation cap from 64 MiB to 1 GiB using 64 MiB host objects, and raises the aperture to 4 GiB. It also adds a trace prefix and discover replay fixtures.
+
+Native validation is pending. The GPU-MMU lane hold applies until 610/3 lands. On the first native run, the reviewer asked to check how much guest memory the 4 GiB aperture pins, whether the submit guard refuses work, and whether a failed allocation blocks later submits.
+
+## D3D10 passes all 25 WARP comparisons and D3D11 FL10 passes 13 (card #640) (2026-12-10T07:02:47Z)
+
+The c04 runs used d3d11_suite_640 (7ce8e218) and nvumd-discover artifact 8c344351. Each case was compared against WARP in a fresh child process. The host logged zero new Xids.
+
+Group A10 used D3D10CreateDevice1 and passed all 25 cases against WARP.
+
+Group A used a D3D11 device at feature level 10.0 and passed 13 of the same 25 cases against WARP. All 12 failing cases passed via D3D10, which points to a gap in the D3D11 path. Triage is in progress.
+
+The group A failures were solid-triangle, indexed-quad, constant-buffers, cull-back, cull-front, depth-less-clear, dynamic-buffer, instancing, scissor, staging-pitch, viewport-offset, and wireframe.
+
+Extended group B passed four of 16 cases. Seven failures occurred during setup or lacked a reference, four cases mismatched WARP, and the stream-output-drawauto child process crashed with 0xC0000005.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c04-d3ds640-A10/, partd-v3-c04-d3ds640-run1/, and partd-v3-c04-d3ds640-B/ (pass-criteria.txt and run-1/probe-stdout.txt in each), with the lane results in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## Desktop capture to NVENC stops at session open (card #641) (2026-12-10T06:56:02Z)
+
+On c02 with nvumd-discover artifact 8c344351, capture_nvenc_641 failed at nvEncOpenEncodeSessionEx with 1 (NV_ENC_ERR_NO_ENCODE_DEVICE) and encoded zero frames. The host logged zero new Xids. NVENC remains Blocked.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-cap641-run1/ (pass-criteria.txt and run-1/probe-stdout.txt), with the lane result in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
+## Sample app logs identify device creation failures (2026-12-10T06:55:03Z)
+
+Review of the c01 sample-app run on nvumd-discover artifact 8c344351 identified device creation errors ahead of the renderer errors. The host logged zero new Xids.
+
+The D3D11 sample logs start with D3D11CreateDevice returning 0x80070057 (E_INVALIDARG), before rendering. All nine launches produced zero frames.
+
+The D3D12 sample logs also show D3D12CreateDevice returning 0x887A0004 (DXGI_ERROR_UNSUPPORTED). All nine launches produced zero frames.
+
+Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c01-apps2-run1/run-1/appres/ (00-helloworld-D3D11.stderr and the D3D12 sample stderr files), with the lane finding in tmp/runs/spike594/601-v3/RESULTS-astra.log.
+
 ## NVIDIA graphics rerun reproduces Vulkan failure and logs OpenGL loader error 126 (2026-12-10T06:52:24Z)
 
 The c04 rerun on nvumd-discover artifact 8c344351 failed with zero new host Xids. Through NVIDIA’s Vulkan ICD, vkCreateInstance returned 0 and vkEnumeratePhysicalDevices returned -3 (VK_ERROR_INITIALIZATION_FAILED).
