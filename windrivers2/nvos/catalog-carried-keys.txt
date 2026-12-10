@@ -10,7 +10,10 @@ Direct3D 11	D3D11 DDI R8G8B8A8_UINT UAV clears (created view)
 Direct3D 11	D3D11 DDI buffer UAV creation and destruction (RGBA32_UINT)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewFloat (typed buffer views)
 Direct3D 11	D3D11 DDI pfnClearUnorderedAccessViewUint (typed buffer views)
+DXGI	Desktop duplication capture pattern qualification
+NVDEC	NVIDIA cuvid hardware decode qualification
 NVENC	First NVENC session on osvgpu
+OpenCL	NVIDIA OpenCL platform enumeration
 OpenGL	GL 1.1 ClearAccum internal CPU state
 OpenGL	GL 1.1 CopyTexImage1D/CopyTexSubImage1D query and pixel qualification
 OpenGL	GL 1.1 CopyTexImage2D/CopyTexSubImage2D internal pixel qualification
@@ -31,6 +34,7 @@ OpenGL	OpenGL typed query conversion offline profile
 OpenGL	OpenGL viewport and attribute group offline profile
 OpenGL	ReadPixels core (native Windows internal context)
 OpenGL	Typed OpenGL texture upload offline profile
+vGPU SDK	NVIDIA NVML initialization
 Vulkan	Private Ada QMD completion encoder
 Vulkan	VK_ARM_cooperative_matrix_layouts
 Vulkan	VK_EXT_vertex_address_binding_unrestricted
@@ -58,7 +62,8 @@ WDDM	C7B5 copy-engine bind on WDDM virtual channels
 WDDM	CUDA compute test with pinned NVIDIA fixture
 WDDM	CUDA mapping and fence history persistence
 WDDM	CUDA mapping-only paging diagnostic
-WDDM	CUDA suite groups A and B
+WDDM	CUDA suite groups A, B, and C
+WDDM	FFmpeg software and hardware path qualification
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies
