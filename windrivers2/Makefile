@@ -510,6 +510,36 @@ $(BUILD)/test_wddm_virtual_cuda_limit_revert.exe: $(C6_VIRTUAL_INPUTS) $(BUILD)/
 	  $(BUILD)/c6-virtual-cuda-limit-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
 	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
 
+# Card #607's discovery build: the NVDA suite with the nvumd-discover
+# profile's kernel switches (nvumd-probe plus OSVGPU_DIAGNOSTIC_NVESC_DISCOVER).
+.PHONY: test-wddm-virtual-discover
+test-wddm-virtual-discover: $(BUILD)/test_wddm_virtual_discover.exe
+	$(WINDOWS_TEST_RUNNER) "$<"
+
+C6_VIRTUAL_DISCOVER_CFLAGS = $(C6_VIRTUAL_FAULTS_CFLAGS) -UOSVGPU_DIAGNOSTIC_NVESC_DISCOVER -DOSVGPU_DIAGNOSTIC_NVESC_DISCOVER=1
+$(BUILD)/test_wddm_virtual_discover.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_services.inc $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-discover.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
+# Its revert control: the same kernel with the switch off and the cases
+# expecting it on. It must fail at the first answered control.
+.PHONY: test-wddm-virtual-discover-revert
+test-wddm-virtual-discover-revert: $(BUILD)/test_wddm_virtual_discover_revert.exe
+	if $(WINDOWS_TEST_RUNNER) "$<" > $(BUILD)/test_wddm_virtual_discover_revert.log 2>&1; then \
+	  echo "revert control passed: the discovery cases do not detect the switch"; exit 1; fi
+	grep -q '^nvumd discovery: unknown RM controls' $(BUILD)/test_wddm_virtual_discover_revert.log
+	if grep -q '^nvumd discovery passed' $(BUILD)/test_wddm_virtual_discover_revert.log; then exit 1; fi
+	echo "discovery revert control failed as required: $$(tail -n 1 $(BUILD)/test_wddm_virtual_discover_revert.log)"
+
+C6_VIRTUAL_DISCOVER_REVERT_CFLAGS = $(C6_VIRTUAL_FAULTS_CFLAGS) -UOSVGPU_DIAGNOSTIC_NVESC_DISCOVER -DOSVGPU_DIAGNOSTIC_NVESC_DISCOVER=0 -DOSVGPU_TEST_EXPECT_DISCOVER=1
+$(BUILD)/test_wddm_virtual_discover_revert.exe: $(C6_VIRTUAL_INPUTS) tests/wddm_c6_services.inc $(BUILD)/test_wddm_virtual.exe
+	$(CLANG) $(C6_VIRTUAL_DISCOVER_REVERT_CFLAGS) -O2 -mno-stack-arg-probe -I$(BUILD) -Isrc/kmd -Itests -c -o $(BUILD)/c6-virtual-discover-revert.obj tests/test_wddm_c6_callbacks.c
+	$(LLD_LINK) /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ \
+	  $(BUILD)/c6-virtual-discover-revert.obj $(BUILD)/c6-shader.obj $(BUILD)/c6-virtual-wire.obj $(BUILD)/c6-draw.obj \
+	  $(WIN_KERNEL32_IMPORT) /usr/x86_64-w64-mingw32/lib/libmsvcrt.a
+
 # Link a real WDDM miniport image. The WDK display support library requires
 # BufferOverflowK.lib for its compiler security-cookie helpers.
 wddm: $(WDDM_OUTPUTS)

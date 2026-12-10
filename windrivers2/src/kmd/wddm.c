@@ -10634,6 +10634,46 @@ static NTSTATUS osvgpu_wddm_nvumd_escape(const osvgpu_wddm_adapter *adapter,
     return STATUS_INVALID_PARAMETER;
 }
 
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+#if !(OSVGPU_INTERNAL_GPUMMU && OSVGPU_INTERNAL_NVUMD_SUBMIT)
+#error "OSVGPU_DIAGNOSTIC_NVESC_DISCOVER needs OSVGPU_INTERNAL_GPUMMU and OSVGPU_INTERNAL_NVUMD_SUBMIT"
+#endif
+/* Card #607 discovery build (nvumd_escape.h): the RM controls answered
+ * without an entry and the other NVDA escapes refused, as registry traces. */
+static osvgpu_nvesc_discovered_log osvgpu_wddm_nvumd_discovered;
+static osvgpu_nvesc_refused_log osvgpu_wddm_nvumd_refused;
+static volatile LONG osvgpu_wddm_nvumd_discover_busy;
+
+static void osvgpu_wddm_nvumd_discover_log(const UCHAR *packet, ULONG bytes,
+                                           BOOLEAN answered)
+{
+    union {
+        osvgpu_nvesc_discovered_log discovered;
+        osvgpu_nvesc_refused_log refused;
+    } copy;
+
+    /* Escapes run at PASSIVE_LEVEL; the holder only updates memory. The
+     * registry write happens after the release, with no lock held. */
+    while (InterlockedCompareExchange(&osvgpu_wddm_nvumd_discover_busy, 1, 0) != 0) {
+    }
+    if (answered) {
+        osvgpu_nvesc_log_discovered(&osvgpu_wddm_nvumd_discovered, packet, bytes);
+        copy.discovered = osvgpu_wddm_nvumd_discovered;
+    } else {
+        osvgpu_nvesc_log_refused(&osvgpu_wddm_nvumd_refused,
+                                 osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET), bytes);
+        copy.refused = osvgpu_wddm_nvumd_refused;
+    }
+    InterlockedExchange(&osvgpu_wddm_nvumd_discover_busy, 0);
+    if (answered)
+        osvgpu_wddm_record_binary(L"NvUmdDiscoveredRmControlsTrace", &copy.discovered,
+                                  sizeof(copy.discovered));
+    else
+        osvgpu_wddm_record_binary(L"NvUmdRefusedEscapesTrace", &copy.refused,
+                                  sizeof(copy.refused));
+}
+#endif
+
 /* Every NVDA packet: a PROVISIONAL one from a live virtual context (card
  * #605), else the replies above. */
 static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
@@ -10671,8 +10711,35 @@ static NTSTATUS osvgpu_wddm_nvumd_escape_from(osvgpu_wddm_adapter *adapter,
     if (osvgpu_wddm_nvumd_provisional(adapter, escape))
         return STATUS_SUCCESS;
 #endif
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    /* Discovery build only: an RM control without an entry, from the
+     * caller's own device (a context, if given, a live virtual one of it),
+     * gets RM status 0 and keeps its parameters; others go on as before, and
+     * a refused escape that is not an RM control is logged. */
+    {
+        const osvgpu_wddm_device *device = escape->hDevice;
+        UCHAR *packet = escape->pPrivateDriverData;
+        const ULONG bytes = escape->PrivateDriverDataSize;
+        NTSTATUS status;
+
+        if (device != NULL && device->magic == OSVGPU_WDDM_DEVICE_MAGIC &&
+            device->adapter == adapter &&
+            (escape->hContext == NULL || osvgpu_wddm_nvumd_live_context(adapter, escape)) &&
+            osvgpu_nvesc_discoverable(packet, bytes)) {
+            osvgpu_nvesc_put32(packet, OSVGPU_NVESC_RM_STATUS_OFFSET, 0);
+            osvgpu_wddm_nvumd_discover_log(packet, bytes, TRUE);
+            return STATUS_SUCCESS;
+        }
+        status = osvgpu_wddm_nvumd_escape(adapter, packet, bytes);
+        if (!NT_SUCCESS(status) && bytes >= OSVGPU_NVESC_ID_OFFSET + 4u &&
+            osvgpu_nvesc_get32(packet, OSVGPU_NVESC_ID_OFFSET) != OSVGPU_NVESC_RM_CONTROL)
+            osvgpu_wddm_nvumd_discover_log(packet, bytes, FALSE);
+        return status;
+    }
+#else
     return osvgpu_wddm_nvumd_escape(adapter, escape->pPrivateDriverData,
                                     escape->PrivateDriverDataSize);
+#endif
 }
 
 static NTSTATUS APIENTRY osvgpu_wddm_escape(

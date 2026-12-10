@@ -440,6 +440,103 @@ int main(void)
         }
     }
 
+    /* Card #607 discovery build: which RM controls it may answer, and its
+     * two logs. */
+    {
+        uint8_t rm[0x44 + 0x41] = {0};
+        osvgpu_nvesc_put32(rm, 0, OSVGPU_NVESC_MAGIC);
+        osvgpu_nvesc_put32(rm, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(rm, 0x0c, OSVGPU_NVESC_TAG);
+        osvgpu_nvesc_put32(rm, 0x10, 0x0500002b);
+        osvgpu_nvesc_put32(rm, 0x34, 0xff020010);
+        osvgpu_nvesc_put32(rm, 0x38, 0x20800101);
+        /* Size consistent and up to 0x40 parameter bytes: discoverable. */
+        for (uint32_t size = 0; size <= 0x40; ++size) {
+            osvgpu_nvesc_put32(rm, 8, 0x44 + size);
+            osvgpu_nvesc_put32(rm, 0x3c, size);
+            if (!osvgpu_nvesc_discoverable(rm, 0x44 + size))
+                return 1;
+        }
+        /* Oversized: 0x41 parameter bytes. */
+        osvgpu_nvesc_put32(rm, 8, 0x44 + 0x41);
+        osvgpu_nvesc_put32(rm, 0x3c, 0x41);
+        if (osvgpu_nvesc_discoverable(rm, 0x44 + 0x41))
+            return 1;
+        /* Inconsistent: the size field does not account for the packet. */
+        osvgpu_nvesc_put32(rm, 8, 0x48);
+        osvgpu_nvesc_put32(rm, 0x3c, 8);
+        if (osvgpu_nvesc_discoverable(rm, 0x48) || osvgpu_nvesc_discoverable(rm, 0x43))
+            return 1;
+        osvgpu_nvesc_put32(rm, 0x3c, 4);
+        if (!osvgpu_nvesc_discoverable(rm, 0x48))
+            return 1;
+        /* Known commands, another id, a bad header or version: not discoverable. */
+        const uint32_t known[] = {0x20808159, 0x2080121b, 0x20800137, 0x20800138, 0x00809909};
+        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+            osvgpu_nvesc_put32(rm, 0x38, known[i]);
+            if (osvgpu_nvesc_discoverable(rm, 0x48))
+                return 1;
+        }
+        osvgpu_nvesc_put32(rm, 0x38, 0x20800101);
+        osvgpu_nvesc_put32(rm, 0x10, 0x0500002a);
+        if (osvgpu_nvesc_discoverable(rm, 0x48))
+            return 1;
+        osvgpu_nvesc_put32(rm, 0x10, 0x0500002b);
+        osvgpu_nvesc_put32(rm, 4, 0x00010004);
+        if (osvgpu_nvesc_discoverable(rm, 0x48))
+            return 1;
+        osvgpu_nvesc_put32(rm, 4, OSVGPU_NVESC_VERSION);
+        osvgpu_nvesc_put32(rm, 8, 0x4c);
+        if (osvgpu_nvesc_discoverable(rm, 0x48))
+            return 1;
+        osvgpu_nvesc_put32(rm, 8, 0x48);
+
+        /* The discovered log: distinct (command, object, size) in first-seen
+         * order, a count each, the first 8 parameter bytes of the first
+         * call, a total over every call, and no more than 32 records. */
+        static osvgpu_nvesc_discovered_log found;
+        for (uint32_t i = 0; i < 8; ++i)
+            rm[0x44 + i] = (uint8_t)(0xa0 + i);
+        osvgpu_nvesc_log_discovered(&found, rm, 0x48);
+        rm[0x44] = 0xff;
+        osvgpu_nvesc_log_discovered(&found, rm, 0x48);
+        if (found.version != 1 || found.record_bytes != 24 || found.total != 2 ||
+            found.used != 1 || found.records[0].command != 0x20800101 ||
+            found.records[0].object != 0xff020010 || found.records[0].params_bytes != 4 ||
+            found.records[0].count != 2 || found.records[0].first[0] != 0xa0 ||
+            found.records[0].first[3] != 0xa3 || found.records[0].first[4] != 0)
+            return 1;
+        osvgpu_nvesc_put32(rm, 8, 0x4c);
+        osvgpu_nvesc_put32(rm, 0x3c, 8);
+        osvgpu_nvesc_log_discovered(&found, rm, 0x4c);
+        if (found.used != 2 || found.records[1].params_bytes != 8 ||
+            found.records[1].first[0] != 0xff || found.records[1].first[7] != 0xa7)
+            return 1;
+        for (uint32_t i = 0; i < 40; ++i) {
+            osvgpu_nvesc_put32(rm, 0x38, 0x20810000 + i);
+            osvgpu_nvesc_log_discovered(&found, rm, 0x4c);
+        }
+        if (found.used != 32 || found.total != 43 ||
+            found.records[31].command != 0x20810000 + 29 || found.records[31].count != 1)
+            return 1;
+
+        static osvgpu_nvesc_refused_log refused;
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40);
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x40);
+        osvgpu_nvesc_log_refused(&refused, 0x01000140, 0x44);
+        if (refused.version != 1 || refused.record_bytes != 12 || refused.total != 3 ||
+            refused.used != 2 || refused.records[0].id != 0x01000140 ||
+            refused.records[0].bytes != 0x40 || refused.records[0].count != 2 ||
+            refused.records[1].bytes != 0x44 || refused.records[1].count != 1)
+            return 1;
+        for (uint32_t i = 0; i < 40; ++i)
+            osvgpu_nvesc_log_refused(&refused, 0x02000000 + i, 0x38);
+        if (refused.used != 32 || refused.total != 43 ||
+            refused.records[31].id != 0x02000000 + 29)
+            return 1;
+        puts("case nvumd discovery bounds and logs PASS");
+    }
+
     puts("RESULT nvumd-escape builders PASS");
     return 0;
 }

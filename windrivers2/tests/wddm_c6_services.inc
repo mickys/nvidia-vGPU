@@ -371,6 +371,12 @@ static ULONG busy_exports, timing_exports;
 static osvgpu_busy_trace exported_busy;
 static osvgpu_packet_timings exported_timings;
 #endif
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+/* The card #607 discovery logs, as last written. */
+static osvgpu_nvesc_discovered_log exported_discovered;
+static osvgpu_nvesc_refused_log exported_refused;
+static ULONG discovered_exports, refused_exports;
+#endif
 static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
 {
 #if OSVGPU_INTERNAL_NVUMD_SUBMIT
@@ -423,6 +429,18 @@ static void osvgpu_wddm_record_binary(PWSTR name, const void *data, ULONG bytes)
         CHECK(((const osvgpu_submit_history *)data)->version == 2 &&
               ((const osvgpu_submit_history *)data)->record_bytes == 48);
         ++fence_exports;
+    }
+#endif
+#if OSVGPU_DIAGNOSTIC_NVESC_DISCOVER
+    if (!wcscmp(name, L"NvUmdDiscoveredRmControlsTrace")) {
+        CHECK(bytes == sizeof(exported_discovered) && !locks && !mutex_depth);
+        memcpy(&exported_discovered, data, bytes);
+        ++discovered_exports;
+    }
+    if (!wcscmp(name, L"NvUmdRefusedEscapesTrace")) {
+        CHECK(bytes == sizeof(exported_refused) && !locks && !mutex_depth);
+        memcpy(&exported_refused, data, bytes);
+        ++refused_exports;
     }
 #endif
     if (!wcscmp(name, L"Bc3DrawTicTrace") && bytes == sizeof(bc3_traced_tic))
