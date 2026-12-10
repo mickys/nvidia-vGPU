@@ -8189,16 +8189,16 @@
     {
       "api": "NVENC",
       "name": "First NVENC session on osvgpu",
-      "description": "c02 nvumd-discover run 8 loaded the staged user-mode DLLs and reached the driver. Session open returned NV_ENC_ERR_UNSUPPORTED_DEVICE (2). The driver refused escapes 0x0100000f and 0x05000024, and no unknown inline RM control was logged. Both staged files were removed and the host logged zero Xids. A diagnostic driver change is planned for 609/1 before independent review and c02 run 9. NVENC remains blocked.",
+      "description": "c02 discovery run 8 reached the driver and failed session open after two refused escapes. Queue 609/1 merged as 22f8cae7b and adds diagnostic replies for 0x05000024 and 0x0100000F in nvumd-discover only. Independent review accepted the change and the queue gate passed. NVENC remains blocked pending native discovery.",
       "carry": {
         "after": null,
         "order": 0,
         "fields": [
           "Blocked",
-          "nvumd-discover, c02 run 8 failed, two driver escapes refused",
+          "nvumd-discover, diagnostic replies merged, native result pending",
           "#609",
           "Project evidence",
-          "./evidence.html#nvos-609-discovery-run8"
+          "./evidence.html#nvos-22f8cae7b"
         ]
       }
     }
