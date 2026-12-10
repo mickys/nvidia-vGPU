@@ -1,3 +1,15 @@
+## 610/5 merges after isolated c01 run reports non-zero budgets (card #610) (2026-12-10T12:14:57+02:00)
+
+610/5 (a9f5799c) merged as bbfba51e4. OSVGPU_INTERNAL_NONLOCAL_BUDGET pairs the local and non-local budget groups in nvumd-discover only. 610/4 was closed as superseded.
+
+On isolated c01, run-20261210T101042Z-ed649e60 measured a local budget of 5637144576 bytes (2952790016 available for reservation) and a non-local budget of 3823012456 bytes (2017701018 available for reservation). The earlier baseline reported zero non-local budget. Budget now non-zero, CUDA pinned rerun pending.
+
+The run had no bugcheck. One infrastructure boot retry occurred before Windows started. QEMU logged shutdown at 10:11:31.193Z and the retry started at 10:11:32Z. The guest System log records no bugcheck or WER system error, and the run has no dump. The edi journal window from 12:10:00 to 12:14:30 EET had zero Xids.
+
+The probe exited 0 and matched all three judged patterns. Rounds marked the run FAIL because the probe omitted the EXIT line. A test-only fix is planned.
+
+Evidence is in tmp/runs/run-20261210T101042Z-ed649e60/, including result.json, evidence/tests/vidmem-budget-636/stdout.txt, evidence/host/start-1/qemu-tail.txt, and evidence/guest/eventlog/System.evtx. The coordinator outcome is in tmp/runs/COORD-PT/LOG.md.
+
 ## Desktop Duplication delivers new frames about every 450 ms on c02 (2026-12-10T10:05:32Z)
 
 Two c02 runs on older nvumd-discover artifact 8c344351 recorded AcquireNextFrame p50 of 454 ms and 445 ms and CopyResource p50 of about 63 ms and 66 ms, respectively. Desktop Duplication delivered a new frame about every 450 ms. End-to-end throughput was about 1.9 fps in both runs, well below the earlier 12.5 fps capture measurement. Both runs missed their throughput targets and logged zero new host Xids. Present and vsync behavior is under investigation. The cause remains unconfirmed.
@@ -10,7 +22,7 @@ Retained evidence is in tmp/runs/spike594/601/evidence/partd-v3-c02-b26-647-run2
 
 ## 610/4 paired budget groups accepted, merge held (card #610) (2026-12-10)
 
-610/4 (0e0e7543) pairs the non-local and local budget groups behind OSVGPU_INTERNAL_NONLOCAL_BUDGET, enabled only in nvumd-discover. R610h and R610i accepted the candidate. The merge is held until an isolated guest run shows no bugcheck. The candidate remains unmerged and the native result is pending.
+610/4 (0e0e7543) pairs the non-local and local budget groups behind OSVGPU_INTERNAL_NONLOCAL_BUDGET, enabled only in nvumd-discover. R610h and R610i accepted the candidate. At the time, the merge was held pending an isolated guest run. The later 610/5 merge superseded this candidate.
 
 ## CUDA paging replays and faster GPU VA invalidation merge (card #613) (2026-12-10T10:47:30+02:00)
 
