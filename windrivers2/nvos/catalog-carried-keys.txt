@@ -90,6 +90,7 @@ WDDM	CUDA performance benchmark group P
 WDDM	CUDA suite groups A, B, C, D, E, F, G, and H
 WDDM	FFmpeg software and hardware path qualification
 WDDM	Graphics UMD paths and functional tests
+WDDM	Graphics and streaming stack gate qualification
 WDDM	NVIDIA 0x24E CUDA allocation descriptor under GPUMMU
 WDDM	NVIDIA 32 MiB push buffer in GPU-MMU builds
 WDDM	NVIDIA 539.72 DxgkDdiEscape replies
